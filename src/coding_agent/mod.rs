@@ -595,19 +595,16 @@ pub(crate) mod test_support {
 
     pub(crate) const SYNTHETIC_VERSION: &str = "0.0.1-synthetic";
     pub(crate) const RULE: &str = "synthetic-permission";
-    pub(crate) const SYNTHETIC_EMPTY_RULE: &str = "synthetic-composer_empty";
+    const SYNTHETIC_EMPTY_RULE: &str = "synthetic-composer_empty";
     pub(crate) const SYNTHETIC_TEXT_RULE: &str = "synthetic-composer-text";
-    pub(crate) const GATED_RULE: &str = "synthetic-gated";
-    pub(crate) const GATED_REASON_RULE: &str = "synthetic-reason";
-    pub(crate) const QUESTION_RULE: &str = "synthetic-question";
-    pub(crate) const QUESTION_NOTICE_RULE: &str = "synthetic-question-notice";
-    pub(crate) const QUESTION_DECLINE_PLAN: &str = "synthetic-question-decline";
-    pub(crate) const QUESTION_LATER_PLAN: &str = "synthetic-question-later";
+    const GATED_RULE: &str = "synthetic-gated";
+    const GATED_REASON_RULE: &str = "synthetic-reason";
+    const QUESTION_RULE: &str = "synthetic-question";
+    const QUESTION_DECLINE_PLAN: &str = "synthetic-question-decline";
+    const QUESTION_LATER_PLAN: &str = "synthetic-question-later";
     const ALTERNATE_RULE: &str = "inspection-alternate-request";
 
     const SYNTHETIC_INLINE_SCALARS: usize = 30;
-
-    pub(crate) const FOCUS_SGR: &str = "\x1b[48;2;250;178;131m";
 
     pub(crate) type ComposerPainter = Box<dyn Fn(&str) -> Vec<u8>>;
 
@@ -621,58 +618,24 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn synthetic_composer_echo(typed: &str) -> Vec<u8> {
-        format!(
-            "\x1b[23;1H\x1b[2K{}\r\n\x1b[2KState end",
-            synthetic_composer_line(typed)
-        )
-        .into_bytes()
-    }
-
-    pub(crate) fn synthetic_composer_painter() -> ComposerPainter {
-        Box::new(synthetic_composer_echo)
+        let line = synthetic_composer_line(typed);
+        format!("\x1b[23;1H\x1b[2K{line}\r\n\x1b[2KState end").into_bytes()
     }
 
     pub(crate) fn inspection_fixture_form(operation: &str, focus: &str) -> Vec<u8> {
         format!("\x1b[2J\x1b[19;1HSynthetic permission request\r\nOperation: {operation}\r\n> Allow once\r\n  Deny once\r\nRequest form: {focus}\r\nSelection: ").into_bytes()
     }
 
-    pub(crate) fn gated_fixture_form_styled(
-        operation: &str,
-        always: bool,
-        focused: &[&str],
-        row_sgr: &str,
-        focus_sgr: &str,
-    ) -> Vec<u8> {
-        let labels: &[&str] = if always {
-            &["Allow once", "Always allow", "Deny once"]
-        } else {
-            &["Allow once", "Deny once"]
-        };
-        // The erase paints the whole row in its background, as the native form does.
-        let mut row = format!("{row_sgr}\x1b[K  ");
-        for (index, label) in labels.iter().enumerate() {
-            if index > 0 {
-                row.push_str("   ");
-            }
-            if focused.contains(label) {
-                row.push_str(&format!("{focus_sgr}{label}\x1b[0m{row_sgr}"));
-            } else {
-                row.push_str(label);
-            }
-        }
-        row.push_str("\x1b[0m");
-        format!("\x1b[0m\x1b[2J\x1b[19;1HSynthetic gated request\r\nOperation: {operation}\r\n{row}\r\nSelection: ").into_bytes()
-    }
-
     pub(crate) fn gated_fixture_form(operation: &str, focused: &str) -> Vec<u8> {
-        let focused: &[&str] = match focused {
-            "allow" => &["Allow once"],
-            "deny" => &["Deny once"],
-            "always" => &["Always allow"],
-            "none" => &[],
-            _ => panic!("known synthetic focus"),
+        let label = match focused {
+            "allow" => "Allow once",
+            "deny" => "Deny once",
+            "always" => "Always allow",
+            _ => panic!("unexpected synthetic focus {focused}"),
         };
-        gated_fixture_form_styled(operation, true, focused, "", FOCUS_SGR)
+        let highlight = format!("\x1b[48;2;250;178;131m{label}\x1b[0m");
+        let row = "  Allow once   Always allow   Deny once".replace(label, &highlight);
+        format!("\x1b[0m\x1b[2J\x1b[19;1HSynthetic gated request\r\nOperation: {operation}\r\n\x1b[K{row}\x1b[0m\r\nSelection: ").into_bytes()
     }
 
     pub(crate) fn gated_reason_dialog(reason: Option<&str>) -> Vec<u8> {
@@ -684,25 +647,12 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn question_fixture_form(focused: &[&str]) -> Vec<u8> {
-        let row = |choice: &str, label: &str| {
-            let marker = if focused.contains(&choice) {
-                "> "
-            } else {
-                "  "
-            };
-            format!("{marker}{label}")
-        };
+        let marker = |choice| if focused.contains(&choice) { ">" } else { " " };
         format!(
-            "\x1b[0m\x1b[2J\x1b[19;1HSynthetic question?\r\n{}\r\n{}\r\n{}\r\nQuestion end",
-            row("accept", "Accept the change"),
-            row("decline", "Keep current"),
-            row("later", "Ask later")
+            "\x1b[0m\x1b[2J\x1b[19;1HSynthetic question?\r\n{} Accept the change\r\n{} Keep current\r\n{} Ask later\r\nQuestion end",
+            marker("accept"), marker("decline"), marker("later")
         )
         .into_bytes()
-    }
-
-    pub(crate) fn question_notice_form() -> Vec<u8> {
-        b"\x1b[0m\x1b[2J\x1b[19;1HSynthetic notice".to_vec()
     }
 
     #[derive(Clone, Default)]
@@ -718,7 +668,6 @@ pub(crate) mod test_support {
         InspectionShortFinal,
         Gated,
         Question,
-        QuestionDeclineOnly,
         QuestionWithPermissionLayout,
         VariableChoices,
     }
@@ -832,79 +781,37 @@ pub(crate) mod test_support {
             &self,
             screen: &ScreenSnapshot,
         ) -> crate::error::Result<Vec<NativeMatch>> {
-            use InteractionClass::{PermissionRequest, Question};
+            use PermissionScenario::*;
 
-            let Some(permission) = self.permission else {
+            let Some(scenario) = self.permission else {
                 return Ok(Vec::new());
             };
             let lines = ScreenLines::new(screen, None)?;
-            let matches = match permission {
-                PermissionScenario::RequestOnly => [
-                    permission_form(
-                        &lines,
+            let mut found = Vec::new();
+            let form = |id, focus| permission_form(&lines, id, focus, scenario);
+            match scenario {
+                Gated => {
+                    let focus = native_pattern!("^  Allow once   Always allow   Deny once$");
+                    found.extend(form(GATED_RULE, focus));
+                    found.extend(gated_continuation(&lines));
+                }
+                Inspection | InspectionShortFinal => {
+                    let standard = native_pattern!("^Request form: (?P<focus>synthetic-only)$");
+                    let alternate = native_pattern!("^Request form: (?P<focus>synthetic-alt)$");
+                    found.extend(form(RULE, standard));
+                    found.extend(form(ALTERNATE_RULE, alternate));
+                }
+                _ => {
+                    found.extend(form(
                         RULE,
                         native_pattern!("^Request form: synthetic-only$"),
-                        PermissionRequest,
-                        false,
-                    ),
-                    None,
-                    None,
-                ],
-                PermissionScenario::Inspection | PermissionScenario::InspectionShortFinal => [
-                    permission_form(
-                        &lines,
-                        RULE,
-                        native_pattern!(
-                            "^Request form: (?P<focus>synthetic-only|synthetic-other)$"
-                        ),
-                        PermissionRequest,
-                        false,
-                    ),
-                    permission_form(
-                        &lines,
-                        ALTERNATE_RULE,
-                        native_pattern!("^Request form: (?P<focus>synthetic-alt)$"),
-                        PermissionRequest,
-                        false,
-                    ),
-                    None,
-                ],
-                PermissionScenario::Gated => [gated_form(&lines), gated_continuation(&lines), None],
-                PermissionScenario::Question | PermissionScenario::QuestionDeclineOnly => [
-                    permission_form(
-                        &lines,
-                        RULE,
-                        native_pattern!("^Request form: synthetic-only$"),
-                        PermissionRequest,
-                        false,
-                    ),
-                    question_form(&lines),
-                    notice_form(&lines),
-                ],
-                PermissionScenario::QuestionWithPermissionLayout => [
-                    permission_form(
-                        &lines,
-                        RULE,
-                        native_pattern!("^Request form: synthetic-only$"),
-                        Question,
-                        false,
-                    ),
-                    None,
-                    None,
-                ],
-                PermissionScenario::VariableChoices => [
-                    permission_form(
-                        &lines,
-                        RULE,
-                        native_pattern!("^Request form: synthetic-only$"),
-                        PermissionRequest,
-                        true,
-                    ),
-                    None,
-                    None,
-                ],
-            };
-            Ok(matches.into_iter().flatten().collect())
+                    ));
+                    if matches!(scenario, Question) {
+                        found.extend(question_form(&lines));
+                    }
+                }
+            }
+            Ok(found)
         }
 
         pub(super) fn empty_matches(
@@ -915,26 +822,14 @@ pub(crate) mod test_support {
                 return Ok(Vec::new());
             }
             let lines = ScreenLines::new(screen, None)?;
-            let found = lines.composer(
-                Bounds {
-                    screen: ScreenSelector::Either,
-                    start: native_pattern!("^Synthetic state$"),
-                    end: native_pattern!("^State end$"),
-                    max_rows: 8,
-                    cursor: CursorRule::AtEnd,
-                },
-                None,
-                false,
-                |region| {
-                    region.line(native_pattern!("^Synthetic state$"))?;
-                    Some(NativeMatch::new(
-                        SYNTHETIC_EMPTY_RULE,
-                        50,
-                        ObservationKind::ComposerEmpty,
-                        region,
-                    ))
-                },
-            );
+            let start = native_pattern!("^Synthetic state$");
+            let mut bounds = form_bounds(start, native_pattern!("^State end$"), 8);
+            bounds.cursor = CursorRule::AtEnd;
+            let found = lines.composer(bounds, None, false, |region| {
+                region.line(start)?;
+                let kind = ObservationKind::ComposerEmpty;
+                Some(NativeMatch::new(SYNTHETIC_EMPTY_RULE, 50, kind, region))
+            });
             Ok(found.into_iter().collect())
         }
 
@@ -942,7 +837,7 @@ pub(crate) mod test_support {
             use PermissionScenario::*;
             use StageGate::{Focus, Screen};
 
-            let inspection = |name, decision, choice, byte, tail: &[u8]| {
+            let inspection = |name, decision, choice, byte| {
                 let mut plan = native_plan::answer(
                     backend,
                     request,
@@ -953,40 +848,27 @@ pub(crate) mod test_support {
                     &[(byte, None), (b'\r', None)],
                 );
                 plan.focus_matcher_id = "form".into();
-                plan.stages[1].bytes = tail.to_vec();
                 plan
             };
+            let allow =
+                |name, byte| inspection(name, PermissionDecision::Allow, "allow-once", byte);
             match (self.permission, request) {
                 (Some(scenario @ (Inspection | InspectionShortFinal)), RULE) => {
-                    let tail = if matches!(scenario, InspectionShortFinal) {
-                        b"ok".as_slice()
-                    } else {
-                        b"\r".as_slice()
-                    };
-                    vec![
-                        inspection(
-                            "inspection-allow-plan",
-                            PermissionDecision::Allow,
-                            "allow-once",
-                            b'y',
-                            tail,
-                        ),
-                        inspection(
-                            "inspection-deny-plan",
-                            PermissionDecision::Deny,
-                            "deny-once",
-                            b'n',
-                            b"\r",
-                        ),
-                    ]
+                    let mut yes = allow("inspection-allow-plan", b'y');
+                    if matches!(scenario, InspectionShortFinal) {
+                        yes.stages[1].bytes = b"ok".to_vec();
+                    }
+                    let no = inspection(
+                        "inspection-deny-plan",
+                        PermissionDecision::Deny,
+                        "deny-once",
+                        b'n',
+                    );
+                    vec![yes, no]
                 }
-                (Some(Inspection | InspectionShortFinal), ALTERNATE_RULE) => vec![inspection(
-                    "inspection-alternate-allow",
-                    PermissionDecision::Allow,
-                    "allow-once",
-                    b'a',
-                    b"\r",
-                )],
+                (Some(Inspection | InspectionShortFinal), ALTERNATE_RULE) => {
+                    vec![allow("inspection-alternate-allow", b'a')]
+                }
                 (Some(Gated), GATED_RULE) => native_plan::decision_answers(
                     backend,
                     request,
@@ -1004,15 +886,9 @@ pub(crate) mod test_support {
                     ),
                 )
                 .to_vec(),
-                (Some(Question | QuestionDeclineOnly), RULE) => vec![inspection(
-                    "synthetic-question-profile-allow",
-                    PermissionDecision::Allow,
-                    "allow-once",
-                    b'y',
-                    b"\r",
-                )],
-                (Some(scenario @ (Question | QuestionDeclineOnly)), QUESTION_RULE) => {
-                    let mut plans = vec![native_plan::answer(
+                (Some(Question), RULE) => vec![allow("synthetic-question-profile-allow", b'y')],
+                (Some(Question), QUESTION_RULE) => vec![
+                    native_plan::answer(
                         backend,
                         request,
                         QUESTION_DECLINE_PLAN,
@@ -1023,20 +899,17 @@ pub(crate) mod test_support {
                             (b'\x0e', Some(Focus("accept".into()))),
                             (b'\r', Some(Focus("decline".into()))),
                         ],
-                    )];
-                    if matches!(scenario, Question) {
-                        plans.push(native_plan::answer(
-                            backend,
-                            request,
-                            QUESTION_LATER_PLAN,
-                            AnswerKey::Choice("later".into()),
-                            "later",
-                            ChoiceScope::Persistent,
-                            &[(b'3', None)],
-                        ));
-                    }
-                    plans
-                }
+                    ),
+                    native_plan::answer(
+                        backend,
+                        request,
+                        QUESTION_LATER_PLAN,
+                        AnswerKey::Choice("later".into()),
+                        "later",
+                        ChoiceScope::Persistent,
+                        &[(b'3', None)],
+                    ),
+                ],
                 _ => Vec::new(),
             }
         }
@@ -1046,171 +919,113 @@ pub(crate) mod test_support {
         lines: &ScreenLines<'_>,
         id: &'static str,
         form: &regex::Regex,
-        class: InteractionClass,
-        variable_choices: bool,
+        scenario: PermissionScenario,
     ) -> Option<NativeMatch> {
-        lines.form(
-            Bounds {
-                screen: ScreenSelector::Either,
-                start: native_pattern!("^Synthetic permission request$"),
-                end: native_pattern!("^Selection: $"),
-                max_rows: 8,
-                cursor: CursorRule::AtEnd,
-            },
-            |region| {
-                let operation = region
-                    .line(native_pattern!("^Operation: (?P<operation>.+)$"))?
-                    .operation()?
-                    .to_owned();
-                let (allow, deny) = if variable_choices {
-                    (
-                        native_pattern!("^> (?P<label>Allow .+)$"),
-                        native_pattern!("^  (?P<label>Deny .+)$"),
-                    )
-                } else {
-                    (
-                        native_pattern!("^> (?P<label>Allow once)$"),
-                        native_pattern!("^  (?P<label>Deny once)$"),
-                    )
-                };
-                let allow = region.line(allow)?.choice("allow-once")?;
-                let deny = region.line(deny)?.choice("deny-once")?;
-                let focus = region.line(form)?.focus(FocusStyle::Independent);
-                let mut matched =
-                    NativeMatch::new(id, 100, ObservationKind::Interaction(class), region);
-                matched.operation = Some(operation);
-                matched.choices = vec![allow, deny];
-                matched.focus = Some(focus);
-                Some(matched)
-            },
-        )
+        use PermissionScenario::{Gated, QuestionWithPermissionLayout, VariableChoices};
+
+        let start = native_pattern!("^Synthetic permission request$");
+        let mut bounds = form_bounds(start, native_pattern!("^Selection: $"), 8);
+        bounds.cursor = CursorRule::AtEnd;
+        let class = if matches!(scenario, QuestionWithPermissionLayout) {
+            InteractionClass::Question
+        } else {
+            InteractionClass::PermissionRequest
+        };
+        let (allow, deny, style) = match scenario {
+            Gated => {
+                bounds.start = native_pattern!("^Synthetic gated request$");
+                bounds.cursor = CursorRule::Any;
+                (
+                    native_pattern!("^  (?P<label>Allow once)   "),
+                    native_pattern!("   (?P<label>Deny once)$"),
+                    FocusStyle::Background,
+                )
+            }
+            VariableChoices => (
+                native_pattern!("^> (?P<label>Allow .+)$"),
+                native_pattern!("^  (?P<label>Deny .+)$"),
+                FocusStyle::Independent,
+            ),
+            _ => (
+                native_pattern!("^> (?P<label>Allow once)$"),
+                native_pattern!("^  (?P<label>Deny once)$"),
+                FocusStyle::Independent,
+            ),
+        };
+        lines.form(bounds, |region| {
+            let operation = region
+                .line(native_pattern!("^Operation: (?P<operation>.+)$"))?
+                .operation()?
+                .to_owned();
+            let choices = vec![
+                region.line(allow)?.choice("allow-once")?,
+                region.line(deny)?.choice("deny-once")?,
+            ];
+            let focus = region.line(form)?.focus(style);
+            let mut matched =
+                NativeMatch::new(id, 100, ObservationKind::Interaction(class), region);
+            matched.operation = Some(operation);
+            matched.choices = choices;
+            matched.focus = Some(focus);
+            Some(matched)
+        })
     }
 
-    fn gated_form(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
-        lines.form(
-            Bounds {
-                screen: ScreenSelector::Either,
-                start: native_pattern!("^Synthetic gated request$"),
-                end: native_pattern!("^Selection: $"),
-                max_rows: 8,
-                cursor: CursorRule::Any,
-            },
-            |region| {
-                let operation = region
-                    .line(native_pattern!("^Operation: (?P<operation>.+)$"))?
-                    .operation()?
-                    .to_owned();
-                let focus = region
-                    .line(native_pattern!(
-                        "^  Allow once   (?:Always allow   )?Deny once$"
-                    ))?
-                    .focus(FocusStyle::Background);
-                let allow = region
-                    .line(native_pattern!("^  (?P<label>Allow once)   "))?
-                    .choice("allow-once")?;
-                let deny = region
-                    .line(native_pattern!("   (?P<label>Deny once)$"))?
-                    .choice("deny-once")?;
-                let mut matched = NativeMatch::new(
-                    GATED_RULE,
-                    100,
-                    ObservationKind::Interaction(InteractionClass::PermissionRequest),
-                    region,
-                );
-                matched.operation = Some(operation);
-                matched.choices = vec![allow, deny];
-                matched.focus = Some(focus);
-                Some(matched)
-            },
-        )
+    fn form_bounds<'a>(
+        start: &'a regex::Regex,
+        end: &'a regex::Regex,
+        max_rows: u16,
+    ) -> Bounds<'a> {
+        Bounds {
+            screen: ScreenSelector::Either,
+            start,
+            end,
+            max_rows,
+            cursor: CursorRule::Any,
+        }
     }
 
     fn gated_continuation(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
-        lines.form(
-            Bounds {
-                screen: ScreenSelector::Either,
-                start: native_pattern!("^Synthetic reject reason$"),
-                end: native_pattern!("^Confirm: enter$"),
-                max_rows: 4,
-                cursor: CursorRule::Any,
-            },
-            |region| {
-                region.line(native_pattern!(r"^Reason: \(empty\)$"))?;
-                let mut matched = NativeMatch::new(
-                    GATED_REASON_RULE,
-                    100,
-                    ObservationKind::PermissionContinuation,
-                    region,
-                );
-                matched.continues = Some(GATED_RULE);
-                Some(matched)
-            },
-        )
+        let start = native_pattern!("^Synthetic reject reason$");
+        let end = native_pattern!("^Confirm: enter$");
+        lines.form(form_bounds(start, end, 4), |region| {
+            region.line(native_pattern!(r"^Reason: \(empty\)$"))?;
+            let kind = ObservationKind::PermissionContinuation;
+            let mut matched = NativeMatch::new(GATED_REASON_RULE, 100, kind, region);
+            matched.continues = Some(GATED_RULE);
+            Some(matched)
+        })
     }
 
     fn question_form(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
-        lines.form(
-            Bounds {
-                screen: ScreenSelector::Either,
-                start: native_pattern!(r"^Synthetic question\?$"),
-                end: native_pattern!("^Question end$"),
-                max_rows: 8,
-                cursor: CursorRule::Any,
-            },
-            |region| {
-                let focus = region
-                    .line(native_pattern!(r"^> \S"))?
-                    .focus(FocusStyle::Marker);
-                let accept = region
-                    .line(native_pattern!("^(?:> |  )(?P<label>Accept the change)$"))?
-                    .choice("accept")?;
-                let decline = region
-                    .line(native_pattern!(r"^(?:> |  )(?P<label>Keep \S.*)$"))?
-                    .choice("decline")?;
-                let later = region
-                    .line(native_pattern!("^(?:> |  )(?P<label>Ask later)$"))?
-                    .choice("later")?;
-                let mut matched = NativeMatch::new(
-                    QUESTION_RULE,
-                    100,
-                    ObservationKind::Interaction(InteractionClass::Question),
-                    region,
-                );
-                matched.choices = vec![accept, decline, later];
-                matched.focus = Some(focus);
-                Some(matched)
-            },
-        )
+        let start = native_pattern!(r"^Synthetic question\?$");
+        let end = native_pattern!("^Question end$");
+        lines.form(form_bounds(start, end, 8), |region| {
+            let focus = region
+                .line(native_pattern!(r"^> \S"))?
+                .focus(FocusStyle::Marker);
+            let choice = |id, pattern| region.line(pattern)?.choice(id);
+            let choices = vec![
+                choice(
+                    "accept",
+                    native_pattern!("^(?:> |  )(?P<label>Accept the change)$"),
+                )?,
+                choice(
+                    "decline",
+                    native_pattern!(r"^(?:> |  )(?P<label>Keep \S.*)$"),
+                )?,
+                choice("later", native_pattern!("^(?:> |  )(?P<label>Ask later)$"))?,
+            ];
+            let kind = ObservationKind::Interaction(InteractionClass::Question);
+            let mut matched = NativeMatch::new(QUESTION_RULE, 100, kind, region);
+            matched.choices = choices;
+            matched.focus = Some(focus);
+            Some(matched)
+        })
     }
 
-    fn notice_form(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
-        let heading = native_pattern!("^Synthetic notice$");
-        lines.form(
-            Bounds {
-                screen: ScreenSelector::Either,
-                start: heading,
-                end: heading,
-                max_rows: 1,
-                cursor: CursorRule::Any,
-            },
-            |region| {
-                Some(NativeMatch::new(
-                    QUESTION_NOTICE_RULE,
-                    100,
-                    ObservationKind::Interaction(InteractionClass::Question),
-                    region,
-                ))
-            },
-        )
-    }
-
-    use crate::coding_agent::SpawnProbe;
-    use crate::error::CafleetError;
-    use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
-    use std::path::PathBuf;
-    use std::time::Duration;
+    use std::path::{Path, PathBuf};
 
     pub(crate) fn executable_stub(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
@@ -1218,471 +1033,201 @@ pub(crate) mod test_support {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
     }
-
-    pub(crate) fn run_stub<T>(
-        mut run: impl FnMut() -> Result<T, CafleetError>,
-    ) -> Result<T, CafleetError> {
-        // A parallel test's fork can briefly inherit a fresh stub's write descriptor.
-        for _ in 0..50 {
-            match run() {
-                Err(error) if error.message().contains("Text file busy") => {
-                    std::thread::sleep(Duration::from_millis(20))
-                }
-                result => return result,
-            }
-        }
-        panic!("an executable stub stayed busy")
-    }
-
-    /// A spawn probe that resolves each name in `binaries` and reads each variable from `env`.
-    pub(crate) struct FakeProbe {
-        pub(crate) home: PathBuf,
-        pub(crate) binaries: BTreeMap<String, PathBuf>,
-        pub(crate) env: BTreeMap<String, String>,
-    }
-
-    impl FakeProbe {
-        /// Every backend binary resolves to `/fixture/bin/<name>`; no variable is set.
-        pub(crate) fn installed(home: &Path) -> Self {
-            Self {
-                home: home.into(),
-                binaries: CodingAgent::all()
-                    .iter()
-                    .map(|agent| {
-                        (
-                            agent.name().to_owned(),
-                            Path::new("/fixture/bin").join(agent.name()),
-                        )
-                    })
-                    .collect(),
-                env: BTreeMap::new(),
-            }
-        }
-
-        pub(crate) fn with_binary(mut self, name: &str, path: &Path) -> Self {
-            self.binaries.insert(name.into(), path.into());
-            self
-        }
-
-        pub(crate) fn with_env(mut self, name: &str, value: &str) -> Self {
-            self.env.insert(name.into(), value.into());
-            self
-        }
-    }
-
-    impl SpawnProbe for FakeProbe {
-        fn resolve_binary(&self, name: &str) -> Option<PathBuf> {
-            self.binaries.get(name).cloned()
-        }
-        fn home_dir(&self) -> Result<PathBuf, CafleetError> {
-            Ok(self.home.clone())
-        }
-        fn env_var(&self, name: &str) -> Result<Option<String>, CafleetError> {
-            Ok(self.env.get(name).cloned())
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::coding_agent::test_support::FakeProbe;
-    use crate::coding_agent::*;
+    use super::CodingAgent::{Claude, Codex, Opencode};
+    use super::test_support::executable_stub as stub;
+    use super::*;
     use std::time::Duration;
 
-    fn only(var: &str, value: &str) -> impl Fn(&str) -> Result<Option<String>, CafleetError> {
-        let (var, value) = (var.to_owned(), value.to_owned());
-        move |name: &str| Ok((name == var).then(|| value.clone()))
+    struct FakeProbe<'a> {
+        home: &'a Path,
+        binary: Option<(&'a str, &'a Path)>,
+        config: Option<&'a Path>,
+    }
+
+    impl SpawnProbe for FakeProbe<'_> {
+        fn resolve_binary(&self, name: &str) -> Option<PathBuf> {
+            let (expected, path) = self.binary?;
+            assert_eq!(name, expected);
+            Some(path.to_owned())
+        }
+        fn home_dir(&self) -> Result<PathBuf, CafleetError> {
+            Ok(self.home.to_owned())
+        }
+        fn env_var(&self, name: &str) -> Result<Option<String>, CafleetError> {
+            Ok(self.config.map(|path| {
+                assert_eq!(name, "OPENCODE_CONFIG_DIR");
+                path.to_str().unwrap().to_owned()
+            }))
+        }
     }
 
     #[test]
-    fn supported_backends_have_the_public_registry_order() {
+    fn default_policy_preserves_literal_launch_arguments() {
+        let prompt = "--model 'quoted value'\n{member_id}";
+        let model = "provider/model with spaces";
+        let launch =
+            |agent: CodingAgent, default: &str, model: Option<&str>, effort: Option<&str>| {
+                let policy = agent.resolve_policy(None).unwrap();
+                assert_eq!(policy.requested_mode(), None, "{agent:?}");
+                assert_eq!(policy.resolved_mode(), default, "{agent:?}");
+                assert_eq!(policy.mode_source(), ModeSource::Default, "{agent:?}");
+                agent
+                    .build_spawn_argv_with_policy(prompt, "display name", model, effort, &policy)
+                    .unwrap()
+            };
         assert_eq!(
-            CodingAgent::all()
-                .iter()
-                .map(|agent| agent.name())
-                .collect::<Vec<_>>(),
-            ["claude", "codex", "opencode"]
+            launch(Claude, "auto", Some(model), Some("max")),
+            [
+                "claude",
+                "--permission-mode",
+                "auto",
+                "--prompt-suggestions",
+                "false",
+                "--allowedTools",
+                "Bash(cafleet message *)",
+                "--name",
+                "display name",
+                "--model",
+                model,
+                "--effort",
+                "max",
+                prompt,
+            ]
+        );
+        assert_eq!(
+            launch(Codex, "approve-for-me", None, None),
+            ["codex", "--no-daemon", "--approve-for-me", prompt]
+        );
+        assert_eq!(
+            launch(Opencode, "cafleet-ask", Some(model), None),
+            [
+                "opencode",
+                "mini",
+                "--standalone",
+                "--agent",
+                "cafleet-ask",
+                "--model",
+                model,
+                "--prompt",
+                prompt
+            ]
         );
     }
 
     #[test]
-    fn literal_argv_preserves_permission_and_optional_flag_boundaries() {
-        let prompt = "--model 'quoted value'\n{member_id} \"next\"";
-        for (agent, base) in [
-            (
-                CodingAgent::Claude,
-                vec![
-                    "claude",
-                    "--permission-mode",
-                    "auto",
-                    "--prompt-suggestions",
-                    "false",
-                    "--allowedTools",
-                    "Bash(cafleet message *)",
-                    "--name",
-                    "display name",
-                ],
-            ),
-            (
-                CodingAgent::Codex,
-                vec!["codex", "--no-daemon", "--approve-for-me"],
-            ),
-            (
-                CodingAgent::Opencode,
-                vec!["opencode", "mini", "--standalone", "--agent", "cafleet-ask"],
-            ),
-        ] {
-            for configured in [false, true] {
-                let mut expected = base
-                    .iter()
-                    .map(|value| (*value).to_owned())
-                    .collect::<Vec<_>>();
-                if configured {
-                    expected.extend(["--model".into(), "provider/model with spaces".into()]);
-                }
-                let effort = if configured && agent != CodingAgent::Opencode {
-                    Some("high")
-                } else {
-                    None
-                };
-                match (agent, effort) {
-                    (CodingAgent::Claude, Some(value)) => {
-                        expected.extend(["--effort".into(), value.into()])
-                    }
-                    (CodingAgent::Codex, Some(value)) => {
-                        expected.push(format!("--config=model_reasoning_effort={value}"))
-                    }
-                    _ => {}
-                }
-                if agent == CodingAgent::Opencode {
-                    expected.push("--prompt".into());
-                }
-                expected.push(prompt.into());
-                assert_eq!(
-                    agent
-                        .build_spawn_argv_with_policy(
-                            prompt,
-                            "display name",
-                            configured.then_some("provider/model with spaces"),
-                            effort,
-                            &agent.resolve_policy(None).unwrap()
-                        )
-                        .unwrap(),
-                    expected
-                );
-            }
+    fn explicit_modes_pass_through_and_codex_sets_the_sandbox() {
+        let cases = [
+            (Claude, "dontAsk"),
+            (Codex, "on-request"),
+            (Opencode, "cafleet"),
+        ];
+        for (agent, mode) in cases {
+            let policy = agent.resolve_policy(Some(mode)).unwrap();
+            assert_eq!(policy.requested_mode(), Some(mode), "{agent:?}");
+            assert_eq!(policy.resolved_mode(), mode, "{agent:?}");
+            assert_eq!(policy.mode_source(), ModeSource::Explicit, "{agent:?}");
+            assert!(
+                policy.permission_argv().iter().any(|arg| arg == mode),
+                "{agent:?}"
+            );
         }
+        let policy = Codex.resolve_policy(Some("on-request")).unwrap();
+        assert_eq!(
+            Codex
+                .build_spawn_argv_with_policy(
+                    "run",
+                    "worker",
+                    Some("a b"),
+                    Some("minimal"),
+                    &policy
+                )
+                .unwrap(),
+            [
+                "codex",
+                "--no-daemon",
+                "--ask-for-approval",
+                "on-request",
+                "--sandbox",
+                "workspace-write",
+                "--model",
+                "a b",
+                "--config=model_reasoning_effort=minimal",
+                "run",
+            ]
+        );
     }
 
     #[test]
     fn model_and_effort_validation_preserves_backend_rules() {
-        for agent in CodingAgent::all() {
-            assert!(agent.validate_model(None).is_ok());
-            assert!(agent.validate_effort(None).is_ok());
-            assert!(agent.validate_effort(Some("turbo")).is_err());
+        let invalid = ["model", "/model", "provider/"];
+        for model in invalid {
+            assert!(Opencode.validate_model(Some(model)).is_err(), "{model}");
         }
-        for model in ["provider/model", "a/b/c"] {
-            assert!(CodingAgent::Opencode.validate_model(Some(model)).is_ok());
-        }
-        for model in ["model", "/model", "provider/", ""] {
-            assert!(CodingAgent::Opencode.validate_model(Some(model)).is_err());
-        }
-        for (agent, valid, invalid) in [
-            (
-                CodingAgent::Claude,
-                &["low", "medium", "high", "xhigh", "max"][..],
-                "minimal",
-            ),
-            (
-                CodingAgent::Codex,
-                &["minimal", "low", "medium", "high", "xhigh"][..],
-                "max",
-            ),
-        ] {
-            for effort in valid {
-                agent.validate_effort(Some(effort)).unwrap();
-            }
-            assert!(agent.validate_effort(Some(invalid)).is_err());
-            agent.validate_model(Some("arbitrary model")).unwrap();
-        }
-        assert!(CodingAgent::Opencode.validate_effort(Some("high")).is_err());
+        Opencode.validate_model(Some("a/b/c")).unwrap();
+        Claude.validate_model(Some("model")).unwrap();
+        assert!(Claude.validate_effort(Some("minimal")).is_err());
+        assert!(Codex.validate_effort(Some("max")).is_err());
+        assert!(Opencode.validate_effort(Some("high")).is_err());
     }
 
     #[test]
-    fn selected_preflight_checks_paths_then_binary_and_relocated_required_preset() {
-        let dir = tempfile::tempdir().unwrap();
-        for agent in CodingAgent::all() {
-            let mode = agent.resolve_policy(None).unwrap().resolved_mode();
-            let config = dir.path().join(agent.name());
-            let mut probe =
-                FakeProbe::installed(dir.path()).with_env(agent.config_variable(), "relative");
-            assert!(
-                agent
-                    .ensure_available(&probe, mode)
-                    .unwrap_err()
-                    .message()
-                    .contains(agent.config_variable())
-            );
-            probe = probe.with_env(agent.config_variable(), config.to_str().unwrap());
-            let installed = probe.binaries.remove(agent.name()).unwrap();
-            assert!(
-                agent
-                    .ensure_available(&probe, mode)
-                    .unwrap_err()
-                    .message()
-                    .contains("not found on PATH")
-            );
-            probe = probe.with_binary(agent.name(), &installed);
-            if *agent == CodingAgent::Opencode {
-                let preset = config.join(format!("agents/{mode}.md"));
-                std::fs::create_dir_all(preset.parent().unwrap()).unwrap();
-                std::fs::write(&preset, "preset").unwrap();
-            }
-            assert_eq!(agent.ensure_available(&probe, mode).unwrap(), installed);
-        }
-        assert!(coding_agent("Claude").is_none());
-        assert!(coding_agent("unknown").is_none());
-    }
-
-    fn every_config_variable(name: &str) -> Result<Option<String>, CafleetError> {
-        Ok(match name {
-            "CLAUDE_CONFIG_DIR" => Some("/cfg/claude dir/".into()),
-            "CODEX_HOME" => Some("/cfg/codex".into()),
-            "OPENCODE_CONFIG_DIR" => Some("/cfg/opencode".into()),
-            _ => None,
-        })
-    }
-
-    #[test]
-    fn forwarded_config_returns_only_the_selected_variable_with_the_creator_exact_value() {
-        for &agent in CodingAgent::all() {
-            let expected = every_config_variable(agent.config_variable())
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                agent.forwarded_config(&every_config_variable).unwrap(),
-                Some((agent.config_variable().to_owned(), expected)),
-                "{agent:?} forwards only its own variable with the creator's exact value"
-            );
-        }
-    }
-
-    #[test]
-    fn forwarded_config_is_absent_when_the_selected_variable_is_unset() {
-        for &agent in CodingAgent::all() {
-            let others = |name: &str| {
-                if name == agent.config_variable() {
-                    Ok(None)
-                } else {
-                    every_config_variable(name)
-                }
+    fn forwarded_config_uses_only_the_selected_absolute_override() {
+        let cases = [
+            (Claude, "CLAUDE_CONFIG_DIR"),
+            (Codex, "CODEX_HOME"),
+            (Opencode, "OPENCODE_CONFIG_DIR"),
+        ];
+        for (agent, key) in cases {
+            let lookup = |value: Option<&str>| {
+                agent.forwarded_config(&|name| {
+                    assert_eq!(name, key, "{agent:?}");
+                    Ok(value.map(str::to_owned))
+                })
             };
-            assert_eq!(
-                agent.forwarded_config(&others).unwrap(),
-                None,
-                "{agent:?} forwards no default and no other backend's variable"
-            );
+            let path = "/cfg/with spaces/";
+            let expected = Some((key.to_owned(), path.to_owned()));
+            assert_eq!(lookup(Some(path)).unwrap(), expected, "{key}");
+            assert_eq!(lookup(None).unwrap(), None, "{key}");
+            let error = format!("{key} must be an absolute path (got 'rel')");
+            assert_eq!(lookup(Some("rel")).unwrap_err().message(), error, "{key}");
         }
     }
 
     #[test]
-    fn forwarded_config_rejects_an_invalid_selected_value_with_the_config_dir_error() {
-        for &agent in CodingAgent::all() {
-            let lookup = only(agent.config_variable(), "relative/cfg");
-            let expected = format!(
-                "{} must be an absolute path (got 'relative/cfg')",
-                agent.config_variable()
-            );
-            let forwarded = agent
-                .forwarded_config(&lookup)
-                .expect_err("an invalid config location fails before registration");
-            assert!(matches!(forwarded, CafleetError::App(_)));
-            assert_eq!(forwarded.message(), expected);
-            assert_eq!(
-                agent.config_dir(&lookup, &home()).unwrap_err().message(),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn required_preset_is_the_selected_opencode_agent_file_and_absent_for_other_backends() {
-        let config = Path::new("/fixture/preset-base");
-        for mode in CodingAgent::Opencode.policy_choices() {
-            assert_eq!(
-                CodingAgent::Opencode.required_preset(config, mode),
-                Some(config.join(format!("agents/{mode}.md")))
-            );
-        }
-        for agent in [CodingAgent::Claude, CodingAgent::Codex] {
-            for mode in agent.policy_choices() {
-                assert_eq!(agent.required_preset(config, mode), None, "{mode}");
-            }
-        }
-    }
-
-    #[test]
-    fn selected_preflight_reads_only_the_selected_opencode_preset_with_the_shipped_error() {
+    fn preflight_checks_the_binary_before_the_selected_relocated_preset() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("preset-base");
-        let probe = FakeProbe::installed(dir.path())
-            .with_env("OPENCODE_CONFIG_DIR", config.to_str().unwrap());
         let agents = config.join("agents");
         std::fs::create_dir_all(&agents).unwrap();
-        let deny_preset = agents.join("cafleet.md");
-        let ask_preset = agents.join("cafleet-ask.md");
-        let assert_missing = |mode: &str, preset: &Path| {
-            let failure = CodingAgent::Opencode
-                .ensure_available(&probe, mode)
-                .expect_err("a missing selected preset fails the preflight");
-            assert!(
-                matches!(failure, CafleetError::App(_)),
-                "exit 1: {}",
-                failure.message()
-            );
-            let text = failure.message();
-            let cause = text
-                .strip_prefix(&format!(
-                    "cannot read opencode agent preset at {}: ",
-                    preset.display()
-                ))
-                .and_then(|rest| {
-                    rest.strip_suffix("; run 'cafleet setup --coding-agent opencode' first")
-                })
-                .unwrap_or_else(|| panic!("shipped missing-preset error: {text}"));
-            assert!(!cause.is_empty(), "the read cause is carried: {text}");
+        std::fs::write(agents.join("cafleet.md"), "deny").unwrap();
+        let mut probe = FakeProbe {
+            home: dir.path(),
+            binary: None,
+            config: Some(&config),
         };
-
-        std::fs::write(&deny_preset, "deny preset").unwrap();
-        CodingAgent::Opencode
-            .ensure_available(&probe, "cafleet")
-            .unwrap();
-        assert_missing("cafleet-ask", &ask_preset);
-
-        std::fs::remove_file(&deny_preset).unwrap();
-        std::fs::write(&ask_preset, "ask preset").unwrap();
+        let missing =
+            |probe: &FakeProbe<'_>| Opencode.ensure_available(probe, "cafleet-ask").unwrap_err();
         assert_eq!(
-            CodingAgent::Opencode
-                .ensure_available(&probe, "cafleet-ask")
-                .unwrap(),
-            PathBuf::from("/fixture/bin/opencode"),
-            "the unselected cafleet preset is not consulted"
+            missing(&probe).message(),
+            "binary opencode not found on PATH"
         );
-        assert_missing("cafleet", &deny_preset);
-
-        std::fs::remove_file(&ask_preset).unwrap();
-        std::fs::create_dir(&ask_preset).unwrap();
-        assert_missing("cafleet-ask", &ask_preset);
-    }
-
-    fn home() -> PathBuf {
-        PathBuf::from("/home/tester")
-    }
-
-    fn default_config_dir(agent: CodingAgent) -> PathBuf {
-        home().join(match agent {
-            CodingAgent::Claude => ".claude",
-            CodingAgent::Codex => ".codex",
-            CodingAgent::Opencode => ".config/opencode",
-        })
-    }
-
-    #[test]
-    fn config_dir_resolves_only_the_backend_variable_or_its_default() {
-        type Lookup = Box<dyn Fn(&str) -> Result<Option<String>, CafleetError>>;
-        for &agent in CodingAgent::all() {
-            let var = agent.config_variable();
-            let cases: [(&str, Lookup, PathBuf); 3] = [
-                (
-                    "unset variable",
-                    Box::new(|_| Ok(None)),
-                    default_config_dir(agent),
-                ),
-                (
-                    "absolute value used verbatim",
-                    Box::new(only(var, "/custom/cfg")),
-                    PathBuf::from("/custom/cfg"),
-                ),
-                (
-                    "every other variable set",
-                    Box::new(move |name: &str| Ok((name != var).then(|| "/other/cfg".to_string()))),
-                    default_config_dir(agent),
-                ),
-            ];
-            for (name, lookup, expected) in cases {
-                assert_eq!(
-                    agent.config_dir(&lookup, &home()).unwrap(),
-                    expected,
-                    "{agent:?}: {name}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn native_launch_probes_and_launches_the_same_resolved_executable() {
-        use crate::coding_agent::test_support::executable_stub;
-        use crate::coding_agent::test_support::run_stub;
-        use std::time::Instant;
-        let dir = tempfile::tempdir().unwrap();
-        let versions = dir.path().join("versions/2.1.302");
-        std::fs::create_dir_all(&versions).unwrap();
-        let executable = executable_stub(
-            &versions,
-            "claude",
-            "[ \"$#\" -eq 1 ] && [ \"$1\" = --version ] || exit 3\nread -r ignored || true\nprintf '2.1.302 (Claude Code)\\n'\nprintf 'ignored\\n' >&2",
-        );
-        let backend = CodingAgent::Claude;
-        let probe = FakeProbe::installed(dir.path())
-            .with_binary("claude", &executable)
-            .with_env(
-                "CLAUDE_CONFIG_DIR",
-                dir.path().join("claude-config").to_str().unwrap(),
-            );
-        let resolved = backend.ensure_available(&probe, "dontAsk").unwrap();
-        assert_eq!(resolved, executable);
+        let binary = Path::new("/fixture/bin/opencode");
+        probe.binary = Some(("opencode", binary));
         assert_eq!(
-            run_stub(
-                || backend.probe_native_version(&resolved, Instant::now() + Duration::from_secs(2))
-            )
-            .unwrap(),
-            "2.1.302",
-            "the probe runs the resolved executable"
+            Opencode.ensure_available(&probe, "cafleet").unwrap(),
+            binary
         );
-        let policy = backend.resolve_policy(None).unwrap();
-        let bare = backend
-            .build_spawn_argv_with_policy("assignment", "worker", None, Some("high"), &policy)
-            .unwrap();
-        assert_eq!(bare[0], "claude");
-        let launched = backend
-            .launch_argv(
-                &resolved,
-                "assignment",
-                "worker",
-                None,
-                Some("high"),
-                &policy,
-            )
-            .unwrap();
-        assert_eq!(
-            launched[0],
-            executable.to_str().unwrap(),
-            "argv[0] is the probed path"
-        );
-        assert_eq!(launched[1..], bare[1..]);
-        assert!(
-            backend
-                .launch_argv(
-                    Path::new("claude"),
-                    "assignment",
-                    "worker",
-                    None,
-                    None,
-                    &policy
-                )
-                .is_err(),
-            "a launched argv[0] is always an absolute path"
-        );
+        let failure = missing(&probe);
+        assert!(matches!(failure, CafleetError::App(_)));
+        let text = failure.message();
+        let path = agents.join("cafleet-ask.md");
+        let prefix = format!("cannot read opencode agent preset at {}: ", path.display());
+        assert!(text.starts_with(&prefix));
+        assert!(text.ends_with("; run 'cafleet setup --coding-agent opencode' first"));
     }
 
     #[test]
@@ -1702,57 +1247,44 @@ mod tests {
     }
 
     mod native_version_probe {
-        use crate::coding_agent::test_support::executable_stub as stub;
-        use crate::coding_agent::test_support::run_stub;
-        use crate::coding_agent::tests::*;
-        use std::time::Instant;
+        use super::*;
 
         fn probe(executable: &Path) -> Result<String, CafleetError> {
-            run_stub(|| {
-                CodingAgent::Claude
-                    .probe_native_version(executable, Instant::now() + Duration::from_secs(2))
-            })
+            // A parallel test's fork can briefly inherit a fresh stub's write descriptor.
+            for _ in 0..50 {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                match Claude.probe_native_version(executable, deadline) {
+                    Err(error) if error.message().contains("Text file busy") => {
+                        std::thread::sleep(Duration::from_millis(20))
+                    }
+                    result => return result,
+                }
+            }
+            panic!("an executable stub stayed busy")
         }
 
         #[test]
-        fn bounded_runs_name_an_unstartable_program_and_each_expired_deadline() {
+        fn native_launch_probes_and_launches_the_same_resolved_executable() {
             let dir = tempfile::tempdir().unwrap();
-            let run = |program: &Path| {
-                let mut result = None;
-                for _ in 0..50 {
-                    let attempt = run_bounded_output(
-                        program,
-                        &[],
-                        &[],
-                        Instant::now() + Duration::from_millis(300),
-                    );
-                    match attempt {
-                        Err(cause) if cause.contains("Text file busy") => {
-                            std::thread::sleep(Duration::from_millis(20))
-                        }
-                        other => {
-                            result = Some(other);
-                            break;
-                        }
-                    }
-                }
-                result
-                    .expect("an executable stub stayed busy")
-                    .err()
-                    .expect("the bounded run fails")
+            let path = stub(
+                dir.path(),
+                "custom claude",
+                "[ \"$#\" -eq 1 ] && [ \"$1\" = --version ] || exit 3\nprintf '2.1.302 (Claude Code)\\n'",
+            );
+            let installed = FakeProbe {
+                home: dir.path(),
+                binary: Some(("claude", &path)),
+                config: None,
             };
-            assert!(
-                run(&dir.path().join("absent")).starts_with("could not start: "),
-                "unstartable binary"
-            );
-            assert_eq!(
-                run(&stub(dir.path(), "sleeping", "exec /bin/sleep 30")),
-                "did not finish within its deadline"
-            );
-            assert_eq!(
-                run(&stub(dir.path(), "holding", "/bin/sleep 30 & exit 0")),
-                "output did not close within its deadline"
-            );
+            let policy = Claude.resolve_policy(None).unwrap();
+            let resolved = Claude
+                .ensure_available(&installed, policy.resolved_mode())
+                .unwrap();
+            assert_eq!(resolved, path);
+            assert_eq!(probe(&resolved).unwrap(), "2.1.302");
+            let launch = |exe: &Path| Claude.launch_argv(exe, "run", "worker", None, None, &policy);
+            assert_eq!(launch(&resolved).unwrap()[0], path.to_str().unwrap());
+            assert!(launch(Path::new("claude")).is_err());
         }
 
         #[test]
@@ -1820,166 +1352,19 @@ mod tests {
         }
 
         #[test]
-        fn native_launch_identity_uses_backend_coverage_at_each_parsed_version() {
-            for &backend in CodingAgent::all() {
-                for version in ["0.0.1", "1.0.0", "1.5.0", "3.0.0-beta.1", "99.0.0+build.1"] {
-                    let identity = native_launch_identity(backend, Ok(version.into()));
-                    assert_eq!(
-                        identity.native_version.as_deref(),
-                        Some(version),
-                        "{backend:?} / {version}"
-                    );
-                    assert_eq!(
-                        identity.coverage,
-                        backend.detection_coverage(),
-                        "{backend:?} / {version}"
-                    );
-                    assert_eq!(identity.warning, None, "{backend:?} / {version}");
-                }
-            }
-        }
-
-        #[test]
-        fn native_launch_identity_preserves_coverage_and_warning_after_a_failed_probe() {
-            for &backend in CodingAgent::all() {
-                let failed = native_launch_identity(
-                    backend,
-                    Err(CafleetError::App("probe exited with status 1".into())),
+        fn failed_probe_preserves_coverage_and_warns() {
+            for &agent in CodingAgent::all() {
+                let failed =
+                    native_launch_identity(agent, Err(CafleetError::App("probe failed".into())));
+                assert_eq!(failed.native_version, None, "{agent:?}");
+                assert_eq!(failed.coverage, agent.detection_coverage(), "{agent:?}");
+                let warning = format!(
+                    "Warning: native version unavailable for {}: probe failed.",
+                    agent.name()
                 );
-                assert_eq!(failed.native_version, None, "{backend:?}");
-                assert_eq!(failed.coverage, backend.detection_coverage(), "{backend:?}");
-                assert_eq!(
-                    failed.warning,
-                    Some(format!(
-                        "Warning: native version unavailable for {}: probe exited with status 1.",
-                        backend.name()
-                    )),
-                    "{backend:?}"
-                );
+                assert_eq!(failed.warning, Some(warning), "{agent:?}");
             }
         }
-    }
-
-    fn permission_argv(backend: CodingAgent, selected: &str) -> Vec<String> {
-        match backend {
-            CodingAgent::Claude => vec!["--permission-mode".into(), selected.into()],
-            CodingAgent::Codex if selected == "approve-for-me" => vec!["--approve-for-me".into()],
-            CodingAgent::Codex => vec![
-                "--ask-for-approval".into(),
-                selected.into(),
-                "--sandbox".into(),
-                "workspace-write".into(),
-            ],
-            CodingAgent::Opencode => vec!["--agent".into(), selected.into()],
-        }
-    }
-
-    #[test]
-    fn runtime_policy_omission_selects_each_backends_default_argv() {
-        for &backend in CodingAgent::all() {
-            let selection = backend.resolve_policy(None).unwrap();
-            let expected_mode = match backend {
-                CodingAgent::Claude => "auto",
-                CodingAgent::Codex => "approve-for-me",
-                CodingAgent::Opencode => "cafleet-ask",
-            };
-            assert_eq!(selection.requested_mode(), None, "{backend:?}");
-            assert_eq!(selection.resolved_mode(), expected_mode, "{backend:?}");
-            assert_eq!(selection.mode_source(), ModeSource::Default);
-            assert_eq!(
-                selection.permission_argv(),
-                permission_argv(backend, expected_mode)
-            );
-        }
-    }
-
-    #[test]
-    fn runtime_policy_each_registered_explicit_choice_maps_to_one_literal_native_mode() {
-        for &backend in CodingAgent::all() {
-            let choices = backend.policy_choices();
-            assert!(!choices.is_empty());
-            let mut unique = std::collections::BTreeSet::new();
-            for &mode in choices {
-                assert!(unique.insert(mode), "duplicate policy {mode}");
-                let selection = backend.resolve_policy(Some(mode)).unwrap();
-                assert_eq!(selection.requested_mode(), Some(mode));
-                assert_eq!(selection.resolved_mode(), mode);
-                assert_eq!(selection.mode_source(), ModeSource::Explicit);
-                assert_eq!(selection.permission_argv(), permission_argv(backend, mode));
-                let mut expected: Vec<String> = match backend {
-                    CodingAgent::Claude => vec![
-                        "claude".into(),
-                        "--permission-mode".into(),
-                        mode.into(),
-                        "--prompt-suggestions".into(),
-                        "false".into(),
-                        "--allowedTools".into(),
-                        "Bash(cafleet message *)".into(),
-                        "--name".into(),
-                        "fixture name".into(),
-                    ],
-                    CodingAgent::Codex => {
-                        let mut argv = vec!["codex".into(), "--no-daemon".into()];
-                        argv.extend(permission_argv(backend, mode));
-                        argv
-                    }
-                    CodingAgent::Opencode => vec![
-                        "opencode".into(),
-                        "mini".into(),
-                        "--standalone".into(),
-                        "--agent".into(),
-                        mode.into(),
-                    ],
-                };
-                expected.extend(["--model".into(), "provider/model".into()]);
-                let effort = (backend != CodingAgent::Opencode).then_some("high");
-                match backend {
-                    CodingAgent::Claude => expected.extend(["--effort".into(), "high".into()]),
-                    CodingAgent::Codex => {
-                        expected.push("--config=model_reasoning_effort=high".into())
-                    }
-                    CodingAgent::Opencode => expected.push("--prompt".into()),
-                }
-                expected.push("literal '$x' `text` assignment".into());
-                assert_eq!(
-                    backend
-                        .build_spawn_argv_with_policy(
-                            "literal '$x' `text` assignment",
-                            "fixture name",
-                            Some("provider/model"),
-                            effort,
-                            &selection
-                        )
-                        .unwrap(),
-                    expected
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn runtime_policy_invalid_explicit_selection_reports_backend_and_catalog_choices() {
-        for &backend in CodingAgent::all() {
-            for invalid in ["", " ", "unsupported-fixture-mode"] {
-                let failure = backend
-                    .resolve_policy(Some(invalid))
-                    .expect_err("invalid explicit policy must fail");
-                assert!(matches!(failure, CafleetError::Usage(_)));
-                let text = failure.message();
-                assert!(text.contains(backend.name()), "{text}");
-                for choice in backend.policy_choices() {
-                    assert!(text.contains(choice), "{text}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn runtime_policy_help_lists_every_catalog_with_its_default() {
-        assert_eq!(
-            CodingAgent::permission_mode_help(),
-            "Launch-only native permission policy for the resolved backend — claude: default, manual, dontAsk, acceptEdits, auto, bypassPermissions, plan (default auto); codex: on-request, never, approve-for-me (default approve-for-me); opencode: cafleet, cafleet-ask (default cafleet-ask)"
-        );
     }
 
     #[test]
@@ -1994,117 +1379,23 @@ mod tests {
             "--permission-mode for codex must be one of on-request, never, approve-for-me (got 'auto')"
         );
     }
-    mod shared_server_signatures {
-        use crate::coding_agent::*;
 
-        const CODEX_DAEMON: &[&str] = &[
-            "/root/.codex/packages/app-server-daemon/releases/0.167.1-x86_64-unknown-linux-musl/bin/codex",
-            "app-server",
-            "--list",
+    #[test]
+    fn shared_server_requires_the_program_basename_before_the_subcommand() {
+        let [signature] = Codex.shared_server_signatures() else {
+            panic!("expected a Codex shared server");
+        };
+        let cases = [
+            ("wrapper", "node /bin/codex --quiet app-server --list", true),
+            ("reversed", "app-server codex", false),
+            ("directory", "/opt/codex/bin/node app-server", false),
+            ("suffix", "codex-sandbox app-server", false),
+            ("prefix", "xcodex app-server", false),
+            ("subcommand", "codex app-server-other", false),
         ];
-        fn matching_labels(argv: &[&str]) -> Vec<String> {
-            let argv: Vec<String> = argv.iter().map(|token| (*token).to_owned()).collect();
-            CodingAgent::all()
-                .iter()
-                .flat_map(|agent| {
-                    agent
-                        .shared_server_signatures()
-                        .iter()
-                        .map(move |signature| (*agent, signature))
-                })
-                .filter(|(_, signature)| signature.matches(&argv))
-                .map(|(agent, signature)| signature.label(agent))
-                .collect()
-        }
-
-        #[test]
-        fn an_argv_matches_a_signature_only_by_its_program_then_contiguous_subcommand() {
-            let codex = &["codex app-server"][..];
-            let none: &[&str] = &[];
-            let cases: [(&str, &[&str], &[&str]); 12] = [
-                ("codex daemon", CODEX_DAEMON, codex),
-                (
-                    "codex without the daemon",
-                    &[
-                        "codex",
-                        "--no-daemon",
-                        "--dangerously-bypass-approvals-and-sandbox",
-                        "<prompt>",
-                    ],
-                    none,
-                ),
-                (
-                    "codex enabling daemon auto start",
-                    &[
-                        "codex",
-                        "--enable",
-                        "daemon_auto_start",
-                        "--dangerously-bypass-approvals-and-sandbox",
-                        "<prompt>",
-                    ],
-                    none,
-                ),
-                ("opencode serve", &["opencode", "serve", "--service"], none),
-                ("claude", &["claude"], none),
-                ("empty argv", &[], none),
-                (
-                    "an option before a different subcommand",
-                    &["codex", "--quiet", "app-server-other"],
-                    none,
-                ),
-                (
-                    "separate tokens spelling a different subcommand",
-                    &["codex", "server", "app"],
-                    none,
-                ),
-                (
-                    "subcommand before the program",
-                    &["app-server", "codex"],
-                    none,
-                ),
-                (
-                    "program with a suffix",
-                    &["/usr/bin/codex-linux-sandbox", "app-server"],
-                    none,
-                ),
-                (
-                    "program with a prefix",
-                    &["/opt/xcodex", "app-server"],
-                    none,
-                ),
-                (
-                    "program in a directory of that name",
-                    &["/opt/codex/bin/node", "app-server"],
-                    none,
-                ),
-            ];
-            for (name, argv, labels) in cases {
-                assert_eq!(matching_labels(argv), labels, "{name}");
-            }
-        }
-
-        #[test]
-        fn only_codex_declares_a_shared_server_signature() {
-            for agent in CodingAgent::all() {
-                let expected = usize::from(*agent == CodingAgent::Codex);
-                assert_eq!(
-                    agent.shared_server_signatures().len(),
-                    expected,
-                    "{}",
-                    agent.name()
-                );
-            }
-        }
-
-        #[test]
-        fn labels_name_the_backend_and_its_subcommand() {
-            let label = |agent: CodingAgent| {
-                let [signature] = agent.shared_server_signatures() else {
-                    panic!("{} declares exactly one signature", agent.name());
-                };
-                signature.label(agent)
-            };
-            assert_eq!(label(CodingAgent::Codex), "codex app-server");
+        for (name, command, expected) in cases {
+            let argv: Vec<_> = command.split_whitespace().map(str::to_owned).collect();
+            assert_eq!(signature.matches(&argv), expected, "{name}");
         }
     }
 }

@@ -1,7 +1,7 @@
 # Reduce the Rust suite to essential behavior checks
 
 **Status**: In Progress
-**Progress**: 2/10 tasks complete
+**Progress**: 7/10 tasks complete
 **Last Updated**: 2026-12-20
 
 ## Overview
@@ -139,11 +139,11 @@ Keep full §9.3 extraction and comparison for every `unsubmitted_literal` at `co
 
 Before each cut run affected tests via `mise //:test <filter>`, confirm the intended tests ran, then repeat after replacement. Track formatted lines and surviving checks per batch. Preserve cross-area consumers until their replacements pass.
 
-- [ ] Establish the two baseline replacements and shared runner, live child, capture, clock and pressure interfaces. Measure the shared fixture cost. <!-- completed: -->
-- [ ] Consolidate conformance and backend checks, then reduce standalone terminal and transport tests. Verify the full corpus, vectors, answer plans and transport authority. <!-- completed: -->
-- [ ] Rebuild observation, submission, permission, queue, preview, control and client checks. Verify direct resend and offline replay independently. <!-- completed: -->
-- [ ] Reduce lifecycle, recovery, writer, broker runtime and storage tests after securing CLI registration and WAL observations. Verify committed rows, event order, rollback and actual OS effects. <!-- completed: -->
-- [ ] Consolidate CLI children, setup, output, asset and multiplexer tests. Exercise command boundaries, real lock death, placement and cleanup. <!-- completed: -->
+- [x] Establish the two baseline replacements and shared runner, live child, capture, clock and pressure interfaces. Measure the shared fixture cost. <!-- completed: 2026-12-20T16:56 -->
+- [x] Consolidate conformance and backend checks, then reduce standalone terminal and transport tests. Verify the full corpus, vectors, answer plans and transport authority. <!-- completed: 2026-12-20T16:56 -->
+- [x] Rebuild observation, submission, permission, queue, preview, control and client checks. Verify direct resend and offline replay independently. <!-- completed: 2026-12-20T16:56 -->
+- [x] Reduce lifecycle, recovery, writer, broker runtime and storage tests after securing CLI registration and WAL observations. Verify committed rows, event order, rollback and actual OS effects. <!-- completed: 2026-12-20T16:56 -->
+- [x] Consolidate CLI children, setup, output, asset and multiplexer tests. Exercise command boundaries, real lock death, placement and cleanup. <!-- completed: 2026-12-20T16:56 -->
 
 ### Step 3: Verify the final suite
 

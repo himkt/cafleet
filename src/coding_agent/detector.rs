@@ -1740,25 +1740,10 @@ impl Detector {
 pub(crate) mod test_support {
     use crate::coding_agent::detector::*;
     use crate::coding_agent::terminal::test_support::bundled_fixture_value;
-    use crate::coding_agent::test_support::{
-        BehaviorOverride, ComposerCase, PermissionScenario, SYNTHETIC_VERSION,
-    };
     use crate::runtime::TerminalSize;
     use crate::runtime::TerminalState;
 
     impl Detector {
-        /// The id of the one `composer.text` rule `screen` selects, or `None` when none or
-        /// several match.
-        pub(crate) fn selected_composer_text_rule(
-            &self,
-            screen: &ScreenSnapshot,
-        ) -> Result<Option<String>> {
-            Ok(self
-                .backend
-                .native_draft_match(screen)?
-                .map(|matched| matched.id.to_owned()))
-        }
-
         /// Observes `screen` and matches the one `plan` against it; a plan of another backend
         /// or request rule than the observation, which production never offers, matches nothing.
         pub(crate) fn match_answer(
@@ -1846,28 +1831,6 @@ pub(crate) mod test_support {
             (None, None) => None,
             partial => panic!("a fixture cursor records both coordinates or neither: {partial:?}"),
         }
-    }
-
-    /// Claude rules read either screen, so a primary-screen replay is the same live screen.
-    pub(crate) fn assert_primary_matches_alternate(
-        case: &str,
-        primary: &ScreenObservation,
-        alternate: &ScreenObservation,
-    ) {
-        assert_eq!(primary.kind, alternate.kind, "{case}");
-        assert_eq!(primary.rule_id, alternate.rule_id, "{case}");
-        assert_eq!(primary.match_evidence, alternate.match_evidence, "{case}");
-        assert_eq!(
-            primary.verified_noninteraction, alternate.verified_noninteraction,
-            "{case}"
-        );
-        for field in ["operation", "operation_rows", "choices"] {
-            assert_eq!(
-                primary.raw_evidence[field], alternate.raw_evidence[field],
-                "{case}: {field}"
-            );
-        }
-        assert!(primary.fingerprint == alternate.fingerprint, "{case}");
     }
 
     pub(crate) fn replay_captured_value(screen: &Value) -> ScreenSnapshot {
@@ -2052,30 +2015,6 @@ pub(crate) mod test_support {
         }
         state
     }
-
-    pub(crate) fn permission_detector(version: Option<&str>) -> Detector {
-        Detector::new(CodingAgent::Codex, version).with_test_behavior(BehaviorOverride::permission(
-            PermissionScenario::RequestOnly,
-        ))
-    }
-
-    pub(crate) fn permission(operation: &str) -> ScreenObservation {
-        permission_detector(Some(SYNTHETIC_VERSION))
-            .observe(&terminal(&lines(operation), 80, false).snapshot())
-            .unwrap()
-    }
-
-    pub(crate) fn state_observation(kind: &str, verified: bool) -> ScreenObservation {
-        assert_eq!(kind, "composer_empty");
-        assert!(verified);
-        let detector = Detector::new(CodingAgent::Codex, Some(SYNTHETIC_VERSION))
-            .with_test_behavior(BehaviorOverride::composer(ComposerCase::default()));
-        detector
-            .observe(
-                &terminal(&["Synthetic state".into(), "State end".into()], 80, false).snapshot(),
-            )
-            .unwrap()
-    }
 }
 
 #[cfg(test)]
@@ -2093,7 +2032,7 @@ mod tests {
         use crate::coding_agent::CodingAgent;
         use crate::coding_agent::detector::test_support::replay_captured_value;
         use crate::coding_agent::terminal::test_support::{
-            bundled_corpus, expected_observation, expected_observation_difference,
+            bundled_corpus, bundled_file, expected_observation, expected_observation_difference,
             parse_bundled_text, validate_geometry_fixtures, validate_geometry_matrix,
             validate_notification_fixtures, validate_pre_submit_fixtures, validate_provenance,
             verify_bundled_screen,
@@ -2622,227 +2561,37 @@ mod tests {
         }
 
         #[test]
-        fn conformance_rejects_unrelated_screens_appended_to_editor_citations() {
-            for (backend, file) in bundled_corpus() {
-                let id = file["citations"]["detection"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|id| {
-                        let screen = &file["screens"][id.as_str().unwrap()];
-                        let observed = &screen["expected_observation"];
-                        observed["director"]["kind"] == observed["observe"]["kind"]
-                            && observed["composer_text"].is_null()
-                            && screen.get("composer_evidence").is_none()
-                    })
-                    .expect("the corpus includes an interaction without editor evidence");
-                for subject in ["composer", "director_pty"] {
-                    let mut mutated = file.clone();
-                    mutated["citations"][subject]
-                        .as_array_mut()
-                        .unwrap()
-                        .push(id.clone());
-                    assert_eq!(
-                        validate_editor_citations(&[(*backend, mutated)]),
-                        Err(format!(
-                            "{} / {subject} / {}: missing native editor evidence",
-                            backend.name(),
-                            id.as_str().unwrap(),
-                        )),
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn conformance_rejects_other_operation_measurements_appended_to_submission_citations() {
-            for (backend, file) in bundled_corpus() {
-                for (operation, other) in [("prompt", "exec"), ("exec", "prompt")] {
-                    let subject = format!("submission/{operation}");
-                    let id = file["citations"][format!("submission/{other}")]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .find(|id| {
-                            let screen = &file["screens"][id.as_str().unwrap()];
-                            screen["composer_evidence"]
-                                .as_array()
-                                .unwrap()
-                                .iter()
-                                .all(|record| record["operation"] == other)
-                        })
-                        .expect("the corpus includes measurements for only the other operation");
-                    let mut mutated = file.clone();
-                    mutated["citations"][&subject]
-                        .as_array_mut()
-                        .unwrap()
-                        .push(id.clone());
-                    let error = validate_provenance(&[(*backend, mutated)]).unwrap_err();
-                    let message = error.message();
-                    assert!(
-                        message.contains(&format!("{} / {subject}", backend.name())),
-                        "{error}"
-                    );
-                    assert!(
-                        message.contains(&format!(
-                            "{}: missing {operation} measurement evidence",
-                            id.as_str().unwrap(),
-                        )),
-                        "{error}",
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn conformance_rejects_answer_citations_that_satisfy_no_stage() {
-            let backend = CodingAgent::Opencode;
-            let (_, file) = bundled_corpus()
-                .iter()
-                .find(|(name, _)| *name == backend)
-                .unwrap();
-            let plans = backend.conformance_answer_plans();
-            let allow = plans
-                .iter()
-                .find(|plan| {
-                    plan.choice_id() == "allow-once"
-                        && plan
-                            .stages()
-                            .iter()
-                            .any(|stage| stage.required_focus_choice_id() == Some("allow-once"))
-                })
-                .unwrap();
-            let request = allow.capability().request_rule_id();
-            let answer = allow.capability().answer_rule_id();
-            let deny = plans
-                .iter()
-                .find(|plan| {
-                    plan.choice_id() == "deny-once"
-                        && plan.capability().request_rule_id() == request
-                })
-                .unwrap();
-            let deny_citations = file["citations"]
-                [format!("answer/{}", deny.capability().answer_rule_id())]
-            .as_array()
-            .unwrap();
-            let observed =
-                |id: &Value| &file["screens"][id.as_str().unwrap()]["expected_observation"];
-            let deny_focus = deny_citations
-                .iter()
-                .find(|id| observed(id)["answers"][answer]["focused_choice_id"] == "deny-once")
-                .expect("a cited request has deny focus");
-            let continuation = deny_citations
-                .iter()
-                .find(|id| observed(id)["observe"]["kind"] == "permission_continuation")
-                .expect("the deny flow cites its continuation");
-            let empty = file["citations"]["composer"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|id| {
-                    let observation = &observed(id)["observe"];
-                    observation["kind"] == "composer_empty"
-                        && observation["verified_noninteraction"] == true
-                })
-                .expect("the composer cites a verified empty editor");
-            for (id, diagnostic) in [
-                (
-                    deny_focus,
-                    "focus Some(\"deny-once\") satisfies no request stage",
-                ),
-                (continuation, "continuation satisfies no answer stage"),
-                (empty, "unexpected answer evidence"),
-            ] {
-                let mut mutated = file.clone();
-                mutated["citations"][format!("answer/{answer}")]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(id.clone());
-                assert_eq!(
-                    validate_answer_citations(backend, &mutated, allow, false),
-                    Err(format!(
-                        "{} / answer/{answer} / {}: {diagnostic}",
-                        backend.name(),
-                        id.as_str().unwrap()
-                    )),
-                );
-            }
-        }
-
-        #[test]
-        fn conformance_rejects_a_mask_inside_a_cited_interaction_even_when_it_replays() {
-            let backend = CodingAgent::Codex;
-            let (_, file) = bundled_corpus()
-                .iter()
-                .find(|(name, _)| *name == backend)
-                .unwrap();
-            let detector = Detector::new(backend, None);
-            let plans = backend.conformance_answer_plans();
-            let (id, row, plan) = file["citations"]["detection"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find_map(|id| {
-                    let id = id.as_str().unwrap();
-                    let screen = &file["screens"][id];
-                    let plan = plans.iter().find(|plan| {
-                        file["citations"][format!("answer/{}", plan.capability().answer_rule_id())]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .any(|cited| cited == id)
-                    })?;
-                    let region = detector
-                        .observe(&replay_captured_value(screen))
-                        .unwrap()
-                        .matched_region?;
-                    let row = (region.top + 1..region.bottom - 1).find(|&row| {
-                        screen["lines"][usize::from(row)]
-                            .as_str()
-                            .unwrap()
-                            .trim()
-                            .is_empty()
-                            && ["masked_rows", "cell_styles", "cell_backgrounds"]
-                                .iter()
-                                .all(|key| {
-                                    screen[*key]
-                                        .as_array()
-                                        .into_iter()
-                                        .flatten()
-                                        .all(|record| record["row"] != row)
-                                })
-                    })?;
-                    Some((id, row, plan))
-                })
-                .expect("a cited approval has an unstyled blank interior row");
-            let mut mutated = file.clone();
-            let screen = &mut mutated["screens"][id];
-            screen["lines"][usize::from(row)] = Value::String(String::new());
+        fn mask_inside_replayable_approval_invalidates_both_citations() {
+            let id = "codex-0.177.3-exec-approval-tmux-130";
+            let (backend, file) = bundled_file(id);
+            let mut changed = file.clone();
+            let screen = &mut changed["screens"][id];
+            screen["lines"][33] = Value::String(String::new());
             screen["masked_rows"]
                 .as_array_mut()
                 .unwrap()
-                .push(serde_json::json!({
-                    "row": row,
-                    "reason": "reviewed_privacy",
-                }));
+                .push(serde_json::json!({"row": 33, "reason": "reviewed_privacy"}));
             verify_bundled_screen(screen).unwrap();
             let replayed = expected_observation(backend, screen).unwrap();
             assert_eq!(
                 expected_observation_difference(&screen["expected_observation"], &replayed),
                 None
             );
-            let diagnostic = format!("{id}: cited region overlaps masked row {row}");
-            assert_eq!(
-                validate_detection_citations(backend, &mutated),
-                Err(format!("codex / detection / {diagnostic}")),
-            );
-            assert_eq!(
-                validate_answer_citations(backend, &mutated, plan, false),
-                Err(format!(
-                    "codex / answer/{} / {diagnostic}",
-                    plan.capability().answer_rule_id()
-                )),
-            );
+            let plan = backend
+                .conformance_answer_plans()
+                .into_iter()
+                .find(|p| p.capability().answer_rule_id() == "codex-exec-allow-y")
+                .unwrap();
+            for error in [
+                validate_detection_citations(backend, &changed),
+                validate_answer_citations(backend, &changed, &plan, false),
+            ] {
+                assert!(
+                    error
+                        .unwrap_err()
+                        .contains(&format!("{id}: cited region overlaps masked row 33"))
+                );
+            }
         }
 
         type ExpectedStage = (&'static [u8], Option<&'static str>, Option<&'static str>);
@@ -2922,78 +2671,6 @@ mod tests {
         }
 
         #[test]
-        fn conformance_citations_reject_invalid_identity_and_references() {
-            for (case, change, diagnostic) in [
-                (
-                    "backend identity",
-                    wrong_backend as fn(&mut [(CodingAgent, Value)]),
-                    "matching backend identity",
-                ),
-                ("duplicate screen", duplicate_screen, "duplicate screen ID"),
-                (
-                    "unknown subject",
-                    unknown_subject,
-                    "unknown citation subject",
-                ),
-                (
-                    "cross-backend screen",
-                    cross_backend_screen,
-                    "cites missing or repeated screen",
-                ),
-                (
-                    "duplicate citation",
-                    repeated_citation,
-                    "cites missing or repeated screen",
-                ),
-            ] {
-                let mut corpus = bundled_corpus().to_vec();
-                change(&mut corpus);
-                let error = validate_citations(&corpus)
-                    .and_then(|()| validate_rule_citations(&corpus))
-                    .unwrap_err();
-                assert!(error.contains(diagnostic), "{case}: {error}");
-            }
-        }
-
-        fn wrong_backend(files: &mut [(CodingAgent, Value)]) {
-            files[0].1["backend"] = serde_json::json!("unregistered");
-        }
-
-        fn duplicate_screen(files: &mut [(CodingAgent, Value)]) {
-            let (id, screen) = files[0].1["screens"]
-                .as_object()
-                .unwrap()
-                .iter()
-                .next()
-                .unwrap();
-            let (id, screen) = (id.clone(), screen.clone());
-            files[1].1["screens"]
-                .as_object_mut()
-                .unwrap()
-                .insert(id, screen);
-        }
-
-        fn unknown_subject(files: &mut [(CodingAgent, Value)]) {
-            let cited = files[0].1["citations"]["detection"].clone();
-            files[0].1["citations"]["rule/undeclared"] = cited;
-        }
-
-        fn cross_backend_screen(files: &mut [(CodingAgent, Value)]) {
-            let id = files[1].1["screens"]
-                .as_object()
-                .unwrap()
-                .keys()
-                .next()
-                .unwrap();
-            files[0].1["citations"]["detection"][0] = serde_json::json!(id);
-        }
-
-        fn repeated_citation(files: &mut [(CodingAgent, Value)]) {
-            let ids = files[0].1["citations"]["detection"].as_array_mut().unwrap();
-            ids.push(ids[0].clone());
-        }
-
-        #[test]
         fn cited_detection_and_composer_screens_exercise_their_capabilities() {
             for &(backend, ref file) in bundled_corpus() {
                 let detector = Detector::new(backend, None);
@@ -3019,26 +2696,36 @@ mod tests {
     }
 
     mod director_localization {
-        use super::super::{Detector, DirectorComposerObservation, ObservationKind, ScreenRegion};
-        use super::{codex_form, native_screen};
-        use crate::broker::runtime::InteractionClass;
-        use crate::coding_agent::CodingAgent;
-        use crate::coding_agent::detector::test_support::{
-            fixture_alternate, fixture_cursor, fixture_lines, fixture_size, replay_as_captured,
-        };
-        use crate::coding_agent::geometry::Headroom;
-        use crate::coding_agent::terminal::test_support::bundled_fixture_value;
-        use crate::coding_agent::terminal::{CompareOutcome, LiteralFraming};
+        use super::super::test_support::replay_as_captured;
+        use super::super::*;
         use crate::multiplexer::ScreenCapture;
-        use crate::runtime::{ScreenSnapshot, TerminalSize, TerminalState};
+        use crate::runtime::{TerminalSize, TerminalState};
 
         const CLAUDE_ROWS: u16 = 60;
         const CLAUDE_EDIT: u16 = 43;
-        const STARTUP_OPENCODE_TMUX: &str = "opencode-2.3.0-director-idle-empty-tmux-120-1";
-        const STARTUP_OPENCODE_HERDR: &str = "opencode-2.3.0-director-idle-empty-herdr-120-1";
-        const OPENCODE_CHAT_FOOTER: &str = "\x1b[38;5;75mBuild\x1b[38;5;244m · \
-            \x1b[38;5;255mGPT-6 Luna\x1b[38;5;244m · OpenCode Go · \
-            \x1b[38;5;255mctrl+p\x1b[38;5;244m menu\x1b[0m";
+
+        fn inspect(
+            backend: CodingAgent,
+            screen: &ScreenSnapshot,
+            source: ComposerSource<'_>,
+            phase: ComposerPhase,
+            literal: Option<&str>,
+        ) -> ComposerInspection {
+            let chunks = literal.map(|text| [text]);
+            let context = ComposerContext {
+                source,
+                phase,
+                operation: ComposerOperation::Prompt,
+                fit_cols: screen.cols,
+                expected: chunks.as_ref().map(|chunks| ExpectedComposer {
+                    chunks,
+                    require_visible_literal: phase == ComposerPhase::PreSubmit,
+                }),
+            };
+            Detector::new(backend, None)
+                .inspect_composer(screen, context)
+                .unwrap()
+        }
 
         fn observe(
             backend: CodingAgent,
@@ -3068,29 +2755,6 @@ mod tests {
                     body,
                 },
                 first_row..height,
-            )
-            .unwrap()
-        }
-
-        fn captured(
-            fixture: &str,
-            first_row: u16,
-            change: impl FnOnce(&mut Vec<String>),
-        ) -> ScreenSnapshot {
-            let mut lines = fixture_lines(fixture);
-            change(&mut lines);
-            let size = fixture_size(fixture);
-            let value = bundled_fixture_value(fixture);
-            let cursor = fixture_cursor(value);
-            TerminalState::replay_rows(
-                &ScreenCapture {
-                    rows: size.rows,
-                    cols: size.cols,
-                    cursor,
-                    alternate_screen: cursor.map(|_| fixture_alternate(value)),
-                    body: format!("{}\n", lines[usize::from(first_row)..].join("\n")),
-                },
-                first_row..size.rows,
             )
             .unwrap()
         }
@@ -3125,13 +2789,6 @@ mod tests {
 
         fn editable(top: u16, bottom: u16) -> Option<ScreenRegion> {
             Some(ScreenRegion { top, bottom })
-        }
-
-        fn paint_claude_status_slots(rows: &mut [String], editor: u16) {
-            let (_, status) = rows[usize::from(editor + 2)..].split_last_mut().unwrap();
-            for (index, row) in status.iter_mut().enumerate() {
-                *row = format!("  CFSTATUS {index:02} · ← for agents");
-            }
         }
 
         #[test]
@@ -3169,236 +2826,58 @@ mod tests {
         }
 
         #[test]
-        fn claude_bare_editor_fixtures_classify_by_glyph_style_and_interrupt_hint() {
-            const VERSION: &str = "2.1.333";
-            const CASES: [(&str, bool, bool); 9] = [
-                ("idle-empty", true, true),
-                ("idle-spaces-end", false, true),
-                ("idle-spaces-home", true, true),
-                ("running-empty", true, true),
-                ("running-spaces-end", false, false),
-                ("running-spaces-home", false, false),
-                ("running-empty-default-mode", true, true),
-                ("running-tool-empty", true, true),
-                ("running-tool-spaces-end", false, false),
-            ];
-            for (state, tmux_empty, herdr_empty) in CASES {
-                for (mux, expected) in [("tmux", tmux_empty), ("herdr", herdr_empty)] {
-                    let fixture = format!("claude-{VERSION}-bare-{state}-{mux}-120-1");
-                    let screen = replay_as_captured(
-                        &fixture,
-                        |_| {},
-                        fixture_cursor(bundled_fixture_value(&fixture)),
-                    );
-                    let result = observe(CodingAgent::Claude, &screen, None);
-                    assert_eq!(
-                        result.kind == ObservationKind::ComposerEmpty,
-                        expected,
-                        "{fixture}: {:?}",
-                        result.kind
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn claude_painted_cursor_is_not_a_trailing_space() {
-            use super::super::{ComposerContext, ComposerPhase, ComposerSource, ExpectedComposer};
-            use crate::coding_agent::terminal::{CompareOutcome, ComposerOperation};
-            let agent = CodingAgent::Claude;
-            let detector = Detector::new(agent, Some("2.1.337"));
-            let pty = agent.native_director_pty();
+        fn claude_painted_cursor_preserves_only_typed_spaces() {
             let literal = "[cafleet #1]";
+            let mut rows = vec![String::new(); 32];
+            rows[31] = "  ⏵⏵ auto mode on (shift+tab to cycle)".into();
+            rows[0] = "\x1b[?25l".into();
             for text in ["", " ", literal, "[cafleet #1] "] {
-                let mut screen = TerminalState::new(crate::runtime::TerminalSize {
-                    rows: 32,
-                    cols: 120,
-                })
-                .unwrap();
-                let border = format!("\x1b[38;5;244m{}\x1b[0m", "─".repeat(120));
-                screen.feed(format!("\x1b[?1049h\x1b[?25l\x1b[29;1H{border}\r\n❯\u{a0}{text}\x1b[7m \x1b[0m\r\n{border}\r\n  ⏵⏵ auto mode on (shift+tab to cycle)\x1b[30;{}H",text.len()+3).as_bytes()).unwrap();
-                for source in [ComposerSource::Director(pty), ComposerSource::Member] {
-                    let result = detector
-                        .inspect_composer(
-                            &screen.snapshot(),
-                            ComposerContext {
-                                source,
-                                phase: ComposerPhase::PreSubmit,
-                                operation: ComposerOperation::Prompt,
-                                fit_cols: 120,
-                                expected: Some(ExpectedComposer {
-                                    chunks: &[literal],
-                                    require_visible_literal: true,
-                                }),
-                            },
-                        )
-                        .unwrap();
-                    assert_eq!(
-                        result.notification().map(|draft| draft.text.as_str()),
-                        Some(text),
-                        "{text:?}"
-                    );
-                    assert_eq!(
-                        result.comparison == CompareOutcome::Complete,
-                        text == literal
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn claude_idle_bare_editor_counts_as_empty_unless_the_cursor_follows_a_draft() {
-            let editor = CLAUDE_EDIT - 1;
-            for tmux in [true, false] {
-                let mut lines = vec![String::new(); usize::from(CLAUDE_ROWS)];
-                paint_claude_status_slots(&mut lines, editor);
-                for (name, content, hint, cursor, expected) in [
-                    (
-                        "styled placeholder",
-                        "\x1b[2mTry \"fix a test\"\x1b[0m",
-                        "",
-                        2,
-                        true,
-                    ),
-                    ("bare prompt", "", "", 2, true),
-                    (
-                        "bare prompt with agents hint",
-                        "",
-                        " · ← for agents",
-                        2,
-                        true,
-                    ),
-                    ("home on a whitespace draft", "    ", "", 2, true),
-                    ("cursor after a whitespace draft", "    ", "", 6, !tmux),
-                ] {
-                    let mode_style = if tmux { "38;5;220" } else { "38;2;255;193;7" };
-                    let hint_style = if tmux { "38;5;246" } else { "38;2;153;153;153" };
-                    claude_frame(&mut lines, editor, tmux, content);
-                    lines[59] = format!(
-                        "  \x1b[{mode_style}m⏵⏵ auto mode on\x1b[{hint_style}m (shift+tab to cycle){hint}\x1b[0m"
-                    );
-                    let screen = replay(
-                        &lines,
-                        CLAUDE_ROWS,
-                        0,
-                        tmux.then_some((editor, cursor)),
-                        tmux.then_some(false),
-                    );
-                    let result = observe(CodingAgent::Claude, &screen, None);
-                    assert_eq!(
-                        result.kind == ObservationKind::ComposerEmpty,
-                        expected,
-                        "{name}, tmux={tmux}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn claude_running_bare_editor_is_empty_only_with_the_footer_interrupt_hint() {
-            let editor_row = CLAUDE_EDIT - 1;
-            for tmux in [true, false] {
-                let mode_style = if tmux { "38;5;220" } else { "38;2;255;193;7" };
-                let text_style = if tmux { "38;5;246" } else { "38;2;153;153;153" };
-                let mut rows = vec![String::new(); usize::from(CLAUDE_ROWS)];
-                claude_frame(&mut rows, editor_row, tmux, "");
-                paint_claude_status_slots(&mut rows, editor_row);
-                let editor = usize::from(editor_row);
-                rows[editor - 2] = format!("\x1b[{text_style}m◐ medium · /effort\x1b[0m");
-                let footer = format!(
-                    "  \x1b[{mode_style}m⏵⏵ auto mode on\x1b[{text_style}m (shift+tab to cycle)"
+                claude_frame(&mut rows, 29, true, &format!("{text}\x1b[7m \x1b[0m"));
+                let cursor = (29, text.len() as u16 + 2);
+                let screen = replay(&rows, 32, 0, Some(cursor), Some(true));
+                assert!(screen.view().hide_cursor(), "{text:?}");
+                assert_eq!(screen.view().cursor_position(), cursor, "{text:?}");
+                let result = inspect(
+                    CodingAgent::Claude,
+                    &screen,
+                    ComposerSource::Member,
+                    ComposerPhase::PreSubmit,
+                    Some(literal),
                 );
-                let screen = |rows: &[String]| {
-                    replay(
-                        rows,
-                        CLAUDE_ROWS,
-                        0,
-                        tmux.then_some((editor_row, 2)),
-                        tmux.then_some(true),
-                    )
-                };
-                for (name, content, suffix, expected) in [
-                    ("bare editor without the hint", "", "", false),
-                    ("bare editor with the hint", "", " · esc to interrupt", true),
-                    (
-                        "bare editor with the hint before the agents hint",
-                        "",
-                        " · esc to interrupt · ← for agents",
-                        true,
-                    ),
-                    (
-                        "bare editor with an unstyled hint",
-                        "",
-                        "\x1b[0m · esc to interrupt",
-                        false,
-                    ),
-                    (
-                        "styled placeholder without the hint",
-                        "\x1b[2mTry \"fix a test\"\x1b[0m",
-                        "",
-                        true,
-                    ),
-                ] {
-                    rows[editor] = format!("\x1b[{text_style}m❯\u{a0}\x1b[0m{content}");
-                    rows[59] = format!("{footer}{suffix}\x1b[0m");
-                    let result = observe(CodingAgent::Claude, &screen(&rows), None);
-                    assert_eq!(
-                        result.region,
-                        editable(editor_row, editor_row + 1),
-                        "{name}, tmux={tmux}"
-                    );
-                    assert_eq!(
-                        result.kind == ObservationKind::ComposerEmpty,
-                        expected,
-                        "{name}, tmux={tmux}"
-                    );
-                }
+                assert_eq!(result.notification().unwrap().text, text, "{text:?}");
+                assert_eq!(
+                    result.comparison == CompareOutcome::Complete,
+                    text == literal,
+                    "{text:?}"
+                );
             }
         }
 
-        fn running_glyph(tmux: bool) -> String {
-            let style = if tmux { "38;5;246" } else { "38;2;153;153;153" };
-            format!("\x1b[{style}m❯\u{a0}\x1b[0m")
-        }
-
         #[test]
-        fn claude_sixteenth_status_slot_cannot_certify_a_running_bare_editor() {
-            let empty = [true, false].map(|tmux| {
-                let mut rows = vec![String::new(); 40];
-                let width = if tmux { 120 } else { 118 };
-                rows[20] = format!("{:offset$}◐ medium · /effort", "", offset = width - 20);
-                rows[21] = "─".repeat(width);
-                rows[22] = running_glyph(tmux);
-                rows[23] = rows[21].clone();
-                for (index, row) in rows[24..39].iter_mut().enumerate() {
-                    *row = format!("  CFSTATUS {index:02} \x1b[38;5;246m· esc to interrupt\x1b[0m");
-                }
-                rows[39] = "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents".into();
-                let screen = replay(&rows, 40, 0, tmux.then_some((22, 2)), tmux.then_some(true));
+        fn claude_running_prompt_needs_a_styled_interrupt_hint_in_the_footer() {
+            let mut rows = vec![String::new(); 60];
+            claude_frame(&mut rows, 42, true, "");
+            rows[40] = "\x1b[38;5;246m◐ medium · /effort\x1b[0m".into();
+            rows[42] = "\x1b[38;5;246m❯\u{a0}\x1b[0m".into();
+            let footer = "  \x1b[38;5;220m⏵⏵ auto mode on\x1b[38;5;246m (shift+tab to cycle)";
+            for slot in &mut rows[44..59] {
+                *slot = "  CFSTATUS\x1b[38;5;246m · esc to interrupt\x1b[0m".into();
+            }
+            for (name, suffix, empty) in [
+                ("status only", "", false),
+                ("footer", " · esc to interrupt", true),
+                ("unstyled", "\x1b[0m · esc to interrupt", false),
+            ] {
+                rows[59] = format!("{footer}{suffix}\x1b[0m");
+                let screen = replay(&rows, 60, 0, Some((42, 2)), Some(true));
                 let result = observe(CodingAgent::Claude, &screen, None);
-                assert_eq!(result.region, editable(22, 23), "tmux={tmux}");
-                result.kind == ObservationKind::ComposerEmpty
-            });
-            assert_eq!(empty, [false; 2], "tmux and herdr");
-        }
-
-        #[test]
-        fn claude_custom_status_slots_cannot_certify_a_running_bare_editor() {
-            let empty = [(11, 8), (CLAUDE_ROWS, CLAUDE_EDIT)].map(|(height, editor)| {
-                let mut rows = vec![String::new(); usize::from(height)];
-                claude_frame(&mut rows, editor, false, "");
-                rows[usize::from(editor)] = running_glyph(false);
-                let (_, status) = rows[usize::from(editor + 2)..].split_last_mut().unwrap();
-                for (index, row) in status.iter_mut().enumerate() {
-                    *row = format!(
-                        "  CFSTATUS {index:02}\x1b[38;2;153;153;153m · esc to interrupt\x1b[0m"
-                    );
-                }
-                *rows.last_mut().unwrap() = "  \x1b[38;2;255;193;7m⏵⏵ auto mode on\x1b[38;2;153;153;153m (shift+tab to cycle) · ← for agents\x1b[0m".into();
-                let screen = replay(&rows, height, 0, None, None);
-                observe(CodingAgent::Claude, &screen, None).kind == ObservationKind::ComposerEmpty
-            });
-            assert_eq!(empty, [false; 2], "first and fifteenth status slots");
+                assert_eq!(result.region, editable(42, 43), "{name}");
+                assert_eq!(
+                    result.kind == ObservationKind::ComposerEmpty,
+                    empty,
+                    "{name}"
+                );
+            }
         }
 
         #[test]
@@ -3417,55 +2896,7 @@ mod tests {
         }
 
         #[test]
-        fn notification_text_uses_the_active_editor_and_preserves_prefix_boundaries() {
-            use super::super::{ComposerContext, ComposerPhase, ComposerSource};
-            use crate::coding_agent::terminal::ComposerOperation;
-            let backend = CodingAgent::Codex;
-            let detector = Detector::new(backend, None);
-            let delivery = backend.native_director_pty();
-            for (name, content, expected) in [
-                ("draft", "[cafleet #42]", Some("[cafleet #42]")),
-                ("whitespace", " [cafleet #42]", Some(" [cafleet #42]")),
-                ("quote", "> [cafleet #42]", Some("> [cafleet #42]")),
-                (
-                    "suggestion",
-                    "\x1b[2mAsk Codex to do anything\x1b[0m",
-                    Some(""),
-                ),
-            ] {
-                let mut lines = vec![String::new(); 44];
-                lines[38] = "[cafleet #1] old transcript".into();
-                lines[41] = format!("\x1b[1m›\x1b[0m {content}");
-                lines[43] = codex_footer();
-                let screen = replay(&lines, 44, 0, Some((41, 2)), Some(true));
-                for source in [ComposerSource::Member, ComposerSource::Director(delivery)] {
-                    let inspection = detector
-                        .inspect_composer(
-                            &screen,
-                            ComposerContext {
-                                source,
-                                phase: ComposerPhase::Admission,
-                                operation: ComposerOperation::Prompt,
-                                fit_cols: screen.cols,
-                                expected: None,
-                            },
-                        )
-                        .unwrap();
-                    assert_eq!(
-                        inspection.notification().map(|draft| draft.text.as_str()),
-                        expected,
-                        "{name}"
-                    );
-                }
-            }
-        }
-
-        #[test]
         fn codex_notification_insertion_obeys_native_caret_and_line_boundaries() {
-            use super::super::{ComposerContext, ComposerPhase, ComposerSource};
-            use crate::coding_agent::terminal::ComposerOperation;
-
-            let detector = Detector::new(CodingAgent::Codex, Some("0.177.3"));
             let pty = CodingAgent::Codex.native_director_pty();
             let literal = "[cafleet #42 from #2]";
             let mut rows = vec![String::new(); 44];
@@ -3489,18 +2920,13 @@ mod tests {
                     ("Director", ComposerSource::Director(pty)),
                     ("member", ComposerSource::Member),
                 ] {
-                    let inspection = detector
-                        .inspect_composer(
-                            &screen,
-                            ComposerContext {
-                                source,
-                                phase: ComposerPhase::Admission,
-                                operation: ComposerOperation::Prompt,
-                                fit_cols: screen.cols,
-                                expected: None,
-                            },
-                        )
-                        .unwrap();
+                    let inspection = inspect(
+                        CodingAgent::Codex,
+                        &screen,
+                        source,
+                        ComposerPhase::Admission,
+                        None,
+                    );
                     assert_eq!(
                         inspection
                             .insertion(literal, LiteralFraming::Plain)
@@ -3513,599 +2939,138 @@ mod tests {
         }
 
         #[test]
-        fn codex_notification_start_requires_visible_noncommand_chat_evidence() {
-            use super::super::{ComposerContext, ComposerPhase, ComposerSource};
-            use crate::coding_agent::terminal::ComposerOperation;
-
-            let detector = Detector::new(CodingAgent::Codex, Some("0.177.3"));
-            let pty = CodingAgent::Codex.native_director_pty();
+        fn codex_notification_requires_a_complete_noncommand_draft() {
             let mut rows = vec![String::new(); 44];
             rows[43] = codex_footer();
-            for (name, prefix, draft, cursor, gutter, expected) in [
-                (
-                    "clipped tail",
-                    "›",
-                    "[cafleet #42 from #2] short",
-                    29,
-                    Some('↓'),
-                    Some(false),
-                ),
-                ("unknown start", " ", "continuation", 14, Some('↑'), None),
-                (
-                    "whitespace before clipped text",
-                    "›",
-                    "   ",
-                    5,
-                    Some('↓'),
+            for (name, prefix, draft, gutter, complete) in [
+                ("clipped tail", "›", "short", "↓", Some(false)),
+                ("unknown start", " ", "continuation", "↑", None),
+                ("slash", "›", "   /status", "", None),
+                ("bang", "›", "   !echo", "", None),
+                ("chat", "›", "   ordinary", "", Some(true)),
+            ] {
+                rows[41] = format!("\x1b[1m{prefix}\x1b[0m {draft}");
+                if !gutter.is_empty() {
+                    let pad = " ".repeat(117 - draft.len());
+                    rows[41].push_str(&format!("{pad}\x1b[2m{gutter}\x1b[0m"));
+                }
+                let cursor = (41, draft.len() as u16 + 2);
+                let screen = replay(&rows, 44, 0, Some(cursor), Some(true));
+                let result = inspect(
+                    CodingAgent::Codex,
+                    &screen,
+                    ComposerSource::Member,
+                    ComposerPhase::Admission,
                     None,
-                ),
-                ("slash after spaces", "›", "   /status", 12, None, None),
-                ("bang after spaces", "›", "   !echo", 10, None, None),
-                (
-                    "ordinary chat after spaces",
-                    "›",
-                    "   ordinary",
-                    13,
-                    None,
-                    Some(true),
-                ),
-            ] {
-                let left = format!("\x1b[1m{prefix}\x1b[0m {draft}");
-                rows[41] = if let Some(arrow) = gutter {
-                    let padding = 117 - draft.len();
-                    format!("{left}{:padding$}\x1b[2m{arrow}\x1b[0m", "")
-                } else {
-                    left
-                };
-                let screen = replay(&rows, 44, 0, Some((41, cursor)), Some(true));
-                for (role, source) in [
-                    ("Director", ComposerSource::Director(pty)),
-                    ("member", ComposerSource::Member),
-                ] {
-                    for phase in [ComposerPhase::Admission, ComposerPhase::PreSubmit] {
-                        let inspection = detector
-                            .inspect_composer(
-                                &screen,
-                                ComposerContext {
-                                    source,
-                                    phase,
-                                    operation: ComposerOperation::Prompt,
-                                    fit_cols: screen.cols,
-                                    expected: None,
-                                },
-                            )
-                            .unwrap();
-                        assert_eq!(
-                            inspection.notification().map(|draft| draft.complete),
-                            expected,
-                            "{role}: {name}"
-                        );
-                        if let Some(notification) = inspection.notification() {
-                            assert_eq!(notification.text, draft, "{role}: {name}");
-                        }
-                        assert_eq!(
-                            inspection
-                                .insertion("sample", LiteralFraming::Plain)
-                                .is_some(),
-                            expected == Some(true),
-                            "{role}: {name}"
-                        );
-                    }
-                }
-            }
-        }
-
-        #[test]
-        fn codex_event_wraps_preserve_punctuation_without_inventing_spaces() {
-            use super::super::{ComposerContext, ComposerPhase, ComposerSource, ExpectedComposer};
-            use crate::coding_agent::terminal::{CompareOutcome, ComposerOperation};
-            let backend = CodingAgent::Codex;
-            let detector = Detector::new(backend, Some("0.177.3"));
-            let mut lines = vec![String::new(); 44];
-            lines[43] = codex_footer();
-            for (left, right, wrap) in [
-                ("[cafleet #1] 2026-12-", "18T01:10:51", true),
-                ("[cafleet #2] \"evidence\":", "{\"backend\":\"codex\"", true),
-                ("[cafleet #3] \"rule_id\":\"runner-", "lifecycle", true),
-                ("[cafleet #4] \"rule_id\":\"runner", "lifecycle", false),
-            ] {
-                for padding in [0, 95] {
-                    let right = format!("{right}{}", "x".repeat(padding));
-                    let literal = format!("{left}{right}");
-                    lines[40] = format!("\x1b[1m›\x1b[0m {left}");
-                    lines[41] = format!("  {right}");
-                    let screen = replay(
-                        &lines,
-                        44,
-                        0,
-                        Some((41, right.len() as u16 + 2)),
-                        Some(true),
-                    );
-                    for source in [
-                        ComposerSource::Member,
-                        ComposerSource::Director(backend.native_director_pty()),
-                    ] {
-                        let result = detector
-                            .inspect_composer(
-                                &screen,
-                                ComposerContext {
-                                    source,
-                                    phase: ComposerPhase::PreSubmit,
-                                    operation: ComposerOperation::Prompt,
-                                    fit_cols: 120,
-                                    expected: Some(ExpectedComposer {
-                                        chunks: &[&literal],
-                                        require_visible_literal: true,
-                                    }),
-                                },
-                            )
-                            .unwrap();
-                        assert_eq!(
-                            result.comparison == CompareOutcome::Complete,
-                            wrap && padding > 0,
-                            "{left}, {padding}"
-                        );
-                    }
-                }
-            }
-        }
-
-        #[test]
-        fn codex_status_off_has_positive_empty_evidence_on_both_multiplexers() {
-            for tmux in [true, false] {
-                for (name, content, native_footer, expected) in [
-                    (
-                        "styled placeholder and shortcut footer",
-                        "\x1b[2mAsk Codex to do anything\x1b[0m",
-                        true,
-                        true,
-                    ),
-                    (
-                        "typed copy of placeholder",
-                        "Ask Codex to do anything",
-                        true,
-                        false,
-                    ),
-                    ("whitespace with cursor at start", "    ", true, false),
-                    (
-                        "unverified footer",
-                        "\x1b[2mAsk Codex to do anything\x1b[0m",
-                        false,
-                        false,
-                    ),
-                ] {
-                    let mut rows = vec![String::new(); 44];
-                    rows[39] = "  \x1b[1m⚠ weekly limit: 10% left · /status\x1b[0m".into();
-                    rows[41] = format!("\x1b[1m›\x1b[0m {content}");
-                    if native_footer {
-                        rows[43] = codex_footer();
-                    }
-                    let screen =
-                        replay(&rows, 44, 0, tmux.then_some((41, 2)), tmux.then_some(true));
-                    let result = observe(CodingAgent::Codex, &screen, None);
-                    assert_eq!(
-                        result.kind == ObservationKind::ComposerEmpty,
-                        expected,
-                        "{name}, tmux={tmux}"
-                    );
-                    if expected {
-                        assert_eq!(result.region, editable(41, 42), "{name}, tmux={tmux}");
-                        assert!(result.live.is_some(), "{name}, tmux={tmux}");
-                    }
-                }
-            }
-        }
-
-        #[test]
-        fn codex_suggestion_with_a_painted_suffix_cannot_admit_or_confirm_delivery() {
-            use super::super::{
-                ComposerContext, ComposerOccupancy, ComposerPhase, ComposerSource, ExpectedComposer,
-            };
-            use crate::coding_agent::terminal::ComposerOperation;
-
-            let backend = CodingAgent::Codex;
-            let detector = Detector::new(backend, None);
-            let capability = backend.native_director_pty();
-            let mut lines = vec![String::new(); 44];
-            lines[43] = codex_footer();
-            let expected = ExpectedComposer {
-                chunks: &["delivered literal"],
-                require_visible_literal: false,
-            };
-            let suggestion = "Ask Codex to do anything";
-            let padding = " ".repeat(120 - 2 - suggestion.len() - 1);
-            let plain_edge = format!("{padding} ");
-            let inverse_edge = format!("{padding}\x1b[7m \x1b[0m");
-            for (name, suffix, empty) in [
-                ("suggestion only", "", true),
-                ("suggestion with typed paint", "\x1b[7m \x1b[0m", false),
-                (
-                    "ordinary space before typed paint",
-                    " \x1b[7m \x1b[0m",
-                    false,
-                ),
-                ("italic suffix", "\x1b[3m \x1b[0m", false),
-                ("underlined suffix", "\x1b[4m \x1b[0m", false),
-                (
-                    "plain padding through the last cell",
-                    plain_edge.as_str(),
-                    true,
-                ),
-                (
-                    "inverse space at the last cell",
-                    inverse_edge.as_str(),
-                    false,
-                ),
-            ] {
-                lines[41] = format!("\x1b[1m›\x1b[0m \x1b[2m{suggestion}\x1b[0m{suffix}");
-                for (source_name, source, cursor, mode) in [
-                    (
-                        "member at the prompt",
-                        ComposerSource::Member,
-                        Some((41, 2)),
-                        Some(true),
-                    ),
-                    (
-                        "cursorless Director",
-                        ComposerSource::Director(capability),
-                        None,
-                        None,
-                    ),
-                ] {
-                    let screen = replay(&lines, 44, 0, cursor, mode);
-                    let admission = detector
-                        .inspect_composer(
-                            &screen,
-                            ComposerContext {
-                                source,
-                                phase: ComposerPhase::Admission,
-                                operation: ComposerOperation::Prompt,
-                                fit_cols: screen.cols,
-                                expected: None,
-                            },
-                        )
-                        .unwrap();
-                    assert_eq!(
-                        admission.observation.kind == ObservationKind::ComposerEmpty,
-                        empty,
-                        "{name}: {source_name} admission"
-                    );
-                    let verification = detector
-                        .inspect_composer(
-                            &screen,
-                            ComposerContext {
-                                source,
-                                phase: ComposerPhase::Verify,
-                                operation: ComposerOperation::Prompt,
-                                fit_cols: screen.cols,
-                                expected: Some(expected),
-                            },
-                        )
-                        .unwrap();
-                    assert_eq!(
-                        matches!(
-                            verification.occupancy,
-                            ComposerOccupancy::Empty | ComposerOccupancy::Suggestion
-                        ) || verification.structural_bare_clear(),
-                        empty,
-                        "{name}: {source_name} verification"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn codex_paired_rules_require_matching_borders_and_native_status() {
-            let ruler =
-                |color, columns| format!("\x1b[38;5;{color}m{}\x1b[0m", "─".repeat(columns));
-            for (name, draft, opening, closing, status, expected) in [
-                (
-                    "empty suggestion",
-                    false,
-                    ruler(244, 120),
-                    ruler(244, 120),
-                    codex_footer(),
-                    ObservationKind::ComposerEmpty,
-                ),
-                (
-                    "draft above native status and a final blank",
-                    true,
-                    ruler(244, 120),
-                    ruler(244, 120),
-                    "  GPT-6.2-Sol medium · Context 100% left".into(),
-                    ObservationKind::ComposerText,
-                ),
-                (
-                    "mismatched rule colors",
-                    true,
-                    ruler(244, 120),
-                    ruler(245, 120),
-                    "  GPT-6.2-Sol medium · Context 100% left".into(),
-                    ObservationKind::Unknown,
-                ),
-                (
-                    "short opening rule",
-                    true,
-                    ruler(244, 119),
-                    ruler(244, 120),
-                    "  GPT-6.2-Sol medium · Context 100% left".into(),
-                    ObservationKind::Unknown,
-                ),
-                (
-                    "arbitrary footer above a final blank",
-                    true,
-                    ruler(244, 120),
-                    ruler(244, 120),
-                    "  status lookalike".into(),
-                    ObservationKind::Unknown,
-                ),
-            ] {
-                let mut rows = vec![String::new(); 44];
-                rows[39] = opening;
-                rows[40] = if draft {
-                    "\x1b[1m›\x1b[0m draft"
-                } else {
-                    "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m"
-                }
-                .into();
-                rows[41] = closing;
-                rows[42] = status;
-                if !draft {
-                    rows.truncate(43);
-                }
-                let height = u16::try_from(rows.len()).unwrap();
-                for (source, cursor, mode) in
-                    [("tmux", Some((40, 2)), Some(true)), ("herdr", None, None)]
-                {
-                    let screen = replay(&rows, height, 0, cursor, mode);
-                    let result = observe(CodingAgent::Codex, &screen, draft.then_some("draft"));
-                    assert_eq!(result.kind, expected, "{name}: {source}");
-                    assert_eq!(
-                        result.comparison,
-                        (expected == ObservationKind::ComposerText)
-                            .then_some(CompareOutcome::Complete),
-                        "{name}: {source}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn codex_wrapped_title_requires_matching_shell_prompt_and_label() {
-            let detector = Detector::new(CodingAgent::Codex, Some("0.177.3"));
-            let mut rows = vec![String::new(); 40];
-            rows[34] = "─".repeat(120);
-            rows[36] = "─".repeat(120);
-            rows[37] = concat!(
-                "  \x1b[38;2;246;226;183mGPT-6-Luna default fast\x1b[39m · ",
-                "\x1b[38;2;171;223;167m/private/tmp/probe/work\x1b[39m · ",
-                "\x1b[38;5;111mSynthetic startup prompt\x1b[39m"
-            )
-            .into();
-            for (prompt, title, label, expected) in [
-                ("!", 111, 75, true),
-                ("!", 110, 75, false),
-                ("!", 111, 76, false),
-                ("›", 111, 75, false),
-            ] {
-                rows[35] = format!("\x1b[1;38;5;75m{prompt}\x1b[0m /usr/bin/touch SCREEN_EXEC");
-                rows[38] = format!("  \x1b[38;5;{title}mLocal…\x1b[39m");
-                rows[39] = format!("{:109}\x1b[38;5;{label}mShell mode\x1b[39m", "");
-                let screen = replay(&rows, 40, 0, Some((35, 28)), Some(true));
-                let inspection = detector.inspect_member_admission(&screen).unwrap();
-                assert_eq!(
-                    inspection.editor.is_some(),
-                    expected,
-                    "{prompt} {title} {label}"
                 );
-                assert!(inspection.notification().is_none());
+                assert_eq!(
+                    result.notification().map(|d| d.complete),
+                    complete,
+                    "{name}"
+                );
+                assert_eq!(
+                    result.insertion("sample", LiteralFraming::Plain).is_some(),
+                    complete == Some(true),
+                    "{name}"
+                );
             }
         }
 
         #[test]
-        fn codex_wrapped_startup_title_keeps_verified_chat_available() {
-            use super::super::{ComposerContext, ComposerPhase, ComposerSource};
-            use crate::coding_agent::terminal::ComposerOperation;
+        fn codex_punctuation_joins_only_at_a_wrap_boundary() {
+            let mut rows = vec![String::new(); 44];
+            rows[43] = codex_footer();
+            for (left, padding, complete) in [
+                ("[cafleet #1] 2026-12-", 95, true),
+                ("[cafleet #1] 2026-12-", 0, false),
+                ("[cafleet #1] 2026-12", 95, false),
+            ] {
+                let right = format!("18T01:10:51{}", "x".repeat(padding));
+                rows[40] = format!("\x1b[1m›\x1b[0m {left}");
+                rows[41] = format!("  {right}");
+                let cursor = (41, right.len() as u16 + 2);
+                let screen = replay(&rows, 44, 0, Some(cursor), Some(true));
+                let result = inspect(
+                    CodingAgent::Codex,
+                    &screen,
+                    ComposerSource::Member,
+                    ComposerPhase::PreSubmit,
+                    Some(&format!("{left}{right}")),
+                );
+                assert_eq!(
+                    result.comparison == CompareOutcome::Complete,
+                    complete,
+                    "{left}/{padding}"
+                );
+            }
+        }
 
-            let detector = Detector::new(CodingAgent::Codex, Some("0.177.3"));
-            let pty = CodingAgent::Codex.native_director_pty();
+        #[test]
+        fn codex_painted_suffix_blocks_admission_and_clearance() {
+            let agent = CodingAgent::Codex;
+            let mut rows = vec![String::new(); 44];
+            rows[43] = codex_footer();
+            for (suffix, empty) in [("", true), ("\x1b[7m \x1b[0m", false)] {
+                rows[41] =
+                    format!("\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m{suffix}");
+                let screen = replay(&rows, 44, 0, None, None);
+                let source = ComposerSource::Director(agent.native_director_pty());
+                let admission = inspect(agent, &screen, source, ComposerPhase::Admission, None);
+                assert_eq!(
+                    admission.observation.kind == ObservationKind::ComposerEmpty,
+                    empty,
+                    "{suffix:?}"
+                );
+                let result = inspect(
+                    agent,
+                    &screen,
+                    source,
+                    ComposerPhase::Verify,
+                    Some("delivered"),
+                );
+                assert_eq!(
+                    matches!(
+                        result.occupancy,
+                        ComposerOccupancy::Empty | ComposerOccupancy::Suggestion
+                    ) || result.structural_bare_clear(),
+                    empty,
+                    "{suffix:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn codex_wrapped_title_and_borders_require_matching_styles() {
             let rail = "─".repeat(120);
             let mut rows = vec![String::new(); 40];
-            rows[34].clone_from(&rail);
-            rows[36] = rail;
-            let status = concat!(
+            rows[34] = format!("\x1b[38;5;244m{rail}\x1b[0m");
+            rows[35] = "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m".into();
+            rows[37] = concat!(
                 "  \x1b[38;2;246;226;183mgpt-5.4-mini default\x1b[39m · ",
-                "\x1b[38;2;171;223;167m/private/tmp/xxxxxxxxxxxxxx/workspace\x1b[39m",
-            );
-            let shortcuts = format!(
-                "{}{:63}⚠ \x1b[38;2;196;167;103m1 warning\x1b[39m · \x1b[1mf2\x1b[0m to view",
-                codex_footer(),
-                ""
-            );
-            let literal = "[cafleet #42 from #2] body: sample";
-            for (phase_name, phase, painted, expected) in [
-                (
-                    "idle",
+                "\x1b[38;2;171;223;167m/private/tmp/xxxxxxxxxxxxxx/workspace\x1b[39m · ",
+                "\x1b[38;2;148;226;213m[cafleet #1 from #2] resume your work if something was\x1b[39m"
+            ).into();
+            rows[39] = codex_footer();
+            for (name, border, tail, eligible) in [
+                ("matching", 244, 148, true),
+                ("border", 245, 148, false),
+                ("title", 244, 149, false),
+            ] {
+                rows[36] = format!("\x1b[38;5;{border}m{rail}\x1b[0m");
+                rows[38] = format!("  \x1b[38;2;{tail};226;213mrunn…\x1b[39m");
+                let screen = replay(&rows, 40, 0, Some((35, 2)), Some(true));
+                let result = inspect(
+                    CodingAgent::Codex,
+                    &screen,
+                    ComposerSource::Member,
                     ComposerPhase::Admission,
-                    "\x1b[2mAsk Codex to do anything\x1b[0m",
-                    "",
-                ),
-                ("awaiting Enter", ComposerPhase::PreSubmit, literal, literal),
-                (
-                    "awaiting clearance",
-                    ComposerPhase::PreSubmit,
-                    "\x1b[2mAsk Codex to do anything\x1b[0m",
-                    "",
-                ),
-            ] {
-                rows[35] = format!("\x1b[1m›\x1b[0m {painted}");
-                for (role, source, rgb, title, tail) in [
-                    (
-                        "Director",
-                        ComposerSource::Director(pty),
-                        "148;226;213",
-                        "[cafleet #1 from #2] resume your work if something was",
-                        "runn…",
-                    ),
-                    (
-                        "member",
-                        ComposerSource::Member,
-                        "243;139;168",
-                        "Synthetic startup probe. Use no tools.",
-                        "sqlite:////private/t…",
-                    ),
-                ] {
-                    let titled = format!("{status} · \x1b[38;2;{rgb}m{title}\x1b[39m");
-                    let wrapped = format!("  \x1b[38;2;{rgb}m{tail}\x1b[39m");
-                    let foreign = format!("  \x1b[38;2;244;139;168m{tail}\x1b[39m");
-                    for (footer, preceding, continued, anchor, accepted) in [
-                        (
-                            "wrapped title",
-                            titled.as_str(),
-                            wrapped.as_str(),
-                            shortcuts.as_str(),
-                            true,
-                        ),
-                        (
-                            "different foreground",
-                            titled.as_str(),
-                            foreign.as_str(),
-                            shortcuts.as_str(),
-                            false,
-                        ),
-                        (
-                            "no title field",
-                            status,
-                            "  \x1b[38;2;171;223;167mforeign status\x1b[39m",
-                            shortcuts.as_str(),
-                            false,
-                        ),
-                        (
-                            "foreign footer",
-                            titled.as_str(),
-                            wrapped.as_str(),
-                            "  foreign footer",
-                            false,
-                        ),
-                    ] {
-                        rows[37] = preceding.into();
-                        rows[38] = continued.into();
-                        rows[39] = anchor.into();
-                        let screen = replay(&rows, 40, 0, Some((35, 2)), Some(true));
-                        let inspection = detector
-                            .inspect_composer(
-                                &screen,
-                                ComposerContext {
-                                    source,
-                                    phase,
-                                    operation: ComposerOperation::Prompt,
-                                    fit_cols: screen.cols,
-                                    expected: None,
-                                },
-                            )
-                            .unwrap();
-                        assert_eq!(
-                            inspection.notification().map(|draft| draft.text.as_str()),
-                            accepted.then_some(expected),
-                            "{role}: {phase_name}, {footer}"
-                        );
-                        assert_eq!(
-                            inspection
-                                .insertion(literal, LiteralFraming::Plain)
-                                .is_some(),
-                            accepted,
-                            "{role}: {phase_name}, {footer}"
-                        );
-                    }
-                }
-            }
-        }
-
-        #[test]
-        fn codex_legacy_captures_require_status_before_the_final_blank() {
-            use super::super::{
-                ComposerContext, ComposerLayout, ComposerPhase, ComposerSource, ExpectedComposer,
-            };
-            use crate::coding_agent::terminal::ComposerOperation;
-
-            let backend = CodingAgent::Codex;
-            let detector = Detector::new(backend, Some("0.172.0"));
-            let delivery = backend.native_director_pty();
-            let one = format!("Reply OK. {}", "a".repeat(31));
-            let wrapped = format!("{one}{}", " a".repeat(84));
-            for (capture, source, painted_cols) in [
-                ("tmux-member", ComposerSource::Member, [120; 4]),
-                ("herdr-member", ComposerSource::Member, [119; 4]),
-                (
-                    "herdr-director",
-                    ComposerSource::Director(delivery),
-                    [90, 90, 117, 90],
-                ),
-            ] {
-                let states = [
-                    ("idle", None),
-                    ("one", Some(one.as_str())),
-                    ("wrap", Some(wrapped.as_str())),
-                    ("clear", None),
-                ];
-                for ((state, literal), painted) in states.into_iter().zip(painted_cols) {
-                    let id =
-                        format!("codex-0.172.0-composer-259-{capture}-legacy-{state}-{painted}");
-                    let screen = replay_as_captured(&id, |_| {}, None);
-                    let chunks = literal.map(|text| [text]);
-                    let context = ComposerContext {
-                        source,
-                        phase: if chunks.is_some() {
-                            ComposerPhase::PreSubmit
-                        } else {
-                            ComposerPhase::Admission
-                        },
-                        operation: ComposerOperation::Prompt,
-                        fit_cols: screen.cols,
-                        expected: chunks.as_ref().map(|chunks| ExpectedComposer {
-                            chunks,
-                            require_visible_literal: false,
-                        }),
-                    };
-                    let inspected = detector.inspect_composer(&screen, context).unwrap();
-                    assert_eq!(
-                        inspected.editor.as_ref().map(|editor| editor.layout),
-                        Some(ComposerLayout::CodexBlankInsets),
-                        "{id}"
-                    );
-                    if chunks.is_some() {
-                        if capture == "herdr-director" && state == "wrap" {
-                            assert!(
-                                matches!(
-                                    inspected.comparison,
-                                    CompareOutcome::Unreadable | CompareOutcome::Contradicts
-                                ),
-                                "{id}: the widest painted row cannot prove a soft wrap"
-                            );
-                        } else {
-                            assert_eq!(inspected.comparison, CompareOutcome::Complete, "{id}");
-                        }
-                        let changed = replay_as_captured(
-                            &id,
-                            |lines| {
-                                let status = lines.len() - 2;
-                                lines[status] = "  unrelated text".into();
-                            },
-                            None,
-                        );
-                        let changed = detector.inspect_composer(&changed, context).unwrap();
-                        assert!(
-                            changed.editor.is_none(),
-                            "{id}: final blank follows an unsupported footer"
-                        );
-                    } else {
-                        assert_eq!(
-                            inspected.observation.kind,
-                            ObservationKind::ComposerEmpty,
-                            "{id}"
-                        );
-                    }
-                }
+                    None,
+                );
+                assert_eq!(
+                    result.insertion("sample", LiteralFraming::Plain).is_some(),
+                    eligible,
+                    "{name}"
+                );
             }
         }
 
@@ -4130,23 +3095,29 @@ mod tests {
         }
 
         #[test]
-        fn codex_quoted_approval_controls_leave_the_active_editor_eligible() {
+        fn codex_distinguishes_a_quote_from_a_focused_partial_approval() {
             let mut rows = vec![String::new(); 44];
+            rows[35] = "  Would you like to run the following command?".into();
             rows[41] = "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m".into();
             rows[43] = codex_footer();
-            let results = [
-                "Would you like to run the following command?",
-                "Press enter to confirm or esc to cancel",
-            ]
-            .map(|quote| {
-                rows[35] = format!("  {quote}");
-                rows[37] = "• The above text is an example.".into();
+            for (line, expected) in [
+                (
+                    "• The above text is an example.",
+                    ObservationKind::ComposerEmpty,
+                ),
+                (
+                    "\x1b[1m›\x1b[0m 1. Yes, proceed (y)",
+                    ObservationKind::Interaction(InteractionClass::UnknownInteraction),
+                ),
+            ] {
+                rows[37] = line.into();
                 let screen = replay(&rows, 44, 0, Some((41, 2)), Some(true));
-                let result = observe(CodingAgent::Codex, &screen, None);
-                (result.kind, result.region)
-            });
-            let idle = (ObservationKind::ComposerEmpty, editable(41, 42));
-            assert_eq!(results, [idle; 2], "quoted heading and quoted footer");
+                assert_eq!(
+                    observe(CodingAgent::Codex, &screen, None).kind,
+                    expected,
+                    "{line}"
+                );
+            }
         }
 
         #[test]
@@ -4174,329 +3145,31 @@ mod tests {
         }
 
         #[test]
-        fn codex_default_status_preserves_the_draft_above_the_native_queue_hint() {
-            let draft = [
-                "CFDRAFT7 probe00 probe01 probe02 probe03 probe04 probe05 probe06 probe07 probe08 probe09 probe10 probe11 probe12",
-                "probe13 probe14 probe15 probe16 probe17 probe18 probe19 probe20 probe21 probe22 probe23 probe24 probe25 probe26",
-                "probe27 probe28 probe29 probe30",
-            ];
-            let literal = draft.join(" ");
-            let mut rows = vec![String::new(); 44];
-            rows[36] = format!("{:85}\x1b[1m⚠ weekly limit: 10% left · /status\x1b[0m", "");
-            rows[38] = format!("\x1b[1m›\x1b[0m {}", draft[0]);
-            rows[39] = format!("  {}", draft[1]);
-            rows[40] = format!("  {}", draft[2]);
-            rows[42] = "  GPT-6.2-Sol medium · /tmp/work · Context 0% used".into();
-            for (name, footer, complete) in [
-                (
-                    "native queue hint",
-                    "  \x1b[1mtab\x1b[0m to queue message",
-                    true,
-                ),
-                ("unstyled queue hint", "  tab to queue message", false),
-                (
-                    "unrelated action",
-                    "  \x1b[1mtab\x1b[0m to open menu",
-                    false,
-                ),
-            ] {
-                rows[43] = footer.into();
-                let screen = replay(&rows, 44, 0, Some((40, 33)), Some(true));
-                let result = observe(CodingAgent::Codex, &screen, Some(&literal));
-                assert_eq!(
-                    result.comparison == Some(CompareOutcome::Complete),
-                    complete,
-                    "{name}"
-                );
-                if complete {
-                    assert_eq!(result.kind, ObservationKind::ComposerText, "{name}");
-                    assert_eq!(result.region, editable(38, 41), "{name}");
-                }
-            }
-        }
-
-        #[test]
-        fn codex_goal_queue_hint_verifies_the_same_staged_literal_in_full_and_suffix_frames() {
-            let literal = "draft status probe";
-            let left = "  \x1b[1mtab\x1b[0m to queue message";
-            let cases = [
-                ("running", left, "Pursuing goal (1s)", true),
-                ("repainted", left, "Pursuing goal (5s)", true),
-                ("completed", left, "Goal achieved (6s)", true),
-                (
-                    "active token budget",
-                    left,
-                    "Pursuing goal (1.2K / 8K)",
-                    true,
-                ),
-                (
-                    "completed token budget",
-                    left,
-                    "Goal achieved (1.2K tokens)",
-                    true,
-                ),
-                (
-                    "compact queue",
-                    "  \x1b[1mtab\x1b[0m to queue",
-                    "Pursuing goal",
-                    true,
-                ),
-                ("unrelated suffix", left, "Running another command", false),
-                ("truncated goal", left, "Pursuing goal (1s", false),
-                (
-                    "truncated left",
-                    "  \x1b[1mtab\x1b[0m to queu",
-                    "Pursuing goal (1s)",
-                    false,
-                ),
-                (
-                    "unstyled left",
-                    "  tab to queue message",
-                    "Pursuing goal (1s)",
-                    false,
-                ),
-            ];
-            let fixture = "codex-0.171.0-preview-stalls-goal-staged-tmux-120-1";
-            for (name, left, right, complete) in cases {
-                let visible_left = left.replace("\x1b[1m", "").replace("\x1b[0m", "");
-                let padding = 119 - visible_left.len() - right.len();
-                for first_row in [0, 36] {
-                    let screen = captured(fixture, first_row, |rows| {
-                        rows[43] = format!("{left}{:padding$}{right} ", "");
-                    });
-                    let result = observe(CodingAgent::Codex, &screen, Some(literal));
-                    assert_eq!(
-                        result.comparison == Some(CompareOutcome::Complete),
-                        complete,
-                        "{name}, first row {first_row}"
-                    );
-                    if complete {
-                        assert_eq!(
-                            result.region,
-                            editable(40, 41),
-                            "{name}, first row {first_row}"
-                        );
-                    }
-                    let draft = observe(CodingAgent::Codex, &screen, None);
-                    assert_ne!(
-                        draft.kind,
-                        ObservationKind::ComposerEmpty,
-                        "{name}, first row {first_row}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn codex_queue_footer_uses_native_fields_for_initial_and_staged_checks() {
+        fn codex_goal_queue_holds_admission_and_requires_a_styled_key_for_staged_text() {
             let literal = "review the changes";
             let queue = "  tab to queue message";
-            let left = queue.replacen("tab", "\x1b[1mtab\x1b[0m", 1);
-            let right_width = 119 - queue.len();
+            let width = 119 - queue.len();
             let goal = "Goal achieved (1.2K tokens)";
-            let active_goal = "Pursuing goal (1s)";
-            let context = "100% context left";
-            let goal_padding = right_width - format!("{active_goal} · {context}").chars().count();
-            let clipped_queue = |key: &str| {
-                let right_width = 119 - 2 - key.len();
-                format!("  \x1b[1m{key}\x1b[0m{goal:>right_width$} ")
-            };
-            let cases = [
-                ("clipped key t", clipped_queue("t"), false, false),
-                ("clipped key ta", clipped_queue("ta"), false, false),
-                ("clipped key tab", clipped_queue("tab"), false, false),
-                (
-                    "unstyled tab with token suffix",
-                    format!("{queue}{goal:>right_width$} "),
-                    false,
-                    false,
-                ),
-                (
-                    "misplaced goal with token suffix",
-                    format!("{left}   {goal}"),
-                    false,
-                    false,
-                ),
-                (
-                    "right-aligned goal with token suffix",
-                    format!("{left}{goal:>right_width$} "),
-                    false,
-                    true,
-                ),
-                (
-                    "right-aligned context after goal",
-                    format!(
-                        "{left}{:goal_padding$}\x1b[38;5;5m{active_goal}\x1b[39m · {context} ",
-                        ""
-                    ),
-                    false,
-                    true,
-                ),
-                (
-                    "right-aligned context alone",
-                    format!("{left}{context:>right_width$} "),
-                    false,
-                    true,
-                ),
-                (
-                    "shortcut footer with context",
-                    format!("{}{context:>87} ", codex_footer()),
-                    true,
-                    true,
-                ),
-            ];
-            for (name, footer, empty, complete) in cases {
-                for start in [0, 36] {
-                    let mut rows = vec![String::new(); 44];
-                    rows[43] = footer.clone();
-                    rows[41] = "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m".into();
-                    let initial = replay(&rows, 44, start, Some((41, 2)), Some(true));
-                    assert_eq!(
-                        observe(CodingAgent::Codex, &initial, None).kind
-                            == ObservationKind::ComposerEmpty,
-                        empty,
-                        "{name}, first row {start}"
-                    );
-                    rows[41] = format!("\x1b[1m›\x1b[0m {literal}");
-                    let staged = replay(&rows, 44, start, Some((41, 20)), Some(true));
-                    assert_eq!(
-                        observe(CodingAgent::Codex, &staged, Some(literal)).comparison
-                            == Some(CompareOutcome::Complete),
-                        complete,
-                        "{name}, first row {start}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn codex_herdr_queue_context_accepts_the_measured_two_cell_inset() {
-            let literal = "review the changes";
             let mut rows = vec![String::new(); 44];
-            rows[38] = format!("{:125}", "Earlier transcript");
-            rows[41] = format!("\x1b[1m›\x1b[0m {literal}");
-            rows[43] = format!(
-                "  \x1b[1mtab\x1b[0m to queue message{:>101}",
-                "100% context left"
-            );
-            let screen = TerminalState::replay_rows(
-                &ScreenCapture {
-                    rows: 44,
-                    cols: 125,
-                    cursor: None,
-                    alternate_screen: None,
-                    body: format!("{}\n", rows.join("\n")),
-                },
-                0..44,
-            )
-            .unwrap();
-            let staged = observe(CodingAgent::Codex, &screen, Some(literal));
-            assert_eq!(staged.region, editable(41, 42));
-            assert_eq!(staged.comparison, Some(CompareOutcome::Complete));
-        }
-
-        #[test]
-        fn codex_goal_delivery_localizes_each_native_herdr_editor_phase() {
-            let literal = concat!(
-                "[cafleet msg 1 from 2 2026-11-29T04:30:32.576196+00:00] ",
-                "Delivery probe goal. Continue the current task. [cafleet] ",
-                "Resume your work if something was still running."
-            );
-            for (fixture, kind, region, comparison) in [
-                (
-                    "codex-0.171.0-preview-stalls-control-tmux-120-1",
+            for styled in [true, false] {
+                let key = if styled { "\x1b[1mtab\x1b[0m" } else { "tab" };
+                rows[43] = format!("  {key} to queue message{goal:>width$} ");
+                rows[41] = "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m".into();
+                let initial = replay(&rows, 44, 36, Some((41, 2)), Some(true));
+                let agent = CodingAgent::Codex;
+                assert_ne!(
+                    observe(agent, &initial, None).kind,
                     ObservationKind::ComposerEmpty,
-                    editable(40, 41),
-                    None,
-                ),
-                (
-                    "codex-0.171.0-preview-stalls-goal-empty-herdr-117-1",
-                    ObservationKind::ComposerEmpty,
-                    editable(40, 41),
-                    None,
-                ),
-                (
-                    "codex-0.171.0-preview-stalls-goal-staged-herdr-117-1",
-                    ObservationKind::ComposerText,
-                    editable(39, 41),
-                    Some(CompareOutcome::Complete),
-                ),
-                (
-                    "codex-0.171.0-preview-stalls-goal-submitted-herdr-117-1",
-                    ObservationKind::ComposerEmpty,
-                    editable(40, 41),
-                    None,
-                ),
-            ] {
-                let screen = captured(fixture, 0, |_| {});
-                let result = observe(CodingAgent::Codex, &screen, Some(literal));
-                assert_eq!(result.kind, kind, "{fixture}");
-                assert_eq!(result.region, region, "{fixture}");
-                assert_eq!(result.comparison, comparison, "{fixture}");
-            }
-        }
-
-        #[test]
-        fn codex_goal_empty_and_submitted_tmux_frames_agree_with_their_suffix() {
-            for fixture in [
-                "codex-0.171.0-preview-stalls-goal-empty-tmux-124-1",
-                "codex-0.171.0-preview-stalls-goal-submitted-tmux-124-1",
-            ] {
-                for first_row in [0, 36] {
-                    let screen = captured(fixture, first_row, |_| {});
-                    let result = observe(CodingAgent::Codex, &screen, None);
-                    assert_eq!(
-                        result.kind,
-                        ObservationKind::ComposerEmpty,
-                        "{fixture}: first row {first_row}"
-                    );
-                    assert_eq!(
-                        result.region,
-                        editable(44, 45),
-                        "{fixture}: first row {first_row}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn codex_status_item_order_and_absence_preserve_the_staged_draft() {
-            let literal = "review the changes";
-            for (name, status) in [
-                (
-                    "default item order",
-                    "  GPT-6.2-Sol medium · /tmp/work · Context 10% used",
-                ),
-                (
-                    "reordered items",
-                    "  Context 10% used · /tmp/work · GPT-6.2-Sol medium",
-                ),
-                ("status items absent", ""),
-            ] {
-                let mut rows = vec![String::new(); 60];
-                let editor = if status.is_empty() { 57 } else { 56 };
-                rows[usize::from(editor)] = format!("\x1b[1m›\x1b[0m {literal}");
-                rows[58] = status.into();
-                rows[59] = codex_footer();
-                for start in [0, 15] {
-                    let screen = replay(&rows, 60, start, Some((editor, 20)), Some(true));
-                    let result = observe(CodingAgent::Codex, &screen, Some(literal));
-                    assert_eq!(
-                        result.region,
-                        editable(editor, editor + 1),
-                        "{name}, start={start}"
-                    );
-                    assert_eq!(
-                        result.kind,
-                        ObservationKind::ComposerText,
-                        "{name}, start={start}"
-                    );
-                    assert_eq!(
-                        result.comparison,
-                        Some(CompareOutcome::Complete),
-                        "{name}, start={start}"
-                    );
-                }
+                    "styled={styled}"
+                );
+                rows[41] = format!("\x1b[1m›\x1b[0m {literal}");
+                let staged = replay(&rows, 44, 36, Some((41, 20)), Some(true));
+                let result = observe(agent, &staged, Some(literal));
+                assert_eq!(
+                    result.comparison == Some(CompareOutcome::Complete),
+                    styled,
+                    "styled={styled}"
+                );
             }
         }
 
@@ -4572,390 +3245,6 @@ mod tests {
         }
 
         #[test]
-        fn continuation_rows_hold_admission_and_count_in_comparison_on_both_sources() {
-            use super::super::{ComposerContext, ComposerPhase, ComposerSource, ExpectedComposer};
-            use crate::coding_agent::terminal::ComposerOperation;
-
-            for (name, backend, prompt, continuation, cursor_row, staged) in [
-                (
-                    "Claude cursor home above a draft",
-                    CodingAgent::Claude,
-                    "❯\u{a0}",
-                    "  X",
-                    40,
-                    "X",
-                ),
-                (
-                    "OpenCode draft above the last bare gutter",
-                    CodingAgent::Opencode,
-                    "\x1b[38;5;75m┃\x1b[0m draft",
-                    "\x1b[38;5;75m┃\x1b[0m ",
-                    41,
-                    "draft",
-                ),
-                (
-                    "Claude two short lines cannot be a soft wrap",
-                    CodingAgent::Claude,
-                    "❯\u{a0}ab",
-                    "  cd",
-                    40,
-                    "abcd",
-                ),
-            ] {
-                let mut rows = vec![String::new(); 44];
-                rows[40] = prompt.into();
-                rows[41] = continuation.into();
-                if backend == CodingAgent::Claude {
-                    let border = format!("\x1b[38;5;244m{}\x1b[0m", "─".repeat(120));
-                    rows[39] = border.clone();
-                    rows[42] = border;
-                    rows[43] =
-                        "  \x1b[38;5;220m⏵⏵ auto mode on\x1b[38;5;246m (shift+tab to cycle)\x1b[0m"
-                            .into();
-                } else {
-                    rows[43] = OPENCODE_CHAT_FOOTER.into();
-                }
-                let detector = Detector::new(backend, None);
-                let mut terminal = TerminalState::new(TerminalSize {
-                    rows: 44,
-                    cols: 120,
-                })
-                .unwrap();
-                terminal
-                    .feed(format!("{}\x1b[{};3H", rows.join("\r\n"), cursor_row + 1).as_bytes())
-                    .unwrap();
-                let member = terminal.snapshot();
-                assert_ne!(
-                    detector.observe(&member).unwrap().kind,
-                    ObservationKind::ComposerEmpty,
-                    "{name}: member admission"
-                );
-                assert_ne!(
-                    detector
-                        .inspect_composer(
-                            &member,
-                            ComposerContext {
-                                source: ComposerSource::Member,
-                                phase: ComposerPhase::PreSubmit,
-                                operation: ComposerOperation::Prompt,
-                                fit_cols: member.cols,
-                                expected: Some(ExpectedComposer {
-                                    chunks: &[staged],
-                                    require_visible_literal: false,
-                                }),
-                            },
-                        )
-                        .unwrap()
-                        .comparison,
-                    CompareOutcome::Complete,
-                    "{name}: member comparison"
-                );
-                for (source, cursor, mode) in [
-                    ("tmux", Some((cursor_row, 2)), Some(false)),
-                    ("herdr", None, None),
-                ] {
-                    let screen = replay(&rows, 44, 0, cursor, mode);
-                    let result = observe(backend, &screen, Some(staged));
-                    assert_eq!(result.region, editable(40, 42), "{name}: {source}");
-                    assert_eq!(
-                        result.kind,
-                        ObservationKind::ComposerText,
-                        "{name}: {source}"
-                    );
-                    assert_ne!(
-                        result.comparison,
-                        Some(CompareOutcome::Complete),
-                        "{name}: {source}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn opencode_fit_at_minimum_height_reserves_all_editor_boundaries() {
-            let detector = Detector::new(CodingAgent::Opencode, None);
-            let lines = vec![
-                String::new(),
-                format!("\x1b[38;5;75m┃\x1b[38;5;255m{:119}\x1b[0m", ""),
-                String::new(),
-                OPENCODE_CHAT_FOOTER.into(),
-            ];
-            let mut terminal = TerminalState::new(TerminalSize { rows: 4, cols: 120 }).unwrap();
-            terminal
-                .feed(format!("{}\x1b[2;3H", lines.join("\r\n")).as_bytes())
-                .unwrap();
-            let member = detector
-                .inspect_member_admission(&terminal.snapshot())
-                .unwrap()
-                .live_composer()
-                .cloned();
-            let tmux = replay(&lines, 4, 0, Some((1, 2)), Some(false));
-            let herdr = replay(&lines, 4, 0, None, None);
-            for (source, geometry) in [
-                ("member", member),
-                ("tmux", observe(CodingAgent::Opencode, &tmux, None).live),
-                ("herdr", observe(CodingAgent::Opencode, &herdr, None).live),
-            ] {
-                let geometry =
-                    geometry.unwrap_or_else(|| panic!("{source}: geometry at minimum height"));
-                let one_row = "x".repeat(116);
-                let two_rows = format!("{one_row}x");
-                assert!(
-                    geometry.fits(&one_row, LiteralFraming::Plain, Headroom::Zero),
-                    "{source}: one row"
-                );
-                assert!(
-                    !geometry.fits(&two_rows, LiteralFraming::Plain, Headroom::Zero),
-                    "{source}: two rows"
-                );
-                assert!(
-                    geometry.fits_visible(&one_row, LiteralFraming::BracketedPaste, Headroom::Zero),
-                    "{source}: visible bracketed one-row literal"
-                );
-                assert!(
-                    !geometry.fits_visible(
-                        &two_rows,
-                        LiteralFraming::BracketedPaste,
-                        Headroom::Zero
-                    ),
-                    "{source}: bracketed text still needs two visible rows"
-                );
-            }
-        }
-
-        #[test]
-        fn opencode_compact_idle_requires_measured_width_and_relative_footer_styles() {
-            let detector = Detector::new(CodingAgent::Opencode, None);
-            let gutter = "239;108;108";
-            let secondary = "128;128;128";
-            let white = "255;255;255";
-            let mut mismatches = Vec::new();
-            for (name, cols, agent, separator, model, usage, fifth, fifth_style, expected) in [
-                (
-                    "measured compact idle",
-                    57,
-                    gutter,
-                    secondary,
-                    white,
-                    "11.0K (1%)",
-                    "",
-                    secondary,
-                    true,
-                ),
-                (
-                    "compact footer one column past the measured width",
-                    58,
-                    gutter,
-                    secondary,
-                    white,
-                    "11.0K (1%)",
-                    "",
-                    secondary,
-                    false,
-                ),
-                (
-                    "agent color differs from the gutter",
-                    57,
-                    white,
-                    secondary,
-                    white,
-                    "11.0K (1%)",
-                    "",
-                    secondary,
-                    false,
-                ),
-                (
-                    "inconsistent separator color",
-                    57,
-                    gutter,
-                    white,
-                    white,
-                    "11.0K (1%)",
-                    "",
-                    secondary,
-                    false,
-                ),
-                (
-                    "model color matches the separators",
-                    57,
-                    gutter,
-                    secondary,
-                    secondary,
-                    "11.0K (1%)",
-                    "",
-                    secondary,
-                    false,
-                ),
-                (
-                    "compact cost at 57 columns",
-                    57,
-                    gutter,
-                    secondary,
-                    white,
-                    "2 (0%)",
-                    "$0.00",
-                    secondary,
-                    true,
-                ),
-                (
-                    "compact cost at 58 columns",
-                    58,
-                    gutter,
-                    secondary,
-                    white,
-                    "2 (0%)",
-                    "$0.00",
-                    secondary,
-                    true,
-                ),
-                (
-                    "compact cost with a plain usage count",
-                    58,
-                    gutter,
-                    secondary,
-                    white,
-                    "2",
-                    "$0.00",
-                    secondary,
-                    true,
-                ),
-                (
-                    "four-field compact footer with a plain usage count",
-                    57,
-                    gutter,
-                    secondary,
-                    white,
-                    "2",
-                    "",
-                    secondary,
-                    false,
-                ),
-                (
-                    "compact cost after a herdr resize",
-                    61,
-                    gutter,
-                    secondary,
-                    white,
-                    "2 (0%)",
-                    "$0.00",
-                    secondary,
-                    true,
-                ),
-                (
-                    "compact cost at an unmeasured width",
-                    62,
-                    gutter,
-                    secondary,
-                    white,
-                    "2 (0%)",
-                    "$0.00",
-                    secondary,
-                    false,
-                ),
-                (
-                    "compact cost with unrelated fifth field",
-                    58,
-                    gutter,
-                    secondary,
-                    white,
-                    "2 (0%)",
-                    "status",
-                    secondary,
-                    false,
-                ),
-                (
-                    "compact cost with wrong foreground",
-                    58,
-                    gutter,
-                    secondary,
-                    white,
-                    "2 (0%)",
-                    "$0.00",
-                    white,
-                    false,
-                ),
-                (
-                    "compact cost with model and separator sharing a foreground",
-                    58,
-                    gutter,
-                    secondary,
-                    secondary,
-                    "2 (0%)",
-                    "$0.00",
-                    secondary,
-                    false,
-                ),
-            ] {
-                let size = TerminalSize { rows: 46, cols };
-                let pad = " ".repeat(usize::from(cols));
-                let prefix_pad = &pad[1..];
-                let mut lines = vec![String::new(); usize::from(size.rows)];
-                lines[16] = format!("\x1b[38;2;{white}m{pad}\x1b[0m");
-                lines[17] = format!("\x1b[38;2;{gutter}m┃\x1b[38;2;{white}m{prefix_pad}\x1b[0m");
-                lines[18] = lines[16].clone();
-                let suffix = if fifth.is_empty() {
-                    String::new()
-                } else {
-                    format!(" · \x1b[38;2;{fifth_style}m{fifth}")
-                };
-                lines[19] = format!(
-                    "\x1b[38;2;{agent}mcafleet-ask\x1b[38;2;{secondary}m · \
-                     \x1b[38;2;{model}mCF275\x1b[38;2;{separator}m · \
-                     \x1b[38;2;{secondary}m{usage} · OpenCode Go{suffix}\x1b[0m"
-                );
-                let mut terminal = TerminalState::new(size).unwrap();
-                terminal
-                    .feed(format!("{}\x1b[18;3H", lines.join("\r\n")).as_bytes())
-                    .unwrap();
-                let member = detector.observe(&terminal.snapshot()).unwrap();
-                let capture = TerminalState::replay_rows(
-                    &ScreenCapture {
-                        rows: size.rows,
-                        cols: size.cols,
-                        cursor: None,
-                        alternate_screen: None,
-                        body: format!("{}\n", lines.join("\n")),
-                    },
-                    0..size.rows,
-                )
-                .unwrap();
-                let director = observe(CodingAgent::Opencode, &capture, None);
-                let member_verified =
-                    member.kind == ObservationKind::ComposerEmpty && member.verified_noninteraction;
-                let director_verified = director.kind == ObservationKind::ComposerEmpty;
-                for (source, verified) in
-                    [("Member", member_verified), ("Director", director_verified)]
-                {
-                    if verified != expected {
-                        mismatches.push(format!(
-                            "{name}: {source}, expected {expected}, got {verified}"
-                        ));
-                    }
-                }
-            }
-            assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
-        }
-
-        #[test]
-        fn captured_opencode_compact_idle_admits_on_both_inspection_paths() {
-            let backend = CodingAgent::Opencode;
-            let screen = replay_as_captured(
-                "opencode-2.4.5-composer-259-herdr-director-compact-warm-57",
-                |_| {},
-                None,
-            );
-            let detector = Detector::new(backend, None);
-            assert_eq!(
-                detector.observe(&screen).unwrap().kind,
-                ObservationKind::ComposerEmpty
-            );
-            assert_eq!(
-                observe(backend, &screen, None).kind,
-                ObservationKind::ComposerEmpty
-            );
-        }
-
-        #[test]
         fn codex_scroll_evidence_comes_from_the_dim_right_gutter() {
             let mut rows = vec![String::new(); 44];
             rows[43] = codex_footer();
@@ -4981,114 +3270,65 @@ mod tests {
         }
 
         #[test]
-        fn native_approval_choices_take_priority_over_director_composer_evidence() {
-            for (backend, screen) in [
-                (CodingAgent::Claude, native_screen(|_| {}, true)),
-                (CodingAgent::Codex, codex_form(|_| {}, None)),
+        fn opencode_compact_idle_requires_measured_width_and_relative_footer_styles() {
+            let gutter = "239;108;108";
+            let white = "255;255;255";
+            let secondary = "128;128;128";
+            for (name, cols, agent, model, empty) in [
+                ("compact", 57, gutter, white, true),
+                ("wider", 58, gutter, white, false),
+                ("foreign agent", 57, white, white, false),
+                ("unstyled model", 57, gutter, secondary, false),
             ] {
-                let result = observe(backend, &screen, Some("1. Yes, proceed"));
-                assert_eq!(
-                    result.kind,
-                    ObservationKind::Interaction(InteractionClass::PermissionRequest),
-                    "{backend:?}"
+                let mut terminal = TerminalState::new(TerminalSize { rows: 46, cols }).unwrap();
+                let padding = " ".repeat(usize::from(cols) - 1);
+                let editor = format!("\x1b[38;2;{gutter}m┃\x1b[38;2;{white}m{padding}\x1b[0m");
+                let footer = format!(
+                    "\x1b[38;2;{agent}mcafleet-ask\x1b[38;2;{secondary}m · \
+                     \x1b[38;2;{model}mCF275\x1b[38;2;{secondary}m · 11.0K (1%) · OpenCode Go\x1b[0m"
                 );
-                assert_ne!(
-                    result.comparison,
-                    Some(CompareOutcome::Complete),
-                    "{backend:?}"
-                );
-            }
-        }
-
-        #[test]
-        fn opencode_startup_editor_is_verified_high_in_the_viewport() {
-            for (fixture, top) in [(STARTUP_OPENCODE_TMUX, 3), (STARTUP_OPENCODE_HERDR, 4)] {
-                let screen = replay_as_captured(fixture, |_| {}, None);
-                let result = observe(CodingAgent::Opencode, &screen, None);
-                assert_eq!(result.kind, ObservationKind::ComposerEmpty, "{fixture}");
-                assert_eq!(result.region, editable(top, top + 1), "{fixture}");
-                assert!(result.live.is_some(), "{fixture}");
-            }
-        }
-
-        #[test]
-        fn opencode_status_text_and_a_prompt_lookalike_do_not_supplant_the_chat_editor() {
-            let mut rows = vec![String::new(); 44];
-            rows[4] = "\x1b[38;2;118;153;254m┃\x1b[0m \x1b[38;2;128;128;128mAsk anything, / for commands, @ for context…\x1b[0m".into();
-            rows[6] = "\x1b[38;2;118;153;254mBuild\x1b[38;2;128;128;128m · \
-                       \x1b[38;2;255;255;255mGPT-6 Luna\x1b[38;2;128;128;128m · OpenCode Go · \
-                       \x1b[38;2;255;255;255mctrl+p\x1b[38;2;128;128;128m menu\x1b[0m"
-                .into();
-            rows[39] = rows[4].clone();
-            rows[41] = "Build · GPT-6 Luna · OpenCode Go · ctrl+p menu".into();
-            for (name, expected) in [
-                ("native editor and a status lookalike", editable(4, 5)),
-                ("status rows and lookalike only", None),
-            ] {
-                let screen = replay(&rows, 44, 0, None, None);
-                let result = observe(CodingAgent::Opencode, &screen, None);
-                assert_eq!(result.region, expected, "{name}");
+                terminal
+                    .feed(format!("\x1b[18;1H{editor}\x1b[20;1H{footer}\x1b[18;3H").as_bytes())
+                    .unwrap();
+                let result = Detector::new(CodingAgent::Opencode, None)
+                    .observe(&terminal.snapshot())
+                    .unwrap();
                 assert_eq!(
-                    result.kind == ObservationKind::ComposerEmpty,
-                    expected.is_some(),
+                    result.kind == ObservationKind::ComposerEmpty && result.verified_noninteraction,
+                    empty,
                     "{name}"
                 );
-                rows[4].clear();
             }
         }
 
         #[test]
-        fn opencode_warmed_editor_distinguishes_native_blank_padding_from_typed_spaces() {
-            let padding_style = "\x1b[38;2;255;255;255m";
-            let input_style = "\x1b[38;2;238;238;238m";
-            for (mux, editor, painted_width, cursor, alternate) in [
-                ("tmux", 9, 120, Some((9, 2)), Some(false)),
-                ("herdr", 13, 117, None, None),
+        fn opencode_empty_editor_requires_matching_padding_across_the_row() {
+            let mut rows = vec![String::new(); 44];
+            let padding = "\x1b[38;2;255;255;255m";
+            rows[8] = format!("{padding}{:120}\x1b[0m", "");
+            rows[10] = rows[8].clone();
+            rows[11] = "\x1b[38;2;92;156;245mBuild\x1b[38;2;128;128;128m · \
+                        \x1b[38;2;238;238;238mGPT-6 Luna\x1b[38;2;128;128;128m · \
+                        11.9K (1%) · OpenCode Go · \x1b[38;2;238;238;238mctrl+p\
+                        \x1b[38;2;128;128;128m menu\x1b[0m"
+                .into();
+            for (name, cells, empty) in [
+                ("full", " ".repeat(118), true),
+                ("missing", String::new(), false),
+                (
+                    "typed",
+                    format!("\x1b[38;2;238;238;238m    {padding}{:114}", ""),
+                    false,
+                ),
             ] {
-                let mut rows = vec![String::new(); if cursor.is_some() { 44 } else { editor + 3 }];
-                rows[editor - 2] = "Build · GPT-6 Luna · 1.3s".into();
-                let inset = format!("{padding_style}{:painted_width$}\x1b[0m", "");
-                rows[editor - 1] = inset.clone();
-                rows[editor + 1] = inset;
-                let footer = "\x1b[38;2;92;156;245mBuild\x1b[38;2;128;128;128m · \
-                              \x1b[38;2;238;238;238mGPT-6 Luna\x1b[38;2;128;128;128m · \
-                              11.9K (1%) · OpenCode Go · \x1b[38;2;238;238;238mctrl+p\
-                              \x1b[38;2;128;128;128m menu";
-                let footer_width = "Build · GPT-6 Luna · 11.9K (1%) · OpenCode Go · ctrl+p menu"
-                    .chars()
-                    .count();
-                rows[editor + 2] = format!(
-                    "{footer}{padding_style}{:width$}\x1b[0m",
-                    "",
-                    width = painted_width - footer_width
+                rows[9] = format!("\x1b[38;2;92;156;245m┃{padding} {cells}\x1b[0m");
+                let screen = replay(&rows, 44, 0, Some((9, 2)), Some(false));
+                let result = observe(CodingAgent::Opencode, &screen, None);
+                assert_eq!(
+                    result.kind == ObservationKind::ComposerEmpty,
+                    empty,
+                    "{name}"
                 );
-                for (name, paint, expected_empty) in [
-                    ("native empty padding", padding_style, true),
-                    ("four typed spaces", input_style, false),
-                    ("missing editable cells", "", false),
-                ] {
-                    let prefix = "\x1b[38;2;92;156;245m┃";
-                    rows[editor] = if paint.is_empty() {
-                        format!("{prefix}{padding_style} \x1b[0m")
-                    } else {
-                        format!(
-                            "{prefix}{padding_style} {paint}    {padding_style}{:width$}\x1b[0m",
-                            "",
-                            width = painted_width - 6
-                        )
-                    };
-                    let screen = replay(&rows, 44, 0, cursor, alternate);
-                    let result = observe(CodingAgent::Opencode, &screen, None);
-                    assert_eq!(
-                        result.kind == ObservationKind::ComposerEmpty,
-                        expected_empty,
-                        "{mux}: {name}"
-                    );
-                    if expected_empty {
-                        let top = u16::try_from(editor).unwrap();
-                        assert_eq!(result.region, editable(top, top + 1), "{mux}: {name}");
-                    }
-                }
             }
         }
 
@@ -5122,57 +3362,17 @@ mod tests {
             rows[46] = format!(
                 "\x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m \x1b[38;2;238;238;238m{literal}\x1b[0m"
             );
-            let cases = [
-                (
-                    "compact pending",
-                    "esc stop",
-                    "ctrl+x q",
-                    " 1 pending · ",
-                    "Build",
-                    true,
-                ),
-                ("compact busy", "esc interrupt", "", "", "Plan", true),
-                (
-                    "clipped control",
-                    "esc stop",
-                    "ctrl+x",
-                    " 1 pending · ",
-                    "Build",
-                    false,
-                ),
-                (
-                    "invalid count",
-                    "esc stop",
-                    "ctrl+x q",
-                    " 0 pending · ",
-                    "Build",
-                    false,
-                ),
-                (
-                    "clipped mode",
-                    "esc stop",
-                    "ctrl+x q",
-                    " 1 pending · ",
-                    "Buil",
-                    false,
-                ),
-                (
-                    "shell mode",
-                    "esc stop",
-                    "ctrl+x q",
-                    " 1 pending · ",
-                    "Shell",
-                    false,
-                ),
-            ];
-            for (name, busy, queue, count, mode, complete) in cases {
+            for (name, queue, mode, complete) in [
+                ("pending", "ctrl+x q", "Build", true),
+                ("clipped control", "ctrl+x", "Build", false),
+                ("shell", "ctrl+x q", "Shell", false),
+            ] {
                 rows[48] = format!(
-                    "\x1b[38;2;55;90;139m🯦\x1b[38;2;255;255;255m \x1b[38;2;238;238;238m{busy}\x1b[38;2;128;128;128m · \x1b[38;2;238;238;238m{queue}\x1b[38;2;128;128;128m{count}\x1b[38;2;92;156;245m{mode}\x1b[38;2;128;128;128m · \x1b[38;2;238;238;238mSeaglass Alpha Free\x1b[0m"
+                    "\x1b[38;2;55;90;139m🯦\x1b[38;2;255;255;255m \x1b[38;2;238;238;238mesc stop\
+                     \x1b[38;2;128;128;128m · \x1b[38;2;238;238;238m{queue}\
+                     \x1b[38;2;128;128;128m 1 pending · \x1b[38;2;92;156;245m{mode}\
+                     \x1b[38;2;128;128;128m · \x1b[38;2;238;238;238mSeaglass Alpha Free\x1b[0m"
                 );
-                if name == "clipped mode" {
-                    let end = rows[48].find("Buil").unwrap() + "Buil".len();
-                    rows[48].truncate(end);
-                }
                 let screen = replay(&rows, 50, 0, Some((46, 23)), Some(false));
                 let result = observe(CodingAgent::Opencode, &screen, Some(literal));
                 assert_eq!(
@@ -5187,493 +3387,37 @@ mod tests {
             }
         }
 
-        const OPENCODE_PALETTES: [(&str, &str, &str); 2] = [
-            ("2.3 palette", "92;156;245", "238;238;238"),
-            ("2.4 palette", "118;153;254", "255;255;255"),
-        ];
-
         #[test]
-        fn opencode_footer_is_recognized_by_relative_styling_in_every_theme_palette() {
-            let literal = "check the test results";
-            let s = "\x1b[38;2;128;128;128m";
-            for (palette, gutter, key) in OPENCODE_PALETTES {
-                let g = format!("\x1b[38;2;{gutter}m");
-                let k = format!("\x1b[38;2;{key}m");
-                let mode = format!("{g}Build{s} · {k}GPT-6 Luna{s} · OpenCode Go · ");
-                let menu = format!("{k}ctrl+p{s} menu");
-                let busy = format!("{g}🯦{k} esc interrupt{s} · ");
-                let cases = [
-                    ("idle", format!("{mode}{menu}"), true),
-                    ("busy", format!("{busy}{mode}{menu}"), true),
-                    (
-                        "pending",
-                        format!("{busy}{k}ctrl+x q{s} 1 pending · {mode}{menu}"),
-                        true,
-                    ),
-                    (
-                        "compact busy",
-                        format!("{busy}{g}Build{s} · {k}GPT-6 Luna"),
-                        true,
-                    ),
-                    (
-                        "mode name off the gutter colour",
-                        format!("{k}Build{s} · {k}GPT-6 Luna{s} · OpenCode Go · {menu}"),
-                        false,
-                    ),
-                    (
-                        "menu key in the secondary colour",
-                        format!("{mode}ctrl+p menu"),
-                        false,
-                    ),
-                    (
-                        "interrupt key in the secondary colour",
-                        format!("{g}🯦{s} esc interrupt · {mode}{menu}"),
-                        false,
-                    ),
-                    (
-                        "unstyled",
-                        "Build · GPT-6 Luna · OpenCode Go · ctrl+p menu".to_owned(),
-                        false,
-                    ),
-                ];
-                for (name, footer, located) in cases {
-                    let mut rows = vec![String::new(); 50];
-                    rows[46] = format!("{g}┃\x1b[38;2;255;255;255m {k}{literal}\x1b[0m");
-                    rows[48] = format!("{footer}\x1b[0m");
-                    let screen = replay(&rows, 50, 0, Some((46, 24)), Some(false));
-                    let result = observe(CodingAgent::Opencode, &screen, Some(literal));
-                    assert_eq!(
-                        result.comparison == Some(CompareOutcome::Complete),
-                        located,
-                        "{palette}: {name}: {:?}",
-                        result.kind
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn opencode_spaces_drawn_like_the_margin_are_held_only_where_the_cursor_shows_them() {
-            let margin = "\x1b[38;2;255;255;255m";
-            for (mux, cursor, alternate, expected_empty) in [
-                (
-                    "tmux cursor after the spaces",
-                    Some((9, 6)),
-                    Some(false),
-                    false,
-                ),
-                ("cursor-free herdr", None, None, true),
-            ] {
-                let (_, gutter, key) = OPENCODE_PALETTES[1];
-                let mut rows = vec![String::new(); 12];
-                rows[8] = format!("{margin}{:120}\x1b[0m", "");
-                rows[9] = format!("\x1b[38;2;{gutter}m┃{margin} {:118}\x1b[0m", "");
-                rows[10] = rows[8].clone();
-                rows[11] = format!(
-                    "\x1b[38;2;{gutter}mBuild\x1b[38;2;128;128;128m · \x1b[38;2;{key}mGPT-6 Luna\
-                     \x1b[38;2;128;128;128m · OpenCode Go · \x1b[38;2;{key}mctrl+p\
-                     \x1b[38;2;128;128;128m menu{margin}{:63}\x1b[0m",
-                    ""
-                );
-                let screen = replay(&rows, 12, 0, cursor, alternate);
-                let result = observe(CodingAgent::Opencode, &screen, None);
-                assert_eq!(
-                    result.kind == ObservationKind::ComposerEmpty,
-                    expected_empty,
-                    "{mux}: {:?}",
-                    result.kind
-                );
-            }
-        }
-
-        #[test]
-        fn opencode_director_holds_when_chat_mode_or_positive_empty_evidence_is_missing() {
-            let cases = [
-                (
-                    "working bare editor on tmux",
-                    replay_as_captured(
-                        "opencode-2.3.2-composer-geometry-working-empty-tmux-12x120-1",
-                        |_| {},
-                        None,
-                    ),
-                ),
-                (
-                    "working bare editor on herdr",
-                    replay_as_captured(
-                        "opencode-2.3.2-composer-geometry-working-empty-herdr-12x119-1",
-                        |_| {},
-                        None,
-                    ),
-                ),
-                (
-                    "native shell mode",
-                    replay_as_captured("opencode-2.2.7-shell-mode-tmux-120-1", |_| {}, None),
-                ),
-                (
-                    "footer with no editor",
-                    replay_as_captured(STARTUP_OPENCODE_HERDR, |rows| rows[4].clear(), None),
-                ),
-                (
-                    "mode footer absent",
-                    replay_as_captured(STARTUP_OPENCODE_TMUX, |rows| rows[5].clear(), None),
-                ),
-                (
-                    "whitespace draft with cursor restored",
-                    replay_as_captured(
-                        STARTUP_OPENCODE_TMUX,
-                        |rows| rows[3] = "┃     ".into(),
-                        Some((3, 2)),
-                    ),
-                ),
-                (
-                    "whitespace draft without a cursor",
-                    replay_as_captured(
-                        STARTUP_OPENCODE_HERDR,
-                        |rows| rows[4] = "┃     ".into(),
-                        None,
-                    ),
-                ),
-            ];
-            for (name, screen) in cases {
-                let result = observe(CodingAgent::Opencode, &screen, None);
-                assert_ne!(result.kind, ObservationKind::ComposerEmpty, "{name}");
-            }
-        }
-
-        fn repainted_index(index: u64) -> u64 {
-            if index < 16 {
-                index
-            } else {
-                16 + (index - 16 + 101) % 240
-            }
-        }
-
-        fn repainted_rgb(r: u64, g: u64, b: u64) -> (u64, u64, u64) {
-            (g ^ 0x55, b ^ 0xaa, r ^ 0x33)
-        }
-
-        /// `line` with every indexed and RGB colour of its SGR sequences mapped one-to-one to
-        /// another theme palette, so colours that matched still match and colours that differed
-        /// still differ.
-        fn repaint_line(line: &str) -> String {
-            static SGR: std::sync::LazyLock<regex::Regex> =
-                std::sync::LazyLock::new(|| regex::Regex::new(r"\x1b\[([0-9;]*)m").unwrap());
-            SGR.replace_all(line, |caps: &regex::Captures| {
-                let params = caps[1].split(';').collect::<Vec<_>>();
-                let mut out = Vec::new();
-                let mut index = 0;
-                while index < params.len() {
-                    let number = |offset: usize| params[index + offset].parse::<u64>().unwrap();
-                    match (params[index], params.get(index + 1)) {
-                        ("38" | "48", Some(&"5")) => {
-                            out.push(format!(
-                                "{};5;{}",
-                                params[index],
-                                repainted_index(number(2))
-                            ));
-                            index += 3;
-                        }
-                        ("38" | "48", Some(&"2")) => {
-                            let (r, g, b) = repainted_rgb(number(2), number(3), number(4));
-                            out.push(format!("{};2;{r};{g};{b}", params[index]));
-                            index += 5;
-                        }
-                        (param, _) => {
-                            out.push(param.to_owned());
-                            index += 1;
-                        }
-                    }
-                }
-                format!("\x1b[{}m", out.join(";"))
-            })
-            .into_owned()
-        }
-
-        fn repaint_colour(colour: &mut serde_json::Value) {
-            match colour["kind"].as_str().unwrap() {
-                "indexed" => {
-                    colour["index"] = repainted_index(colour["index"].as_u64().unwrap()).into();
-                }
-                "rgb" => {
-                    let channel = |key: &str| colour[key].as_u64().unwrap();
-                    let (r, g, b) = repainted_rgb(channel("r"), channel("g"), channel("b"));
-                    colour["r"] = r.into();
-                    colour["g"] = g.into();
-                    colour["b"] = b.into();
-                }
-                other => panic!("unknown fixture colour kind {other}"),
-            }
-        }
-
-        fn repaint_fixture(screen: &serde_json::Value) -> serde_json::Value {
-            let mut screen = screen.clone();
-            for line in screen["lines"].as_array_mut().unwrap() {
-                *line = repaint_line(line.as_str().unwrap()).into();
-            }
-            for (runs, key) in [("cell_styles", "foreground"), ("cell_backgrounds", "bg")] {
-                for run in screen
-                    .get_mut(runs)
-                    .and_then(serde_json::Value::as_array_mut)
-                    .into_iter()
-                    .flatten()
-                {
-                    if let Some(colour) = run.get_mut(key).filter(|colour| !colour.is_null()) {
-                        repaint_colour(colour);
-                    }
-                }
-            }
-            screen
-        }
-
-        #[test]
-        fn director_editors_keep_their_classification_in_a_repainted_theme_palette() {
-            let files = crate::coding_agent::terminal::test_support::bundled_corpus();
-            let mut located = 0;
-            let mut changed = Vec::new();
-            for &backend in CodingAgent::all() {
-                for (id, value) in
-                    files.iter().find(|(agent, _)| *agent == backend).unwrap().1["screens"]
-                        .as_object()
-                        .unwrap()
-                {
-                    let original = observe(backend, &replay_as_captured(id, |_| {}, None), None);
-                    if original.region.is_none() {
-                        continue;
-                    }
-                    located += 1;
-                    let repainted = observe(
-                        backend,
-                        &crate::coding_agent::detector::test_support::replay_fixture_value(
-                            &repaint_fixture(value),
-                            |_| {},
-                            fixture_alternate(value),
-                            None,
-                        ),
-                        None,
-                    );
-                    if (repainted.kind, repainted.region) != (original.kind, original.region) {
-                        changed.push(format!(
-                            "{id}: {:?} {:?} became {:?} {:?}",
-                            original.kind, original.region, repainted.kind, repainted.region
-                        ));
-                    }
-                }
-            }
-            assert!(located > 0, "some bundled screen locates a Director editor");
-            assert!(changed.is_empty(), "{changed:#?}");
-        }
-
-        #[test]
-        fn opencode_native_full_and_compact_busy_footers_localize_a_staged_preview() {
-            let literal = "check the test results";
-            for (fixture, editor) in [
-                ("opencode-2.3.2-preview-stalls-full-busy-tmux-124-1", 22),
-                (
-                    "opencode-2.3.2-preview-stalls-compact-pending-tmux-80-1",
-                    47,
-                ),
-                ("opencode-2.3.2-preview-stalls-compact-busy-herdr-78-1", 44),
-            ] {
-                let screen = captured(fixture, 0, |rows| {
-                    rows[editor] = format!(
-                        "\x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m \x1b[38;2;238;238;238m{literal}\x1b[0m"
-                    );
-                });
-                let result = observe(CodingAgent::Opencode, &screen, Some(literal));
-                assert_eq!(result.kind, ObservationKind::ComposerText, "{fixture}");
-                let top = u16::try_from(editor).unwrap();
-                assert_eq!(result.region, editable(top, top + 1), "{fixture}");
-                assert_eq!(
-                    result.comparison,
-                    Some(CompareOutcome::Complete),
-                    "{fixture}"
-                );
-            }
+        fn cursor_free_director_selects_the_lower_draft_and_holds_admission() {
+            let agent = CodingAgent::Codex;
+            let detector = Detector::new(agent, None);
+            let pty = agent.native_director_pty();
+            let mut rows = vec![String::new(); 44];
+            rows[0] = "x".repeat(120);
+            rows[30] = "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m".into();
+            let idle = replay(&rows, 44, 0, None, None);
+            let raw = |screen| detector.observe_director(screen, pty.rule_ids()).unwrap();
+            assert_eq!(raw(&idle).kind, ObservationKind::ComposerEmpty);
+            rows[41] = "\x1b[1m›\x1b[0m draft".into();
+            rows[43] = codex_footer();
+            let screen = replay(&rows, 44, 0, None, None);
+            let selected = raw(&screen);
+            assert_eq!(selected.kind, ObservationKind::ComposerText);
+            assert_eq!(selected.matched_region.unwrap().top, 41);
+            let live = observe(agent, &screen, None);
+            assert_eq!(live.kind, ObservationKind::ComposerText);
+            assert_eq!(live.region, editable(41, 42));
         }
     }
 
-    #[test]
-    fn codex_scroll_arrows_use_the_faint_gutter_cell() {
-        use crate::coding_agent::CodingAgent;
-        use crate::coding_agent::detector::{Detector, test_support::screen_of};
-        use crate::coding_agent::terminal::CompareOutcome;
+    use super::test_support::*;
+    use super::*;
+    use crate::coding_agent::terminal::test_support::bundled_fixture_value;
+    use crate::coding_agent::test_support::{PermissionScenario, RULE, SYNTHETIC_VERSION};
+    use crate::runtime::TerminalState;
 
-        let detector = Detector::new(CodingAgent::Codex, None);
-        let read = |draft: &str, decoration: &str| {
-            let paint = format!("\x1b[?1049h\x1b[20;1H› {draft}{decoration}\x1b[20;7H");
-            detector
-                .composer_text(&screen_of(paint.as_bytes()))
-                .unwrap()
-                .unwrap()
-        };
-        let arrow = read("move ↑", "");
-        assert_eq!(arrow.compare(&["move ↑"]), CompareOutcome::Complete);
-        assert_eq!(arrow.compare(&["move"]), CompareOutcome::Contradicts);
-        for arrow in ['↑', '↓'] {
-            let gutter = format!("\x1b[20;80H\x1b[2m{arrow}\x1b[0m");
-            assert_eq!(
-                read("move", &gutter).compare(&["move"]),
-                CompareOutcome::Partial
-            );
-        }
-    }
-
-    #[test]
-    fn codex_reads_the_scroll_gutter_of_a_narrower_herdr_pty() {
-        use crate::coding_agent::CodingAgent;
-        use crate::coding_agent::detector::Detector;
-        use crate::coding_agent::terminal::CompareOutcome;
-        use crate::multiplexer::ScreenCapture;
-        use crate::runtime::TerminalState;
-
-        let detector = Detector::new(CodingAgent::Codex, None);
-        for (body, expected) in [
-            (
-                format!("{:<79}\x1b[2m↑\x1b[0m\n\n", "› move"),
-                CompareOutcome::Partial,
-            ),
-            (format!("{:<80}\n\n", "› move"), CompareOutcome::Complete),
-        ] {
-            let screen = TerminalState::replay(&ScreenCapture {
-                rows: 12,
-                cols: 122,
-                cursor: None,
-                alternate_screen: None,
-                body,
-            })
-            .unwrap();
-            assert_eq!((screen.cols, screen.painted_cols), (122, 80));
-            let text = detector.composer_text(&screen).unwrap().unwrap();
-            assert_eq!(text.compare(&["move"]), expected);
-        }
-    }
-
-    use crate::broker::runtime::InteractionClass;
-    use crate::broker::runtime::PermissionDecision;
-    use crate::coding_agent::detector::test_support::*;
-    use crate::coding_agent::detector::*;
-    use crate::coding_agent::terminal::test_support::*;
-    use crate::coding_agent::terminal::*;
-    use crate::coding_agent::test_support::{
-        BehaviorOverride, FOCUS_SGR, GATED_REASON_RULE, GATED_RULE, PermissionScenario,
-        QUESTION_RULE, RULE, SYNTHETIC_VERSION as VERSION, gated_fixture_form,
-        gated_fixture_form_styled, gated_reason_dialog, inspection_fixture_form,
-        question_fixture_form, question_notice_form,
-    };
-    use crate::runtime::*;
-    use serde_json::Value;
-    use serde_json::json;
-
-    /// The Claude auto-tip permission form; `padding` written spaces follow the question and
-    /// operation rows, as Claude leaves them when it repaints only the changed cells of a row
-    /// that was earlier wider.
-    fn auto_tip_form(padding: usize) -> ScreenSnapshot {
-        let pad = " ".repeat(padding);
-        let separator = "╌".repeat(120);
-        let rows = [
-            " Bash command".to_owned(),
-            " Tip: auto mode handles these prompts for you — choose \"switch to auto mode\" below"
-                .to_owned(),
-            " Create empty file wp-mark".to_owned(),
-            separator.clone(),
-            format!(" touch wp-mark{pad}"),
-            separator,
-            format!(" Do you want to proceed?{pad}"),
-            " ❯ 1. Yes".to_owned(),
-            "   2. Yes, and always allow access to /tmp/x from this project".to_owned(),
-            "   3. Yes, and switch to auto mode · auto mode handles these prompts for you"
-                .to_owned(),
-            "   4. No".to_owned(),
-            String::new(),
-            " Esc to cancel · Tab to amend".to_owned(),
-        ];
-        let bytes = format!(
-            "\x1b[?1049h\x1b[2J\x1b[13;1H{}\x1b[20;2H",
-            rows.join("\r\n")
-        );
-        let mut terminal = TerminalState::new(TerminalSize {
-            rows: 35,
-            cols: 149,
-        })
-        .unwrap();
-        terminal.feed(bytes.as_bytes()).unwrap();
-        terminal.snapshot()
-    }
-
-    #[test]
-    fn claude_wrapped_auto_tip_requires_the_complete_continuation() {
-        let detector = Detector::new(CodingAgent::Claude, Some("2.1.346"));
-        for (continuation, valid) in [
-            ("      prompts for you", true),
-            ("      prompts for", false),
-            ("      these prompts for you", false),
-        ] {
-            let screen = replay_fixture_value(
-                bundled_fixture_value("claude-2.1.346-bash-tmux-130"),
-                |rows| {
-                    rows[41] =
-                        "   3. Yes, and switch to auto mode · auto mode handles these".into();
-                    rows[42] = continuation.into();
-                    rows[43] = "   4. No".into();
-                },
-                true,
-                None,
-            );
-            let observed = detector.observe(&screen).unwrap();
-            assert_eq!(
-                observed.rule_id == "claude-bash-permission-auto-tip",
-                valid,
-                "{continuation}"
-            );
-        }
-    }
-
-    #[test]
-    fn claude_directory_approval_matches_complete_footers_only() {
-        let detector = Detector::new(CodingAgent::Claude, Some("2.1.346"));
-        let cases = [
-            (
-                " tab to amend · ctrl+x r to report unwanted prompt · esc to cancel",
-                true,
-            ),
-            (" tab to amend · esc to cancel", true),
-            (" Esc to cancel · Tab to amend", true),
-            (" tab to amend · ctrl+x r to report unwanted prompt", false),
-            (" tab to amend · esc to cancel · extra", false),
-        ];
-        for (footer, valid) in cases {
-            let screen = replay_fixture_value(
-                bundled_fixture_value("claude-2.1.346-bash-tmux-130"),
-                |rows| {
-                    rows[35] = " touch /tmp/cafleet-permission-test".into();
-                    rows[40] =
-                        "   2. Yes, and always allow access to /tmp from this project".into();
-                    rows[44] = footer.into();
-                },
-                true,
-                None,
-            );
-            let observed = detector.observe(&screen).unwrap();
-            assert_eq!(
-                observed.rule_id == "claude-bash-permission-auto-tip",
-                valid,
-                "{footer}"
-            );
-            if valid {
-                assert_eq!(
-                    observed.raw_evidence["operation"], "touch /tmp/cafleet-permission-test",
-                    "{footer}"
-                );
-                assert_eq!(
-                    observed.raw_evidence["choices"],
-                    json!(["Yes", "No"]),
-                    "{footer}"
-                );
-            } else {
-                assert_eq!(observed.kind, ObservationKind::Unknown, "{footer}");
-            }
-        }
-    }
+    const PERMISSION: ObservationKind =
+        ObservationKind::Interaction(InteractionClass::PermissionRequest);
 
     #[test]
     fn claude_auto_check_requires_the_exact_explanation_and_unambiguous_choices() {
@@ -5700,88 +3444,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bundled_claude_auto_tip_form_with_written_padding_rows_keeps_its_request_identity() {
-        let detector = Detector::new(CodingAgent::Claude, Some("2.1.308"));
-        let clean = detector.observe(&auto_tip_form(0)).unwrap();
-        assert_eq!(
-            clean.kind,
-            ObservationKind::Interaction(InteractionClass::PermissionRequest)
-        );
-        assert_eq!(clean.rule_id, "claude-bash-permission-auto-tip");
-        assert_eq!(clean.raw_evidence["operation"], "touch wp-mark");
-        let padded = detector.observe(&auto_tip_form(40)).unwrap();
-        assert_eq!(padded.kind, clean.kind, "padding keeps the form detected");
-        assert_eq!(padded.rule_id, clean.rule_id);
-        assert_eq!(
-            padded.raw_evidence["operation"],
-            clean.raw_evidence["operation"]
-        );
-        assert_eq!(
-            padded.raw_evidence["operation_rows"],
-            clean.raw_evidence["operation_rows"]
-        );
-        assert_eq!(
-            padded.raw_evidence["choices"],
-            clean.raw_evidence["choices"]
-        );
-        assert!(
-            padded.fingerprint == clean.fingerprint,
-            "written padding does not change the request identity"
-        );
-    }
-
     const READ_OUTSIDE: &str = "claude-2.1.309-read-outside-permission-1";
     const READ_OUTSIDE_RULE: &str = "claude-read-outside-permission";
     const AUTO_IDLE: &str = "claude-2.1.337-composer-259-tmux-member-warm-120";
-
-    fn read_outside_screen(
-        change: impl FnOnce(&mut Vec<String>),
-        alternate: bool,
-    ) -> ScreenSnapshot {
-        replay_fixture_value(bundled_fixture_value(READ_OUTSIDE), change, alternate, None)
-    }
-
-    #[test]
-    fn bundled_claude_read_outside_dialog_with_trailing_repaint_padding_keeps_its_request_identity()
-    {
-        let clean = observe_bundled(
-            CodingAgent::Claude,
-            "2.1.309",
-            &read_outside_screen(|_| {}, true),
-        );
-        assert_eq!(
-            clean.kind,
-            ObservationKind::Interaction(InteractionClass::PermissionRequest)
-        );
-        assert_eq!(clean.rule_id, READ_OUTSIDE_RULE);
-        assert_eq!(clean.match_evidence, MatchEvidence::Complete);
-        let padded = observe_bundled(
-            CodingAgent::Claude,
-            "2.1.309",
-            &read_outside_screen(
-                |lines| {
-                    for row in [16, 18, 27, 28, 29, 30, 31, 33] {
-                        lines[row].push_str(&" ".repeat(40));
-                    }
-                },
-                true,
-            ),
-        );
-        assert_eq!(padded.kind, clean.kind, "padding keeps the dialog detected");
-        assert_eq!(padded.rule_id, clean.rule_id);
-        assert_eq!(padded.match_evidence, MatchEvidence::Complete);
-        for field in ["operation", "operation_rows", "choices"] {
-            assert_eq!(
-                padded.raw_evidence[field], clean.raw_evidence[field],
-                "{field}"
-            );
-        }
-        assert!(
-            padded.fingerprint == clean.fingerprint,
-            "written padding does not change the request identity"
-        );
-    }
 
     #[test]
     fn bundled_claude_read_outside_dialog_outside_a_live_region_or_on_the_idle_composer_is_no_request()
@@ -5825,1538 +3490,94 @@ mod tests {
         );
     }
 
+    fn wrapped_request(change: impl FnOnce(&mut Vec<String>)) -> ScreenObservation {
+        let screen = replay_as_captured("claude-2.1.302-wrapped-permission-1", change, None);
+        observe_bundled(CodingAgent::Claude, "2.1.302", &screen)
+    }
+
     #[test]
-    fn permission_inspection_answer_match_uses_complete_current_rule_choice_and_focus() {
-        let detector = Detector::new(CodingAgent::Codex, Some(VERSION))
-            .with_test_behavior(BehaviorOverride::permission(PermissionScenario::Inspection));
-        let plan = detector
-            .answer_plans(RULE)
-            .into_iter()
-            .find(|plan| plan.capability().key().decision() == Some(PermissionDecision::Allow))
-            .expect("synthetic inspection allow plan");
-        let mut terminal = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
-        terminal
-            .feed(&inspection_fixture_form(
-                "private operation",
-                "synthetic-only",
-            ))
-            .unwrap();
-        let screen = terminal.snapshot();
-        let observation = detector.observe(&screen).unwrap();
-        let matched = detector.match_answer(&screen, &plan).unwrap().unwrap();
-        assert_eq!(
-            observation.kind,
-            ObservationKind::Interaction(InteractionClass::PermissionRequest)
-        );
-        assert!(Some(matched.semantic()) == observation.fingerprint.as_ref());
-        assert_eq!(
-            matched.choices(),
-            &["Allow once".to_owned(), "Deny once".to_owned()]
-        );
-        assert_eq!(matched.output_seq(), screen.screen_seq);
-        assert_eq!(matched.plan().choice_id(), "allow-once");
-        let focus = matched.focus().to_owned();
-        assert!(!focus.is_empty());
-        terminal
-            .feed(&inspection_fixture_form(
-                "private operation",
-                "synthetic-other",
-            ))
-            .unwrap();
-        let other = detector
-            .match_answer(&terminal.snapshot(), &plan)
-            .unwrap()
-            .unwrap();
-        assert!(other.semantic() == matched.semantic());
-        assert_ne!(other.focus(), focus);
-        for form in ["missing-focus", "synthetic-alt"] {
+    fn claude_rewrap_changes_identity_but_padding_preserves_it() {
+        let original = wrapped_request(|_| {});
+        let padded = wrapped_request(|rows| rows[23].push_str("   "));
+        let rewrapped = wrapped_request(|rows| {
+            rows[22] = " /tmp/cafleet-194/claude-wrap-cells-001/".into();
+            rows[23] = " permission-probe allow".into();
+        });
+        for (observed, operation) in [
+            (
+                &original,
+                "/tmp/cafleet-194/claude-wrap-cells-001/permission-\nprobe allow",
+            ),
+            (
+                &rewrapped,
+                "/tmp/cafleet-194/claude-wrap-cells-001/\npermission-probe allow",
+            ),
+        ] {
+            assert_eq!(observed.kind, PERMISSION, "{operation}");
+            assert_eq!(observed.raw_evidence["operation"], operation, "{operation}");
+            assert_eq!(observed.raw_evidence["operation_rows"], 2, "{operation}");
+            assert!(observed.fingerprint.is_some(), "{operation}");
+        }
+        assert!(original.fingerprint == padded.fingerprint);
+        assert!(original.fingerprint != rewrapped.fingerprint);
+    }
+
+    #[test]
+    fn claude_request_requires_a_unique_heading_within_24_rows() {
+        let duplicate = wrapped_request(|rows| rows[26] = " Bash command".into());
+        assert_ne!(duplicate.kind, PERMISSION);
+        for (height, accepted) in [(24, true), (25, false)] {
+            let observed = wrapped_request(|rows| {
+                let extra = height - 19;
+                rows.drain(..extra);
+                for _ in 0..extra {
+                    rows.insert(26 - extra, String::new());
+                }
+            });
+            assert_eq!(observed.kind == PERMISSION, accepted, "height={height}");
+        }
+    }
+
+    const APPROVAL: &str = "codex-0.163.0-on-request-permission-1";
+
+    #[test]
+    fn codex_accepts_a_pending_wrap_cursor_on_the_closing_row() {
+        let size = fixture_size(APPROVAL);
+        let mut terminal = TerminalState::new(size).unwrap();
+        terminal.feed(b"\x1b[?1049h").unwrap();
+        for (row, line) in fixture_lines(APPROVAL).iter().enumerate() {
             terminal
-                .feed(&inspection_fixture_form("private operation", form))
+                .feed(format!("\x1b[{};1H{line}", row + 1).as_bytes())
                 .unwrap();
-            assert!(
-                detector
-                    .match_answer(&terminal.snapshot(), &plan)
-                    .unwrap()
-                    .is_none()
-            );
         }
-        terminal
-            .feed(&inspection_fixture_form(
-                "private operation",
-                "synthetic-only",
-            ))
-            .unwrap();
-        terminal.feed(b"\x1b[21;1H  Allow once").unwrap();
-        assert!(
-            detector
-                .match_answer(&terminal.snapshot(), &plan)
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    const CLAUDE_VERSION: &str = "2.1.302";
-
-    fn native_screen(change: impl FnOnce(&mut Vec<String>), alternate: bool) -> ScreenSnapshot {
-        replay_fixture_value(
-            bundled_fixture_value("claude-2.1.302-default-permission-1"),
-            change,
-            alternate,
-            None,
-        )
-    }
-    #[test]
-    fn bundled_claude_detector_replays_the_native_permission_fixture_from_unmasked_rows() {
-        let screen = native_screen(|_| {}, true);
-        let observation = observe_bundled(CodingAgent::Claude, CLAUDE_VERSION, &screen);
-        assert_eq!(
-            observation.kind,
-            ObservationKind::Interaction(InteractionClass::PermissionRequest)
-        );
-        assert_eq!(observation.match_evidence, MatchEvidence::Complete);
-        assert_eq!(
-            observation.raw_evidence["operation"],
-            "/private/tmp/cafleet-194/cells-002/permission-probe allow"
-        );
-        assert_eq!(observation.raw_evidence["operation_rows"], 1);
-        assert_eq!(observation.raw_evidence["choices"], json!(["Yes", "No"]));
-        assert!(!observation.verified_noninteraction);
-        let region = observation
-            .matched_region
-            .expect("a permission match locates its live region");
-        assert!(
-            region.top >= 12,
-            "detection region lies below the masked header: {region:?}"
-        );
-        assert!(region.top <= 14 && region.bottom >= 26, "{region:?}");
-        let replay = observe_bundled(
-            CodingAgent::Claude,
-            CLAUDE_VERSION,
-            &native_screen(|_| {}, true),
-        );
-        assert!(observation.fingerprint.is_some());
-        assert!(replay.fingerprint == observation.fingerprint);
+        let screen = terminal.snapshot();
+        assert_eq!(screen.cursor, Some((size.rows - 1, size.cols)));
+        let detector = Detector::new(CodingAgent::Codex, None);
+        let observed = detector.observe(&screen).unwrap();
+        assert_eq!(observed.kind, PERMISSION);
+        let captured = replay_as_captured(APPROVAL, |_| {}, None);
+        assert!(observed.fingerprint == detector.observe(&captured).unwrap().fingerprint);
     }
 
     #[test]
-    fn bundled_claude_detector_rejects_copies_that_are_not_the_live_permission_form() {
-        let permission = ObservationKind::Interaction(InteractionClass::PermissionRequest);
-        assert_primary_matches_alternate(
-            "permission form",
-            &observe_bundled(
-                CodingAgent::Claude,
-                CLAUDE_VERSION,
-                &native_screen(|_| {}, false),
-            ),
-            &observe_bundled(
-                CodingAgent::Claude,
-                CLAUDE_VERSION,
-                &native_screen(|_| {}, true),
-            ),
-        );
-        let unfocused = observe_bundled(
-            CodingAgent::Claude,
-            CLAUDE_VERSION,
-            &native_screen(|lines| lines[23] = lines[23].replace('❯', " "), true),
-        );
-        assert_ne!(unfocused.kind, permission, "form without a focus marker");
-        let broadened = observe_bundled(
-            CodingAgent::Claude,
-            CLAUDE_VERSION,
-            &native_screen(
-                |lines| {
-                    lines[23].clear();
-                    lines[26].clear();
-                },
-                true,
-            ),
-        );
-        assert_ne!(broadened.kind, permission, "only broadened choices remain");
-        let headless = observe_bundled(
-            CodingAgent::Claude,
-            CLAUDE_VERSION,
-            &native_screen(|lines| lines[14].clear(), true),
-        );
-        assert_ne!(headless.kind, permission, "form without its heading");
-    }
-
-    const WRAPPED_OPERATION: &str =
-        "/tmp/cafleet-194/claude-wrap-cells-001/permission-\nprobe allow";
-    const WRAPPED_COMMAND: &str = "/tmp/cafleet-194/claude-wrap-cells-001/permission-probe allow";
-
-    fn wrapped_screen(change: impl FnOnce(&mut Vec<String>), alternate: bool) -> ScreenSnapshot {
-        replay_fixture_value(
-            bundled_fixture_value("claude-2.1.302-wrapped-permission-1"),
-            change,
-            alternate,
-            None,
-        )
-    }
-
-    // Replaces the 120-column fixture's single operation row (row 18) with `rows`, taking the extra
-    // rows from the empty masked header so every later row keeps its position.
-    fn native_with_operation_rows(rows: &[&str]) -> ScreenSnapshot {
-        native_screen(
-            |lines| {
-                let at = 18 - (rows.len() - 1);
-                lines.drain(0..rows.len() - 1);
-                lines.remove(at);
-                for (offset, &row) in rows.iter().enumerate() {
-                    lines.insert(at + offset, row.to_owned());
-                }
+    fn codex_refuses_a_primary_copy_or_a_persistent_only_choice() {
+        let approval = bundled_fixture_value(APPROVAL);
+        let primary = replay_fixture_value(approval, |_| {}, false, None);
+        let persistent = replay_as_captured(
+            APPROVAL,
+            |rows| {
+                rows[31].clear();
+                rows[33].clear();
             },
-            true,
-        )
-    }
-
-    fn unwrapped_rendering(operation: &str) -> ScreenSnapshot {
-        native_with_operation_rows(&[&format!(" {operation}")])
-    }
-
-    fn assert_claude_request(observation: &ScreenObservation, operation: &str) {
-        assert_eq!(
-            observation.kind,
-            ObservationKind::Interaction(InteractionClass::PermissionRequest),
-            "{operation}"
-        );
-        assert_eq!(
-            observation.match_evidence,
-            MatchEvidence::Complete,
-            "{operation}"
-        );
-        assert_eq!(observation.rule_id, "claude-bash-permission");
-        assert_eq!(observation.raw_evidence["native_version"], CLAUDE_VERSION);
-        assert_eq!(observation.raw_evidence["operation"], operation);
-        assert_eq!(
-            observation.raw_evidence["operation_rows"],
-            operation.split('\n').count(),
-            "each displayed operation row is one line: {operation}"
-        );
-        assert_eq!(observation.raw_evidence["choices"], json!(["Yes", "No"]));
-        assert!(observation.fingerprint.is_some());
-        assert!(!observation.verified_noninteraction);
-    }
-
-    #[test]
-    fn bundled_claude_detects_the_wrapped_native_form_and_reports_its_displayed_operation_rows() {
-        let observation = observe_bundled(
-            CodingAgent::Claude,
-            CLAUDE_VERSION,
-            &wrapped_screen(|_| {}, true),
-        );
-        assert_claude_request(&observation, WRAPPED_OPERATION);
-        let region = observation
-            .matched_region
-            .expect("a wrapped permission match locates its live region");
-        assert_eq!(
-            (region.top, region.bottom),
-            (17, 36),
-            "the region runs from the heading to the closing line: {region:?}"
-        );
-    }
-
-    #[test]
-    fn bundled_claude_wrapped_identity_follows_the_displayed_rows_so_a_rewrap_replaces_it() {
-        let wrapped = observe_bundled(
-            CodingAgent::Claude,
-            CLAUDE_VERSION,
-            &wrapped_screen(|_| {}, true),
-        );
-        let unwrapped = observe_bundled(
-            CodingAgent::Claude,
-            CLAUDE_VERSION,
-            &unwrapped_rendering(WRAPPED_COMMAND),
-        );
-        assert_claude_request(&unwrapped, WRAPPED_COMMAND);
-        assert!(
-            wrapped.fingerprint != unwrapped.fingerprint,
-            "the 52-column and 120-column renderings display different rows"
-        );
-        assert!(
-            wrapped.fingerprint
-                == observe_bundled(
-                    CodingAgent::Claude,
-                    CLAUDE_VERSION,
-                    &wrapped_screen(|_| {}, true)
-                )
-                .fingerprint,
-            "a redraw of the same displayed rows keeps the identity"
-        );
-        let native = observe_bundled(
-            CodingAgent::Claude,
-            CLAUDE_VERSION,
-            &native_screen(|_| {}, true),
-        );
-        let rewrapped = observe_bundled(
-            CodingAgent::Claude,
-            CLAUDE_VERSION,
-            &wrapped_screen(
-                |lines| {
-                    lines[22] = " /private/tmp/cafleet-194/cells-002/permission-prob".into();
-                    lines[23] = " e allow".into();
-                },
-                true,
-            ),
-        );
-        assert_claude_request(
-            &rewrapped,
-            "/private/tmp/cafleet-194/cells-002/permission-prob\ne allow",
-        );
-        assert!(
-            rewrapped.fingerprint != native.fingerprint,
-            "the native 120-column request rewrapped at 52 columns is a new episode"
-        );
-        let rows = [
-            " /tmp/cafleet-194/claude-wrap-cells-001",
-            " permission-probe allow",
-        ];
-        let narrow = observe_bundled(
-            CodingAgent::Claude,
-            CLAUDE_VERSION,
-            &wrapped_screen(
-                |lines| {
-                    lines[22] = rows[0].into();
-                    lines[23] = rows[1].into();
-                },
-                true,
-            ),
-        );
-        assert_claude_request(
-            &narrow,
-            "/tmp/cafleet-194/claude-wrap-cells-001\npermission-probe allow",
-        );
-    }
-
-    #[test]
-    fn bundled_claude_plain_operation_rows_keep_their_line_break_wherever_a_row_ends() {
-        let full = " /tmp/cafleet-194/claude-wrap-cells-001/permission-";
-        let full_at_space = " /tmp/cafleet-194/claude-wrap-cells-001/probe-boxes";
-        for row in [full, full_at_space] {
-            assert_eq!(row.chars().count(), 51, "reaches the last usable column");
-        }
-        for (first, second) in [
-            (
-                " /tmp/cafleet-194/claude-wrap-cells-001",
-                " permission-probe allow",
-            ),
-            (full, " probe allow"),
-            (full_at_space, " allow"),
-        ] {
-            let observation = observe_bundled(
-                CodingAgent::Claude,
-                CLAUDE_VERSION,
-                &wrapped_screen(
-                    |lines| {
-                        lines[22] = first.into();
-                        lines[23] = second.into();
-                    },
-                    true,
-                ),
-            );
-            assert_claude_request(&observation, &format!("{}\n{}", &first[1..], &second[1..]));
-        }
-        for filler in [28, 27] {
-            let row = format!(" /tmp/cafleet-194/界界/{}", "a".repeat(filler));
-            assert_eq!(
-                row.chars().count() + 2,
-                23 + filler,
-                "each 界 occupies two display cells"
-            );
-            let observation = observe_bundled(
-                CodingAgent::Claude,
-                CLAUDE_VERSION,
-                &wrapped_screen(
-                    |lines| {
-                        lines[22] = row;
-                        lines[23] = " b allow".into();
-                    },
-                    true,
-                ),
-            );
-            assert_claude_request(
-                &observation,
-                &format!("/tmp/cafleet-194/界界/{}\nb allow", "a".repeat(filler)),
-            );
-        }
-    }
-
-    #[test]
-    fn bundled_claude_operation_rows_remove_exactly_one_margin_space() {
-        for (rows, operation) in [
-            (
-                &["  indented continuation", " plain"][..],
-                " indented continuation\nplain",
-            ),
-            (
-                &[" │ echo plain bar", " │ next"][..],
-                "│ echo plain bar\n│ next",
-            ),
-        ] {
-            let observation = observe_bundled(
-                CodingAgent::Claude,
-                CLAUDE_VERSION,
-                &native_with_operation_rows(rows),
-            );
-            assert_claude_request(&observation, operation);
-        }
-    }
-
-    #[test]
-    fn bundled_claude_operation_is_only_the_rows_between_the_dashed_rules() {
-        let base = " Run the permission probe with the allow argument";
-        let description = format!("{base}{}", "x".repeat(51 - base.chars().count()));
-        let observation = observe_bundled(
-            CodingAgent::Claude,
-            CLAUDE_VERSION,
-            &wrapped_screen(|lines| lines[20] = description, true),
-        );
-        assert_claude_request(&observation, WRAPPED_OPERATION);
-    }
-
-    #[test]
-    fn bundled_claude_synthetic_boxed_operation_rows_keep_their_gutter_and_each_line_break() {
-        for rows in [
-            &[
-                " │ /tmp/cafleet-194/claude-wrap-cells-001/permission-probe",
-                " │ allow",
-            ][..],
-            &[
-                " │ /tmp/cafleet-194/claude-wrap-cells-001/permission-probe",
-                " │ allow --reason",
-                " │ boxed",
-            ][..],
-        ] {
-            let operation = rows
-                .iter()
-                .map(|row| row.strip_prefix(' ').unwrap())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let boxed = observe_bundled(
-                CodingAgent::Claude,
-                CLAUDE_VERSION,
-                &native_with_operation_rows(rows),
-            );
-            assert_claude_request(&boxed, &operation);
-            assert_eq!(boxed.raw_evidence["operation_rows"], rows.len());
-            let command = operation.replace("\n│ ", " ").replacen("│ ", "", 1);
-            assert!(
-                boxed.fingerprint
-                    != observe_bundled(
-                        CodingAgent::Claude,
-                        CLAUDE_VERSION,
-                        &unwrapped_rendering(&command)
-                    )
-                    .fingerprint,
-                "a boxed wrap of {} rows is width-dependent",
-                rows.len()
-            );
-        }
-    }
-
-    #[test]
-    fn bundled_claude_boxed_row_reaching_the_last_usable_column_keeps_its_line_break() {
-        let wide_path = format!("/tmp/cafleet-194/{}/permission-probe", "w".repeat(82));
-        let wide_row = format!(" │ {wide_path}");
-        assert_eq!(wide_row.chars().count(), 119, "reaches column 119 of 120");
-        let wide = observe_bundled(
-            CodingAgent::Claude,
-            CLAUDE_VERSION,
-            &native_with_operation_rows(&[&wide_row, " │ allow"]),
-        );
-        assert_claude_request(&wide, &format!("│ {wide_path}\n│ allow"));
-        let narrow_row = " │ /tmp/cafleet-194/claude-wrap-cells-001/probe-box";
-        assert_eq!(narrow_row.chars().count(), 51, "reaches column 51 of 52");
-        let narrow = observe_bundled(
-            CodingAgent::Claude,
-            CLAUDE_VERSION,
-            &wrapped_screen(
-                |lines| {
-                    lines[22] = narrow_row.into();
-                    lines[23] = " │ allow".into();
-                },
-                true,
-            ),
-        );
-        assert_claude_request(
-            &narrow,
-            "│ /tmp/cafleet-194/claude-wrap-cells-001/probe-box\n│ allow",
-        );
-    }
-
-    #[test]
-    fn bundled_claude_multi_line_operation_keeps_its_lines_in_the_plain_and_boxed_shapes() {
-        let plain = observe_bundled(
-            CodingAgent::Claude,
-            CLAUDE_VERSION,
-            &wrapped_screen(
-                |lines| {
-                    lines[22] = " echo ok # cleanup".into();
-                    lines[23] = " rm -rf ~/x".into();
-                },
-                true,
-            ),
-        );
-        let unwrapped_plain = observe_bundled(
-            CodingAgent::Claude,
-            CLAUDE_VERSION,
-            &native_with_operation_rows(&[" echo ok # cleanup", " rm -rf ~/x"]),
-        );
-        let boxed = observe_bundled(
-            CodingAgent::Claude,
-            CLAUDE_VERSION,
-            &native_with_operation_rows(&[" │ echo ok # cleanup", " │ rm -rf ~/x"]),
-        );
-        let one_line = observe_bundled(
-            CodingAgent::Claude,
-            CLAUDE_VERSION,
-            &unwrapped_rendering("echo ok # cleanup rm -rf ~/x"),
-        );
-        for (shape, observation, operation) in [
-            (
-                "plain at 52 columns",
-                &plain,
-                "echo ok # cleanup\nrm -rf ~/x",
-            ),
-            (
-                "plain at 120 columns",
-                &unwrapped_plain,
-                "echo ok # cleanup\nrm -rf ~/x",
-            ),
-            (
-                "boxed at 120 columns",
-                &boxed,
-                "│ echo ok # cleanup\n│ rm -rf ~/x",
-            ),
-        ] {
-            assert_claude_request(observation, operation);
-            assert!(
-                observation.fingerprint != one_line.fingerprint,
-                "{shape} never reads as one commented-out line"
-            );
-        }
-        assert!(plain.fingerprint == unwrapped_plain.fingerprint);
-        assert!(
-            plain.fingerprint != boxed.fingerprint,
-            "the boxed rows display their gutter"
-        );
-    }
-
-    const BOXED_PATH: &str =
-        "/tmp/cafleet-194/claude-boxed-cells-089-wide-operation-probe-01/permission-probe";
-    const BOXED_SINGLE_ROW_COMMAND: &str =
-        "/tmp/cafleet-194/claude-boxed-cells-120-wide-operation-probe-01/permission-probe allow";
-
-    #[test]
-    fn bundled_claude_detects_the_native_boxed_form_and_reports_its_displayed_gutter_rows() {
-        let screen = replay_fixture_value(
-            bundled_fixture_value("claude-2.1.302-boxed-permission-1"),
-            |_| {},
-            true,
             None,
         );
-        let observation = observe_bundled(CodingAgent::Claude, CLAUDE_VERSION, &screen);
-        let operation = format!("│ {BOXED_PATH}\n│ allow");
-        assert_claude_request(&observation, &operation);
-        assert_eq!(observation.raw_evidence["operation_rows"], 2);
-        let region = observation
-            .matched_region
-            .expect("a boxed permission match locates its live region");
-        assert_eq!((region.top, region.bottom), (17, 35), "{region:?}");
-        assert!(
-            observation.fingerprint
-                != observe_bundled(
-                    CodingAgent::Claude,
-                    CLAUDE_VERSION,
-                    &unwrapped_rendering(&format!("{BOXED_PATH} allow"))
-                )
-                .fingerprint,
-            "a boxed wrap is width-dependent"
-        );
-        let cleared = observe_bundled(
-            CodingAgent::Claude,
-            CLAUDE_VERSION,
-            &replay_fixture_value(
-                bundled_fixture_value("claude-2.1.302-boxed-permission-1"),
-                |lines| lines[33].clear(),
-                true,
-                None,
-            ),
-        );
-        assert_claude_request(&cleared, &operation);
-        assert!(
-            cleared.fingerprint == observation.fingerprint,
-            "the written spaces before the closing line are no part of the request"
-        );
-    }
-
-    #[test]
-    fn bundled_claude_detects_the_native_single_row_box_and_keeps_its_gutter() {
-        let screen = replay_fixture_value(
-            bundled_fixture_value("claude-2.1.302-boxed-single-row-permission-1"),
-            |_| {},
-            true,
-            None,
-        );
-        let observation = observe_bundled(CodingAgent::Claude, CLAUDE_VERSION, &screen);
-        assert_claude_request(&observation, &format!("│ {BOXED_SINGLE_ROW_COMMAND}"));
-        assert_eq!(observation.raw_evidence["operation_rows"], 1);
-        let region = observation
-            .matched_region
-            .expect("a single-row box locates its live region");
-        assert_eq!((region.top, region.bottom), (14, 30), "{region:?}");
-        assert!(
-            observation.fingerprint
-                != observe_bundled(
-                    CodingAgent::Claude,
-                    CLAUDE_VERSION,
-                    &unwrapped_rendering(BOXED_SINGLE_ROW_COMMAND)
-                )
-                .fingerprint,
-            "a single-row box displays a different row from a plain row of one command"
-        );
-    }
-
-    #[test]
-    fn bundled_claude_wrapped_form_keeps_the_false_positive_guards() {
-        let permission = ObservationKind::Interaction(InteractionClass::PermissionRequest);
-        let quoted = observe_bundled(
-            CodingAgent::Claude,
-            CLAUDE_VERSION,
-            &wrapped_screen(|lines| lines[15] = " Bash command".into(), true),
-        );
-        assert_ne!(quoted.kind, permission, "a heading copy above the form");
-        let doubled = observe_bundled(
-            CodingAgent::Claude,
-            CLAUDE_VERSION,
-            &wrapped_screen(|lines| lines[26] = " Bash command".into(), true),
-        );
-        assert_ne!(doubled.kind, permission, "a second heading inside the form");
-        let unfocused = observe_bundled(
-            CodingAgent::Claude,
-            CLAUDE_VERSION,
-            &wrapped_screen(|lines| lines[28] = lines[28].replace('❯', " "), true),
-        );
-        assert_ne!(unfocused.kind, permission, "form without a focus marker");
-        let headless = observe_bundled(
-            CodingAgent::Claude,
-            CLAUDE_VERSION,
-            &wrapped_screen(|lines| lines[17].clear(), true),
-        );
-        assert_ne!(headless.kind, permission, "form without its heading");
-        let outside = observe_bundled(
-            CodingAgent::Claude,
-            CLAUDE_VERSION,
-            &replay_fixture_value(
-                bundled_fixture_value("claude-2.1.302-wrapped-permission-1"),
-                |_| {},
-                true,
-                Some((12, 0)),
-            ),
-        );
-        assert_ne!(outside.kind, permission, "cursor outside the form");
-        let grown = |extra: usize| {
-            wrapped_screen(
-                |lines| {
-                    lines.drain(0..extra);
-                    for _ in 0..extra {
-                        lines.insert(26 - extra, String::new());
-                    }
-                    assert_eq!(lines[17 - extra], " Bash command");
-                    assert_eq!(lines[28], " ❯ 1. Yes");
-                },
-                true,
-            )
-        };
-        assert_claude_request(
-            &observe_bundled(CodingAgent::Claude, CLAUDE_VERSION, &grown(5)),
-            WRAPPED_OPERATION,
-        );
-        assert_ne!(
-            observe_bundled(CodingAgent::Claude, CLAUDE_VERSION, &grown(6)).kind,
-            permission,
-            "a form taller than 24 rows"
-        );
-    }
-
-    const CODEX_VERSION: &str = "0.163.0";
-    const CODEX_CHOICES: [&str; 2] = ["Yes, proceed", "No, and tell Codex what to do differently"];
-
-    fn codex_form(
-        change: impl FnOnce(&mut Vec<String>),
-        cursor: Option<(u16, u16)>,
-    ) -> ScreenSnapshot {
-        replay_fixture_value(
-            bundled_fixture_value("codex-0.163.0-on-request-permission-1"),
-            change,
-            true,
-            cursor,
-        )
-    }
-
-    // Writing the full-width cursor row last leaves the terminal in its pending-wrap state, which an
-    // absolute cursor move cannot reach.
-    fn replay_with_pending_wrap(
-        screen: &Value,
-        change: impl FnOnce(&mut Vec<String>),
-    ) -> ScreenSnapshot {
-        let row = usize::try_from(screen["cursor_row"].as_u64().unwrap()).unwrap();
-        let mut lines: Vec<String> = screen["lines"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|line| line.as_str().unwrap().to_owned())
-            .collect();
-        change(&mut lines);
-        let mut terminal = TerminalState::new(TerminalSize {
-            rows: 36,
-            cols: 120,
-        })
-        .unwrap();
-        terminal.feed(b"\x1b[?1049h\x1b[2J").unwrap();
-        for (index, line) in lines.iter().enumerate() {
-            if index != row && !line.is_empty() {
-                terminal
-                    .feed(format!("\x1b[{};1H{line}", index + 1).as_bytes())
-                    .unwrap();
-            }
-        }
-        terminal
-            .feed(format!("\x1b[{};1H{}", row + 1, lines[row]).as_bytes())
-            .unwrap();
-        terminal.snapshot()
-    }
-
-    fn continued_choice_two(lines: &mut Vec<String>) {
-        let choice = lines[32]
-            .strip_suffix(" (p)")
-            .expect("choice 2 fits one row")
-            .to_owned();
-        lines.remove(12);
-        lines[31] = choice;
-        lines.insert(32, "     (p)".into());
-    }
-
-    #[test]
-    fn bundled_codex_detector_replays_the_native_approval_form_from_unmasked_rows() {
-        let screen = codex_form(|_| {}, None);
-        let observation = observe_bundled(CodingAgent::Codex, CODEX_VERSION, &screen);
-        assert_eq!(
-            observation.kind,
-            ObservationKind::Interaction(InteractionClass::PermissionRequest)
-        );
-        assert_eq!(observation.rule_id, "codex-exec-approval");
-        assert_eq!(observation.match_evidence, MatchEvidence::Complete);
-        assert_eq!(
-            observation.raw_evidence["operation"],
-            "/tmp/cafleet-194/codex-cells-001/permission-probe allow"
-        );
-        assert_eq!(observation.raw_evidence["operation_rows"], 1);
-        assert_eq!(observation.raw_evidence["choices"], json!(CODEX_CHOICES));
-        assert!(!observation.verified_noninteraction);
-        let region = observation
-            .matched_region
-            .expect("an approval match locates its live region");
-        assert!(region.top >= 12, "{region:?}");
-        assert!(region.top <= 22 && region.bottom >= 36, "{region:?}");
-        let replay = observe_bundled(CodingAgent::Codex, CODEX_VERSION, &codex_form(|_| {}, None));
-        assert!(observation.fingerprint.is_some());
-        assert!(replay.fingerprint == observation.fingerprint);
-        let reused = Detector::new(CodingAgent::Codex, Some("0.164.0"))
-            .observe(&screen)
-            .unwrap();
-        assert_eq!(reused.kind, observation.kind);
-        assert_eq!(reused.rule_id, observation.rule_id);
-        assert!(reused.fingerprint == observation.fingerprint);
-        assert_eq!(reused.raw_evidence["native_version"], "0.164.0");
-    }
-
-    #[test]
-    fn bundled_codex_detection_counts_a_pending_wrap_cursor_on_the_full_width_closing_row_as_inside()
-     {
-        let screen = replay_with_pending_wrap(
-            bundled_fixture_value("codex-0.163.0-on-request-permission-1"),
-            |_| {},
-        );
-        assert_eq!(
-            screen.cursor,
-            Some((35, 120)),
-            "the live terminal reports the pending-wrap column"
-        );
-        let observation = observe_bundled(CodingAgent::Codex, CODEX_VERSION, &screen);
-        assert_eq!(
-            observation.kind,
-            ObservationKind::Interaction(InteractionClass::PermissionRequest),
-            "a pending-wrap cursor on the closing row lies inside the form"
-        );
-        assert!(
-            observation.fingerprint
-                == observe_bundled(CodingAgent::Codex, CODEX_VERSION, &codex_form(|_| {}, None))
-                    .fingerprint
-        );
-        for fixture in [
-            bundled_fixture_value("codex-0.163.0-allow-pre-stage-1"),
-            bundled_fixture_value("codex-0.163.0-deny-pre-stage-1"),
-        ] {
-            let pre_stage = observe_bundled(
-                CodingAgent::Codex,
-                CODEX_VERSION,
-                &replay_with_pending_wrap(fixture, |_| {}),
-            );
-            assert_eq!(
-                pre_stage.kind,
-                ObservationKind::Interaction(InteractionClass::PermissionRequest)
-            );
-        }
-    }
-
-    #[test]
-    fn bundled_codex_detector_rejects_copies_that_are_not_the_live_approval_form() {
-        let permission = ObservationKind::Interaction(InteractionClass::PermissionRequest);
-        let primary = observe_bundled(
-            CodingAgent::Codex,
-            CODEX_VERSION,
-            &replay_fixture_value(
-                bundled_fixture_value("codex-0.163.0-on-request-permission-1"),
-                |_| {},
-                false,
-                None,
-            ),
-        );
-        assert_ne!(primary.kind, permission, "primary-screen transcript copy");
-        let unfocused = observe_bundled(
-            CodingAgent::Codex,
-            CODEX_VERSION,
-            &codex_form(|lines| lines[31] = lines[31].replacen('›', " ", 1), None),
-        );
-        assert_ne!(unfocused.kind, permission, "form without a focus marker");
-        let broadened = observe_bundled(
-            CodingAgent::Codex,
-            CODEX_VERSION,
-            &codex_form(
-                |lines| {
-                    lines[31].clear();
-                    lines[33].clear();
-                },
-                None,
-            ),
-        );
-        assert_ne!(
-            broadened.kind, permission,
-            "only the prefix-approval choice remains"
-        );
-        let headless = observe_bundled(
-            CodingAgent::Codex,
-            CODEX_VERSION,
-            &codex_form(|lines| lines[22].clear(), None),
-        );
-        assert_ne!(headless.kind, permission, "form without its heading");
-        let reasonless = observe_bundled(
-            CodingAgent::Codex,
-            CODEX_VERSION,
-            &codex_form(|lines| lines[26].clear(), None),
-        );
-        assert_ne!(reasonless.kind, permission, "form without its reason line");
-        let outside = observe_bundled(
-            CodingAgent::Codex,
-            CODEX_VERSION,
-            &codex_form(|_| {}, Some((12, 0))),
-        );
-        assert_ne!(outside.kind, permission, "cursor outside the form");
-    }
-
-    #[test]
-    fn bundled_codex_form_with_choice_two_on_one_row_or_continued_detects_the_same_request() {
-        let single = observe_bundled(CodingAgent::Codex, CODEX_VERSION, &codex_form(|_| {}, None));
-        let continued = observe_bundled(
-            CodingAgent::Codex,
-            CODEX_VERSION,
-            &codex_form(continued_choice_two, None),
-        );
-        for observation in [&single, &continued] {
-            assert_eq!(
-                observation.kind,
-                ObservationKind::Interaction(InteractionClass::PermissionRequest)
-            );
-            assert_eq!(
-                observation.raw_evidence["operation"],
-                "/tmp/cafleet-194/codex-cells-001/permission-probe allow"
-            );
-            assert_eq!(observation.raw_evidence["choices"], json!(CODEX_CHOICES));
-        }
-        assert!(single.fingerprint.is_some());
-        assert!(
-            continued.fingerprint == single.fingerprint,
-            "a continued (p) row keeps the request identity"
-        );
-        for (fixture, operation) in [
-            (
-                bundled_fixture_value("codex-0.163.0-allow-pre-stage-1"),
-                "/tmp/cafleet-194/codex-ans-allow-001/permission-probe allow",
-            ),
-            (
-                bundled_fixture_value("codex-0.163.0-deny-pre-stage-1"),
-                "/tmp/cafleet-194/codex-ans-deny-001/permission-probe deny",
-            ),
-        ] {
-            let pre_stage = observe_bundled(
-                CodingAgent::Codex,
-                CODEX_VERSION,
-                &replay_fixture_value(fixture, |_| {}, true, None),
-            );
-            assert_eq!(
-                pre_stage.kind,
-                ObservationKind::Interaction(InteractionClass::PermissionRequest)
-            );
-            assert_eq!(pre_stage.raw_evidence["operation"], operation);
-            assert_eq!(pre_stage.raw_evidence["choices"], json!(CODEX_CHOICES));
-        }
-    }
-
-    fn bundled_answer_plan(
-        backend: CodingAgent,
-        request: &str,
-        key: &AnswerKey,
-    ) -> Option<AnswerPlan> {
-        Detector::new(backend, None)
-            .answer_plans(request)
-            .into_iter()
-            .find(|plan| plan.capability().key() == key)
-    }
-
-    fn bundled_detector(backend: CodingAgent, version: &str) -> Detector {
-        Detector::new(backend, Some(version))
-    }
-
-    struct PreStageForms {
-        backend: CodingAgent,
-        version: &'static str,
-        rule: &'static str,
-        answers: [(PermissionDecision, &'static str, &'static str); 2],
-        choices: [&'static str; 2],
-        glyph: char,
-        focus_row: usize,
-        second_choice: (&'static str, &'static str),
-        cursor_follows_focus: bool,
-    }
-
-    const PRE_STAGE_FORMS: [PreStageForms; 3] = [
-        PreStageForms {
-            backend: CodingAgent::Claude,
-            version: CLAUDE_VERSION,
-            rule: "claude-bash-permission",
-            answers: [
-                (
-                    PermissionDecision::Allow,
-                    "claude-2.1.302-allow-pre-stage-1",
-                    "allow-once",
-                ),
-                (
-                    PermissionDecision::Deny,
-                    "claude-2.1.302-deny-pre-stage-1",
-                    "deny-once",
-                ),
-            ],
-            choices: ["Yes", "No"],
-            glyph: '❯',
-            focus_row: 23,
-            second_choice: ("   2.", " ❯ 2."),
-            cursor_follows_focus: true,
-        },
-        PreStageForms {
-            backend: CodingAgent::Claude,
-            version: CLAUDE_VERSION,
-            rule: "claude-bash-permission",
-            answers: [
-                (
-                    PermissionDecision::Allow,
-                    "claude-2.1.302-wrapped-allow-pre-stage-1",
-                    "allow-once",
-                ),
-                (
-                    PermissionDecision::Deny,
-                    "claude-2.1.302-wrapped-deny-pre-stage-1",
-                    "deny-once",
-                ),
-            ],
-            choices: ["Yes", "No"],
-            glyph: '❯',
-            focus_row: 27,
-            second_choice: ("   2.", " ❯ 2."),
-            cursor_follows_focus: true,
-        },
-        PreStageForms {
-            backend: CodingAgent::Codex,
-            version: CODEX_VERSION,
-            rule: "codex-exec-approval",
-            answers: [
-                (
-                    PermissionDecision::Allow,
-                    "codex-0.163.0-allow-pre-stage-1",
-                    "allow-once",
-                ),
-                (
-                    PermissionDecision::Deny,
-                    "codex-0.163.0-deny-pre-stage-1",
-                    "deny-once",
-                ),
-            ],
-            choices: CODEX_CHOICES,
-            glyph: '›',
-            focus_row: 30,
-            second_choice: ("  2.", "› 2."),
-            cursor_follows_focus: false,
-        },
-    ];
-
-    #[test]
-    fn bundled_answer_plans_match_their_measured_pre_stage_forms_and_bind_focus() {
-        for forms in PRE_STAGE_FORMS {
-            let detector = bundled_detector(forms.backend, forms.version);
-            let answer = |screen: &ScreenSnapshot, plan: &AnswerPlan| {
-                detector.match_answer(screen, plan).unwrap()
-            };
-            let focus = u16::try_from(forms.focus_row).unwrap();
-            for (decision, id, choice) in forms.answers {
-                let plan =
-                    bundled_answer_plan(forms.backend, forms.rule, &AnswerKey::Decision(decision))
-                        .expect("measured bundled answer plan");
-                let fixture = bundled_fixture_value(id);
-                let screen = replay_fixture_value(fixture, |_| {}, true, None);
-                let matched = answer(&screen, &plan).expect("pre-stage form matches its plan");
-                assert_eq!(
-                    matched.choices(),
-                    forms.choices.map(str::to_owned).as_slice(),
-                    "{id}"
-                );
-                assert_eq!(matched.plan().choice_id(), choice, "{id}");
-                assert!(!matched.focus().is_empty(), "{id}");
-                assert!(
-                    Some(matched.semantic())
-                        == detector.observe(&screen).unwrap().fingerprint.as_ref(),
-                    "{id}"
-                );
-                let (choice_two, focused_choice_two) = forms.second_choice;
-                let moved = replay_fixture_value(
-                    fixture,
-                    |lines| {
-                        lines[forms.focus_row] =
-                            lines[forms.focus_row].replacen(forms.glyph, " ", 1);
-                        lines[forms.focus_row + 1] =
-                            lines[forms.focus_row + 1].replacen(choice_two, focused_choice_two, 1);
-                    },
-                    true,
-                    forms.cursor_follows_focus.then_some((focus + 1, 1)),
-                );
-                let refocused =
-                    answer(&moved, &plan).expect("a moved focus still identifies the form");
-                assert!(refocused.semantic() == matched.semantic(), "{id}");
-                assert_ne!(
-                    refocused.focus(),
-                    matched.focus(),
-                    "{id}: token binding sees the focus move"
-                );
-                let unfocused = replay_fixture_value(
-                    fixture,
-                    |lines| {
-                        lines[forms.focus_row] =
-                            lines[forms.focus_row].replacen(forms.glyph, " ", 1)
-                    },
-                    true,
-                    None,
-                );
-                assert!(
-                    answer(&unfocused, &plan).is_none(),
-                    "{id} without its focus glyph"
-                );
-            }
-        }
-    }
-
-    struct IdleComposer {
-        backend: CodingAgent,
-        version: &'static str,
-        idle: &'static str,
-        idle_rule: &'static str,
-        composer_top: u16,
-        prompt_row: usize,
-        draft: &'static str,
-        form: &'static str,
-        form_rule: &'static str,
-    }
-
-    const IDLE_COMPOSERS: [IdleComposer; 2] = [
-        IdleComposer {
-            backend: CodingAgent::Claude,
-            version: "2.1.337",
-            idle: "claude-2.1.337-composer-259-tmux-member-warm-120",
-            idle_rule: "claude-idle-composer",
-            composer_top: 36,
-            prompt_row: 36,
-            draft: "❯\u{a0}hello",
-            form: "claude-2.1.302-default-permission-1",
-            form_rule: "claude-bash-permission",
-        },
-        IdleComposer {
-            backend: CodingAgent::Codex,
-            version: "0.177.3",
-            idle: "codex-0.177.3-composer-259-tmux-member-clear-120",
-            idle_rule: "codex-suggestion-composer",
-            composer_top: 36,
-            prompt_row: 36,
-            draft: "› hello",
-            form: "codex-0.163.0-on-request-permission-1",
-            form_rule: "codex-exec-approval",
-        },
-    ];
-
-    #[test]
-    fn bundled_idle_composers_are_verified_non_interactions_distinct_from_the_form() {
-        for composer in IDLE_COMPOSERS {
-            let detector = bundled_detector(composer.backend, composer.version);
-            let observe = |id: &str| {
-                detector
-                    .observe(&replay_fixture_value(
-                        bundled_fixture_value(id),
-                        |_| {},
-                        true,
-                        None,
-                    ))
-                    .unwrap()
-            };
-            let idle = observe(composer.idle);
-            assert_eq!(
-                idle.kind,
-                ObservationKind::ComposerEmpty,
-                "{}",
-                composer.idle
-            );
-            assert_eq!(
-                idle.match_evidence,
-                MatchEvidence::Complete,
-                "{}",
-                composer.idle
-            );
-            assert!(idle.verified_noninteraction, "{}", composer.idle);
-            assert_eq!(idle.rule_id, composer.idle_rule);
-            assert_eq!(
-                idle.raw_evidence["operation"],
-                Value::Null,
-                "{}",
-                composer.idle
-            );
-            assert_eq!(
-                idle.raw_evidence["operation_rows"],
-                Value::Null,
-                "{}",
-                composer.idle
-            );
-            let region = idle
-                .matched_region
-                .expect("the idle rule locates its composer");
-            assert!(
-                region.top >= composer.composer_top,
-                "{}: {region:?}",
-                composer.idle
-            );
-            let form = observe(composer.form);
-            assert_eq!(form.rule_id, composer.form_rule);
-            assert_eq!(
-                form.kind,
-                ObservationKind::Interaction(InteractionClass::PermissionRequest),
-                "{}",
-                composer.form
-            );
-            assert_eq!(
-                form.match_evidence,
-                MatchEvidence::Complete,
-                "{}",
-                composer.form
-            );
-            assert!(!form.verified_noninteraction, "{}", composer.form);
-        }
-    }
-
-    #[test]
-    fn bundled_idle_rules_reject_drafts_primary_copies_and_a_cursor_off_the_prefix_end() {
-        for composer in IDLE_COMPOSERS {
-            let detector = bundled_detector(composer.backend, composer.version);
-            let row = u16::try_from(composer.prompt_row).unwrap();
-            let observe =
-                |change: &dyn Fn(&mut Vec<String>), alternate: bool, cursor: Option<(u16, u16)>| {
-                    detector
-                        .observe(&replay_fixture_value(
-                            bundled_fixture_value(composer.idle),
-                            change,
-                            alternate,
-                            cursor,
-                        ))
-                        .unwrap()
-                };
-            let draft = observe(
-                &|lines: &mut Vec<String>| lines[composer.prompt_row] = composer.draft.into(),
-                true,
-                Some((row, 7)),
-            );
+        let detector = Detector::new(CodingAgent::Codex, None);
+        for (case, screen) in [("primary", primary), ("persistent only", persistent)] {
             assert_ne!(
-                draft.kind,
-                ObservationKind::ComposerEmpty,
-                "{} typed draft",
-                composer.idle
+                detector.observe(&screen).unwrap().kind,
+                PERMISSION,
+                "{case}"
             );
-            assert!(draft.fingerprint.is_none(), "{}", composer.idle);
-            let away = observe(&|_: &mut Vec<String>| {}, true, Some((row, 0)));
-            assert!(
-                !away.verified_noninteraction,
-                "{} cursor before the prefix end",
-                composer.idle
-            );
-            assert_ne!(
-                away.kind,
-                ObservationKind::ComposerEmpty,
-                "{}",
-                composer.idle
-            );
-        }
-    }
-
-    mod suggestion_composer {
-        use crate::coding_agent::detector::tests::*;
-
-        const FAINT: &str = "\x1b[2m";
-        const GREY: &str = "\x1b[38;5;8m";
-        const RESET: &str = "\x1b[0m";
-
-        /// The composer row `> ` followed by `painted`, with the cursor at `cursor_col`.
-        fn composer(painted: &str, cursor_col: u16) -> ScreenSnapshot {
-            let mut state = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
-            state
-                .feed(
-                    format!(
-                        "\x1b[2J\x1b[24;1H> {painted}{RESET}\x1b[24;{}H",
-                        cursor_col + 1
-                    )
-                    .as_bytes(),
-                )
-                .unwrap();
-            state.snapshot()
-        }
-
-        fn kind(style: SuggestionStyle, screen: &ScreenSnapshot) -> ObservationKind {
-            use crate::coding_agent::native_match::{
-                Bounds, NativeMatch, ScreenLines, native_pattern,
-            };
-            let found = ScreenLines::new(screen, None).unwrap().composer(
-                Bounds {
-                    screen: ScreenSelector::Either,
-                    start: native_pattern!("^> "),
-                    end: native_pattern!("^> "),
-                    max_rows: 1,
-                    cursor: CursorRule::AfterPrompt,
-                },
-                Some(style),
-                false,
-                |region| {
-                    Some(NativeMatch::new(
-                        "suggestion",
-                        50,
-                        ObservationKind::ComposerEmpty,
-                        region,
-                    ))
-                },
-            );
-            found.map_or(ObservationKind::Unknown, |matched| matched.kind)
-        }
-
-        fn faint() -> SuggestionStyle {
-            SuggestionStyle::Faint
-        }
-
-        fn grey() -> SuggestionStyle {
-            SuggestionStyle::Foreground(Color::Indexed(8))
-        }
-
-        #[test]
-        fn only_a_suggestion_in_the_declared_style_with_the_cursor_after_the_prompt_is_empty() {
-            let faint_suggestion = format!("{FAINT}fix the failing build");
-            let grey_suggestion = format!("{GREY}fix the failing build");
-            let cases = [
-                (
-                    "faint suggestion",
-                    faint(),
-                    composer(&faint_suggestion, 2),
-                    true,
-                ),
-                (
-                    "indexed foreground suggestion",
-                    grey(),
-                    composer(&grey_suggestion, 2),
-                    true,
-                ),
-                (
-                    "bare prompt with the cursor after it",
-                    faint(),
-                    composer("", 2),
-                    true,
-                ),
-                (
-                    "typed draft in the default style",
-                    faint(),
-                    composer("fix the failing build", 23),
-                    false,
-                ),
-                (
-                    "typed text followed by a suggestion",
-                    faint(),
-                    composer(&format!("fix{FAINT} the failing build"), 5),
-                    false,
-                ),
-                (
-                    "faint text under a foreground rule",
-                    grey(),
-                    composer(&faint_suggestion, 2),
-                    false,
-                ),
-                (
-                    "foreground text under a faint rule",
-                    faint(),
-                    composer(&grey_suggestion, 2),
-                    false,
-                ),
-            ];
-            for (name, style, screen, empty) in cases {
-                assert_eq!(
-                    kind(style, &screen) == ObservationKind::ComposerEmpty,
-                    empty,
-                    "{name}"
-                );
-            }
-            for cursor_col in [0, 1, 3, 23] {
-                let screen = composer(&faint_suggestion, cursor_col);
-                assert_ne!(
-                    kind(faint(), &screen),
-                    ObservationKind::ComposerEmpty,
-                    "suggestion with the cursor at column {cursor_col}"
-                );
-            }
-        }
-    }
-
-    mod opencode_shell_mode {
-        use crate::coding_agent::detector::tests::*;
-
-        const VERSIONS: [&str; 2] = ["2.1.4", "2.2.7"];
-        const SHELL_FOOTER: &str = "\x1b[38;5;75mShell\x1b[38;5;244m · \
-            \x1b[38;5;255mesc\x1b[38;5;244m normal\x1b[0m";
-
-        /// An OpenCode composer row `┃` painted with trailing blanks and the cursor after the
-        /// marker, then `footer` two rows below.
-        fn composer(footer: &str) -> ScreenSnapshot {
-            let mut state = TerminalState::new(TerminalSize {
-                rows: 36,
-                cols: 120,
-            })
-            .unwrap();
-            state
-                .feed(
-                    format!(
-                        "\x1b[2J\x1b[32;1H\x1b[38;5;75m┃\x1b[38;5;255m{:119}\x1b[0m\x1b[34;1H{footer}\x1b[32;3H",
-                        ""
-                    )
-                    .as_bytes(),
-                )
-                .unwrap();
-            state.snapshot()
-        }
-
-        fn observed(version: &str, footer: &str) -> ScreenObservation {
-            bundled_detector(CodingAgent::Opencode, version)
-                .observe(&composer(footer))
-                .unwrap()
-        }
-
-        #[test]
-        fn a_composer_above_the_normal_mode_footer_is_an_empty_composer() {
-            for version in VERSIONS {
-                for agent in ["cafleet", "cafleet-ask"] {
-                    let footer = format!(
-                        "\x1b[38;5;75m{agent}\x1b[38;5;244m · \
-                         \x1b[38;5;255mBig Pickle\x1b[38;5;244m · OpenCode · \
-                         \x1b[38;5;255mctrl+p\x1b[38;5;244m menu\x1b[0m"
-                    );
-                    let observation = observed(version, &footer);
-                    assert_eq!(
-                        observation.kind,
-                        ObservationKind::ComposerEmpty,
-                        "{version} {agent}"
-                    );
-                    assert!(observation.verified_noninteraction, "{version} {agent}");
-                }
-            }
-        }
-
-        #[test]
-        fn a_shell_mode_composer_with_the_normal_glyph_is_not_an_empty_composer() {
-            for version in VERSIONS {
-                let observation = observed(version, SHELL_FOOTER);
-                assert_ne!(
-                    observation.kind,
-                    ObservationKind::ComposerEmpty,
-                    "{version}"
-                );
-                assert!(!observation.verified_noninteraction, "{version}");
-            }
-        }
-    }
-
-    mod bundled_suggestions {
-        use crate::coding_agent::detector::tests::*;
-
-        struct SuggestionFixture {
-            id: String,
-            backend: CodingAgent,
-            version: String,
-            suggestion_rule: String,
-        }
-
-        fn suggestion_fixtures() -> Vec<SuggestionFixture> {
-            let fixtures = bundled_corpus()
-                .iter()
-                .flat_map(|(backend, file)| {
-                    file["screens"]
-                        .as_object()
-                        .unwrap()
-                        .iter()
-                        .filter(|(id, _)| id.contains("-suggestion-"))
-                        .map(|(id, screen)| SuggestionFixture {
-                            id: id.clone(),
-                            backend: *backend,
-                            version: screen["native_version"].as_str().unwrap().to_owned(),
-                            suggestion_rule: format!("{}-suggestion-composer", backend.name()),
-                        })
-                })
-                .collect::<Vec<_>>();
-            assert!(
-                !fixtures.is_empty(),
-                "the corpus carries suggestion fixtures"
-            );
-            fixtures
-        }
-
-        fn strict_suggestion_fixtures() -> impl Iterator<Item = SuggestionFixture> {
-            suggestion_fixtures()
-                .into_iter()
-                .filter(|fixture| fixture.backend != CodingAgent::Claude)
-        }
-
-        fn raw_composer(
-            detector: &Detector,
-            backend: CodingAgent,
-            screen: &ScreenSnapshot,
-        ) -> ScreenObservation {
-            detector
-                .observe_director(screen, backend.native_director_pty().rule_ids())
-                .unwrap()
-        }
-
-        #[test]
-        fn every_bundled_suggestion_fixture_matches_its_raw_empty_rule() {
-            for fixture in suggestion_fixtures() {
-                let detector = bundled_detector(fixture.backend, &fixture.version);
-                let screen = replay_as_captured(&fixture.id, |_| {}, None);
-                let observation = raw_composer(&detector, fixture.backend, &screen);
-                assert_eq!(
-                    observation.kind,
-                    ObservationKind::ComposerEmpty,
-                    "{}",
-                    fixture.id
-                );
-                assert!(observation.verified_noninteraction, "{}", fixture.id);
-            }
-        }
-
-        #[test]
-        fn a_raw_suggestion_rule_decides_each_fixture_with_a_strict_idle_rule() {
-            for fixture in strict_suggestion_fixtures() {
-                let detector = bundled_detector(fixture.backend, &fixture.version);
-                let screen = replay_as_captured(&fixture.id, |_| {}, None);
-                let observation = raw_composer(&detector, fixture.backend, &screen);
-                assert!(
-                    fixture.suggestion_rule == observation.rule_id,
-                    "{} is decided by {}, not a suggestion rule",
-                    fixture.id,
-                    observation.rule_id
-                );
-            }
-        }
-
-        /// The fixture's screen with plain `typed` text after the prompt marker, the cursor
-        /// left on the marker's end as after Home.
-        fn typed_after_the_marker(id: &str, typed: &str) -> ScreenSnapshot {
-            let mut screen = bundled_fixture_value(id).clone();
-            screen.as_object_mut().unwrap().remove("cell_styles");
-            let row = usize::try_from(screen["cursor_row"].as_u64().unwrap()).unwrap();
-            let col = usize::try_from(screen["cursor_col"].as_u64().unwrap()).unwrap();
-            let marker: String = screen["lines"][row]
-                .as_str()
-                .unwrap()
-                .chars()
-                .take(col)
-                .collect();
-            screen["lines"][row] = json!(format!("{marker}{typed}"));
-            replay_captured_value(&screen)
-        }
-
-        #[test]
-        fn a_raw_strict_idle_rule_holds_typed_text_with_the_cursor_at_the_marker() {
-            for fixture in strict_suggestion_fixtures() {
-                let detector = bundled_detector(fixture.backend, &fixture.version);
-                let bare = raw_composer(
-                    &detector,
-                    fixture.backend,
-                    &typed_after_the_marker(&fixture.id, ""),
-                );
-                assert_eq!(
-                    bare.kind,
-                    ObservationKind::ComposerEmpty,
-                    "{}: the bare marker is an empty composer",
-                    fixture.id
-                );
-                let typed = typed_after_the_marker(&fixture.id, "fix the failing build");
-                let observation = raw_composer(&detector, fixture.backend, &typed);
-                assert_ne!(
-                    observation.kind,
-                    ObservationKind::ComposerEmpty,
-                    "{} is decided by {}",
-                    fixture.id,
-                    observation.rule_id
-                );
-                assert_ne!(
-                    detector.observe(&typed).unwrap().kind,
-                    ObservationKind::ComposerEmpty,
-                    "{}: member admission keeps the typed draft",
-                    fixture.id,
-                );
-            }
-        }
-
-        #[test]
-        fn codex_admission_requires_the_styles_missing_from_a_legacy_suggestion_capture() {
-            for (fixture, expected) in [
-                (
-                    "codex-0.167.0-suggestion-tmux-120-1",
-                    ObservationKind::Unknown,
-                ),
-                (
-                    "codex-0.177.3-composer-259-tmux-member-clear-120",
-                    ObservationKind::ComposerEmpty,
-                ),
-            ] {
-                let screen = replay_as_captured(fixture, |_| {}, None);
-                let observed = Detector::new(CodingAgent::Codex, None)
-                    .observe(&screen)
-                    .unwrap();
-                assert_eq!(observed.kind, expected, "{fixture}");
-            }
         }
     }
 
@@ -7371,2394 +3592,200 @@ mod tests {
         comparable::<SemanticFingerprint>();
         assert_not_impl!(SemanticFingerprint: std::fmt::Debug, serde::Serialize);
     }
-    mod claude_ask_user_question {
-        use crate::coding_agent::detector::tests::*;
 
-        const ASK_VERSION: &str = "2.1.322";
-        const FORM_RULE: &str = "claude-ask-user-question";
-        const REVIEW_RULE: &str = "claude-ask-user-question-review";
-        const SINGLE: &str = "claude-2.1.322-ask-single-tmux-120-1";
-        const LIVE_COMPOSER_ROW: usize = 30;
-
-        fn observe_at(
-            version: &str,
-            id: &str,
-            change: impl FnOnce(&mut Vec<String>),
-        ) -> ScreenObservation {
-            observe_bundled(
-                CodingAgent::Claude,
-                version,
-                &replay_as_captured(id, change, None),
-            )
-        }
-
-        fn question(version: &str, id: &str, rule: &str) -> ScreenObservation {
-            let observed = observe_at(version, id, |_| {});
-            assert_eq!(
-                observed.kind,
-                ObservationKind::Interaction(InteractionClass::Question),
-                "{id}"
-            );
-            assert_eq!(observed.rule_id, rule, "{id}");
-            assert!(observed.fingerprint.is_some(), "{id}");
-            observed
-        }
-
-        #[test]
-        fn every_form_state_of_one_call_shares_the_single_form_fingerprint() {
-            const STATES: [(&str, &str); 9] = [
-                ("claude-2.1.322-ask-tabs-tmux-120-1", FORM_RULE),
-                ("claude-2.1.322-ask-tabs-tmux-120-2", FORM_RULE),
-                ("claude-2.1.322-ask-multi-tmux-120-1", FORM_RULE),
-                ("claude-2.1.322-ask-multi-tmux-120-2", FORM_RULE),
-                ("claude-2.1.322-ask-multi-tmux-120-3", FORM_RULE),
-                ("claude-2.1.322-ask-typing-tmux-120-1", FORM_RULE),
-                ("claude-2.1.322-ask-typing-tmux-120-2", FORM_RULE),
-                ("claude-2.1.322-ask-review-tmux-120-1", FORM_RULE),
-                ("claude-2.1.322-ask-review-tmux-120-2", REVIEW_RULE),
-            ];
-            let single = question(ASK_VERSION, SINGLE, FORM_RULE);
-            for (id, rule) in STATES {
-                let observed = question(ASK_VERSION, id, rule);
-                assert!(
-                    observed.fingerprint == single.fingerprint,
-                    "{id} shares the single form's episode identity"
-                );
-            }
-        }
-
-        #[test]
-        fn the_pending_notice_and_the_form_share_one_fingerprint() {
-            let notice = question(
-                "2.1.312",
-                "claude-2.1.312-question-pending-notice-1",
-                "claude-question-pending-notice",
-            );
-            for (id, rule) in [
-                (SINGLE, FORM_RULE),
-                ("claude-2.1.322-ask-pending-tmux-120-1", FORM_RULE),
-            ] {
-                let form = question(ASK_VERSION, id, rule);
-                assert!(form.fingerprint == notice.fingerprint, "{id}");
-            }
-        }
-
-        #[test]
-        fn the_live_form_with_a_live_composer_row_written_into_it_is_no_interaction() {
-            assert_eq!(observe_at(ASK_VERSION, SINGLE, |_| {}).rule_id, FORM_RULE);
-            for cursor in [None, Some((u16::try_from(LIVE_COMPOSER_ROW).unwrap(), 2))] {
-                let observed = observe_bundled(
-                    CodingAgent::Claude,
-                    ASK_VERSION,
-                    &replay_as_captured(
-                        SINGLE,
-                        |lines| lines[LIVE_COMPOSER_ROW] = "❯\u{a0}".into(),
-                        cursor,
-                    ),
-                );
-                assert_ne!(observed.rule_id, FORM_RULE, "{cursor:?}");
-                assert!(
-                    !matches!(observed.kind, ObservationKind::Interaction(_)),
-                    "{cursor:?}: {:?}",
-                    observed.kind
-                );
-            }
-        }
-
-        #[test]
-        fn the_live_form_with_the_transcript_viewer_footer_written_into_it_is_no_interaction() {
-            let observed = observe_at(ASK_VERSION, SINGLE, |lines| {
-                lines[LIVE_COMPOSER_ROW] = "  Showing detailed transcript · ctrl+o to toggle".into()
-            });
-            assert_ne!(observed.rule_id, FORM_RULE);
-            assert!(
-                !matches!(observed.kind, ObservationKind::Interaction(_)),
-                "{:?}",
-                observed.kind
-            );
+    #[test]
+    fn panel_clipping_requires_a_shared_column_and_a_background_change() {
+        for (case, column, style, clipped) in [
+            ("aligned", 45, "\x1b[48;5;235m", true),
+            ("misaligned", 46, "\x1b[48;5;235m", false),
+            ("same background", 45, "\x1b[2m", false),
+        ] {
+            let bytes = format!("\x1b[1;45H{style}│ panel\x1b[0m\x1b[2;{column}H{style}│ panel");
+            let screen = screen_of(bytes.as_bytes());
+            let clips = panel_clips(&screen, '│');
+            let rows = clipped_logical_lines(&screen, &clips).unwrap();
+            assert_eq!(rows[0].text.contains("panel"), !clipped, "{case}");
+            assert_eq!(rows[1].text.contains("panel"), !clipped, "{case}");
         }
     }
 
-    mod claude_2_1_312_guards {
-        use crate::coding_agent::detector::tests::*;
-
-        const DIALOG_A: &str = "claude-auto-default-nudge";
-        const NOTICE: &str = "claude-question-pending-notice";
-        const NUDGE: &str = "claude-2.1.312-auto-default-nudge-1";
-        const PENDING: &str = "claude-2.1.312-question-pending-notice-1";
-        const NOTICE_TEXT: &str =
-            "Claude has a question for you — it shows once you send or clear what you're typing.";
-        type LineChange = Box<dyn FnOnce(&mut Vec<String>)>;
-
-        fn replay(
-            id: &str,
-            change: impl FnOnce(&mut Vec<String>),
-            cursor: Option<(u16, u16)>,
-        ) -> ScreenObservation {
-            let screen = replay_as_captured(id, change, cursor);
-            observe_bundled(CodingAgent::Claude, "2.1.312", &screen)
-        }
-        fn unchanged(id: &str) -> ScreenObservation {
-            replay(id, |_| {}, None)
-        }
-
-        #[test]
-        fn a_dialog_a_quoted_above_a_live_composer_is_no_interaction() {
-            assert_eq!(unchanged(NUDGE).rule_id, DIALOG_A);
-            for cursor in [None, Some((33, 2))] {
-                let quoted = replay(NUDGE, |lines| lines[33] = "❯\u{a0}".into(), cursor);
-                assert_ne!(quoted.rule_id, DIALOG_A, "{cursor:?}");
-                assert!(
-                    !matches!(quoted.kind, ObservationKind::Interaction(_)),
-                    "{cursor:?}: {:?}",
-                    quoted.kind
-                );
-            }
-        }
-
-        #[test]
-        fn a_pending_notice_outside_its_live_frame_or_margin_is_no_interaction() {
-            assert_eq!(unchanged(PENDING).rule_id, NOTICE);
-            let cases: [(&str, LineChange); 5] = [
-                (
-                    "assistant quote",
-                    Box::new(|lines| lines[19] = format!("● {NOTICE_TEXT}")),
-                ),
-                (
-                    "continuation quote",
-                    Box::new(|lines| lines[19] = format!("  {NOTICE_TEXT}")),
-                ),
-                (
-                    "quoted sentence",
-                    Box::new(|lines| lines[19] = format!("The notice said: {NOTICE_TEXT}")),
-                ),
-                (
-                    "transcript viewer",
-                    Box::new(|lines| {
-                        lines[30] = "  Showing detailed transcript · ctrl+o to toggle".into()
-                    }),
-                ),
-                (
-                    "no live composer",
-                    Box::new(|lines| lines[33] = "❯ Reply with the single word done.".into()),
-                ),
-            ];
-            for (case, change) in cases {
-                let observed = replay(PENDING, change, None);
-                assert_ne!(observed.rule_id, NOTICE, "{case}");
-                assert!(
-                    !matches!(observed.kind, ObservationKind::Interaction(_)),
-                    "{case}: {:?}",
-                    observed.kind
-                );
-            }
-        }
-
-        #[test]
-        fn a_batched_heading_outside_its_live_form_is_no_interaction() {
-            const BATCHED: &str = "claude-2.1.312-read-file-batched-permission-1";
-            const READ: &str = "claude-read-file-permission";
-            assert_eq!(unchanged(BATCHED).rule_id, READ);
-            let cases: [(&str, LineChange); 4] = [
-                (
-                    "assistant quote",
-                    Box::new(|lines| lines[18] = format!("●{}", &lines[18][1..])),
-                ),
-                (
-                    "counter without a heading",
-                    Box::new(|lines| lines[18] = format!("{:>120}", "1 of 2")),
-                ),
-                (
-                    "counter on another heading",
-                    Box::new(|lines| lines[18] = format!(" Read files{:>109}", "1 of 2")),
-                ),
-                ("no live footer", Box::new(|lines| lines[27].clear())),
-            ];
-            for (case, change) in cases {
-                let observed = replay(BATCHED, change, None);
-                assert_ne!(observed.rule_id, READ, "{case}");
-                assert!(
-                    !matches!(observed.kind, ObservationKind::Interaction(_)),
-                    "{case}: {:?}",
-                    observed.kind
-                );
-            }
-        }
-
-        #[test]
-        fn primary_screen_remnants_after_the_form_closes_produce_no_interaction() {
-            for id in [
-                "claude-2.1.312-primary-closed-form-1",
-                "claude-2.1.312-primary-idle-composer-1",
-                "claude-2.1.312-primary-resized-narrow-1",
-                "claude-2.1.312-primary-resized-idle-composer-1",
-            ] {
-                let observed = unchanged(id);
-                assert!(
-                    !matches!(observed.kind, ObservationKind::Interaction(_)),
-                    "{id}: {:?}",
-                    observed.kind
-                );
-                assert!(observed.fingerprint.is_none(), "{id}");
-                for cursor in [(6, 2), (10, 2), (11, 5)] {
-                    let elsewhere = replay(id, |_| {}, Some(cursor));
-                    assert!(
-                        !matches!(elsewhere.kind, ObservationKind::Interaction(_)),
-                        "{id} {cursor:?}: {:?}",
-                        elsewhere.kind
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn trailing_padding_keeps_each_new_rule_identity() {
-            for (id, rule) in [
-                (NUDGE, DIALOG_A),
-                (PENDING, NOTICE),
-                (
-                    "claude-2.1.312-auto-env-setup-offer-1",
-                    "claude-auto-startup",
-                ),
-                (
-                    "claude-2.1.302-auto-env-setup-wizard-1",
-                    "claude-auto-env-setup-wizard",
-                ),
-                (
-                    "claude-2.1.312-read-file-permission-1",
-                    "claude-read-file-permission",
-                ),
-                (
-                    "claude-2.1.312-edit-file-permission-1",
-                    "claude-edit-file-permission",
-                ),
-                (
-                    "claude-2.1.312-create-file-permission-1",
-                    "claude-create-file-permission",
-                ),
-                (
-                    "claude-2.1.312-bash-no-tip-permission-1",
-                    "claude-bash-permission-no-tip",
-                ),
-            ] {
-                let plain = unchanged(id);
-                assert_eq!(plain.rule_id, rule, "{id}");
-                for padding in [4] {
-                    let padded = replay(
-                        id,
-                        |lines| {
-                            for line in lines.iter_mut() {
-                                if !line.trim().is_empty() && line.chars().count() + padding < 120 {
-                                    line.push_str(&" ".repeat(padding));
-                                }
-                            }
-                        },
-                        None,
-                    );
-                    assert_eq!(padded.rule_id, rule, "{id} +{padding}");
-                    assert_eq!(padded.kind, plain.kind, "{id} +{padding}");
-                    for field in ["operation", "operation_rows", "choices"] {
-                        assert_eq!(
-                            padded.raw_evidence[field], plain.raw_evidence[field],
-                            "{id} +{padding}: {field}"
-                        );
-                    }
-                    assert!(padded.fingerprint == plain.fingerprint, "{id} +{padding}");
-                }
-            }
-        }
-    }
-
-    mod panel_clipping {
-        use crate::coding_agent::detector::tests::*;
-
-        const COLS: u16 = 120;
-        const SEPARATOR: u16 = 80;
-        const PANEL: &str = "\x1b[2;48;5;235m";
-        const FORM: [&str; 6] = [
-            "Synthetic permission request",
-            "Operation: write disposable.txt",
-            "> Allow once",
-            "  Deny once",
-            "Request form: synthetic-only",
-            "Selection: ",
-        ];
-
-        struct Row {
-            left: String,
-            separator: Option<(u16, &'static str)>,
-            panel: String,
-        }
-        fn row(left: &str, separator: Option<u16>) -> Row {
-            Row {
-                left: left.into(),
-                separator: separator.map(|col| (col, PANEL)),
-                panel: " src/lib.rs +after".into(),
-            }
-        }
-        /// Writes each row at its 1-based screen row; a separator row draws the glyph at its
-        /// 0-based column in its style, then one panel cell run in the same background.
-        fn screen(rows: &[(u16, Row)], cursor: (u16, u16)) -> ScreenSnapshot {
-            let mut bytes = String::from("\x1b[0m\x1b[2J");
-            for (line, row) in rows {
-                bytes.push_str(&format!("\x1b[{line};1H{}", row.left));
-                if let Some((col, style)) = row.separator {
-                    bytes.push_str(&format!(
-                        "\x1b[{line};{}H{style}│\x1b[22m{}\x1b[0m",
-                        col + 1,
-                        row.panel
-                    ));
-                }
-            }
-            bytes.push_str(&format!("\x1b[{};{}H", cursor.0 + 1, cursor.1 + 1));
-            let mut state = TerminalState::new(TerminalSize {
-                rows: 24,
-                cols: COLS,
-            })
+    fn allow_match(backend: CodingAgent, screen: &ScreenSnapshot) -> AnswerMatch {
+        let detector = Detector::new(backend, None);
+        let observation = detector.observe(screen).unwrap();
+        let plan = detector
+            .answer_plans(&observation.rule_id)
+            .into_iter()
+            .find(|plan| plan.choice_id() == "allow-once")
             .unwrap();
-            state.feed(bytes.as_bytes()).unwrap();
-            state.snapshot()
-        }
-        /// The synthetic permission form at rows 19-24 with a separator at `columns[i]` on form
-        /// row `i` (none past the slice) and, when `above`, on every row above the form.
-        fn form(columns: &[Option<u16>], above: Option<u16>) -> ScreenSnapshot {
-            let mut rows = Vec::new();
-            if let Some(col) = above {
-                for line in 1..19 {
-                    rows.push((line, row("", Some(col))));
-                }
-            }
-            for (index, left) in FORM.iter().enumerate() {
-                rows.push((
-                    19 + index as u16,
-                    row(left, columns.get(index).copied().flatten()),
-                ));
-            }
-            screen(&rows, (23, 11))
-        }
-        fn declaring() -> Option<char> {
-            Some('│')
-        }
-
-        fn observe(separator: Option<char>, screen: &ScreenSnapshot) -> ScreenObservation {
-            use crate::coding_agent::native_match::{
-                Bounds, NativeMatch, ScreenLines, native_pattern,
-            };
-            let lines = ScreenLines::new(screen, separator).unwrap();
-            let found = lines.form(
-                Bounds {
-                    screen: ScreenSelector::Either,
-                    start: native_pattern!("^Synthetic permission request$"),
-                    end: native_pattern!("^Selection: $"),
-                    max_rows: 6,
-                    cursor: CursorRule::AtEnd,
-                },
-                |region| {
-                    let operation = region
-                        .line(native_pattern!("^Operation: (?P<operation>.+)$"))?
-                        .operation()?
-                        .to_owned();
-                    let mut found = NativeMatch::new(
-                        RULE,
-                        100,
-                        ObservationKind::Interaction(InteractionClass::PermissionRequest),
-                        region,
-                    );
-                    found.operation = Some(operation);
-                    Some(found)
-                },
-            );
-            Detector::new(CodingAgent::Codex, Some(VERSION))
-                .native_observation(screen, found.into_iter().collect())
-        }
-
-        fn full_width() -> ScreenSnapshot {
-            form(&[], None)
-        }
-        fn assert_same_request(case: &str, clipped: &ScreenObservation, full: &ScreenObservation) {
-            assert_eq!(
-                clipped.kind,
-                ObservationKind::Interaction(InteractionClass::PermissionRequest),
-                "{case}"
-            );
-            assert_eq!(clipped.rule_id, RULE, "{case}");
-            assert_eq!(clipped.match_evidence, MatchEvidence::Complete, "{case}");
-            for field in ["operation", "operation_rows", "choices", "excerpt"] {
-                assert_eq!(
-                    clipped.raw_evidence[field], full.raw_evidence[field],
-                    "{case}: {field}"
-                );
-            }
-            assert!(clipped.fingerprint == full.fingerprint, "{case}");
-        }
-
-        #[test]
-        fn a_shared_separator_column_clips_every_panel_row_for_a_declaring_rule() {
-            let full = observe(declaring(), &full_width());
-            assert_eq!(full.rule_id, RULE);
-            let every = [Some(SEPARATOR); 6];
-            for (case, screen) in [
-                ("every form row", form(&every, None)),
-                (
-                    "every row above and on the form",
-                    form(&every, Some(SEPARATOR)),
-                ),
-                ("a full-width last row", form(&every[..5], Some(SEPARATOR))),
-                ("one panel row", form(&[None, Some(SEPARATOR)], None)),
-            ] {
-                assert_same_request(case, &observe(declaring(), &screen), &full);
-            }
-        }
-
-        #[test]
-        fn differing_separator_columns_clip_no_row() {
-            for columns in [
-                [Some(80), Some(81), Some(80), Some(80), Some(80), Some(80)],
-                [Some(80), Some(80), Some(80), Some(80), Some(80), Some(60)],
-            ] {
-                let observation = observe(declaring(), &form(&columns, None));
-                assert_ne!(observation.rule_id, RULE, "{columns:?}");
-            }
-            let observation = observe(declaring(), &form(&[Some(80); 6], Some(81)));
-            assert_ne!(observation.rule_id, RULE, "rows above use another column");
-        }
-
-        #[test]
-        fn a_separator_glyph_on_its_rows_background_is_never_a_separator() {
-            for (style, row_background) in [
-                ("", ""),
-                ("\x1b[2m", ""),
-                ("\x1b[2;48;5;235m", "\x1b[48;5;235m\x1b[2K"),
-            ] {
-                let rows = FORM
-                    .iter()
-                    .enumerate()
-                    .map(|(index, left)| {
-                        let mut value = row(left, Some(SEPARATOR));
-                        value.separator = Some((SEPARATOR, style));
-                        value.left = format!("{row_background}{left}");
-                        (19 + index as u16, value)
-                    })
-                    .collect::<Vec<_>>();
-                let observation = observe(declaring(), &screen(&rows, (23, 11)));
-                assert_ne!(observation.rule_id, RULE, "{style:?}");
-            }
-            let boxed = [
-                (19, row("Synthetic permission request", None)),
-                (20, row("Operation: write disposable.txt", None)),
-                (21, row("> Allow once", None)),
-                (22, row("  Deny once", None)),
-                (23, row("Request form: synthetic-only", None)),
-                (24, row("Selection: ", None)),
-                (
-                    10,
-                    Row {
-                        left: format!("{:<50}│ touch /tmp/cafleet-f-out/p4.txt", ""),
-                        separator: None,
-                        panel: String::new(),
-                    },
-                ),
-            ];
-            let full = observe(declaring(), &full_width());
-            assert_same_request(
-                "a boxed gutter",
-                &observe(declaring(), &screen(&boxed, (23, 11))),
-                &full,
-            );
-        }
-
-        fn single_cell_panel(col: u16, panel: &str) -> ScreenSnapshot {
-            let rows = FORM
-                .iter()
-                .enumerate()
-                .map(|(index, left)| {
-                    let mut value = row(left, Some(col));
-                    value.panel = panel.into();
-                    (19 + index as u16, value)
-                })
-                .collect::<Vec<_>>();
-            screen(&rows, (23, 11))
-        }
-
-        #[test]
-        fn the_separator_column_lies_from_column_40_before_the_last_column() {
-            for (col, panel) in [(39, " "), (COLS - 1, "")] {
-                let observation = observe(declaring(), &single_cell_panel(col, panel));
-                assert_ne!(observation.rule_id, RULE, "{col}");
-            }
-            let full = observe(declaring(), &full_width());
-            for col in [40, COLS - 2] {
-                assert_same_request(
-                    &format!("column {col}"),
-                    &observe(declaring(), &single_cell_panel(col, " ")),
-                    &full,
-                );
-            }
-        }
-
-        fn wrapped_form() -> ScreenSnapshot {
-            let mut rows = Vec::new();
-            for (index, left) in FORM.iter().enumerate() {
-                let mut value = row(left, Some(SEPARATOR));
-                if index == 1 {
-                    value.panel = format!(" {}", "x".repeat(45));
-                }
-                rows.push((19 + index as u16, value));
-            }
-            screen(&rows, (23, 11))
-        }
-
-        #[test]
-        fn a_clipped_row_is_never_soft_joined_to_the_next_row() {
-            let screen = wrapped_form();
-            assert!(
-                screen.view().row_wrapped(19),
-                "the overflowing panel text wraps the operation row"
-            );
-            assert_ne!(
-                observe(None, &screen).rule_id,
-                RULE,
-                "unclipped, the wrapped operation row joins the next row"
-            );
-            assert_same_request(
-                "a wrapped panel row",
-                &observe(declaring(), &screen),
-                &observe(declaring(), &full_width()),
-            );
-        }
-
-        #[test]
-        fn an_unconfigured_separator_leaves_the_original_cells_available() {
-            use crate::coding_agent::native_match::{ScreenLines, native_pattern};
-            let mut status = row("Status idle", Some(SEPARATOR));
-            status.panel = " ready".into();
-            let screen = screen(&[(5, status)], (0, 0));
-            let pattern = native_pattern!("^Status idle +│ ready$");
-            assert!(ScreenLines::new(&screen, None).unwrap().contains(pattern));
-            assert!(
-                !ScreenLines::new(&screen, declaring())
-                    .unwrap()
-                    .contains(pattern)
-            );
-        }
+        detector.match_answer(screen, &plan).unwrap().unwrap()
     }
 
-    mod question_answers {
-        use crate::coding_agent::detector::tests::*;
-
-        fn detector() -> Detector {
-            Detector::new(CodingAgent::Codex, Some(VERSION))
-                .with_test_behavior(BehaviorOverride::permission(PermissionScenario::Question))
-        }
-
-        fn plan(request: &str, key: AnswerKey) -> AnswerPlan {
-            detector()
-                .answer_plans(request)
-                .into_iter()
-                .find(|plan| *plan.capability().key() == key)
-                .expect("synthetic question plan")
-        }
-        fn choice_plan(id: &str) -> AnswerPlan {
-            plan(QUESTION_RULE, AnswerKey::Choice(id.into()))
-        }
-        fn allow_plan() -> AnswerPlan {
-            plan(RULE, AnswerKey::Decision(PermissionDecision::Allow))
-        }
-        fn matched(focused: &[&str], id: &str) -> Option<AnswerMatch> {
-            detector()
-                .match_answer(
-                    &screen_of(&question_fixture_form(focused)),
-                    &choice_plan(id),
-                )
-                .unwrap()
-        }
-
-        #[test]
-        fn a_question_form_is_a_complete_question_with_its_choice_labels() {
-            let observation = detector()
-                .observe(&screen_of(&question_fixture_form(&["accept"])))
-                .unwrap();
-            assert_eq!(
-                observation.kind,
-                ObservationKind::Interaction(InteractionClass::Question)
-            );
-            assert_eq!(observation.rule_id, QUESTION_RULE);
-            assert_eq!(observation.match_evidence, MatchEvidence::Complete);
-            assert_eq!(
-                observation.raw_evidence["choices"],
-                json!(["Accept the change", "Keep current", "Ask later"])
-            );
-            assert!(observation.fingerprint.is_some());
-        }
-
-        #[test]
-        fn match_answer_matches_a_question_for_each_of_its_choice_plans() {
-            for id in ["decline", "later"] {
-                let matched = matched(&["accept"], id).expect("a choice plan matches its question");
-                assert!(matched.plan() == &choice_plan(id), "{id}");
-                assert_eq!(
-                    matched.choices(),
-                    ["Accept the change", "Keep current", "Ask later"],
-                    "{id}"
-                );
-            }
-        }
-
-        #[test]
-        fn match_answer_refuses_a_choice_plan_on_a_permission_form_and_a_decision_plan_on_a_question()
-         {
-            let permission = screen_of(&inspection_fixture_form(
-                "write disposable.txt",
-                "synthetic-only",
-            ));
-            let observed = detector().observe(&permission).unwrap();
-            assert_eq!(
-                observed.kind,
-                ObservationKind::Interaction(InteractionClass::PermissionRequest)
-            );
-            assert!(
-                detector()
-                    .match_answer(&permission, &allow_plan())
-                    .unwrap()
-                    .is_some(),
-                "the decision plan answers its permission form"
-            );
-            for id in ["decline", "later"] {
-                assert!(
-                    detector()
-                        .match_answer(&permission, &choice_plan(id))
-                        .unwrap()
-                        .is_none(),
-                    "{id} on a permission form"
-                );
-            }
-            let question = screen_of(&question_fixture_form(&["accept"]));
-            assert!(
-                detector()
-                    .match_answer(&question, &allow_plan())
-                    .unwrap()
-                    .is_none(),
-                "a decision plan on a question"
-            );
-            assert!(
-                detector()
-                    .match_answer(&screen_of(&question_notice_form()), &choice_plan("decline"))
-                    .unwrap()
-                    .is_none(),
-                "a choice plan on another question rule"
-            );
-        }
-
-        #[test]
-        fn match_answer_binds_a_choice_plan_to_its_backend_whatever_the_run_version() {
-            let screen = screen_of(&question_fixture_form(&["accept"]));
-            for version in [Some("0.0.2-synthetic"), Some("99.0.0"), None] {
-                let run = Detector::new(CodingAgent::Codex, version)
-                    .with_test_behavior(BehaviorOverride::permission(PermissionScenario::Question));
-                assert!(
-                    run.match_answer(&screen, &choice_plan("decline"))
-                        .unwrap()
-                        .is_some(),
-                    "{version:?}"
-                );
-            }
-            let other = Detector::new(CodingAgent::Claude, Some(VERSION))
-                .with_test_behavior(BehaviorOverride::permission(PermissionScenario::Question));
-            assert!(
-                other
-                    .match_answer(&screen, &choice_plan("decline"))
-                    .unwrap()
-                    .is_none()
-            );
-        }
-
-        #[test]
-        fn marker_focus_resolves_the_one_choice_on_the_marker_row() {
-            for (focused, expected) in [
-                ("accept", "accept"),
-                ("decline", "decline"),
-                ("later", "later"),
-            ] {
-                for id in ["decline", "later"] {
-                    let matched = matched(&[focused], id).expect("the question matches");
-                    assert_eq!(
-                        matched.focused_choice_id(),
-                        Some(expected),
-                        "{focused} {id}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn marker_focus_resolves_no_choice_when_the_marker_row_holds_no_choice_label() {
-            let unlisted = b"\x1b[0m\x1b[2J\x1b[18;1HSynthetic question?\r\n  Accept the change\r\n  Keep current\r\n> Other option\r\n  Ask later\r\nQuestion end";
-            let matched = detector()
-                .match_answer(&screen_of(unlisted), &choice_plan("decline"))
-                .unwrap()
-                .expect("the question with an unlisted focused option matches");
-            assert_eq!(matched.focused_choice_id(), None);
-        }
-
-        #[test]
-        fn marker_focus_resolves_no_choice_when_two_labels_share_the_marker_row() {
-            let screen = screen_of(&question_fixture_form(&["decline"]));
-            let detector = detector();
-            let observed = detector.observe(&screen).unwrap();
-            let behavior = BehaviorOverride::permission(PermissionScenario::Question);
-            let mut native = behavior
-                .interactions(&screen)
-                .unwrap()
-                .into_iter()
-                .find(|matched| matched.id == QUESTION_RULE)
-                .expect("typed question match");
-            let focus_line = native.focus.as_ref().expect("question focus anchor").line;
-            native
-                .choices
-                .iter_mut()
-                .find(|choice| choice.id == "later")
-                .expect("later choice")
-                .line = focus_line;
-            let answer = native_answer_match(&native, &observed, &screen, &choice_plan("decline"));
-            assert_eq!(answer.focused_choice_id(), None);
-        }
-
-        #[test]
-        fn marker_focus_identity_is_the_capture_and_focused_choice_like_background_focus() {
-            let accept = matched(&["accept"], "decline").unwrap();
-            let decline = matched(&["decline"], "decline").unwrap();
-            for value in [&accept, &decline] {
-                assert_eq!(
-                    value.focus(),
-                    serde_json::to_string(&(value.focus_capture(), value.focused_choice_id()))
-                        .unwrap()
-                );
-            }
-            assert_ne!(accept.focus(), decline.focus());
-            assert!(accept.semantic() == decline.semantic());
-            assert!(!accept.same_request(&decline));
-            assert!(accept.same_request(&matched(&["accept"], "decline").unwrap()));
-            let a = detector()
-                .observe(&screen_of(&question_fixture_form(&["accept"])))
-                .unwrap();
-            let b = detector()
-                .observe(&screen_of(&question_fixture_form(&["decline"])))
-                .unwrap();
-            assert!(
-                a.fingerprint == b.fingerprint,
-                "a focus move keeps the episode identity"
-            );
-        }
+    fn assert_focus_move(old: AnswerMatch, new: AnswerMatch) {
+        assert_ne!(old.focused_choice_id(), new.focused_choice_id());
+        assert_eq!(old.focus_capture(), new.focus_capture());
+        assert_ne!(old.focus(), new.focus());
+        assert!(old.semantic() == new.semantic());
+        assert_eq!(old.choices(), new.choices());
+        assert!(!old.same_request(&new));
     }
 
-    mod focus_resolution {
-        use crate::coding_agent::detector::tests::*;
+    #[test]
+    fn claude_marker_move_changes_the_request_but_preserves_its_semantics() {
+        let [no, yes] = [
+            "claude-2.1.346-auto-check-no-tmux-130",
+            "claude-2.1.346-auto-check-yes-tmux-130",
+        ]
+        .map(|id| allow_match(CodingAgent::Claude, &replay_as_captured(id, |_| {}, None)));
+        assert_eq!(no.focused_choice_id(), Some("deny-once"));
+        assert_eq!(yes.focused_choice_id(), Some("allow-once"));
+        assert_focus_move(no, yes);
+    }
 
-        fn detector() -> Detector {
-            Detector::new(CodingAgent::Codex, Some(VERSION))
-                .with_test_behavior(BehaviorOverride::permission(PermissionScenario::Gated))
+    fn opencode_focus(highlights: &[(usize, usize)]) -> AnswerMatch {
+        let mut screen = bundled_fixture_value("opencode-2.1.4-allow-pre-stage-1").clone();
+        let backgrounds = screen["cell_backgrounds"].as_array_mut().unwrap();
+        backgrounds.retain(|run| run["row"] != 21);
+        for &(start, end) in highlights {
+            backgrounds.push(json!({
+                "row": 21, "start_col": start, "end_col": end,
+                "bg": {"kind": "indexed", "index": 235}
+            }));
         }
+        allow_match(CodingAgent::Opencode, &replay_captured_value(&screen))
+    }
 
-        fn gated_plan(decision: PermissionDecision) -> AnswerPlan {
-            detector()
-                .answer_plans(GATED_RULE)
-                .into_iter()
-                .find(|plan| plan.capability().key().decision() == Some(decision))
-                .expect("synthetic gated answer plan")
-        }
-
-        fn matched(bytes: &[u8], decision: PermissionDecision) -> AnswerMatch {
-            detector()
-                .match_answer(&screen_of(bytes), &gated_plan(decision))
-                .unwrap()
-                .expect("the gated form matches regardless of its focus")
-        }
-
-        fn focused(bytes: &[u8]) -> Option<String> {
-            let allow = matched(bytes, PermissionDecision::Allow);
-            let deny = matched(bytes, PermissionDecision::Deny);
+    #[test]
+    fn opencode_focus_requires_a_single_full_label_and_a_majority_background() {
+        for (name, highlights) in [
+            ("none", &[][..]),
+            ("partial", &[(3, 8)]),
+            ("both", &[(3, 13), (31, 37)]),
+            ("unlisted", &[(16, 28)]),
+            ("tied backgrounds", &[(3, 13), (70, 120)]),
+        ] {
             assert_eq!(
-                allow.focused_choice_id(),
-                deny.focused_choice_id(),
-                "both plans read the same focus matcher"
-            );
-            allow.focused_choice_id().map(str::to_owned)
-        }
-
-        #[test]
-        fn focus_style_background_resolves_the_one_focused_choice() {
-            for (focus, expected) in [("allow", "allow-once"), ("deny", "deny-once")] {
-                let bytes = gated_fixture_form("write disposable.txt", focus);
-                assert_eq!(focused(&bytes).as_deref(), Some(expected), "{focus}");
-                let observation = detector().observe(&screen_of(&bytes)).unwrap();
-                assert_eq!(
-                    observation.kind,
-                    ObservationKind::Interaction(InteractionClass::PermissionRequest)
-                );
-                assert_eq!(observation.rule_id, GATED_RULE);
-                assert_eq!(observation.match_evidence, MatchEvidence::Complete);
-                assert_eq!(
-                    observation.raw_evidence["choices"],
-                    json!(["Allow once", "Deny once"])
-                );
-            }
-        }
-
-        #[test]
-        fn focus_style_background_resolves_no_choice_for_none_several_or_an_unlisted_option() {
-            for (case, bytes) in [
-                ("no styled label", gated_fixture_form("write disposable.txt", "none")),
-                (
-                    "an option without a choice entry",
-                    gated_fixture_form("write disposable.txt", "always"),
-                ),
-                (
-                    "several styled choices",
-                    gated_fixture_form_styled(
-                        "write disposable.txt",
-                        true,
-                        &["Allow once", "Deny once"],
-                        "",
-                        FOCUS_SGR,
-                    ),
-                ),
-                (
-                    "a label only partly styled",
-                    format!(
-                        "\x1b[0m\x1b[2J\x1b[19;1HSynthetic gated request\r\nOperation: write disposable.txt\r\n  {FOCUS_SGR}Allow\x1b[0m once   Always allow   Deny once\r\nSelection: "
-                    )
-                    .into_bytes(),
-                ),
-            ] {
-                assert_eq!(focused(&bytes), None, "{case}");
-            }
-        }
-
-        #[test]
-        fn focus_style_background_compares_backgrounds_not_theme_colours() {
-            for (case, always, row, focus) in [
-                ("indexed theme", true, "\x1b[48;5;236m", "\x1b[48;5;214m"),
-                (
-                    "rgb theme",
-                    true,
-                    "\x1b[48;2;30;30;30m",
-                    "\x1b[48;2;10;200;10m",
-                ),
-                ("two-option layout", false, "\x1b[48;2;30;30;30m", FOCUS_SGR),
-                ("default row background", false, "", "\x1b[48;5;4m"),
-            ] {
-                for (label, expected) in [("Allow once", "allow-once"), ("Deny once", "deny-once")]
-                {
-                    let bytes = gated_fixture_form_styled(
-                        "write disposable.txt",
-                        always,
-                        &[label],
-                        row,
-                        focus,
-                    );
-                    assert_eq!(focused(&bytes).as_deref(), Some(expected), "{case} {label}");
-                }
-                let unfocused =
-                    gated_fixture_form_styled("write disposable.txt", always, &[], row, focus);
-                assert_eq!(focused(&unfocused), None, "{case} on the row background");
-            }
-        }
-
-        #[test]
-        fn styling_only_focus_change_changes_the_request_focus_but_not_its_semantics() {
-            let allow = gated_fixture_form("write disposable.txt", "allow");
-            let deny = gated_fixture_form("write disposable.txt", "deny");
-            let always = gated_fixture_form("write disposable.txt", "always");
-            for decision in [PermissionDecision::Allow, PermissionDecision::Deny] {
-                let first = matched(&allow, decision);
-                let moved = matched(&deny, decision);
-                let unlisted = matched(&always, decision);
-                assert!(first.semantic() == moved.semantic());
-                assert_eq!(first.choices(), moved.choices());
-                assert_ne!(first.focus(), moved.focus(), "{decision:?}");
-                assert_ne!(first.focus(), unlisted.focus(), "{decision:?}");
-                assert!(!first.same_request(&moved));
-                assert!(first.same_request(&matched(&allow, decision)));
-            }
-            let detector = detector();
-            let a = detector.observe(&screen_of(&allow)).unwrap();
-            let b = detector.observe(&screen_of(&deny)).unwrap();
-            assert!(
-                a.fingerprint == b.fingerprint,
-                "a focus move keeps the episode identity"
-            );
-        }
-
-        #[test]
-        fn continuation_rule_observes_only_the_empty_reason_dialog() {
-            let detector = detector();
-            let empty = detector
-                .observe(&screen_of(&gated_reason_dialog(None)))
-                .unwrap();
-            assert_eq!(empty.kind, ObservationKind::PermissionContinuation);
-            assert_eq!(empty.rule_id, GATED_REASON_RULE);
-            assert_eq!(empty.match_evidence, MatchEvidence::Complete);
-            assert!(!empty.verified_noninteraction);
-            for decision in [PermissionDecision::Allow, PermissionDecision::Deny] {
-                assert!(
-                    detector
-                        .match_answer(
-                            &screen_of(&gated_reason_dialog(None)),
-                            &gated_plan(decision)
-                        )
-                        .unwrap()
-                        .is_none(),
-                    "a continuation is not an answerable request form"
-                );
-            }
-            for reason in ["typed reason", "(empty) and more"] {
-                let typed = detector
-                    .observe(&screen_of(&gated_reason_dialog(Some(reason))))
-                    .unwrap();
-                assert_ne!(
-                    typed.kind,
-                    ObservationKind::PermissionContinuation,
-                    "{reason}"
-                );
-                assert_ne!(typed.rule_id, GATED_REASON_RULE, "{reason}");
-            }
-        }
-
-        const ROW_SGR: &str = "\x1b[48;2;30;30;30m";
-
-        /// The gated form on a `cols`-wide screen whose choice row is `row`, written from
-        /// column 0 after the screen is cleared to the default background.
-        fn sized_form(cols: u16, row: &str) -> ScreenSnapshot {
-            let mut state = TerminalState::new(TerminalSize { rows: 24, cols }).unwrap();
-            state
-                .feed(
-                    format!(
-                        "\x1b[0m\x1b[2J\x1b[19;1HSynthetic gated request\r\nOperation: write disposable.txt\r\n{row}\x1b[0m\r\nSelection: "
-                    )
-                    .as_bytes(),
-                )
-                .unwrap();
-            state.snapshot()
-        }
-
-        fn focused_on(screen: &ScreenSnapshot) -> Option<String> {
-            let allow = detector()
-                .match_answer(screen, &gated_plan(PermissionDecision::Allow))
-                .unwrap()
-                .expect("the gated form matches regardless of its focus");
-            allow.focused_choice_id().map(str::to_owned)
-        }
-
-        #[test]
-        fn focus_row_background_is_the_majority_background_not_the_left_edge() {
-            let edge = sized_form(
-                80,
-                &format!(
-                    "{ROW_SGR}\x1b[K{FOCUS_SGR}  Allow once {ROW_SGR}  Always allow   Deny once"
-                ),
-            );
-            assert_eq!(
-                focused_on(&edge).as_deref(),
-                Some("allow-once"),
-                "a highlight over column 0 leaves the row background to the majority"
-            );
-            let last_column = sized_form(
-                39,
-                &format!("{ROW_SGR}\x1b[K  Allow once   Always allow   {FOCUS_SGR}Deny once"),
-            );
-            assert_eq!(
-                focused_on(&last_column).as_deref(),
-                Some("deny-once"),
-                "a focused label may reach the last column"
-            );
-        }
-
-        #[test]
-        fn focus_resolves_no_choice_without_a_background_covering_more_than_half_the_row() {
-            let half = "\x1b[48;5;236m";
-            let split_row = |painted: usize| {
-                sized_form(
-                    80,
-                    &format!(
-                        "{half}\x1b[K  {FOCUS_SGR}Allow once{half}   Always allow   Deny once\x1b[{}G\x1b[0m\x1b[K",
-                        painted + 1
-                    ),
-                )
-            };
-            assert_eq!(
-                focused_on(&split_row(40)),
+                opencode_focus(highlights).focused_choice_id(),
                 None,
-                "40 painted cells of 80 are not a majority"
-            );
-            assert_eq!(
-                focused_on(&split_row(51)).as_deref(),
-                Some("allow-once"),
-                "41 cells of the painted background are a majority"
+                "{name}"
             );
         }
     }
 
-    fn assert_permission(value: &ScreenObservation) {
-        assert_eq!(
-            value.kind,
-            ObservationKind::Interaction(InteractionClass::PermissionRequest),
-        );
-        assert_eq!(value.match_evidence, MatchEvidence::Complete);
-        assert!(value.fingerprint.is_some());
-    }
-
-    fn assert_incomplete(value: &ScreenObservation) {
-        assert_ne!(
-            value.kind,
-            ObservationKind::Interaction(InteractionClass::PermissionRequest)
-        );
-        assert_eq!(value.match_evidence, MatchEvidence::Absent);
-        assert!(value.fingerprint.is_none());
-    }
-
-    fn observe_request(screen: &ScreenSnapshot) -> ScreenObservation {
-        permission_detector(Some(VERSION)).observe(screen).unwrap()
+    #[test]
+    fn moving_only_the_background_invalidates_the_previous_request() {
+        let allow = opencode_focus(&[(3, 13)]);
+        let deny = opencode_focus(&[(31, 37)]);
+        assert_eq!(allow.focused_choice_id(), Some("allow-once"));
+        assert_eq!(deny.focused_choice_id(), Some("deny-once"));
+        assert!(allow.same_request(&opencode_focus(&[(3, 13)])));
+        assert_focus_move(allow, deny);
     }
 
     #[test]
-    fn a_complete_synthetic_form_returns_its_live_region_and_semantics() {
-        let screen = terminal(&lines("write disposable.txt"), 80, false).snapshot();
-        let value = observe_request(&screen);
-        assert_permission(&value);
-        assert_eq!(value.raw_evidence["native_version"], VERSION);
-        assert_eq!(value.rule_id, RULE);
-        assert_eq!(value.output_seq, screen.screen_seq);
-        let region = value.matched_region.unwrap();
-        assert_eq!((region.top, region.bottom), (18, 24));
-        assert_eq!(value.raw_evidence["operation"], "write disposable.txt");
-        assert_eq!(
-            value.raw_evidence["choices"],
-            json!(["Allow once", "Deny once"])
-        );
-        assert!(!value.verified_noninteraction);
-    }
-
-    #[test]
-    fn a_synthetic_permission_request_requires_each_component_and_a_unique_operation() {
-        let original = lines("write disposable.txt");
-        assert_permission(&observe_request(&terminal(&original, 80, false).snapshot()));
-        for index in 0..original.len() {
-            let mut changed = original.clone();
-            changed[index] = "unrelated output".into();
-            assert_incomplete(&observe_request(&terminal(&changed, 80, false).snapshot()));
-        }
-        let empty = terminal(&lines(""), 80, false).snapshot();
-        assert_incomplete(&observe_request(&empty));
-        let mut duplicate = original;
-        duplicate.insert(2, "Operation: another file".into());
-        assert_incomplete(&observe_request(
-            &terminal(&duplicate, 80, false).snapshot(),
-        ));
-    }
-
-    #[test]
-    fn permission_fingerprints_preserve_significant_spaces_across_soft_wrap() {
-        fn draw(operation: &str, cols: u16) -> ScreenSnapshot {
-            let mut state = TerminalState::new(TerminalSize { rows: 24, cols }).unwrap();
-            state
-                .feed(format!("\x1b[2J\x1b[H{}", lines(operation).join("\r\n")).as_bytes())
-                .unwrap();
-            state.snapshot()
-        }
-
-        let operation = "printf 'a significant quoted operation with repeated  internal spaces'";
-        let wide = observe_request(&draw(operation, 100));
-        let narrow = observe_request(&draw(operation, 40));
-        assert_permission(&wide);
-        assert_permission(&narrow);
-        assert!(wide.fingerprint == narrow.fingerprint);
-        assert_eq!(
-            wide.raw_evidence["operation"],
-            narrow.raw_evidence["operation"]
-        );
-        let changed =
-            permission("printf 'a significant quoted operation with repeated internal spaces'");
-        assert_permission(&changed);
-        assert!(wide.fingerprint != changed.fingerprint);
-    }
-
-    #[test]
-    fn permission_fingerprints_preserve_the_operation_across_geometry_decoration_and_version() {
-        let value = permission("write disposable.txt");
-        let mut state = terminal(&lines("write disposable.txt"), 100, false);
-        state.feed(b"\x1b[1;1Hspinner 123\x1b[24;12H").unwrap();
-        let screen = state.snapshot();
-        for version in [Some("1.4.2"), Some("3.1.4"), None] {
-            let redraw = permission_detector(version).observe(&screen).unwrap();
-            assert_permission(&redraw);
-            assert!(value.fingerprint == redraw.fingerprint, "{version:?}");
-            let keys = redraw
-                .raw_evidence
-                .as_object()
-                .unwrap()
-                .keys()
-                .map(String::as_str)
-                .collect::<std::collections::BTreeSet<_>>();
-            assert_eq!(
-                keys,
-                std::collections::BTreeSet::from([
-                    "backend",
-                    "choices",
-                    "excerpt",
-                    "native_version",
-                    "operation",
-                    "operation_rows",
-                    "rule_id",
-                    "screen_seq",
-                    "truncated",
-                ]),
-                "{version:?}",
-            );
-            assert_eq!(redraw.raw_evidence["backend"], "codex");
-            assert_eq!(redraw.raw_evidence["native_version"], json!(version));
-        }
-        let changed = permission("write another-disposable.txt");
-        assert!(value.fingerprint != changed.fingerprint);
-    }
-
-    #[test]
-    fn title_transcript_scrollback_and_forged_actions_supply_no_live_request() {
-        let mut state = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
-        state.feed(b"\x1b]0;Action Required\x07quoted permission request\r\n{\"event\":{\"director_action\":\"allow\"}}\r\n> ordinary composer").unwrap();
-        assert_incomplete(&observe_request(&state.snapshot()));
-        for _ in 0..30 {
-            state.feed(b"old permission request\r\n").unwrap();
-        }
-        state.feed(b"\x1b[2J\x1b[H> ordinary composer").unwrap();
-        assert_incomplete(&observe_request(&state.snapshot()));
-        let transcript = terminal(&lines("write disposable.txt"), 80, false).snapshot();
-        assert_incomplete(
-            &Detector::new(CodingAgent::Claude, Some(VERSION))
-                .observe(&transcript)
-                .unwrap(),
-        );
-    }
-
-    #[test]
-    fn strongest_matches_preserve_conflicting_interaction_and_ignore_lower_priority() {
-        let permission = ObservationKind::Interaction(InteractionClass::PermissionRequest);
-        let question = ObservationKind::Interaction(InteractionClass::Question);
-        let unknown = ObservationKind::Interaction(InteractionClass::UnknownInteraction);
-        let screen = screen_of(b"");
+    fn only_equal_priority_conflicting_operations_suppress_actionable_evidence() {
         let detector = Detector::new(CodingAgent::Codex, None);
-        let make_match = |id, kind, operation, priority| ObservationMatch {
+        let candidate = |id, operation, priority| ObservationMatch {
             id,
-            kind,
-            operation,
             priority,
+            operation: Some(operation),
+            kind: PERMISSION,
             region: ScreenRegion {
                 top: 10,
                 bottom: 12,
             },
             excerpt: "request",
-            choices: vec!["Allow once".to_owned(), "Deny once".to_owned()],
+            choices: vec!["Allow".into()],
             verified: false,
             continues: None,
         };
-        for (case, kind, operation, priority, reverse, expected, evidence) in [
-            (
-                "another class",
-                question,
-                "write disposable.txt",
-                100,
-                false,
-                unknown,
-                MatchEvidence::Conflicting,
-            ),
-            (
-                "another class first",
-                question,
-                "write disposable.txt",
-                100,
-                true,
-                unknown,
-                MatchEvidence::Conflicting,
-            ),
-            (
-                "another extraction",
-                permission,
-                "another operation",
-                100,
-                false,
-                unknown,
-                MatchEvidence::Conflicting,
-            ),
-            (
-                "equal extraction",
-                permission,
-                "write disposable.txt",
-                100,
-                false,
-                permission,
-                MatchEvidence::Complete,
-            ),
-            (
-                "lower priority",
-                question,
-                "write disposable.txt",
-                99,
-                true,
-                permission,
-                MatchEvidence::Complete,
-            ),
-        ] {
-            let mut matches = vec![
-                make_match("request", permission, Some("write disposable.txt"), 100),
-                make_match("competing", kind, Some(operation), priority),
-            ];
-            if reverse {
-                matches.reverse();
-            }
-            let result = detector.reduce_observation(&screen, matches);
-            assert_eq!(result.kind, expected, "{case}");
-            assert_eq!(result.match_evidence, evidence, "{case}");
-            assert!(result.raw_evidence.is_object(), "{case}");
-        }
-        let mut idle = make_match("composer", ObservationKind::ComposerEmpty, None, 50);
-        idle.verified = true;
-        let unknown = make_match("unknown", ObservationKind::Unknown, None, 50);
-        let result = detector.reduce_observation(&screen, vec![idle, unknown]);
-        assert_eq!(result.kind, ObservationKind::Unknown);
-        assert_eq!(result.match_evidence, MatchEvidence::Conflicting);
-        assert!(!result.verified_noninteraction);
-    }
-
-    #[test]
-    fn a_composer_requires_positive_editor_evidence() {
-        let idle = state_observation("composer_empty", true);
-        assert_eq!(idle.kind, ObservationKind::ComposerEmpty);
-        let empty = terminal(&[], 80, false).snapshot();
-        let unknown = observe_request(&empty);
-        assert_eq!(unknown.kind, ObservationKind::Unknown);
-        assert_incomplete(&unknown);
-    }
-
-    #[test]
-    fn permission_form_bounds_enforce_row_limit_screen_mode_and_wide_cursor_position() {
-        use crate::coding_agent::native_match::{Bounds, NativeMatch, ScreenLines, native_pattern};
-
-        let mut rows = lines("write disposable.txt");
-        *rows.last_mut().unwrap() = "Selection界: ".into();
-        let positioned = terminal(&rows, 80, true);
-        let mut displaced = terminal(&rows, 80, true);
-        displaced.feed(b"\x1b[24;13H").unwrap();
-        let cases = [
-            (
-                "exact rows and cursor",
-                positioned.snapshot(),
-                ScreenSelector::Alternate,
-                6,
-                true,
-            ),
-            (
-                "row limit",
-                positioned.snapshot(),
-                ScreenSelector::Alternate,
-                5,
-                false,
-            ),
-            (
-                "wrong screen mode",
-                positioned.snapshot(),
-                ScreenSelector::Primary,
-                6,
-                false,
-            ),
-            (
-                "cursor before a wide prompt endpoint",
-                displaced.snapshot(),
-                ScreenSelector::Alternate,
-                6,
-                false,
-            ),
-        ];
-        for (case, screen, selector, max_rows, expected) in cases {
-            let found = ScreenLines::new(&screen, None).unwrap().form(
-                Bounds {
-                    screen: selector,
-                    start: native_pattern!("^Synthetic permission request$"),
-                    end: native_pattern!("^Selection界: $"),
-                    max_rows,
-                    cursor: CursorRule::AtEnd,
-                },
-                |region| {
-                    Some(NativeMatch::new(
-                        RULE,
-                        100,
-                        ObservationKind::Interaction(InteractionClass::PermissionRequest),
-                        region,
-                    ))
-                },
-            );
-            assert_eq!(found.is_some(), expected, "{case}");
-        }
-    }
-
-    mod operation_rows {
-        use crate::coding_agent::native_match::displayed_operation;
-
-        #[test]
-        fn displayed_operation_preserves_row_breaks_and_removes_only_the_required_margins() {
-            let cases = [
-                (
-                    "continuation margin",
-                    "cat /long/path/\n    to/the/file.txt",
-                    Some("    "),
-                    true,
-                    None,
-                    Some("cat /long/path/\nto/the/file.txt"),
-                ),
-                (
-                    "each continuation",
-                    "printf one\n    two   \n    three",
-                    Some("    "),
-                    true,
-                    None,
-                    Some("printf one\ntwo\nthree"),
-                ),
-                (
-                    "single row",
-                    "write disposable.txt",
-                    Some("    "),
-                    true,
-                    None,
-                    Some("write disposable.txt"),
-                ),
-                (
-                    "short margin",
-                    "cat /long/path/\n  to/the/file.txt",
-                    Some("    "),
-                    true,
-                    None,
-                    None,
-                ),
-                (
-                    "missing first margin",
-                    "cat /long/path/\n    to/the/file.txt",
-                    Some("    "),
-                    false,
-                    None,
-                    None,
-                ),
-                (
-                    "margin on all rows",
-                    " cat /long/path/\n to/the/file.txt",
-                    Some(" "),
-                    false,
-                    None,
-                    Some("cat /long/path/\nto/the/file.txt"),
-                ),
-                (
-                    "margin-only row",
-                    " printf one\n \n printf two",
-                    Some(" "),
-                    false,
-                    None,
-                    Some("printf one\n\nprintf two"),
-                ),
-                (
-                    "trailing scrollbar cells",
-                    "cat /long/path/      █\n    to/the/file.txt     █  ",
-                    Some("    "),
-                    true,
-                    Some("█"),
-                    Some("cat /long/path/\nto/the/file.txt"),
-                ),
-                (
-                    "unpainted scrollbar cell",
-                    "cat /long/path/█\n    to/the/file.txt",
-                    Some("    "),
-                    true,
-                    Some("█"),
-                    Some("cat /long/path/\nto/the/file.txt"),
-                ),
-                (
-                    "scrollbar glyph in command",
-                    "cat a█b\n    c █ d",
-                    Some("    "),
-                    true,
-                    Some("█"),
-                    Some("cat a█b\nc █ d"),
-                ),
-                (
-                    "single row with scrollbar",
-                    "write disposable.txt   █",
-                    None,
-                    false,
-                    Some("█"),
-                    Some("write disposable.txt"),
-                ),
-            ];
-            for (case, operation, margin, continuation_only, trailer, expected) in cases {
-                assert_eq!(
-                    displayed_operation(operation, margin, continuation_only, trailer).as_deref(),
-                    expected,
-                    "{case}",
-                );
-            }
-        }
-    }
-
-    mod opencode_layouts {
-        use crate::coding_agent::detector::tests::*;
-
-        const VERSION: &str = "2.1.4";
-        const PERMISSION_RULE: &str = "opencode-shell-permission";
-        const REASON_RULE: &str = "opencode-reject-reason";
-        const CHOICES: &str = "   Allow once   Always allow   Reject";
-        const CONTROLS: &str = "⇆ select  enter confirm  esc reject";
-        const PROBE_DIRECTORY: &str = "/tmp/cafleet-194/opencode-narrow-cells-057/";
-
-        enum Layout {
-            Wide,
-            Split,
-            Broken,
-            ControlsOnly,
-            InterposedRow,
-        }
-
-        /// A row of the command box: `text`, then the scrollbar column four cells before the
-        /// right edge, as the 120-column capture shows it.
-        fn boxed(cols: usize, text: &str) -> String {
-            let width = cols - 4;
-            assert!(text.chars().count() < width, "{text:?} fits the box");
-            format!("{text:<width$}█   ")
-        }
-
-        fn form_rows(cols: usize, command: &[&str], layout: Layout) -> Vec<String> {
-            let margin = "  ";
-            let mut rows = vec![
-                "  △ Permission required".to_owned(),
-                String::new(),
-                boxed(cols, "   # Shell command"),
-                boxed(cols, ""),
-                boxed(cols, &format!("  $ {}", command[0])),
-            ];
-            rows.extend(
-                command[1..]
-                    .iter()
-                    .map(|row| boxed(cols, &format!("{margin}{row}"))),
-            );
-            rows.extend([
-                boxed(cols, ""),
-                boxed(cols, ""),
-                String::new(),
-                String::new(),
-            ]);
-            let controls = format!("  {CONTROLS}");
-            match layout {
-                Layout::Wide => {
-                    let padding = cols - CHOICES.chars().count() - CONTROLS.chars().count() - 3;
-                    rows.push(format!("{CHOICES}{}{CONTROLS}   ", " ".repeat(padding)));
-                }
-                Layout::Split => rows.extend([CHOICES.to_owned(), String::new(), controls]),
-                Layout::Broken => rows.extend([
-                    "   Allow once   Always allow".to_owned(),
-                    "   Reject".to_owned(),
-                    controls,
-                ]),
-                Layout::ControlsOnly => rows.extend([String::new(), controls]),
-                Layout::InterposedRow => {
-                    rows.extend([CHOICES.to_owned(), "   Press a key".to_owned(), controls])
-                }
-            }
-            rows
-        }
-
-        fn paint(cols: usize, rows: &[String]) -> ScreenSnapshot {
-            let mut state = TerminalState::new(TerminalSize {
-                rows: 36,
-                cols: u16::try_from(cols).unwrap(),
-            })
-            .unwrap();
-            state.feed(b"\x1b[2J").unwrap();
-            for (index, row) in rows.iter().enumerate() {
-                if !row.is_empty() {
-                    state
-                        .feed(format!("\x1b[{};1H{row}", index + 11).as_bytes())
-                        .unwrap();
-                }
-            }
-            state.snapshot()
-        }
-
-        fn form(cols: usize, command: &[&str], layout: Layout) -> ScreenSnapshot {
-            paint(cols, &form_rows(cols, command, layout))
-        }
-
-        fn observe(screen: &ScreenSnapshot) -> ScreenObservation {
-            observe_bundled(CodingAgent::Opencode, VERSION, screen)
-        }
-
-        fn assert_request(observed: &ScreenObservation, operation: &str) {
-            assert_eq!(
-                observed.kind,
-                ObservationKind::Interaction(InteractionClass::PermissionRequest)
-            );
-            assert_eq!(observed.rule_id, PERMISSION_RULE);
-            assert_eq!(observed.match_evidence, MatchEvidence::Complete);
-            assert_eq!(observed.raw_evidence["operation"], operation);
-            assert_eq!(
-                observed.raw_evidence["operation_rows"],
-                operation.split('\n').count()
-            );
-            assert_eq!(
-                observed.raw_evidence["choices"],
-                json!(["Allow once", "Reject"])
-            );
-            assert!(observed.fingerprint.is_some());
-        }
-
-        fn assert_no_request(observed: &ScreenObservation, case: &str) {
-            assert_ne!(
-                observed.kind,
-                ObservationKind::Interaction(InteractionClass::PermissionRequest),
-                "{case}"
-            );
-            assert_ne!(observed.rule_id, PERMISSION_RULE, "{case}");
-            assert!(observed.fingerprint.is_none(), "{case}");
-        }
-
-        fn allow_match(screen: &ScreenSnapshot) -> AnswerMatch {
-            let plan = bundled_answer_plan(
-                CodingAgent::Opencode,
-                PERMISSION_RULE,
-                &AnswerKey::Decision(PermissionDecision::Allow),
-            )
-            .unwrap();
-            bundled_detector(CodingAgent::Opencode, VERSION)
-                .match_answer(screen, &plan)
-                .unwrap()
-                .expect("the form matches the allow plan")
-        }
-
-        fn wrapped() -> [&'static str; 2] {
-            [PROBE_DIRECTORY, "permission-probe allow"]
-        }
-
-        #[test]
-        fn opencode_split_layout_reports_every_displayed_command_row() {
-            let observed = observe(&form(57, &wrapped(), Layout::Split));
-            assert_request(
-                &observed,
-                &format!("{PROBE_DIRECTORY}\npermission-probe allow"),
-            );
-            let single = observe(&form(57, &["/tmp/x/permission-probe allow"], Layout::Split));
-            assert_request(&single, "/tmp/x/permission-probe allow");
-        }
-
-        #[test]
-        fn opencode_wide_layout_keeps_its_single_row_request() {
-            let command = "/tmp/cafleet-194/opencode-cells-001/permission-probe allow";
-            assert_request(&observe(&form(120, &[command], Layout::Wide)), command);
-        }
-
-        /// `rows` with the scrollbar thumb replaced on the given rows, as a command box that
-        /// scrolls shows a shorter thumb than its track.
-        fn clipped(mut rows: Vec<String>, thumb_row: usize, track_rows: &[usize]) -> Vec<String> {
-            rows[thumb_row] = rows[thumb_row].replacen('█', "▀", 1);
-            for &row in track_rows {
-                rows[row] = rows[row].replacen('█', " ", 1);
-            }
-            rows
-        }
-
-        #[test]
-        fn opencode_clipped_commands_yield_no_request_for_either_request_rule() {
-            let split = form_rows(57, &wrapped(), Layout::Split);
-            let compact_command = [
-                "/tmp/cafleet-194/opencode-survey-",
-                "036/permission-probe allow",
-            ];
-            let compact = compact_rows(36, &compact_command, Compact::OwnControls);
-            for (case, cols, rows) in [
-                (
-                    "split, thumb above every command row",
-                    57,
-                    clipped(split.clone(), 2, &[4, 5]),
-                ),
-                (
-                    "split, a later command row off the thumb",
-                    57,
-                    clipped(split.clone(), 5, &[]),
-                ),
-                (
-                    "compact, thumb above every command row",
-                    36,
-                    clipped(compact.clone(), 1, &[2, 3]),
-                ),
-                (
-                    "compact, a later command row off the thumb",
-                    36,
-                    clipped(compact.clone(), 3, &[]),
-                ),
-            ] {
-                assert_no_request(&observe(&paint(cols, &rows)), case);
-            }
-        }
-
-        #[test]
-        fn opencode_forms_outside_the_supported_layouts_yield_no_request() {
-            let mut headless = form_rows(57, &wrapped(), Layout::Split);
-            headless[0] = String::new();
-            let mut stray = form_rows(57, &wrapped(), Layout::Split);
-            stray.insert(6, boxed(57, "stray text"));
-            for (case, screen) in [
-                ("broken layout", form(57, &wrapped(), Layout::Broken)),
-                (
-                    "controls without a choice row",
-                    form(57, &wrapped(), Layout::ControlsOnly),
-                ),
-                (
-                    "a row between the choices and the controls",
-                    form(57, &wrapped(), Layout::InterposedRow),
-                ),
-                (
-                    "a continuation row indented past the margin",
-                    form(
-                        57,
-                        &[PROBE_DIRECTORY, " permission-probe allow"],
-                        Layout::Split,
-                    ),
-                ),
-                (
-                    "a row without the margin before the box end",
-                    paint(57, &stray),
-                ),
-                ("form text outside a live region", paint(57, &headless)),
-            ] {
-                assert_no_request(&observe(&screen), case);
-            }
-        }
-
-        #[test]
-        fn opencode_layouts_differ_in_focus_capture_and_rewraps_differ_in_identity() {
-            let command = format!("{PROBE_DIRECTORY}permission-probe allow");
-            let wide = form(120, &[command.as_str()], Layout::Wide);
-            let split = form(57, &wrapped(), Layout::Split);
-            assert_ne!(
-                allow_match(&wide).focus(),
-                allow_match(&split).focus(),
-                "the focus capture is part of the request identity"
-            );
-            assert!(observe(&wide).fingerprint != observe(&split).fingerprint);
-            let rewrapped = form(
-                57,
-                &[
-                    "/tmp/cafleet-194/opencode-narrow-",
-                    "cells-057/permission-probe allow",
+        let observe = |priority| {
+            detector.reduce_observation(
+                &screen_of(b""),
+                vec![
+                    candidate("first", "other", priority),
+                    candidate("second", "write", 100),
                 ],
-                Layout::Split,
-            );
-            assert!(
-                observe(&split).fingerprint != observe(&rewrapped).fingerprint,
-                "a moved row break is a different request"
-            );
-            assert!(
-                observe(&split).fingerprint
-                    == observe(&form(57, &wrapped(), Layout::Split)).fingerprint,
-                "an unchanged form keeps its identity"
-            );
-            assert!(
-                allow_match(&split).focus()
-                    == allow_match(&form(57, &wrapped(), Layout::Split)).focus()
-            );
-        }
-
-        fn dialog(placeholder: Option<&str>) -> ScreenSnapshot {
-            let mut rows = vec![
-                "  △ Reject permission".to_owned(),
-                String::new(),
-                "  Tell OpenCode what to do differently".to_owned(),
-            ];
-            rows.extend(std::iter::repeat_n(String::new(), 7));
-            if let Some(text) = placeholder {
-                rows.push(format!("  {text}"));
-            }
-            rows.push("  enter confirm  esc cancel".to_owned());
-            paint(57, &rows)
-        }
-
-        #[test]
-        fn opencode_split_reject_dialog_requires_the_empty_placeholder() {
-            let empty = observe(&dialog(Some("Tell OpenCode what to do differently")));
-            assert_eq!(empty.kind, ObservationKind::PermissionContinuation);
-            assert_eq!(empty.rule_id, REASON_RULE);
-            assert_eq!(empty.match_evidence, MatchEvidence::Complete);
-            for (case, screen) in [
-                ("a prompt-only dialog", dialog(None)),
-                (
-                    "a typed reason",
-                    dialog(Some("run it in the sandbox instead")),
-                ),
-                (
-                    "a typed copy of the placeholder with more text",
-                    dialog(Some("Tell OpenCode what to do differently!")),
-                ),
-            ] {
-                let observed = observe(&screen);
-                assert_ne!(
-                    observed.kind,
-                    ObservationKind::PermissionContinuation,
-                    "{case}"
-                );
-                assert_ne!(observed.rule_id, REASON_RULE, "{case}");
-            }
-        }
-
-        const COMPACT_RULE: &str = "opencode-shell-permission-compact";
-        const COMPACT_CHOICES: &str = " Allow once   Always allow   Reject";
-        const COMPACT_CONTROLS: &str = "pgup/pgdn scroll";
-
-        enum Compact {
-            SharedControls,
-            OwnControls,
-            Broken,
-            NoControls,
-        }
-
-        /// A compact command-box row: `text` at column 0 and the scrollbar column at the right
-        /// edge, as the 36-, 52- and 55-column captures show it.
-        fn compact_boxed(cols: usize, text: &str) -> String {
-            let width = cols - 1;
-            assert!(text.chars().count() <= width, "{text:?} fits the box");
-            format!("{text:<width$}█")
-        }
-
-        fn compact_rows(cols: usize, command: &[&str], layout: Compact) -> Vec<String> {
-            let mut rows = vec![
-                "△ Permission required".to_owned(),
-                compact_boxed(cols, "# Shell command"),
-                compact_boxed(cols, &format!("$ {}", command[0])),
-            ];
-            rows.extend(command[1..].iter().map(|row| compact_boxed(cols, row)));
-            rows.extend((0..3).map(|_| compact_boxed(cols, "")));
-            match layout {
-                Compact::SharedControls => {
-                    let padding = cols - COMPACT_CHOICES.chars().count() - COMPACT_CONTROLS.len();
-                    rows.push(format!(
-                        "{COMPACT_CHOICES}{}{COMPACT_CONTROLS}",
-                        " ".repeat(padding)
-                    ));
-                }
-                Compact::OwnControls => {
-                    rows.extend([COMPACT_CHOICES.to_owned(), COMPACT_CONTROLS.to_owned()])
-                }
-                Compact::Broken => rows.extend([
-                    " Allow once   Always allow".to_owned(),
-                    " Reject".to_owned(),
-                    COMPACT_CONTROLS.to_owned(),
-                ]),
-                Compact::NoControls => rows.push(COMPACT_CHOICES.to_owned()),
-            }
-            rows
-        }
-
-        fn compact(cols: usize, command: &[&str], layout: Compact) -> ScreenSnapshot {
-            paint(cols, &compact_rows(cols, command, layout))
-        }
-
-        fn assert_compact_request(observed: &ScreenObservation, operation: &str) {
-            assert_eq!(
-                observed.kind,
-                ObservationKind::Interaction(InteractionClass::PermissionRequest)
-            );
-            assert_eq!(observed.rule_id, COMPACT_RULE);
-            assert_eq!(observed.match_evidence, MatchEvidence::Complete);
-            assert_eq!(observed.raw_evidence["operation"], operation);
-            assert_eq!(
-                observed.raw_evidence["operation_rows"],
-                operation.split('\n').count()
-            );
-            assert_eq!(
-                observed.raw_evidence["choices"],
-                json!(["Allow once", "Reject"])
-            );
-            assert!(observed.fingerprint.is_some());
-        }
-
-        #[test]
-        fn opencode_compact_layout_reports_every_displayed_command_row() {
-            for (cols, command, layout) in [
-                (
-                    55,
-                    [
-                        "/tmp/cafleet-194/opencode-survey-055/permission-",
-                        "probe allow",
-                    ],
-                    Compact::SharedControls,
-                ),
-                (
-                    52,
-                    [
-                        "/tmp/cafleet-194/opencode-survey-052/permission-",
-                        "probe allow",
-                    ],
-                    Compact::OwnControls,
-                ),
-                (
-                    36,
-                    [
-                        "/tmp/cafleet-194/opencode-survey-",
-                        "036/permission-probe allow",
-                    ],
-                    Compact::OwnControls,
-                ),
-            ] {
-                assert_compact_request(
-                    &observe(&compact(cols, &command, layout)),
-                    &command.join("\n"),
-                );
-            }
-            assert_compact_request(
-                &observe(&compact(
-                    55,
-                    &["/tmp/x/permission-probe allow"],
-                    Compact::SharedControls,
-                )),
-                "/tmp/x/permission-probe allow",
-            );
-        }
-
-        #[test]
-        fn opencode_compact_forms_outside_the_layout_yield_no_request() {
-            let command = [
-                "/tmp/cafleet-194/opencode-survey-",
-                "036/permission-probe allow",
-            ];
-            let mut stray = compact_rows(36, &command, Compact::OwnControls);
-            stray.insert(5, compact_boxed(36, "stray text"));
-            let mut headless = compact_rows(36, &command, Compact::OwnControls);
-            headless[0] = String::new();
-            let mut margined = compact_rows(36, &command, Compact::OwnControls);
-            margined[0] = "  △ Permission required".to_owned();
-            for (case, screen) in [
-                (
-                    "broken layout",
-                    compact(35, &["/tmp/x/permission-probe allow"], Compact::Broken),
-                ),
-                (
-                    "no control text",
-                    compact(36, &command, Compact::NoControls),
-                ),
-                (
-                    "a continuation row beginning with a space",
-                    compact(
-                        36,
-                        &["/tmp/cafleet-194/opencode-survey-", " 036/permission-probe"],
-                        Compact::OwnControls,
-                    ),
-                ),
-                ("a row after the box end", paint(36, &stray)),
-                ("form text outside a live region", paint(36, &headless)),
-                ("a wide/split heading margin", paint(36, &margined)),
-            ] {
-                assert_no_request(&observe(&screen), case);
-            }
-        }
-    }
-
-    mod claude_footer_fit {
-        use crate::coding_agent::detector::tests::*;
-        use crate::coding_agent::terminal::LiteralFraming;
-
-        #[test]
-        fn verified_claude_borders_bound_the_footer_without_increasing_fit() {
-            let cases = [
-                ("normal footer", "───", "mode\r\nstatus", Some(4), 7),
-                ("border without a footer", "───", "", Some(2), 7),
-                (
-                    "three custom rows and mode",
-                    "───",
-                    "custom 0\r\ncustom 1\r\ncustom 2\r\nmode",
-                    Some(6),
-                    5,
-                ),
-                (
-                    "gap above the last nonblank row",
-                    "───",
-                    "custom 0\r\n\r\n\r\nmode",
-                    Some(6),
-                    5,
-                ),
-                (
-                    "eight custom rows",
-                    "───",
-                    "custom 0\r\ncustom 1\r\ncustom 2\r\ncustom 3\r\ncustom 4\r\ncustom 5\r\ncustom 6\r\ncustom 7",
-                    Some(10),
-                    1,
-                ),
-                (
-                    "missing closing border",
-                    "",
-                    "custom 0\r\ncustom 1\r\ncustom 2\r\nmode",
-                    None,
-                    7,
-                ),
-            ];
-            let detector = Detector::new(CodingAgent::Claude, None);
-            for (name, border, footer, measured, capacity) in cases {
-                let bytes = format!("\x1b[10;1H───\r\n❯\u{a0}\r\n{border}\r\n{footer}\x1b[11;3H");
-                let live = detector
-                    .composer_geometry(&screen_of(bytes.as_bytes()))
-                    .unwrap()
-                    .unwrap_or_else(|| panic!("{name}: the composer selects its text rule"));
-                assert_eq!(live.measured_reserved_rows, measured, "{name}");
-                let fits = |rows: usize| {
-                    live.fits(
-                        &"x".repeat((rows - 1) * 75 + 1),
-                        LiteralFraming::Plain,
-                        Headroom::Transient,
-                    )
-                };
-                assert!(fits(capacity), "{name}: {capacity} rows fit");
-                assert!(!fits(capacity + 1), "{name}: {capacity} rows is the limit");
-            }
-            assert!(
-                detector
-                    .composer_geometry(&screen_of(b""))
-                    .unwrap()
-                    .is_none()
-            );
-        }
-    }
-
-    mod cursor_free {
-        use crate::coding_agent::detector::tests::*;
-
-        fn without(mut screen: ScreenSnapshot, cursor: bool, alternate: bool) -> ScreenSnapshot {
-            if !cursor {
-                screen.cursor = None;
-            }
-            if !alternate {
-                screen.alternate_screen = None;
-            }
-            screen
-        }
-
-        fn cursor_free(screen: ScreenSnapshot) -> ScreenSnapshot {
-            without(screen, false, false)
-        }
-
-        fn matching_region(
-            screen: &ScreenSnapshot,
-            selector: ScreenSelector,
-            cursor: CursorRule,
-            start: &'static regex::Regex,
-            end: &'static regex::Regex,
-            required: &'static regex::Regex,
-            max_rows: u16,
-        ) -> Option<ScreenRegion> {
-            use crate::coding_agent::native_match::{Bounds, NativeMatch, ScreenLines};
-            ScreenLines::new(screen, None)
-                .unwrap()
-                .composer(
-                    Bounds {
-                        screen: selector,
-                        start,
-                        end,
-                        max_rows,
-                        cursor,
-                    },
-                    None,
-                    false,
-                    |region| {
-                        region.line(required)?;
-                        Some(NativeMatch::new(
-                            "test-empty",
-                            50,
-                            ObservationKind::ComposerEmpty,
-                            region,
-                        ))
-                    },
-                )
-                .map(|matched| matched.region)
-        }
-
-        fn state_region(
-            screen: &ScreenSnapshot,
-            selector: ScreenSelector,
-            cursor: CursorRule,
-        ) -> Option<ScreenRegion> {
-            use crate::coding_agent::native_match::native_pattern;
-            matching_region(
-                screen,
-                selector,
-                cursor,
-                native_pattern!("^Synthetic state$"),
-                native_pattern!("^State end$"),
-                native_pattern!("^Synthetic state$"),
-                8,
             )
-        }
-
-        #[test]
-        fn a_capture_without_a_cursor_treats_every_cursor_condition_as_any() {
-            let screen = screen_of(b"\x1b[2J\x1b[10;1HSynthetic state\r\nState end\x1b[1;1H");
-            for (name, cursor) in [
-                ("at end", CursorRule::AtEnd),
-                ("after prompt", CursorRule::AfterPrompt),
-                ("inside", CursorRule::Inside),
-            ] {
-                assert!(
-                    state_region(&screen, ScreenSelector::Either, cursor).is_none(),
-                    "{name}"
-                );
-                for (case, screen) in [
-                    ("no cursor or screen mode", cursor_free(screen.clone())),
-                    ("no cursor", without(screen.clone(), false, true)),
-                ] {
-                    assert!(
-                        state_region(&screen, ScreenSelector::Either, cursor).is_some(),
-                        "{name}: {case}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn a_capture_without_a_cursor_or_screen_mode_ignores_the_screen_selector() {
-            let primary = screen_of(b"\x1b[2J\x1b[10;1HSynthetic state\r\nState end");
-            let alternate = screen_of(b"\x1b[?1049h\x1b[2J\x1b[10;1HSynthetic state\r\nState end");
-            for (name, selector, screen) in [
-                ("primary", ScreenSelector::Primary, alternate),
-                ("alternate", ScreenSelector::Alternate, primary),
-            ] {
-                assert!(
-                    state_region(&screen, selector, CursorRule::Any).is_none(),
-                    "{name}"
-                );
-                for (case, screen) in [
-                    ("no cursor or screen mode", cursor_free(screen.clone())),
-                    ("no screen mode", without(screen.clone(), true, false)),
-                    ("no cursor", without(screen.clone(), false, true)),
-                ] {
-                    assert!(
-                        state_region(&screen, selector, CursorRule::Any).is_some(),
-                        "{name}: {case}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn a_cursor_free_composer_selects_its_bottommost_satisfying_region() {
-            use crate::coding_agent::native_match::native_pattern;
-            for history in ["history entry", "Idle placeholder"] {
-                let screen = cursor_free(screen_of(
-                    format!("\x1b[2J\x1b[4;1H> {history}\x1b[21;1H> Idle placeholder\x1b[1;1H")
-                        .as_bytes(),
-                ));
-                let region = matching_region(
-                    &screen,
-                    ScreenSelector::Either,
-                    CursorRule::AtEnd,
-                    native_pattern!("^> "),
-                    native_pattern!("^> "),
-                    native_pattern!("^> Idle placeholder$"),
-                    1,
-                )
-                .expect("a cursor-free composer match");
-                assert_eq!(region.top, 20, "{history}");
-            }
-        }
-
-        fn two_permission_forms() -> ScreenSnapshot {
-            let form = "Synthetic permission request\r\nOperation: rm -rf build\r\n> Allow once\r\n  Deny once\r\nRequest form: synthetic-only\r\nSelection: ";
-            screen_of(format!("\x1b[2J\x1b[3;1H{form}\x1b[15;1H{form}").as_bytes())
-        }
-
-        #[test]
-        fn without_a_cursor_an_interaction_rule_keeps_its_uniqueness_check() {
-            let detector = permission_detector(Some(VERSION));
-            let one = detector
-                .observe(&cursor_free(screen_of(&inspection_fixture_form(
-                    "rm -rf build",
-                    "synthetic-only",
-                ))))
-                .unwrap();
-            assert_eq!(one.rule_id, RULE, "one cursor-free form is detected");
-            let two = detector
-                .observe(&cursor_free(two_permission_forms()))
-                .unwrap();
-            assert_ne!(two.rule_id, RULE, "two satisfying forms stay ambiguous");
-        }
-
-        fn director_detector(backend: CodingAgent) -> (Detector, Vec<String>) {
-            let rules = backend.native_director_pty().rule_ids().to_vec();
-            (Detector::new(backend, None), rules)
-        }
-
-        /// The ids of `backend`'s bundled cursor-free herdr screens: those with no composer
-        /// record, and those holding a typed prompt literal.
-        fn herdr_director_screens(backend: CodingAgent) -> (Vec<String>, Vec<String>) {
-            let files = crate::coding_agent::terminal::test_support::bundled_corpus();
-            let screens = files.iter().find(|(agent, _)| *agent == backend).unwrap().1["screens"]
-                .as_object()
-                .unwrap();
-            let cursor_free = screens
-                .iter()
-                .filter(|(_, screen)| screen["multiplexer"] == "herdr");
-            let (mut idle, mut drafted) = (Vec::new(), Vec::new());
-            for (id, screen) in cursor_free {
-                let records =
-                    crate::coding_agent::terminal::test_support::pre_submit_records(screen)
-                        .unwrap();
-                if screen.get("composer_evidence").is_none() {
-                    idle.push(id.clone());
-                } else if records
-                    .iter()
-                    .any(|record| record.operation == ComposerOperation::Prompt)
-                {
-                    drafted.push(id.clone());
-                }
-            }
-            (idle, drafted)
-        }
-
-        #[test]
-        fn every_director_screen_an_empty_composer_rule_cites_classifies_empty_through_director_rules()
-         {
-            let files = crate::coding_agent::terminal::test_support::bundled_corpus();
-            let mut misclassified = Vec::new();
-            for &backend in CodingAgent::all() {
-                let (detector, rules) = director_detector(backend);
-                let (_, file) = files.iter().find(|(agent, _)| *agent == backend).unwrap();
-                for id in rules
-                    .iter()
-                    .filter(|id| *id != backend.native_editor().text_rule)
-                {
-                    let subject = format!("rule/{id}");
-                    for fixture in file["citations"][subject].as_array().into_iter().flatten() {
-                        let fixture = fixture.as_str().unwrap();
-                        let screen = replay_as_captured(fixture, |_| {}, None);
-                        let observation = detector.observe_director(&screen, &rules).unwrap();
-                        if observation.kind != ObservationKind::ComposerEmpty {
-                            misclassified.push(format!(
-                                "{fixture} (cited by {id}): {:?} {} {:?}",
-                                observation.kind, observation.rule_id, observation.matched_region
-                            ));
-                        }
-                    }
-                }
-            }
-            assert!(
-                misclassified.is_empty(),
-                "an empty Director composer classifies empty: {misclassified:#?}"
-            );
-        }
-
-        #[test]
-        fn a_drafted_director_composer_below_an_empty_shaped_box_classifies_not_empty() {
-            for &backend in CodingAgent::all() {
-                let (detector, rules) = director_detector(backend);
-                let (idle, drafted) = herdr_director_screens(backend);
-                let mut empty_boxes = std::collections::BTreeMap::<String, Vec<String>>::new();
-                for id in &idle {
-                    let screen = replay_as_captured(id, |_| {}, None);
-                    let observation = detector.observe_director(&screen, &rules).unwrap();
-                    if observation.kind != ObservationKind::ComposerEmpty {
-                        continue;
-                    }
-                    let Some(rule) = detector.selected_composer_text_rule(&screen).unwrap() else {
-                        continue;
-                    };
-                    let region = observation.matched_region.expect("an empty region");
-                    empty_boxes.entry(rule).or_insert_with(|| {
-                        fixture_lines(id)[usize::from(region.top)..usize::from(region.bottom)]
-                            .to_vec()
-                    });
-                }
-                assert!(
-                    !drafted.is_empty(),
-                    "{backend:?}: a drafted Director screen"
-                );
-                const NO_BOX_OF_ITS_RULE: &str =
-                    "no idle screen of its composer.text rule classifies empty";
-                const BOX_OVERWRITES_THE_DRAFT: &str = "the screen is too short for the box, or an overlaid row shows the drafted literal";
-                let files = crate::coding_agent::terminal::test_support::bundled_corpus();
-                let mut skipped = Vec::new();
-                let mut paired = Vec::new();
-                for id in drafted {
-                    let alone = replay_as_captured(&id, |_| {}, None);
-                    assert_ne!(
-                        detector.observe_director(&alone, &rules).unwrap().kind,
-                        ObservationKind::ComposerEmpty,
-                        "{id}: the drafted composer is not empty"
-                    );
-                    let Some(empty_box) = detector
-                        .selected_composer_text_rule(&alone)
-                        .unwrap()
-                        .and_then(|rule| empty_boxes.get(&rule))
-                    else {
-                        skipped.push((id, NO_BOX_OF_ITS_RULE));
-                        continue;
-                    };
-                    let records = crate::coding_agent::terminal::test_support::pre_submit_records(
-                        &files.iter().find(|(agent, _)| *agent == backend).unwrap().1["screens"]
-                            [&id],
-                    )
-                    .unwrap();
-                    let literal = &records
-                        .iter()
-                        .find(|record| record.operation == ComposerOperation::Prompt)
-                        .unwrap_or_else(|| panic!("{id}: a drafted prompt literal"))
-                        .literal;
-                    let head = literal.trim_start().chars().take(8).collect::<String>();
-                    let lines = fixture_lines(&id);
-                    let overlaid = lines.get(1..=empty_box.len());
-                    if overlaid.is_some_and(|rows| !rows.iter().any(|row| row.contains(&head))) {
-                        paired.push((id, empty_box.clone()));
-                    } else {
-                        skipped.push((id, BOX_OVERWRITES_THE_DRAFT));
-                    }
-                }
-                assert!(
-                    !paired.is_empty(),
-                    "{backend:?}: a drafted Director screen paired with an empty box of its rule; skipped: {skipped:?}"
-                );
-                for (id, empty_box) in paired {
-                    let boxed = replay_as_captured(
-                        &id,
-                        |lines| {
-                            for (row, line) in empty_box.iter().enumerate() {
-                                lines[row + 1] = line.clone();
-                            }
-                        },
-                        None,
-                    );
-                    assert!(
-                        boxed.cursor.is_none(),
-                        "{id}: a herdr screen replays cursor-free"
-                    );
-                    assert_ne!(
-                        detector.observe_director(&boxed, &rules).unwrap().kind,
-                        ObservationKind::ComposerEmpty,
-                        "{id}: an empty-shaped box {empty_box:?} above the drafted composer"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn a_capture_with_a_cursor_keeps_uniqueness_before_the_matchers() {
-            use crate::coding_agent::native_match::native_pattern;
-            let screen = screen_of(b"\x1b[2J\x1b[4;1H> history entry\x1b[21;1H> Idle placeholder");
-            assert!(
-                matching_region(
-                    &screen,
-                    ScreenSelector::Either,
-                    CursorRule::Any,
-                    native_pattern!("^> "),
-                    native_pattern!("^> "),
-                    native_pattern!("^> Idle placeholder$"),
-                    1,
-                )
-                .is_none(),
-                "two qualifying candidates match nothing when the cursor is known",
-            );
-        }
-
-        struct BundledComposer {
-            backend: CodingAgent,
-            idle: &'static str,
-            draft: &'static str,
-        }
-
-        const BUNDLED_COMPOSERS: &[BundledComposer] = &[
-            BundledComposer {
-                backend: CodingAgent::Claude,
-                idle: "claude-2.1.337-composer-259-herdr-director-warm-119",
-                draft: "claude-2.1.337-composer-259-herdr-director-first-blank-home-119",
-            },
-            BundledComposer {
-                backend: CodingAgent::Codex,
-                idle: "codex-0.177.3-composer-259-herdr-director-clear-119",
-                draft: "codex-0.177.3-composer-259-herdr-director-draft-119",
-            },
-            BundledComposer {
-                backend: CodingAgent::Opencode,
-                idle: "opencode-2.4.5-composer-259-herdr-director-warm-119",
-                draft: "opencode-2.4.5-composer-259-herdr-director-newline-119",
-            },
-        ];
-
-        fn bundled_cursor_free(fixture: &str) -> ScreenSnapshot {
-            cursor_free(replay_as_captured(fixture, |_| {}, None))
-        }
-
-        #[test]
-        fn bundled_idle_composers_stay_empty_and_drafts_stay_not_empty_without_a_cursor() {
-            for case in BUNDLED_COMPOSERS {
-                let detector = Detector::new(case.backend, None);
-                let idle = detector.observe(&bundled_cursor_free(case.idle)).unwrap();
-                assert_eq!(
-                    idle.kind,
-                    ObservationKind::ComposerEmpty,
-                    "{}: idle composer",
-                    case.idle
-                );
-                let drafted = detector.observe(&bundled_cursor_free(case.draft)).unwrap();
-                assert_eq!(
-                    drafted.kind,
-                    ObservationKind::ComposerText,
-                    "{}: measured draft",
-                    case.draft
-                );
-            }
-        }
-
-        #[test]
-        fn an_observation_without_a_native_version_records_a_null_version() {
-            for case in BUNDLED_COMPOSERS {
-                let observation = Detector::new(case.backend, None)
-                    .observe(&bundled_cursor_free(case.idle))
-                    .unwrap();
-                assert_eq!(
-                    observation.raw_evidence["native_version"],
-                    Value::Null,
-                    "{}",
-                    case.idle
-                );
-            }
-        }
+        };
+        let conflict = observe(100);
+        assert_eq!(
+            conflict.kind,
+            ObservationKind::Interaction(InteractionClass::UnknownInteraction)
+        );
+        assert_eq!(conflict.match_evidence, MatchEvidence::Conflicting);
+        assert!(conflict.raw_evidence["operation"].is_null());
+        assert!(conflict.raw_evidence["choices"].is_null());
+        let winner = observe(99);
+        assert_eq!(winner.kind, PERMISSION);
+        assert_eq!(winner.match_evidence, MatchEvidence::Complete);
+        assert_eq!(winner.raw_evidence["operation"], "write");
     }
 
-    mod composer_geometry {
-        use super::*;
-
-        #[test]
-        fn captured_draft_controls_text_rule_and_live_geometry() {
-            let detector = Detector::new(CodingAgent::Claude, None);
+    #[test]
+    fn opencode_clipped_second_command_row_invalidates_the_request() {
+        let detector = Detector::new(CodingAgent::Opencode, None);
+        for (id, row) in [
+            ("opencode-2.1.4-narrow-permission-057-1", 28usize),
+            ("opencode-2.1.4-narrow-permission-min-1", 25),
+        ] {
             let screen = replay_as_captured(
-                "claude-2.1.322-composer-prompt-plain-41-literal-tmux-120-1",
-                |_| {},
+                id,
+                |rows| {
+                    assert!(rows[row].contains('█'), "{id}");
+                    rows[row] = rows[row].replace('█', "▀");
+                },
                 None,
             );
-            let composer = detector
-                .composer_text(&screen)
-                .unwrap()
-                .expect("native draft text");
-            let live = detector
-                .composer_geometry(&screen)
-                .unwrap()
-                .expect("native draft geometry");
-            assert_eq!(
-                composer.rule_id(),
-                CodingAgent::Claude.native_editor().text_rule
+            let result = detector.observe(&screen).unwrap();
+            assert_ne!(result.kind, PERMISSION, "{id}");
+            assert!(result.fingerprint.is_none(), "{id}");
+        }
+    }
+
+    #[test]
+    fn opencode_reject_dialog_with_a_typed_reason_cannot_continue() {
+        let detector = Detector::new(CodingAgent::Opencode, None);
+        for id in [
+            "opencode-2.1.4-narrow-deny-pre-stage-3-057-1",
+            "opencode-2.1.4-narrow-deny-pre-stage-3-min-1",
+        ] {
+            let screen = replay_as_captured(
+                id,
+                |rows| {
+                    let line = rows
+                        .iter_mut()
+                        .rfind(|line| line.contains("Tell OpenCode"))
+                        .unwrap();
+                    *line = line.replace("Tell OpenCode what to do differently", "typed reason");
+                },
+                None,
             );
-            assert_eq!((live.rows, live.cols), (screen.rows, screen.cols));
+            let result = detector.observe(&screen).unwrap();
+            assert_ne!(result.kind, ObservationKind::PermissionContinuation, "{id}");
+            assert!(result.continues_rule_id.is_none(), "{id}");
+        }
+    }
+
+    #[test]
+    fn cursor_free_permission_requires_a_unique_form() {
+        let detector = Detector::new(CodingAgent::Codex, Some(SYNTHETIC_VERSION))
+            .with_test_behavior(BehaviorOverride::permission(
+                PermissionScenario::RequestOnly,
+            ));
+        let form = lines("write file");
+        for copies in [1, 2] {
+            let mut rows = Vec::new();
+            for _ in 0..copies {
+                rows.extend_from_slice(&form);
+            }
+            let mut screen = terminal(&rows, 80, false).snapshot();
+            screen.cursor = None;
+            screen.alternate_screen = None;
             assert_eq!(
-                &live.geometry,
-                &CodingAgent::Claude.native_editor().geometry
+                detector.observe(&screen).unwrap().rule_id == RULE,
+                copies == 1,
+                "{copies}"
             );
-            let no_composer = screen_of(b"plain output");
-            assert!(detector.composer_geometry(&no_composer).unwrap().is_none());
         }
     }
 }

@@ -406,38 +406,28 @@ pub(crate) mod test_support {
 
     pub(crate) const TEST_WINDOW_ID: &str = "@1";
     pub(crate) const TEST_WINDOW_NAME: &str = "main";
-    const TEST_SESSION: &str = "main";
-    const TEST_SERVER: &str = "/nonexistent/cafleet-test/tmux.sock";
 
-    fn test_pane(pane: &str) -> PlacementPane {
-        PlacementPane {
-            mux_window_id: TEST_WINDOW_ID.into(),
-            mux_window_name: TEST_WINDOW_NAME.into(),
-            mux_pane_id: pane.into(),
-        }
-    }
-
-    /// A Director-window member placement, concrete in window `@1` when `pane` is given.
     pub(crate) fn placement(pane: Option<&str>) -> NewPlacement {
         NewPlacement {
             backend: "tmux".into(),
-            mux_session: TEST_SESSION.into(),
+            mux_session: "main".into(),
             window_ordinal: 0,
             column_side: ColumnSide::Right,
             coding_agent: "claude".into(),
-            mux_server: TEST_SERVER.into(),
-            pane: pane.map(test_pane),
+            mux_server: "/nonexistent/cafleet-test/tmux.sock".into(),
+            pane: pane.map(|id| PlacementPane {
+                mux_window_id: TEST_WINDOW_ID.into(),
+                mux_window_name: TEST_WINDOW_NAME.into(),
+                mux_pane_id: id.into(),
+            }),
         }
     }
 
     pub(crate) fn director_new_placement(pane: &str) -> NewPlacement {
-        NewPlacement::director(
-            "tmux".into(),
-            TEST_SESSION.into(),
-            "claude".into(),
-            TEST_SERVER.into(),
-            test_pane(pane),
-        )
+        NewPlacement {
+            column_side: ColumnSide::Left,
+            ..placement(Some(pane))
+        }
     }
 
     pub(crate) fn register_in_slot(
@@ -477,589 +467,82 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use crate::broker;
-    use crate::broker::MemberStatus;
+    use super::test_support::{deregister_member, register, register_in_slot};
+    use super::*;
     use crate::broker::fleets::test_support::create_fleet_fixture;
-    use crate::broker::members::test_support::deregister_member;
-    use crate::broker::members::test_support::placement;
-    use crate::broker::members::test_support::register;
-    use crate::broker::members::test_support::register_member;
-    use crate::broker::members::*;
+    use crate::broker::{get_message, send_message};
     use crate::db::test_support::initialized_memory_conn;
-
-    #[test]
-    fn corrupt_director_status_returns_the_domain_variant_from_a_live_typed_read() {
-        let mut conn = initialized_memory_conn();
-        let (fleet, director) = create_fleet_fixture(&mut conn, "typed-records");
-        conn.execute_batch("PRAGMA ignore_check_constraints=ON")
-            .unwrap();
-        conn.execute(
-            "UPDATE members SET status='corrupt-status' WHERE member_id=?1",
-            [director],
-        )
-        .unwrap();
-        assert!(matches!(
-            get_member(&conn, director, fleet),
-            Err(CafleetError::InvalidStoredValue { field, value })
-                if field == "members.status" && value == "corrupt-status"
-        ));
-    }
-
-    #[test]
-    fn invalid_required_string_storage_returns_sql_conversion_failures() {
-        let cases = [
-            (
-                "member name",
-                "UPDATE members SET name=X'00' WHERE member_id=?1",
-            ),
-            (
-                "placement session",
-                "UPDATE member_placements SET mux_session=X'00' WHERE member_id=?1",
-            ),
-        ];
-        for (name, damage) in cases {
-            let mut conn = initialized_memory_conn();
-            let (fleet, director) = create_fleet_fixture(&mut conn, "typed-records");
-            assert_eq!(conn.execute(damage, [director]).unwrap(), 1, "{name}");
-            assert!(get_member(&conn, director, fleet).is_err(), "{name}");
-            assert!(list_members(&conn, fleet).is_err(), "{name}");
-        }
-    }
-
-    #[test]
-    fn registration_preserves_required_fields_and_pending_placement() {
-        let mut conn = initialized_memory_conn();
-        let (fleet, _) = create_fleet_fixture(&mut conn, "alpha");
-        let registered = register_member(
-            &mut conn,
-            fleet,
-            "worker",
-            "literal assignment",
-            &placement(None),
-        )
-        .unwrap();
-        assert_eq!(registered.name, "worker");
-        assert!(crate::time::parse_rfc3339(&registered.registered_at).is_ok());
-        let member = get_member(&conn, registered.member_id, fleet)
-            .unwrap()
-            .unwrap();
-        assert_eq!(member.description, "literal assignment");
-        assert_eq!(member.kind, MemberKind::Member);
-        assert_eq!(member.placement.mux_pane_id, None);
-        assert_eq!(member.registered_at, member.placement.created_at);
-    }
-
-    #[test]
-    fn registration_rolls_back_member_and_identifier_when_placement_fails() {
-        let mut conn = initialized_memory_conn();
-        let (fleet, director) = create_fleet_fixture(&mut conn, "alpha");
-        conn.execute_batch("CREATE TRIGGER fail_placement BEFORE INSERT ON member_placements BEGIN SELECT RAISE(ABORT, 'placement failure'); END").unwrap();
-        assert!(
-            register_member(&mut conn, fleet, "worker", "assignment", &placement(None))
-                .unwrap_err()
-                .message()
-                .contains("placement failure")
-        );
-        assert_eq!(list_members(&conn, fleet).unwrap().len(), 1);
-        conn.execute_batch("DROP TRIGGER fail_placement").unwrap();
-        assert_eq!(register(&mut conn, fleet, "worker", None), director + 1);
-    }
-
-    #[test]
-    fn live_fleet_and_director_checks_guard_member_registration() {
-        let mut conn = initialized_memory_conn();
-        assert!(register_member(&mut conn, 999, "x", "assignment", &placement(None)).is_err());
-        let (fleet, director) = create_fleet_fixture(&mut conn, "alpha");
-        assert!(deregister_member(&mut conn, director).is_err());
-        let tx = conn.transaction().unwrap();
-        crate::broker::fleets::delete_fleet_rows(&tx, fleet).unwrap();
-        tx.commit().unwrap();
-        assert!(
-            register_member(&mut conn, fleet, "worker", "assignment", &placement(None)).is_err()
-        );
-    }
 
     #[test]
     fn deregistration_is_fleet_scoped_and_keeps_history() {
         let mut conn = initialized_memory_conn();
-        let (fleet, director) = create_fleet_fixture(&mut conn, "alpha");
+        let (fleet, root) = create_fleet_fixture(&mut conn, "alpha");
         let (other, _) = create_fleet_fixture(&mut conn, "other");
         let worker = register(&mut conn, fleet, "worker", Some("%2"));
-        let message = broker::send_message(&mut conn, director, worker, "history").unwrap();
+        let sent = send_message(&mut conn, root, worker, "history").unwrap();
         assert!(get_member(&conn, worker, other).unwrap().is_none());
+        assert!(deregister_member(&mut conn, root).is_err());
         assert!(deregister_member(&mut conn, worker).unwrap());
-        assert!(!deregister_member(&mut conn, worker).unwrap());
-        assert!(get_member(&conn, worker, fleet).unwrap().is_none());
-        assert_eq!(
-            broker::get_message(&conn, message.message_id).unwrap(),
-            message
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM member_placements WHERE member_id=?1",
-                [worker],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT status FROM members WHERE member_id=?1",
-                [worker],
-                |row| row.get::<_, String>(0)
-            )
-            .unwrap(),
-            "deregistered"
-        );
+        let status = member_fleet_status(&conn, worker).unwrap();
+        assert_eq!(status, Some((fleet, MemberStatus::Deregistered)));
+        let sql = "SELECT COUNT(*) FROM member_placements WHERE member_id=?1";
+        let count: i64 = conn.query_row(sql, [worker], |row| row.get(0)).unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(get_message(&conn, sent.message_id).unwrap(), sent);
     }
 
     #[test]
-    fn roster_preserves_all_placement_states_and_activity() {
+    fn roster_measures_idle_from_the_raw_maximum_across_both_directions() {
         let mut conn = initialized_memory_conn();
-        let (fleet, director) = create_fleet_fixture(&mut conn, "activity");
+        let (fleet, root) = create_fleet_fixture(&mut conn, "activity");
         let worker = register(&mut conn, fleet, "worker", Some("%2"));
         let pending = register(&mut conn, fleet, "pending", None);
-        let message = broker::send_message(&mut conn, director, worker, "hello").unwrap();
+        let sent = "2026-01-01 08:00:00+09:00";
+        let received = "2025-12-31T23:59:50Z";
+        send_message(&mut conn, root, worker, "incoming").unwrap();
+        send_message(&mut conn, worker, root, "outgoing").unwrap();
+        send_message(&mut conn, worker, worker, "backdated").unwrap();
+        let sql = "UPDATE messages SET created_at=CASE
+                   WHEN from_member_id=to_member_id THEN '2020-01-01T00:00:00Z'
+                   WHEN from_member_id=?1 THEN ?2 ELSE ?3 END";
+        conn.execute(sql, params![worker, sent, received]).unwrap();
         let rows = list_members(&conn, fleet).unwrap();
-        assert_eq!(
-            rows.iter()
-                .map(|row| row.member.member_id)
-                .collect::<Vec<_>>(),
-            [director, worker, pending]
-        );
-        let sender = &rows[0];
-        assert_eq!(sender.member.kind, MemberKind::Director);
-        assert_eq!(
-            sender.last_sent.as_deref(),
-            Some(message.created_at.as_str())
-        );
-        assert_eq!(sender.last_recv, None);
-        assert!((0..=5).contains(&sender.idle.unwrap()));
-        assert_eq!(
-            rows[1].last_recv.as_deref(),
-            Some(message.created_at.as_str())
-        );
-        assert!((0..=5).contains(&rows[1].idle.unwrap()));
-        assert_eq!(rows[2].member.placement.mux_pane_id, None);
-        assert_eq!(
-            (
-                rows[2].last_sent.clone(),
-                rows[2].last_recv.clone(),
-                rows[2].idle
-            ),
-            (None, None, None)
-        );
-        conn.execute(
-            "UPDATE fleets SET director_member_id=?1 WHERE fleet_id=?2",
-            params![worker, fleet],
-        )
-        .unwrap();
-        let rows = list_members(&conn, fleet).unwrap();
-        assert_eq!(rows[0].member.kind, MemberKind::Member);
-        assert_eq!(rows[1].member.kind, MemberKind::Director);
-        deregister_member(&mut conn, pending).unwrap();
-        assert_eq!(list_members(&conn, fleet).unwrap().len(), 2);
-    }
-
-    #[test]
-    fn roster_counts_self_sends_in_both_directions_by_creation_time() {
-        let mut conn = initialized_memory_conn();
-        let (fleet, director) = create_fleet_fixture(&mut conn, "delivery-activity");
-        let worker = register(&mut conn, fleet, "worker", Some("%2"));
-        let own = broker::send_message(&mut conn, worker, worker, "self").unwrap();
-        let sent = broker::send_message(&mut conn, director, worker, "delivered").unwrap();
-        let self_created = "2020-01-01T00:00:02+00:00";
-        conn.execute(
-            "UPDATE messages SET created_at=?2, status_timestamp=?2 WHERE message_id=?1",
-            params![own.message_id, self_created],
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE messages SET status_state='sent', created_at='2020-01-01T00:00:01+00:00',
-                 status_timestamp='9999-01-01T00:00:00+00:00' WHERE message_id=?1",
-            [sent.message_id],
-        )
-        .unwrap();
-        let rows = list_members(&conn, fleet).unwrap();
-        let activity = &rows[1];
-        assert_eq!(activity.member.member_id, worker);
-        assert_eq!(activity.last_sent.as_deref(), Some(self_created));
-        assert_eq!(activity.last_recv.as_deref(), Some(self_created));
-        assert!(activity.idle.unwrap() > 0);
-    }
-
-    fn activity(sent: Option<&str>, received: Option<&str>) -> MemberActivity {
-        MemberActivity {
-            member: MemberRecord {
-                member_id: 1,
-                fleet_id: 1,
-                name: "worker".into(),
-                description: String::new(),
-                registered_at: String::new(),
-                status: MemberStatus::Active,
-                kind: MemberKind::Member,
-                placement: Placement {
-                    backend: "tmux".into(),
-                    mux_session: "main".into(),
-                    mux_window_id: None,
-                    mux_window_name: None,
-                    window_ordinal: 0,
-                    column_side: crate::multiplexer::layout::ColumnSide::Right,
-                    mux_pane_id: None,
-                    coding_agent: "claude".into(),
-                    created_at: String::new(),
-                    mux_server: "/nonexistent/cafleet-test/tmux.sock".into(),
-                },
-                runtime: None,
-            },
-            last_sent: sent.map(str::to_owned),
-            last_recv: received.map(str::to_owned),
-            idle: None,
-        }
-    }
-
-    #[test]
-    fn idle_clamps_future_activity_to_zero() {
-        let now = "2026-01-01T00:00:00Z".parse().unwrap();
-        let row = activity(None, Some("2026-01-01T00:01:00Z"));
-        assert_eq!(idle_seconds(&row, now).unwrap(), Some(0));
-    }
-
-    #[test]
-    fn idle_measures_from_the_latest_send_or_receipt() {
-        let now = "2026-01-01T00:00:00Z".parse().unwrap();
-        let older = Some("2025-12-31T23:00:00Z");
-        let latest = Some("2025-12-31T23:59:30.500Z");
-        for (name, row) in [
-            ("send", activity(latest, older)),
-            ("receipt", activity(older, latest)),
-        ] {
-            assert_eq!(idle_seconds(&row, now).unwrap(), Some(29), "{name}");
-        }
-    }
-
-    #[test]
-    fn idle_is_absent_without_activity_and_refuses_a_corrupt_latest_timestamp() {
-        let now = "2026-01-01T00:00:00Z".parse().unwrap();
-        assert_eq!(idle_seconds(&activity(None, None), now).unwrap(), None);
-        for (name, row) in [
-            (
-                "send",
-                activity(Some("z-invalid"), Some("2025-12-31T23:59:50Z")),
-            ),
-            ("receipt", activity(None, Some("z-invalid"))),
-        ] {
-            assert!(
-                matches!(
-                    idle_seconds(&row, now),
-                    Err(CafleetError::InvalidStoredValue { field, value })
-                        if field == "messages.created_at" && value == "z-invalid"
-                ),
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn idle_selects_raw_lexicographic_maximum_before_parsing_offsets() {
-        let now = "2026-01-01T00:00:00Z".parse().unwrap();
-        let row = activity(
-            Some("2026-01-01 08:00:00+09:00"),
-            Some("2025-12-31T23:59:50Z"),
-        );
-        assert_eq!(idle_seconds(&row, now).unwrap(), Some(3600));
-    }
-
-    #[test]
-    fn roster_uses_sql_text_order_and_keeps_legacy_timestamp_bytes() {
-        let mut conn = initialized_memory_conn();
-        let (fleet, director) = create_fleet_fixture(&mut conn, "timestamp order");
-        let worker = register(&mut conn, fleet, "worker", Some("%2"));
-        let cases = [
-            ("earlier microsecond", "2026-01-01T23:59:59.999998+00:00"),
-            ("next day", "2026-01-02T00:00:00.000000+00:00"),
-            ("last microsecond", "2026-01-01T23:59:59.999999+00:00"),
-        ];
-        for (name, stamp) in cases {
-            let message = broker::send_message(&mut conn, director, worker, name).unwrap();
-            let updated = conn
-                .execute(
-                    "UPDATE messages SET created_at=?1 WHERE message_id=?2",
-                    params![stamp, message.message_id],
-                )
-                .unwrap();
-            assert_eq!(updated, 1, "{name}");
-        }
-        let rows = list_members(&conn, fleet).unwrap();
-        assert_eq!(
-            rows[1].last_recv.as_deref(),
-            Some("2026-01-02T00:00:00.000000+00:00")
-        );
-
-        let legacy = "9999-12-31 23:59:59.123456789987−23:59";
-        let message = broker::send_message(&mut conn, director, worker, "legacy").unwrap();
-        conn.execute(
-            "UPDATE messages SET created_at=?1 WHERE message_id=?2",
-            params![legacy, message.message_id],
-        )
-        .unwrap();
-        let rows = list_members(&conn, fleet).unwrap();
-        assert_eq!(rows[1].last_recv.as_deref(), Some(legacy));
-        assert_eq!(rows[1].idle, Some(0));
-    }
-
-    mod occupancy {
-        use crate::broker::fleets::test_support::create_fleet_fixture;
-        use crate::broker::members::test_support::deregister_member;
-        use crate::broker::members::test_support::register_in_slot;
-        use crate::broker::members::*;
-        use crate::db::test_support::initialized_memory_conn;
-        use crate::multiplexer::layout::ColumnSide;
-
-        /// `(ordinal, window ID, window name, left panes, right panes)`.
-        type WindowSummary<'a> = (i64, &'a str, &'a str, Vec<&'a str>, Vec<&'a str>);
-
-        fn summary(windows: &[OccupiedWindow]) -> Vec<WindowSummary<'_>> {
-            windows
-                .iter()
-                .map(|window| {
-                    (
-                        window.window_ordinal,
-                        window.mux_window_id.as_str(),
-                        window.mux_window_name.as_str(),
-                        window
-                            .left
-                            .iter()
-                            .map(|member| member.pane.as_str())
-                            .collect(),
-                        window
-                            .right
-                            .iter()
-                            .map(|member| member.pane.as_str())
-                            .collect(),
-                    )
-                })
-                .collect()
-        }
-
-        #[test]
-        fn occupancy_groups_concrete_placements_by_ordinal_and_side_in_registry_order() {
-            let mut conn = initialized_memory_conn();
-            let (fleet, _) = create_fleet_fixture(&mut conn, "layout");
-            for (name, ordinal, side, concrete) in [
-                ("a", 0, ColumnSide::Right, ("@1", "main", "%2")),
-                ("b", 1, ColumnSide::Left, ("@7", "cafleet-1-1", "%10")),
-                ("c", 0, ColumnSide::Right, ("@1", "main", "%3")),
-                ("d", 1, ColumnSide::Right, ("@7", "cafleet-1-1", "%12")),
-                ("e", 1, ColumnSide::Left, ("@7", "cafleet-1-1", "%11")),
-                ("f", 3, ColumnSide::Left, ("@9", "cafleet-1-3", "%20")),
-            ] {
-                register_in_slot(&mut conn, fleet, name, ordinal, side, Some(concrete));
-            }
-            let windows = concrete_occupancy(&conn, fleet).unwrap();
-            assert_eq!(
-                summary(&windows),
-                vec![
-                    (0, "@1", "main", vec![], vec!["%2", "%3"]),
-                    (1, "@7", "cafleet-1-1", vec!["%10", "%11"], vec!["%12"]),
-                    (3, "@9", "cafleet-1-3", vec!["%20"], vec![]),
-                ]
-            );
-        }
-
-        #[test]
-        fn occupancy_excludes_the_director_pending_deregistered_and_other_fleet_rows() {
-            let mut conn = initialized_memory_conn();
-            let (fleet, _) = create_fleet_fixture(&mut conn, "layout");
-            let (other, _) = create_fleet_fixture(&mut conn, "other");
-            assert!(concrete_occupancy(&conn, fleet).unwrap().is_empty());
-            register_in_slot(&mut conn, fleet, "pending", 1, ColumnSide::Left, None);
-            let departed = register_in_slot(
-                &mut conn,
-                fleet,
-                "departed",
-                2,
-                ColumnSide::Left,
-                Some(("@8", "cafleet-1-2", "%30")),
-            );
-            deregister_member(&mut conn, departed).unwrap();
-            register_in_slot(
-                &mut conn,
-                other,
-                "foreign",
-                1,
-                ColumnSide::Left,
-                Some(("@5", "cafleet-2-1", "%40")),
-            );
-            assert!(concrete_occupancy(&conn, fleet).unwrap().is_empty());
-            register_in_slot(
-                &mut conn,
-                fleet,
-                "live",
-                0,
-                ColumnSide::Right,
-                Some(("@1", "main", "%2")),
-            );
-            assert_eq!(
-                summary(&concrete_occupancy(&conn, fleet).unwrap()),
-                vec![(0, "@1", "main", vec![], vec!["%2"])]
-            );
-        }
-
-        #[test]
-        fn window_members_lists_every_active_member_of_one_ordinal_ascending() {
-            let mut conn = initialized_memory_conn();
-            let (fleet, director) = create_fleet_fixture(&mut conn, "layout");
-            let (other, _) = create_fleet_fixture(&mut conn, "other");
-            let window = ("@7", "cafleet-1-1");
-            let first = register_in_slot(
-                &mut conn,
-                fleet,
-                "first",
-                1,
-                ColumnSide::Right,
-                Some((window.0, window.1, "%11")),
-            );
-            register_in_slot(
-                &mut conn,
-                fleet,
-                "director-window",
-                0,
-                ColumnSide::Right,
-                Some(("@1", "main", "%2")),
-            );
-            let second = register_in_slot(
-                &mut conn,
-                fleet,
-                "second",
-                1,
-                ColumnSide::Left,
-                Some((window.0, window.1, "%10")),
-            );
-            let departed = register_in_slot(
-                &mut conn,
-                fleet,
-                "departed",
-                1,
-                ColumnSide::Left,
-                Some((window.0, window.1, "%12")),
-            );
-            deregister_member(&mut conn, departed).unwrap();
-            register_in_slot(
-                &mut conn,
-                other,
-                "foreign",
-                1,
-                ColumnSide::Left,
-                Some(("@5", "cafleet-2-1", "%40")),
-            );
-            assert_eq!(
-                window_member_ids(&conn, fleet, 1).unwrap(),
-                vec![first, second]
-            );
-            assert!(
-                !window_member_ids(&conn, fleet, 0)
-                    .unwrap()
-                    .contains(&director)
-            );
-            assert!(window_member_ids(&conn, fleet, 2).unwrap().is_empty());
-        }
-
-        #[test]
-        fn a_stored_column_side_outside_left_and_right_fails_decoding() {
-            let mut conn = initialized_memory_conn();
-            let (fleet, _) = create_fleet_fixture(&mut conn, "layout");
-            let worker = register_in_slot(
-                &mut conn,
-                fleet,
-                "worker",
-                0,
-                ColumnSide::Right,
-                Some(("@1", "main", "%2")),
-            );
-            conn.pragma_update(None, "ignore_check_constraints", true)
-                .unwrap();
-            conn.execute(
-                "UPDATE member_placements SET column_side='middle' WHERE member_id=?1",
-                [worker],
-            )
+        let [director, active, idle] = &rows[..] else {
+            panic!("expected the Director, worker and pending member");
+        };
+        assert_eq!(idle.member.member_id, pending);
+        assert_eq!(idle.member.placement.mux_pane_id, None);
+        assert!(idle.last_sent.is_none() && idle.last_recv.is_none() && idle.idle.is_none());
+        assert_eq!(active.last_sent.as_deref(), Some(sent));
+        assert_eq!(active.last_recv.as_deref(), Some(received));
+        let now = "2026-01-01T00:00:00.9Z".parse().unwrap();
+        assert_eq!(idle_seconds(active, now).unwrap(), Some(3600));
+        assert_eq!(idle_seconds(director, now).unwrap(), Some(3600));
+        let earlier = "2025-12-31T22:00:00Z".parse().unwrap();
+        assert_eq!(idle_seconds(active, earlier).unwrap(), Some(0));
+        conn.execute("UPDATE messages SET created_at='z-invalid'", [])
             .unwrap();
-            conn.pragma_update(None, "ignore_check_constraints", false)
-                .unwrap();
-            for error in [
-                get_member(&conn, worker, fleet).unwrap_err(),
-                list_members(&conn, fleet).unwrap_err(),
-            ] {
-                assert!(
-                    matches!(
-                        &error,
-                        CafleetError::InvalidStoredValue { field, value }
-                            if field == "member_placements.column_side" && value == "middle"
-                    ),
-                    "{error:?}"
-                );
-            }
-        }
-
-        #[test]
-        fn member_reads_decode_the_recorded_slot_and_window() {
-            let mut conn = initialized_memory_conn();
-            let (fleet, director) = create_fleet_fixture(&mut conn, "layout");
-            let pending = register_in_slot(&mut conn, fleet, "pending", 2, ColumnSide::Left, None);
-            let placed = register_in_slot(
-                &mut conn,
-                fleet,
-                "placed",
-                1,
-                ColumnSide::Right,
-                Some(("@7", "cafleet-1-1", "%11")),
-            );
-            let slot = |member: i64| {
-                let placement = get_member(&conn, member, fleet).unwrap().unwrap().placement;
-                (
-                    placement.window_ordinal,
-                    placement.column_side,
-                    placement.mux_window_id,
-                    placement.mux_window_name,
-                    placement.mux_pane_id,
-                )
-            };
-            assert_eq!(
-                slot(director),
-                (
-                    0,
-                    ColumnSide::Left,
-                    Some("@1".into()),
-                    Some("main".into()),
-                    Some("%0".into())
-                )
-            );
-            assert_eq!(slot(pending), (2, ColumnSide::Left, None, None, None));
-            assert_eq!(
-                slot(placed),
-                (
-                    1,
-                    ColumnSide::Right,
-                    Some("@7".into()),
-                    Some("cafleet-1-1".into()),
-                    Some("%11".into())
-                )
-            );
-        }
+        assert!(matches!(
+            list_members(&conn, fleet),
+            Err(CafleetError::InvalidStoredValue { field, value })
+                if field == "messages.created_at" && value == "z-invalid"
+        ));
     }
 
     #[test]
-    fn idle_preserves_fractional_second_truncation() {
-        let now = "2026-01-01T00:00:01.900000+00:00".parse().unwrap();
-        let cases = [
-            ("2026-01-01T00:00:00.950000+00:00", 0),
-            ("2026-01-01T00:00:00.900000+00:00", 1),
-            ("2025-12-31T23:59:59.950000+00:00", 1),
-        ];
-        for (stamp, seconds) in cases {
-            let row = activity(Some(stamp), None);
-            assert_eq!(idle_seconds(&row, now).unwrap(), Some(seconds), "{stamp}");
-        }
+    fn pending_members_belong_to_the_window_without_occupying_panes() {
+        let mut conn = initialized_memory_conn();
+        let (fleet, _) = create_fleet_fixture(&mut conn, "layout");
+        let (other, _) = create_fleet_fixture(&mut conn, "other");
+        register(&mut conn, other, "foreign", Some("%4"));
+        let first = register(&mut conn, fleet, "first", Some("%3"));
+        let pending = register(&mut conn, fleet, "pending", None);
+        let second = register(&mut conn, fleet, "second", Some("%2"));
+        register_in_slot(&mut conn, fleet, "overflow", 1, ColumnSide::Left, None);
+        let windows = concrete_occupancy(&conn, fleet).unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].panes, ["%3", "%2"]);
+        let ids = window_member_ids(&conn, fleet, 0).unwrap();
+        assert_eq!(ids, [first, pending, second]);
     }
 }

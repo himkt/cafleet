@@ -15,13 +15,6 @@ macro_rules! stored_enum {
             pub(crate) const VALUES: &'static [&'static str] = &[$($wire),+];
         }
     };
-    (test_values $name:ident, $field:literal, {$($variant:ident => $wire:literal),+ $(,)?}) => {
-        stored_enum!(@enum $name, $field, {$($variant => $wire),+});
-        #[cfg(test)]
-        impl $name {
-            pub(crate) const VALUES: &'static [&'static str] = &[$($wire),+];
-        }
-    };
     (@enum $name:ident, $field:literal, {$($variant:ident => $wire:literal),+}) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
         pub(crate) enum $name { $(#[serde(rename = $wire)] $variant),+ }
@@ -161,18 +154,6 @@ pub(crate) struct MessageRecord {
 #[cfg(test)]
 impl MessageRecord {
     pub(crate) const FIXTURE_STAMP: &str = "2026-10-25T01:00:00.000000+00:00";
-
-    pub(crate) fn fixture(id: i64, from: i64, to: i64, text: &str) -> Self {
-        Self {
-            message_id: id,
-            from_member_id: from,
-            to_member_id: to,
-            created_at: Self::FIXTURE_STAMP.into(),
-            status: MessageStatus::Queued,
-            status_timestamp: Self::FIXTURE_STAMP.into(),
-            text: text.into(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

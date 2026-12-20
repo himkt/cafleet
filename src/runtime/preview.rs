@@ -89,8 +89,6 @@ impl Preview {
         screen: ScreenSnapshot,
         occupied: bool,
     ) -> Result<Self> {
-        #[cfg(test)]
-        test_support::record_inspection();
         let inspection = detector.inspect_composer(
             &screen,
             ComposerContext {
@@ -431,8 +429,6 @@ impl Delivery<'_> {
         let deadline = Deadline::until(self.deadline);
         let head = with_database_budget(conn, deadline, |conn| {
             conn.busy_handler(Some(|_| false))?;
-            #[cfg(test)]
-            test_support::record_head_read();
             broker::queued_head_id(conn, self.recipient)
         })?;
         let Some(id) = head else {
@@ -617,8 +613,6 @@ fn settle_reservation(
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use std::cell::Cell;
-
     pub(crate) fn multipart_payload<'a>(
         literal: &'a str,
         message: &crate::broker::MessageRecord,
@@ -640,34 +634,6 @@ pub(crate) mod test_support {
         assert!(!payload.is_empty());
         (payload, index, total)
     }
-
-    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-    pub(crate) struct Counts {
-        pub(crate) inspections: usize,
-        pub(crate) head_reads: usize,
-    }
-
-    thread_local! {
-        static COUNTS: Cell<Counts> = const { Cell::new(Counts { inspections: 0, head_reads: 0 }) };
-    }
-
-    pub(super) fn record_inspection() {
-        COUNTS.update(|mut counts| {
-            counts.inspections += 1;
-            counts
-        });
-    }
-
-    pub(super) fn record_head_read() {
-        COUNTS.update(|mut counts| {
-            counts.head_reads += 1;
-            counts
-        });
-    }
-
-    pub(crate) fn take_counts() -> Counts {
-        COUNTS.take()
-    }
 }
 
 #[cfg(test)]
@@ -676,60 +642,16 @@ mod tests {
     use crate::broker::{MessageRecord, MessageStatus};
     use crate::coding_agent::CodingAgent;
     use crate::runtime::marker::notification_header;
-
-    fn measured_director_pty(
-        agent: CodingAgent,
-    ) -> &'static crate::coding_agent::terminal::DirectorPty {
-        let version = match agent {
-            CodingAgent::Claude => "2.1.337",
-            CodingAgent::Codex => "0.177.3",
-            CodingAgent::Opencode => "2.4.5",
-        };
-        agent
-            .director_pty(version)
-            .expect("the measured Director frontend is supported")
-    }
-    use crate::runtime::observation::{InputEligibility, ObservationHealth, Visibility};
     use crate::runtime::service::test_support::scenario::codex_composer_frame;
-    use crate::runtime::transport::ScreenObserver;
-    use crate::runtime::transport::test_support::{FakeDisplay, FakeInput, FakePty};
+    use crate::runtime::transport::test_support::{FakeDisplay, FakeInput, FakePty, Observer};
     use crate::runtime::{TerminalSize, TransportLimits};
     use crate::time::test_support::TestClock;
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::sync::Arc;
 
     const HEADER: &str = "[cafleet #42 from #2]";
 
-    #[derive(Default)]
-    struct ReplayObserver {
-        gap_count: u64,
-    }
-
-    impl ScreenObserver for ReplayObserver {
-        fn observe(&mut self, _: &ScreenSnapshot) -> Result<()> {
-            Ok(())
-        }
-
-        fn input_health(&self) -> ObservationHealth {
-            ObservationHealth {
-                visibility: Visibility::NotVisible,
-                eligibility: InputEligibility::ComposerEmpty,
-                degraded: false,
-                diagnostic: None,
-                gap_count: self.gap_count,
-                pending_count: 0,
-                writer_diagnostic: None,
-                gap_open_since: None,
-                geometry: None,
-            }
-        }
-
-        fn parser_failure(&mut self) -> Result<()> {
-            panic!("the replay bytes must parse successfully");
-        }
-    }
-
-    struct Replay<'a> {
+    struct Replay {
         clock: Arc<TestClock>,
         conn: Connection,
         marker: Marker,
@@ -737,23 +659,27 @@ mod tests {
         pty: FakePty,
         outer: FakeInput,
         display: FakeDisplay,
-        observer: ReplayObserver,
+        observer: Observer,
         detector: Detector,
         plan: ComposerPlan,
-        source: ComposerSource<'a>,
+        source: ComposerSource<'static>,
         framing: LiteralFraming,
-        resize_pending: Cell<bool>,
-        recipient: Option<i64>,
+        sender: i64,
+        recipient: i64,
     }
 
-    impl<'a> Replay<'a> {
-        fn new(
-            agent: CodingAgent,
-            version: &str,
-            source: ComposerSource<'a>,
-            size: TerminalSize,
-            framing: LiteralFraming,
-        ) -> Self {
+    impl Replay {
+        fn new(agent: CodingAgent, size: TerminalSize) -> Self {
+            use crate::broker::fleets::test_support::create_fleet_fixture;
+            use crate::broker::members::test_support::register;
+            let version = match agent {
+                CodingAgent::Codex => "0.177.3",
+                CodingAgent::Opencode => "2.4.5",
+                CodingAgent::Claude => unreachable!(),
+            };
+            let mut conn = crate::db::test_support::initialized_memory_conn();
+            let (fleet, sender) = create_fleet_fixture(&mut conn, "preview replay");
+            let recipient = register(&mut conn, fleet, "recipient", Some("%1"));
             let clock = crate::runtime::test_support::virtual_clock();
             let transport = Transport::new(
                 size,
@@ -765,42 +691,42 @@ mod tests {
                 clock.clone(),
             )
             .unwrap();
-            let mut marker = Marker::new();
-            marker.stage(42, 2, &transport, framing);
             Self {
                 clock,
-                conn: crate::db::test_support::initialized_memory_conn(),
-                marker,
+                conn,
+                marker: Marker::new(),
                 transport,
                 pty: FakePty::new(b"", 65536),
                 outer: FakeInput::default(),
                 display: FakeDisplay::default(),
-                observer: ReplayObserver::default(),
+                observer: Observer::default(),
                 detector: Detector::new(agent, Some(version)),
                 plan: agent.composer_plan(ComposerOperation::Prompt).unwrap(),
-                source,
-                framing,
-                resize_pending: Cell::new(false),
-                recipient: None,
+                source: ComposerSource::Member,
+                framing: LiteralFraming::Plain,
+                sender,
+                recipient,
             }
         }
 
-        fn resize(&mut self, size: TerminalSize) {
-            self.transport.resize(&mut self.pty, size).unwrap();
-        }
-
         fn queue(&mut self, body: &str) -> MessageRecord {
-            use crate::broker::fleets::test_support::create_fleet_fixture;
-            use crate::broker::members::test_support::register;
-
-            let (fleet, sender) = create_fleet_fixture(&mut self.conn, "preview replay");
-            let recipient = register(&mut self.conn, fleet, "recipient", Some("%1"));
-            self.recipient = Some(recipient);
-            self.marker = Marker::new();
-            broker::send_message(&mut self.conn, sender, recipient, body).unwrap()
+            broker::send_message(&mut self.conn, self.sender, self.recipient, body).unwrap()
         }
 
-        fn drain(&mut self, advance: u64, bytes: &[u8]) -> (Preview, Instant) {
+        fn occupy(&mut self) {
+            self.marker.stage(42, 2, &self.transport, self.framing);
+        }
+
+        fn step(&mut self, advance: u64, bytes: &[u8]) -> Preview {
+            self.check_fit(advance, bytes, |_| true).0
+        }
+
+        fn check_fit(
+            &mut self,
+            advance: u64,
+            bytes: &[u8],
+            plain_allowed: impl Fn(&str) -> bool,
+        ) -> (Preview, &'static str) {
             self.clock.advance(Duration::from_millis(advance));
             if !bytes.is_empty() {
                 self.pty.output.chunks.push_back(bytes.to_vec());
@@ -816,10 +742,7 @@ mod tests {
                     deadline,
                 )
                 .unwrap();
-            assert!(matches!(
-                drain,
-                crate::runtime::transport::InputDrain::Quiescent
-            ));
+            assert!(matches!(drain, InputDrain::Quiescent));
             let preview = Preview::inspect(
                 &self.detector,
                 self.source,
@@ -827,47 +750,16 @@ mod tests {
                 self.marker.busy(),
             )
             .unwrap();
-            (preview, deadline)
-        }
-
-        fn deliver(
-            &mut self,
-            preview: &Preview,
-            deadline: Instant,
-            halted: bool,
-        ) -> DeliveryReport {
-            self.deliver_with_validation(preview, deadline, halted, |_| Ok(true))
-        }
-
-        fn deliver_with_validation(
-            &mut self,
-            preview: &Preview,
-            deadline: Instant,
-            halted: bool,
-            valid: impl Fn(&Cell<bool>) -> Result<bool>,
-        ) -> DeliveryReport {
-            self.deliver_with_checks(preview, deadline, halted, |_| true, valid)
-        }
-
-        fn deliver_with_checks(
-            &mut self,
-            preview: &Preview,
-            deadline: Instant,
-            halted: bool,
-            plain_allowed: impl Fn(&str) -> bool,
-            valid: impl Fn(&Cell<bool>) -> Result<bool>,
-        ) -> DeliveryReport {
-            let resize_pending = &self.resize_pending;
-            Delivery {
-                recipient: self.recipient.unwrap_or(42),
+            let report = Delivery {
+                recipient: self.recipient,
                 pane: None,
                 marker: &mut self.marker,
                 plan: &self.plan,
                 framing: self.framing,
                 allow_enter: true,
-                allow_stage: self.recipient.is_some(),
+                allow_stage: true,
                 deadline,
-                resize_pending: &|| resize_pending.get(),
+                resize_pending: &|| false,
             }
             .drive(
                 &mut self.conn,
@@ -877,10 +769,10 @@ mod tests {
                     pty: &mut self.pty,
                     clock: self.clock.as_ref(),
                 },
-                preview,
+                &preview,
                 plain_allowed,
-                |_| valid(resize_pending),
-                || halted,
+                |_| Ok(true),
+                || false,
                 |io, deadline, previous_seq| {
                     let drain = io.transport.quiesce_for_preview_continuation(
                         io.outer,
@@ -898,489 +790,8 @@ mod tests {
                     )
                 },
             )
-            .unwrap()
-        }
-
-        fn step(
-            &mut self,
-            advance: u64,
-            bytes: &[u8],
-            halted: bool,
-        ) -> (Option<String>, &'static str) {
-            let (preview, deadline) = self.drain(advance, bytes);
-            let report = self.deliver(&preview, deadline, halted);
-            (
-                preview
-                    .inspection
-                    .notification()
-                    .map(|draft| draft.text.clone()),
-                report.reason,
-            )
-        }
-    }
-
-    #[test]
-    fn preview_schedule_advances_independent_deadlines_from_due_turns() {
-        use std::time::Duration;
-
-        let clock = crate::runtime::test_support::virtual_clock();
-        let mut schedule = PreviewSchedule::default();
-        for (name, advance, occupied, inbox, draft) in [
-            ("first live turn", 0, false, true, false),
-            ("first occupied turn", 1, true, false, true),
-            ("49 ms since draft inspection", 49, true, false, false),
-            ("50 ms since draft inspection", 1, true, false, true),
-            ("249 ms since inbox admission", 198, true, false, true),
-            ("250 ms since inbox admission", 1, true, true, false),
-            ("late coincident turn", 750, true, true, true),
-            ("no catch-up at same instant", 0, true, false, false),
-            ("next draft inspection", 50, true, false, true),
-        ] {
-            clock.advance(Duration::from_millis(advance));
-            let due = schedule.due(clock.now(), occupied);
-            assert_eq!((due.inbox, due.draft), (inbox, draft), "{name}");
-        }
-    }
-
-    #[test]
-    fn preview_schedule_makes_a_restaged_draft_due_even_after_immediate_restage() {
-        use std::time::Duration;
-
-        let clock = crate::runtime::test_support::virtual_clock();
-        let mut schedule = PreviewSchedule::default();
-        let due = schedule.due(clock.now(), true);
-        assert!(due.inbox && due.draft);
-        schedule.released();
-        let due = schedule.due(clock.now(), true);
-        assert!(!due.inbox && due.draft);
-        clock.advance(Duration::from_millis(1));
-        let due = schedule.due(clock.now(), false);
-        assert!(!due.inbox && !due.draft);
-        let due = schedule.due(clock.now(), true);
-        assert!(!due.inbox && due.draft);
-    }
-
-    fn native_wrap_frame(agent: CodingAgent, fixture: &str, cols: u16, body: &str) -> Vec<u8> {
-        use crate::coding_agent::detector::test_support::fixture_bytes;
-        use crate::coding_agent::terminal::test_support::bundled_fixture_value;
-
-        let mut screen = bundled_fixture_value(fixture).clone();
-        let width = usize::from(cols);
-        let (first_row, first_prefix, continuation_prefix) = match agent {
-            CodingAgent::Claude => (34, "❯\u{a0}", "  "),
-            CodingAgent::Opencode => (3, "┃ ", "┃ "),
-            CodingAgent::Codex => unreachable!("Codex uses a synthetic composer frame"),
-        };
-        let (first, second) = body.split_at(width - first_prefix.chars().count() - 2);
-        let first = format!("{first_prefix}{first}");
-        let second = format!("{continuation_prefix}{second}");
-        screen["cols"] = cols.into();
-        screen["cursor_row"] = (first_row + 1).into();
-        screen["cursor_col"] = second.chars().count().into();
-        let lines = screen["lines"].as_array_mut().unwrap();
-        for line in lines.iter_mut() {
-            *line = line
-                .as_str()
-                .unwrap()
-                .chars()
-                .take(width)
-                .collect::<String>()
-                .into();
-        }
-        lines[first_row] = first.into();
-        lines[first_row + 1] = second.into();
-        let styles = screen["cell_styles"].as_array_mut().unwrap();
-        styles.retain(|run| run["start_col"].as_u64().unwrap() < u64::from(cols));
-        for run in styles {
-            run["end_col"] = run["end_col"].as_u64().unwrap().min(u64::from(cols)).into();
-        }
-        fixture_bytes(
-            &screen,
-            |_| {},
-            screen["alternate_screen"].as_bool().unwrap(),
-            None,
-        )
-    }
-
-    #[test]
-    fn a_wrapped_codex_follow_up_submits_with_the_post_allow_footer() {
-        const BODY: &str = "CF275_PERMISSION_FOLLOW";
-        const TITLE_COLOR: &str = "\x1b[38;2;203;166;247m";
-        const SHORTCUTS: &str =
-            "\x1b[46;3H\x1b[1m←\x1b[22m for agents · \x1b[1m?\x1b[22m for shortcuts";
-        let size = TerminalSize { rows: 46, cols: 90 };
-        let border = "─".repeat(usize::from(size.cols));
-        for (name, continuation_color, recognizable) in [
-            ("same title color above blank row", TITLE_COLOR, true),
-            (
-                "different title color above blank row",
-                "\x1b[38;2;171;223;167m",
-                false,
-            ),
-        ] {
-            let mut replay = Replay::new(
-                CodingAgent::Codex,
-                "0.177.3",
-                ComposerSource::Member,
-                size,
-                LiteralFraming::BracketedPaste,
-            );
-            let message = replay.queue(BODY);
-            let header = notification_header(message.message_id, message.from_member_id);
-            let literal_head =
-                format!("{header} resume your work if something was running | body:");
-            let footer = |continuation_color: &str| {
-                format!(
-                    "\x1b[44;3H\x1b[38;2;246;226;183mGPT-6-Luna default fast\x1b[39m · \
-                 \x1b[38;2;171;223;167m/private/tmp/c275.fixture1/work\x1b[39m · \
-                 {TITLE_COLOR}CF275_READY. Reply with a\x1b[45;3H\
-                 {continuation_color}short word. Use no tools. Local d…\x1b[0m"
-                )
-            };
-            let after_allow = format!(
-                "\x1b[?1049h\x1b[?2004h\x1b[2J\x1b[41;1H\x1b[38;2;128;128;128m{border}\
-                 \x1b[42;1H\x1b[0;1m›\x1b[0m \x1b[2mAsk Codex to do anything\
-                 \x1b[43;1H\x1b[0;38;2;128;128;128m{border}\x1b[0m\
-                 {}{SHORTCUTS}\x1b[42;3H",
-                footer(TITLE_COLOR),
-            );
-            replay.step(0, after_allow.as_bytes(), false);
-            let staged = format!("\x1b[200~{literal_head} {BODY}\x1b[201~");
-            assert_eq!(replay.pty.written, staged.as_bytes(), "{name}");
-            assert_eq!(
-                broker::get_message(&replay.conn, message.message_id)
-                    .unwrap()
-                    .status,
-                MessageStatus::Sent,
-                "{name}"
-            );
-
-            let footer = footer(continuation_color);
-            let wrapped = format!(
-                "\x1b[2J\x1b[40;1H\x1b[38;2;128;128;128m{border}\
-                 \x1b[41;1H\x1b[0;1m›\x1b[0m {literal_head}\x1b[42;3H{BODY}\
-                 \x1b[43;1H\x1b[38;2;128;128;128m{border}\x1b[0m\
-                 {footer}\x1b[42;26H"
-            );
-            let (recognized, _) = replay.step(50, wrapped.as_bytes(), false);
-            assert_eq!(replay.transport.snapshot().cursor, Some((41, 25)), "{name}");
-            assert_eq!(recognized.is_some(), recognizable, "{name}");
-            let expected = if recognizable {
-                assert!(recognized.unwrap().starts_with(&header), "{name}");
-                format!("{staged}\r")
-            } else {
-                staged
-            };
-            assert_eq!(replay.pty.written, expected.as_bytes(), "{name}");
-            replay.step(600_001, b"", false);
-            assert_eq!(replay.pty.written, expected.as_bytes(), "{name}");
-        }
-    }
-
-    #[test]
-    fn wrapped_replays_submit_on_the_first_verified_resize_repaint() {
-        let wide = TerminalSize {
-            rows: 39,
-            cols: 120,
-        };
-        for &agent in CodingAgent::all() {
-            let narrow = TerminalSize {
-                rows: wide.rows,
-                cols: if agent == CodingAgent::Codex {
-                    105
-                } else {
-                    115
-                },
-            };
-            let (version, frame, resized) = match agent {
-                CodingAgent::Claude | CodingAgent::Opencode => {
-                    let (version, fixture) = if agent == CodingAgent::Claude {
-                        ("2.1.325", "claude-2.1.325-director-wrap-tmux-120-1")
-                    } else {
-                        ("2.3.0", "opencode-2.3.0-director-wrap-tmux-120-1")
-                    };
-                    let body = format!("{HEADER} {}Z", "a".repeat(170));
-                    (
-                        version,
-                        native_wrap_frame(agent, fixture, wide.cols, &body),
-                        native_wrap_frame(agent, fixture, narrow.cols, &body),
-                    )
-                }
-                CodingAgent::Codex => {
-                    let literal = format!("{HEADER} {}end", "wrapped draft ".repeat(12));
-                    let frame = codex_composer_frame(wide, &literal);
-                    let resized = codex_composer_frame(narrow, &literal);
-                    ("0.177.3", frame, resized)
-                }
-            };
-            let director_pty = measured_director_pty(agent);
-            for (source_name, source) in [
-                ("Director", ComposerSource::Director(director_pty)),
-                ("member", ComposerSource::Member),
-            ] {
-                for (kind, split) in [("coalesced", false), ("split", true)] {
-                    let name = format!("{} {source_name} {kind}", agent.name());
-                    let mut replay =
-                        Replay::new(agent, version, source, wide, LiteralFraming::Plain);
-                    let (preview, _) = replay.drain(0, &frame);
-                    let text = preview
-                        .inspection
-                        .notification()
-                        .map(|draft| draft.text.as_str());
-                    assert!(
-                        text.is_some_and(|text| text.starts_with(HEADER)),
-                        "{name}: {text:?}"
-                    );
-                    assert!(
-                        replay.pty.written.is_empty() && replay.marker.busy(),
-                        "{name}"
-                    );
-                    replay.resize(narrow);
-                    if split {
-                        let (text, _) = replay.step(900, b"\x1b[0m", false);
-                        assert!(
-                            text.as_deref().is_some_and(|text| text.starts_with(HEADER)),
-                            "{name}: {text:?}"
-                        );
-                        assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
-                        assert!(replay.marker.busy(), "{name}");
-                        replay.step(50, b"", false);
-                        assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
-                        assert!(replay.marker.busy(), "{name}");
-                    }
-                    let repaint_advance = if split { 0 } else { 900 };
-                    let (text, _) = replay.step(repaint_advance, &resized, false);
-                    assert!(
-                        text.as_deref().is_some_and(|text| text.starts_with(HEADER)),
-                        "{name}: {text:?}"
-                    );
-                    assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
-                    replay.step(2000, b"", false);
-                    assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_changed_tail_after_split_resize_submits_once_without_a_full_repaint() {
-        let wide = TerminalSize {
-            rows: 39,
-            cols: 120,
-        };
-        for &agent in CodingAgent::all() {
-            let narrow = TerminalSize {
-                rows: wide.rows,
-                cols: 115,
-            };
-            let (version, frame, first_row) = match agent {
-                CodingAgent::Claude => (
-                    "2.1.337",
-                    native_wrap_frame(
-                        agent,
-                        "claude-2.1.325-director-wrap-tmux-120-1",
-                        wide.cols,
-                        &format!("{HEADER} {}", "a".repeat(170)),
-                    ),
-                    35,
-                ),
-                CodingAgent::Opencode => (
-                    "2.4.5",
-                    native_wrap_frame(
-                        agent,
-                        "opencode-2.3.0-director-wrap-tmux-120-1",
-                        wide.cols,
-                        &format!("{HEADER} {}", "a".repeat(170)),
-                    ),
-                    4,
-                ),
-                CodingAgent::Codex => (
-                    "0.177.3",
-                    codex_composer_frame(wide, &format!("{HEADER} {}", "aa ".repeat(60))),
-                    wide.rows - 3,
-                ),
-            };
-            let director_pty = measured_director_pty(agent);
-            for (role, source) in [
-                ("Director", ComposerSource::Director(director_pty)),
-                ("member", ComposerSource::Member),
-            ] {
-                let name = format!("{} {role}", agent.name());
-                let mut replay = Replay::new(agent, version, source, wide, LiteralFraming::Plain);
-                replay.drain(0, &frame);
-                replay.resize(narrow);
-                replay.drain(500, b"\x1b[0m");
-                let (row, col) = replay.transport.snapshot().cursor.expect("painted cursor");
-                let tail_col = HEADER.len() + 4;
-                let update = format!("\x1b[{first_row};{tail_col}HX\x1b[{};{}H", row + 1, col + 1);
-                let (preview, deadline) = replay.drain(400, update.as_bytes());
-                let visible = &preview
-                    .inspection
-                    .notification()
-                    .unwrap_or_else(|| panic!("{name}: valid header after a tail-only repaint"))
-                    .text;
-                assert!(
-                    visible.starts_with(&format!("{HEADER} X")),
-                    "{name}: {visible:?}"
-                );
-                replay.deliver(&preview, deadline, false);
-                assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
-                replay.step(1000, b"", false);
-                assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
-            }
-        }
-    }
-
-    #[test]
-    fn resize_release_uses_the_first_eligible_empty_frame_after_a_hold() {
-        let wide = TerminalSize {
-            rows: 39,
-            cols: 120,
-        };
-        let narrow = TerminalSize {
-            rows: 39,
-            cols: 115,
-        };
-        let literal = HEADER;
-        let visible = [
-            codex_composer_frame(wide, literal).as_slice(),
-            b"\x1b[?2004h",
-        ]
-        .concat();
-        let empty = codex_composer_frame(narrow, "");
-
-        for (name, stopped_bytes, halted, reason) in [
-            (
-                "paste disabled",
-                b"\x1b[?2004l".as_slice(),
-                false,
-                "paste_disabled",
-            ),
-            ("turn halted", b"".as_slice(), true, "draining"),
-        ] {
-            let mut replay = Replay::new(
-                CodingAgent::Codex,
-                "0.177.3",
-                ComposerSource::Member,
-                wide,
-                LiteralFraming::BracketedPaste,
-            );
-            assert_eq!(
-                replay.step(0, &visible, false).0.as_deref(),
-                Some(literal),
-                "{name}"
-            );
-            assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
-            replay.resize(narrow);
-            let held_frame = [empty.as_slice(), stopped_bytes].concat();
-            assert_eq!(replay.step(50, &held_frame, halted).1, reason, "{name}");
-            assert!(replay.marker.busy(), "{name}");
-            replay.observer.gap_count = 1;
-            replay.step(50, b"\x1b[?2004h", false);
-            assert!(!replay.marker.busy(), "{name}");
-            assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
-        }
-    }
-
-    #[test]
-    fn late_manual_input_invalidates_the_final_write_proof_after_resize() {
-        let wide = TerminalSize {
-            rows: 39,
-            cols: 120,
-        };
-        let narrow = TerminalSize {
-            rows: 39,
-            cols: 105,
-        };
-        let literal = HEADER;
-        let mut replay = Replay::new(
-            CodingAgent::Codex,
-            "0.177.3",
-            ComposerSource::Member,
-            wide,
-            LiteralFraming::Plain,
-        );
-        replay.resize(narrow);
-        let frame = codex_composer_frame(narrow, literal);
-        let (preview, deadline) = replay.drain(0, &frame);
-        assert_eq!(
-            preview
-                .inspection
-                .notification()
-                .map(|draft| draft.text.as_str()),
-            Some(literal)
-        );
-        replay.outer.chunks.push_back(b"x".to_vec());
-        replay.deliver(&preview, deadline, false);
-        assert!(replay.pty.written.is_empty());
-        assert!(replay.marker.busy());
-        replay.step(0, b"", false);
-        assert_eq!(replay.pty.written, b"x");
-        replay.step(50, b"", false);
-        assert_eq!(replay.pty.written, b"x");
-        replay.step(0, &frame, false);
-        assert_eq!(
-            replay.pty.written,
-            [b"x".as_slice(), replay.plan.submit()].concat()
-        );
-        assert!(replay.marker.busy());
-    }
-
-    #[test]
-    fn clipped_whitespace_holds_enter_until_a_repaint_verifies_ordinary_chat() {
-        let size = TerminalSize {
-            rows: 39,
-            cols: 120,
-        };
-        let row = size.rows - 2;
-        let mut clipped = codex_composer_frame(size, "   ");
-        clipped.extend(format!("\x1b[{row};{}H\x1b[2m↓\x1b[0m\x1b[{row};6H", size.cols).as_bytes());
-        let director_pty = measured_director_pty(CodingAgent::Codex);
-        for (role, source) in [
-            ("Director", ComposerSource::Director(director_pty)),
-            ("member", ComposerSource::Member),
-        ] {
-            let mut free = Replay::new(
-                CodingAgent::Codex,
-                "0.177.3",
-                source,
-                size,
-                LiteralFraming::Plain,
-            );
-            let queued = free.queue("notification waiting for verified chat");
-            free.step(0, &clipped, false);
-            free.step(600_001, b"", false);
-            assert!(free.pty.written.is_empty(), "{role}");
-            assert!(!free.marker.busy(), "{role}");
-            assert_eq!(
-                broker::get_message(&free.conn, queued.message_id).unwrap(),
-                queued,
-                "{role}"
-            );
-            for (name, draft, submits) in [
-                ("slash command", "   /status", false),
-                ("bang command", "   !echo", false),
-                ("ordinary chat", "   sample draft", true),
-            ] {
-                let mut replay = Replay::new(
-                    CodingAgent::Codex,
-                    "0.177.3",
-                    source,
-                    size,
-                    LiteralFraming::Plain,
-                );
-                replay.step(0, &clipped, false);
-                replay.step(600_001, b"", false);
-                assert!(replay.pty.written.is_empty(), "{role}: {name}");
-                assert!(replay.marker.busy(), "{role}: {name}");
-
-                replay.step(0, &codex_composer_frame(size, draft), false);
-                replay.step(599_999, b"", false);
-                assert!(replay.pty.written.is_empty(), "{role}: {name}");
-                replay.step(1, b"", false);
-                let expected = if submits { replay.plan.submit() } else { b"" };
-                assert_eq!(replay.pty.written, expected, "{role}: {name}");
-            }
+            .unwrap();
+            (preview, report.reason)
         }
     }
 
@@ -1421,115 +832,63 @@ mod tests {
             rows: 40,
             cols: 120,
         };
-        let director_pty = measured_director_pty(CodingAgent::Opencode);
         for (name, start, quiet_ms) in [
             ("matching header", HEADER, 0),
             ("different draft", "visible continuation", 600_000),
         ] {
+            let mut replay = Replay::new(CodingAgent::Opencode, size);
+            replay.occupy();
             let first = format!("{start}{}", " tail".repeat((116 - start.len()) / 5));
-            let continuation = "rest ".repeat(23);
-            let partial = opencode_editor_frame(
-                size.cols,
-                &[
-                    &first,
-                    &continuation,
-                    &continuation,
-                    &continuation,
-                    &continuation,
-                    "end",
-                ],
-            );
-            let verified = opencode_editor_frame(size.cols, &[start]);
-            for (role, source) in [
-                ("Director", ComposerSource::Director(director_pty)),
-                ("member", ComposerSource::Member),
-            ] {
-                let mut replay = Replay::new(
-                    CodingAgent::Opencode,
-                    "2.4.5",
-                    source,
-                    size,
-                    LiteralFraming::Plain,
-                );
-                let (preview, deadline) = replay.drain(0, &partial);
-                let region = preview
-                    .inspection
-                    .editor
-                    .as_ref()
-                    .expect("the native frame is located")
-                    .editable;
-                assert_eq!(region.bottom - region.top, 6, "{role}: {name}");
-                replay.deliver(&preview, deadline, false);
-                replay.step(600_000, b"", false);
-                replay.step(50, b"", false);
-                assert!(replay.pty.written.is_empty(), "{role}: {name}");
-                assert!(replay.marker.busy(), "{role}: {name}");
+            let rest = "rest ".repeat(23);
+            let full =
+                opencode_editor_frame(size.cols, &[&first, &rest, &rest, &rest, &rest, "end"]);
+            let preview = replay.step(0, &full);
+            let region = preview.inspection.editor.expect(name).editable;
+            assert_eq!(region.bottom - region.top, 6, "{name}");
+            replay.step(600_000, b"");
+            assert!(replay.pty.written.is_empty(), "{name}");
+            assert!(replay.marker.busy(), "{name}");
 
-                let (text, _) = replay.step(0, &verified, false);
-                assert_eq!(text.as_deref(), Some(start), "{role}: {name}");
-                if quiet_ms > 0 {
-                    replay.step(quiet_ms - 1, b"", false);
-                    assert!(replay.pty.written.is_empty(), "{role}: {name}");
-                    replay.step(1, b"", false);
-                }
-                assert_eq!(replay.pty.written, replay.plan.submit(), "{role}: {name}");
+            replay.step(0, &opencode_editor_frame(size.cols, &[start]));
+            if quiet_ms > 0 {
+                replay.step(quiet_ms - 1, b"");
+                assert!(replay.pty.written.is_empty(), "{name}");
+                replay.step(1, b"");
             }
+            assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
         }
     }
 
     #[test]
-    fn opencode_partitions_a_sub_512_scalar_body_when_the_draft_fills_the_window() {
+    fn opencode_splits_a_short_body_if_its_projection_fills_the_editor() {
         let size = TerminalSize { rows: 40, cols: 80 };
         let draft = "human draft ".repeat(4) + "end";
         let frame = opencode_editor_frame(size.cols, &[&draft]);
-        let director_pty = measured_director_pty(CodingAgent::Opencode);
-        for (role, source) in [
-            ("Director", ComposerSource::Director(director_pty)),
-            ("member", ComposerSource::Member),
+        for (name, words, status) in [
+            ("five rows", 42, MessageStatus::Sent),
+            ("six rows", 57, MessageStatus::Queued),
         ] {
-            for (name, words, multipart) in [("five rows", 42, false), ("six rows", 57, true)] {
-                let mut replay = Replay::new(
-                    CodingAgent::Opencode,
-                    "2.4.5",
-                    source,
-                    size,
-                    LiteralFraming::Plain,
-                );
-                let body = "body ".repeat(words);
-                let queued = replay.queue(body.trim_end());
-                let (_, reason) = replay.step(0, &frame, false);
-                let head = format!(
-                    " [cafleet #{} from #{}] resume your work if something was running",
-                    queued.message_id, queued.from_member_id
-                );
-                let literal = std::str::from_utf8(&replay.pty.written).unwrap();
-                if multipart {
-                    let literal = literal
-                        .strip_prefix(' ')
-                        .expect("the draft needs a separator");
-                    let (payload, index, total) = test_support::multipart_payload(literal, &queued);
-                    assert_eq!((index, total), (1, 2), "{role}: {name}: {reason}");
-                    assert!(body.starts_with(payload), "{role}: {name}");
-                    assert!(literal.chars().count() < 512, "{role}: {name}");
-                } else {
-                    assert_eq!(
-                        literal,
-                        format!("{head} | body: {}", body.trim_end()),
-                        "{role}: {name}: {reason}"
-                    );
-                }
-                assert_eq!(
-                    broker::get_message(&replay.conn, queued.message_id)
-                        .unwrap()
-                        .status,
-                    if multipart {
-                        MessageStatus::Queued
-                    } else {
-                        MessageStatus::Sent
-                    },
-                    "{role}: {name}"
-                );
+            let mut replay = Replay::new(CodingAgent::Opencode, size);
+            let body = "body ".repeat(words);
+            let queued = replay.queue(body.trim_end());
+            replay.step(0, &frame);
+            let inserted = std::str::from_utf8(&replay.pty.written).unwrap();
+            let literal = inserted.strip_prefix(' ').expect(name);
+            let header = notification_header(queued.message_id, queued.from_member_id);
+            let whole = format!(
+                "{header} resume your work if something was running | body: {}",
+                queued.text
+            );
+            assert!(whole.chars().count() + 1 < 512, "{name}");
+            if status == MessageStatus::Queued {
+                let (payload, index, total) = test_support::multipart_payload(literal, &queued);
+                assert_eq!((index, total), (1, 2), "{name}");
+                assert!(body.starts_with(payload), "{name}");
+            } else {
+                assert_eq!(literal, whole, "{name}");
             }
+            let stored = broker::get_message(&replay.conn, queued.message_id).unwrap();
+            assert_eq!(stored.status, status, "{name}");
         }
     }
 
@@ -1539,28 +898,22 @@ mod tests {
             rows: 20,
             cols: 560,
         };
-        let mut replay = Replay::new(
-            CodingAgent::Codex,
-            "0.177.3",
-            ComposerSource::Member,
-            size,
-            LiteralFraming::Plain,
-        );
+        let mut replay = Replay::new(CodingAgent::Codex, size);
         let beginning = "a ".repeat(1980);
-        let body = format!("{beginning}日本語\r\n🦀\x1b [4/8]  ");
-        let folded = format!("{beginning}日本語⏎🦀\\x1b [4/8]␠␠");
+        let body = format!("{beginning}日本語\r\n🦀\t\x1b\x7f [4/8]  ");
+        let folded = format!("{beginning}日本語⏎🦀␉\\x1b\\x7f [4/8]␠␠");
         let message = replay.queue(&body);
         let empty = codex_composer_frame(size, "");
         let mut reassembled = String::new();
         let mut cut_a_space = false;
         for index in 1..=10 {
             let start = replay.pty.written.len();
-            replay.step(50, &empty, false);
+            replay.step(50, &empty);
             for _ in 0..20 {
                 if replay.pty.written.len() > start {
                     break;
                 }
-                replay.step(250, b"", false);
+                replay.step(250, b"");
             }
             let literal = std::str::from_utf8(&replay.pty.written[start..])
                 .unwrap()
@@ -1586,7 +939,7 @@ mod tests {
             );
 
             let literal_end = replay.pty.written.len();
-            replay.step(50, &codex_composer_frame(size, &literal), false);
+            replay.step(50, &codex_composer_frame(size, &literal));
             assert_eq!(
                 &replay.pty.written[literal_end..],
                 replay.plan.submit(),
@@ -1598,19 +951,55 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_delivery_record_fences_enter_and_later_messages() {
+        let size = TerminalSize {
+            rows: 17,
+            cols: 103,
+        };
+        let mut replay = Replay::new(CodingAgent::Codex, size);
+        let head = replay.queue("first");
+        let next = replay.queue("second");
+        replay
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_delivery BEFORE UPDATE OF status_state ON messages
+             WHEN NEW.status_state='sent' BEGIN SELECT RAISE(ABORT, 'failed settlement'); END;",
+            )
+            .unwrap();
+        let empty = codex_composer_frame(size, "");
+        let (_, reason) = replay.check_fit(0, &empty, |_| true);
+        assert_eq!(reason, "storage_unavailable");
+        let draft = format!(
+            "{} resume your work if something was running | body: first",
+            notification_header(head.message_id, head.from_member_id)
+        );
+        assert_eq!(replay.pty.written, draft.as_bytes());
+        replay
+            .conn
+            .execute_batch("DROP TRIGGER reject_delivery")
+            .unwrap();
+        replay.step(50, &codex_composer_frame(size, &draft));
+        replay.step(600_001, &empty);
+        assert_eq!(replay.pty.written, draft.as_bytes());
+        for message in [head, next] {
+            assert_eq!(
+                broker::get_message(&replay.conn, message.message_id)
+                    .unwrap()
+                    .status,
+                MessageStatus::Queued
+            );
+        }
+    }
+
+    #[test]
     fn a_partial_paste_resumes_after_a_matching_editor_and_closes_after_a_conflict() {
         let size = TerminalSize {
             rows: 20,
             cols: 120,
         };
         for (name, contradictory) in [("matching prefix", false), ("conflicting draft", true)] {
-            let mut replay = Replay::new(
-                CodingAgent::Codex,
-                "0.177.3",
-                ComposerSource::Member,
-                size,
-                LiteralFraming::BracketedPaste,
-            );
+            let mut replay = Replay::new(CodingAgent::Codex, size);
+            replay.framing = LiteralFraming::BracketedPaste;
             let message = replay.queue("hello");
             let literal = format!(
                 "{} resume your work if something was running | body: hello",
@@ -1627,92 +1016,24 @@ mod tests {
             replay.pty.redraw_after_write = Some((offset, codex_composer_frame(size, redraw)));
             let mut empty = codex_composer_frame(size, "");
             empty.extend_from_slice(b"\x1b[?2004h");
-            replay.step(0, &empty, false);
+            replay.step(0, &empty);
             let recorded = broker::get_message(&replay.conn, message.message_id).unwrap();
             assert_eq!(recorded.text, message.text, "{name}");
             if contradictory {
                 let expected = format!("\x1b[200~{prefix}\x1b[201~");
                 assert_eq!(recorded.status, MessageStatus::Uncertain, "{name}");
                 assert_eq!(replay.pty.written, expected.as_bytes(), "{name}");
-                replay.step(600_001, &codex_composer_frame(size, &literal), false);
+                replay.step(600_001, &codex_composer_frame(size, &literal));
                 assert_eq!(replay.pty.written, expected.as_bytes(), "{name}");
             } else {
                 let staged = format!("\x1b[200~{literal}\x1b[201~");
                 assert_eq!(recorded.status, MessageStatus::Sent, "{name}");
                 assert_eq!(replay.pty.written, staged.as_bytes(), "{name}");
-                replay.step(50, &codex_composer_frame(size, &literal), false);
+                replay.step(50, &codex_composer_frame(size, &literal));
                 assert_eq!(
                     replay.pty.written,
                     format!("{staged}\r").as_bytes(),
                     "{name}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn scalar_limit_counts_draft_separators_and_preserves_body_numbering() {
-        let size = TerminalSize {
-            rows: 20,
-            cols: 560,
-        };
-        for (role, source) in [
-            (
-                "Director",
-                ComposerSource::Director(measured_director_pty(CodingAgent::Codex)),
-            ),
-            ("Member", ComposerSource::Member),
-        ] {
-            for (name, editor, scalars, multipart) in [
-                ("exact limit", "", 512, false),
-                ("over limit", "", 513, true),
-                ("separator fits", "draft", 511, false),
-                ("separator exceeds limit", "draft", 512, true),
-            ] {
-                let mut replay = Replay::new(
-                    CodingAgent::Codex,
-                    "0.177.3",
-                    source,
-                    size,
-                    LiteralFraming::Plain,
-                );
-                let suffix = " [1/2]";
-                let template =
-                    "[cafleet #1 from #1] resume your work if something was running | body: ";
-                let body = "x".repeat(scalars - template.len() - suffix.len()) + suffix;
-                let queued = replay.queue(&body);
-                let prefix = format!(
-                    "{} resume your work if something was running | body: ",
-                    notification_header(queued.message_id, queued.from_member_id)
-                );
-                assert_eq!(prefix.len(), template.len(), "{role}: {name}");
-                replay.step(0, &codex_composer_frame(size, editor), false);
-                let inserted = std::str::from_utf8(&replay.pty.written).unwrap();
-                assert_eq!(inserted.chars().count(), 512, "{role}: {name}");
-                let literal = if editor.is_empty() {
-                    inserted
-                } else {
-                    inserted
-                        .strip_prefix(' ')
-                        .expect("the draft needs a separator")
-                };
-                if multipart {
-                    let (payload, index, total) = test_support::multipart_payload(literal, &queued);
-                    assert_eq!((index, total), (1, 2), "{role}: {name}");
-                    assert!(body.starts_with(payload), "{role}: {name}");
-                } else {
-                    assert_eq!(literal, format!("{prefix}{body}"), "{role}: {name}");
-                }
-                assert_eq!(
-                    broker::get_message(&replay.conn, queued.message_id)
-                        .unwrap()
-                        .status,
-                    if multipart {
-                        MessageStatus::Queued
-                    } else {
-                        MessageStatus::Sent
-                    },
-                    "{role}: {name}"
                 );
             }
         }
@@ -1727,21 +1048,16 @@ mod tests {
         let mut frame = codex_composer_frame(size, HEADER);
         frame
             .extend_from_slice(b"\x1b[39;1H\x1b[2K  \x1b[1mtab\x1b[0m to queue message\x1b[37;24H");
-        let director_pty = measured_director_pty(CodingAgent::Codex);
+        let director_pty = CodingAgent::Codex.director_pty("0.177.3").unwrap();
         for (role, source) in [
             ("Director", ComposerSource::Director(director_pty)),
             ("member", ComposerSource::Member),
         ] {
-            let mut free = Replay::new(
-                CodingAgent::Codex,
-                "0.177.3",
-                source,
-                size,
-                LiteralFraming::Plain,
-            );
+            let mut free = Replay::new(CodingAgent::Codex, size);
+            free.source = source;
             let queued = free.queue("queued behind the native hint");
-            free.step(0, &frame, false);
-            free.step(600_001, b"", false);
+            free.step(0, &frame);
+            free.step(600_001, b"");
             assert!(free.pty.written.is_empty(), "{role}");
             assert!(!free.marker.busy(), "{role}");
             assert_eq!(
@@ -1750,273 +1066,89 @@ mod tests {
                 "{role}"
             );
 
-            let mut occupied = Replay::new(
-                CodingAgent::Codex,
-                "0.177.3",
-                source,
-                size,
-                LiteralFraming::Plain,
-            );
-            occupied.step(0, &frame, false);
+            let mut occupied = Replay::new(CodingAgent::Codex, size);
+            occupied.source = source;
+            occupied.occupy();
+            occupied.step(0, &frame);
             assert_eq!(occupied.pty.written, occupied.plan.submit(), "{role}");
-            occupied.step(600_001, b"", false);
+            occupied.step(600_001, b"");
             assert_eq!(occupied.pty.written, occupied.plan.submit(), "{role}");
         }
     }
 
     #[test]
-    fn duplicate_size_at_the_final_write_check_preserves_eligibility() {
-        let wide = TerminalSize {
-            rows: 39,
-            cols: 120,
-        };
-        let narrow = TerminalSize {
-            rows: 39,
-            cols: 105,
-        };
-        let director_pty = measured_director_pty(CodingAgent::Codex);
-        for (name, source) in [
-            ("Director", ComposerSource::Director(director_pty)),
-            ("member", ComposerSource::Member),
-        ] {
-            let mut replay = Replay::new(
-                CodingAgent::Codex,
-                "0.177.3",
-                source,
-                wide,
-                LiteralFraming::Plain,
-            );
-            replay.resize(narrow);
-            let (preview, deadline) = replay.drain(0, &codex_composer_frame(narrow, HEADER));
-            replay.deliver_with_validation(&preview, deadline, false, |pending| {
-                pending.set(true);
-                Ok(true)
-            });
-            assert!(replay.resize_pending.get(), "{name}");
-            assert!(replay.pty.written.is_empty(), "{name}");
-            replay.resize(narrow);
-            replay.resize(narrow);
-            replay.resize_pending.set(false);
-            replay.step(50, b"", false);
-            assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
-            replay.step(600_000, b"", false);
-            assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
-        }
-    }
-
-    #[test]
-    fn folded_message_bodies_make_line_breaks_controls_and_trailing_whitespace_visible() {
-        let size = TerminalSize {
-            rows: 20,
-            cols: 120,
-        };
-        for (name, body, expected) in [
-            ("Unicode", "日本語 🦀", "日本語 🦀"),
-            ("line breaks", "a\r\nb\nc\rd", "a⏎b⏎c⏎d"),
-            ("controls", "a\tb\x1b\x7f", "a␉b\\x1b\\x7f"),
-            ("trailing whitespace", "two words \t ", "two words␠␉␠"),
-        ] {
-            let mut replay = Replay::new(
-                CodingAgent::Codex,
-                "0.177.3",
-                ComposerSource::Member,
-                size,
-                LiteralFraming::Plain,
-            );
-            let message = replay.queue(body);
-            replay.step(0, &codex_composer_frame(size, ""), false);
-            let literal = format!(
-                "{} resume your work if something was running | body: {expected}",
-                notification_header(message.message_id, message.from_member_id)
-            );
-            assert_eq!(replay.pty.written, literal.as_bytes(), "{name}");
-        }
-    }
-
-    #[test]
-    fn a_body_over_the_frame_byte_limit_starts_a_multipart_delivery() {
+    fn interrupted_fitting_resumes_only_for_the_same_editor() {
         let size = TerminalSize {
             rows: 20,
             cols: 560,
         };
-        let mut replay = Replay::new(
-            CodingAgent::Codex,
-            "0.177.3",
-            ComposerSource::Member,
-            size,
-            LiteralFraming::Plain,
-        );
-        let body = "chunk ".repeat(ComposerPlan::MAX_PAYLOAD_BYTES / "chunk ".len()) + "last chunk";
-        assert!(body.len() > ComposerPlan::MAX_PAYLOAD_BYTES);
-        let message = replay.queue(&body);
-        replay.step(0, &codex_composer_frame(size, ""), false);
-        for _ in 0..256 {
-            if !replay.pty.written.is_empty() {
-                break;
-            }
-            replay.step(250, b"", false);
-        }
-        let literal = std::str::from_utf8(&replay.pty.written).unwrap();
-        let (payload, index, total) = test_support::multipart_payload(literal, &message);
-        assert_eq!(index, 1);
-        assert!(total >= 129);
-        assert!(body.starts_with(payload));
-        assert_eq!(literal.chars().count(), 512);
-        assert_eq!(
-            broker::get_message(&replay.conn, message.message_id).unwrap(),
-            message
-        );
-    }
-
-    #[test]
-    fn a_body_over_the_frame_byte_limit_resumes_fitting_after_the_deadline() {
-        let size = TerminalSize {
-            rows: 20,
-            cols: 560,
-        };
-        let mut replay = Replay::new(
-            CodingAgent::Codex,
-            "0.177.3",
-            ComposerSource::Member,
-            size,
-            LiteralFraming::Plain,
-        );
-        let body = "chunk ".repeat(ComposerPlan::MAX_PAYLOAD_BYTES / "chunk ".len()) + "last chunk";
-        assert!(body.len() > ComposerPlan::MAX_PAYLOAD_BYTES);
-        let message = replay.queue(&body);
-        let empty = codex_composer_frame(size, "");
-        let clock = replay.clock.clone();
-        let expired_probe = RefCell::new(None);
-        for turn in 0..256 {
-            let frame = if turn == 0 { empty.as_slice() } else { b"" };
-            let (preview, deadline) = replay.drain(250, frame);
-            let result = replay.deliver_with_checks(
-                &preview,
-                deadline,
-                false,
-                |literal| {
-                    assert!(expired_probe.replace(Some(literal.to_owned())).is_none());
-                    clock.advance(deadline.duration_since(clock.now()));
+        let body = "x".repeat(ComposerPlan::MAX_PAYLOAD_BYTES + 1);
+        for (name, draft) in [("resume", ""), ("refit", "operator draft")] {
+            let mut replay = Replay::new(CodingAgent::Codex, size);
+            let message = replay.queue(&body);
+            let clock = replay.clock.clone();
+            let empty = codex_composer_frame(size, "");
+            let interrupted = RefCell::new(None);
+            for turn in 0..256 {
+                let frame = if turn == 0 { empty.as_slice() } else { b"" };
+                let (_, reason) = replay.check_fit(250, frame, |literal| {
+                    assert!(
+                        interrupted.replace(Some(literal.to_owned())).is_none(),
+                        "{name}"
+                    );
+                    clock.advance(Duration::from_millis(200));
                     true
-                },
-                |_| Ok(true),
-            );
-            assert_eq!(result.reason, "planning");
-            assert!(replay.pty.written.is_empty());
-            assert!(!replay.marker.busy());
+                });
+                assert_eq!(reason, "planning", "{name}");
+                if interrupted.borrow().is_some() {
+                    break;
+                }
+            }
+            let first = interrupted.into_inner().expect(name);
+            assert_eq!(first.chars().count(), 512, "{name}");
+            assert!(replay.pty.written.is_empty(), "{name}");
+            assert!(!replay.marker.busy(), "{name}");
             assert_eq!(
                 broker::get_message(&replay.conn, message.message_id).unwrap(),
-                message
+                message,
+                "{name}"
             );
-            if expired_probe.borrow().is_some() {
-                assert_eq!(clock.now(), deadline);
-                break;
-            }
-        }
-        let expired_probe = expired_probe
-            .into_inner()
-            .expect("the deadline interrupted fitting");
 
-        let resumed_probe = RefCell::new(None);
-        let (preview, deadline) = replay.drain(250, b"");
-        replay.deliver_with_checks(
-            &preview,
-            deadline,
-            false,
-            |literal| {
-                resumed_probe
-                    .borrow_mut()
-                    .get_or_insert_with(|| literal.to_owned());
-                true
-            },
-            |_| Ok(true),
-        );
-        let resumed_probe = resumed_probe
-            .into_inner()
-            .expect("the next turn resumed fitting");
-        assert_ne!(resumed_probe, expired_probe);
-
-        for _ in 0..256 {
-            if !replay.pty.written.is_empty() {
-                break;
-            }
-            replay.step(250, b"", false);
-        }
-        let literal = std::str::from_utf8(&replay.pty.written).unwrap();
-        let (payload, index, total) = test_support::multipart_payload(literal, &message);
-        assert_eq!(index, 1);
-        assert!(total >= 129);
-        assert!(body.starts_with(payload));
-        assert_eq!(literal.chars().count(), 512);
-        assert_eq!(
-            broker::get_message(&replay.conn, message.message_id).unwrap(),
-            message
-        );
-    }
-
-    #[test]
-    fn an_editor_change_discards_cuts_fitted_before_the_deadline() {
-        let size = TerminalSize {
-            rows: 20,
-            cols: 560,
-        };
-        let mut replay = Replay::new(
-            CodingAgent::Codex,
-            "0.177.3",
-            ComposerSource::Member,
-            size,
-            LiteralFraming::Plain,
-        );
-        let body = "chunk ".repeat(720) + "last chunk";
-        let message = replay.queue(&body);
-        let (preview, deadline) = replay.drain(0, &codex_composer_frame(size, ""));
-        let clock = replay.clock.clone();
-        let fitted = Cell::new(false);
-        let result = replay.deliver_with_checks(
-            &preview,
-            deadline,
-            false,
-            |literal| {
-                assert!(!fitted.replace(true));
-                assert!(literal.starts_with("[cafleet #"));
-                assert_eq!(literal.chars().count(), 512);
-                clock.advance(deadline.duration_since(clock.now()));
-                true
-            },
-            |_| Ok(true),
-        );
-        assert!(fitted.get());
-        assert_eq!(result.reason, "planning");
-        assert!(replay.pty.written.is_empty());
-
-        let (preview, deadline) = replay.drain(250, &codex_composer_frame(size, "operator draft"));
-        let checked_new_draft = Cell::new(false);
-        replay.deliver_with_checks(
-            &preview,
-            deadline,
-            false,
-            |literal| {
-                if !checked_new_draft.replace(true) {
-                    assert!(literal.starts_with(" [cafleet #"));
+            let next = RefCell::new(None);
+            let frame = if draft.is_empty() {
+                Vec::new()
+            } else {
+                codex_composer_frame(size, draft)
+            };
+            for turn in 0..256 {
+                let bytes = if turn == 0 { frame.as_slice() } else { b"" };
+                replay.check_fit(250, bytes, |literal| {
+                    next.borrow_mut().get_or_insert_with(|| literal.to_owned());
+                    true
+                });
+                if !replay.pty.written.is_empty() {
+                    break;
                 }
-                true
-            },
-            |_| Ok(true),
-        );
-        assert!(checked_new_draft.get());
-        let insertion = std::str::from_utf8(&replay.pty.written).unwrap();
-        assert_eq!(insertion.chars().count(), 512);
-        let (payload, index, total) = test_support::multipart_payload(
-            insertion
-                .strip_prefix(' ')
-                .expect("the changed draft needs a separator"),
-            &message,
-        );
-        assert_eq!((index, total), (1, 10));
-        assert!(body.starts_with(payload));
-        assert_eq!(
-            broker::get_message(&replay.conn, message.message_id).unwrap(),
-            message
-        );
+            }
+            let next = next.into_inner().expect(name);
+            let inserted = std::str::from_utf8(&replay.pty.written).unwrap();
+            assert_eq!(inserted.chars().count(), 512, "{name}");
+            let literal = if draft.is_empty() {
+                assert_ne!(next, first, "{name}");
+                inserted
+            } else {
+                assert!(next.starts_with(" [cafleet #"), "{name}");
+                inserted.strip_prefix(' ').expect(name)
+            };
+            let (payload, index, total) = test_support::multipart_payload(literal, &message);
+            assert_eq!(index, 1, "{name}");
+            assert!(total >= 129, "{name}");
+            assert!(body.starts_with(payload), "{name}");
+            assert_eq!(
+                broker::get_message(&replay.conn, message.message_id).unwrap(),
+                message,
+                "{name}"
+            );
+        }
     }
 }

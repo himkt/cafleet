@@ -79,11 +79,6 @@ fn admits(
     count <= MAX_PANES_PER_COLUMN && height.div_euclid(count) >= largest
 }
 
-#[cfg(test)]
-thread_local! {
-    pub(crate) static SLOT_EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 pub(crate) fn choose_slot(
     fleet_id: i64,
     windows: impl Iterator<Item = Result<WindowOccupancy, CafleetError>>,
@@ -117,8 +112,6 @@ fn choose_slot_with_minimum(
         "slot selection starts at the Director window"
     );
     loop {
-        #[cfg(test)]
-        SLOT_EVALUATIONS.with(|count| count.set(count.get() + 1));
         let fits = |members: &[ColumnMember]| {
             (window.ordinal > 0 && members.is_empty())
                 || admits(window.height, members, &minimum, creating, multiplexer)
@@ -152,284 +145,35 @@ fn choose_slot_with_minimum(
 
 #[cfg(test)]
 mod tests {
-    use crate::coding_agent::CodingAgent;
-    use crate::multiplexer::MuxBackend;
-    use crate::multiplexer::layout::*;
+    use super::*;
+    use CodingAgent::{Claude, Codex};
+    use MuxBackend::{Herdr, Tmux};
 
-    const FLEET: i64 = 3;
-
-    fn codex_minimum(min_rows: u16) -> impl Fn(CodingAgent) -> Option<(u16, u16)> {
-        move |backend| (backend == CodingAgent::Codex).then_some((min_rows, 18))
-    }
-
-    #[test]
-    fn a_slot_is_the_larger_of_the_floor_and_the_backend_minimum_plus_the_pane_chrome() {
-        assert_eq!(DEFAULT_MIN_ROWS, 14);
-        for (name, min_rows, backend, multiplexer, expected) in [
-            (
-                "a backend without a profile on tmux",
-                9,
-                CodingAgent::Claude,
-                MuxBackend::Tmux,
-                15,
-            ),
-            (
-                "a backend without a profile on herdr",
-                9,
-                CodingAgent::Claude,
-                MuxBackend::Herdr,
-                16,
-            ),
-            (
-                "a minimum below the floor on tmux",
-                9,
-                CodingAgent::Codex,
-                MuxBackend::Tmux,
-                15,
-            ),
-            (
-                "a minimum below the floor on herdr",
-                9,
-                CodingAgent::Codex,
-                MuxBackend::Herdr,
-                16,
-            ),
-            (
-                "a minimum at the floor",
-                14,
-                CodingAgent::Codex,
-                MuxBackend::Tmux,
-                15,
-            ),
-            (
-                "a minimum above the floor on tmux",
-                20,
-                CodingAgent::Codex,
-                MuxBackend::Tmux,
-                21,
-            ),
-            (
-                "a minimum above the floor on herdr",
-                20,
-                CodingAgent::Codex,
-                MuxBackend::Herdr,
-                22,
-            ),
-        ] {
-            assert_eq!(
-                slot_rows_for_minimum(codex_minimum(min_rows)(backend), multiplexer),
-                expected,
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn fleet_window_names_cover_the_director_and_overflow_ordinals() {
-        for (fleet_id, ordinal, expected) in [
-            (3, 0, "cafleet-3-0"),
-            (3, 1, "cafleet-3-1"),
-            (42, 12, "cafleet-42-12"),
-            (
-                i64::MAX,
-                i64::MAX,
-                "cafleet-9223372036854775807-9223372036854775807",
-            ),
-        ] {
-            assert_eq!(fleet_window_name(fleet_id, ordinal), expected);
-        }
-    }
-
-    fn members_of(prefix: &str, backends: &[CodingAgent]) -> Vec<ColumnMember> {
-        backends
-            .iter()
-            .enumerate()
-            .map(|(index, backend)| ColumnMember {
-                pane: format!("%{prefix}{index}"),
-                backend: *backend,
-            })
-            .collect()
-    }
-
-    fn panes(prefix: &str, count: usize) -> Vec<ColumnMember> {
-        members_of(prefix, &vec![CodingAgent::Codex; count])
-    }
-
-    fn director_window(height: i64, members: usize) -> WindowOccupancy {
-        WindowOccupancy {
-            ordinal: 0,
-            window_id: "@1".into(),
-            window_name: "main".into(),
-            height,
-            left: Vec::new(),
-            right: panes("1", members),
-            director_pane: Some("%0".into()),
-        }
-    }
-
-    fn overflow_window(ordinal: i64, height: i64, left: usize, right: usize) -> WindowOccupancy {
-        WindowOccupancy {
-            ordinal,
-            window_id: format!("@{}", 10 + ordinal),
-            window_name: format!("cafleet-{FLEET}-{ordinal}"),
-            height,
-            left: panes(&format!("{ordinal}0"), left),
-            right: panes(&format!("{ordinal}9"), right),
-            director_pane: None,
-        }
-    }
-
-    #[derive(Debug, PartialEq, Eq)]
-    struct SlotPlacement {
-        ordinal: i64,
-        window_id: Option<String>,
-        window_name: String,
-        side: Option<ColumnSide>,
-    }
-
-    impl From<SlotChoice> for SlotPlacement {
-        fn from(choice: SlotChoice) -> Self {
-            match choice {
-                SlotChoice::Existing { window, side } => Self {
-                    ordinal: window.ordinal,
-                    window_id: Some(window.window_id),
-                    window_name: window.window_name,
-                    side: Some(side),
-                },
-                SlotChoice::NewWindow {
-                    ordinal,
-                    window_name,
-                } => Self {
-                    ordinal,
-                    window_id: None,
-                    window_name,
-                    side: None,
-                },
-            }
-        }
-    }
-
-    fn existing(ordinal: i64, side: ColumnSide) -> SlotPlacement {
-        let (window_id, window_name) = if ordinal == 0 {
-            ("@1".to_string(), "main".to_string())
-        } else {
-            (
-                format!("@{}", 10 + ordinal),
-                format!("cafleet-{FLEET}-{ordinal}"),
-            )
-        };
-        SlotPlacement {
-            ordinal,
-            window_id: Some(window_id),
-            window_name,
-            side: Some(side),
-        }
-    }
-
-    fn new_window(ordinal: i64) -> SlotPlacement {
-        SlotPlacement {
-            ordinal,
-            window_id: None,
-            window_name: format!("cafleet-{FLEET}-{ordinal}"),
-            side: None,
-        }
-    }
-
-    fn choose_placement(
-        fleet_id: i64,
-        windows: &[WindowOccupancy],
-        last_window_ordinal: i64,
-        minimum: impl Fn(CodingAgent) -> Option<(u16, u16)>,
-        backend: CodingAgent,
-        multiplexer: MuxBackend,
-    ) -> SlotPlacement {
-        choose_slot_with_minimum(
-            fleet_id,
-            windows.iter().cloned().map(Ok),
-            last_window_ordinal,
-            minimum,
+    fn member(backend: CodingAgent) -> ColumnMember {
+        ColumnMember {
+            pane: "p".into(),
             backend,
-            multiplexer,
-        )
-        .unwrap()
-        .into()
-    }
-
-    fn tmux_slot(
-        fleet_id: i64,
-        windows: &[WindowOccupancy],
-        last_window_ordinal: i64,
-    ) -> SlotPlacement {
-        choose_placement(
-            fleet_id,
-            windows,
-            last_window_ordinal,
-            CodingAgent::composer_minimum,
-            CodingAgent::Codex,
-            MuxBackend::Tmux,
-        )
-    }
-
-    #[test]
-    fn a_column_holds_at_most_eight_members() {
-        assert_eq!(MAX_PANES_PER_COLUMN, 8);
-        for (members, expected) in [(7, existing(0, ColumnSide::Right)), (8, new_window(1))] {
-            assert_eq!(
-                tmux_slot(FLEET, &[director_window(1000, members)], 0),
-                expected,
-                "{members} members in a 1000-row column"
-            );
         }
     }
 
     #[test]
-    fn a_herdr_column_admits_a_member_only_with_room_for_its_wider_chrome() {
-        for (name, height, members, multiplexer, expected) in [
-            (
-                "tmux at 15 rows each",
-                30,
-                1,
-                MuxBackend::Tmux,
-                existing(0, ColumnSide::Right),
-            ),
-            (
-                "herdr below 16 rows each",
-                30,
-                1,
-                MuxBackend::Herdr,
-                new_window(1),
-            ),
-            (
-                "herdr at 16 rows each",
-                32,
-                1,
-                MuxBackend::Herdr,
-                existing(0, ColumnSide::Right),
-            ),
-            (
-                "herdr with one slot",
-                16,
-                0,
-                MuxBackend::Herdr,
-                existing(0, ColumnSide::Right),
-            ),
-            (
-                "herdr below one slot",
-                15,
-                0,
-                MuxBackend::Herdr,
-                new_window(1),
-            ),
-        ] {
+    fn admission_caps_pane_count_and_reserves_the_largest_slot_with_chrome() {
+        let minimum = |agent| Some((if agent == Codex { 20 } else { 10 }, 18));
+        let cases = [
+            ("last pane", 7, Claude, Claude, Tmux, 150, true),
+            ("full column", 8, Claude, Claude, Tmux, 150, false),
+            ("tmux short", 1, Claude, Claude, Tmux, 29, false),
+            ("tmux floor", 1, Claude, Claude, Tmux, 30, true),
+            ("herdr short", 1, Claude, Claude, Herdr, 31, false),
+            ("herdr floor", 1, Claude, Claude, Herdr, 32, true),
+            ("larger incoming", 1, Claude, Codex, Tmux, 41, false),
+            ("larger resident", 1, Codex, Claude, Tmux, 41, false),
+            ("exact fit", 1, Codex, Claude, Tmux, 42, true),
+        ];
+        for (name, count, resident, creating, mux, height, expected) in cases {
+            let members = vec![member(resident); count];
             assert_eq!(
-                choose_placement(
-                    FLEET,
-                    &[director_window(height, members)],
-                    0,
-                    CodingAgent::composer_minimum,
-                    CodingAgent::Codex,
-                    multiplexer
-                ),
+                admits(height, &members, &minimum, creating, mux),
                 expected,
                 "{name}"
             );
@@ -437,275 +181,24 @@ mod tests {
     }
 
     #[test]
-    fn a_mixed_column_admits_a_member_only_with_room_for_the_largest_slot() {
-        let minimum = codex_minimum(20);
-        for (name, height, column, creating, expected) in [
-            (
-                "a codex member joining a claude member with room for 21 rows",
-                42,
-                vec![CodingAgent::Claude],
-                CodingAgent::Codex,
-                existing(0, ColumnSide::Right),
-            ),
-            (
-                "a codex member joining a claude member without room for 21 rows",
-                40,
-                vec![CodingAgent::Claude],
-                CodingAgent::Codex,
-                new_window(1),
-            ),
-            (
-                "a claude member joining a codex member without room for its 21 rows",
-                40,
-                vec![CodingAgent::Codex],
-                CodingAgent::Claude,
-                new_window(1),
-            ),
-            (
-                "a claude member joining a claude member at 20 rows each",
-                40,
-                vec![CodingAgent::Claude],
-                CodingAgent::Claude,
-                existing(0, ColumnSide::Right),
-            ),
-            (
-                "a codex member alone in a 21-row column",
-                21,
-                Vec::new(),
-                CodingAgent::Codex,
-                existing(0, ColumnSide::Right),
-            ),
-            (
-                "a codex member alone in a 20-row column",
-                20,
-                Vec::new(),
-                CodingAgent::Codex,
-                new_window(1),
-            ),
-        ] {
-            let mut window = director_window(height, 0);
-            window.right = members_of("1", &column);
-            assert_eq!(
-                choose_placement(FLEET, &[window], 0, &minimum, creating, MuxBackend::Tmux),
-                expected,
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_overflow_column_always_admits_its_first_member() {
-        let minimum = codex_minimum(20);
-        for multiplexer in [MuxBackend::Tmux, MuxBackend::Herdr] {
-            assert_eq!(
-                choose_placement(
-                    FLEET,
-                    &[director_window(10, 0), overflow_window(1, 10, 0, 0)],
-                    1,
-                    &minimum,
-                    CodingAgent::Codex,
-                    multiplexer
-                ),
-                existing(1, ColumnSide::Left),
-                "{multiplexer:?}: an empty overflow column below one slot"
-            );
-            assert_eq!(
-                choose_placement(
-                    FLEET,
-                    &[director_window(10, 0), overflow_window(1, 10, 1, 1)],
-                    1,
-                    &minimum,
-                    CodingAgent::Codex,
-                    multiplexer
-                ),
-                new_window(2),
-                "{multiplexer:?}: a second member needs the slot budget"
-            );
-        }
-    }
-
-    struct SlotCase {
-        name: String,
-        fleet_id: i64,
-        windows: Vec<WindowOccupancy>,
-        last_window_ordinal: i64,
-        expected: SlotPlacement,
-    }
-
-    fn slot_case(
-        name: &str,
-        windows: Vec<WindowOccupancy>,
-        last_window_ordinal: i64,
-        expected: SlotPlacement,
-    ) -> SlotCase {
-        SlotCase {
-            name: name.into(),
-            fleet_id: FLEET,
-            windows,
-            last_window_ordinal,
-            expected,
-        }
-    }
-
-    #[test]
-    fn choose_slot_takes_the_first_column_below_capacity_or_the_next_window_ordinal() {
-        let director_fill = (0..4).map(|members| {
-            slot_case(
-                &format!("director window holding {members} of 4 members"),
-                vec![director_window(60, members)],
-                0,
-                existing(0, ColumnSide::Right),
-            )
-        });
-        let overflow_fill = [
-            ("overflow 1 left 0 right", 1, 0, Some(ColumnSide::Left)),
-            ("overflow 2 left 0 right", 2, 0, Some(ColumnSide::Right)),
-            ("overflow 2 left 1 right", 2, 1, Some(ColumnSide::Right)),
-            ("overflow 2 left 2 right", 2, 2, None),
-        ]
-        .map(|(name, left, right, side)| {
-            slot_case(
-                name,
-                vec![director_window(30, 2), overflow_window(1, 30, left, right)],
-                1,
-                side.map_or_else(|| new_window(2), |side| existing(1, side)),
-            )
-        });
-        let short_overflow = [
-            (
-                "short overflow 0 left 0 right",
-                0,
-                0,
-                Some(ColumnSide::Left),
-            ),
-            (
-                "short overflow 1 left 0 right",
-                1,
-                0,
-                Some(ColumnSide::Right),
-            ),
-            ("short overflow 1 left 1 right", 1, 1, None),
-        ]
-        .map(|(name, left, right, side)| {
-            slot_case(
-                name,
-                vec![director_window(10, 0), overflow_window(1, 10, left, right)],
-                1,
-                side.map_or_else(|| new_window(2), |side| existing(1, side)),
-            )
-        });
-        let cases = director_fill
-            .chain(overflow_fill)
-            .chain(short_overflow)
-            .chain([
-                slot_case(
-                    "full director window",
-                    vec![director_window(60, 4)],
-                    0,
-                    new_window(1),
-                ),
-                slot_case(
-                    "one-slot director window holding one member",
-                    vec![director_window(25, 1)],
-                    0,
-                    new_window(1),
-                ),
-                slot_case(
-                    "director window shorter than one slot",
-                    vec![director_window(14, 0)],
-                    0,
-                    new_window(1),
-                ),
-                slot_case(
-                    "short director window skipped for an overflow window",
-                    vec![director_window(10, 0), overflow_window(1, 30, 1, 0)],
-                    1,
-                    existing(1, ColumnSide::Left),
-                ),
-                slot_case(
-                    "new window after the last allocated ordinal",
-                    vec![director_window(30, 2), overflow_window(2, 30, 2, 2)],
-                    5,
-                    new_window(6),
-                ),
-                SlotCase {
-                    name: "new window named for its fleet".into(),
-                    fleet_id: 42,
-                    windows: vec![director_window(30, 2)],
-                    last_window_ordinal: 0,
-                    expected: SlotPlacement {
-                        ordinal: 1,
-                        window_id: None,
-                        window_name: "cafleet-42-1".into(),
-                        side: None,
-                    },
-                },
-                slot_case(
-                    "overflow windows scanned in ascending ordinal order",
-                    vec![
-                        director_window(30, 2),
-                        overflow_window(1, 30, 2, 2),
-                        overflow_window(3, 30, 2, 1),
-                        overflow_window(4, 30, 0, 0),
-                    ],
-                    4,
-                    existing(3, ColumnSide::Right),
-                ),
-                slot_case(
-                    "freed director slot reused before an overflow window",
-                    vec![director_window(60, 3), overflow_window(1, 30, 1, 0)],
-                    1,
-                    existing(0, ColumnSide::Right),
-                ),
-                slot_case(
-                    "emptied left column refilled before the right column",
-                    vec![director_window(30, 2), overflow_window(1, 30, 0, 1)],
-                    1,
-                    existing(1, ColumnSide::Left),
-                ),
-            ]);
-        for case in cases {
-            assert_eq!(
-                tmux_slot(case.fleet_id, &case.windows, case.last_window_ordinal),
-                case.expected,
-                "{}",
-                case.name
-            );
-        }
-    }
-
-    #[test]
-    fn choose_slot_refuses_windows_that_do_not_start_at_the_director_in_ascending_order() {
-        for (name, windows, last_window_ordinal) in [
-            (
-                "no director window first",
-                vec![overflow_window(1, 30, 0, 0)],
-                1,
-            ),
-            ("no windows", Vec::new(), 0),
-            (
-                "descending ordinals",
-                vec![
-                    director_window(30, 2),
-                    overflow_window(2, 30, 2, 2),
-                    overflow_window(1, 30, 0, 0),
-                ],
-                2,
-            ),
-            (
-                "repeated ordinal",
-                vec![
-                    director_window(30, 2),
-                    overflow_window(1, 30, 2, 2),
-                    overflow_window(1, 30, 0, 0),
-                ],
-                1,
-            ),
-        ] {
-            let refused = std::panic::catch_unwind(|| {
-                tmux_slot(FLEET, &windows, last_window_ordinal);
-            });
-            assert!(refused.is_err(), "{name}");
-        }
+    fn a_short_overflow_accepts_the_first_member_in_its_empty_column() {
+        let window = |ordinal, left| WindowOccupancy {
+            ordinal,
+            window_id: format!("@{ordinal}"),
+            window_name: fleet_window_name(3, ordinal),
+            height: 10,
+            left,
+            right: vec![],
+            director_pane: (ordinal == 0).then(|| "%0".into()),
+        };
+        let overflow = window(1, vec![member(Claude)]);
+        let windows = [Ok(window(0, vec![])), Ok(overflow.clone())];
+        assert_eq!(
+            choose_slot(3, windows.into_iter(), 1, Claude, Herdr).unwrap(),
+            SlotChoice::Existing {
+                window: overflow,
+                side: ColumnSide::Right
+            }
+        );
     }
 }

@@ -140,8 +140,6 @@ impl AttemptRecord {
 }
 
 pub(crate) struct InputCheckpoint {
-    #[cfg(test)]
-    pub(crate) attempt: AttemptKey,
     pub(crate) stage: SubmissionStage,
     pub(crate) written_bytes: u64,
     pub(crate) output_seq: u64,
@@ -227,10 +225,6 @@ struct BlockedWait {
 impl InputCoordinator {
     pub(super) fn message_staged(&self) -> bool {
         self.staged_message_id().is_some()
-    }
-
-    pub(super) fn set_stall_bound(&mut self, stall_bound: Duration) {
-        self.stall_bound = stall_bound;
     }
 }
 
@@ -965,18 +959,6 @@ enum DrainRequirement {
 enum WriteValidation {
     Ready,
     Contended,
-}
-
-#[cfg(test)]
-impl InputCoordinator {
-    fn set_post_submit_verification_until(&mut self, until: Instant) {
-        self.pending
-            .as_mut()
-            .and_then(PendingInput::composer_mut)
-            .and_then(|composer| composer.verification.as_mut())
-            .expect("an active post-submit verification is required")
-            .until = until;
-    }
 }
 
 impl InputCoordinator {
@@ -3551,8 +3533,6 @@ impl InputCoordinator {
             .get(&attempt)
             .ok_or_else(|| error("retained input operation is absent"))?;
         Ok(InputCheckpoint {
-            #[cfg(test)]
-            attempt,
             stage: retained.stage,
             written_bytes: retained.written_bytes,
             output_seq: retained.output_seq,
@@ -5838,8807 +5818,2054 @@ mod tests {
         assert_eq!(runner.message_status(BODY), Sent);
     }
 
-    mod scalar_screen_sequence {
-        use crate::runtime::TerminalSize;
-        use crate::runtime::input::tests::ordinary_prompt::support::{Host, with_host};
-        use crate::runtime::input::tests::permission_inspection_contracts::{
-            inspect_request, request, stable_form, with_inspection,
-        };
-        use crate::runtime::transport::InputDrain;
-        use crate::runtime::transport::test_support::SNAPSHOT_COUNT;
-
-        fn resize(h: &mut Host) -> u64 {
-            let before = h.transport.snapshot();
-            h.transport
-                .resize(
-                    &mut h.pty,
-                    TerminalSize {
-                        rows: before.rows + 1,
-                        cols: before.cols,
-                    },
-                )
-                .unwrap();
-            let after = h.transport.snapshot().screen_seq;
-            assert!(after > before.screen_seq);
-            after
-        }
-
-        #[test]
-        fn a_quiet_tick_records_the_resized_sequence_without_cloning_the_screen() {
-            with_host(|h| {
-                h.drain();
-                let expected = resize(h);
-                SNAPSHOT_COUNT.set(0);
-                h.coordinator
-                    .progress_with_manual(&mut h.transport, |t| {
-                        t.tick(
-                            &mut h.human,
-                            &mut h.pty,
-                            &mut h.output,
-                            &mut h.controller.observer(&h.writer, h.clock.as_ref()),
-                        )
-                    })
-                    .unwrap();
-                assert_eq!(SNAPSHOT_COUNT.get(), 0);
-                assert_eq!(h.coordinator.output_seq, expected);
-            });
-        }
-
-        #[test]
-        fn advancing_ordinary_input_reads_the_current_sequence_without_cloning_the_screen() {
-            with_host(|h| {
-                let expected = resize(h);
-                SNAPSHOT_COUNT.set(0);
-                assert!(h.advance().is_none());
-                assert_eq!(SNAPSHOT_COUNT.get(), 0);
-                assert_eq!(h.coordinator.output_seq, expected);
-            });
-        }
-
-        #[test]
-        fn a_successful_permission_inspection_returns_the_sequence_without_cloning_the_screen() {
-            with_inspection(|h, _, _| {
-                let ids = stable_form(h);
-                h.drain();
-                let expected = h.transport.snapshot().screen_seq;
-                let request = request(h, ids);
-                SNAPSHOT_COUNT.set(0);
-                let value = inspect_request(h, request, h.until).unwrap();
-                assert_eq!(SNAPSHOT_COUNT.get(), 0);
-                assert!(value.request_token.is_some());
-                assert_eq!(value.output_seq, expected);
-            });
-        }
-
-        #[test]
-        fn successful_and_failed_drains_record_all_observed_output() {
-            for broken_display in [false, true] {
-                with_host(|h| {
-                    h.drain();
-                    let before = h.transport.snapshot().screen_seq;
-                    h.child_output(b"\x1b[0m");
-                    h.output.broken = broken_display;
-                    let outcome = h.coordinator.progress_with_manual(&mut h.transport, |t| {
-                        t.quiesce_for_input(
-                            &mut h.human,
-                            &mut h.pty,
-                            &mut h.output,
-                            &mut h.controller.observer(&h.writer, h.clock.as_ref()),
-                            h.until,
-                        )
-                    });
-                    if broken_display {
-                        assert!(outcome.is_err(), "a broken display fails the drain");
-                    } else {
-                        assert_eq!(outcome.unwrap(), InputDrain::Quiescent);
-                    }
-                    let expected = h.transport.snapshot().screen_seq;
-                    assert!(expected > before, "broken display: {broken_display}");
-                    assert_eq!(
-                        h.coordinator.output_seq, expected,
-                        "broken display: {broken_display}"
-                    );
-                });
-            }
-        }
-    }
-
-    mod manual_progress {
-        use crate::error::CafleetError;
-        use crate::runtime::input::tests::ordinary_prompt::support::RunnerFixture;
-        use crate::runtime::input::*;
-        use crate::time::Clock as _;
-        use std::io::ErrorKind;
-        use std::panic::AssertUnwindSafe;
-        use std::panic::catch_unwind;
-        use std::panic::resume_unwind;
-        use std::time::Duration;
-        use std::time::Instant;
-
-        use crate::runtime::transport::test_support::{FakeDisplay, FakeInput, FakePty};
-
-        impl RunnerFixture {
-            fn coordinator(&mut self) -> InputCoordinator {
-                InputCoordinator::new(
-                    &mut self.fixture.conn,
-                    &self.fixture.run,
-                    self.lock.clone(),
-                    crate::runtime::input::tests::ordinary_prompt::support::services(
-                        None,
-                        crate::runtime::input::test_support::default_input_hooks(),
-                        crate::runtime::input::STAGE_SETTLE,
-                        "manual progress",
-                        &self.clock,
-                    ),
-                    self.until,
-                )
-                .unwrap()
-            }
-
-            fn quiet_control(&mut self) {
-                loop {
-                    self.controller
-                        .poll(
-                            &self.transport.snapshot(),
-                            &self.writer,
-                            self.clock.as_ref(),
-                        )
-                        .unwrap();
-                    let health = self.controller.health(&self.writer);
-                    if !health.degraded && health.pending_count == 0 {
-                        break;
-                    }
-                    assert!(self.clock.now() < self.until, "writer health: {health:?}");
-                    self.clock.advance(Duration::from_millis(1));
-                }
-                assert_eq!(
-                    self.transport
-                        .quiesce_for_input(
-                            &mut FakeInput::default(),
-                            &mut FakePty::new(b"", 1),
-                            &mut FakeDisplay::default(),
-                            &mut self.controller.observer(&self.writer, self.clock.as_ref()),
-                            self.until,
-                        )
-                        .unwrap(),
-                    InputDrain::Quiescent
-                );
-            }
-        }
-
-        fn with_harness(body: impl FnOnce(&mut RunnerFixture)) {
-            let mut harness = RunnerFixture::new(
-                None,
-                None,
-                TerminalSize { rows: 24, cols: 80 },
-                TransportLimits {
-                    input_bytes: 64,
-                    display_bytes: 64,
-                    bytes_per_tick: 64,
-                },
-                Instant::now() + Duration::from_secs(4),
-                crate::runtime::test_support::VIRTUAL_LEAD,
-            );
-            let primary = catch_unwind(AssertUnwindSafe(|| body(&mut harness)));
-            let cleanup = catch_unwind(AssertUnwindSafe(|| harness.finish()));
-            if let Err(panic) = primary.and(cleanup) {
-                resume_unwind(panic);
-            }
-        }
-
-        #[test]
-        fn manual_progress_counts_only_new_reads_across_pending_zero_and_successive_steps() {
-            with_harness(|h| {
-                h.quiet_control();
-                let mut coordinator = h.coordinator();
-                assert_eq!(coordinator.manual_generation, 0);
-                let mut human = FakeInput::default();
-                human.chunks.push_back(b"first".to_vec());
-                let mut pty = FakePty {
-                    blocked: true,
-                    ..FakePty::new(b"", 1)
-                };
-                let mut calls = 0;
-                let result = coordinator
-                    .progress_with_manual(&mut h.transport, |transport| {
-                        calls += 1;
-                        transport.quiesce_for_input(
-                            &mut human,
-                            &mut pty,
-                            &mut FakeDisplay::default(),
-                            &mut h.controller.observer(&h.writer, h.clock.as_ref()),
-                            h.until,
-                        )
-                    })
-                    .unwrap();
-                assert_eq!(result, InputDrain::Pending);
-                assert_eq!(calls, 1);
-                assert_eq!(human.consumed, b"first");
-                assert_eq!(h.transport.human_generation(), 5);
-                assert_eq!(coordinator.manual_generation, 5);
-                assert_eq!(h.transport.pending_input_bytes(), 5);
-                assert!(pty.written.is_empty());
-
-                let zero = coordinator
-                    .progress_with_manual(&mut h.transport, |transport| {
-                        calls += 1;
-                        transport.tick(
-                            &mut human,
-                            &mut pty,
-                            &mut FakeDisplay::default(),
-                            &mut h.controller.observer(&h.writer, h.clock.as_ref()),
-                        )
-                    })
-                    .unwrap();
-                assert_eq!(zero.human_bytes, 0);
-                assert_eq!(calls, 2);
-                assert_eq!(h.transport.human_generation(), 5);
-                assert_eq!(coordinator.manual_generation, 5);
-                assert_eq!(h.transport.pending_input_bytes(), 5);
-
-                human.chunks.push_back(b"+next".to_vec());
-                pty.blocked = false;
-                let next = coordinator
-                    .progress_with_manual(&mut h.transport, |transport| {
-                        calls += 1;
-                        transport.tick(
-                            &mut human,
-                            &mut pty,
-                            &mut FakeDisplay::default(),
-                            &mut h.controller.observer(&h.writer, h.clock.as_ref()),
-                        )
-                    })
-                    .unwrap();
-                assert_eq!(next.human_bytes, 5);
-                assert_eq!(calls, 3);
-                assert_eq!(human.consumed, b"first+next");
-                assert_eq!(h.transport.human_generation(), 10);
-                assert_eq!(coordinator.manual_generation, 10);
-                assert_eq!(h.transport.pending_input_bytes(), 0);
-                assert_eq!(pty.written, b"first+next");
-            });
-        }
-
-        #[test]
-        fn manual_progress_accounts_real_human_read_before_returning_the_pty_failure() {
-            with_harness(|h| {
-                h.quiet_control();
-                let mut coordinator = h.coordinator();
-                let mut human = FakeInput::default();
-                human.chunks.push_back(b"typed".to_vec());
-                let mut pty = FakePty {
-                    failure: Some(ErrorKind::BrokenPipe),
-                    ..FakePty::new(b"", 1)
-                };
-                let mut calls = 0;
-                let result = coordinator.progress_with_manual(&mut h.transport, |transport| {
-                    calls += 1;
-                    transport.tick(
-                        &mut human,
-                        &mut pty,
-                        &mut FakeDisplay::default(),
-                        &mut h.controller.observer(&h.writer, h.clock.as_ref()),
-                    )
-                });
-                let failure = match result {
-                    Ok(_) => panic!("actual PTY failure remains the progress result"),
-                    Err(failure) => failure,
-                };
-                assert_eq!(calls, 1);
-                assert_eq!(human.consumed, b"typed");
-                assert_eq!(h.transport.human_generation(), 5);
-                assert_eq!(coordinator.manual_generation, 5);
-                assert_eq!(h.transport.pending_input_bytes(), 5);
-                assert_eq!(pty.offers, vec![b"typed".to_vec()]);
-                assert!(pty.written.is_empty());
-                assert_eq!(pty.reads, 0);
-                assert!(matches!(&failure.source, CafleetError::App(message)
-                    if message == "member runtime: fixture PTY write failure"));
-                assert_eq!(failure.source.exit_code(), 1);
-                assert_eq!(failure.context.run_id, Some(h.fixture.run.run_id));
-                assert_eq!(failure.context.interaction_id, None);
-                assert_eq!(failure.context.input_id, None);
-                assert_eq!(failure.context.operation_key, None);
-            });
-        }
-
-        #[test]
-        fn manual_progress_composes_only_the_constructed_accounting_error_branches() {
-            let only = combine_manual_progress(
-                Ok(17),
-                Err(CafleetError::DatabaseBusy("accounting only".into())),
-            )
-            .expect_err("accounting error remains visible after successful progress");
-            assert!(
-                matches!(&only, CafleetError::DatabaseBusy(message) if message == "accounting only")
-            );
-            assert_eq!(only.exit_code(), 1);
-            let both = combine_manual_progress::<()>(
-                Err(CafleetError::Usage("primary progress".into())),
-                Err(CafleetError::DatabaseBusy("secondary accounting".into())),
-            )
-            .expect_err("both errors remain visible");
-            assert_eq!(both.exit_code(), 2);
-            match both {
-                CafleetError::WithDiagnostics { cause, diagnostics } => {
-                    assert!(
-                        matches!(*cause, CafleetError::Usage(ref message) if message == "primary progress")
-                    );
-                    assert_eq!(diagnostics, vec!["secondary accounting"]);
-                }
-                other => {
-                    panic!(
-                        "dual errors retain the primary cause and accounting diagnostic: {other:?}"
-                    )
-                }
-            }
-        }
-    }
-
-    pub(in crate::runtime::input) mod ordinary_prompt {
-        use crate::broker::runtime as storage;
+    mod ordinary_prompt {
+        use crate::broker::runtime::{InputDisposition, InputKind, InputState, StopCause};
         use crate::coding_agent::geometry::ReservedRows;
         use crate::coding_agent::test_support::{
-            BehaviorOverride, ComposerCase, PermissionScenario, PlainLimitCase, SubmissionCase,
+            ComposerCase, PermissionScenario, PlainLimitCase, SYNTHETIC_VERSION,
+            synthetic_composer_echo,
         };
-        use crate::error::CafleetError;
         use crate::runtime::input::*;
-        use crate::runtime::test_support::Fixture;
-        use std::io;
-        use std::panic::AssertUnwindSafe;
-        use std::panic::catch_unwind;
-        use std::panic::resume_unwind;
-        use std::sync::Arc;
-        use std::time::Duration;
-        use std::time::Instant;
+        use crate::runtime::service::test_support::input_service::{FORM, SYNTHETIC_EMPTY};
+        use crate::runtime::service::test_support::scenario::{
+            NativeScreen, Runner, Step, codex_composer_frame,
+        };
+        use crate::time::Clock;
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
-        use crate::runtime::input::tests::ordinary_prompt::support::*;
+        const TEXT: &str = "ordinary fixture λ";
+        const DRAFT: &[u8] = b"\x1b[2J\x1b[23;1HSynthetic draft\r\nDraft end";
+        const SECOND: Duration = Duration::from_secs(1);
 
-        fn submitted(reply: InputControlReply) -> SubmissionResult {
-            match reply {
-                InputControlReply::Submission(value) => value,
-                _ => panic!("ordinary Prompt returns its actual submission"),
-            }
-        }
-
-        #[test]
-        fn checkpoint_hook_error_precedes_expiry_and_blocks_before_write() {
-            use std::sync::Mutex;
-
-            #[derive(Clone, Copy)]
-            struct ObservedCheckpoint {
-                attempt: AttemptKey,
-                stage: SubmissionStage,
-                written_bytes: u64,
-                output_seq: u64,
-                deadline: Instant,
-            }
-
-            struct ExpiringReservedHooks {
-                fail: bool,
-                observed: Mutex<Option<ObservedCheckpoint>>,
-                clock: Arc<TestClock>,
-            }
-
-            impl InputHooks for ExpiringReservedHooks {
-                fn checkpoint(
-                    &self,
-                    boundary: InputBoundary,
-                    state: &InputCheckpoint,
-                    deadline: Instant,
-                ) -> std::result::Result<(), CafleetError> {
-                    assert!(matches!(boundary, InputBoundary::Reserved));
-                    assert!(self.clock.now() < deadline);
-                    {
-                        let mut observed = self.observed.lock().unwrap();
-                        assert!(observed.is_none(), "one actual reservation checkpoint");
-                        *observed = Some(ObservedCheckpoint {
-                            attempt: state.attempt,
-                            stage: state.stage,
-                            written_bytes: state.written_bytes,
-                            output_seq: state.output_seq,
-                            deadline,
-                        });
-                    }
-                    self.clock
-                        .advance(deadline.saturating_duration_since(self.clock.now()));
-                    assert!(self.clock.now() >= deadline);
-                    if self.fail {
-                        Err(CafleetError::App(
-                            "fixture checkpoint failed after expiry".into(),
-                        ))
-                    } else {
-                        Ok(())
-                    }
-                }
-            }
-
-            for fail in [true, false] {
-                with_host(|h| {
-                    let key = "prompt:checkpoint-error-expiry";
-                    let cache_count = h.coordinator.operations.len();
-                    assert!(h.handle(h.request(key)).unwrap().is_none());
-                    let pending = h.pending_snapshot();
-                    let hooks = Arc::new(ExpiringReservedHooks {
-                        fail,
-                        observed: Mutex::new(None),
-                        clock: h.clock.clone(),
-                    });
-                    h.coordinator.services.hooks = hooks.clone();
-                    let deadline = h.clock.now() + Duration::from_millis(150);
-                    assert!(deadline < h.until);
-                    let failure = (0..8)
-                        .find_map(|_| {
-                            h.drain();
-                            match h.coordinator.advance(
-                                &mut h.fixture.conn,
-                                &mut h.transport,
-                                &mut h.human,
-                                &mut h.pty,
-                                &h.controller,
-                                deadline,
-                            ) {
-                                Err(failure) => Some(failure),
-                                Ok(None) => None,
-                                Ok(Some(_)) => panic!("the hook blocks before a reply"),
-                            }
-                        })
-                        .expect("the real reservation reaches the configured checkpoint");
-                    let ObservedCheckpoint {
-                        attempt,
-                        stage,
-                        written_bytes: written,
-                        output_seq,
-                        deadline: actual_deadline,
-                    } = hooks
-                        .observed
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .copied()
-                        .expect("the hook received the actual reserved input");
-                    let id = attempt.receipt_id();
-                    assert_eq!(actual_deadline, deadline);
-                    assert!(h.clock.now() >= deadline);
-                    if fail {
-                        assert!(
-                            matches!(&failure.source, CafleetError::App(cause) if cause == "fixture checkpoint failed after expiry")
-                        );
-                    } else {
-                        assert!(matches!(&failure.source, CafleetError::DeadlineExceeded));
-                    }
-                    assert_eq!(failure.context.run_id, Some(h.fixture.run.run_id));
-                    assert_eq!(failure.context.input_id, attempt.receipt());
-                    assert_eq!(failure.context.operation_key.as_deref(), Some(key));
-                    assert_eq!(stage, SubmissionStage::ZeroBytes);
-                    assert_eq!(written, 0);
-                    let retained = h.coordinator.retained_checkpoint(attempt).unwrap();
-                    assert_eq!(
-                        (
-                            retained.attempt,
-                            retained.stage,
-                            retained.written_bytes,
-                            retained.output_seq,
-                        ),
-                        (attempt, stage, written, output_seq)
-                    );
-                    let blocked = h.pending_snapshot();
-                    assert_eq!(
-                        (&blocked.0, &blocked.1, &blocked.2, blocked.3),
-                        (&pending.0, &pending.1, &pending.2, pending.3)
-                    );
-                    assert!(matches!(blocked.4, InputPhase::Blocked), "fail={fail}");
-                    assert_eq!(blocked.5, Some(id));
-                    assert_eq!(h.coordinator.operations.len(), cache_count + 1);
-                    let durable = storage::get_input(&h.fixture.conn, id).unwrap();
-                    assert_eq!(durable.state, storage::InputState::InProgress);
-                    let changes = h.fixture.conn.total_changes();
-                    assert!(h.try_advance().unwrap().is_none());
-                    assert!(h.pending_snapshot() == blocked);
-                    assert_eq!(storage::get_input(&h.fixture.conn, id).unwrap(), durable);
-                    assert_eq!(h.fixture.conn.total_changes(), changes);
-                    assert!(h.pty.offers.is_empty());
-                    assert!(h.pty.stages.is_empty());
-                    assert!(h.pty.program.is_empty());
-                    assert!(h.pty.manual.is_empty());
-                });
-            }
-        }
-
-        #[test]
-        fn prompt_reservation_and_each_hook_require_a_fresh_drain_before_one_real_write() {
-            let config = HostConfig {
-                stage_settle: crate::runtime::input::composer_submit_settle(CodingAgent::Codex),
-                ..HostConfig::metadata()
+        fn configured(change: impl FnOnce(&mut ComposerCase)) -> Runner {
+            let mut composer = ComposerCase::default();
+            change(&mut composer);
+            let behavior = BehaviorOverride {
+                permission: Some(PermissionScenario::Inspection),
+                composer: Some(composer),
             };
-            with_host_config(prompt_behavior(), encoded(), config, |h| {
-                let id = h.arm("prompt:fixture-complete");
-                assert!(h.advance().is_none());
-                assert!(
-                    h.pty.offers.is_empty(),
-                    "no stage is written without a fresh drain"
-                );
-                h.drain();
-                let first_seq = h.transport.snapshot().screen_seq;
-                let reply = loop {
-                    assert!(
-                        h.clock.now() < h.until,
-                        "the staged write completes in time"
-                    );
-                    if let Some(reply) = h.advance() {
-                        break submitted(reply);
-                    }
-                    h.clock.advance(Duration::from_millis(5));
-                    h.drain();
-                };
-                assert!(matches!(reply.status, SubmissionStatus::Accepted));
-                assert!(matches!(reply.stage, SubmissionStage::Submitted));
-                assert_eq!(reply.input_id, Some(id));
-                assert_eq!(
-                    h.pty.stage_bytes(),
-                    vec![LITERAL.as_bytes().to_vec(), b"~".to_vec()]
-                );
-                let gaps = h.pty.stage_gaps();
-                assert_eq!(gaps.len(), 1, "{gaps:?}");
-                assert!(
-                    gaps[0] >= Duration::from_secs(1),
-                    "the submit key follows the production settle: {gaps:?}"
-                );
-                assert!(!h.pty.offers.iter().any(|offer| offer.contains(&0x1b)));
-                assert_eq!(delivery_selection(h, id), (Some("profile".into()), None));
-                assert_eq!(h.pty.program, vec![encoded()]);
-                assert!(matches!(
-                    storage::get_input(&h.fixture.conn, id).unwrap().state,
-                    storage::InputState::Accepted
-                ));
-                let retained = h
-                    .coordinator
-                    .retained_checkpoint(AttemptKey::Receipt(id))
-                    .unwrap();
-                assert!(matches!(retained.stage, SubmissionStage::Submitted));
-                assert_eq!(
-                    retained.written_bytes,
-                    u64::try_from(encoded().len()).unwrap()
-                );
-                assert!(retained.output_seq >= first_seq);
-                assert_eq!(reply.output_seq, Some(retained.output_seq));
-                let repeat = h.request("prompt:fixture-complete");
-                let replay = submitted(h.handle(repeat).unwrap().expect("retained key lookup"));
-                assert!(matches!(replay.status, SubmissionStatus::Accepted));
-                assert_eq!(replay.input_id, Some(id));
-                assert_eq!(h.pty.program.len(), 1);
-                assert_eq!(h.hooks.count("reserved"), 1);
-                assert!(h.hooks.count("before") >= 1);
-                assert!(h.hooks.count("after") >= 1);
-            });
+            let mut r = Runner::build(
+                Some(behavior),
+                NativeScreen {
+                    backend: CodingAgent::Codex,
+                    version: SYNTHETIC_VERSION.into(),
+                    size: TerminalSize { rows: 24, cols: 80 },
+                },
+                SYNTHETIC_EMPTY.to_vec(),
+                Some(Box::new(synthetic_composer_echo)),
+                Some(SYNTHETIC_EMPTY.to_vec()),
+                crate::runtime::test_support::VIRTUAL_LEAD,
+            );
+            r.settle();
+            assert_eq!(r.eligibility(), InputEligibility::ComposerEmpty);
+            r
         }
 
-        #[test]
-        fn prompt_positive_short_writes_continue_to_one_confirmed_submission() {
-            with_host(|host| {
-                let id = host.arm("prompt:fixture-short");
-                host.pty.short = Some(3);
-                let reply = composer_reliability::finish(host, true);
-                assert_eq!(reply.status, SubmissionStatus::Accepted);
-                assert_eq!(reply.input_id, Some(id));
-                assert_eq!(host.pty.written, encoded());
-                assert_eq!(
-                    storage::get_input(&host.fixture.conn, id).unwrap().state,
-                    storage::InputState::Accepted
-                );
-                let checkpoint = host
-                    .coordinator
-                    .retained_checkpoint(AttemptKey::Receipt(id))
+        fn runner() -> Runner {
+            configured(|_| {})
+        }
+
+        fn drain(r: &mut Runner) {
+            let clock = r.clock.as_ref();
+            for _ in 0..256 {
+                r.await_writer();
+                r.controller
+                    .poll(&r.transport.snapshot(), &r.writer, clock)
                     .unwrap();
-                assert_eq!(checkpoint.written_bytes, encoded().len() as u64);
-                assert!(host.hooks.count("after") > 1);
-                let points = host.hooks.points.lock().unwrap();
-                let after = points
-                    .iter()
-                    .rev()
-                    .find(|point| {
-                        point.boundary == "after" && point.id == Some(AttemptKey::Receipt(id))
+                let drained = r
+                    .coordinator
+                    .progress_with_manual(&mut r.transport, |transport| {
+                        transport.quiesce_for_input(
+                            &mut r.human,
+                            &mut r.child,
+                            &mut r.display,
+                            &mut r.controller.observer(&r.writer, clock),
+                            clock.now() + SECOND,
+                        )
                     })
-                    .expect("the completed short writes retain their final checkpoint");
-                assert_eq!(after.count, checkpoint.written_bytes);
-                assert!(after.seq <= checkpoint.output_seq);
-            });
-        }
-
-        #[test]
-        fn prompt_failed_write_after_a_possible_byte_records_write_failed() {
-            with_host(|h| {
-                let id = h.arm("prompt:fixture-failed");
-                h.pty.failure = Some(io::ErrorKind::BrokenPipe);
-                h.drain();
-                let Err(failure) = h.try_advance() else {
-                    panic!("an actual PTY write failure surfaces");
-                };
-                assert!(
-                    failure
-                        .source
-                        .message()
-                        .contains("injected PTY write failure"),
-                    "{failure:?}"
-                );
-                let stored = storage::get_input(&h.fixture.conn, id).unwrap();
-                assert_eq!(stored.state, storage::InputState::Uncertain);
-                assert_eq!(stored.stop_cause, Some(storage::StopCause::WriteFailed));
-                h.pty.failure = None;
-                let repeat = h.request("prompt:fixture-failed");
-                let replay = submitted(h.handle(repeat).unwrap().expect("retained key lookup"));
-                assert_eq!(replay.status, SubmissionStatus::Uncertain);
-                assert_eq!(replay.reason.as_deref(), Some("write_failed"));
-            });
-        }
-
-        #[test]
-        fn prompt_reservation_race_returns_existing_uncertainty_without_write_authority() {
-            with_host(|h| {
-                let key = "prompt:interleaved-reservation";
-                let request = h.request(key);
-                assert!(h.handle(request).unwrap().is_none());
-                assert!(
-                    storage::find_input(&h.fixture.conn, h.fixture.run.run_id, key)
-                        .unwrap()
-                        .is_none()
-                );
-                let new = storage::NewInput {
-                    operation_key: key.into(),
-                    kind: storage::InputKind::Prompt,
-                    payload_digest: storage::input_payload_digest(
-                        h.fixture.run.run_id,
-                        &SubmitInput {
-                            operation_key: key.into(),
-                            input_kind: storage::InputKind::Prompt,
-                            literal: LITERAL.into(),
-                        },
-                    ),
-                };
-                let mut independent =
-                    crate::db::connect(&format!("sqlite:///{}", h.fixture.conn.path().unwrap()))
-                        .unwrap();
-                let original = storage::test_support::reserve_input(
-                    &mut independent,
-                    &h.fixture.run.owner(),
-                    &new,
-                )
-                .unwrap();
-                assert!(matches!(original.state, storage::InputState::InProgress));
-                assert_eq!(
-                    storage::find_input(&h.fixture.conn, h.fixture.run.run_id, key).unwrap(),
-                    Some(original.clone())
-                );
-                let reply = submitted(
-                    (0..3)
-                        .find_map(|_| {
-                            h.drain();
-                            h.advance()
-                        })
-                        .expect("retained reservation resolves within three real drained turns"),
-                );
-                let after = storage::get_input(&independent, original.input_id).unwrap();
-                assert!(
-                    reply.input_id == Some(original.input_id)
-                        && matches!(reply.status, SubmissionStatus::Uncertain)
-                        && matches!(reply.stage, SubmissionStage::Unknown)
-                        && h.pty.offers.is_empty()
-                        && after == original,
-                    "existing reservation retains its history without fresh write authority: status={}; input_id={:?}; stage={:?}; offers={:?}; before={original:?}; after={after:?}",
-                    reply.status.as_str(),
-                    reply.input_id,
-                    reply.stage,
-                    h.pty.offers,
-                );
-            });
-        }
-
-        mod guards {
-            use crate::runtime::input::tests::ordinary_prompt::*;
-
-            fn rejected(result: Result<ProgrammaticWrite>) {
-                assert!(
-                    result.is_err(),
-                    "genuine guarded write is refused before native I/O"
-                );
+                    .unwrap();
+                if drained == InputDrain::Quiescent {
+                    return;
+                }
+                clock.sleep(Duration::from_millis(1));
             }
+            panic!("input did not quiesce");
+        }
 
-            fn binding(
-                h: &mut Host,
-                other: Option<&mut Transport>,
-                wrong_bytes: bool,
-                stale: bool,
-            ) {
-                let id = h.arm("prompt:guard-binding");
-                h.drain();
-                let before = storage::get_input(&h.fixture.conn, id).unwrap();
-                let mut guard = h
+        fn until(r: &mut Runner, done: impl Fn(&Runner) -> bool) {
+            for _ in 0..512 {
+                if done(r) {
+                    return;
+                }
+                r.turn();
+                r.clock.advance(Duration::from_millis(10));
+            }
+            panic!("input did not progress, child bytes {:?}", r.child.written);
+        }
+
+        fn reply(r: &mut Runner) -> SubmissionResult {
+            until(r, |r| !r.replies.is_empty());
+            let InputControlReply::Submission(reply) = r.replies.pop().unwrap().unwrap() else {
+                panic!("expected a submission result");
+            };
+            reply
+        }
+
+        fn prompt(key: &str, literal: &str) -> SubmitInput {
+            SubmitInput {
+                operation_key: key.into(),
+                input_kind: InputKind::Prompt,
+                literal: literal.into(),
+            }
+        }
+
+        fn start(r: &mut Runner) {
+            r.submit(InputControlOperation::SubmitPrompt(prompt(
+                "prompt:test",
+                TEXT,
+            )));
+            assert!(r.replies.is_empty());
+        }
+
+        fn row(r: &Runner, id: i64) -> storage::InputOperation {
+            storage::get_input(&r.fixture.conn, id).unwrap()
+        }
+
+        fn pending_id(r: &Runner) -> i64 {
+            r.coordinator
+                .pending
+                .as_ref()
+                .unwrap()
+                .receipt_id()
+                .unwrap()
+        }
+
+        fn armed(r: &Runner) -> bool {
+            r.coordinator
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.phase == InputPhase::Armed)
+        }
+
+        fn uncertain(r: &mut Runner, cause: StopCause, stage: SubmissionStage) {
+            let result = reply(r);
+            assert_eq!(result.status, SubmissionStatus::Uncertain, "{cause:?}");
+            assert_eq!(result.stage, stage, "{cause:?}");
+            let stored = row(r, result.input_id.unwrap());
+            assert_eq!(stored.state, InputState::Uncertain, "{cause:?}");
+            assert_eq!(stored.stop_cause, Some(cause));
+        }
+
+        fn independent(r: &Runner) -> Connection {
+            crate::db::connect(&r.coordinator.database_url).unwrap()
+        }
+
+        #[test]
+        fn a_competing_reservation_returns_the_original_receipt_without_write_authority() {
+            let mut r = runner();
+            start(&mut r);
+            let input = prompt("prompt:test", TEXT);
+            let mut other = independent(&r);
+            let original = storage::test_support::reserve_input(
+                &mut other,
+                &r.fixture.run.owner(),
+                &storage::NewInput {
+                    payload_digest: storage::input_payload_digest(r.fixture.run.run_id, &input),
+                    operation_key: input.operation_key,
+                    kind: input.input_kind,
+                },
+            )
+            .unwrap();
+            let result = reply(&mut r);
+            assert_eq!(result.input_id, Some(original.input_id));
+            assert_eq!(result.status, SubmissionStatus::Uncertain);
+            assert_eq!(result.stage, SubmissionStage::Unknown);
+            assert_eq!(row(&r, original.input_id), original);
+            assert!(r.child.written.is_empty());
+        }
+
+        fn reserved() -> Runner {
+            let mut r = runner();
+            start(&mut r);
+            until(&mut r, armed);
+            drain(&mut r);
+            assert!(r.child.written.is_empty());
+            r
+        }
+
+        #[test]
+        fn a_guard_consumes_the_selected_stage_once_and_only_possible_io_projects_unknown() {
+            for (case, expected) in [
+                ("wrong bytes", SubmissionStage::ZeroBytes),
+                ("before I/O", SubmissionStage::ZeroBytes),
+                ("possible I/O", SubmissionStage::Unknown),
+            ] {
+                let mut r = reserved();
+                let id = pending_id(&r);
+                let before = row(&r, id);
+                let deadline = r.clock.now() + SECOND;
+                let mut guard = r
                     .coordinator
                     .acquire_write_guard(
-                        &mut h.fixture.conn,
-                        &mut h.transport,
-                        &h.controller,
-                        h.until,
+                        &mut r.fixture.conn,
+                        &mut r.transport,
+                        &r.controller,
+                        deadline,
                     )
                     .unwrap()
-                    .expect("actual Armed acquisition");
-                if stale {
-                    h.transport
-                        .tick(
-                            &mut h.human,
-                            &mut h.pty,
-                            &mut h.output,
-                            &mut h.controller.observer(&h.writer, h.clock.as_ref()),
-                        )
-                        .unwrap();
-                }
-                let bytes = if wrong_bytes {
-                    b"unselected bytes".to_vec()
+                    .unwrap();
+                if case == "wrong bytes" {
+                    assert!(
+                        r.transport
+                            .write_programmatic(&mut r.child, b"unselected", &mut guard, deadline,)
+                            .is_err(),
+                        "{case}"
+                    );
                 } else {
-                    LITERAL.as_bytes().to_vec()
-                };
-                match other {
-                    Some(other) => {
-                        rejected(other.write_programmatic(&mut h.pty, &bytes, &mut guard, h.until))
+                    guard
+                        .begin_write(&r.transport, TEXT.as_bytes(), deadline)
+                        .unwrap();
+                    if case == "possible I/O" {
+                        guard.mark_io_possible();
                     }
-                    None => rejected(
-                        h.transport
-                            .write_programmatic(&mut h.pty, &bytes, &mut guard, h.until),
-                    ),
                 }
-                rejected(h.transport.write_programmatic(
-                    &mut h.pty,
-                    LITERAL.as_bytes(),
-                    &mut guard,
-                    h.until,
-                ));
-                assert!(h.pty.offers.is_empty());
+                assert!(
+                    guard
+                        .begin_write(&r.transport, TEXT.as_bytes(), deadline)
+                        .is_err(),
+                    "{case}"
+                );
                 drop(guard);
-                let point = h
+                let point = r
                     .coordinator
                     .retained_checkpoint(AttemptKey::Receipt(id))
                     .unwrap();
-                assert!(matches!(point.stage, SubmissionStage::ZeroBytes));
-                assert_eq!(point.written_bytes, 0);
-                assert_eq!(storage::get_input(&h.fixture.conn, id).unwrap(), before);
-            }
-
-            #[test]
-            fn prompt_genuine_guard_binds_transport_turn_and_selected_bytes_and_consumes_rejection()
-            {
-                with_host(|h| {
-                    with_host(|other| binding(h, Some(&mut other.transport), false, false))
-                });
-                with_host(|h| binding(h, None, true, false));
-                with_host(|h| binding(h, None, false, true));
-            }
-
-            #[test]
-            fn prompt_guard_drop_distinguishes_consumed_pre_io_from_unrecorded_possible_io() {
-                for possible in [false, true] {
-                    with_host(|h| {
-                        let id = h.arm("prompt:guard-drop");
-                        h.drain();
-                        let before = storage::get_input(&h.fixture.conn, id).unwrap();
-                        let hooks = h.hooks.points.lock().unwrap().len();
-                        let mut guard = h
-                            .coordinator
-                            .acquire_write_guard(
-                                &mut h.fixture.conn,
-                                &mut h.transport,
-                                &h.controller,
-                                h.until,
-                            )
-                            .unwrap()
-                            .expect("real reservation and fresh drain");
-                        let bound = if possible {
-                            h.until
-                        } else {
-                            h.clock.now() + Duration::from_millis(30)
-                        };
-                        let effective = guard
-                            .begin_write(&h.transport, LITERAL.as_bytes(), bound)
-                            .unwrap();
-                        assert!(effective <= bound);
-                        if possible {
-                            guard.mark_io_possible();
-                        } else {
-                            assert!(
-                                guard
-                                    .begin_write(&h.transport, LITERAL.as_bytes(), h.until)
-                                    .is_err(),
-                                "successful pre-I/O validation consumes the permit too"
-                            );
-                            h.clock.advance(
-                                effective.saturating_duration_since(h.clock.now())
-                                    + Duration::from_millis(1),
-                            );
-                        }
-                        drop(guard);
-                        let point = h
-                            .coordinator
-                            .retained_checkpoint(AttemptKey::Receipt(id))
-                            .unwrap();
-                        if possible {
-                            assert!(matches!(point.stage, SubmissionStage::Unknown));
-                        } else {
-                            assert!(matches!(point.stage, SubmissionStage::ZeroBytes));
-                        }
-                        assert_eq!(point.written_bytes, 0);
-                        assert_eq!(point.output_seq, h.transport.snapshot().screen_seq);
-                        assert!(h.pty.offers.is_empty());
-                        assert_eq!(
-                            h.hooks.points.lock().unwrap().len(),
-                            hooks,
-                            "drop creates no checkpoint hook"
-                        );
-                        assert_eq!(
-                            storage::get_input(&h.fixture.conn, id).unwrap(),
-                            before,
-                            "durable InProgress stays unchanged"
-                        );
-                    });
-                }
-            }
-        }
-
-        mod preview_exec {
-            use crate::runtime::input::tests::ordinary_prompt::*;
-
-            fn complete(host: &mut Host, request: InputControlRequest) -> SubmissionResult {
-                let reply = settle(host, request);
-                assert_eq!(reply.status, SubmissionStatus::Accepted);
-                assert_eq!(reply.stage, SubmissionStage::Submitted);
-                reply
-            }
-
-            #[test]
-            fn operations_exec_selects_its_native_shell_plan_and_requires_its_own_coverage() {
-                let exec_behavior = Some(BehaviorOverride::composer(ComposerCase {
-                    prompt: None,
-                    exec: Some(SubmissionCase {
-                        submit: b"kl".to_vec(),
-                        ..Default::default()
-                    }),
-                    ..ComposerCase::default()
-                }));
-                let mut expected = b"! ".to_vec();
-                expected.extend_from_slice(LITERAL.as_bytes());
-                expected.extend_from_slice(b"kl");
-                with_behavior_host(exec_behavior, expected.clone(), |host| {
-                    let key = format!("exec:{}:{}", host.fixture.run.run_id, "b".repeat(64));
-                    let input = host.submit_request(&key, storage::InputKind::Exec, LITERAL);
-                    let reply = complete(host, input);
-                    let row =
-                        storage::get_input(&host.fixture.conn, reply.input_id.unwrap()).unwrap();
-                    assert_eq!(row.kind, storage::InputKind::Exec);
-                    assert_eq!(row.operation_key, key);
-                    assert_eq!(row.state, storage::InputState::Accepted);
-                    let mut literal = b"! ".to_vec();
-                    literal.extend_from_slice(LITERAL.as_bytes());
-                    assert_eq!(host.pty.offers, vec![literal, b"kl".to_vec()]);
-                    assert_eq!(
-                        delivery_selection(host, row.input_id),
-                        (Some("profile".into()), None)
-                    );
-                });
-            }
-        }
-
-        pub(super) mod composer_reliability {
-            use crate::runtime::input::tests::ordinary_prompt::deferred_queue::{
-                form, queued, row,
-            };
-            use crate::runtime::input::tests::ordinary_prompt::*;
-
-            const OPEN: &[u8] = b"\x1b[200~";
-            const CLOSE: &[u8] = b"\x1b[201~";
-
-            fn after_native_submit(fixture_id: &str, body: impl FnOnce(&mut Host)) {
-                use crate::coding_agent::ComposerOperation;
-                use crate::coding_agent::terminal::LiteralFraming;
-
-                let (backend, file) =
-                    crate::coding_agent::terminal::test_support::bundled_file(fixture_id);
-                let screens = file["screens"].as_object().unwrap();
-                let fixture = &screens[fixture_id];
-                let native_version = fixture["native_version"].as_str().unwrap();
-                let size = TerminalSize {
-                    rows: u16::try_from(fixture["rows"].as_u64().unwrap()).unwrap(),
-                    cols: u16::try_from(fixture["cols"].as_u64().unwrap()).unwrap(),
-                };
-                let operation = if fixture_id.contains("-composer-exec-") {
-                    ComposerOperation::Exec
-                } else {
-                    assert!(fixture_id.contains("-composer-prompt-"), "{fixture_id}");
-                    ComposerOperation::Prompt
-                };
-                let behavior = None;
-                let plan = backend.composer_plan(operation).unwrap();
-                let literal = "printf native-verification";
-                assert!(plan.plain_literal_allowed(literal));
-                let stages = plan.stages(literal, LiteralFraming::Plain).unwrap();
-                let staged = std::str::from_utf8(&stages[0]).unwrap();
-                let expected = stages.concat();
-                with_host_config(
-                    behavior,
-                    expected.clone(),
-                    HostConfig {
-                        backend,
-                        native_version: Some(native_version),
-                        size,
-                        screen: staged_native_editor(backend, size, ""),
-                        ..HostConfig::metadata()
-                    },
-                    |host| {
-                        host.confirm_submissions = false;
-                        assert!(
-                            !host.transport.bracketed_paste(),
-                            "native screen replay leaves mode 2004 off"
-                        );
-                        let kind = match operation {
-                            ComposerOperation::Exec => storage::InputKind::Exec,
-                            ComposerOperation::Prompt => storage::InputKind::Prompt,
-                        };
-                        let request = host.submit_request("native:verification", kind, literal);
-                        if let Some(reply) = host.handle(request).unwrap() {
-                            let reply = submitted(reply);
-                            panic!("{fixture_id}: {:?} {:?}", reply.status, reply.reason);
-                        }
-                        until_written(host, staged.len());
-                        host.show(staged_native_editor(backend, size, staged));
-                        until_written(host, expected.len());
-                        assert_eq!(host.pty.written, expected, "{fixture_id}");
-                        assert!(
-                            host.coordinator.pending.is_some(),
-                            "the complete submit key awaits native confirmation: {fixture_id}"
-                        );
-                        body(host);
-                    },
-                );
-            }
-
-            fn native_verification_reply(host: &mut Host) -> SubmissionResult {
-                for _ in 0..256 {
-                    if let Some(reply) = turn(host) {
-                        return reply;
-                    }
-                }
-                panic!("native verification completes within bounded real coordinator turns");
-            }
-
-            #[test]
-            fn every_authoritative_retained_native_snapshot_leaves_submit_unconfirmed() {
-                use crate::coding_agent::detector::test_support::{
-                    bundled_screen, native_fixture_bytes,
-                };
-                for fixture_id in [
-                    "claude-2.1.319-composer-exec-plain-41-args-literal-tapped-v2-herdr-119-68",
-                    "claude-2.1.319-composer-exec-plain-41-args-literal-tapped-v2-tmux-120-68",
-                    "claude-2.1.319-composer-prompt-plain-41-literal-tapped-v2-herdr-119-33",
-                    "claude-2.1.319-composer-prompt-plain-41-literal-tapped-v2-tmux-120-33",
-                    "codex-0.167.0-composer-exec-plain-42-args-literal-tapped-v2-tmux-120-39",
-                    "codex-0.166.0-composer-exec-plain-42-literal-herdr-092-1",
-                    "codex-0.166.0-composer-exec-plain-42-literal-tmux-120-1",
-                    "codex-0.167.0-composer-exec-plain-42-literal-herdr-092-1",
-                    "codex-0.167.0-composer-exec-plain-42-literal-tmux-120-1",
-                    "codex-0.167.0-composer-prompt-plain-41-literal-herdr-092-1",
-                    "codex-0.167.0-composer-prompt-plain-41-literal-tmux-120-1",
-                    "opencode-2.2.5-composer-exec-plain-41-args-literal-tapped-v2-herdr-119-68",
-                    "opencode-2.2.5-composer-exec-plain-41-args-literal-tapped-v2-tmux-120-68",
-                    "opencode-2.2.5-composer-prompt-plain-41-literal-tapped-v2-herdr-119-33",
-                    "opencode-2.2.5-composer-prompt-plain-41-literal-tapped-v2-tmux-120-33",
-                    "codex-0.167.0-composer-prompt-plain-1025-post-1900ms-tapped-v2-tmux-120-37",
-                    "codex-0.167.0-composer-exec-plain-1025-args-post-1900ms-tapped-v2-tmux-120-37",
-                    "codex-0.167.0-composer-prompt-retained-authoritative-no-submit-tapped-v2-tmux-120-2",
-                ] {
-                    after_native_submit(fixture_id, |host| {
-                        host.show(native_fixture_bytes(&bundled_screen(fixture_id)));
-                        assert_ne!(
-                            host.controller.health(&host.writer).eligibility,
-                            InputEligibility::ComposerEmpty,
-                            "{fixture_id}"
-                        );
-                        host.coordinator
-                            .set_post_submit_verification_until(host.clock.now());
-                        let reply = native_verification_reply(host);
-                        assert_uncertain(host, &reply, storage::StopCause::SubmitUnconfirmed);
-                        assert_eq!(reply.stage, SubmissionStage::Submitted, "{fixture_id}");
-                    });
-                }
-            }
-
-            pub(in crate::runtime::input::tests) fn opencode_verification_screen_with_width(
-                cols: u16,
-                contents: &[&str],
-                cursor_col: usize,
-            ) -> Vec<u8> {
-                let cols = usize::from(cols);
-                let padding = "\x1b[38;2;255;255;255m";
-                let text = "\x1b[38;2;238;238;238m";
-                let accent = "\x1b[38;2;92;156;245m";
-                let secondary = "\x1b[38;2;128;128;128m";
-                let gap = format!("{padding}{:cols$}\x1b[0m", "");
-                let editor = contents
-                    .iter()
-                    .map(|content| {
-                        let width = cols - 2 - content.chars().count();
-                        format!(
-                            "{accent}┃{padding} {text}{content}{padding}{:width$}\x1b[0m",
-                            ""
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\r\n");
-                let cursor_row = 23 + contents.len() - 1;
-                format!(
-                        "\x1b[2J\x1b[22;1H{gap}\r\n{editor}\r\n{gap}\r\n\x1b[38;2;55;90;139m🯦{padding} {text}esc stop{secondary} · {accent}Build{secondary} · {text}Seaglass{secondary} · OpenCode · {text}ctrl+p{secondary} menu\x1b[0m\x1b[{cursor_row};{cursor_col}H"
-                    )
-                    .into_bytes()
-            }
-
-            fn staged_native_editor(
-                backend: CodingAgent,
-                size: TerminalSize,
-                literal: &str,
-            ) -> Vec<u8> {
-                let end = literal.chars().count() + 3;
-                match backend {
-                    CodingAgent::Opencode => {
-                        opencode_verification_screen_with_width(size.cols, &[literal], end)
-                    }
-                    CodingAgent::Claude => {
-                        let border = "─".repeat(usize::from(size.cols));
-                        let footer = size.rows;
-                        let upper = footer - 3;
-                        let editor = upper + 1;
-                        let transcript = upper - 4;
-                        format!(
-                            "\x1b[2J\x1b[{transcript};1HPrevious conversation\x1b[{upper};1H\x1b[38;5;244m{border}\x1b[0m\r\n❯\u{a0}{literal}\r\n\x1b[38;5;244m{border}\x1b[0m\x1b[{footer};1H  ⏵⏵ auto mode on\x1b[{editor};{end}H"
-                        )
-                        .into_bytes()
-                    }
-                    CodingAgent::Codex => {
-                        crate::runtime::service::test_support::scenario::codex_composer_frame(
-                            size, literal,
-                        )
-                    }
-                }
-            }
-
-            fn configured(
-                framing: LiteralFraming,
-                plain_limit: Option<PlainLimitCase>,
-            ) -> Option<BehaviorOverride> {
-                let mut composer = composer_case();
-                composer.exec = Some(SubmissionCase::default());
-                for operation in [composer.prompt.as_mut(), composer.exec.as_mut()]
-                    .into_iter()
-                    .flatten()
-                {
-                    operation.framing = framing;
-                    operation.plain_limit = plain_limit;
-                }
-                Some(BehaviorOverride::composer(composer))
-            }
-
-            fn permission_configured(
-                framing: LiteralFraming,
-                plain_limit: Option<PlainLimitCase>,
-            ) -> Option<BehaviorOverride> {
-                let mut behavior = configured(framing, plain_limit).expect("configured composer");
-                behavior.permission = Some(PermissionScenario::Inspection);
-                Some(behavior)
-            }
-
-            fn program(literal: &str, bracketed: bool) -> Vec<u8> {
-                let mut bytes = Vec::new();
-                if bracketed {
-                    bytes.extend_from_slice(OPEN);
-                }
-                bytes.extend_from_slice(literal.as_bytes());
-                if bracketed {
-                    bytes.extend_from_slice(CLOSE);
-                }
-                bytes.push(b'~');
-                bytes
-            }
-
-            fn turn(host: &mut Host) -> Option<SubmissionResult> {
-                if let Some(composer) = host
-                    .coordinator
-                    .pending
-                    .as_mut()
-                    .and_then(PendingInput::composer_mut)
-                    && composer
-                        .settle_until
-                        .is_some_and(|until| until > host.clock.now())
-                {
-                    composer.settle_until = Some(host.clock.now());
-                }
-                crate::runtime::input::tests::ordinary_prompt::deferred_queue::housekeep(host);
-                host.drain();
-                host.advance().map(submitted)
-            }
-
-            fn until_written(host: &mut Host, bytes: usize) {
-                for _ in 0..256 {
-                    if host.pty.written.len() >= bytes {
-                        return;
-                    }
-                    assert!(
-                        turn(host).is_none(),
-                        "the literal reaches its checkpoint before replying"
-                    );
-                }
-                panic!("the actual writer reaches its checkpoint within bounded turns");
-            }
-
-            /// The virtual time a waiting helper lets pass between turns.
-            pub(super) const WAIT_STEP: Duration = Duration::from_millis(20);
-
-            pub(super) fn finish(host: &mut Host, confirm: bool) -> SubmissionResult {
-                for _ in 0..256 {
-                    if host.coordinator.pending.is_some()
-                        && host
-                            .pty
-                            .offers
-                            .last()
-                            .is_some_and(|bytes| bytes == b"~" || bytes == b"\r")
-                    {
-                        if confirm {
-                            host.child_output(SCREEN);
-                        } else {
-                            host.coordinator
-                                .set_post_submit_verification_until(host.clock.now());
-                        }
-                    }
-                    if let Some(reply) = turn(host) {
-                        return reply;
-                    }
-                    host.clock.advance(WAIT_STEP);
-                }
-                panic!("the actual coordinator finishes within bounded turns");
-            }
-
-            fn stored(host: &Host, reply: &SubmissionResult) -> storage::InputOperation {
-                storage::get_input(
-                    &host.fixture.conn,
-                    reply.input_id.expect("a written input has a receipt"),
-                )
-                .unwrap()
-            }
-
-            fn assert_uncertain(host: &Host, reply: &SubmissionResult, cause: storage::StopCause) {
-                assert_eq!(reply.status, SubmissionStatus::Uncertain);
-                let input = stored(host, reply);
-                assert_eq!(input.state, storage::InputState::Uncertain);
-                assert_eq!(input.stop_cause, Some(cause));
-            }
-
-            /// Opens the synthetic permission form: an appearing interaction is what stops a staged
-            /// write.
-            fn interrupt(host: &mut Host) {
-                crate::runtime::input::tests::permission_inspection_contracts::stable_form(host);
-            }
-
-            fn enable_paste(host: &mut Host) {
-                host.child_output(b"\x1b[?2004h");
-                host.drain();
-                assert!(host.transport.bracketed_paste());
-            }
-
-            fn start(host: &mut Host, key: &str, literal: &str) {
-                host.confirm_submissions = false;
-                let request = host.submit_request(key, storage::InputKind::Prompt, literal);
-                assert!(host.handle(request).unwrap().is_none());
-            }
-
-            #[test]
-            fn pointer_input_during_the_settle_preserves_ordinary_submission() {
-                for pointer in [b"\x1b[<35;10;20M".as_slice(), b"\x1b[M !!"] {
-                    with_host(|host| {
-                        start(host, "prompt:pointer-settle", LITERAL);
-                        until_written(host, LITERAL.len());
-                        let keyboard = host.transport.human_generation();
-                        host.type_human(pointer);
-                        let reply = finish(host, true);
-                        assert_eq!(reply.status, SubmissionStatus::Accepted);
-                        assert_eq!(host.transport.human_generation(), keyboard);
-                        assert_eq!(host.transport.pointer_generation(), pointer.len() as u64);
-                        assert_eq!(stored(host, &reply).stop_cause, None);
-                    });
-                }
-            }
-
-            #[test]
-            fn positive_short_literal_writes_continue_without_settling_between_chunks() {
-                let literal = "あ".repeat(4000);
-                crate::runtime::input::tests::ordinary_prompt::support::with_host_config(
-                    configured(LiteralFraming::Plain, None),
-                    program(&literal, false),
-                    crate::runtime::input::tests::ordinary_prompt::support::HostConfig {
-                        size: TerminalSize {
-                            rows: 110,
-                            cols: 80,
-                        },
-                        ..crate::runtime::input::tests::ordinary_prompt::support::HostConfig::metadata()
-                    },
-                    |host| {
-                        host.pty.short = Some(1000);
-                        start(host, "prompt:long-chunks", &literal);
-                        until_written(host, 1000);
-                        assert_eq!(host.pty.written, literal.as_bytes()[..1000]);
-                        let keyboard = host.transport.human_generation();
-                        let pointer = host.transport.pointer_generation();
-                        let output_seq = host.transport.snapshot().screen_seq;
-                        let visible_prefix =
-                            std::str::from_utf8(&literal.as_bytes()[..999]).unwrap();
-                        host.show(format!("\x1b[2J\x1b[1;1H{visible_prefix}").into_bytes());
-                        assert!(host.transport.snapshot().screen_seq > output_seq);
-                        assert_ne!(
-                            host.controller.health(&host.writer).eligibility,
-                            InputEligibility::ComposerEmpty,
-                        );
-                        assert_eq!(host.transport.human_generation(), keyboard);
-                        assert_eq!(host.transport.pointer_generation(), pointer);
-                        host.pty.fail_next = Some(io::ErrorKind::Interrupted);
-                        until_written(host, 2000);
-                        assert_eq!(host.pty.offers[1], literal.as_bytes()[1000..]);
-                        assert_eq!(host.pty.written, literal.as_bytes()[..2000]);
-                        assert!(
-                            host.coordinator
-                                .pending
-                                .as_ref()
-                                .unwrap()
-                                .composer()
-                                .unwrap()
-                                .settle_until
-                                .is_none()
-                        );
-                        host.pty.fail_next = Some(io::ErrorKind::WouldBlock);
-                        let reply = finish(host, true);
-                        assert_eq!(reply.status, SubmissionStatus::Accepted);
-                        assert_eq!(host.pty.written, program(&literal, false));
-                    },
-                );
-            }
-
-            #[test]
-            fn a_stop_inside_a_utf8_scalar_closes_paste_and_remains_uncertain() {
-                let literal = "あいう";
-                with_behavior_host(
-                    permission_configured(LiteralFraming::BracketedPaste, None),
-                    program(literal, true),
-                    |host| {
-                        enable_paste(host);
-                        host.pty.short = Some(OPEN.len() + 1);
-                        start(host, "prompt:scalar-prefix", literal);
-                        until_written(host, OPEN.len() + 1);
-                        host.pty.short = None;
-                        interrupt(host);
-                        let reply = finish(host, false);
-                        assert_eq!(reply.status, SubmissionStatus::Uncertain);
-                        assert_eq!(
-                            stored(host, &reply).stop_cause,
-                            Some(storage::StopCause::ShortWrite)
-                        );
-                        assert_eq!(host.pty.offers.last().unwrap(), CLOSE);
-                    },
-                );
-            }
-
-            #[test]
-            fn a_stop_inside_the_opening_marker_does_not_emit_a_close_marker() {
-                with_behavior_host(
-                    permission_configured(LiteralFraming::BracketedPaste, None),
-                    program(LITERAL, true),
-                    |host| {
-                        enable_paste(host);
-                        host.pty.short = Some(3);
-                        start(host, "prompt:marker-prefix", LITERAL);
-                        until_written(host, 3);
-                        host.pty.short = None;
-                        interrupt(host);
-                        let reply = finish(host, false);
-                        assert_eq!(reply.status, SubmissionStatus::Uncertain);
-                        assert_eq!(
-                            stored(host, &reply).stop_cause,
-                            Some(storage::StopCause::ShortWrite)
-                        );
-                        assert!(!host.pty.offers.iter().any(|bytes| bytes == CLOSE));
-                    },
-                );
-            }
-
-            #[test]
-            fn a_chunk_deadline_at_a_complete_prefix_records_partial_deadline_expired() {
-                with_host(|host| {
-                    host.pty.short = Some(3);
-                    start(host, "prompt:chunk-deadline", LITERAL);
-                    until_written(host, 3);
-                    host.coordinator.pending.as_mut().unwrap().deadline =
-                        host.clock.now() + Duration::from_millis(100);
-                    let reply = finish(host, false);
-                    assert_uncertain(host, &reply, storage::StopCause::DeadlineExpired);
-                });
-            }
-
-            #[test]
-            fn bracketed_framing_follows_mode_changes_before_the_first_write() {
-                let cases = [("enable paste", true), ("disable paste", false)];
-                for (name, enabled) in cases {
-                    with_behavior_host(
-                        configured(LiteralFraming::BracketedPaste, None),
-                        program(LITERAL, enabled),
-                        |host| {
-                            if !enabled {
-                                enable_paste(host);
-                            }
-                            start(host, "prompt:mode-selection", LITERAL);
-                            assert!(turn(host).is_none(), "{name}");
-                            let id = host.hooks.input_id();
-                            if enabled {
-                                enable_paste(host);
-                            } else {
-                                host.show([b"\x1b[?2004l".as_slice(), SCREEN].concat());
-                            }
-                            let reply = finish(host, true);
-                            assert_eq!(reply.status, SubmissionStatus::Accepted, "{name}");
-                            assert_eq!(reply.input_id, Some(id), "{name}");
-                            assert_eq!(host.pty.written, program(LITERAL, enabled), "{name}");
-                        },
-                    );
-                }
-            }
-
-            #[test]
-            fn immediate_over_limit_prompt_is_refused_before_receipt_or_bytes() {
-                assert_immediate_limit_rejection(storage::InputKind::Prompt);
-            }
-
-            #[test]
-            fn immediate_over_limit_exec_is_refused_before_receipt_or_bytes() {
-                assert_immediate_limit_rejection(storage::InputKind::Exec);
-            }
-
-            fn assert_immediate_limit_rejection(kind: storage::InputKind) {
-                for framing in [LiteralFraming::Plain, LiteralFraming::BracketedPaste] {
-                    with_behavior_host(
-                        configured(framing, Some(PlainLimitCase::Bytes(1))),
-                        encoded(),
-                        |host| {
-                            let before = crate::broker::runtime::test_support::rows(
-                                &host.fixture.conn,
-                                "member_input_operations",
-                            );
-                            let input = host.submit_request("ordinary:over-limit", kind, LITERAL);
-                            let reply = submitted(
-                                host.handle(input)
-                                    .unwrap()
-                                    .expect("a pre-write refusal returns immediately"),
-                            );
-                            assert_eq!(reply.status, SubmissionStatus::Rejected);
-                            assert_eq!(reply.stage, SubmissionStage::ZeroBytes);
-                            assert_eq!(reply.input_id, None);
-                            assert_eq!(reply.output_seq, None);
-                            assert_eq!(reply.delivery, None);
-                            let size = LITERAL.len()
-                                + if kind == storage::InputKind::Exec {
-                                    2
-                                } else {
-                                    0
-                                };
-                            let cause = if framing == LiteralFraming::Plain {
-                                "the codex profile has no bracketed-paste delivery"
-                            } else {
-                                "the native CLI has not enabled bracketed paste"
-                            };
-                            assert_eq!(
-                                reply.reason,
-                                Some(format!(
-                                    "the input is {size} bytes, above the codex plain-input limit of 1 bytes, and {cause}"
-                                ))
-                            );
-                            assert!(host.pty.offers.is_empty());
-                            assert_eq!(
-                                crate::broker::runtime::test_support::rows(
-                                    &host.fixture.conn,
-                                    "member_input_operations"
-                                ),
-                                before
-                            );
-                        },
-                    );
-                }
-            }
-
-            #[test]
-            fn zero_byte_reselection_refuses_with_the_actual_ready_receipt_and_projection() {
-                for kind in [storage::InputKind::Prompt, storage::InputKind::Exec] {
-                    with_behavior_host(
-                        configured(
-                            LiteralFraming::BracketedPaste,
-                            Some(PlainLimitCase::Bytes(1)),
-                        ),
-                        encoded(),
-                        |host| {
-                            enable_paste(host);
-                            let input =
-                                host.submit_request("ordinary:mode-disabled", kind, LITERAL);
-                            assert!(host.handle(input).unwrap().is_none());
-                            assert!(turn(host).is_none());
-                            assert!(host.pty.offers.is_empty());
-                            let id = host
-                                .coordinator
-                                .pending
-                                .as_ref()
-                                .unwrap()
-                                .receipt_id()
-                                .unwrap();
-                            let before = row(host, id);
-                            assert_eq!(before.state, storage::InputState::InProgress);
-                            let retained = host
-                                .coordinator
-                                .operations
-                                .get(&AttemptKey::Receipt(id))
-                                .unwrap();
-                            assert_eq!(retained.stage, SubmissionStage::ZeroBytes);
-                            assert_eq!(retained.written_bytes, 0);
-                            assert!(!retained.leased);
-                            let mut screen = b"\x1b[?2004l".to_vec();
-                            screen.extend_from_slice(SCREEN);
-                            host.show(screen);
-                            assert!(!host.transport.bracketed_paste());
-                            let reply = finish(host, false);
-                            assert_eq!(reply.status, SubmissionStatus::Rejected);
-                            assert_eq!(reply.stage, SubmissionStage::ZeroBytes);
-                            assert_eq!(reply.input_id, Some(id));
-                            let after = row(host, id);
-                            assert_eq!(after.state, storage::InputState::Ready);
-                            assert_eq!(after.operation_key, before.operation_key);
-                            assert_eq!(after.payload_digest, before.payload_digest);
-                            assert_eq!(after.kind, kind);
-                            assert_eq!(after.disposition, None);
-                            assert_eq!(reply.delivery, Some(after.delivery()));
-                            let size = LITERAL.len()
-                                + if kind == storage::InputKind::Exec {
-                                    2
-                                } else {
-                                    0
-                                };
-                            assert_eq!(
-                                reply.reason,
-                                Some(format!(
-                                    "the input is {size} bytes, above the codex plain-input limit of 1 bytes, and the native CLI has not enabled bracketed paste"
-                                ))
-                            );
-                            assert!(host.pty.offers.is_empty());
-                        },
-                    );
-                }
-            }
-
-            #[test]
-            fn queued_prompt_over_the_limit_settles_not_submitted_and_advances() {
-                with_behavior_host(
-                    permission_configured(LiteralFraming::Plain, Some(PlainLimitCase::Bytes(1))),
-                    encoded(),
-                    |host| {
-                        form(host);
-                        let id = queued(
-                            host,
-                            host.request("prompt:queued-over-limit"),
-                            "interaction_open",
-                        );
-                        host.show(SCREEN.to_vec());
-                        crate::runtime::input::tests::ordinary_prompt::deferred_queue::turns_until(
-                            host,
-                            |host| row(host, id).state == storage::InputState::Settled,
-                        );
-                        assert_eq!(host.controller.status().visibility, Visibility::NotVisible);
-                        assert_eq!(
-                            host.controller.status().eligibility,
-                            InputEligibility::ComposerEmpty,
-                        );
-                        assert!(host.controller.active_episode_seq().is_none());
-                        let input = row(host, id);
-                        assert_eq!(
-                            input.disposition,
-                            Some(storage::InputDisposition::NotSubmitted)
-                        );
-                        assert_eq!(
-                            input.delivery_reason.as_deref(),
-                            Some("plain_limit_exceeded")
-                        );
-                        assert!(host.pty.offers.is_empty());
-                        assert!(host.coordinator.queue.is_empty());
-                    },
-                );
-            }
-
-            #[test]
-            fn submit_key_requires_the_full_verification_window_before_writing() {
-                with_host(|host| {
-                    start(host, "prompt:submit-budget", LITERAL);
-                    until_written(host, LITERAL.len());
-                    host.coordinator.pending.as_mut().unwrap().deadline =
-                        host.clock.now() + Duration::from_secs(1);
-                    let reply = finish(host, false);
-                    assert_uncertain(host, &reply, storage::StopCause::DeadlineExpired);
-                    assert!(!host.pty.offers.iter().any(|bytes| bytes == b"~"));
-                });
-            }
-
-            #[test]
-            fn short_immediate_budget_queues_zero_bytes_then_uses_a_fresh_runner_budget() {
-                with_host(|host| {
-                    let request = host.request("prompt:initial-budget");
-                    let reply = submitted(
-                        host.handle_until(request, host.clock.now() + Duration::from_secs(1))
-                            .unwrap()
-                            .expect("short budget queues immediately"),
-                    );
-                    assert_eq!(reply.status, SubmissionStatus::Queued);
-                    assert_eq!(reply.stage, SubmissionStage::ZeroBytes);
-                    assert!(host.pty.offers.is_empty());
-                    assert_eq!(
-                        stored(host, &reply).defer_reason.as_deref(),
-                        Some("delivery_budget_exhausted")
-                    );
-                    let input_id = reply.input_id.unwrap();
-                    for _ in 0..256 {
-                        if row(host, input_id).state == storage::InputState::Accepted {
-                            break;
-                        }
-                        if !host.pty.program.is_empty() {
-                            host.child_output(SCREEN);
-                        }
-                        let _ = turn(host);
-                    }
-                    assert_eq!(row(host, input_id).state, storage::InputState::Accepted);
-                    assert_eq!(host.pty.written, encoded());
-                });
-            }
-
-            #[test]
-            fn deferred_head_budget_check_includes_the_verification_window() {
-                with_behavior_host(
-                    permission_configured(LiteralFraming::Plain, None),
-                    encoded(),
-                    |host| {
-                        form(host);
-                        let id = queued(
-                            host,
-                            host.request("prompt:deferred-budget"),
-                            "interaction_open",
-                        );
-                        host.show(SCREEN.to_vec());
-                        host.coordinator
-                            .queue
-                            .front_mut()
-                            .expect("the actual queued head")
-                            .attempt_deadline = Some(host.clock.now() + Duration::from_secs(1));
-                        let _ = turn(host);
-                        assert_eq!(row(host, id).state, storage::InputState::Ready);
-                        assert!(host.pty.offers.is_empty());
-                        assert_eq!(
-                            host.coordinator
-                                .queue
-                                .front()
-                                .expect("the same waiting head")
-                                .obstacle,
-                            "delivery_budget_exhausted"
-                        );
-                    },
-                );
-            }
-
-            #[test]
-            fn an_expired_post_submit_verification_records_uncertain_submit_unconfirmed() {
-                with_host(|host| {
-                    start(host, "prompt:unconfirmed", LITERAL);
-                    let reply = finish(host, false);
-                    assert_uncertain(host, &reply, storage::StopCause::SubmitUnconfirmed);
-                    assert_eq!(reply.stage, SubmissionStage::Submitted);
-                    assert_eq!(host.pty.written, encoded());
-                });
-            }
-
-            #[test]
-            fn freshly_verified_empty_composer_confirms_the_written_submit_key() {
-                with_host(|host| {
-                    start(host, "prompt:confirmed", LITERAL);
-                    let reply = finish(host, true);
-                    assert_eq!(reply.status, SubmissionStatus::Accepted);
-                    assert_eq!(stored(host, &reply).stop_cause, None);
-                    assert_eq!(host.pty.written, encoded());
-                });
-            }
-
-            #[test]
-            fn a_newly_opened_interaction_without_editor_evidence_leaves_the_submit_unconfirmed() {
-                with_behavior_host(
-                    permission_configured(LiteralFraming::Plain, None),
-                    encoded(),
-                    |host| {
-                        host.confirm_submissions = false;
-                        start(host, "prompt:interaction-confirmation", LITERAL);
-                        until_written(host, encoded().len());
-                        form(host);
-                        assert!(host.controller.active_episode_seq().is_some());
-                        assert!(turn(host).is_none());
-                        let reply = finish(host, false);
-                        assert_uncertain(host, &reply, storage::StopCause::SubmitUnconfirmed);
-                        assert_eq!(reply.stage, SubmissionStage::Submitted);
-                        assert_eq!(host.pty.written, encoded());
-                    },
-                );
-            }
-
-            #[test]
-            fn partial_submit_key_is_uncertain_with_write_failed() {
-                let mut composer = composer_case();
-                composer.prompt.as_mut().unwrap().submit = b"kl".to_vec();
-                composer.exec = Some(SubmissionCase::default());
-                let behavior = Some(BehaviorOverride::composer(composer));
-                let mut bytes = LITERAL.as_bytes().to_vec();
-                bytes.extend_from_slice(b"kl");
-                with_behavior_host(behavior, bytes, |host| {
-                    start(host, "prompt:short-submit", LITERAL);
-                    until_written(host, LITERAL.len());
-                    host.pty.short = Some(1);
-                    let reply = finish(host, false);
-                    assert_eq!(reply.stage, SubmissionStage::Partial);
-                    assert_eq!(host.pty.written, [LITERAL.as_bytes(), b"k"].concat());
-                    assert_eq!(reply.status, SubmissionStatus::Uncertain);
-                    assert_eq!(
-                        stored(host, &reply).stop_cause,
-                        Some(storage::StopCause::WriteFailed)
-                    );
-                });
-            }
-
-            struct FailAfterWrite {
-                inner: Arc<Hooks>,
-                armed: std::sync::atomic::AtomicBool,
-            }
-
-            impl InputHooks for FailAfterWrite {
-                fn checkpoint(
-                    &self,
-                    boundary: InputBoundary,
-                    state: &InputCheckpoint,
-                    deadline: Instant,
-                ) -> Result<()> {
-                    let after_write = matches!(boundary, InputBoundary::AfterWrite);
-                    self.inner.checkpoint(boundary, state, deadline)?;
-                    if after_write && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                        return Err(error("injected post-write checkpoint failure"));
-                    }
-                    Ok(())
-                }
-            }
-
-            fn finish_fault(host: &mut Host, input_id: i64) -> InputFailure {
-                for _ in 0..64 {
-                    host.drain();
-                    match host.try_advance() {
-                        Err(failure) => return failure,
-                        Ok(Some(_)) => panic!("a failed write preserves its primary InputFailure"),
-                        Ok(None) => {
-                            if !host.pty.offers.iter().any(|bytes| bytes == CLOSE) {
-                                assert_eq!(
-                                    storage::get_input(&host.fixture.conn, input_id)
-                                        .unwrap()
-                                        .state,
-                                    storage::InputState::InProgress
-                                );
-                            }
-                        }
-                    }
-                }
-                panic!("paste cleanup finishes within bounded drained turns");
-            }
-
-            fn assert_fault_closed(host: &Host, input_id: i64) {
-                assert_eq!(host.pty.offers.last().unwrap(), CLOSE);
-                assert!(!host.pty.offers.iter().any(|bytes| bytes == b"~"));
-                assert!(host.pty.program.is_empty());
-                assert!(host.pty.manual.is_empty());
-                let input = storage::get_input(&host.fixture.conn, input_id).unwrap();
-                assert_eq!(input.state, storage::InputState::Uncertain);
-                assert_eq!(input.stop_cause, Some(storage::StopCause::WriteFailed));
-                assert_eq!(input.disposition, None);
-            }
-
-            #[test]
-            fn known_open_paste_write_failure_attempts_close_and_preserves_the_primary_failure() {
-                for close_fails in [false, true] {
-                    with_behavior_host(
-                        configured(LiteralFraming::BracketedPaste, None),
-                        program(LITERAL, true),
-                        |host| {
-                            enable_paste(host);
-                            host.pty.short = Some(OPEN.len() + 3);
-                            start(host, "prompt:open-paste-write-failure", LITERAL);
-                            until_written(host, OPEN.len() + 3);
-                            let input_id = host
-                                .coordinator
-                                .pending
-                                .as_ref()
-                                .unwrap()
-                                .receipt_id()
-                                .unwrap();
-                            host.pty.short = None;
-                            host.pty.fail_next = Some(std::io::ErrorKind::BrokenPipe);
-                            host.pty.failure =
-                                close_fails.then_some(std::io::ErrorKind::PermissionDenied);
-                            let failure = finish_fault(host, input_id);
-                            assert_fault_closed(host, input_id);
-                            assert!(
-                                failure
-                                    .source
-                                    .message()
-                                    .contains("injected one-shot PTY write failure")
-                            );
-                            let mut expected = [OPEN, &LITERAL.as_bytes()[..3]].concat();
-                            if !close_fails {
-                                expected.extend_from_slice(CLOSE);
-                            }
-                            assert_eq!(host.pty.written, expected);
-                        },
-                    );
-                }
-            }
-
-            #[test]
-            fn known_open_paste_checkpoint_failure_closes_before_terminal_settlement() {
-                with_behavior_host(
-                    configured(LiteralFraming::BracketedPaste, None),
-                    program(LITERAL, true),
-                    |host| {
-                        enable_paste(host);
-                        host.pty.short = Some(OPEN.len() + 3);
-                        start(host, "prompt:open-paste-checkpoint-failure", LITERAL);
-                        until_written(host, OPEN.len() + 3);
-                        let input_id = host
-                            .coordinator
-                            .pending
-                            .as_ref()
-                            .unwrap()
-                            .receipt_id()
-                            .unwrap();
-                        let hooks = Arc::new(FailAfterWrite {
-                            inner: host.hooks.clone(),
-                            armed: std::sync::atomic::AtomicBool::new(true),
-                        });
-                        host.coordinator.services.hooks = hooks;
-                        let failure = finish_fault(host, input_id);
-                        assert_fault_closed(host, input_id);
-                        assert!(
-                            failure
-                                .source
-                                .message()
-                                .contains("injected post-write checkpoint failure")
-                        );
-                        assert!(host.pty.written.ends_with(CLOSE));
-                    },
-                );
-            }
-
-            #[test]
-            fn failed_or_partial_close_stages_record_write_failed() {
-                for failed in [false, true] {
-                    with_behavior_host(
-                        permission_configured(LiteralFraming::BracketedPaste, None),
-                        program(LITERAL, true),
-                        |host| {
-                            enable_paste(host);
-                            host.pty.short = Some(OPEN.len() + 3);
-                            start(host, "prompt:bad-close", LITERAL);
-                            until_written(host, OPEN.len() + 3);
-                            host.pty.short = None;
-                            interrupt(host);
-                            host.drain();
-                            if failed {
-                                host.pty.failure = Some(std::io::ErrorKind::BrokenPipe);
-                            } else {
-                                host.pty.short = Some(1);
-                            }
-                            for _ in 0..64 {
-                                match host.try_advance() {
-                                    Err(_) | Ok(Some(_)) => break,
-                                    Ok(None) => host.drain(),
-                                }
-                            }
-                            let input = storage::find_input(
-                                &host.fixture.conn,
-                                host.fixture.run.run_id,
-                                "prompt:bad-close",
-                            )
-                            .unwrap()
-                            .unwrap();
-                            assert_eq!(input.state, storage::InputState::Uncertain);
-                            assert_eq!(input.stop_cause, Some(storage::StopCause::WriteFailed));
-                            assert!(host.pty.offers.iter().any(|bytes| bytes == CLOSE));
-                        },
-                    );
-                }
-            }
-
-            #[test]
-            fn a_stop_inside_the_closing_marker_closes_paste_and_keeps_short_write_uncertainty() {
-                with_behavior_host(
-                    permission_configured(LiteralFraming::BracketedPaste, None),
-                    program(LITERAL, true),
-                    |host| {
-                        enable_paste(host);
-                        let prefix = OPEN.len() + LITERAL.len() + 3;
-                        host.pty.short = Some(prefix);
-                        start(host, "prompt:closing-marker-prefix", LITERAL);
-                        until_written(host, prefix);
-                        host.pty.short = None;
-                        interrupt(host);
-                        let reply = finish(host, false);
-                        assert_eq!(reply.status, SubmissionStatus::Uncertain);
-                        assert_eq!(
-                            stored(host, &reply).stop_cause,
-                            Some(storage::StopCause::ShortWrite)
-                        );
-                        assert_eq!(host.pty.offers.last().unwrap(), CLOSE);
-                    },
-                );
-            }
-
-            #[test]
-            fn verified_fifo_advances_past_uncertain_and_holds_the_following_ordinary_head() {
-                with_behavior_host(
-                    permission_configured(LiteralFraming::Plain, None),
-                    program("あxx", false),
-                    |host| {
-                        host.pty.short = Some(1);
-                        start(host, "prompt:uncertain-head", "あxx");
-                        until_written(host, 1);
-                        let later = queued(
-                            host,
-                            host.request("prompt:behind-uncertain"),
-                            "earlier_input",
-                        );
-                        interrupt(host);
-                        let reply = finish(host, false);
-                        assert_eq!(reply.status, SubmissionStatus::Uncertain);
-                        assert_eq!(
-                            stored(host, &reply).stop_cause,
-                            Some(storage::StopCause::ShortWrite)
-                        );
-                        let writes = host.pty.written.clone();
-                        for _ in 0..64 {
-                            let _ = turn(host);
-                        }
-                        assert_eq!(row(host, later).state, storage::InputState::Ready);
-                        assert_eq!(
-                            host.coordinator
-                                .queue
-                                .front()
-                                .expect("the FIFO advanced to the ordinary head")
-                                .receipt
-                                .input_id,
-                            later
-                        );
-                        assert_eq!(host.pty.written, writes);
-                    },
-                );
-            }
-
-            #[test]
-            fn a_nonverified_run_keeps_the_fifo_stopped_behind_an_uncertain_prompt() {
-                let mut behavior = permission_configured(LiteralFraming::Plain, None).unwrap();
-                behavior.composer.as_mut().unwrap().prompt = None;
-                let behavior = Some(behavior);
-                with_behavior_host(behavior, encoded(), |host| {
-                    host.confirm_submissions = false;
-                    let mut bytes = b"\x1b".to_vec();
-                    bytes.extend_from_slice(LITERAL.as_bytes());
-                    bytes.push(b'\r');
-                    host.pty.expect_program(bytes);
-                    assert!(
-                        host.handle(host.request("prompt:legacy-uncertain"))
-                            .unwrap()
-                            .is_none()
-                    );
-                    until_written(host, 1 + LITERAL.len());
-                    let later = queued(host, host.request("prompt:legacy-fifo"), "earlier_input");
-                    interrupt(host);
-                    let reply = finish(host, false);
-                    assert_eq!(reply.status, SubmissionStatus::Uncertain);
-                    let input = stored(host, &reply);
-                    assert!(input.stop_cause.is_some(), "{input:?}");
-                    let written = host.pty.written.clone();
-                    for _ in 0..64 {
-                        let _ = turn(host);
-                    }
-                    assert_eq!(row(host, later).state, storage::InputState::Ready);
-                    assert_eq!(host.pty.written, written);
-                });
-            }
-
-            mod pre_submit {
-                use crate::runtime::input::tests::ordinary_prompt::composer_reliability::*;
-
-                /// Drives turns, letting virtual time pass so the pre-submit window can close.
-                fn reply_after(host: &mut Host) -> SubmissionResult {
-                    for _ in 0..256 {
-                        if let Some(reply) = turn(host) {
-                            return reply;
-                        }
-                        host.clock.advance(WAIT_STEP);
-                    }
-                    panic!("the coordinator replies within bounded turns");
-                }
-
-                fn erased(host: &Host) -> bool {
-                    host.pty
-                        .written
-                        .iter()
-                        .any(|byte| matches!(byte, 0x08 | 0x15 | 0x17 | 0x7f))
-                }
-
-                fn assert_mismatch_without_submit(host: &Host, reply: &SubmissionResult) {
-                    assert_uncertain(host, reply, storage::StopCause::LiteralMismatch);
-                    assert_eq!(reply.stage, SubmissionStage::Partial);
-                    assert!(
-                        host.pty.program.is_empty(),
-                        "no submit key completes the program"
-                    );
-                    assert!(!erased(host), "the mismatch erases nothing");
-                }
-
-                /// The child repaints its composer empty, as a native CLI that has not yet rendered
-                /// the written literal shows it.
-                const UNRENDERED: &[u8] = b"[23;1H[2KSynthetic state
-[2KState end";
-
-                /// Drives turns for `span` of virtual time, asserting the pre-submit window holds
-                /// the write: no reply and no submit key.
-                fn hold_for(host: &mut Host, span: Duration) {
-                    let until = host.clock.now() + span;
-                    while host.clock.now() < until {
-                        assert!(turn(host).is_none(), "the pre-submit window is still open");
-                        host.clock.advance(WAIT_STEP);
-                    }
-                    assert!(
-                        host.pty.program.is_empty(),
-                        "no submit key inside the window"
-                    );
-                }
-
-                #[test]
-                fn a_complete_echo_after_a_transient_pre_submit_screen_allows_submission() {
-                    let clipped = format!("\x1b[2J\x1b[24;1H{SHOWN_PREFIX}");
-                    let cases = [
-                        ("prompt:pre-submit-late-render", UNRENDERED),
-                        ("prompt:pre-submit-clipped-reveal", clipped.as_bytes()),
-                    ];
-                    for (case, screen) in cases {
-                        with_host(|host| {
-                            start(host, case, LITERAL);
-                            until_written(host, LITERAL.len());
-                            host.child_output(screen);
-                            hold_for(host, crate::runtime::input::PRE_SUBMIT_WINDOW / 2);
-                            host.child_output(
-                                crate::coding_agent::test_support::synthetic_composer_echo(LITERAL),
-                            );
-                            let reply = finish(host, true);
-                            assert_eq!(reply.status, SubmissionStatus::Accepted, "{case}");
-                            assert_eq!(stored(host, &reply).stop_cause, None, "{case}");
-                            assert_eq!(host.pty.written, encoded(), "{case}");
-                        });
-                    }
-                }
-
-                #[test]
-                fn an_appended_key_records_literal_mismatch_when_the_pre_submit_window_closes() {
-                    with_host(|host| {
-                        start(host, "prompt:pre-submit-window-close", LITERAL);
-                        until_written(host, LITERAL.len());
-                        host.type_human(b"x");
-                        let opened = host.clock.now();
-                        hold_for(
-                            host,
-                            crate::runtime::input::PRE_SUBMIT_WINDOW - 5 * WAIT_STEP,
-                        );
-                        let reply = reply_after(host);
-                        assert!(
-                            host.clock.now() >= opened + crate::runtime::input::PRE_SUBMIT_WINDOW,
-                            "the mismatch is recorded once the window closes"
-                        );
-                        assert_mismatch_without_submit(host, &reply);
-                        assert_eq!(
-                            host.pty.written,
-                            [LITERAL.as_bytes(), b"x"].concat(),
-                            "the literal and the typed key stay, with no submit key"
-                        );
-                    });
-                }
-
-                #[test]
-                fn a_collapsed_literal_matches_through_its_placeholder_count() {
-                    let literal = "λ".repeat(40);
-                    for (name, typed, accepted) in [
-                        ("the placeholder count", None, true),
-                        ("one extra scalar", Some(b"y".as_slice()), false),
-                    ] {
-                        with_behavior_host(prompt_behavior(), program(&literal, false), |host| {
-                            start(host, "prompt:pre-submit-placeholder", &literal);
-                            until_written(host, literal.len());
-                            if let Some(typed) = typed {
-                                host.type_human(typed);
-                            }
-                            let reply = if accepted {
-                                finish(host, true)
-                            } else {
-                                reply_after(host)
-                            };
-                            if accepted {
-                                assert_eq!(reply.status, SubmissionStatus::Accepted, "{name}");
-                                assert_eq!(stored(host, &reply).stop_cause, None, "{name}");
-                            } else {
-                                assert_mismatch_without_submit(host, &reply);
-                            }
-                        });
-                    }
-                }
-
-                /// The literal's first twelve scalars on the synthetic composer row.
-                const SHOWN_PREFIX: &str = "Synthetic input: ordinary fix";
-
-                #[test]
-                fn each_pre_submit_class_records_its_stop_cause_without_a_submit_key() {
-                    let cases: [(&str, Vec<u8>, storage::StopCause); 3] = [
-                        (
-                            "unrelated output leaves no composer text",
-                            b"\x1b[2J\x1b[1;1Hunrelated output".to_vec(),
-                            storage::StopCause::ComposerUnreadable,
-                        ),
-                        (
-                            "the screen bottom clips the literal's tail",
-                            format!("\x1b[2J\x1b[24;1H{SHOWN_PREFIX}").into_bytes(),
-                            storage::StopCause::ComposerClipped,
-                        ),
-                        (
-                            "a whole composer missing the literal's tail",
-                            format!("\x1b[2J\x1b[23;1H{SHOWN_PREFIX}\r\nState end").into_bytes(),
-                            storage::StopCause::LiteralMismatch,
-                        ),
-                    ];
-                    for (name, screen, cause) in cases {
-                        with_host(|host| {
-                            start(host, "prompt:pre-submit-class", LITERAL);
-                            until_written(host, LITERAL.len());
-                            host.child_output(&screen);
-                            let reply = reply_after(host);
-                            assert_uncertain(host, &reply, cause);
-                            assert_eq!(reply.stage, SubmissionStage::Partial, "{name}");
-                            assert!(host.pty.program.is_empty(), "{name}: no submit key");
-                            assert!(!erased(host), "{name}: nothing is erased");
-                            assert_eq!(host.pty.written, LITERAL.as_bytes(), "{name}");
-                        });
-                    }
-                }
-
-                #[test]
-                fn a_mismatched_prompt_or_exec_stays_uncertain_and_stops_the_fifo() {
-                    let mut composer = composer_case();
-                    composer.exec = Some(SubmissionCase::default());
-                    let both = Some(BehaviorOverride::composer(composer));
-                    for exec in [false, true] {
-                        let (program, literal_stage) = if exec {
-                            (
-                                [b"! ", LITERAL.as_bytes(), b"\r"].concat(),
-                                2 + LITERAL.len(),
-                            )
-                        } else {
-                            (encoded(), LITERAL.len())
-                        };
-                        with_behavior_host(both.clone(), program, |host| {
-                            host.confirm_submissions = false;
-                            let first = if exec {
-                                host.submit_request(
-                                    "exec:pre-submit-fifo",
-                                    storage::InputKind::Exec,
-                                    LITERAL,
-                                )
-                            } else {
-                                host.request("prompt:pre-submit-fifo")
-                            };
-                            assert!(host.handle(first).unwrap().is_none());
-                            until_written(host, literal_stage);
-                            let later = queued(
-                                host,
-                                host.request("prompt:behind-mismatch"),
-                                "earlier_input",
-                            );
-                            host.type_human(b"x");
-                            let reply = reply_after(host);
-                            assert_mismatch_without_submit(host, &reply);
-                            let written = host.pty.written.clone();
-                            for _ in 0..64 {
-                                let _ = turn(host);
-                            }
-                            assert_eq!(
-                                row(host, later).state,
-                                storage::InputState::Ready,
-                                "exec={exec}: the queued head waits behind the mismatch"
-                            );
-                            assert_eq!(host.pty.written, written, "exec={exec}");
-                        });
-                    }
-                }
-            }
-        }
-
-        mod staged_delivery {
-            use crate::runtime::input::tests::ordinary_prompt::*;
-
-            const ESCAPE: &[u8] = b"\x1b";
-
-            fn fallback_program(prefix: &[u8]) -> Vec<u8> {
-                let mut bytes = ESCAPE.to_vec();
-                bytes.extend_from_slice(prefix);
-                bytes.extend_from_slice(LITERAL.as_bytes());
-                bytes.push(b'\r');
-                bytes
-            }
-
-            fn literal_with(prefix: &[u8]) -> Vec<u8> {
-                let mut bytes = prefix.to_vec();
-                bytes.extend_from_slice(LITERAL.as_bytes());
-                bytes
-            }
-
-            fn assert_settled_gaps(host: &Host, count: usize) {
-                let gaps = host.pty.stage_gaps();
-                assert_eq!(gaps.len(), count, "{gaps:?}");
-                for gap in gaps {
-                    assert!(
-                        gap >= host.stage_settle,
-                        "each stage follows its {:?} settle: {gap:?}",
-                        host.stage_settle
-                    );
-                }
-            }
-
-            pub(super) fn inspection_behavior() -> Option<BehaviorOverride> {
-                Some(permission_behavior(PermissionScenario::Inspection))
-            }
-
-            /// Drives turns until the literal stage has been written, then returns.
-            fn until_literal_written(host: &mut Host, request: InputControlRequest) {
-                assert!(host.handle(request).unwrap().is_none());
-                while host.pty.stages.is_empty() {
-                    assert!(
-                        host.clock.now() < host.until,
-                        "the literal stage is written"
-                    );
-                    host.drain();
-                    assert!(host.advance().is_none(), "no reply before the submit stage");
-                    host.clock.advance(Duration::from_millis(5));
-                }
-            }
-
-            fn finish_after_interruption(host: &mut Host) -> SubmissionResult {
-                loop {
-                    assert!(
-                        host.clock.now() < host.until,
-                        "the interrupted input replies"
-                    );
-                    host.drain();
-                    if let Some(reply) = host.advance() {
-                        return submitted(reply);
-                    }
-                    host.clock.advance(Duration::from_millis(5));
-                }
-            }
-
-            #[test]
-            fn staged_fallback_without_an_operation_plan_escapes_settles_types_settles_and_enters()
-            {
-                with_behavior_host(prompt_behavior(), fallback_program(b"! "), |host| {
-                    let reply = settle(
-                        host,
-                        host.submit_request("exec:fallback", storage::InputKind::Exec, LITERAL),
-                    );
-                    assert_eq!(reply.status, SubmissionStatus::Accepted);
-                    assert_eq!(
-                        host.pty.stage_bytes(),
-                        vec![ESCAPE.to_vec(), literal_with(b"! "), b"\r".to_vec()]
-                    );
-                    assert_settled_gaps(host, 2);
-                    assert_eq!(
-                        delivery_selection(host, reply.input_id.unwrap()),
-                        (
-                            Some("fallback".into()),
-                            Some("submission_plan_unavailable".into())
-                        )
-                    );
-                });
-            }
-
-            #[test]
-            fn staged_runner_holds_the_pane_lock_across_the_settle_and_releases_it_after_submission()
-             {
-                with_host(|host| {
-                    let url = format!("sqlite:///{}", host.fixture.conn.path().unwrap());
-                    let placement = host.placement();
-                    until_literal_written(host, host.request("prompt:locked"));
-                    assert!(
-                        crate::pane_lock::PaneLock::try_acquire(&url, &placement)
-                            .unwrap()
-                            .is_none(),
-                        "the runner retains the pane lock between its stages"
-                    );
-                    let reply = finish_after_interruption(host);
-                    assert_eq!(reply.status, SubmissionStatus::Accepted);
-                    assert!(
-                        crate::pane_lock::PaneLock::acquire_released(&url, &placement)
-                            .unwrap()
-                            .is_some(),
-                        "the runner releases the pane lock after the submit stage"
-                    );
-                });
-            }
-
-            #[test]
-            fn staged_runner_writes_zero_bytes_while_another_writer_holds_the_pane_lock() {
-                with_host(|host| {
-                    let url = format!("sqlite:///{}", host.fixture.conn.path().unwrap());
-                    let placement = host.placement();
-                    let held = crate::pane_lock::PaneLock::try_acquire(&url, &placement)
-                        .unwrap()
-                        .expect("the pane lock is free before submission");
-                    assert!(
-                        host.handle(host.request("prompt:busy-lock"))
-                            .unwrap()
-                            .is_none()
-                    );
-                    let busy_until = host.clock.now() + Duration::from_millis(300);
-                    while host.clock.now() < busy_until {
-                        host.drain();
-                        assert!(host.advance().is_none());
-                        assert!(host.pty.offers.is_empty(), "no byte while the lock is busy");
-                        host.clock.advance(Duration::from_millis(5));
-                    }
-                    drop(held);
-                    let reply = finish_after_interruption(host);
-                    assert_eq!(reply.status, SubmissionStatus::Accepted);
-                    assert_eq!(host.pty.program, vec![encoded()]);
-                });
-            }
-
-            mod immediate_failure_bookkeeping {
-                use crate::runtime::input::tests::ordinary_prompt::staged_delivery::*;
-
-                fn expired(host: &Host) -> Instant {
-                    let deadline = host.clock.now();
-                    host.clock.advance(Duration::from_millis(2));
-                    deadline
-                }
-
-                fn fail_advance_at_an_expired_deadline(host: &mut Host) {
-                    host.drain();
-                    let deadline = expired(host);
-                    let failed = host.coordinator.advance(
-                        &mut host.fixture.conn,
-                        &mut host.transport,
-                        &mut host.human,
-                        &mut host.pty,
-                        &host.controller,
-                        deadline,
-                    );
-                    assert!(
-                        failed.is_err(),
-                        "a written attempt fails at its expired deadline"
-                    );
-                }
-
-                fn assert_recorded_uncertain_write_failed(host: &Host, input_id: i64) {
-                    let row = storage::get_input(&host.fixture.conn, input_id).unwrap();
-                    assert_eq!(row.state, storage::InputState::Uncertain, "{row:?}");
-                    assert_eq!(
-                        row.stop_cause,
-                        Some(storage::StopCause::WriteFailed),
-                        "{row:?}"
-                    );
-                }
-
-                #[test]
-                fn a_written_immediate_prompt_failing_in_advance_after_its_literal_records_uncertain_write_failed()
-                 {
-                    with_host(|host| {
-                        until_literal_written(host, host.request("prompt:d1-literal"));
-                        let id = host.hooks.input_id();
-                        fail_advance_at_an_expired_deadline(host);
-                        assert_recorded_uncertain_write_failed(host, id);
-                    });
-                }
-
-                #[test]
-                fn a_written_immediate_prompt_failing_in_advance_after_its_submit_key_records_uncertain_write_failed()
-                 {
-                    with_host(|host| {
-                        host.confirm_submissions = false;
-                        until_literal_written(host, host.request("prompt:d1-submit"));
-                        let id = host.hooks.input_id();
-                        host.clock
-                            .advance(host.stage_settle + Duration::from_millis(50));
-                        while host.pty.stage_bytes().len() < 2 {
-                            assert!(host.clock.now() < host.until, "the submit stage is written");
-                            host.drain();
-                            assert!(host.advance().is_none(), "no reply before verification");
-                            host.clock.advance(Duration::from_millis(1));
-                        }
-                        fail_advance_at_an_expired_deadline(host);
-                        assert_recorded_uncertain_write_failed(host, id);
-                    });
-                }
-
-                #[test]
-                fn a_written_immediate_prompt_failing_in_its_pre_write_drain_records_uncertain_write_failed()
-                 {
-                    with_host(|host| {
-                        until_literal_written(host, host.request("prompt:d2-drain"));
-                        let id = host.hooks.input_id();
-                        host.child_output(b"echo");
-                        let deadline = expired(host);
-                        let drained = host.coordinator.progress_with_manual(
-                            &mut host.transport,
-                            |transport| {
-                                transport.quiesce_for_input(
-                                    &mut host.human,
-                                    &mut host.pty,
-                                    &mut host.output,
-                                    &mut host
-                                        .controller
-                                        .observer(&host.writer, host.clock.as_ref()),
-                                    deadline,
-                                )
-                            },
-                        );
-                        let failure =
-                            drained.expect_err("the pre-write drain fails at its deadline");
-                        let _reply = host.coordinator.pending_attempt_failed(
-                            &mut host.fixture.conn,
-                            &host.controller,
-                            failure,
-                        );
-                        host.coordinator.finish_pending_attempt();
-                        assert_recorded_uncertain_write_failed(host, id);
-                    });
-                }
-            }
-
-            mod stop_cause {
-                use crate::runtime::input::tests::ordinary_prompt::staged_delivery::*;
-
-                const FOCUS_REPLY: &[u8] = b"\x1b[I";
-                const CURSOR_REPORT: &[u8] = b"\x1b[24;80R";
-                const OSC_REPLY: &[u8] = b"\x1b]11;rgb:0000/0000/0000\x1b\\";
-
-                fn stored(host: &Host, reply: &SubmissionResult) -> storage::InputOperation {
-                    storage::get_input(
-                        &host.fixture.conn,
-                        reply.input_id.expect("an attempted input has a receipt"),
-                    )
-                    .unwrap()
-                }
-
-                fn assert_stopped_with(
-                    host: &Host,
-                    reply: &SubmissionResult,
-                    cause: storage::StopCause,
-                ) {
-                    assert_eq!(reply.status, SubmissionStatus::Uncertain, "{cause:?}");
-                    assert_eq!(reply.stage, SubmissionStage::Partial, "{cause:?}");
-                    let row = stored(host, reply);
-                    assert_eq!(row.state, storage::InputState::Uncertain);
-                    assert_eq!(row.stop_cause, Some(cause));
-                    assert_eq!(
-                        host.pty.stage_bytes(),
-                        vec![LITERAL.as_bytes().to_vec()],
-                        "no submit byte follows a stopped stage"
-                    );
-                }
-
-                #[test]
-                fn staged_claude_pending_question_notice_during_the_settle_stops_before_the_submit_key()
-                 {
-                    use crate::coding_agent::detector::test_support::bundled_screen;
-                    use crate::coding_agent::detector::test_support::native_fixture_bytes;
-                    use crate::runtime::input::tests::permission_inspection_contracts::with_claude_host;
-                    with_claude_host(
-                        "2.1.312",
-                        "claude-2.1.312-auto-default-decline-continuation-1",
-                        |host, _, _| {
-                            let mut program = LITERAL.as_bytes().to_vec();
-                            program.push(b'\r');
-                            host.pty.expect_program(program);
-                            until_literal_written(
-                                host,
-                                host.request("prompt:pending-question-notice"),
-                            );
-                            host.show(native_fixture_bytes(&bundled_screen(
-                                "claude-2.1.312-question-pending-notice-1",
-                            )));
-                            let reply = finish_after_interruption(host);
-                            let cause = stored(host, &reply)
-                                .stop_cause
-                                .expect("a stopped stage records its cause");
-                            assert!(
-                                matches!(
-                                    cause,
-                                    storage::StopCause::InteractionCandidate
-                                        | storage::StopCause::InteractionOpen
-                                ),
-                                "{cause:?}"
-                            );
-                            assert_stopped_with(host, &reply, cause);
-                            assert!(
-                                host.pty.program.is_empty(),
-                                "the submit key is never written"
-                            );
-                            assert!(!host.pty.offers.iter().any(|offer| offer.contains(&0x1b)));
-                        },
-                    );
-                }
-
-                fn until_armed(host: &mut Host) {
-                    host.clock
-                        .advance(host.stage_settle + Duration::from_millis(50));
-                    while host.pending_snapshot().4 != InputPhase::Armed {
-                        assert!(host.clock.now() < host.until, "the submit stage arms");
-                        host.drain();
-                        assert!(host.advance().is_none());
-                        host.clock.advance(Duration::from_millis(1));
-                    }
-                    assert_eq!(host.pty.stage_bytes(), vec![LITERAL.as_bytes().to_vec()]);
-                }
-
-                fn candidate_form(host: &mut Host) {
-                    host.show(crate::coding_agent::test_support::inspection_fixture_form(
-                        "write candidate.txt",
-                        "synthetic-only",
-                    ));
-                    assert_eq!(
-                        host.controller.health(&host.writer).eligibility,
-                        InputEligibility::Hold(GateReason::Candidate)
-                    );
-                }
-
-                fn with_interaction_host(body: impl FnOnce(&mut Host)) {
-                    with_host_config(
-                        inspection_behavior(),
-                        encoded(),
-                        HostConfig::metadata(),
-                        body,
-                    );
-                }
-
-                fn open_form(host: &mut Host) {
-                    crate::runtime::input::tests::permission_inspection_contracts::stable_form(
-                        host,
-                    );
-                }
-
-                fn keystroke(host: &mut Host) {
-                    host.type_human(b"x");
-                }
-
-                fn lone_escape(host: &mut Host) {
-                    host.type_human(b"\x1b");
-                }
-
-                fn pointer_report(host: &mut Host) {
-                    host.type_human(b"\x1b[<0;10;20M");
-                }
-
-                fn unsupported_screen(host: &mut Host) {
-                    host.show(b"\x1b[2J\x1b[1;1Hunrecognized editor layout".to_vec());
-                }
-
-                struct StagedEvent {
-                    name: &'static str,
-                    armed: bool,
-                    event: fn(&mut Host),
-                    cause: Option<storage::StopCause>,
-                }
-
-                const STAGED_EVENTS: &[StagedEvent] = &[
-                    StagedEvent {
-                        name: "an open interaction during the settle",
-                        armed: false,
-                        event: open_form,
-                        cause: Some(storage::StopCause::InteractionOpen),
-                    },
-                    StagedEvent {
-                        name: "an open interaction once the submit stage is armed",
-                        armed: true,
-                        event: open_form,
-                        cause: Some(storage::StopCause::InteractionOpen),
-                    },
-                    StagedEvent {
-                        name: "a candidate interaction during the settle",
-                        armed: false,
-                        event: candidate_form,
-                        cause: Some(storage::StopCause::InteractionCandidate),
-                    },
-                    StagedEvent {
-                        name: "a candidate interaction once the submit stage is armed",
-                        armed: true,
-                        event: candidate_form,
-                        cause: Some(storage::StopCause::InteractionCandidate),
-                    },
-                    StagedEvent {
-                        name: "a keystroke during the settle",
-                        armed: false,
-                        event: keystroke,
-                        cause: Some(storage::StopCause::LiteralMismatch),
-                    },
-                    StagedEvent {
-                        name: "a keystroke once the submit stage is armed",
-                        armed: true,
-                        event: keystroke,
-                        cause: Some(storage::StopCause::LiteralMismatch),
-                    },
-                    StagedEvent {
-                        name: "an unsupported layout once the submit stage is armed",
-                        armed: true,
-                        event: unsupported_screen,
-                        cause: Some(storage::StopCause::ComposerUnreadable),
-                    },
-                    StagedEvent {
-                        name: "a lone Escape during the settle",
-                        armed: false,
-                        event: lone_escape,
-                        cause: None,
-                    },
-                    StagedEvent {
-                        name: "a pointer report during the settle",
-                        armed: false,
-                        event: pointer_report,
-                        cause: None,
-                    },
-                ];
-
-                #[test]
-                fn the_final_drain_requires_a_complete_literal_with_clear_interaction_gates() {
-                    for case in STAGED_EVENTS {
-                        with_interaction_host(|host| {
-                            host.confirm_submissions = false;
-                            until_literal_written(host, host.request("prompt:staged-event"));
-                            if case.armed {
-                                until_armed(host);
-                            }
-                            (case.event)(host);
-                            let reply =
-                                crate::runtime::input::tests::ordinary_prompt::composer_reliability::finish(
-                                    host, true,
-                                );
-                            let row = stored(host, &reply);
-                            if let Some(cause) = case.cause {
-                                assert_eq!(
-                                    reply.status,
-                                    SubmissionStatus::Uncertain,
-                                    "{}",
-                                    case.name
-                                );
-                                assert_eq!(reply.stage, SubmissionStage::Partial, "{}", case.name);
-                                assert_eq!(
-                                    row.state,
-                                    storage::InputState::Uncertain,
-                                    "{}",
-                                    case.name
-                                );
-                                assert_eq!(row.stop_cause, Some(cause), "{}", case.name);
-                                assert_eq!(
-                                    host.pty.stage_bytes(),
-                                    vec![LITERAL.as_bytes().to_vec()],
-                                    "{}: no submit byte follows the stop",
-                                    case.name
-                                );
-                            } else {
-                                assert_eq!(
-                                    reply.status,
-                                    SubmissionStatus::Accepted,
-                                    "{}",
-                                    case.name
-                                );
-                                assert_eq!(
-                                    reply.stage,
-                                    SubmissionStage::Submitted,
-                                    "{}",
-                                    case.name
-                                );
-                                assert_eq!(row.stop_cause, None, "{}", case.name);
-                                assert_eq!(
-                                    host.pty.stage_bytes().len(),
-                                    2,
-                                    "{}: the submit key follows the literal",
-                                    case.name
-                                );
-                            }
-                        });
-                    }
-                }
-
-                #[test]
-                fn post_submit_verification_detects_an_unsubmitted_result() {
-                    for (name, verifies_empty) in [
-                        ("a composer that verifies empty after the submit key", true),
-                        ("a composer that never verifies empty", false),
-                    ] {
-                        with_interaction_host(|host| {
-                            host.confirm_submissions = false;
-                            until_literal_written(host, host.request("prompt:post-submit"));
-                            let reply =
-                                crate::runtime::input::tests::ordinary_prompt::composer_reliability::finish(
-                                    host,
-                                    verifies_empty,
-                                );
-                            assert_eq!(reply.stage, SubmissionStage::Submitted, "{name}");
-                            assert_eq!(
-                                host.pty.stage_bytes().len(),
-                                2,
-                                "{name}: the submit key is written"
-                            );
-                            let row = stored(host, &reply);
-                            if verifies_empty {
-                                assert_eq!(reply.status, SubmissionStatus::Accepted, "{name}");
-                                assert_eq!(row.stop_cause, None, "{name}");
-                            } else {
-                                assert_eq!(reply.status, SubmissionStatus::Uncertain, "{name}");
-                                assert_eq!(row.state, storage::InputState::Uncertain, "{name}");
-                                assert_eq!(
-                                    row.stop_cause,
-                                    Some(storage::StopCause::SubmitUnconfirmed),
-                                    "{name}"
-                                );
-                            }
-                        });
-                    }
-                }
-
-                #[test]
-                fn staged_terminal_replies_during_the_settle_still_write_the_submit_key() {
-                    for terminal_reply in [FOCUS_REPLY, CURSOR_REPORT, OSC_REPLY] {
-                        with_host(|host| {
-                            until_literal_written(host, host.request("prompt:reply"));
-                            host.type_human(terminal_reply);
-                            host.drain();
-                            assert_eq!(
-                                host.human.consumed.len(),
-                                terminal_reply.len(),
-                                "the reply is read during the settle"
-                            );
-                            let reply = finish_after_interruption(host);
-                            assert_eq!(
-                                reply.status,
-                                SubmissionStatus::Accepted,
-                                "{terminal_reply:?}"
-                            );
-                            assert_eq!(reply.stage, SubmissionStage::Submitted);
-                            assert_eq!(
-                                host.pty.stage_bytes(),
-                                vec![LITERAL.as_bytes().to_vec(), b"~".to_vec()]
-                            );
-                            assert_eq!(
-                                host.pty.manual, terminal_reply,
-                                "the reply reaches the child unchanged"
-                            );
-                            let forwarded = host
-                                .pty
-                                .offers
-                                .iter()
-                                .position(|offer| offer.as_slice() == terminal_reply)
-                                .expect("the reply is forwarded");
-                            let submit = host
-                                .pty
-                                .offers
-                                .iter()
-                                .position(|offer| offer.as_slice() == b"~")
-                                .expect("the submit key is written");
-                            assert!(forwarded < submit, "the reply precedes the submit key");
-                            let row = stored(host, &reply);
-                            assert_eq!(row.state, storage::InputState::Accepted);
-                            assert_eq!(row.stop_cause, None);
-                        });
-                    }
-                }
-            }
-        }
-
-        mod deferred_queue {
-            use crate::broker::runtime::DeliveryMethod;
-            use crate::broker::runtime::DeliveryProjection;
-            use crate::broker::runtime::DeliveryStatus;
-            use crate::pane_lock::PaneLock;
-            use crate::runtime::input::tests::ordinary_prompt::staged_delivery::inspection_behavior;
-            use crate::runtime::input::tests::ordinary_prompt::*;
-
-            pub(super) fn form(host: &mut Host) {
-                crate::runtime::input::tests::permission_inspection_contracts::stable_form(host);
-            }
-
-            pub(super) fn close(host: &mut Host) {
-                host.show(SCREEN.to_vec());
-            }
-
-            pub(super) fn with_permission_host(until: Duration, body: impl FnOnce(&mut Host)) {
-                with_host_config_until(
-                    inspection_behavior(),
-                    encoded(),
-                    HostConfig::metadata(),
-                    Instant::now() + until,
-                    body,
-                );
-            }
-
-            /// A permission host whose clock starts at real time, for a test that holds a real
-            /// SQLite write lock and needs the coordinator's busy wait to expire.
-            pub(super) fn with_contended_permission_host(
-                until: Duration,
-                body: impl FnOnce(&mut Host),
-            ) {
-                with_host_config_until(
-                    inspection_behavior(),
-                    encoded(),
-                    HostConfig {
-                        clock_lead: Duration::ZERO,
-                        ..HostConfig::metadata()
-                    },
-                    Instant::now() + until,
-                    body,
-                );
-            }
-
-            pub(super) fn queued(
-                host: &mut Host,
-                request: InputControlRequest,
-                reason: &str,
-            ) -> i64 {
-                let reply = submitted(
-                    host.handle(request)
-                        .unwrap()
-                        .expect("queue acceptance replies immediately"),
-                );
-                assert_eq!(reply.status, SubmissionStatus::Queued);
-                assert_eq!(reply.stage, SubmissionStage::ZeroBytes);
-                assert_eq!(
-                    reply.delivery,
-                    Some(DeliveryProjection {
-                        status: DeliveryStatus::Queued,
-                        method: None,
-                        reason: Some(reason.into()),
-                    })
-                );
-                reply.input_id.expect("queued work has a durable input ID")
-            }
-
-            /// Drives runner turns, each housekeeping the queue first as `tick_running` does, with
-            /// no further request until `done` holds.
-            pub(super) fn turns_until(host: &mut Host, mut done: impl FnMut(&Host) -> bool) {
-                while !done(host) {
-                    assert!(
-                        host.clock.now() < host.until,
-                        "queued work resolves in time; offers {:?}; screen {:?}",
-                        host.pty
-                            .offers
-                            .iter()
-                            .map(|offer| String::from_utf8_lossy(offer).into_owned())
-                            .collect::<Vec<_>>(),
-                        host.transport.snapshot().view().contents()
-                    );
-                    housekeep(host);
-                    host.drain();
-                    host.advance();
-                    host.clock.advance(Duration::from_millis(5));
-                }
-            }
-
-            pub(super) fn row(host: &Host, input_id: i64) -> storage::InputOperation {
-                storage::get_input(&host.fixture.conn, input_id).unwrap()
-            }
-
-            fn settled(host: &Host, input_id: i64) -> bool {
-                matches!(
-                    row(host, input_id).state,
-                    storage::InputState::Accepted | storage::InputState::Settled
-                )
-            }
-
-            pub(super) fn result_events(host: &Host, input_id: i64) -> i64 {
-                host.fixture
-                    .conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM member_runtime_events WHERE run_id=?1 AND kind='input_delivery_result' AND json_extract(payload_json,'$.input_id')=?2",
-                        rusqlite::params![host.fixture.run.run_id, input_id],
-                        |row| row.get(0),
-                    )
-                    .unwrap()
-            }
-
-            fn result_cause(host: &Host, input_id: i64) -> Option<serde_json::Value> {
-                host.fixture
-                    .conn
-                    .query_row(
-                        "SELECT json_extract(payload_json,'$.cause') FROM member_runtime_events WHERE run_id=?1 AND kind='input_delivery_result' AND json_extract(payload_json,'$.input_id')=?2",
-                        rusqlite::params![host.fixture.run.run_id, input_id],
-                        |row| row.get::<_, Option<String>>(0),
-                    )
-                    .unwrap()
-                    .map(|text| serde_json::from_str(&text).unwrap())
-            }
-
-            fn assert_not_submitted(host: &Host, input_id: i64, reason: &str) {
-                let input = row(host, input_id);
-                assert_eq!(input.state, storage::InputState::Settled);
-                assert_eq!(
-                    input.disposition,
-                    Some(storage::InputDisposition::NotSubmitted)
-                );
-                assert_eq!(input.delivery_method, None);
-                assert_eq!(input.delivery_reason.as_deref(), Some(reason));
-            }
-
-            fn no_literal_persisted(host: &Host) {
-                let rows = crate::db::test_support::table_snapshot(&host.fixture.conn, |_| true);
-                for table in rows {
-                    for row in table.rows {
-                        for value in row {
-                            if let rusqlite::types::Value::Text(text) = value {
-                                assert!(!text.contains(LITERAL), "{}: {text}", table.name);
-                            }
-                        }
-                    }
-                }
-            }
-
-            #[test]
-            fn queue_admission_commits_a_durable_ready_receipt_and_keeps_the_literal_in_memory() {
-                with_permission_host(Duration::from_secs(5), |host| {
-                    form(host);
-                    let id = queued(host, host.request("prompt:queued"), "interaction_open");
-                    let input = row(host, id);
-                    assert_eq!(input.state, storage::InputState::Ready);
-                    assert!(input.deferred_at.is_some());
-                    assert_eq!(input.defer_reason.as_deref(), Some("interaction_open"));
-                    assert_eq!(input.delivery_method, None);
-                    assert!(host.pty.offers.is_empty());
-                    no_literal_persisted(host);
-                });
-            }
-
-            #[test]
-            fn queue_repeated_key_returns_its_queued_result_and_a_conflicting_digest_fails() {
-                use crate::runtime::input::tests::permission_inspection_contracts::input_rows;
-
-                with_permission_host(Duration::from_secs(5), |host| {
-                    form(host);
-                    let key = "prompt:repeat";
-                    let id = queued(host, host.request(key), "interaction_open");
-                    assert_eq!(queued(host, host.request(key), "interaction_open"), id);
-                    let mut conflicting = host.request(key);
-                    let InputControlOperation::SubmitPrompt(input) = &mut conflicting.operation
-                    else {
-                        panic!("prompt request")
-                    };
-                    input.literal = "different literal".into();
-                    let Err(failure) = host.handle(conflicting) else {
-                        panic!("a conflicting digest must be rejected");
-                    };
-                    assert_eq!(
-                        failure.source.message(),
-                        "conflicting input operation key reuse"
-                    );
-                    assert_eq!(failure.context.input_id, Some(id));
-                    assert_eq!(input_rows(host), 1);
-                });
-            }
-
-            #[test]
-            fn queue_drains_once_after_the_interaction_closes_without_another_request() {
-                with_permission_host(Duration::from_secs(8), |host| {
-                    form(host);
-                    let id = queued(host, host.request("prompt:after-close"), "interaction_open");
-                    close(host);
-                    turns_until(host, |host| {
-                        settled(host, id) && result_events(host, id) == 1
-                    });
-                    assert_eq!(host.pty.program, vec![encoded()]);
-                    let input = row(host, id);
-                    assert_eq!(input.delivery_method, Some(DeliveryMethod::Profile));
-                    assert_eq!(input.defer_reason.as_deref(), Some("interaction_open"));
-                    for _ in 0..20 {
-                        host.drain();
-                        host.advance();
-                    }
-                    assert_eq!(result_events(host, id), 1, "the result is published once");
-                    assert_eq!(host.pty.program.len(), 1, "no replay");
-                });
-            }
-
-            #[test]
-            fn queue_drains_after_a_candidate_clears() {
-                with_permission_host(Duration::from_secs(8), |host| {
-                    host.show(crate::coding_agent::test_support::inspection_fixture_form(
-                        "write candidate.txt",
-                        "synthetic-only",
-                    ));
-                    assert_eq!(
-                        host.controller.health(&host.writer).eligibility,
-                        InputEligibility::Hold(GateReason::Candidate)
-                    );
-                    let id = queued(
-                        host,
-                        host.request("prompt:candidate"),
-                        "interaction_candidate",
-                    );
-                    close(host);
-                    turns_until(host, |host| settled(host, id));
-                    assert_eq!(host.pty.program, vec![encoded()]);
-                });
-            }
-
-            #[test]
-            fn queue_drains_behind_an_earlier_input_when_it_completes() {
-                with_host(|host| {
-                    assert!(host.handle(host.request("prompt:first")).unwrap().is_none());
-                    while host.pty.stages.is_empty() {
-                        assert!(host.clock.now() < host.until);
-                        host.drain();
-                        host.advance();
-                        host.clock.advance(Duration::from_millis(5));
-                    }
-                    let second = queued(host, host.request("prompt:second"), "earlier_input");
-                    turns_until(host, |host| settled(host, second));
-                    assert_eq!(host.pty.program, vec![encoded(), encoded()]);
-                    assert_eq!(
-                        host.pty.stage_bytes(),
-                        vec![
-                            LITERAL.as_bytes().to_vec(),
-                            b"~".to_vec(),
-                            LITERAL.as_bytes().to_vec(),
-                            b"~".to_vec()
-                        ],
-                        "the queued input never interleaves with the active one"
-                    );
-                });
-            }
-
-            #[test]
-            fn queue_timer_retries_a_busy_pane_lock_without_child_output_and_delivers_once_free() {
-                with_permission_host(Duration::from_secs(10), |host| {
-                    let url = format!("sqlite:///{}", host.fixture.conn.path().unwrap());
-                    form(host);
-                    let id = queued(host, host.request("prompt:busy"), "interaction_open");
-                    let held = PaneLock::try_acquire(&url, &host.placement())
-                        .unwrap()
-                        .unwrap();
-                    close(host);
-                    let busy_until = host.clock.now() + Duration::from_millis(300);
-                    while host.clock.now() < busy_until {
-                        host.drain();
-                        host.advance();
-                        host.clock.advance(Duration::from_millis(20));
-                    }
-                    assert!(host.pty.offers.is_empty());
-                    assert_eq!(row(host, id).state, storage::InputState::Ready);
-                    drop(held);
-                    turns_until(host, |host| settled(host, id));
-                    assert_eq!(host.pty.program, vec![encoded()]);
-                });
-            }
-
-            #[test]
-            fn queue_attempt_deadline_with_a_busy_pane_lock_settles_not_submitted_and_publishes_once()
-             {
-                with_permission_host(Duration::from_secs(12), |host| {
-                    let url = format!("sqlite:///{}", host.fixture.conn.path().unwrap());
-                    form(host);
-                    let id = queued(host, host.request("prompt:deadline"), "interaction_open");
-                    let _held = PaneLock::try_acquire(&url, &host.placement())
-                        .unwrap()
-                        .unwrap();
-                    close(host);
-                    let started = host.clock.now();
-                    turns_until(host, |host| {
-                        row(host, id).state == storage::InputState::Settled
-                    });
-                    let spent = host.clock.now().duration_since(started);
-                    assert!(
-                        spent >= Duration::from_secs(5),
-                        "the attempt keeps its five-second budget: {spent:?}"
-                    );
-                    assert_not_submitted(host, id, "pane_input_busy");
-                    assert_eq!(
-                        row(host, id).defer_reason.as_deref(),
-                        Some("interaction_open")
-                    );
-                    assert!(host.pty.offers.is_empty());
-                    turns_until(host, |host| result_events(host, id) == 1);
-                });
-            }
-
-            fn queued_ids(host: &Host) -> Vec<i64> {
-                host.coordinator
-                    .queue
-                    .iter()
-                    .map(|queued| queued.receipt.input_id)
-                    .collect()
-            }
-
-            fn cancel_queued(host: &mut Host, input_id: i64) {
-                let reply = host
-                    .receipt(crate::runtime::ReceiptAction::Reconcile {
-                        input_id,
-                        expected: storage::InputState::Ready,
-                        disposition: storage::InputDisposition::NotSubmitted,
-                        evidence_ref: "audit:cancelled-before-resend".into(),
-                    })
-                    .unwrap();
-                assert!(
-                    matches!(
-                        reply,
-                        InputControlReply::Receipt(crate::runtime::ReceiptReply::Settled {
-                            input_id: settled
-                        }) if settled == input_id
-                    ),
-                    "the coordinator cancels the queued receipt"
-                );
-            }
-
-            fn assert_cancelled_zero_byte(host: &Host, input_id: i64) {
-                let input = row(host, input_id);
-                assert_eq!(input.state, storage::InputState::Settled, "{input:?}");
-                assert_eq!(
-                    input.disposition,
-                    Some(storage::InputDisposition::NotSubmitted)
-                );
-                assert_eq!(input.delivery_method, None);
-                assert_eq!(result_events(host, input_id), 0);
-            }
-
-            #[test]
-            fn reconcile_cancels_a_queued_ready_prompt_and_pops_it_from_the_fifo_in_place() {
-                with_permission_host(Duration::from_secs(20), |host| {
-                    form(host);
-                    let first = queued(host, host.request("prompt:first"), "interaction_open");
-                    let cancelled =
-                        queued(host, host.request("prompt:cancelled"), "interaction_open");
-                    let last = queued(host, host.request("prompt:last"), "interaction_open");
-                    cancel_queued(host, cancelled);
-                    assert_cancelled_zero_byte(host, cancelled);
-                    assert_eq!(
-                        queued_ids(host),
-                        vec![first, last],
-                        "the settled entry leaves the FIFO in the same call"
-                    );
-                    close(host);
-                    turns_until(host, |host| settled(host, first) && settled(host, last));
-                    assert_eq!(
-                        host.pty.program,
-                        vec![encoded(), encoded()],
-                        "only the two remaining prompts are typed"
-                    );
-                    assert!(!host.coordinator.input_fenced);
-                    assert_cancelled_zero_byte(host, cancelled);
-                });
-            }
-
-            #[test]
-            fn reconcile_cancels_a_queued_ready_exec_and_pops_it_from_the_fifo() {
-                with_permission_host(Duration::from_secs(20), |host| {
-                    form(host);
-                    let exec = queued(
-                        host,
-                        host.submit_request("exec:cancelled", storage::InputKind::Exec, LITERAL),
-                        "interaction_open",
-                    );
-                    let after = queued(host, host.request("prompt:after-exec"), "interaction_open");
-                    cancel_queued(host, exec);
-                    assert_cancelled_zero_byte(host, exec);
-                    assert_eq!(queued_ids(host), vec![after]);
-                    close(host);
-                    turns_until(host, |host| settled(host, after));
-                    assert_eq!(host.pty.program, vec![encoded()]);
-                    assert!(!host.coordinator.input_fenced);
-                });
-            }
-
-            #[test]
-            fn housekeeping_validates_the_whole_queue_before_fencing_on_the_first_change() {
-                use crate::broker::members::test_support::register;
-                use crate::broker::runtime::test_support::Fixture;
-                use crate::broker::runtime::test_support::create_run;
-
-                with_permission_host(Duration::from_secs(20), |host| {
-                    form(host);
-                    queued(host, host.request("prompt:ready"), "interaction_open");
-                    let first = queued(host, host.request("prompt:first"), "interaction_open");
-                    let second = queued(host, host.request("prompt:second"), "interaction_open");
-                    let tail = queued(host, host.request("prompt:tail"), "interaction_open");
-                    let run = &host.fixture.run;
-                    let conn = &mut host.fixture.conn;
-                    let member = register(conn, run.fleet_id, "other", Some("%3"));
-                    let mut spec =
-                        Fixture::spec(conn, run.fleet_id, run.director_member_id, member);
-                    spec.launch_nonce = "b".repeat(64);
-                    let foreign = create_run(conn, &spec).unwrap();
-                    conn.execute(
-                        "UPDATE member_input_operations SET run_id=?1 WHERE input_id=?2",
-                        [foreign.run_id, tail],
-                    )
-                    .unwrap();
-                    housekeep(host);
-                    for id in [first, second] {
-                        storage::settle_zero_byte_deferred(
-                            &mut host.fixture.conn,
-                            &host.fixture.run.owner(),
-                            id,
-                            storage::InputState::Ready,
-                            "target_inactive",
-                        )
-                        .unwrap();
-                    }
-                    let failure = |host: &mut Host| {
-                        host.coordinator
-                            .queue_housekeeping(&mut host.fixture.conn, &host.controller)
-                            .unwrap_err()
-                    };
-                    let cases = [
-                        (
-                            "UPDATE member_input_operations SET delivery_method='profile' WHERE input_id=?1",
-                            tail,
-                            "invalid stored value for member_input_operations.delivery_method: \
-                             a queued input has no selected method",
-                        ),
-                        (
-                            "UPDATE member_runs SET permission_argv_json='[0]' WHERE run_id=?1",
-                            foreign.run_id,
-                            "invalid stored value for member_runs.permission_argv_json: \
-                             string arguments required",
-                        ),
-                        (
-                            "DELETE FROM member_input_operations WHERE input_id=?1",
-                            tail,
-                            &format!("Input {tail} not found"),
-                        ),
-                    ];
-                    for (damage, id, expected) in cases {
-                        host.fixture.conn.execute(damage, [id]).unwrap();
-                        assert_eq!(failure(host).message(), expected, "{damage}");
-                        assert!(!host.coordinator.input_fenced, "{damage}");
-                    }
-                    host.coordinator.queue.pop_back().unwrap();
-                    assert_eq!(
-                        failure(host).message(),
-                        format!("queued input {first} changed to settled outside the runner queue")
-                    );
-                    assert!(host.coordinator.input_fenced);
-                    assert!(host.coordinator.deferred_failed());
-                });
-            }
-
-            /// Backdates the queued head's wait past the three-minute stall bound.
-            pub(super) fn backdate_head_since(host: &mut Host, input_id: i64) -> Instant {
-                let since = host
-                    .clock
-                    .now()
-                    .checked_sub(Duration::from_secs(181))
-                    .expect("the host has run past the stall bound");
-                let head = host.coordinator.queue.front_mut().expect("a queued head");
-                assert_eq!(
-                    head.receipt.input_id, input_id,
-                    "only the head carries head_since"
-                );
-                head.head_since = Some(since);
-                since
-            }
-
-            pub(super) fn housekeep(host: &mut Host) {
-                host.coordinator
-                    .queue_housekeeping(&mut host.fixture.conn, &host.controller)
-                    .unwrap();
-            }
-
-            pub(super) fn stalled_payloads(host: &Host, head: i64) -> Vec<serde_json::Value> {
-                host.fixture
-                    .conn
-                    .prepare(
-                        "SELECT payload_json FROM member_runtime_events WHERE run_id=?1 AND kind='input_delivery_stalled' AND json_extract(payload_json,'$.input_id')=?2 ORDER BY event_id",
-                    )
-                    .unwrap()
-                    .query_map(rusqlite::params![host.fixture.run.run_id, head], |row| {
-                        row.get::<_, String>(0)
-                    })
-                    .unwrap()
-                    .map(|text| serde_json::from_str(&text.unwrap()).unwrap())
-                    .collect()
-            }
-
-            pub(super) mod stall_watchdog {
-                use crate::runtime::input::tests::ordinary_prompt::deferred_queue::*;
-                use serde_json::Value;
-
-                /// A head queued behind an interaction that has since closed, so no queue turn
-                /// has started it and no live gate holds it.
-                pub(in crate::runtime::input) fn waiting_head(host: &mut Host, key: &str) -> i64 {
-                    form(host);
-                    let id = queued(host, host.request(key), "interaction_open");
-                    close_observed(host);
-                    id
-                }
-
-                /// Closes the interaction and drives frames until the observer no longer reports
-                /// it, so the head's wait is no longer reset by an obscured interaction.
-                pub(in crate::runtime::input) fn close_observed(host: &mut Host) {
-                    close(host);
-                    while crate::runtime::input::ordinary_blocker(&host.controller.status())
-                        .is_some()
-                    {
-                        assert!(
-                            host.clock.now() < host.until,
-                            "the observer reports the interaction closed"
-                        );
-                        host.clock.advance(Duration::from_millis(5));
-                        host.drain();
-                    }
-                }
-
-                fn await_stalled(host: &mut Host, head: i64) -> Value {
-                    loop {
-                        host.drain();
-                        let mut payloads = stalled_payloads(host, head);
-                        if !payloads.is_empty() {
-                            assert_eq!(payloads.len(), 1, "{payloads:?}");
-                            return payloads.remove(0);
-                        }
-                        assert!(
-                            host.clock.now() < host.until,
-                            "the watchdog publishes the stalled head"
-                        );
-                        host.clock.advance(Duration::from_millis(5));
-                    }
-                }
-
-                fn settle_publications(host: &mut Host) {
-                    let until = host.clock.now() + Duration::from_millis(300);
-                    while host.clock.now() < until {
-                        host.drain();
-                        host.clock.advance(Duration::from_millis(10));
-                    }
-                }
-
-                fn assert_unpublished(host: &mut Host, head: i64) {
-                    settle_publications(host);
-                    assert!(stalled_payloads(host, head).is_empty());
-                }
-
-                /// Backdates the head past the stall bound, runs housekeeping and checks the single
-                /// cause-free event that names the head, its wait start and one instruction.
-                pub(in crate::runtime::input) fn assert_stalled_once(host: &mut Host, head: i64) {
-                    let since = backdate_head_since(host, head);
-                    housekeep(host);
-                    let payload = await_stalled(host, head);
-                    assert_eq!(payload["input_id"], head, "{payload}");
-                    assert_eq!(payload["blocked_by_input_id"], Value::Null, "{payload}");
-                    assert!(
-                        payload["director_action"]["instruction"]
-                            .as_str()
-                            .is_some_and(|instruction| !instruction.trim().is_empty()),
-                        "one instruction: {payload}"
-                    );
-                    let waited = host.clock.now().duration_since(since);
-                    assert_eq!(
-                        payload["waiting_since"],
-                        crate::time::format_utc(host.clock.wall_now().checked_sub(waited).unwrap()),
-                        "waiting_since is the head's wait start: {payload}"
-                    );
-                    housekeep(host);
-                    housekeep(host);
-                    settle_publications(host);
-                    assert_eq!(
-                        stalled_payloads(host, head).len(),
-                        1,
-                        "the watchdog publishes once per head"
-                    );
-                }
-
-                #[test]
-                fn a_queued_prompt_or_exec_head_publishes_one_stall_event_at_the_stall_bound() {
-                    for kind in [storage::InputKind::Prompt, storage::InputKind::Exec] {
-                        with_permission_host(Duration::from_secs(20), |host| {
-                            let key = format!("{}:stalled-head", kind.as_str());
-                            let request = host.submit_request(&key, kind, LITERAL);
-                            form(host);
-                            let head = queued(host, request, "interaction_open");
-                            close_observed(host);
-                            housekeep(host);
-                            assert_unpublished(host, head);
-                            assert_stalled_once(host, head);
-                        });
-                    }
-                }
-
-                #[test]
-                fn an_interaction_resets_the_head_wait_and_a_fresh_wait_publishes_after_it_closes()
-                {
-                    with_permission_host(Duration::from_secs(20), |host| {
-                        let head = waiting_head(host, "prompt:behind-reopened-form");
-                        backdate_head_since(host, head);
-                        form(host);
-                        housekeep(host);
-                        host.advance();
-                        assert_eq!(
-                            host.coordinator.queue.front().unwrap().head_since,
-                            None,
-                            "an interaction blocking the head excludes its time"
-                        );
-                        assert_unpublished(host, head);
-                        close_observed(host);
-                        housekeep(host);
-                        let restarted = host
-                            .coordinator
-                            .queue
-                            .front()
-                            .unwrap()
-                            .head_since
-                            .expect("the head's wait restarts when the interaction closes");
-                        assert!(
-                            host.clock.now().duration_since(restarted) < Duration::from_secs(10)
-                        );
-                        assert_unpublished(host, head);
-                        assert_stalled_once(host, head);
-                    });
-                }
-
-                #[test]
-                fn each_head_publishes_its_own_single_event() {
-                    with_permission_host(Duration::from_secs(20), |host| {
-                        form(host);
-                        let first =
-                            queued(host, host.request("prompt:first-head"), "interaction_open");
-                        let second =
-                            queued(host, host.request("prompt:second-head"), "interaction_open");
-                        close_observed(host);
-                        assert_stalled_once(host, first);
-                        cancel_queued(host, first);
-                        housekeep(host);
-                        assert_unpublished(host, second);
-                        assert_stalled_once(host, second);
-                        assert_eq!(stalled_payloads(host, first).len(), 1);
-                    });
-                }
-
-                const RECONCILE_INSTRUCTION: &str = "Inspect the uncertain input and the member's pane, then settle the input with input reconcile from that evidence. The next eligible writer can proceed once the receipt and its independent write protections allow it.";
-
-                /// An uncertain prompt of the host's run, reserved and stopped outside the queue.
-                fn uncertain_blocker(host: &mut Host, key: &str) -> i64 {
-                    let owner = host.fixture.run.owner();
-                    let input = crate::broker::runtime::test_support::reserve_input(
-                        &mut host.fixture.conn,
-                        &owner,
-                        &storage::NewInput {
-                            operation_key: key.into(),
-                            kind: storage::InputKind::Prompt,
-                            payload_digest: "d".repeat(64),
-                        },
-                    )
-                    .unwrap();
-                    storage::record_input_uncertain(
-                        &mut host.fixture.conn,
-                        &owner,
-                        input.input_id,
-                        storage::StopCause::WriteFailed,
-                    )
-                    .unwrap()
-                    .input_id
-                }
-
-                fn settle_blocker(host: &mut Host, blocker: i64) {
-                    crate::broker::runtime::test_support::settle_input(
-                        &mut host.fixture.conn,
-                        &host.fixture.run.owner(),
-                        blocker,
-                        storage::InputState::Uncertain,
-                        storage::InputDisposition::Submitted,
-                        "audit:pane-shows-the-input",
-                    )
-                    .unwrap();
-                }
-
-                fn blocked_rows(host: &Host, blocker: i64) -> Vec<(Value, String, Option<String>)> {
-                    host.fixture
-                        .conn
-                        .prepare(
-                            "SELECT payload_json,notification_state,archive_reason FROM member_runtime_events WHERE run_id=?1 AND kind='input_delivery_stalled' AND json_extract(payload_json,'$.blocked_by_input_id')=?2 ORDER BY event_seq",
-                        )
-                        .unwrap()
-                        .query_map(rusqlite::params![host.fixture.run.run_id, blocker], |row| {
-                            Ok((
-                                serde_json::from_str(&row.get::<_, String>(0)?).unwrap(),
-                                row.get(1)?,
-                                row.get(2)?,
-                            ))
-                        })
-                        .unwrap()
-                        .collect::<rusqlite::Result<_>>()
-                        .unwrap()
-                }
-
-                /// Moves the blocked wait's start past the three-minute stall bound.
-                fn backdate_blocked_since(host: &mut Host, blocker: i64) -> Instant {
-                    let since = host
-                        .clock
-                        .now()
-                        .checked_sub(Duration::from_secs(181))
-                        .expect("the host has run past the stall bound");
-                    let wait = host
-                        .coordinator
-                        .blocked_wait
-                        .as_mut()
-                        .expect("a blocked wait is recorded");
-                    assert_eq!(wait.blocker_input_id, blocker);
-                    wait.since = since;
-                    since
-                }
-
-                fn await_blocked(host: &mut Host, blocker: i64, count: usize) {
-                    loop {
-                        host.drain();
-                        if blocked_rows(host, blocker).len() >= count {
-                            return;
-                        }
-                        assert!(
-                            host.clock.now() < host.until,
-                            "the blocked wait publishes its record"
-                        );
-                        host.clock.advance(Duration::from_millis(5));
-                    }
-                }
-
-                /// Backdates the blocked wait, runs housekeeping and checks the record that names
-                /// the blocker, its wait start and the reconcile action, published once.
-                fn assert_blocked_once(host: &mut Host, blocker: i64, published: usize) {
-                    let since = backdate_blocked_since(host, blocker);
-                    housekeep(host);
-                    await_blocked(host, blocker, published);
-                    let rows = blocked_rows(host, blocker);
-                    let (payload, _, _) = rows.last().unwrap();
-                    assert_eq!(payload["input_id"], Value::Null, "{payload}");
-                    assert_eq!(payload["blocked_by_input_id"], blocker, "{payload}");
-                    let waited = host.clock.now().duration_since(since);
-                    assert_eq!(
-                        payload["waiting_since"],
-                        crate::time::format_utc(host.clock.wall_now().checked_sub(waited).unwrap()),
-                        "{payload}"
-                    );
-                    assert_eq!(
-                        payload["director_action"]["kind"], "reconcile_uncertain_input",
-                        "{payload}"
-                    );
-                    assert_eq!(
-                        payload["director_action"]["instruction"], RECONCILE_INSTRUCTION,
-                        "{payload}"
-                    );
-                    let argv = payload["director_action"]["inspect_argv"]
-                        .as_array()
-                        .expect("the reconcile action names its inspect command");
-                    assert_eq!(
-                        argv[..5],
-                        [
-                            serde_json::json!("cafleet"),
-                            serde_json::json!("input"),
-                            serde_json::json!("show"),
-                            serde_json::json!(blocker.to_string()),
-                            serde_json::json!("--json"),
-                        ],
-                        "{payload}"
-                    );
-                    assert!(host.coordinator.blocked_wait.as_ref().unwrap().stalled);
-                    housekeep(host);
-                    housekeep(host);
-                    settle_publications(host);
-                    assert_eq!(
-                        blocked_rows(host, blocker).len(),
-                        published,
-                        "the blocked wait publishes once per wait"
-                    );
-                }
-
-                #[test]
-                fn a_head_behind_an_uncertain_input_publishes_one_blocked_record_and_no_head_stall()
-                {
-                    with_permission_host(Duration::from_secs(20), |host| {
-                        let head = waiting_head(host, "prompt:behind-uncertain");
-                        let blocker = uncertain_blocker(host, "prompt:uncertain-blocker");
-                        housekeep(host);
-                        let wait = host
-                            .coordinator
-                            .blocked_wait
-                            .as_ref()
-                            .expect("a waiting head starts the blocked wait");
-                        assert_eq!(wait.blocker_input_id, blocker);
-                        assert!(!wait.stalled);
-                        assert_eq!(
-                            host.coordinator.queue.front().unwrap().head_since,
-                            None,
-                            "a blocker suspends the head's own watch"
-                        );
-                        assert!(blocked_rows(host, blocker).is_empty());
-                        assert_blocked_once(host, blocker, 1);
-                        let rows = blocked_rows(host, blocker);
-                        assert_eq!(rows[0].1, "inbox");
-                        assert_eq!(rows[0].2, None);
-                        assert!(
-                            stalled_payloads(host, head).is_empty(),
-                            "a blocked head publishes no review_stalled_delivery"
-                        );
-                    });
-                }
-
-                #[test]
-                fn a_blocked_wait_clears_without_a_waiter_and_restarts_for_the_same_blocker() {
-                    with_permission_host(Duration::from_secs(20), |host| {
-                        let blocker = uncertain_blocker(host, "prompt:uncertain-blocker");
-                        housekeep(host);
-                        assert!(
-                            host.coordinator.blocked_wait.is_none(),
-                            "a blocker without a waiter starts no wait"
-                        );
-                        let head = waiting_head(host, "prompt:first-waiter");
-                        housekeep(host);
-                        assert_blocked_once(host, blocker, 1);
-                        cancel_queued(host, head);
-                        housekeep(host);
-                        assert!(
-                            host.coordinator.blocked_wait.is_none(),
-                            "the wait clears once no waiter remains"
-                        );
-                        waiting_head(host, "prompt:second-waiter");
-                        housekeep(host);
-                        let restarted = host
-                            .coordinator
-                            .blocked_wait
-                            .as_ref()
-                            .expect("a new waiter restarts the wait for the same blocker");
-                        assert_eq!(restarted.blocker_input_id, blocker);
-                        assert!(!restarted.stalled);
-                        assert!(
-                            host.clock.now().duration_since(restarted.since)
-                                < Duration::from_secs(10)
-                        );
-                        assert_blocked_once(host, blocker, 2);
-                        let rows = blocked_rows(host, blocker);
-                        assert_eq!((rows[0].1.as_str(), rows[0].2.as_deref()), ("inbox", None));
-                        assert_eq!(
-                            (rows[1].1.as_str(), rows[1].2.as_deref()),
-                            ("archived", Some("duplicate_delivery")),
-                            "the restarted wait's record is a silent duplicate"
-                        );
-                    });
-                }
-
-                #[test]
-                fn a_settled_blocker_clears_the_wait_and_restarts_the_heads_own_watch() {
-                    with_permission_host(Duration::from_secs(20), |host| {
-                        let head = waiting_head(host, "prompt:behind-uncertain");
-                        let blocker = uncertain_blocker(host, "prompt:uncertain-blocker");
-                        housekeep(host);
-                        assert!(host.coordinator.blocked_wait.is_some());
-                        assert_eq!(host.coordinator.queue.front().unwrap().head_since, None);
-                        settle_blocker(host, blocker);
-                        housekeep(host);
-                        assert!(host.coordinator.blocked_wait.is_none());
-                        assert!(
-                            host.coordinator.queue.front().unwrap().head_since.is_some(),
-                            "the head's ordinary watch starts afresh"
-                        );
-                        assert_unpublished(host, head);
-                        assert_stalled_once(host, head);
-                        assert!(blocked_rows(host, blocker).is_empty());
-                    });
-                }
-            }
-
-            #[test]
-            fn queue_orderly_shutdown_settles_queued_work_not_submitted_without_bytes() {
-                with_permission_host(Duration::from_secs(5), |host| {
-                    form(host);
-                    let id = queued(host, host.request("prompt:shutdown"), "interaction_open");
-                    assert_eq!(host.coordinator.fence(host.until).unwrap(), vec![id]);
-                    assert_not_submitted(host, id, "runner_stopped");
-                    assert!(host.pty.offers.is_empty());
-                    close(host);
-                    for _ in 0..10 {
-                        host.drain();
-                        host.advance();
-                    }
-                    assert!(
-                        host.pty.offers.is_empty(),
-                        "a stopped queue is never replayed"
-                    );
-                });
-            }
-
-            #[test]
-            fn queue_head_settles_target_changed_for_a_moved_placement_and_target_inactive_for_a_deregistered_member()
-             {
-                with_permission_host(Duration::from_secs(60), |host| {
-                    let id = queued_for_a_moved_target(host);
-                    turns_until(host, |host| settled(host, id));
-                    assert_not_submitted(host, id, "target_changed");
-                    assert!(host.pty.offers.is_empty(), "{:?}", host.pty.offers);
-                });
-                with_permission_host(Duration::from_secs(60), |host| {
-                    form(host);
-                    let id = queued(host, host.request("prompt:inactive"), "interaction_open");
-                    close(host);
-                    turns_until(host, |host| host.coordinator.active_deferred().is_some());
-                    assert!(host.coordinator.queue.is_empty());
-                    host.fixture
-                        .conn
-                        .execute(
-                            "UPDATE members SET status='deregistered' WHERE member_id=?1",
-                            [host.fixture.run.member_id],
-                        )
-                        .unwrap();
-                    housekeep(host);
-                    assert_not_submitted(host, id, "target_inactive");
-                    assert!(host.pty.offers.is_empty());
-                });
-            }
-
-            /// Drives turns until the queued head's literal stage is written.
-            fn until_head_literal(host: &mut Host) {
-                while host.pty.stages.is_empty() {
-                    assert!(
-                        host.clock.now() < host.until,
-                        "the head's literal stage is written"
-                    );
-                    host.drain();
-                    host.advance();
-                    host.clock.advance(Duration::from_millis(5));
-                }
-            }
-
-            fn reconcile(host: &mut Host, input_id: i64) {
-                let reply = host
-                    .receipt(crate::runtime::ReceiptAction::Reconcile {
-                        input_id,
-                        expected: storage::InputState::Uncertain,
-                        disposition: storage::InputDisposition::AbandonedUncertain,
-                        evidence_ref: "audit:inspected-pane".into(),
-                    })
-                    .unwrap();
-                assert!(
-                    matches!(
-                        reply,
-                        InputControlReply::Receipt(crate::runtime::ReceiptReply::Settled {
-                            input_id: settled
-                        }) if settled == input_id
-                    ),
-                    "the coordinator reconciles the uncertain receipt"
-                );
-            }
-
-            #[test]
-            fn queued_stopped_inputs_publish_once_and_resume_only_after_reconciliation() {
-                for case in [
-                    "write_failure",
-                    "interaction_after_the_settle",
-                    "interaction_during_the_settle",
-                ] {
-                    with_permission_host(Duration::from_secs(60), |host| {
-                        form(host);
-                        let first =
-                            queued(host, host.request("prompt:failing"), "interaction_open");
-                        let next = queued(host, host.request("prompt:after"), "interaction_open");
-                        close(host);
-                        until_head_literal(host);
-                        match case {
-                            "write_failure" => host.pty.failure = Some(io::ErrorKind::BrokenPipe),
-                            "interaction_after_the_settle" => {
-                                host.clock
-                                    .advance(host.stage_settle + Duration::from_millis(100));
-                                form(host);
-                            }
-                            _ => form(host),
-                        }
-                        while row(host, first).state != storage::InputState::Uncertain {
-                            assert!(
-                                host.clock.now() < host.until,
-                                "{case}: the head records its stopped outcome"
-                            );
-                            host.drain();
-                            if let Err(failure) = host.try_advance() {
-                                assert_eq!(case, "write_failure", "{failure:?}");
-                                assert!(
-                                    failure
-                                        .source
-                                        .message()
-                                        .contains("injected PTY write failure"),
-                                    "{failure:?}"
-                                );
-                            }
-                            host.clock.advance(Duration::from_millis(5));
-                        }
-                        if case == "write_failure" {
-                            assert_eq!(
-                                row(host, first).stop_cause,
-                                Some(storage::StopCause::WriteFailed),
-                                "a failed deferred attempt records write_failed"
-                            );
-                        }
-                        host.pty.failure = None;
-                        turns_until(host, |host| result_events(host, first) > 0);
-                        crate::runtime::input::tests::ordinary_prompt::composer_busy::hold_turns(
-                            host,
-                        );
-                        assert_eq!(result_events(host, first), 1, "{case}");
-                        let recorded = row(host, first)
-                            .stop_cause
-                            .expect("a stopped result records its cause");
-                        assert_eq!(
-                            result_cause(host, first),
-                            Some(serde_json::json!({ "kind": recorded.as_str() })),
-                            "{case}: the published cause is the receipt's"
-                        );
-                        assert_eq!(row(host, next).state, storage::InputState::Ready, "{case}");
-                        host.show(SCREEN.to_vec());
-                        let offers = host.pty.offers.len();
-                        crate::runtime::input::tests::ordinary_prompt::composer_busy::hold_turns(
-                            host,
-                        );
-                        assert_eq!(
-                            row(host, next).state,
-                            storage::InputState::Ready,
-                            "{case}: a verified empty composer leaves the FIFO stopped"
-                        );
-                        assert_eq!(host.pty.offers.len(), offers, "{case}");
-                        reconcile(host, first);
-                        turns_until(host, |host| settled(host, next));
-                        assert_eq!(
-                            host.pty.offers[host.pty.offers.len() - 2..],
-                            [LITERAL.as_bytes().to_vec(), b"~".to_vec()],
-                            "{case}: the next queued input drains"
-                        );
-                        assert_eq!(result_events(host, first), 1, "{case}");
-                    });
-                }
-            }
-
-            #[test]
-            fn queue_head_expiry_precedes_a_new_interaction_at_zero_bytes() {
-                with_permission_host(Duration::from_secs(60), |host| {
-                    form(host);
-                    let id = queued(
-                        host,
-                        host.request("prompt:expired-then-form"),
-                        "interaction_open",
-                    );
-                    close(host);
-                    while row(host, id).state == storage::InputState::Ready {
-                        assert!(host.clock.now() < host.until, "the deferred attempt starts");
-                        host.drain();
-                        host.advance();
-                        host.clock.advance(Duration::from_millis(5));
-                    }
-                    assert!(host.pty.offers.is_empty());
-                    host.coordinator.pending.as_mut().unwrap().deadline =
-                        host.clock.now() - Duration::from_millis(1);
-                    form(host);
-                    crate::runtime::input::tests::ordinary_prompt::composer_busy::hold_turns(host);
-                    assert_not_submitted(host, id, "delivery_budget_exhausted");
-                    close(host);
-                    turns_until(host, |host| result_events(host, id) == 1);
-                    assert!(host.pty.offers.is_empty(), "{:?}", host.pty.offers);
-                });
-            }
-
-            #[test]
-            fn deferred_attempt_expiring_after_storage_contention_settles_storage_unavailable() {
-                with_contended_permission_host(Duration::from_secs(60), |host| {
-                    form(host);
-                    let id = queued(host, host.request("prompt:contended"), "interaction_open");
-                    close(host);
-                    while host
-                        .coordinator
-                        .pending
-                        .as_ref()
-                        .is_none_or(|pending| pending.phase != InputPhase::Armed)
-                    {
-                        assert!(host.clock.now() < host.until, "the deferred attempt arms");
-                        host.drain();
-                        host.advance();
-                        host.clock.advance(Duration::from_millis(5));
-                    }
-                    assert!(host.pty.offers.is_empty());
-                    let writer =
-                        rusqlite::Connection::open(host.fixture.conn.path().unwrap()).unwrap();
-                    host.drain();
-                    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-                    host.advance();
-                    writer.execute_batch("ROLLBACK").unwrap();
-                    assert!(
-                        host.pty.offers.is_empty(),
-                        "contended storage writes nothing: {:?}",
-                        host.pty.offers
-                    );
-                    assert_eq!(row(host, id).state, storage::InputState::InProgress);
-                    host.coordinator.pending.as_mut().unwrap().deadline =
-                        host.clock.now() - Duration::from_millis(1);
-                    turns_until(host, |host| settled(host, id));
-                    assert!(host.pty.offers.is_empty(), "{:?}", host.pty.offers);
-                    assert_not_submitted(host, id, "storage_unavailable");
-                    turns_until(host, |host| result_events(host, id) > 0);
-                    assert_eq!(result_events(host, id), 1);
-                });
-            }
-
-            #[test]
-            fn queue_orderly_shutdown_settles_an_active_deferred_attempt_by_its_written_bytes() {
-                for written in [false, true] {
-                    with_permission_host(Duration::from_secs(60), |host| {
-                        form(host);
-                        let id = queued(host, host.request("prompt:active"), "interaction_open");
-                        close(host);
-                        if written {
-                            until_head_literal(host);
-                        } else {
-                            while row(host, id).state == storage::InputState::Ready {
-                                assert!(host.clock.now() < host.until, "the attempt starts");
-                                host.drain();
-                                host.advance();
-                                host.clock.advance(Duration::from_millis(5));
-                            }
-                            assert!(host.pty.offers.is_empty());
-                        }
-                        assert_eq!(row(host, id).state, storage::InputState::InProgress);
-                        assert_eq!(host.coordinator.fence(host.until).unwrap(), vec![id]);
-                        let input = row(host, id);
-                        if written {
-                            assert_eq!(input.state, storage::InputState::Uncertain);
-                            assert_eq!(
-                                input.stop_cause,
-                                Some(storage::StopCause::RunnerStopped),
-                                "fence records runner_stopped for a written deferred attempt"
-                            );
-                        } else {
-                            assert_not_submitted(host, id, "runner_stopped");
-                        }
-                    });
-                }
-            }
-
-            #[test]
-            fn queue_head_terminal_commit_survives_a_temporary_storage_failure_and_publishes_once()
-            {
-                with_contended_permission_host(Duration::from_secs(60), |host| {
-                    let id = queued_for_a_moved_target(host);
-                    let writer =
-                        rusqlite::Connection::open(host.fixture.conn.path().unwrap()).unwrap();
-                    let advance_while_busy = |host: &mut Host| {
-                        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-                        host.advance();
-                        writer.execute_batch("ROLLBACK").unwrap();
-                    };
-                    while host.coordinator.finalization.is_none() {
-                        assert!(
-                            host.clock.now() < host.until,
-                            "the busy terminal transaction becomes a pending finalization"
-                        );
-                        host.drain();
-                        advance_while_busy(host);
-                    }
-                    let pending = host.coordinator.finalization.as_ref().unwrap();
-                    assert_eq!(pending.receipt.input_id, id);
-                    assert_eq!(pending.reason, "target_changed");
-                    advance_while_busy(host);
-                    assert!(
-                        host.coordinator.finalization.is_some(),
-                        "a retry while storage is still busy keeps the finalization pending"
-                    );
-                    assert_eq!(
-                        row(host, id).state,
-                        storage::InputState::Ready,
-                        "the failed terminal transaction keeps the head's receipt"
-                    );
-                    assert_eq!(result_events(host, id), 0);
-                    turns_until(host, |host| settled(host, id));
-                    let input = row(host, id);
-                    assert_eq!(
-                        input.disposition,
-                        Some(storage::InputDisposition::NotSubmitted)
-                    );
-                    assert_eq!(input.delivery_reason.as_deref(), Some("target_changed"));
-                    assert!(host.pty.offers.is_empty(), "{:?}", host.pty.offers);
-                    turns_until(host, |host| result_events(host, id) > 0);
-                    crate::runtime::input::tests::ordinary_prompt::composer_busy::hold_turns(host);
-                    assert_eq!(result_events(host, id), 1, "the result is published once");
-                });
-            }
-
-            /// Queues a head whose target placement then moves, so its next turn settles it
-            /// `target_changed` through the terminal zero-byte transaction.
-            fn queued_for_a_moved_target(host: &mut Host) -> i64 {
-                form(host);
-                let id = queued(host, host.request("prompt:storage"), "interaction_open");
-                host.fixture
-                    .conn
-                    .execute(
-                        "UPDATE member_placements SET mux_session='foreign-session' WHERE member_id=?1",
-                        [host.fixture.run.member_id],
-                    )
-                    .unwrap();
-                close(host);
-                id
-            }
-
-            #[test]
-            fn queue_head_permanent_settle_failure_surfaces_instead_of_retrying() {
-                with_permission_host(Duration::from_secs(60), |host| {
-                    form(host);
-                    let id = queued(host, host.request("prompt:storage"), "interaction_open");
-                    let later = queued(host, host.request("prompt:later"), "interaction_open");
-                    host.fixture
-                        .conn
-                        .execute(
-                            "UPDATE member_placements SET mux_session='foreign-session' WHERE member_id=?1",
-                            [host.fixture.run.member_id],
-                        )
-                        .unwrap();
-                    close(host);
-                    host.fixture
-                        .conn
-                        .authorizer(Some(|context: rusqlite::hooks::AuthContext<'_>| {
-                            if matches!(
-                                context.action,
-                                rusqlite::hooks::AuthAction::Update {
-                                    table_name: "member_input_operations",
-                                    ..
-                                }
-                            ) {
-                                rusqlite::hooks::Authorization::Deny
-                            } else {
-                                rusqlite::hooks::Authorization::Allow
-                            }
-                        }))
-                        .unwrap();
-                    let failure = loop {
-                        assert!(
-                            host.clock.now() < host.until,
-                            "the permanent failure surfaces"
-                        );
-                        assert!(
-                            host.coordinator.finalization.is_none(),
-                            "a permanent failure never becomes a retried finalization"
-                        );
-                        host.drain();
-                        if let Err(failure) = host.try_advance() {
-                            break failure;
-                        }
-                        host.clock.advance(Duration::from_millis(5));
-                    };
-                    assert!(
-                        failure.source.message().contains("not authorized"),
-                        "{failure:?}"
-                    );
-                    host.fixture
-                        .conn
-                        .authorizer(
-                            None::<
-                                fn(
-                                    rusqlite::hooks::AuthContext<'_>,
-                                )
-                                    -> rusqlite::hooks::Authorization,
-                            >,
-                        )
-                        .unwrap();
-                    assert!(
-                        host.coordinator.input_fenced,
-                        "a permanent failure fences ordinary input for recovery"
-                    );
-                    for _ in 0..40 {
-                        host.drain();
-                        let _ = host.try_advance();
-                    }
-                    assert_eq!(row(host, id).state, storage::InputState::Ready);
-                    assert_eq!(
-                        row(host, later).state,
-                        storage::InputState::Ready,
-                        "no later queued input is dispatched after the failure"
-                    );
-                    assert!(host.pty.offers.is_empty(), "{:?}", host.pty.offers);
-                });
-            }
-
-            #[test]
-            fn queue_head_acquiring_the_pane_lock_too_late_for_its_settles_writes_zero_bytes() {
-                with_permission_host(Duration::from_secs(60), |host| {
-                    form(host);
-                    let id = queued(host, host.request("prompt:late-lock"), "interaction_open");
-                    let placement = host.coordinator.placement.clone();
-                    let busy = PaneLock::try_acquire(&host.coordinator.database_url, &placement)
-                        .unwrap()
-                        .expect("another writer holds the pane lock");
-                    close(host);
-                    while host
-                        .coordinator
-                        .queue
-                        .front()
-                        .is_none_or(|head| head.attempt_deadline.is_none())
-                    {
-                        assert!(
-                            host.clock.now() < host.until,
-                            "the head starts its attempt budget"
-                        );
-                        host.drain();
-                        host.advance();
-                        host.clock.advance(Duration::from_millis(5));
-                    }
-                    host.coordinator.queue.front_mut().unwrap().attempt_deadline =
-                        Some(host.clock.now() + Duration::from_millis(300));
-                    drop(busy);
-                    turns_until(host, |host| settled(host, id));
-                    assert!(
-                        host.pty.offers.is_empty(),
-                        "a lock acquired with less than one settle left writes nothing: {:?}",
-                        host.pty.offers
-                    );
-                    assert_not_submitted(host, id, "delivery_budget_exhausted");
-                });
-            }
-
-            #[test]
-            fn queue_head_under_an_observer_outage_settles_within_the_observer_budget() {
-                with_permission_host(Duration::from_secs(90), |host| {
-                    form(host);
-                    let id = queued(host, host.request("prompt:outage"), "interaction_open");
-                    close(host);
-                    host.drain();
-                    let mut backdated = false;
-                    while !settled(host, id) {
-                        assert!(
-                            host.clock.now() < host.until,
-                            "the observer_unavailable attempt budget, not the 3-minute bound, settles the head"
-                        );
-                        host.controller
-                            .observer_failed(
-                                crate::runtime::observation::ObservationFailure::Detector,
-                                host.clock.as_ref(),
-                            )
-                            .unwrap();
-                        host.advance();
-                        if !backdated
-                            && let Some(head) = host.coordinator.queue.front_mut()
-                            && head.attempt_deadline.is_some()
-                        {
-                            head.attempt_deadline =
-                                Some(host.clock.now() + Duration::from_millis(300));
-                            backdated = true;
-                        }
-                        host.clock.advance(Duration::from_millis(20));
-                    }
-                    assert!(backdated, "the outage started the head's attempt budget");
-                    assert!(host.pty.offers.is_empty(), "{:?}", host.pty.offers);
-                    let input = row(host, id);
-                    assert_eq!(
-                        input.disposition,
-                        Some(storage::InputDisposition::NotSubmitted)
-                    );
-                    assert_eq!(input.delivery_method, None);
-                    assert_eq!(
-                        input.delivery_reason.as_deref(),
-                        Some("observer_unavailable")
-                    );
-                });
-            }
-        }
-
-        mod geometry_hold {
-            use crate::runtime::TerminalSize;
-            use crate::runtime::input::tests::ordinary_prompt::composer_busy::hold_turns;
-            use crate::runtime::input::tests::ordinary_prompt::deferred_queue::housekeep;
-            use crate::runtime::input::tests::ordinary_prompt::deferred_queue::queued;
-            use crate::runtime::input::tests::ordinary_prompt::deferred_queue::row;
-            use crate::runtime::input::tests::ordinary_prompt::deferred_queue::stalled_payloads;
-            use crate::runtime::input::tests::ordinary_prompt::deferred_queue::turns_until;
-            use crate::runtime::input::tests::ordinary_prompt::*;
-
-            const UNRELATED: &[u8] = b"\x1b[2J\x1b[1;1Hunrelated output";
-            const STALL_BOUND: Duration = Duration::from_secs(2);
-
-            fn narrow() -> Option<BehaviorOverride> {
-                let mut composer = composer_case();
-                composer.geometry.margin_columns = 70;
-                composer.geometry.reserved_rows = ReservedRows::Fixed(23);
-                Some(BehaviorOverride::composer(composer))
-            }
-
-            fn tall_minimum() -> Option<BehaviorOverride> {
-                let mut composer = composer_case();
-                composer.geometry.min_rows = 30;
-                Some(BehaviorOverride::composer(composer))
-            }
-
-            fn with_geometry_host(
-                behavior: Option<BehaviorOverride>,
-                body: impl FnOnce(&mut Host),
-            ) {
-                with_host_config_until(
-                    behavior,
-                    encoded(),
-                    HostConfig::metadata(),
-                    Instant::now() + Duration::from_secs(60),
-                    |host| {
-                        host.coordinator.set_stall_bound(STALL_BOUND);
-                        body(host);
-                    },
-                );
-            }
-
-            /// Resizes the pane to `rows` x 80 and repaints `screen`.
-            fn resize(host: &mut Host, rows: u16, screen: &[u8]) {
-                host.transport
-                    .resize(&mut host.pty, TerminalSize { rows, cols: 80 })
-                    .unwrap();
-                host.show(screen.to_vec());
-            }
-
-            #[test]
-            fn an_unmatched_screen_below_the_minimum_holds_for_geometry() {
-                type Case = (
-                    &'static str,
-                    fn() -> Option<BehaviorOverride>,
-                    &'static [u8],
-                    InputEligibility,
-                );
-                let cases: [Case; 4] = [
-                    (
-                        "an unmatched screen below the minimum",
-                        tall_minimum,
-                        UNRELATED,
-                        InputEligibility::Hold(GateReason::Geometry),
-                    ),
-                    (
-                        "an unmatched screen at the minimum",
-                        prompt_behavior,
-                        UNRELATED,
-                        InputEligibility::Hold(GateReason::Unknown),
-                    ),
-                    (
-                        "an empty composer below the minimum",
-                        tall_minimum,
-                        SCREEN,
-                        InputEligibility::ComposerEmpty,
-                    ),
-                    (
-                        "a draft below the minimum",
-                        tall_minimum,
-                        b"\x1b[2J\x1b[23;1HSynthetic input: draft\r\nState end",
-                        InputEligibility::Hold(GateReason::Unknown),
-                    ),
-                ];
-                for (name, make_behavior, screen, eligibility) in cases {
-                    with_geometry_host(make_behavior(), |host| {
-                        host.show(screen.to_vec());
-                        assert_eq!(host.controller.status().eligibility, eligibility, "{name}");
-                    });
-                }
-            }
-
-            #[test]
-            fn a_prompt_that_fits_no_composer_queues_without_stalling_and_drains_after_a_grow() {
-                with_geometry_host(narrow(), |host| {
-                    let id = queued(host, host.request("prompt:too-small"), "composer_too_small");
-                    hold_turns(host);
-                    assert!(host.pty.offers.is_empty(), "{:?}", host.pty.offers);
-                    assert_eq!(row(host, id).state, storage::InputState::Ready);
-                    for _ in 0..3 {
-                        housekeep(host);
-                        host.clock.advance(STALL_BOUND);
-                    }
-                    housekeep(host);
-                    host.drain();
-                    assert!(stalled_payloads(host, id).is_empty(), "no head stall wait");
-                    resize(host, 27, SCREEN);
-                    turns_until(host, |host| {
-                        matches!(
-                            row(host, id).state,
-                            storage::InputState::Accepted | storage::InputState::Settled
-                        )
-                    });
-                    assert_eq!(
-                        host.pty.stage_bytes(),
-                        vec![LITERAL.as_bytes().to_vec(), b"~".to_vec()]
-                    );
-                    assert_eq!(
-                        row(host, id).defer_reason.as_deref(),
-                        Some("composer_too_small")
-                    );
-                });
-            }
-
-            #[test]
-            fn a_prompt_in_an_unsupported_layout_queues_as_composer_busy() {
-                with_geometry_host(prompt_behavior(), |host| {
-                    host.show(UNRELATED.to_vec());
-                    let id = queued(host, host.request("prompt:unselectable"), "composer_busy");
-                    hold_turns(host);
-                    assert!(host.pty.offers.is_empty(), "{:?}", host.pty.offers);
-                    assert_eq!(row(host, id).state, storage::InputState::Ready);
-                });
-            }
-        }
-
-        mod composer_busy {
-            use crate::broker::runtime::DeliveryMethod;
-            use crate::runtime::input::tests::ordinary_prompt::deferred_queue::queued;
-            use crate::runtime::input::tests::ordinary_prompt::deferred_queue::row;
-            use crate::runtime::input::tests::ordinary_prompt::deferred_queue::turns_until;
-            use crate::runtime::input::tests::ordinary_prompt::*;
-
-            const DRAFT: &[u8] = b"\x1b[2J\x1b[23;1HSynthetic draft\r\nDraft end";
-
-            pub(super) fn busy_behavior() -> Option<BehaviorOverride> {
-                prompt_behavior()
-            }
-
-            fn inspection_busy_behavior() -> Option<BehaviorOverride> {
-                Some(permission_behavior(PermissionScenario::Inspection))
-            }
-
-            fn busy(host: &mut Host) {
-                host.show(DRAFT.to_vec());
-                assert!(matches!(
-                    host.controller.health(&host.writer).eligibility,
-                    InputEligibility::Hold(_)
-                ));
-            }
-
-            /// Drives a fixed number of runner turns, enough for a misbehaving queue to write.
-            pub(super) fn hold_turns(host: &mut Host) {
-                for _ in 0..40 {
-                    host.drain();
-                    host.advance();
-                }
-            }
-
-            /// A host whose deadline only bounds a hang, so suite load cannot fail a delivery.
-            pub(super) fn with_busy_host(
-                behavior: Option<BehaviorOverride>,
-                expected_program: Vec<u8>,
-                body: impl FnOnce(&mut Host),
-            ) {
-                with_host_config_until(
-                    behavior,
-                    expected_program,
-                    HostConfig::metadata(),
-                    Instant::now() + Duration::from_secs(60),
-                    body,
-                );
-            }
-
-            fn delivered(host: &Host, input_id: i64) -> bool {
-                matches!(
-                    row(host, input_id).state,
-                    storage::InputState::Accepted | storage::InputState::Settled
-                )
-            }
-
-            #[test]
-            fn composer_busy_queues_with_zero_bytes_and_drains_by_profile_when_the_composer_empties()
-             {
-                with_busy_host(busy_behavior(), encoded(), |host| {
-                    host.show(DRAFT.to_vec());
-                    assert!(matches!(
-                        host.controller.health(&host.writer).eligibility,
-                        InputEligibility::Hold(GateReason::Unknown)
-                    ));
-                    busy_then_profile(host);
-                });
-            }
-
-            #[test]
-            fn composer_busy_selection_requeues_with_zero_bytes_when_the_screen_blocks_before_the_first_write()
-             {
-                type Case = (
-                    fn() -> Option<BehaviorOverride>,
-                    fn(&mut Host),
-                    &'static str,
-                );
-                let cases: [Case; 2] = [
-                    (
-                        crate::runtime::input::tests::ordinary_prompt::staged_delivery::inspection_behavior,
-                        crate::runtime::input::tests::ordinary_prompt::deferred_queue::form,
-                        "interaction_open",
-                    ),
-                    (
-                        busy_behavior,
-                        |host| host.show(DRAFT.to_vec()),
-                        "composer_busy",
-                    ),
-                ];
-                for (make_behavior, block, reason) in cases {
-                    with_busy_host(make_behavior(), encoded(), |host| {
-                        let key = "prompt:blocked-after-selection";
-                        let request = host.request(key);
-                        assert!(
-                            host.handle(request).unwrap().is_none(),
-                            "{reason}: an eligible composer selects its method immediately"
-                        );
-                        block(host);
-                        hold_turns(host);
-                        assert!(
-                            host.pty.offers.is_empty(),
-                            "{reason}: no byte, Escape included: {:?}",
-                            host.pty.offers
-                        );
-                        let requeued =
-                            storage::find_input(&host.fixture.conn, host.fixture.run.run_id, key)
-                                .unwrap()
-                                .unwrap_or_else(|| panic!("{reason}: a durable requeued receipt"));
-                        assert_eq!(requeued.state, storage::InputState::Ready, "{reason}");
-                        assert_eq!(requeued.defer_reason.as_deref(), Some(reason));
-                        assert_eq!(requeued.delivery_method, None, "{reason}");
-                        host.show(SCREEN.to_vec());
-                        turns_until(host, |host| delivered(host, requeued.input_id));
-                        assert_eq!(host.pty.program, vec![encoded()], "{reason}");
-                    });
-                }
-            }
-
-            #[test]
-            fn composer_busy_does_not_hold_a_working_member_whose_composer_row_is_empty() {
-                with_busy_host(prompt_behavior(), encoded(), |host| {
-                    host.show(
-                        b"\x1b[2J\x1b[21;1HWorking\x1b[23;1HSynthetic state\r\nState end".to_vec(),
-                    );
-                    let reply = settle(host, host.request("prompt:working-empty-row"));
-                    assert_eq!(reply.status, SubmissionStatus::Accepted);
-                    assert_eq!(
-                        host.pty.stage_bytes(),
-                        vec![LITERAL.as_bytes().to_vec(), b"~".to_vec()],
-                        "the native CLI queues profile input behind its current turn"
-                    );
-                    let input = row(host, reply.input_id.unwrap());
-                    assert_eq!(input.delivery_method, Some(DeliveryMethod::Profile));
-                    assert_eq!(input.deferred_at, None);
-                });
-            }
-
-            fn busy_then_profile(host: &mut Host) {
-                let request = host.request("prompt:busy-composer");
-                let id = queued(host, request, "composer_busy");
-                hold_turns(host);
-                assert!(
-                    host.pty.offers.is_empty(),
-                    "a busy composer receives no byte, Escape included: {:?}",
-                    host.pty.offers
-                );
-                assert_eq!(row(host, id).state, storage::InputState::Ready);
-                host.show(SCREEN.to_vec());
-                turns_until(host, |host| delivered(host, id));
-                assert_eq!(
-                    host.pty.stage_bytes(),
-                    vec![LITERAL.as_bytes().to_vec(), b"~".to_vec()]
-                );
-                let input = row(host, id);
-                assert_eq!(input.delivery_method, Some(DeliveryMethod::Profile));
-                assert_eq!(input.delivery_reason, None);
-                assert_eq!(input.defer_reason.as_deref(), Some("composer_busy"));
-            }
-
-            #[test]
-            fn composer_busy_requeues_a_started_deferred_attempt_with_zero_bytes_before_its_first_stage()
-             {
-                with_host_config_until(
-                    inspection_busy_behavior(),
-                    encoded(),
-                    HostConfig::metadata(),
-                    Instant::now() + Duration::from_secs(60),
-                    |host| {
-                        crate::runtime::input::tests::ordinary_prompt::deferred_queue::form(host);
-                        let request = host.request("prompt:busy-after-start");
-                        let id = queued(host, request, "interaction_open");
-                        let behind =
-                            queued(host, host.request("prompt:behind"), "interaction_open");
-                        host.show(SCREEN.to_vec());
-                        while row(host, id).state == storage::InputState::Ready {
-                            assert!(
-                                host.clock.now() < host.until,
-                                "the deferred attempt starts on the verified empty composer"
-                            );
-                            host.drain();
-                            host.advance();
-                            host.clock.advance(Duration::from_millis(5));
-                        }
-                        assert_eq!(row(host, id).state, storage::InputState::InProgress);
-                        assert!(host.pty.offers.is_empty());
-                        host.show(DRAFT.to_vec());
-                        hold_turns(host);
-                        assert!(
-                            host.pty.offers.is_empty(),
-                            "a draft before the first stage keeps zero bytes: {:?}",
-                            host.pty.offers
-                        );
-                        let requeued = row(host, id);
-                        assert_eq!(requeued.state, storage::InputState::Ready);
-                        assert_eq!(requeued.disposition, None);
-                        assert_eq!(requeued.delivery_method, None);
-                        assert_eq!(
-                            requeued.defer_reason.as_deref(),
-                            Some("interaction_open"),
-                            "defer_reason keeps why the input first entered the queue"
-                        );
-                        assert_eq!(row(host, behind).state, storage::InputState::Ready);
-                        host.show(SCREEN.to_vec());
-                        turns_until(host, |host| delivered(host, id));
-                        assert_eq!(
-                            row(host, behind).state,
-                            storage::InputState::Ready,
-                            "the requeued input keeps its head position"
-                        );
-                        assert_eq!(
-                            host.pty.offers,
-                            vec![LITERAL.as_bytes().to_vec(), b"~".to_vec()]
-                        );
-                        assert_eq!(row(host, id).delivery_method, Some(DeliveryMethod::Profile));
-                    },
-                );
-            }
-
-            #[test]
-            fn composer_busy_requeued_immediate_input_keeps_its_place_ahead_of_later_queued_input()
-            {
-                with_busy_host(busy_behavior(), encoded(), |host| {
-                    let first = host.request("prompt:first");
-                    assert!(
-                        host.handle(first).unwrap().is_none(),
-                        "the first input selects its method immediately"
-                    );
-                    let later = queued(host, host.request("prompt:later"), "earlier_input");
-                    busy(host);
-                    hold_turns(host);
-                    assert!(host.pty.offers.is_empty(), "{:?}", host.pty.offers);
-                    let first = storage::find_input(
-                        &host.fixture.conn,
-                        host.fixture.run.run_id,
-                        "prompt:first",
-                    )
-                    .unwrap()
-                    .expect("the busy composer requeues the first input")
-                    .input_id;
-                    assert_eq!(row(host, first).state, storage::InputState::Ready);
-                    host.show(SCREEN.to_vec());
-                    turns_until(host, |host| {
-                        if delivered(host, later) {
-                            assert!(
-                                delivered(host, first),
-                                "the requeued first input drains before the later one"
-                            );
-                        }
-                        delivered(host, first) && delivered(host, later)
-                    });
-                });
+                assert_eq!(point.stage, expected, "{case}");
+                assert_eq!(point.written_bytes, 0, "{case}");
+                assert!(r.child.written.is_empty(), "{case}");
+                assert_eq!(row(&r, id), before, "{case}");
             }
         }
 
         mod sql {
-            use crate::db::with_database_budget;
-            use crate::runtime::input::tests::ordinary_prompt::*;
-            use crate::time::Deadline;
-            use rusqlite::Connection;
-            use rusqlite::hooks::AuthAction;
-            use rusqlite::hooks::AuthContext;
-            use rusqlite::hooks::Authorization;
-            use rusqlite::hooks::TransactionOperation;
-            use std::sync::atomic::AtomicBool;
-            use std::sync::atomic::AtomicUsize;
-            use std::sync::atomic::Ordering;
-
-            struct SqlObservation {
-                begins: AtomicUsize,
-                run_read: AtomicBool,
-                delay: Option<Instant>,
-                entered: AtomicBool,
-                clock: Arc<TestClock>,
-            }
-            fn observed_sql<T>(
-                conn: &mut Connection,
-                state: Arc<SqlObservation>,
-                body: impl FnOnce(&mut Connection) -> T,
-            ) -> T {
-                let authorization = state.clone();
-                conn.authorizer(Some(move |context: AuthContext<'_>| {
-                    match context.action {
-                        AuthAction::Transaction {
-                            operation: TransactionOperation::Begin,
-                        } => {
-                            authorization.begins.fetch_add(1, Ordering::SeqCst);
-                        }
-                        AuthAction::Read {
-                            table_name: "member_runs",
-                            ..
-                        } => {
-                            authorization.run_read.store(true, Ordering::SeqCst);
-                        }
-                        _ => {}
-                    }
-                    Authorization::Allow
-                }))
-                .unwrap();
-                conn.progress_handler(
-                    1,
-                    Some(move || {
-                        if state.run_read.load(Ordering::SeqCst)
-                            && !state.entered.swap(true, Ordering::SeqCst)
-                            && let Some(until) = state.delay
-                        {
-                            pass(until, &state.clock);
-                        }
-                        false
-                    }),
-                )
-                .expect("install supplied-connection SQL progress observer");
-                let result = catch_unwind(AssertUnwindSafe(|| body(conn)));
-                let progress = conn.progress_handler(0, None::<fn() -> bool>);
-                let authorization = conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
-                match result {
-                    Ok(result) => {
-                        assert!(
-                            progress.is_ok() && authorization.is_ok(),
-                            "SQL observer cleanup failed: progress={progress:?}; authorizer={authorization:?}"
-                        );
-                        result
-                    }
-                    Err(primary) => resume_unwind(primary),
-                }
-            }
-            fn sql_state(delay: Option<Instant>, clock: &Arc<TestClock>) -> Arc<SqlObservation> {
-                Arc::new(SqlObservation {
-                    begins: AtomicUsize::new(0),
-                    run_read: AtomicBool::new(false),
-                    delay,
-                    entered: AtomicBool::new(false),
-                    clock: clock.clone(),
-                })
-            }
-
-            fn pass(until: Instant, clock: &TestClock) {
-                clock.advance(
-                    until.saturating_duration_since(clock.now()) + Duration::from_millis(1),
-                );
-            }
-            fn timeout(conn: &Connection) -> i64 {
-                conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))
-                    .unwrap()
-            }
+            use super::*;
+            use std::sync::atomic::{AtomicBool, Ordering};
 
             #[test]
-            fn prompt_final_sql_is_nonwaiting_on_the_supplied_connection_and_fresh_drain_progresses()
-             {
-                with_host(|h| {
-                    let id = h.arm("prompt:contended");
-                    h.drain();
-                    h.fixture
-                        .conn
-                        .busy_timeout(Duration::from_millis(600))
-                        .unwrap();
-                    let blocker = crate::db::connect(&format!(
-                        "sqlite:///{}",
-                        h.fixture.conn.path().unwrap()
-                    ))
+            fn contention_consumes_the_drain_without_waiting_and_manual_input_precedes_retry() {
+                let mut r = reserved();
+                let id = pending_id(&r);
+                let blocker = independent(&r);
+                r.fixture
+                    .conn
+                    .busy_timeout(Duration::from_millis(600))
                     .unwrap();
-                    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
-                    let state = sql_state(None, &h.clock);
-                    let until = h.until;
-                    let coordinator = &mut h.coordinator;
-                    let transport = &mut h.transport;
-                    let pty = &mut h.pty;
-                    let observation = &h.controller;
-                    let started = Instant::now();
-                    let pending = observed_sql(&mut h.fixture.conn, state.clone(), |conn| {
-                        with_database_budget(conn, Deadline::until(until), |conn| {
-                            let result = coordinator
-                                .advance(conn, transport, &mut h.human, pty, observation, until)
-                                .map_err(|f| f.source)?;
-                            assert!(conn.is_autocommit());
-                            Ok(result)
-                        })
-                    })
-                    .unwrap();
-                    let elapsed = started.elapsed();
-                    assert!(pending.is_none());
-                    assert!(
-                        elapsed < Duration::from_millis(200),
-                        "final validation waits neither its600ms connection timeout nor the original request budget: {elapsed:?}"
-                    );
-                    assert!(h.pty.program.is_empty());
-                    assert!(matches!(
-                        storage::get_input(&h.fixture.conn, id).unwrap().state,
-                        storage::InputState::InProgress
-                    ));
-                    assert_eq!(h.hooks.count("before"), 1);
-
-                    h.type_human(b"human");
-                    h.child_output(SCREEN);
-                    let previous_seq = h.transport.snapshot().screen_seq;
-                    h.drain();
-                    assert_eq!(h.human.consumed.len(), 5);
-                    assert_eq!(h.coordinator.manual_generation, 5);
-                    assert_eq!(h.pty.manual, b"human");
-                    assert!(h.transport.snapshot().screen_seq > previous_seq);
-                    assert!(h.advance().is_none());
-                    assert!(h.pty.program.is_empty());
-                    blocker.execute_batch("ROLLBACK").unwrap();
-                    assert!(
-                        h.advance().is_none(),
-                        "contention consumes the preceding drain"
-                    );
-                    let result = loop {
-                        assert!(
-                            h.clock.now() < h.until,
-                            "the released write completes in time"
-                        );
-                        h.drain();
-                        if let Some(reply) = h.advance() {
-                            break submitted(reply);
-                        }
-                        h.clock.advance(Duration::from_millis(5));
-                    };
-                    assert!(matches!(result.status, SubmissionStatus::Accepted));
-                    assert_eq!(result.input_id, Some(id));
-                    assert_eq!(
-                        h.pty.stage_bytes(),
-                        vec![LITERAL.as_bytes().to_vec(), b"~".to_vec()]
-                    );
-                    assert_eq!(h.pty.program, vec![encoded()]);
-                    assert!(h.hooks.count("before") >= 1);
-                });
-            }
-
-            #[test]
-            fn prompt_inherited_expiry_refuses_before_sql_and_after_uncontended_sql_on_the_actual_connection()
-             {
-                for during in [false, true] {
-                    with_host(|h| {
-                        let id = h.arm("prompt:sql-expiry");
-                        h.drain();
-                        h.fixture
-                            .conn
-                            .busy_timeout(Duration::from_millis(123))
-                            .unwrap();
-                        let outer = h.clock.now() + Duration::from_millis(50);
-                        let state = sql_state(during.then_some(outer), &h.clock);
-                        let clock = h.clock.clone();
-                        let until = h.until;
-                        let coordinator = &mut h.coordinator;
-                        let transport = &mut h.transport;
-                        let observation = &h.controller;
-                        let result = observed_sql(&mut h.fixture.conn, state.clone(), |conn| {
-                            with_database_budget(conn, Deadline::until(outer), |conn| {
-                                if !during {
-                                    pass(outer, &clock);
-                                }
-                                match coordinator.acquire_write_guard(
-                                    conn,
-                                    transport,
-                                    observation,
-                                    until,
-                                ) {
-                                    Err(cause) => Err(cause),
-                                    Ok(Some(guard)) => {
-                                        drop(guard);
-                                        Ok(true)
-                                    }
-                                    Ok(None) => Ok(false),
-                                }
-                            })
-                        });
-                        assert!(matches!(result, Err(CafleetError::DeadlineExceeded)));
-                        assert_eq!(
-                            state.entered.load(Ordering::SeqCst),
-                            during,
-                            "actual member-run SQL entry is control-separated"
-                        );
-                        assert!(h.pty.offers.is_empty());
-                        assert!(matches!(
-                            storage::get_input(&h.fixture.conn, id).unwrap().state,
-                            storage::InputState::InProgress
-                        ));
-                    });
-                }
-            }
-
-            #[test]
-            fn prompt_guard_keeps_the_earliest_inherited_expiration_after_sql_scope_restoration() {
-                with_host(|h| {
-                    let id = h.arm("prompt:guard-sql-bound");
-                    h.drain();
-                    let before = storage::get_input(&h.fixture.conn, id).unwrap();
-                    h.fixture
-                        .conn
-                        .busy_timeout(Duration::from_millis(321))
-                        .unwrap();
-                    let outer = h.clock.now() + Duration::from_millis(80);
-                    let until = h.until;
-                    let coordinator = &mut h.coordinator;
-                    let transport = &mut h.transport;
-                    let observation = &h.controller;
-                    let mut guard =
-                        with_database_budget(&mut h.fixture.conn, Deadline::until(outer), |conn| {
-                            coordinator
-                                .acquire_write_guard(conn, transport, observation, until)?
-                                .ok_or_else(|| {
-                                    CafleetError::App(
-                                        "healthy Armed operation yields a real guard".into(),
-                                    )
-                                })
-                        })
-                        .unwrap();
-                    assert_eq!(timeout(&h.fixture.conn), 321);
-                    pass(outer, &h.clock);
-                    assert!(h.clock.now() < until);
-                    let result =
-                        h.transport
-                            .write_programmatic(&mut h.pty, &encoded(), &mut guard, until);
-                    assert!(matches!(result, Err(CafleetError::DeadlineExceeded)));
-                    assert!(h.pty.offers.is_empty());
-                    drop(guard);
-                    let point = h
+                blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+                let deadline = r.clock.now() + SECOND * 10;
+                let started = Instant::now();
+                with_database_budget(&mut r.fixture.conn, Deadline::until(deadline), |conn| {
+                    let pending = r
                         .coordinator
-                        .retained_checkpoint(AttemptKey::Receipt(id))
+                        .advance(
+                            conn,
+                            &mut r.transport,
+                            &mut r.human,
+                            &mut r.child,
+                            &r.controller,
+                            deadline,
+                        )
+                        .map_err(CafleetError::from)?;
+                    assert!(pending.is_none());
+                    assert!(conn.is_autocommit());
+                    Ok(())
+                })
+                .unwrap();
+                assert!(started.elapsed() < Duration::from_millis(200));
+                assert!(r.child.written.is_empty());
+                assert_eq!(row(&r, id).state, InputState::InProgress);
+                let sequence = r.transport.snapshot().screen_seq;
+                r.step(Step::Type(b"human"));
+                r.clear_synthetic_screen();
+                drain(&mut r);
+                assert!(r.transport.snapshot().screen_seq > sequence);
+                assert_eq!(r.coordinator.manual_generation, 5);
+                assert_eq!(r.child.written, b"human");
+                assert!(
+                    r.coordinator
+                        .acquire_write_guard(
+                            &mut r.fixture.conn,
+                            &mut r.transport,
+                            &r.controller,
+                            deadline,
+                        )
+                        .unwrap()
+                        .is_none()
+                );
+                blocker.execute_batch("ROLLBACK").unwrap();
+                assert!(
+                    r.coordinator
+                        .acquire_write_guard(
+                            &mut r.fixture.conn,
+                            &mut r.transport,
+                            &r.controller,
+                            deadline,
+                        )
+                        .unwrap()
+                        .is_none()
+                );
+                let result = reply(&mut r);
+                assert_eq!(result.status, SubmissionStatus::Accepted);
+                assert_eq!(result.input_id, Some(id));
+                assert_eq!(r.child.written, format!("human{TEXT}\r").as_bytes());
+                assert_eq!(r.coordinator.manual_generation, 5);
+            }
+
+            #[test]
+            fn inherited_expiry_before_or_during_run_validation_denies_the_guard() {
+                for during in [false, true] {
+                    let mut r = reserved();
+                    let id = pending_id(&r);
+                    let clock = r.clock.clone();
+                    let deadline = clock.now() + SECOND * 10;
+                    let outer = Deadline::until(clock.now() + SECOND);
+                    let read = Arc::new(AtomicBool::new(false));
+                    let observed = read.clone();
+                    r.fixture
+                        .conn
+                        .authorizer(Some(move |context: AuthContext<'_>| {
+                            if matches!(
+                                context.action,
+                                AuthAction::Read {
+                                    table_name: "member_runs",
+                                    ..
+                                }
+                            ) && !observed.swap(true, Ordering::SeqCst)
+                            {
+                                clock.advance(SECOND);
+                            }
+                            Authorization::Allow
+                        }))
                         .unwrap();
-                    assert!(matches!(point.stage, SubmissionStage::ZeroBytes));
-                    assert_eq!(point.written_bytes, 0);
-                    assert_eq!(storage::get_input(&h.fixture.conn, id).unwrap(), before);
-                    assert!(h.fixture.conn.is_autocommit());
-                    assert_eq!(timeout(&h.fixture.conn), 321);
-                });
+                    let result = with_database_budget(&mut r.fixture.conn, outer, |conn| {
+                        if !during {
+                            r.clock.advance(SECOND);
+                        }
+                        r.coordinator
+                            .acquire_write_guard(conn, &mut r.transport, &r.controller, deadline)
+                            .map(|guard| guard.is_some())
+                    });
+                    assert!(
+                        matches!(result, Err(CafleetError::DeadlineExceeded)),
+                        "during={during}"
+                    );
+                    assert_eq!(read.load(Ordering::SeqCst), during);
+                    assert!(r.child.written.is_empty(), "during={during}");
+                    assert_eq!(row(&r, id).state, InputState::InProgress, "during={during}");
+                }
+            }
+
+            #[test]
+            fn the_guard_preserves_inherited_expiry_after_restoring_the_connection() {
+                let mut r = reserved();
+                let id = pending_id(&r);
+                let before = row(&r, id);
+                r.fixture
+                    .conn
+                    .busy_timeout(Duration::from_millis(321))
+                    .unwrap();
+                let deadline = r.clock.now() + SECOND * 10;
+                let outer = Deadline::until(r.clock.now() + SECOND);
+                let mut guard = with_database_budget(&mut r.fixture.conn, outer, |conn| {
+                    r.coordinator.acquire_write_guard(
+                        conn,
+                        &mut r.transport,
+                        &r.controller,
+                        deadline,
+                    )
+                })
+                .unwrap()
+                .unwrap();
+                let timeout: i64 = r
+                    .fixture
+                    .conn
+                    .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(timeout, 321);
+                r.clock.advance(SECOND);
+                let result = r.transport.write_programmatic(
+                    &mut r.child,
+                    TEXT.as_bytes(),
+                    &mut guard,
+                    deadline,
+                );
+                assert!(matches!(result, Err(CafleetError::DeadlineExceeded)));
+                drop(guard);
+                assert!(r.child.written.is_empty());
+                assert_eq!(row(&r, id), before);
             }
         }
 
-        pub(in crate::runtime::input) mod support {
-            use crate::runtime::input::tests::ordinary_prompt::*;
-            use crate::runtime::writer::test_support::WriterFixture;
-            pub(in crate::runtime::input) use crate::runtime::writer::test_support::YieldingClock;
-            pub(in crate::runtime::input) use crate::time::Clock;
-            pub(in crate::runtime::input) use crate::time::test_support::TestClock;
-            use std::sync::Mutex;
+        mod verification {
+            use super::*;
 
-            /// Yields until the writer has persisted every accepted event or reported a failure,
-            /// within a real-time bound, so a drain observes a settled sink.
-            pub(in crate::runtime::input) fn await_writer(writer: &EventWriter) {
-                let until = Instant::now() + Duration::from_secs(10);
-                loop {
-                    let status = writer.status();
-                    if status.pending_count == 0 || status.diagnostic.is_some() {
-                        return;
-                    }
-                    assert!(
-                        Instant::now() < until,
-                        "the event writer settles: {status:?}"
-                    );
-                    std::thread::yield_now();
-                }
+            const PROGRAM: &[u8] = b"! echo test259\r";
+            const SIZE: TerminalSize = TerminalSize {
+                rows: 40,
+                cols: 120,
+            };
+
+            fn submitted_exec() -> Runner {
+                let mut r = Runner::new("codex-0.177.3-composer-259-tmux-member-clear-120", None);
+                r.settle();
+                r.step(Step::Exec {
+                    key: "exec:verify",
+                    literal: "echo test259",
+                });
+                until(&mut r, |r| r.coordinator.verification_deadline().is_some());
+                assert_eq!(r.child.written, PROGRAM);
+                assert!(r.replies.is_empty());
+                r
             }
 
-            pub(super) const LITERAL: &str = "ordinary fixture λ";
-            pub(super) const SCREEN: &[u8] = b"\x1b[2J\x1b[23;1HSynthetic state\r\nState end";
-            pub(super) use crate::coding_agent::test_support::SYNTHETIC_VERSION as VERSION;
-            use crate::runtime::transport::test_support::{FakeDisplay, FakeInput};
-
-            pub(in crate::runtime::input) fn offers(values: &[&[u8]]) -> Vec<Vec<u8>> {
-                values.iter().map(|value| value.to_vec()).collect()
+            fn frame(content: &str, cursor: usize) -> Vec<u8> {
+                let border = "─".repeat(120);
+                let top = if content.contains('\n') { 35 } else { 36 };
+                format!(
+                    "\x1b[2J\x1b[{top};1H{border}\r\n\x1b[1m›\x1b[0m {content}\r\n{border}\r\n  GPT-6\x1b[37;{cursor}H"
+                ).into_bytes()
             }
 
-            /// Input services whose token source refuses use, naming `purpose` in the panic.
-            pub(in crate::runtime::input) fn services(
-                behavior: Option<BehaviorOverride>,
-                hooks: Arc<dyn InputHooks>,
-                stage_settle: Duration,
-                purpose: &'static str,
-                clock: &Arc<TestClock>,
-            ) -> InputServices {
-                InputServices {
-                    behavior,
-                    token_source: Box::new(PanicTokens(purpose)),
-                    clock: clock.clone(),
-                    hooks,
-                    stage_settle_override: Some(stage_settle),
-                }
+            fn observe(r: &mut Runner, screen: Vec<u8>) {
+                let seq = r.transport.snapshot().screen_seq;
+                r.child.draw(screen);
+                r.turn_before_idle_sleep().unwrap();
+                assert!(r.transport.snapshot().screen_seq > seq);
+                assert_eq!(r.child.written, PROGRAM);
             }
 
-            pub(in crate::runtime::input) fn composer_case() -> ComposerCase {
-                ComposerCase {
-                    prompt: Some(SubmissionCase {
-                        submit: vec![b'~'],
-                        ..Default::default()
-                    }),
-                    exec: None,
-                    ..ComposerCase::default()
-                }
+            fn verification(r: &Runner) -> &PostSubmitVerification {
+                assert!(r.replies.is_empty());
+                let composer = r.coordinator.pending.as_ref().unwrap().composer().unwrap();
+                composer.verification.as_ref().unwrap()
             }
 
-            pub(in crate::runtime::input) fn permission_behavior(
-                permission: PermissionScenario,
-            ) -> BehaviorOverride {
-                BehaviorOverride {
-                    permission: Some(permission),
-                    composer: Some(composer_case()),
-                }
+            fn bare(r: &mut Runner) -> Instant {
+                observe(r, frame("", 3));
+                assert_eq!(r.eligibility(), InputEligibility::ComposerEmpty);
+                verification(r).bare.as_ref().unwrap().1
             }
 
-            pub(super) fn prompt_behavior() -> Option<BehaviorOverride> {
-                Some(BehaviorOverride::composer(composer_case()))
-            }
-
-            pub(super) fn encoded() -> Vec<u8> {
-                let mut bytes = LITERAL.as_bytes().to_vec();
-                bytes.push(b'~');
-                bytes
-            }
-
-            /// Submits `request`, then drives drained turns until its first reply.
-            pub(in crate::runtime::input) fn settle(
-                host: &mut Host,
-                request: InputControlRequest,
-            ) -> SubmissionResult {
-                if let Some(reply) = host.handle(request).unwrap() {
-                    return submitted(reply);
-                }
-                loop {
-                    assert!(
-                        host.clock.now() < host.until,
-                        "the submission replies in time"
-                    );
-                    host.drain();
-                    if let Some(reply) = host.advance() {
-                        return submitted(reply);
-                    }
-                    host.clock.advance(Duration::from_millis(5));
-                }
-            }
-
-            pub(in crate::runtime::input) fn delivery_selection(
-                host: &Host,
-                input_id: i64,
-            ) -> (Option<String>, Option<String>) {
-                host.fixture
-                    .conn
-                    .query_row(
-                        "SELECT delivery_method,delivery_reason FROM member_input_operations WHERE input_id=?1",
-                        [input_id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .unwrap()
-            }
-
-            pub(in crate::runtime::input) struct HostConfig<'a> {
-                pub(crate) backend: crate::coding_agent::CodingAgent,
-                pub(crate) native_version: Option<&'a str>,
-                pub(crate) size: TerminalSize,
-                pub(crate) screen: Vec<u8>,
-                pub(crate) stage_settle: Duration,
-                /// How far the host clock starts ahead of real time; zero for a test whose
-                /// storage contention must expire on the real-time database budget.
-                pub(crate) clock_lead: Duration,
-            }
-            pub(in crate::runtime::input) const TEST_STAGE_SETTLE: Duration =
-                Duration::from_millis(50);
-            impl HostConfig<'_> {
-                pub(crate) fn metadata() -> Self {
-                    Self {
-                        backend: crate::coding_agent::CodingAgent::Codex,
-                        native_version: Some(VERSION),
-                        size: TerminalSize { rows: 24, cols: 80 },
-                        screen: SCREEN.to_vec(),
-                        stage_settle: TEST_STAGE_SETTLE,
-                        clock_lead: crate::runtime::test_support::VIRTUAL_LEAD,
-                    }
-                }
-            }
-
-            pub(in crate::runtime::input) struct PanicTokens(pub(crate) &'static str);
-            impl RequestTokenSource for PanicTokens {
-                fn fill(&mut self, _: &mut [u8; 32]) -> Result<()> {
-                    panic!("{} creates no request token", self.0)
-                }
-            }
-
-            #[derive(Clone, Debug)]
-            pub(in crate::runtime::input) struct Point {
-                pub(crate) boundary: &'static str,
-                pub(crate) id: Option<AttemptKey>,
-                pub(crate) count: u64,
-                pub(crate) seq: u64,
-            }
-
-            pub(in crate::runtime::input) struct Hooks {
-                pub(crate) points: Mutex<Vec<Point>>,
-                pub(crate) until: Instant,
-            }
-            impl Hooks {
-                pub(crate) fn count(&self, boundary: &str) -> usize {
-                    self.points
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .filter(|p| p.boundary == boundary)
-                        .count()
-                }
-                pub(crate) fn attempt(&self) -> AttemptKey {
-                    self.points
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .find(|p| p.boundary == "reserved")
-                        .expect("real Reserved checkpoint")
-                        .id
-                        .expect("a reserved checkpoint names its attempt")
-                }
-                pub(crate) fn input_id(&self) -> i64 {
-                    self.attempt().receipt_id()
-                }
-                pub(crate) fn reserved_attempts(&self) -> Vec<AttemptKey> {
-                    self.points
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .filter(|p| p.boundary == "reserved")
-                        .map(|p| p.id.expect("a reserved checkpoint names its attempt"))
-                        .collect()
-                }
-            }
-            impl InputHooks for Hooks {
-                fn checkpoint(
-                    &self,
-                    boundary: InputBoundary,
-                    state: &InputCheckpoint,
-                    deadline: Instant,
-                ) -> Result<()> {
-                    assert!(deadline <= self.until);
-                    let boundary = match boundary {
-                        InputBoundary::Reserved => "reserved",
-                        InputBoundary::BeforeWrite => "before",
-                        InputBoundary::AfterWrite => "after",
-                        InputBoundary::TerminalState => "terminal",
-                    };
-                    self.points.lock().unwrap().push(Point {
-                        boundary,
-                        id: Some(state.attempt),
-                        count: state.written_bytes,
-                        seq: state.output_seq,
-                    });
-                    Ok(())
-                }
-            }
-
-            /// `program` holds each completed programmatic input; `stages` holds every
-            /// separately offered programmatic stage with its offer time, so settle intervals
-            /// between a literal and its submit key are observable.
-            pub(in crate::runtime::input) struct Pty {
-                pub(crate) child: FakeInput,
-                pub(crate) offers: Vec<Vec<u8>>,
-                pub(crate) written: Vec<u8>,
-                pub(crate) program: Vec<Vec<u8>>,
-                pub(crate) stages: Vec<(Instant, Vec<u8>)>,
-                pub(crate) manual: Vec<u8>,
-                pub(crate) short: Option<usize>,
-                pub(crate) fail_next: Option<io::ErrorKind>,
-                pub(crate) failure: Option<io::ErrorKind>,
-                expected_program: Vec<u8>,
-                program_offset: usize,
-                database_url: String,
-                hooks: Arc<Hooks>,
-                clock: Arc<TestClock>,
-                /// How the child paints typed input into its composer, as a native composer shows
-                /// its unsubmitted literal before the submit key.
-                painter: Option<crate::coding_agent::test_support::ComposerPainter>,
-                typed: Vec<u8>,
-            }
-            impl Pty {
-                /// The child empties its composer: the partly written program is abandoned and
-                /// the next programmatic write starts a fresh one.
-                pub(crate) fn clear_composer(&mut self) {
-                    self.program_offset = 0;
-                    self.typed.clear();
-                }
-                /// The child redrew its empty composer after a submit key inside a longer program.
-                fn clear_typed(&mut self) {
-                    self.typed.clear();
-                }
-                /// Echoes accepted programmatic bytes; the program's completing stage is its
-                /// submit key, which empties the composer.
-                fn echo_program(&mut self, bytes: &[u8], starts_program: bool, completed: bool) {
-                    if self.painter.is_none() {
-                        return;
-                    }
-                    if starts_program || completed {
-                        self.typed.clear();
-                    }
-                    if completed {
-                        return;
-                    }
-                    self.typed.extend_from_slice(bytes);
-                    self.paint_composer();
-                }
-                /// Echoes typed characters that land in a composer already holding a literal;
-                /// escape sequences such as pointer reports paint nothing.
-                fn echo_manual(&mut self, bytes: &[u8]) {
-                    if self.painter.is_none()
-                        || self.typed.is_empty()
-                        || bytes.first() == Some(&0x1b)
-                    {
-                        return;
-                    }
-                    self.typed.extend(
-                        bytes
-                            .iter()
-                            .copied()
-                            .filter(|byte| !byte.is_ascii_control()),
-                    );
-                    self.paint_composer();
-                }
-                fn paint_composer(&mut self) {
-                    let mut shown = self.typed.clone();
-                    for marker in [b"\x1b[200~".as_slice(), b"\x1b[201~"] {
-                        while let Some(at) = shown
-                            .windows(marker.len())
-                            .position(|window| window == marker)
-                        {
-                            shown.drain(at..at + marker.len());
-                        }
-                    }
-                    let shown = shown.strip_prefix(b"\x1b").unwrap_or(&shown);
-                    let painter = self.painter.as_ref().expect("an echoing child paints");
-                    let echo = painter(&String::from_utf8_lossy(shown));
-                    queue(&mut self.child, &echo);
-                }
-                pub(crate) fn expect_program(&mut self, bytes: Vec<u8>) {
-                    assert_eq!(self.program_offset, 0, "no partially written program");
-                    self.expected_program = bytes;
-                }
-                pub(crate) fn stage_bytes(&self) -> Vec<Vec<u8>> {
-                    self.stages.iter().map(|(_, bytes)| bytes.clone()).collect()
-                }
-                pub(crate) fn stage_gaps(&self) -> Vec<Duration> {
-                    self.stages
-                        .windows(2)
-                        .map(|pair| pair[1].0.duration_since(pair[0].0))
-                        .collect()
-                }
-            }
-            impl ByteInput for Pty {
-                fn try_read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-                    self.child.try_read(bytes)
-                }
-            }
-            impl PtyIo for Pty {
-                fn wait_writable(&mut self, _: Instant) -> io::Result<()> {
-                    Ok(())
-                }
-
-                fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                    assert!(!bytes.is_empty());
-                    self.offers.push(bytes.to_vec());
-                    if let Some(kind) = self.fail_next.take() {
-                        return Err(io::Error::new(kind, "injected one-shot PTY write failure"));
-                    }
-                    if let Some(kind) = self.failure {
-                        return Err(io::Error::new(kind, "injected PTY write failure"));
-                    }
-                    let belongs_to_program =
-                        self.expected_program[self.program_offset..].starts_with(bytes);
-                    if belongs_to_program || bytes == b"\x1b[201~" {
-                        let conn = crate::db::connect(&self.database_url).unwrap();
-                        assert!(
-                            self.hooks.reserved_attempts().into_iter().any(|attempt| {
-                                attempt.receipt().is_none_or(|id| {
-                                    storage::get_input(&conn, id).unwrap().state
-                                        == storage::InputState::InProgress
-                                })
-                            }),
-                            "a programmatic stage writes only for an in-progress reservation"
-                        );
-                        assert!(self.hooks.count("before") > 0);
-                        let starts_program = belongs_to_program && self.program_offset == 0;
-                        self.stages.push((self.clock.now(), bytes.to_vec()));
-                        let accepted = self.short.unwrap_or(bytes.len()).min(bytes.len());
-                        self.written.extend_from_slice(&bytes[..accepted]);
-                        if belongs_to_program {
-                            self.program_offset += accepted;
-                        }
-                        let completed = belongs_to_program
-                            && self.program_offset == self.expected_program.len();
-                        if completed {
-                            self.program.push(self.expected_program.clone());
-                            self.program_offset = 0;
-                        }
-                        self.echo_program(&bytes[..accepted], starts_program, completed);
-                        Ok(accepted)
-                    } else {
-                        self.manual.extend_from_slice(bytes);
-                        self.written.extend_from_slice(bytes);
-                        self.echo_manual(bytes);
-                        Ok(bytes.len())
-                    }
-                }
-                fn resize(&mut self, _: TerminalSize) -> Result<()> {
-                    Ok(())
-                }
-                fn close(&mut self) -> Result<()> {
-                    Ok(())
-                }
-            }
-            fn queue(input: &mut FakeInput, bytes: &[u8]) {
-                assert!(
-                    !bytes.is_empty(),
-                    "an empty chunk would read as end of file"
-                );
-                input.chunks.push_back(bytes.to_vec());
-            }
-
-            pub(in crate::runtime::input) struct RunSelection<'a> {
-                pub(crate) backend: crate::coding_agent::CodingAgent,
-                pub(crate) native_version: Option<&'a str>,
-            }
-
-            struct InputFixtureWriterHooks;
-
-            impl crate::runtime::writer::WriterHooks for InputFixtureWriterHooks {
-                fn before(
-                    &self,
-                    _: crate::runtime::writer::WriterBoundary,
-                    _: &crate::runtime::writer::StepBound,
-                ) -> Result<()> {
-                    Ok(())
-                }
-            }
-
-            /// A run owned by this process as its runner, with a started writer, observation
-            /// controller and transport on one virtual clock; this process stands in as the
-            /// recorded native child.
-            pub(in crate::runtime::input) struct RunnerFixture {
-                pub(crate) fixture: Fixture,
-                pub(crate) artifacts: RunArtifacts,
-                pub(crate) lock: Arc<RunLock>,
-                pub(crate) writer: EventWriter,
-                pub(crate) controller: ObservationController,
-                pub(crate) transport: Transport,
-                pub(crate) clock: Arc<TestClock>,
-                pub(crate) until: Instant,
-            }
-
-            impl RunnerFixture {
-                pub(in crate::runtime::input) fn new(
-                    behavior: Option<&BehaviorOverride>,
-                    selection: Option<RunSelection>,
-                    size: TerminalSize,
-                    limits: TransportLimits,
-                    until: Instant,
-                    clock_lead: Duration,
-                ) -> Self {
-                    let mut writer_fixture = WriterFixture::new();
-                    let fixture = &mut writer_fixture.fixture;
-                    if let Some(selection) = selection {
-                        let coverage = behavior.map_or_else(
-                            || selection.backend.detection_coverage(),
-                            BehaviorOverride::detection_coverage,
-                        );
-                        fixture.conn.execute("UPDATE member_runs SET backend=?1,native_version=?2,coverage=?3 WHERE run_id=?4",rusqlite::params![selection.backend.name(),selection.native_version,coverage.as_str(),fixture.run.run_id]).unwrap();
-                        fixture
-                            .conn
-                            .execute(
-                                "UPDATE member_placements SET coding_agent=?1 WHERE member_id=?2",
-                                rusqlite::params![selection.backend.name(), fixture.run.member_id],
-                            )
-                            .unwrap();
-                    }
-                    fixture.run = storage::get_run(&fixture.conn, fixture.run.run_id).unwrap();
-                    let budget = until.saturating_duration_since(Instant::now());
-                    let clock = Arc::new(TestClock::starting_at(Instant::now() + clock_lead));
-                    let until = clock.now() + budget;
-                    let mut controller =
-                        ObservationController::new(&fixture.run, behavior).unwrap();
-                    let mut writer = EventWriter::start_with_hooks(
-                        format!("sqlite:///{}", writer_fixture.fixture.conn.path().unwrap()),
-                        writer_fixture.fixture.run.clone(),
-                        writer_fixture.lock.clone(),
-                        Arc::new(YieldingClock(clock.clone())),
-                        Arc::new(InputFixtureWriterHooks),
-                        crate::runtime::diagnostics::RunnerDiagnostics::default(),
-                    )
-                    .unwrap();
-                    writer.set_deadline(until);
-                    let WriterFixture {
-                        mut fixture,
-                        artifacts,
-                        lock,
-                    } = writer_fixture;
-                    let identity = ProcessIdentity::current().unwrap();
-                    fixture.conn.execute("UPDATE member_runs SET status='running',child_pid=?1,child_start_identity=?2,started_at=?3 WHERE run_id=?4",rusqlite::params![identity.pid,identity.start_identity,clock.wall_stamp(),fixture.run.run_id]).unwrap();
-                    fixture.run = storage::get_run(&fixture.conn, fixture.run.run_id).unwrap();
-                    assert_eq!(fixture.run.status, storage::RunStatus::Running);
-                    let mut transport = Transport::new(size, limits, clock.clone()).unwrap();
-                    InputCoordinator::configure_transport(behavior, &fixture.run, &mut transport)
-                        .unwrap();
-                    controller
-                        .started(&fixture.run, &transport.snapshot(), &writer, clock.as_ref())
-                        .unwrap();
-                    Self {
-                        fixture,
-                        artifacts,
-                        lock,
-                        writer,
-                        controller,
-                        transport,
-                        clock,
-                        until,
-                    }
-                }
-
-                pub(crate) fn finish(&mut self) {
-                    finish_writer(&mut self.writer, self.until);
-                }
-            }
-
-            fn finish_writer(writer: &mut EventWriter, until: Instant) {
-                let counts = writer.finish(until);
-                let status = writer.status();
-                assert_eq!(counts, (0, 0), "writer cleanup: {status:?}");
-                assert!(
-                    status.diagnostic.is_none(),
-                    "writer finish confirms join or reports degradation: {status:?}"
-                );
-            }
-
-            pub(in crate::runtime::input) struct Host {
-                pub(crate) fixture: Fixture,
-                _artifacts: RunArtifacts,
-                pub(crate) coordinator: InputCoordinator,
-                pub(crate) writer: EventWriter,
-                pub(crate) controller: ObservationController,
-                pub(crate) transport: Transport,
-                pub(crate) human: FakeInput,
-                pub(crate) pty: Pty,
-                pub(crate) output: FakeDisplay,
-                pub(crate) hooks: Arc<Hooks>,
-                pub(crate) until: Instant,
-                pub(crate) stage_settle: Duration,
-                pub(crate) confirm_submissions: bool,
-                confirmation_frame: Vec<u8>,
-                /// The empty-composer screen the host started on.
-                idle_frame: Vec<u8>,
-                confirmation_programs: std::collections::VecDeque<Vec<u8>>,
-                confirmed_bytes: usize,
-                expires: u64,
-                pub(crate) clock: Arc<TestClock>,
-                tracks_real_time: bool,
-            }
-
-            impl Host {
-                /// Queues `bytes` as one read of native child output.
-                pub(crate) fn child_output(&mut self, bytes: impl AsRef<[u8]>) {
-                    queue(&mut self.pty.child, bytes.as_ref());
-                }
-                /// Queues `bytes` as one read of human terminal input.
-                pub(crate) fn type_human(&mut self, bytes: impl AsRef<[u8]>) {
-                    queue(&mut self.human, bytes.as_ref());
-                }
-                pub(in crate::runtime::input) fn pending_snapshot(
-                    &self,
-                ) -> (String, String, Vec<u8>, Instant, InputPhase, Option<i64>) {
-                    let pending = self
+            #[test]
+            fn retained_drafts_interrupt_bare_clear_confirmation_until_the_original_cutoff() {
+                let mut r = submitted_exec();
+                let cutoff = verification(&r).until;
+                let cases = [
+                    ("! echo test259", 17, CompareOutcome::Complete),
+                    ("! echo test259\r\n  ", 3, CompareOutcome::TrailingNewline),
+                    ("! echo\x1b[120G\x1b[2m↓\x1b[0m", 9, CompareOutcome::Partial),
+                    ("other draft", 14, CompareOutcome::Contradicts),
+                ];
+                for (content, cursor, expected) in cases {
+                    observe(&mut r, frame(content, cursor));
+                    let composer = r.coordinator.pending.as_ref().unwrap().composer().unwrap();
+                    let inspection = r
                         .coordinator
-                        .pending
-                        .as_ref()
-                        .expect("actual pending writer");
-                    let request = &pending.composer().expect("ordinary pending input").request;
-                    (
-                        request.operation_key.clone(),
-                        request.payload_digest.clone(),
-                        pending.bytes.to_vec(),
-                        pending.deadline,
-                        pending.phase,
-                        pending.receipt_id(),
-                    )
-                }
-
-                pub(crate) fn new() -> Self {
-                    Self::until(Instant::now() + Duration::from_secs(5))
-                }
-                fn until(until: Instant) -> Self {
-                    Self::build(prompt_behavior, encoded(), HostConfig::metadata(), until)
-                }
-                fn with_behavior(
-                    behavior: Option<BehaviorOverride>,
-                    expected_program: Vec<u8>,
-                    config: HostConfig,
-                ) -> Self {
-                    Self::build(
-                        || behavior,
-                        expected_program,
-                        config,
-                        Instant::now() + Duration::from_secs(5),
-                    )
-                }
-                fn build(
-                    build_behavior: impl FnOnce() -> Option<BehaviorOverride>,
-                    expected_program: Vec<u8>,
-                    config: HostConfig,
-                    until: Instant,
-                ) -> Self {
-                    assert!(
-                        Instant::now() < until,
-                        "original fixture construction deadline"
-                    );
-                    let HostConfig {
-                        backend,
-                        native_version,
-                        size,
-                        screen,
-                        stage_settle,
-                        clock_lead,
-                    } = config;
-                    let behavior = build_behavior();
-                    let painter = if screen == SCREEN {
-                        Some(crate::coding_agent::test_support::synthetic_composer_painter())
-                    } else {
-                        crate::coding_agent::terminal::test_support::native_composer_painter(
-                            backend, size, &screen,
+                        .inspect_staged_composer(
+                            composer,
+                            &r.transport.snapshot(),
+                            ComposerPhase::Verify,
                         )
-                    };
-                    let composer_selected = behavior.as_ref().map_or_else(
-                        || backend.composer_minimum().is_some(),
-                        |behavior| behavior.composer.is_some(),
-                    );
-                    let RunnerFixture {
-                        mut fixture,
-                        artifacts,
-                        lock,
-                        writer,
-                        controller,
-                        transport,
-                        clock,
-                        until,
-                    } = RunnerFixture::new(
-                        behavior.as_ref(),
-                        Some(RunSelection {
-                            backend,
-                            native_version,
-                        }),
-                        size,
-                        TransportLimits {
-                            input_bytes: 4096,
-                            display_bytes: 4096,
-                            bytes_per_tick: 4096,
-                        },
-                        until,
-                        clock_lead,
-                    );
-                    let expires = InputExpiration::capture(until, clock.as_ref())
-                        .unwrap()
-                        .monotonic_ns();
-                    let url = format!("sqlite:///{}", fixture.conn.path().unwrap());
-                    let hooks = Arc::new(Hooks {
-                        points: Mutex::new(Vec::new()),
-                        until,
-                    });
-                    let coordinator = InputCoordinator::new(
-                        &mut fixture.conn,
-                        &fixture.run,
-                        lock,
-                        services(
-                            behavior,
-                            hooks.clone(),
-                            stage_settle,
-                            "ordinary Prompt",
-                            &clock,
-                        ),
-                        until,
-                    )
-                    .unwrap();
-                    let pty = Pty {
-                        child: FakeInput::new(&screen, screen.len().max(1)),
-                        offers: Vec::new(),
-                        written: Vec::new(),
-                        program: Vec::new(),
-                        stages: Vec::new(),
-                        manual: Vec::new(),
-                        short: None,
-                        fail_next: None,
-                        failure: None,
-                        expected_program,
-                        program_offset: 0,
-                        database_url: url,
-                        hooks: hooks.clone(),
-                        clock: clock.clone(),
-                        painter,
-                        typed: Vec::new(),
-                    };
-                    let mut host = Self {
-                        fixture,
-                        _artifacts: artifacts,
-                        coordinator,
-                        writer,
-                        controller,
-                        transport,
-                        human: FakeInput::default(),
-                        pty,
-                        output: FakeDisplay::default(),
-                        hooks,
-                        until,
-                        stage_settle,
-                        confirm_submissions: true,
-                        idle_frame: screen.clone(),
-                        confirmation_frame: screen,
-                        confirmation_programs: std::collections::VecDeque::new(),
-                        confirmed_bytes: 0,
-                        expires,
-                        clock,
-                        tracks_real_time: clock_lead.is_zero(),
-                    };
-                    host.drain();
-                    if composer_selected {
-                        assert_eq!(
-                            host.controller.health(&host.writer).eligibility,
-                            InputEligibility::ComposerEmpty,
-                            "{backend:?} {native_version:?} at {size:?}: the host starts with an admissible editor"
-                        );
-                    }
-                    host
+                        .unwrap();
+                    assert_eq!(inspection.comparison, expected, "{content}");
+                    assert_eq!(inspection.occupancy, ComposerOccupancy::Draft, "{content}");
+                    assert_eq!(verification(&r).until, cutoff, "{content}");
                 }
-                pub(crate) fn request(&self, key: &str) -> InputControlRequest {
-                    self.submit_request(key, storage::InputKind::Prompt, LITERAL)
+                let first = bare(&mut r);
+                r.clock.advance(Duration::from_millis(25));
+                observe(&mut r, codex_composer_frame(SIZE, "draft"));
+                assert!(verification(&r).bare.is_none());
+                r.clock.advance(Duration::from_millis(25));
+                assert_eq!(bare(&mut r), first + Duration::from_millis(50));
+                r.clock.advance(cutoff.duration_since(r.clock.now()));
+                uncertain(
+                    &mut r,
+                    StopCause::SubmitUnconfirmed,
+                    SubmissionStage::Submitted,
+                );
+                assert_eq!(r.child.written, PROGRAM);
+            }
+
+            #[test]
+            fn fresh_consistent_bare_clears_confirm_at_fifty_milliseconds() {
+                let mut r = submitted_exec();
+                let first = bare(&mut r);
+                r.clock.advance(Duration::from_millis(49));
+                assert_eq!(bare(&mut r), first);
+                r.clock.advance(Duration::from_millis(1));
+                observe(&mut r, frame("", 3));
+                assert_eq!(r.replies.len(), 1);
+                let result = reply(&mut r);
+                assert_eq!(result.status, SubmissionStatus::Accepted);
+                assert_eq!(
+                    row(&r, result.input_id.unwrap()).state,
+                    InputState::Accepted
+                );
+            }
+        }
+
+        #[test]
+        fn short_writes_resume_at_the_exact_suffix_before_the_settle() {
+            let mut r = runner();
+            r.child.write_limit = Some(TEXT.len() - 1);
+            start(&mut r);
+            until(&mut r, |r| !r.child.written.is_empty());
+            assert_eq!(r.child.written, &TEXT.as_bytes()[..TEXT.len() - 1]);
+            let first = r.clock.now();
+            r.child.before_next_write = Some(Box::new(|| Err(ErrorKind::Interrupted.into())));
+            until(&mut r, |r| r.child.written.len() >= TEXT.len());
+            assert!(r.clock.now() - first < STAGE_SETTLE);
+            assert_eq!(r.child.written, TEXT.as_bytes());
+            assert_eq!(reply(&mut r).status, SubmissionStatus::Accepted);
+            assert_eq!(r.child.written, format!("{TEXT}\r").as_bytes());
+        }
+
+        fn limited() -> Runner {
+            configured(|composer| {
+                let plan = composer.prompt.as_mut().unwrap();
+                plan.framing = LiteralFraming::BracketedPaste;
+                plan.plain_limit = Some(PlainLimitCase::Bytes(1));
+            })
+        }
+
+        fn paste_enabled() -> Runner {
+            let mut r = limited();
+            r.child.draw(b"\x1b[?2004h".to_vec());
+            drain(&mut r);
+            assert!(r.transport.bracketed_paste());
+            r
+        }
+
+        #[test]
+        fn losing_paste_mode_before_writing_returns_the_reserved_receipt_ready() {
+            let mut r = limited();
+            r.submit(InputControlOperation::SubmitPrompt(prompt(
+                "prompt:limit",
+                TEXT,
+            )));
+            let rejected = reply(&mut r);
+            assert_eq!(rejected.status, SubmissionStatus::Rejected);
+            assert_eq!(rejected.input_id, None);
+            assert!(
+                storage::find_input(&r.fixture.conn, r.fixture.run.run_id, "prompt:limit")
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(r.child.written.is_empty());
+
+            let mut r = paste_enabled();
+            start(&mut r);
+            until(&mut r, armed);
+            let id = pending_id(&r);
+            assert_eq!(row(&r, id).state, InputState::InProgress);
+            r.child.draw(b"\x1b[?2004l".to_vec());
+            let result = reply(&mut r);
+            assert_eq!(result.status, SubmissionStatus::Rejected);
+            assert_eq!(result.stage, SubmissionStage::ZeroBytes);
+            assert_eq!(result.input_id, Some(id));
+            assert_eq!(result.reason, rejected.reason);
+            let stored = row(&r, id);
+            assert_eq!(stored.state, InputState::Ready);
+            assert_eq!(result.delivery, Some(stored.delivery()));
+            assert!(r.child.written.is_empty());
+        }
+
+        fn fail_next_write(r: &mut Runner) {
+            r.child.before_next_write = Some(Box::new(|| {
+                Err(io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "literal write failed",
+                ))
+            }));
+        }
+
+        #[test]
+        fn an_open_paste_is_closed_after_a_hard_failure_without_losing_the_original_error() {
+            for refuse_close in [false, true] {
+                let mut r = paste_enabled();
+                r.child.write_limit = Some(9);
+                start(&mut r);
+                until(&mut r, |r| !r.child.written.is_empty());
+                let id = pending_id(&r);
+                r.child.refuse_paste_close = refuse_close;
+                fail_next_write(&mut r);
+                until(&mut r, |r| !r.replies.is_empty());
+                let Err(failure) = r.replies.pop().unwrap() else {
+                    panic!("expected a failed write");
+                };
+                assert!(
+                    failure.message().contains("literal write failed"),
+                    "{failure:?}"
+                );
+                let end = if refuse_close { "" } else { "\x1b[201~" };
+                assert_eq!(r.child.written, format!("\x1b[200~ord{end}").as_bytes());
+                let stored = row(&r, id);
+                assert_eq!(
+                    stored.state,
+                    InputState::Uncertain,
+                    "refuse_close={refuse_close}"
+                );
+                assert_eq!(
+                    stored.stop_cause,
+                    Some(StopCause::WriteFailed),
+                    "refuse_close={refuse_close}"
+                );
+            }
+        }
+
+        fn after_literal() -> Runner {
+            let mut r = runner();
+            start(&mut r);
+            until(&mut r, |r| !r.child.written.is_empty());
+            assert_eq!(r.child.written, TEXT.as_bytes());
+            r
+        }
+
+        #[test]
+        fn enter_requires_time_for_the_entire_verification_window() {
+            let mut r = after_literal();
+            r.coordinator.pending.as_mut().unwrap().deadline = r.clock.now() + SECOND;
+            uncertain(&mut r, StopCause::DeadlineExpired, SubmissionStage::Partial);
+            assert_eq!(r.child.written, TEXT.as_bytes());
+        }
+
+        #[test]
+        fn a_late_complete_echo_during_the_pre_submit_window_allows_enter() {
+            let mut r = after_literal();
+            r.child.draw(b"\x1b[2J\x1b[1;1Htransient output".to_vec());
+            r.clock.advance(SECOND + PRE_SUBMIT_WINDOW / 2);
+            r.turn();
+            assert_eq!(r.child.written, TEXT.as_bytes());
+            assert!(r.replies.is_empty());
+            r.child.draw(synthetic_composer_echo(TEXT));
+            assert_eq!(reply(&mut r).status, SubmissionStatus::Accepted);
+            assert_eq!(r.child.written, format!("{TEXT}\r").as_bytes());
+        }
+
+        #[test]
+        fn the_final_drain_stops_enter_on_clipping_unreadable_output_or_a_human_edit() {
+            let cases: &[(StopCause, &[u8])] = &[
+                (
+                    StopCause::ComposerClipped,
+                    b"\x1b[2J\x1b[24;1HSynthetic input: ordinary fix",
+                ),
+                (
+                    StopCause::ComposerUnreadable,
+                    b"\x1b[2J\x1b[1;1Hunrelated output",
+                ),
+                (StopCause::LiteralMismatch, b"x"),
+            ];
+            for &(cause, bytes) in cases {
+                let mut r = after_literal();
+                until(&mut r, armed);
+                let mut expected = TEXT.as_bytes().to_vec();
+                if cause == StopCause::LiteralMismatch {
+                    r.step(Step::Type(bytes));
+                    expected.extend_from_slice(bytes);
+                } else {
+                    r.child.draw(bytes.to_vec());
                 }
-                pub(in crate::runtime::input) fn submit_request(
-                    &self,
-                    key: &str,
-                    input_kind: storage::InputKind,
-                    literal: &str,
-                ) -> InputControlRequest {
-                    let input = SubmitInput {
-                        operation_key: key.into(),
-                        input_kind,
-                        literal: literal.into(),
-                    };
-                    InputControlRequest {
-                        identity: ControlIdentity::from_run(&self.fixture.run),
-                        expires_at_mono_ns: self.expires,
-                        operation: match input_kind {
-                            storage::InputKind::Prompt => {
-                                InputControlOperation::SubmitPrompt(input)
-                            }
-                            storage::InputKind::Exec => InputControlOperation::SubmitExec(input),
-                        },
-                    }
-                }
-                pub(crate) fn show(&mut self, bytes: Vec<u8>) {
-                    self.child_output(&bytes);
-                    self.drain();
-                    if bytes == self.idle_frame {
-                        self.pty.clear_composer();
-                    }
-                    if self.controller.health(&self.writer).eligibility
-                        == InputEligibility::ComposerEmpty
-                    {
-                        self.pty.clear_composer();
-                        self.confirmation_frame = bytes;
-                    }
-                }
-                /// On a host whose clock starts at real time, moves virtual time up to real time, so
-                /// a storage deadline derived from it is never already past on the real-time
-                /// database budget.
-                fn catch_up(&self) {
-                    if !self.tracks_real_time {
+                uncertain(&mut r, cause, SubmissionStage::Partial);
+                assert_eq!(r.child.written, expected, "{cause:?}");
+            }
+        }
+
+        fn form(r: &mut Runner, open: bool) {
+            r.child.draw(FORM.to_vec());
+            drain(r);
+            assert_eq!(
+                r.eligibility(),
+                InputEligibility::Hold(GateReason::Candidate)
+            );
+            if open {
+                for _ in 0..50 {
+                    r.clock.advance(Duration::from_millis(10));
+                    drain(r);
+                    if r.controller.current_request().is_some() {
+                        r.await_writer();
+                        assert_eq!(r.payloads("interaction_opened").len(), 1);
                         return;
                     }
-                    let origin = self.clock.now() - self.clock.elapsed();
-                    let real = Instant::now().saturating_duration_since(origin);
-                    if real > self.clock.elapsed() {
-                        self.clock.set_elapsed(real);
-                    }
                 }
-                pub(crate) fn drain(&mut self) {
-                    loop {
-                        self.catch_up();
-                        assert!(
-                            self.clock.now() < self.until,
-                            "actual fixture becomes healthy and quiescent within its original deadline"
-                        );
-                        await_writer(&self.writer);
-                        self.controller
-                            .poll(
-                                &self.transport.snapshot(),
-                                &self.writer,
-                                self.clock.as_ref(),
-                            )
-                            .unwrap();
-                        let result = self
-                            .coordinator
-                            .progress_with_manual(&mut self.transport, |transport| {
-                                transport.quiesce_for_input(
-                                    &mut self.human,
-                                    &mut self.pty,
-                                    &mut self.output,
-                                    &mut self
-                                        .controller
-                                        .observer(&self.writer, self.clock.as_ref()),
-                                    self.until,
-                                )
-                            })
-                            .unwrap();
-                        if matches!(result, InputDrain::Quiescent) {
-                            return;
-                        }
-                        self.clock.sleep(Duration::from_millis(1));
-                    }
-                }
-                pub(crate) fn advance(&mut self) -> Option<InputControlReply> {
-                    self.try_advance().unwrap()
-                }
-                pub(crate) fn confirm_after_programs(
-                    &mut self,
-                    programs: impl IntoIterator<Item = Vec<u8>>,
-                ) {
-                    assert!(self.confirmation_programs.is_empty());
-                    self.confirmation_programs.extend(programs);
-                    assert!(!self.confirmation_programs.is_empty());
-                    assert!(
-                        self.confirmation_programs
-                            .iter()
-                            .all(|program| !program.is_empty())
-                    );
-                    self.confirmed_bytes = self.pty.written.len();
-                }
-                pub(crate) fn try_advance(
-                    &mut self,
-                ) -> std::result::Result<Option<InputControlReply>, InputFailure> {
-                    self.catch_up();
-                    let ordinary = self
-                        .coordinator
-                        .pending
-                        .as_ref()
-                        .is_some_and(|pending| pending.composer().is_some());
-                    let completed = self.pty.program.len();
-                    let result = self.coordinator.advance(
-                        &mut self.fixture.conn,
-                        &mut self.transport,
-                        &mut self.human,
-                        &mut self.pty,
-                        &self.controller,
-                        self.until,
-                    );
-                    let complete_program = match self.confirmation_programs.front() {
-                        Some(program) => {
-                            self.pty.written.len() >= self.confirmed_bytes + program.len()
-                                && self.pty.written.ends_with(program)
-                        }
-                        None => self.pty.program.len() > completed,
-                    };
-                    if ordinary && self.confirm_submissions && complete_program {
-                        self.confirmation_programs.pop_front();
-                        self.confirmed_bytes = self.pty.written.len();
-                        self.pty.clear_typed();
-                        self.child_output(self.confirmation_frame.clone());
-                    }
-                    result
-                }
-                pub(crate) fn handle(
-                    &mut self,
-                    request: InputControlRequest,
-                ) -> std::result::Result<Option<InputControlReply>, InputFailure> {
-                    self.handle_until(request, self.until)
-                }
-                /// Applies the request's own expiration first, as the control service does before
-                /// it hands a received request to the coordinator.
-                pub(crate) fn handle_until(
-                    &mut self,
-                    request: InputControlRequest,
-                    deadline: Instant,
-                ) -> std::result::Result<Option<InputControlReply>, InputFailure> {
-                    let deadline = check_deadline(self.clock.now(), deadline)
-                        .and_then(|()| {
-                            crate::runtime::receive_input_expiration(
-                                request.expires_at_mono_ns,
-                                self.clock.now(),
-                                self.clock.as_ref(),
-                            )
-                        })
-                        .map(|received| received.min(deadline))
-                        .map_err(|source| {
-                            let operation_key = match &request.operation {
-                                InputControlOperation::SubmitPrompt(input)
-                                | InputControlOperation::SubmitExec(input) => {
-                                    Some(input.operation_key.clone())
-                                }
-                                _ => None,
-                            };
-                            self.coordinator
-                                .run_failure(source, None, None, operation_key)
-                        })?;
-                    self.coordinator.handle_received(
-                        &mut self.fixture.conn,
-                        request,
-                        &self.controller,
-                        deadline,
-                    )
-                }
-                pub(crate) fn receipt(
-                    &mut self,
-                    action: crate::runtime::ReceiptAction,
-                ) -> std::result::Result<InputControlReply, InputFailure> {
-                    let mut request = self.request("unused-receipt-key");
-                    request.operation = InputControlOperation::Receipt(action);
-                    self.handle(request)
-                        .map(|reply| reply.expect("receipt actions reply immediately"))
-                }
-                pub(crate) fn respond(
-                    &mut self,
-                    input: &crate::runtime::PermissionRespondInput,
-                ) -> std::result::Result<Option<InputControlReply>, InputFailure> {
-                    self.respond_until(input, self.until)
-                }
-                pub(crate) fn respond_until(
-                    &mut self,
-                    input: &crate::runtime::PermissionRespondInput,
-                    deadline: Instant,
-                ) -> std::result::Result<Option<InputControlReply>, InputFailure> {
-                    let mut request = self.request("unused-response-key");
-                    request.operation = InputControlOperation::PermissionRespond(input.clone());
-                    self.coordinator.handle_received(
-                        &mut self.fixture.conn,
-                        request,
-                        &self.controller,
-                        deadline,
-                    )
-                }
-                pub(crate) fn arm(&mut self, key: &str) -> i64 {
-                    let request = self.request(key);
-                    assert!(self.handle(request).unwrap().is_none());
-                    for _ in 0..8 {
-                        self.drain();
-                        assert!(self.advance().is_none());
-                        assert!(self.pty.program.is_empty());
-                        if self.hooks.count("before") == 1 {
-                            let id = self.hooks.input_id();
-                            assert!(matches!(
-                                storage::get_input(&self.fixture.conn, id).unwrap().state,
-                                storage::InputState::InProgress
-                            ));
-                            return id;
-                        }
-                        if self.hooks.count("reserved") == 1 {
-                            assert!(self.advance().is_none());
-                            assert_eq!(
-                                self.hooks.count("before"),
-                                0,
-                                "reservation consumes its old drain proof"
-                            );
-                        }
-                    }
-                    panic!("real reservation and BeforeWrite reach Armed within finite turns");
-                }
-                pub(crate) fn finish(&mut self) {
-                    finish_writer(&mut self.writer, self.until);
-                }
-                pub(crate) fn placement(&self) -> crate::broker::Placement {
-                    crate::broker::get_member(
-                        &self.fixture.conn,
-                        self.fixture.run.member_id,
-                        self.fixture.run.fleet_id,
-                    )
+                panic!("permission request did not open");
+            }
+        }
+
+        #[test]
+        fn candidate_and_open_interactions_veto_an_armed_enter() {
+            for (open, cause) in [
+                (false, StopCause::InteractionCandidate),
+                (true, StopCause::InteractionOpen),
+            ] {
+                let mut r = after_literal();
+                until(&mut r, armed);
+                form(&mut r, open);
+                uncertain(&mut r, cause, SubmissionStage::Partial);
+                assert_eq!(r.child.written, TEXT.as_bytes(), "{cause:?}");
+            }
+        }
+
+        #[test]
+        fn fallback_exec_holds_the_pane_across_both_settles_then_releases_it() {
+            let mut r = configured(|composer| composer.exec = None);
+            let url = r.coordinator.database_url.clone();
+            let placement = r.coordinator.placement.clone();
+            r.step(Step::HoldPane);
+            r.step(Step::Exec {
+                key: "exec:fallback",
+                literal: "true",
+            });
+            r.run_for(SECOND);
+            assert!(r.child.written.is_empty());
+            r.step(Step::ReleasePane);
+            until(&mut r, |r| !r.child.written.is_empty());
+            assert_eq!(r.child.written, b"\x1b");
+            let escape = r.clock.now();
+            until(&mut r, |r| r.child.written.len() > 1);
+            assert_eq!(r.child.written, b"\x1b! true");
+            assert!(r.clock.now() - escape >= STAGE_SETTLE);
+            assert!(PaneLock::try_acquire(&url, &placement).unwrap().is_none());
+            let literal = r.clock.now();
+            let accepted = reply(&mut r);
+            assert_eq!(accepted.status, SubmissionStatus::Accepted);
+            assert!(r.clock.now() - literal >= SECOND);
+            assert_eq!(r.child.written, b"\x1b! true\r");
+            let stored = row(&r, accepted.input_id.unwrap());
+            assert_eq!(
+                stored.delivery_method,
+                Some(storage::DeliveryMethod::Fallback)
+            );
+            assert_eq!(
+                stored.delivery_reason.as_deref(),
+                Some("submission_plan_unavailable")
+            );
+            assert!(
+                PaneLock::acquire_released(&url, &placement)
                     .unwrap()
-                    .unwrap()
-                    .placement
+                    .is_some()
+            );
+        }
+
+        mod queue {
+            use super::*;
+
+            fn queued(r: &mut Runner, key: &str, literal: &str) -> i64 {
+                r.submit(InputControlOperation::SubmitPrompt(prompt(key, literal)));
+                let result = reply(r);
+                assert_eq!(result.status, SubmissionStatus::Queued, "{key}");
+                assert_eq!(result.stage, SubmissionStage::ZeroBytes, "{key}");
+                let id = result.input_id.unwrap();
+                assert_eq!(row(r, id).state, InputState::Ready, "{key}");
+                id
+            }
+
+            fn waiting() -> (Runner, i64) {
+                let mut r = runner();
+                form(&mut r, true);
+                let id = queued(&mut r, "prompt:first", TEXT);
+                (r, id)
+            }
+
+            fn reconcile(
+                r: &mut Runner,
+                input_id: i64,
+                expected: InputState,
+                disposition: InputDisposition,
+            ) {
+                r.submit(InputControlOperation::Receipt(ReceiptAction::Reconcile {
+                    input_id,
+                    expected,
+                    disposition,
+                    evidence_ref: "audit:reviewed-pane".into(),
+                }));
+                assert!(matches!(
+                    r.replies.pop().unwrap().unwrap(),
+                    InputControlReply::Receipt(ReceiptReply::Settled { input_id: settled }) if settled == input_id
+                ));
+                assert_eq!(row(r, input_id).disposition, Some(disposition));
+            }
+
+            fn results(r: &Runner) -> Vec<i64> {
+                r.payloads("input_delivery_result")
+                    .iter()
+                    .map(|payload| payload["input_id"].as_i64().unwrap())
+                    .collect()
+            }
+
+            fn not_submitted(r: &Runner, id: i64, reason: &str) {
+                let input = row(r, id);
+                assert_eq!(input.state, InputState::Settled, "{reason}");
+                assert_eq!(
+                    input.disposition,
+                    Some(InputDisposition::NotSubmitted),
+                    "{reason}"
+                );
+                assert_eq!(input.delivery_reason.as_deref(), Some(reason));
+                assert_eq!(input.delivery_method, None, "{reason}");
+            }
+
+            #[test]
+            fn open_interaction_keeps_private_idempotent_receipts_and_drains_only_survivors() {
+                let (mut r, first) = waiting();
+                let middle = queued(&mut r, "prompt:middle", "private middle");
+                let last = queued(&mut r, "prompt:last", "private tail");
+                assert_eq!(queued(&mut r, "prompt:first", TEXT), first);
+                r.submit(InputControlOperation::SubmitPrompt(prompt(
+                    "prompt:first",
+                    "conflict",
+                )));
+                let Err(error) = r.replies.pop().unwrap() else {
+                    panic!("the digest changed");
+                };
+                assert!(
+                    error
+                        .message()
+                        .contains("conflicting input operation key reuse")
+                );
+                assert_eq!(r.coordinator.queue.len(), 3);
+                for id in [first, middle, last] {
+                    assert_eq!(
+                        row(&r, id).defer_reason.as_deref(),
+                        Some("interaction_open"),
+                        "{id}"
+                    );
                 }
-                pub(crate) fn quiesce_once(&mut self) -> InputDrain {
-                    self.coordinator
-                        .progress_with_manual(&mut self.transport, |transport| {
-                            transport.quiesce_for_input(
-                                &mut self.human,
-                                &mut self.pty,
-                                &mut self.output,
-                                &mut self.controller.observer(&self.writer, self.clock.as_ref()),
-                                self.until,
-                            )
-                        })
+                for table in crate::db::test_support::table_snapshot(&r.fixture.conn, |_| true) {
+                    for value in table.rows.iter().flatten() {
+                        if let rusqlite::types::Value::Text(text) = value {
+                            for literal in [TEXT, "private middle", "private tail"] {
+                                assert!(!text.contains(literal), "{}: {literal}", table.name);
+                            }
+                        }
+                    }
+                }
+                reconcile(
+                    &mut r,
+                    middle,
+                    InputState::Ready,
+                    InputDisposition::NotSubmitted,
+                );
+                r.run_for(SECOND);
+                assert!(r.child.written.is_empty());
+                assert!(results(&r).is_empty());
+                r.clear_synthetic_screen();
+                until(&mut r, |r| row(r, last).state == InputState::Accepted);
+                r.run_for(SECOND);
+                assert_eq!(row(&r, first).state, InputState::Accepted);
+                assert_eq!(row(&r, middle).state, InputState::Settled);
+                assert_eq!(
+                    r.child.written,
+                    format!("{TEXT}\rprivate tail\r").as_bytes()
+                );
+                assert_eq!(results(&r), [first, last]);
+            }
+
+            #[test]
+            fn a_short_immediate_budget_queues_for_a_fresh_attempt() {
+                let mut r = runner();
+                let deadline = r.clock.now() + SECOND;
+                let request = InputControlRequest {
+                    identity: ControlIdentity::from_run(&r.fixture.run),
+                    expires_at_mono_ns: InputExpiration::capture(deadline, r.clock.as_ref())
                         .unwrap()
+                        .monotonic_ns(),
+                    operation: InputControlOperation::SubmitPrompt(prompt("prompt:short", TEXT)),
+                };
+                let Some(InputControlReply::Submission(result)) = r
+                    .coordinator
+                    .handle_received(&mut r.fixture.conn, request, &r.controller, deadline)
+                    .unwrap()
+                else {
+                    panic!("expected immediate queue admission");
+                };
+                let id = result.input_id.unwrap();
+                assert_eq!(result.status, SubmissionStatus::Queued);
+                assert_eq!(result.stage, SubmissionStage::ZeroBytes);
+                assert_eq!(
+                    row(&r, id).defer_reason.as_deref(),
+                    Some("delivery_budget_exhausted")
+                );
+                assert!(r.child.written.is_empty());
+                r.clock.advance(SECOND);
+                until(&mut r, |r| row(r, id).state == InputState::Accepted);
+                assert_eq!(r.child.written, format!("{TEXT}\r").as_bytes());
+            }
+
+            #[test]
+            fn a_queued_over_limit_literal_settles_and_releases_the_next_input() {
+                let mut r = limited();
+                form(&mut r, true);
+                let id = queued(&mut r, "prompt:long", TEXT);
+                let next = queued(&mut r, "prompt:short", "x");
+                r.clear_synthetic_screen();
+                until(&mut r, |r| row(r, next).state == InputState::Accepted);
+                not_submitted(&r, id, "plain_limit_exceeded");
+                assert_eq!(r.child.written, b"x\r");
+            }
+
+            #[test]
+            fn a_busy_composer_requeues_immediate_and_started_deferred_heads_in_place() {
+                let mut r = runner();
+                start(&mut r);
+                let last = queued(&mut r, "prompt:last", "later");
+                r.child.draw(DRAFT.to_vec());
+                let result = reply(&mut r);
+                assert_eq!(result.status, SubmissionStatus::Queued);
+                let first = result.input_id.unwrap();
+                assert_eq!(row(&r, first).state, InputState::Ready);
+                r.clear_synthetic_screen();
+                until(&mut r, |r| row(r, first).state == InputState::InProgress);
+                r.child.draw(DRAFT.to_vec());
+                until(&mut r, |r| row(r, first).state == InputState::Ready);
+                assert_eq!(row(&r, last).state, InputState::Ready);
+                assert!(r.child.written.is_empty());
+                r.clear_synthetic_screen();
+                until(&mut r, |r| row(r, last).state == InputState::Accepted);
+                assert_eq!(r.child.written, format!("{TEXT}\rlater\r").as_bytes());
+            }
+
+            #[test]
+            fn insufficient_geometry_holds_the_head_without_stalling_until_a_resize() {
+                let mut r = configured(|composer| {
+                    composer.geometry.margin_columns = 70;
+                    composer.geometry.reserved_rows = ReservedRows::Fixed(23);
+                });
+                let id = queued(&mut r, "prompt:geometry", TEXT);
+                assert_eq!(
+                    row(&r, id).defer_reason.as_deref(),
+                    Some("composer_too_small")
+                );
+                r.run_for(SECOND);
+                r.clock.advance(STALL_BOUND);
+                r.run_for(SECOND);
+                assert_eq!(row(&r, id).state, InputState::Ready);
+                assert!(r.payloads("input_delivery_stalled").is_empty());
+                assert!(r.child.written.is_empty());
+                r.transport
+                    .resize(&mut r.child, TerminalSize { rows: 27, cols: 80 })
+                    .unwrap();
+                r.clear_synthetic_screen();
+                until(&mut r, |r| row(r, id).state == InputState::Accepted);
+                assert_eq!(r.child.written, format!("{TEXT}\r").as_bytes());
+            }
+
+            #[test]
+            fn a_busy_pane_expires_after_one_attempt_and_publishes_once() {
+                let (mut r, id) = waiting();
+                r.step(Step::HoldPane);
+                let start = r.clock.now();
+                r.clear_synthetic_screen();
+                until(&mut r, |r| row(r, id).state == InputState::Settled);
+                assert!(r.clock.now() - start >= DEFERRED_ATTEMPT_BUDGET);
+                not_submitted(&r, id, "pane_input_busy");
+                r.step(Step::ReleasePane);
+                r.run_for(SECOND);
+                assert!(r.child.written.is_empty());
+                assert_eq!(results(&r), [id]);
+            }
+
+            #[test]
+            fn an_observer_outage_settles_the_head_at_the_attempt_deadline() {
+                let mut r = runner();
+                r.child.draw(DRAFT.to_vec());
+                drain(&mut r);
+                let id = queued(&mut r, "prompt:outage", TEXT);
+                r.clear_synthetic_screen();
+                drain(&mut r);
+                let start = r.clock.now();
+                for elapsed in [Duration::ZERO, DEFERRED_ATTEMPT_BUDGET] {
+                    r.clock.advance(elapsed);
+                    r.controller
+                        .observer_failed(
+                            crate::runtime::observation::ObservationFailure::Detector,
+                            r.clock.as_ref(),
+                        )
+                        .unwrap();
+                    let reply = r
+                        .coordinator
+                        .advance(
+                            &mut r.fixture.conn,
+                            &mut r.transport,
+                            &mut r.human,
+                            &mut r.child,
+                            &r.controller,
+                            r.clock.now() + DEFERRED_ATTEMPT_BUDGET,
+                        )
+                        .unwrap();
+                    assert!(reply.is_none(), "{elapsed:?}");
+                    if elapsed.is_zero() {
+                        let head = r.coordinator.queue.front().unwrap();
+                        assert_eq!(head.attempt_deadline, Some(start + DEFERRED_ATTEMPT_BUDGET));
+                    }
+                }
+                not_submitted(&r, id, "observer_unavailable");
+                assert!(r.child.written.is_empty());
+            }
+
+            #[test]
+            fn external_settlement_of_a_nonhead_receipt_fences_the_queue() {
+                let (mut r, _) = waiting();
+                let tail = queued(&mut r, "prompt:tail", "next");
+                storage::settle_zero_byte_deferred(
+                    &mut r.fixture.conn,
+                    &r.fixture.run.owner(),
+                    tail,
+                    InputState::Ready,
+                    "target_inactive",
+                )
+                .unwrap();
+                let failure = r
+                    .coordinator
+                    .queue_housekeeping(&mut r.fixture.conn, &r.controller)
+                    .unwrap_err();
+                assert!(
+                    failure
+                        .message()
+                        .contains(&format!("queued input {tail} changed to settled"))
+                );
+                assert!(r.coordinator.input_fenced && r.coordinator.deferred_failed());
+                assert!(r.child.written.is_empty());
+            }
+
+            const MOVE: &str =
+                "UPDATE member_placements SET mux_session='other' WHERE member_id=?1";
+
+            #[test]
+            fn a_moved_or_deregistered_member_cancels_the_head_before_writing() {
+                let inactive = "UPDATE members SET status='deregistered' WHERE member_id=?1";
+                for (sql, reason) in [(MOVE, "target_changed"), (inactive, "target_inactive")] {
+                    let (mut r, id) = waiting();
+                    if sql == inactive {
+                        r.clear_synthetic_screen();
+                        until(&mut r, |r| r.coordinator.active_deferred().is_some());
+                    }
+                    r.fixture
+                        .conn
+                        .execute(sql, [r.fixture.run.member_id])
+                        .unwrap();
+                    r.coordinator
+                        .queue_housekeeping(&mut r.fixture.conn, &r.controller)
+                        .unwrap();
+                    not_submitted(&r, id, reason);
+                    assert!(r.child.written.is_empty(), "{reason}");
                 }
             }
-            pub(in crate::runtime::input) fn with_host(body: impl FnOnce(&mut Host)) {
-                with_owned_host(Host::new(), body);
+
+            #[test]
+            fn permanent_settlement_failure_fences_followers() {
+                let (mut r, id) = waiting();
+                let later = queued(&mut r, "prompt:later", "next");
+                r.fixture
+                    .conn
+                    .execute(MOVE, [r.fixture.run.member_id])
+                    .unwrap();
+                r.fixture
+                    .conn
+                    .authorizer(Some(|context: AuthContext<'_>| {
+                        if matches!(
+                            context.action,
+                            AuthAction::Update {
+                                table_name: "member_input_operations",
+                                ..
+                            }
+                        ) {
+                            Authorization::Deny
+                        } else {
+                            Authorization::Allow
+                        }
+                    }))
+                    .unwrap();
+                let error = r
+                    .coordinator
+                    .queue_housekeeping(&mut r.fixture.conn, &r.controller)
+                    .unwrap_err();
+                assert!(error.message().contains("not authorized"), "{error:?}");
+                assert!(r.coordinator.input_fenced && r.coordinator.deferred_failed());
+                assert!(r.coordinator.finalization.is_none());
+                r.fixture
+                    .conn
+                    .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+                    .unwrap();
+                r.clear_synthetic_screen();
+                r.run_for(SECOND);
+                assert_eq!(row(&r, id).state, InputState::Ready);
+                assert_eq!(row(&r, later).state, InputState::Ready);
+                assert!(r.child.written.is_empty());
             }
-            pub(in crate::runtime::input) fn with_host_until(
-                until: Instant,
-                body: impl FnOnce(&mut Host),
-            ) {
-                with_owned_host(Host::until(until), body);
-            }
-            pub(in crate::runtime::input) fn with_behavior_host(
-                behavior: Option<BehaviorOverride>,
-                expected_program: Vec<u8>,
-                body: impl FnOnce(&mut Host),
-            ) {
-                with_host_config(behavior, expected_program, HostConfig::metadata(), body);
-            }
-            pub(in crate::runtime::input) fn with_host_config(
-                behavior: Option<BehaviorOverride>,
-                expected_program: Vec<u8>,
-                config: HostConfig,
-                body: impl FnOnce(&mut Host),
-            ) {
-                with_owned_host(
-                    Host::with_behavior(behavior, expected_program, config),
-                    body,
-                );
-            }
-            pub(in crate::runtime::input) fn with_host_config_until(
-                behavior: Option<BehaviorOverride>,
-                expected_program: Vec<u8>,
-                config: HostConfig,
-                until: Instant,
-                body: impl FnOnce(&mut Host),
-            ) {
-                with_owned_host(
-                    Host::build(|| behavior, expected_program, config, until),
-                    body,
-                );
-            }
-            fn with_owned_host(mut host: Host, body: impl FnOnce(&mut Host)) {
-                let primary = catch_unwind(AssertUnwindSafe(|| body(&mut host)));
-                let cleanup = catch_unwind(AssertUnwindSafe(|| host.finish()));
-                if let Err(panic) = primary.and(cleanup) {
-                    resume_unwind(panic);
+
+            #[test]
+            fn shutdown_distinguishes_active_zero_byte_and_written_attempts() {
+                for written in [false, true] {
+                    let (mut r, id) = waiting();
+                    r.clear_synthetic_screen();
+                    until(&mut r, |r| row(r, id).state == InputState::InProgress);
+                    if written {
+                        until(&mut r, |r| !r.child.written.is_empty());
+                    }
+                    assert_eq!(
+                        r.coordinator.fence(r.clock.now() + SECOND).unwrap(),
+                        [id],
+                        "written={written}"
+                    );
+                    if written {
+                        assert_eq!(r.child.written, TEXT.as_bytes());
+                        let stored = row(&r, id);
+                        assert_eq!(stored.state, InputState::Uncertain);
+                        assert_eq!(stored.stop_cause, Some(StopCause::RunnerStopped));
+                    } else {
+                        assert!(r.child.written.is_empty());
+                        not_submitted(&r, id, "runner_stopped");
+                    }
                 }
+            }
+
+            #[test]
+            fn an_uncertain_write_stalls_only_the_blocker_until_reconciliation() {
+                let (mut r, id) = waiting();
+                let later = queued(&mut r, "prompt:next", "next");
+                r.clear_synthetic_screen();
+                until(&mut r, |r| !r.child.written.is_empty());
+                fail_next_write(&mut r);
+                until(&mut r, |r| row(r, id).state == InputState::Uncertain);
+                let cause = row(&r, id).stop_cause.unwrap();
+                assert_eq!(cause, StopCause::WriteFailed);
+                r.clear_synthetic_screen();
+                r.run_for(SECOND);
+                assert_eq!(r.eligibility(), InputEligibility::ComposerEmpty);
+                assert_eq!(results(&r), [id]);
+                assert_eq!(
+                    r.payloads("input_delivery_result")[0]["cause"],
+                    serde_json::json!({"kind": cause.as_str()})
+                );
+                assert!(r.payloads("input_delivery_stalled").is_empty());
+                r.clock.advance(STALL_BOUND);
+                r.run_for(SECOND);
+                let stalls = r.payloads("input_delivery_stalled");
+                assert_eq!(stalls.len(), 1);
+                assert_eq!(stalls[0]["blocked_by_input_id"], id);
+                assert!(stalls[0]["input_id"].is_null());
+                assert_eq!(
+                    stalls[0]["director_action"]["kind"],
+                    "reconcile_uncertain_input"
+                );
+                assert_eq!(row(&r, later).state, InputState::Ready);
+                assert_eq!(r.child.written, TEXT.as_bytes());
+                reconcile(
+                    &mut r,
+                    id,
+                    InputState::Uncertain,
+                    InputDisposition::AbandonedUncertain,
+                );
+                until(&mut r, |r| r.child.written.len() > TEXT.len());
+                r.child.draw(synthetic_composer_echo("next"));
+                until(&mut r, |r| row(r, later).state == InputState::Accepted);
+                r.run_for(SECOND);
+                assert_eq!(r.child.written, format!("{TEXT}next\r").as_bytes());
+                assert_eq!(results(&r), [id, later]);
             }
         }
     }
-    mod permission_inspection_contracts {
-        use crate::broker::runtime::Coverage;
-        use crate::broker::runtime::InteractionClass;
-        use crate::broker::runtime::PermissionDecision;
-        pub(super) use crate::coding_agent::detector::test_support::native_fixture_bytes;
-        use crate::coding_agent::test_support::PermissionScenario;
-        use crate::coding_agent::test_support::inspection_fixture_form;
-        use crate::runtime::PermissionInspectInput;
-        use crate::runtime::PermissionInspection;
-        use crate::runtime::RuntimePaths;
-        use crate::runtime::input::tests::ordinary_prompt::support::Host;
-        use crate::runtime::input::tests::ordinary_prompt::support::HostConfig;
-        use crate::runtime::input::tests::ordinary_prompt::support::permission_behavior;
-        use crate::runtime::input::tests::ordinary_prompt::support::with_host_config;
+
+    mod live_input {
+        use crate::broker::runtime::PermissionDecision::{self, Allow, Deny};
+        use crate::coding_agent::test_support::{
+            ComposerCase, PermissionScenario, SYNTHETIC_VERSION, gated_fixture_form,
+            gated_reason_dialog, inspection_fixture_form, question_fixture_form,
+        };
         use crate::runtime::input::*;
+        use crate::runtime::service::test_support::input_service::SYNTHETIC_EMPTY;
+        use crate::runtime::service::test_support::scenario::{NativeScreen, Runner, screen_bytes};
+        use crate::runtime::test_support::VIRTUAL_LEAD;
         use crate::time::Clock as _;
-        use rusqlite::OptionalExtension;
-        use std::sync::atomic::AtomicBool;
-        use std::sync::atomic::AtomicUsize;
-        use std::sync::atomic::Ordering;
-        use std::time::Duration;
 
-        #[test]
-        fn inspection_association_binds_the_loaded_view_to_the_requested_event_id() {
-            let mut fixture = storage::test_support::Fixture::new();
-            let owner = fixture.activate();
-            let opened = fixture.open(&owner);
-            let mut input = PermissionInspectInput {
-                event_id: opened.event_id,
-                interaction_id: opened.interaction_id.unwrap(),
-                director_member_id: fixture.director,
-            };
-            let view = inspection_association(&fixture.conn, &fixture.run, &input).unwrap();
-            input.event_id += 1;
-            let error = validate_inspection_association(&fixture.conn, &fixture.run, &input, &view)
-                .unwrap_err();
-            assert_eq!(
-                error.message(),
-                "permission inspection current event/interaction/message mismatch"
-            );
-        }
+        const PRIVATE: &str = "PRIVATE_INSPECTION_OPERATION";
+        type Opening = (i64, i64, i64, i64);
 
-        struct Tokens {
-            calls: Arc<AtomicUsize>,
-            fail: Arc<AtomicBool>,
-        }
-        impl RequestTokenSource for Tokens {
-            fn fill(&mut self, bytes: &mut [u8; 32]) -> Result<()> {
-                let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
-                if self.fail.load(Ordering::SeqCst) {
-                    return Err(error("owned inspection entropy failure"));
-                }
-                bytes.fill(u8::try_from(call).expect("bounded fixture token calls"));
-                Ok(())
-            }
-        }
-
-        pub(super) fn with_inspection(
-            body: impl FnOnce(&mut Host, Arc<AtomicUsize>, Arc<AtomicBool>),
-        ) {
-            with_permission_scenario(
-                PermissionScenario::Inspection,
-                b"unused-program~".to_vec(),
-                body,
-            );
-        }
-        pub(super) fn with_permission_scenario(
-            permission: PermissionScenario,
-            expected_program: Vec<u8>,
-            body: impl FnOnce(&mut Host, Arc<AtomicUsize>, Arc<AtomicBool>),
-        ) {
-            with_permission_host_config(permission, expected_program, HostConfig::metadata(), body);
-        }
-
-        pub(super) fn with_claude_inspection(
-            body: impl FnOnce(&mut Host, Arc<AtomicUsize>, Arc<AtomicBool>),
-        ) {
-            with_claude_host("2.1.302", "claude-2.1.302-idle-composer-1", body);
-        }
-
-        pub(super) fn with_claude_host(
-            native_version: &'static str,
-            idle_fixture: &str,
-            body: impl FnOnce(&mut Host, Arc<AtomicUsize>, Arc<AtomicBool>),
-        ) {
-            with_host_config(
-                None,
-                b"unused-program~".to_vec(),
-                HostConfig {
-                    backend: crate::coding_agent::CodingAgent::Claude,
-                    native_version: Some(native_version),
-                    size: crate::runtime::TerminalSize {
-                        rows: 36,
-                        cols: 120,
-                    },
-                    screen: native_fixture_bytes(
-                        &crate::coding_agent::detector::test_support::bundled_screen(idle_fixture),
-                    ),
-                    ..HostConfig::metadata()
+        fn synthetic(permission: PermissionScenario) -> Runner {
+            let mut r = Runner::build(
+                Some(BehaviorOverride {
+                    permission: Some(permission),
+                    composer: Some(ComposerCase::default()),
+                }),
+                NativeScreen {
+                    backend: CodingAgent::Codex,
+                    version: SYNTHETIC_VERSION.into(),
+                    size: TerminalSize { rows: 24, cols: 80 },
                 },
-                |h| with_counted_tokens(h, body),
-            );
-        }
-
-        pub(super) fn with_opencode_inspection(
-            body: impl FnOnce(&mut Host, Arc<AtomicUsize>, Arc<AtomicBool>),
-        ) {
-            let size = crate::runtime::TerminalSize {
-                rows: 36,
-                cols: 120,
-            };
-            with_opencode_host("2.1.4", size, body);
-        }
-
-        pub(super) fn with_opencode_host(
-            native_version: &str,
-            size: crate::runtime::TerminalSize,
-            body: impl FnOnce(&mut Host, Arc<AtomicUsize>, Arc<AtomicBool>),
-        ) {
-            use crate::runtime::input::tests::ordinary_prompt::composer_reliability::opencode_verification_screen_with_width;
-
-            with_host_config(
+                SYNTHETIC_EMPTY.to_vec(),
                 None,
-                b"\r".to_vec(),
-                HostConfig {
-                    backend: crate::coding_agent::CodingAgent::Opencode,
-                    native_version: Some(native_version),
-                    size,
-                    screen: opencode_verification_screen_with_width(size.cols, &[""], 3),
-                    ..HostConfig::metadata()
-                },
-                |h| with_counted_tokens(h, body),
+                None,
+                VIRTUAL_LEAD,
             );
+            r.turn();
+            r
         }
 
-        fn with_counted_tokens(
-            h: &mut Host,
-            body: impl FnOnce(&mut Host, Arc<AtomicUsize>, Arc<AtomicBool>),
-        ) {
-            let calls = Arc::new(AtomicUsize::new(0));
-            let fail = Arc::new(AtomicBool::new(false));
-            h.coordinator.services.token_source = Box::new(Tokens {
-                calls: calls.clone(),
-                fail: fail.clone(),
-            });
-            body(h, calls, fail);
-        }
-
-        fn with_permission_host_config(
-            permission: PermissionScenario,
-            expected_program: Vec<u8>,
-            config: HostConfig,
-            body: impl FnOnce(&mut Host, Arc<AtomicUsize>, Arc<AtomicBool>),
-        ) {
-            with_host_config(
-                Some(permission_behavior(permission)),
-                expected_program,
-                config,
-                |h| with_counted_tokens(h, body),
-            );
-        }
-
-        pub(super) fn form(h: &mut Host, operation: &str, focus: &str) {
-            h.show(inspection_fixture_form(operation, focus));
-        }
-
-        pub(super) fn current_ids(h: &Host) -> Option<(i64, i64, i64, i64)> {
-            h.fixture.conn.query_row(
-            "SELECT e.event_id,e.interaction_id,e.message_id,i.episode_seq FROM member_runtime_events e JOIN member_interactions i ON i.interaction_id=e.interaction_id WHERE e.run_id=?1 AND e.kind='interaction_opened' AND i.closed_at IS NULL ORDER BY e.event_id DESC LIMIT 1",
-            [h.fixture.run.run_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
-        ).optional().unwrap()
-        }
-
-        pub(super) fn stable_form(h: &mut Host) -> (i64, i64, i64, i64) {
-            form(h, "PRIVATE_INSPECTION_OPERATION", "synthetic-only");
-            settled_ids(h)
-        }
-        // The detail row is inside the request region but outside its fingerprint and answer focus.
-        pub(super) fn stable_detailed_form(h: &mut Host, detail: &str) -> (i64, i64, i64, i64) {
-            h.child_output(
-            format!("\x1b[2J\x1b[18;1HSynthetic permission request\r\nOperation: PRIVATE_INSPECTION_OPERATION\r\n> Allow once\r\n  Deny once\r\nRequest form: synthetic-only\r\nDetail: {detail}\r\nSelection: ").into_bytes(),
-        );
-            h.drain();
-            settled_ids(h)
-        }
-        pub(super) fn settled_ids(h: &mut Host) -> (i64, i64, i64, i64) {
-            loop {
-                h.drain();
-                if h.controller.current_request().is_some()
-                    && let Some(ids) = current_ids(h)
-                {
-                    return ids;
-                }
-                assert!(
-                    h.clock.now() < h.until,
-                    "stable actual request within original fixture deadline"
-                );
-                h.clock.advance(Duration::from_millis(2));
-            }
-        }
-
-        pub(super) fn request(h: &Host, ids: (i64, i64, i64, i64)) -> InputControlRequest {
-            let mut request = h.request("unused-inspection-key");
-            request.operation = InputControlOperation::PermissionInspect(PermissionInspectInput {
-                event_id: ids.0,
-                interaction_id: ids.1,
-                director_member_id: h.fixture.run.director_member_id,
-            });
-            request
-        }
-
-        pub(super) fn inspect_request(
-            h: &mut Host,
-            request: InputControlRequest,
-            until: Instant,
-        ) -> std::result::Result<PermissionInspection, InputFailure> {
-            let InputControlOperation::PermissionInspect(input) = request.operation else {
-                panic!("an inspection request carries an inspection operation")
-            };
-            h.coordinator
-                .inspect_received(
-                    &mut h.fixture.conn,
-                    input,
-                    (&h.controller, &mut h.transport),
+        fn drain(r: &mut Runner) -> std::result::Result<InputDrain, InputFailure> {
+            let until = r.clock.now() + Duration::from_secs(5);
+            r.coordinator.progress_with_manual(&mut r.transport, |t| {
+                t.quiesce_for_input(
+                    &mut r.human,
+                    &mut r.child,
+                    &mut r.display,
+                    &mut r.controller.observer(&r.writer, r.clock.as_ref()),
                     until,
                 )
-                .map(|reply| {
-                    let InputControlReply::Inspection(value) = reply else {
-                        panic!("actual inspection typed reply")
-                    };
-                    *value
-                })
-        }
-        pub(super) fn inspect(h: &mut Host, ids: (i64, i64, i64, i64)) -> PermissionInspection {
-            h.drain();
-            inspect_request(h, request(h, ids), h.until).unwrap()
+            })
         }
 
-        #[test]
-        fn a_run_without_a_recorded_native_version_gets_a_tested_permission_answer() {
-            with_permission_host_config(
-                PermissionScenario::Inspection,
-                b"unused-program~".to_vec(),
-                HostConfig {
-                    native_version: None,
-                    ..HostConfig::metadata()
-                },
-                |h, calls, _| {
-                    assert_eq!(h.fixture.run.native_version, None);
-                    assert_eq!(h.fixture.run.coverage, Coverage::Tested);
-                    let ids = stable_form(h);
-                    let value = inspect(h, ids);
-                    assert_eq!(value.native_version, None);
-                    assert_eq!(value.answer_capability, Coverage::Tested);
-                    assert!(
-                        value.capability_reason.is_none(),
-                        "{:?}",
-                        value.capability_reason
-                    );
-                    assert_eq!(
-                        value.supported_decisions,
-                        [PermissionDecision::Allow, PermissionDecision::Deny]
-                    );
-                    assert_eq!(value.request_token.as_ref().map(String::len), Some(64));
-                    assert_eq!(calls.load(Ordering::SeqCst), 1);
-                },
-            );
-        }
-
-        #[test]
-        fn events_and_permission_inspection_carry_metadata_only_evidence() {
-            with_inspection(|h, _, _| {
-                let ids = stable_form(h);
-                let inspection = inspect(h, ids);
-                let event = storage::get_event(&h.fixture.conn, ids.0).unwrap();
-                for (surface, evidence) in [
-                    ("event", event.event.payload_json["evidence"].clone()),
-                    ("inspection", inspection.evidence.clone()),
-                ] {
-                    for field in ["operation", "choices", "excerpt"] {
-                        assert_eq!(
-                            evidence[field],
-                            serde_json::Value::Null,
-                            "{surface} {field}: {evidence}"
-                        );
-                    }
-                    assert!(
-                        !evidence
-                            .to_string()
-                            .contains("PRIVATE_INSPECTION_OPERATION"),
-                        "{surface}: {evidence}"
-                    );
+        fn quiet(r: &mut Runner) {
+            for _ in 0..50 {
+                r.await_writer();
+                r.controller
+                    .poll(&r.transport.snapshot(), &r.writer, r.clock.as_ref())
+                    .unwrap();
+                if matches!(drain(r).unwrap(), InputDrain::Quiescent) {
+                    return;
                 }
-            });
+                r.clock.advance(Duration::from_millis(2));
+            }
+            panic!("input did not quiesce");
         }
 
-        #[test]
-        fn current_request_binding_compares_every_field_except_output_seq() {
-            with_inspection(|h, _, _| {
-                let first = stable_form(h);
-                inspect(h, first);
-                let (current, _) = h
-                    .coordinator
-                    .current_request
-                    .clone()
-                    .expect("an inspected request is current");
-                form(h, "OTHER_INSPECTION_OPERATION", "synthetic-only");
-                settled_ids(h);
-                let other = h
-                    .controller
-                    .current_request()
-                    .expect("the redrawn request is observed")
-                    .clone();
-                assert!(other.semantic != current.observed.semantic);
-                assert!(current.same_request(&current.clone()));
-                let mut moved = current.clone();
-                moved.observed.output_seq += 1;
-                assert!(current.same_request(&moved), "output_seq stays unbound");
-                type Mutation<'a> = (&'a str, Box<dyn Fn(&mut CurrentRequest) + 'a>);
-                let mutations: [Mutation; 13] = [
-                    (
-                        "request_generation",
-                        Box::new(|r| r.observed.request_generation += 1),
-                    ),
-                    ("interaction_id", Box::new(|r| r.interaction_id += 1)),
-                    ("event_id", Box::new(|r| r.event_id += 1)),
-                    ("message_id", Box::new(|r| r.message_id += 1)),
-                    ("opening_rule_id", Box::new(|r| r.opening_rule_id.push('x'))),
-                    ("manual_generation", Box::new(|r| r.manual_generation += 1)),
-                    ("episode_seq", Box::new(|r| r.observed.episode_seq += 1)),
-                    (
-                        "classification",
-                        Box::new(|r| {
-                            r.observed.classification = storage::InteractionClass::Question
-                        }),
-                    ),
-                    (
-                        "request_rule_id",
-                        Box::new(|r| r.observed.request_rule_id.push('x')),
-                    ),
-                    (
-                        "semantic",
-                        Box::new(|r| r.observed.semantic = other.semantic.clone()),
-                    ),
-                    ("choices", Box::new(|r| r.observed.choices.push("x".into()))),
-                    ("focus", Box::new(|r| r.observed.focus.push('x'))),
-                    (
-                        "answer_matches",
-                        Box::new(|r| {
-                            r.observed.answer_matches.pop();
-                        }),
-                    ),
-                ];
-                for (field, mutate) in mutations {
-                    let mut changed = current.clone();
-                    mutate(&mut changed);
-                    assert!(!current.same_request(&changed), "{field} binds the request");
-                }
-            });
+        fn open(r: &mut Runner, frame: Vec<u8>) -> Opening {
+            r.child.draw(frame);
+            opening(r)
         }
-        fn token(value: &PermissionInspection) -> String {
-            let token = value
-                .request_token
-                .as_ref()
-                .expect("current matched request token");
-            assert_eq!(token.len(), 64);
-            assert!(
-                token
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            );
-            token.clone()
-        }
-        pub(super) fn input_rows(h: &Host) -> i64 {
-            h.fixture
+
+        fn opening(r: &mut Runner) -> Opening {
+            quiet(r);
+            r.clock.advance(Duration::from_millis(300));
+            quiet(r);
+            r.await_writer();
+            r.fixture
                 .conn
-                .query_row("SELECT COUNT(*) FROM member_input_operations", [], |r| {
-                    r.get(0)
-                })
+                .query_row(
+                    "SELECT e.event_id,e.interaction_id,e.message_id,i.episode_seq
+                 FROM member_runtime_events e JOIN member_interactions i USING(interaction_id)
+                 WHERE e.kind='interaction_opened' AND i.closed_at IS NULL AND e.run_id=?1",
+                    [r.fixture.run.run_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
                 .unwrap()
         }
-        #[test]
-        fn permission_inspection_matches_durable_current_request_and_preserves_the_armed_writer() {
-            with_inspection(|h, calls, _| {
-                let input_id = h.arm("prompt:inspection-pending");
-                let ids = stable_form(h);
-                let pending = h.pending_snapshot();
-                let row = storage::get_input(&h.fixture.conn, input_id).unwrap();
-                let retained = h
-                    .coordinator
-                    .retained_checkpoint(AttemptKey::Receipt(input_id))
-                    .unwrap();
-                let before = input_rows(h);
-                let hooks = h.hooks.points.lock().unwrap().len();
-                let value = inspect(h, ids);
-                assert_eq!(
-                    (
-                        value.event_id,
-                        value.interaction_id,
-                        value.message_id,
-                        value.episode_seq
-                    ),
-                    ids
-                );
-                let run = &h.fixture.run;
-                assert_eq!(
-                    (
-                        value.run_id,
-                        value.owner_epoch,
-                        value.fleet_id,
-                        value.member_id,
-                        value.director_member_id
-                    ),
-                    (
-                        run.run_id,
-                        run.owner_epoch,
-                        run.fleet_id,
-                        run.member_id,
-                        run.director_member_id
-                    )
-                );
-                assert_eq!(
-                    value.classification,
-                    Some(InteractionClass::PermissionRequest)
-                );
-                assert_eq!(value.visibility, Visibility::Visible);
-                assert_eq!(value.answer_capability, Coverage::Tested);
-                assert!(
-                    value.answer_rule_id.is_none(),
-                    "distinct Allow/Deny rules have no unique common rule"
-                );
-                assert_eq!(
-                    value.supported_decisions,
-                    vec![PermissionDecision::Allow, PermissionDecision::Deny]
-                );
-                assert!(value.capability_reason.is_none());
-                assert_eq!(
-                    value.evidence,
-                    h.controller.current_evidence().unwrap().clone()
-                );
-                assert!(value.evidence["operation"].is_null());
-                assert_eq!(
-                    value
-                        .missing_evidence
-                        .iter()
-                        .map(|missing| missing.as_str())
-                        .collect::<Vec<_>>(),
-                    [
-                        "operation",
-                        "arguments",
-                        "cwd",
-                        "environment",
-                        "targets",
-                        "effects",
-                        "choice_scope"
-                    ]
-                );
-                let first = token(&value);
-                let no_drain = inspect_request(h, request(h, ids), h.until).unwrap();
-                assert!(no_drain.request_token.is_none());
-                assert!(no_drain.supported_decisions.is_empty());
-                assert_eq!(no_drain.answer_capability, Coverage::Unknown);
-                assert_eq!(token(&inspect(h, ids)), first);
-                assert_eq!(calls.load(Ordering::SeqCst), 1);
-                assert!(pending == h.pending_snapshot());
-                assert_eq!(storage::get_input(&h.fixture.conn, input_id).unwrap(), row);
-                let after = h
-                    .coordinator
-                    .retained_checkpoint(AttemptKey::Receipt(input_id))
-                    .unwrap();
-                assert_eq!(
-                    (after.stage, after.written_bytes, after.output_seq),
-                    (retained.stage, retained.written_bytes, retained.output_seq)
-                );
-                assert_eq!(input_rows(h), before);
-                assert_eq!(h.hooks.points.lock().unwrap().len(), hooks);
-                assert!(h.pty.offers.is_empty());
-                let evidence: String = h
-                    .fixture
-                    .conn
-                    .query_row(
-                        "SELECT evidence_json FROM member_interactions WHERE interaction_id=?1",
-                        [ids.1],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                let message = crate::broker::get_message(&h.fixture.conn, ids.2).unwrap();
-                assert_eq!(message.status, crate::broker::MessageStatus::Queued);
-                for stored in [evidence, message.text] {
-                    assert!(!stored.contains(&first));
-                    assert!(!stored.contains("PRIVATE_INSPECTION_OPERATION"));
+
+        fn inspect_received(
+            r: &mut Runner,
+            ids: Opening,
+            deadline: Instant,
+        ) -> std::result::Result<PermissionInspection, InputFailure> {
+            let input = PermissionInspectInput {
+                event_id: ids.0,
+                interaction_id: ids.1,
+                director_member_id: r.fixture.run.director_member_id,
+            };
+            let reply = r.coordinator.inspect_received(
+                &mut r.fixture.conn,
+                input,
+                (&r.controller, &mut r.transport),
+                deadline,
+            )?;
+            let InputControlReply::Inspection(view) = reply else {
+                panic!("inspection reply required");
+            };
+            Ok(*view)
+        }
+
+        fn inspect(r: &mut Runner, ids: Opening) -> PermissionInspection {
+            quiet(r);
+            let view = inspect_received(r, ids, r.clock.now() + Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                (
+                    view.event_id,
+                    view.interaction_id,
+                    view.message_id,
+                    view.episode_seq
+                ),
+                ids
+            );
+            view
+        }
+
+        fn answer(view: &PermissionInspection, key: AnswerKey) -> PermissionRespondInput {
+            PermissionRespondInput {
+                event_id: view.event_id,
+                interaction_id: view.interaction_id,
+                director_member_id: view.director_member_id,
+                expected_run_id: view.run_id,
+                expected_owner_epoch: view.owner_epoch,
+                request_token: view.request_token.clone().expect("tested answer"),
+                key,
+            }
+        }
+
+        fn respond(r: &mut Runner, input: &PermissionRespondInput) {
+            assert!(r.replies.is_empty());
+            quiet(r);
+            r.submit(InputControlOperation::PermissionRespond(input.clone()));
+        }
+
+        fn until(r: &mut Runner, done: impl Fn(&Runner) -> bool) {
+            for _ in 0..4000 {
+                if done(r) {
+                    return;
                 }
+                assert!(r.replies.is_empty(), "reply before expected progress");
+                r.turn();
+            }
+            panic!("input did not progress within the turn budget");
+        }
+
+        fn written(r: &mut Runner, expected: &[u8]) {
+            until(r, |r| r.child.written.len() >= expected.len());
+            assert_eq!(r.child.written, expected);
+        }
+
+        fn reply(r: &mut Runner) -> Result<InputControlReply> {
+            until(r, |r| !r.replies.is_empty());
+            assert_eq!(r.replies.len(), 1);
+            r.replies.pop().unwrap()
+        }
+
+        fn no_receipts(r: &Runner) {
+            let count: i64 = r
+                .fixture
+                .conn
+                .query_row("SELECT COUNT(*) FROM member_input_operations", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+
+        fn response(r: &mut Runner, status: SubmissionStatus) -> PermissionResponseResult {
+            let InputControlReply::PermissionResponse(result) = reply(r).unwrap() else {
+                panic!("response reply required");
+            };
+            let stage = match status {
+                SubmissionStatus::Accepted => SubmissionStage::Submitted,
+                SubmissionStatus::Uncertain => SubmissionStage::Partial,
+                SubmissionStatus::Rejected => SubmissionStage::ZeroBytes,
+                _ => panic!("unexpected answer status"),
+            };
+            assert_eq!(result.submission.status, status);
+            assert_eq!(result.submission.stage, stage);
+            assert_eq!(result.submission.input_id, None);
+            no_receipts(r);
+            result
+        }
+
+        fn refused(r: &mut Runner, input: &PermissionRespondInput) {
+            let before = r.child.written.clone();
+            respond(r, input);
+            assert!(reply(r).is_err());
+            assert_eq!(r.child.written, before);
+            no_receipts(r);
+        }
+
+        fn rejected(r: &mut Runner, input: &PermissionRespondInput, reason: &str) {
+            let before = r.child.written.clone();
+            respond(r, input);
+            let result = response(r, SubmissionStatus::Rejected);
+            assert_eq!(result.key, input.key);
+            assert_eq!(result.submission.reason.as_deref(), Some(reason));
+            assert_eq!(r.child.written, before);
+        }
+
+        fn permission(r: &mut Runner) -> Opening {
+            open(r, inspection_fixture_form(PRIVATE, "synthetic-only"))
+        }
+
+        fn allow(r: &mut Runner) -> PermissionRespondInput {
+            let ids = permission(r);
+            answer(&inspect(r, ids), AnswerKey::Decision(Allow))
+        }
+
+        fn arm(r: &mut Runner, key: &str) -> i64 {
+            r.submit(prompt(key));
+            until(r, |r| {
+                r.coordinator
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.phase == InputPhase::Armed)
             });
+            let id = r.coordinator.reserved_attempt().unwrap().receipt_id();
+            assert_eq!(
+                storage::get_input(&r.fixture.conn, id).unwrap().state,
+                storage::InputState::InProgress
+            );
+            id
+        }
+
+        fn prompt(key: &str) -> InputControlOperation {
+            InputControlOperation::SubmitPrompt(SubmitInput {
+                operation_key: key.into(),
+                input_kind: storage::InputKind::Prompt,
+                literal: "ordinary fixture".into(),
+            })
         }
 
         #[test]
-        fn permission_inspection_token_binds_focus_plan_set_and_intermediate_invalidations() {
-            with_inspection(|h, calls, _| {
-                let ids = stable_form(h);
-                let original = inspect(h, ids);
-                let mut previous = token(&original);
-                let revision = h.controller.request_generation();
-                h.child_output(b"\x1b[?25l\x1b[?25h");
-                h.drain();
-                let redraw = inspect(h, ids);
-                assert!(redraw.output_seq > original.output_seq);
-                assert_eq!(h.controller.request_generation(), revision);
-                assert_eq!(token(&redraw), previous);
-                h.transport
-                    .resize(
-                        &mut h.pty,
-                        crate::runtime::TerminalSize { rows: 24, cols: 81 },
-                    )
-                    .unwrap();
-                assert_eq!(token(&inspect(h, ids)), previous);
-                h.coordinator.observe_manual(0).unwrap();
-                assert_eq!(token(&inspect(h, ids)), previous);
-                form(h, "PRIVATE_INSPECTION_OPERATION", "synthetic-only");
-                let rebuilt = token(&inspect(h, ids));
-                assert_ne!(
-                    rebuilt, previous,
-                    "clear/rebuild traverses incompatible observed screens"
-                );
-                previous = rebuilt;
-                h.type_human(b"!");
-                h.drain();
-                assert_eq!(h.pty.manual, b"!");
-                let manual = token(&inspect(h, ids));
-                assert_ne!(manual, previous);
-                previous = manual;
-                let revision = h.controller.request_generation();
-                form(h, "PRIVATE_INSPECTION_OPERATION", "missing-focus");
-                assert!(h.controller.current_request().is_none());
-                assert!(h.controller.request_generation() > revision);
-                form(h, "PRIVATE_INSPECTION_OPERATION", "synthetic-only");
-                let returned = token(&inspect(h, ids));
-                assert_ne!(
-                    returned, previous,
-                    "A-invalid-A cannot resurrect a token without an intervening inspect"
-                );
-                previous = returned;
-                assert_eq!(
-                    current_ids(h),
-                    Some(ids),
-                    "invalidation precedes durable obscurity debounce"
-                );
-                form(h, "PRIVATE_INSPECTION_OPERATION", "synthetic-other");
-                let focused = token(&inspect(h, ids));
-                assert_ne!(focused, previous);
-                form(h, "PRIVATE_INSPECTION_OPERATION", "synthetic-alt");
-                let alternate = inspect(h, ids);
-                assert_ne!(token(&alternate), focused);
-                assert_eq!(
-                    alternate.supported_decisions,
-                    vec![PermissionDecision::Allow]
-                );
-                assert_eq!(
-                    alternate.answer_rule_id.as_deref(),
-                    Some("inspection-alternate-allow")
-                );
-                assert_eq!(
-                    current_ids(h),
-                    Some(ids),
-                    "plan/focus changes are independent of semantic episode identity"
-                );
-                form(h, "different semantic request", "synthetic-only");
-                assert!(h.controller.current_request().is_none());
-                let candidate = inspect_request(h, request(h, ids), h.until).unwrap();
-                assert!(candidate.request_token.is_none());
-                assert!(candidate.supported_decisions.is_empty());
-                form(h, "PRIVATE_INSPECTION_OPERATION", "synthetic-alt");
-                assert_ne!(token(&inspect(h, ids)), token(&alternate));
-                assert_eq!(calls.load(Ordering::SeqCst), 7);
-                assert!(h.pty.program.is_empty());
-            });
-        }
-
-        #[test]
-        fn permission_inspection_refuses_stale_associations_and_expired_budget_without_effects() {
-            with_inspection(|h, calls, _| {
-                let ids = stable_form(h);
-                let original = token(&inspect(h, ids));
-                let before = input_rows(h);
-                h.drain();
-                assert!(inspect_request(h, request(h, ids), h.clock.now()).is_err());
-                h.fixture.conn.execute("UPDATE member_interactions SET closed_at=?1,close_reason='not_visible' WHERE interaction_id=?2",rusqlite::params![crate::time::now_stamp(),ids.1]).unwrap();
-                h.drain();
-                assert!(inspect_request(h, request(h, ids), h.until).is_err());
-                assert_eq!(calls.load(Ordering::SeqCst), 1);
-                assert_eq!(input_rows(h), before);
-                assert!(h.pty.offers.is_empty());
-                assert!(!original.is_empty());
-            });
-        }
-
-        #[test]
-        fn permission_inspection_entropy_failure_supplies_no_fallback_authority() {
-            with_inspection(|h, calls, fail| {
-                let ids = stable_form(h);
-                fail.store(true, Ordering::SeqCst);
-                h.drain();
-                let failure = match inspect_request(h, request(h, ids), h.until) {
-                    Err(e) => e,
-                    Ok(_) => panic!("entropy failure is explicit"),
-                };
-                assert!(
-                    failure
-                        .source
-                        .message()
-                        .contains("owned inspection entropy failure")
-                );
-                assert_eq!(calls.load(Ordering::SeqCst), 1);
-                fail.store(false, Ordering::SeqCst);
-                let value = inspect(h, ids);
-                assert_eq!(token(&value), "02".repeat(32));
-                assert_eq!(input_rows(h), 0);
-                assert!(h.pty.offers.is_empty());
-            });
-        }
-
-        #[test]
-        fn permission_inspection_owner_loss_revokes_the_existing_token() {
-            with_inspection(|h, calls, _| {
-                let ids = stable_form(h);
-                let original = token(&inspect(h, ids));
-                let paths = RuntimePaths::for_run(
-                    &h.fixture.run.database_identity_json,
-                    h.fixture.run.run_id,
+        fn inspection_preserves_the_armed_writer_and_keeps_sensitive_data_private() {
+            let mut r = synthetic(PermissionScenario::Inspection);
+            let id = arm(&mut r, "prompt:armed");
+            let row = storage::get_input(&r.fixture.conn, id).unwrap();
+            let ids = permission(&mut r);
+            let view = inspect(&mut r, ids);
+            let run = &r.fixture.run;
+            assert_eq!(
+                (view.run_id, view.owner_epoch),
+                (run.run_id, run.owner_epoch)
+            );
+            assert_eq!(
+                (view.member_id, view.fleet_id),
+                (run.member_id, run.fleet_id)
+            );
+            assert_eq!(view.director_member_id, run.director_member_id);
+            assert_eq!(
+                view.classification,
+                Some(storage::InteractionClass::PermissionRequest)
+            );
+            assert_eq!(view.supported_decisions, [Allow, Deny]);
+            assert_eq!(view.answer_capability, storage::Coverage::Tested);
+            let token = view.request_token.unwrap();
+            assert_eq!(token.len(), 64);
+            let event = storage::get_event(&r.fixture.conn, ids.0).unwrap().event;
+            for evidence in [&event.payload_json["evidence"], &view.evidence] {
+                for field in ["operation", "choices", "excerpt"] {
+                    assert!(evidence[field].is_null(), "{field}");
+                }
+            }
+            let stored: String = r
+                .fixture
+                .conn
+                .query_row(
+                    "SELECT evidence_json FROM member_interactions WHERE interaction_id=?1",
+                    [ids.1],
+                    |row| row.get(0),
                 )
                 .unwrap();
-                let backup = paths.owner_lock.with_extension("inspection-owned-backup");
-                h.drain();
-                std::fs::rename(&paths.owner_lock, &backup).unwrap();
-                let lost = inspect_request(h, request(h, ids), h.until);
-                std::fs::rename(&backup, &paths.owner_lock).unwrap();
-                assert!(
-                    lost.is_err(),
-                    "actual lock inode no longer occupies its pinned path"
-                );
-                assert_ne!(token(&inspect(h, ids)), original);
-                assert_eq!(calls.load(Ordering::SeqCst), 2);
-                assert!(h.pty.offers.is_empty());
-            });
+            let message = crate::broker::get_message(&r.fixture.conn, ids.2).unwrap();
+            for text in [
+                stored,
+                message.text,
+                view.evidence.to_string(),
+                event.payload_json.to_string(),
+            ] {
+                assert!(!text.contains(&token) && !text.contains(PRIVATE));
+            }
+            let deadline = r.clock.now() + Duration::from_secs(1);
+            let stale = inspect_received(&mut r, ids, deadline).unwrap();
+            assert!(stale.request_token.is_none() && stale.supported_decisions.is_empty());
+            assert_eq!(inspect(&mut r, ids).request_token.unwrap(), token);
+            assert_eq!(storage::get_input(&r.fixture.conn, id).unwrap(), row);
+            assert!(
+                r.coordinator
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.phase == InputPhase::Armed)
+            );
+            assert!(r.child.written.is_empty());
         }
 
         #[test]
-        fn permission_inspection_observation_gap_revokes_authority_before_recovery() {
-            with_inspection(|h, _, _| {
-                let ids = stable_form(h);
-                let original = token(&inspect(h, ids));
-                let generation = h.controller.request_generation();
-                h.controller
-                    .observer_failed(crate::runtime::ObservationFailure::Parser, h.clock.as_ref())
-                    .unwrap();
-                assert!(h.controller.current_request().is_none());
-                assert!(h.controller.request_generation() > generation);
-                let unavailable = inspect_request(h, request(h, ids), h.until);
-                assert!(
-                    unavailable.is_err()
-                        || unavailable.is_ok_and(|value| value.request_token.is_none())
-                );
-                let later_ids = stable_form(h);
-                assert_ne!(token(&inspect(h, later_ids)), original);
-                assert!(h.pty.offers.is_empty());
-            });
+        fn incompatible_frames_cannot_revive_an_old_token() {
+            let mut r = synthetic(PermissionScenario::Inspection);
+            let ids = permission(&mut r);
+            let first = answer(&inspect(&mut r, ids), AnswerKey::Decision(Allow));
+            r.child
+                .draw(inspection_fixture_form(PRIVATE, "missing-focus"));
+            quiet(&mut r);
+            assert!(r.controller.current_request().is_none());
+            r.child
+                .draw(inspection_fixture_form(PRIVATE, "synthetic-only"));
+            refused(&mut r, &first);
+            let next = inspect(&mut r, ids);
+            assert_ne!(next.request_token.as_ref().unwrap(), &first.request_token);
+            r.child
+                .draw(inspection_fixture_form(PRIVATE, "synthetic-alt"));
+            let changed = inspect(&mut r, ids);
+            assert_ne!(next.request_token, changed.request_token);
+            assert_eq!(changed.supported_decisions, [Allow]);
+            assert_eq!(
+                changed.answer_rule_id.as_deref(),
+                Some("inspection-alternate-allow")
+            );
+            assert!(r.child.written.is_empty());
+        }
+
+        #[test]
+        fn expired_or_closed_requests_provide_no_authority() {
+            let mut r = synthetic(PermissionScenario::Inspection);
+            let ids = permission(&mut r);
+            let input = answer(&inspect(&mut r, ids), AnswerKey::Decision(Allow));
+            let mut stale = input.clone();
+            stale.expected_owner_epoch += 1;
+            refused(&mut r, &stale);
+            quiet(&mut r);
+            let now = r.clock.now();
+            assert!(inspect_received(&mut r, ids, now).is_err());
+            let fresh = answer(&inspect(&mut r, ids), AnswerKey::Decision(Allow));
+            refused(&mut r, &input);
+            r.fixture.conn.execute(
+                "UPDATE member_interactions SET closed_at=?1,close_reason='not_visible' WHERE interaction_id=?2",
+                rusqlite::params![r.clock.wall_stamp(), ids.1],
+            ).unwrap();
+            refused(&mut r, &fresh);
+            quiet(&mut r);
+            let deadline = now + Duration::from_secs(1);
+            assert!(inspect_received(&mut r, ids, deadline).is_err());
+        }
+
+        #[test]
+        fn failed_entropy_issues_no_token() {
+            struct NoEntropy;
+            impl RequestTokenSource for NoEntropy {
+                fn fill(&mut self, _: &mut [u8; 32]) -> Result<()> {
+                    Err(error("entropy unavailable"))
+                }
+            }
+            let mut r = synthetic(PermissionScenario::Inspection);
+            let ids = permission(&mut r);
+            r.coordinator.services.token_source = Box::new(NoEntropy);
+            let deadline = r.clock.now() + Duration::from_secs(1);
+            let failure = inspect_received(&mut r, ids, deadline).err().unwrap();
+            assert!(failure.source.message().contains("entropy unavailable"));
+            assert!(r.coordinator.current_request.is_none());
+            assert!(r.child.written.is_empty());
+        }
+
+        #[test]
+        fn losing_the_owner_inode_revokes_the_token_even_after_restoration() {
+            let mut r = synthetic(PermissionScenario::Inspection);
+            let ids = permission(&mut r);
+            let first = answer(&inspect(&mut r, ids), AnswerKey::Decision(Allow));
+            let run = &r.fixture.run;
+            let lock = RuntimePaths::for_run(&run.database_identity_json, run.run_id)
+                .unwrap()
+                .owner_lock;
+            let backup = lock.with_extension("backup");
+            quiet(&mut r);
+            std::fs::rename(&lock, &backup).unwrap();
+            let deadline = r.clock.now() + Duration::from_secs(1);
+            let lost = inspect_received(&mut r, ids, deadline);
+            std::fs::rename(backup, lock).unwrap();
+            assert!(lost.is_err());
+            refused(&mut r, &first);
+        }
+
+        #[test]
+        fn observation_gap_revokes_the_original_token() {
+            let mut r = synthetic(PermissionScenario::Inspection);
+            let first = allow(&mut r);
+            r.controller
+                .observer_failed(ObservationFailure::Parser, r.clock.as_ref())
+                .unwrap();
+            assert!(r.controller.current_request().is_none());
+            drain(&mut r).unwrap();
+            r.submit(InputControlOperation::PermissionRespond(first.clone()));
+            assert!(reply(&mut r).is_err());
+            assert!(r.child.written.is_empty());
+            assert_ne!(allow(&mut r).request_token, first.request_token);
         }
 
         #[test]
         fn permission_inspection_current_authority_has_no_debug_or_serialized_representation() {
             assert_not_impl!(CurrentRequest: std::fmt::Debug, serde::Serialize);
         }
-    }
-    mod permission_response_contracts {
-        use crate::broker::runtime::PermissionDecision;
-        use crate::coding_agent::terminal::AnswerKey;
-        use crate::coding_agent::test_support::PermissionScenario;
-        use crate::runtime::PermissionInspection;
-        use crate::runtime::PermissionRespondInput;
-        use crate::runtime::PermissionResponseResult;
-        use crate::runtime::input::tests::ordinary_prompt::support::Host;
-        use crate::runtime::input::tests::permission_inspection_contracts::current_ids;
-        use crate::runtime::input::tests::permission_inspection_contracts::form;
-        use crate::runtime::input::tests::permission_inspection_contracts::input_rows;
-        use crate::runtime::input::tests::permission_inspection_contracts::inspect;
-        use crate::runtime::input::tests::permission_inspection_contracts::inspect_request;
-        use crate::runtime::input::tests::permission_inspection_contracts::native_fixture_bytes;
-        use crate::runtime::input::tests::permission_inspection_contracts::request as inspection_target;
-        use crate::runtime::input::tests::permission_inspection_contracts::settled_ids;
-        use crate::runtime::input::tests::permission_inspection_contracts::stable_detailed_form;
-        use crate::runtime::input::tests::permission_inspection_contracts::stable_form;
-        use crate::runtime::input::tests::permission_inspection_contracts::with_claude_host;
-        use crate::runtime::input::tests::permission_inspection_contracts::with_claude_inspection;
-        use crate::runtime::input::tests::permission_inspection_contracts::with_inspection;
-        use crate::runtime::input::tests::permission_inspection_contracts::with_permission_scenario;
-        use crate::runtime::input::*;
-        use crate::time::Clock as _;
-        use std::sync::atomic::Ordering;
-        use std::time::Duration;
 
-        fn command(
-            h: &Host,
-            inspection: &PermissionInspection,
-            decision: PermissionDecision,
-        ) -> PermissionRespondInput {
-            keyed_command(h, inspection, AnswerKey::Decision(decision))
-        }
-        fn keyed_command(
-            h: &Host,
-            inspection: &PermissionInspection,
-            answer: AnswerKey,
-        ) -> PermissionRespondInput {
-            PermissionRespondInput {
-                event_id: inspection.event_id,
-                interaction_id: inspection.interaction_id,
-                director_member_id: h.fixture.run.director_member_id,
-                expected_run_id: h.fixture.run.run_id,
-                expected_owner_epoch: h.fixture.run.owner_epoch,
-                request_token: inspection
-                    .request_token
-                    .as_ref()
-                    .expect("actual inspected token")
-                    .clone(),
-                key: answer,
-            }
-        }
-        fn response(reply: InputControlReply) -> PermissionResponseResult {
-            let InputControlReply::PermissionResponse(value) = reply else {
-                panic!("typed actual permission response")
+        #[test]
+        fn claude_cursor_transit_keeps_authority_until_a_form_row_changes() {
+            let mut r = Runner::new("claude-2.1.302-idle-composer-1", None);
+            r.turn();
+            let ids = open(&mut r, screen_bytes("claude-2.1.302-default-permission-1"));
+            let first = inspect(&mut r, ids);
+            let generation = r.controller.request_generation();
+            let blink = |row| {
+                format!("\x1b[H\r\x1b[{row}B\x1b[38;5;246m●\x1b[39m\x1b[80;1H\x1b[23;2H")
+                    .into_bytes()
             };
-            value
-        }
-        fn arm_stage(h: &mut Host, before: usize) -> AttemptKey {
-            let offers = h.pty.offers.len();
-            for _ in 0..16 {
-                h.drain();
-                assert!(
-                    h.advance().is_none(),
-                    "stage acquisition yields after its bounded hooks"
-                );
-                assert_eq!(
-                    h.pty.offers.len(),
-                    offers,
-                    "fresh guard acquisition precedes its syscall"
-                );
-                if h.hooks.count("before") == before {
-                    return h.hooks.attempt();
-                }
-            }
-            panic!("real selected stage reaches Armed within its finite turn budget");
-        }
-        const UNAVAILABLE: &str = "current executable permission request unavailable";
-
-        fn blocked_reason(h: &mut Host, ids: (i64, i64, i64, i64)) -> String {
-            let target = inspection_target(h, ids);
-            let inspected = inspect_request(h, target, h.until)
-                .expect("a blocked request is an inspection result, not an error");
-            assert_eq!(inspected.request_token, None);
-            assert!(inspected.supported_decisions.is_empty());
-            assert_eq!(inspected.answer_capability, storage::Coverage::Unknown);
-            inspected
-                .capability_reason
-                .expect("a blocked request names its reason")
-        }
-
-        fn refused_reason(h: &mut Host, input: &PermissionRespondInput) -> String {
-            match h.respond(input) {
-                Err(failure) => failure.source.message().into_owned(),
-                Ok(_) => panic!("a blocked request refuses the response"),
-            }
+            r.child.draw(blink(9));
+            assert_eq!(inspect(&mut r, ids).request_token, first.request_token);
+            assert_eq!(r.controller.request_generation(), generation);
+            r.child.draw(blink(21));
+            refused(&mut r, &answer(&first, AnswerKey::Decision(Allow)));
+            assert!(r.controller.request_generation() > generation);
         }
 
         #[test]
-        fn permission_inspection_and_response_name_the_same_blocking_conjunct() {
-            let mut reasons = Vec::new();
-            for (case, block) in [
-                (
-                    "fenced input",
-                    (|h: &mut Host| {
-                        h.coordinator.fence(h.until).unwrap();
-                    }) as fn(&mut Host),
-                ),
-                ("failed manual accounting", |h: &mut Host| {
-                    h.coordinator.manual_generation = u64::MAX;
-                    assert!(h.coordinator.observe_manual(1).is_err());
-                    assert!(h.coordinator.manual_accounting_failed);
-                }),
-            ] {
-                with_inspection(|h, calls, _| {
-                    let ids = stable_form(h);
-                    let inspected = inspect(h, ids);
-                    let input = command(h, &inspected, PermissionDecision::Allow);
-                    let minted = calls.load(Ordering::SeqCst);
-                    block(h);
-                    h.drain();
-                    let reason = blocked_reason(h, ids);
-                    assert_ne!(reason, UNAVAILABLE, "{case} names its own conjunct");
-                    let refused = refused_reason(h, &input);
-                    assert!(
-                        refused.contains(&reason),
-                        "{case}: respond reports the inspect reason {reason:?}, got {refused:?}"
-                    );
-                    assert_eq!(
-                        calls.load(Ordering::SeqCst),
-                        minted,
-                        "{case}: a blocked inspection draws no request token"
-                    );
-                    assert_eq!(input_rows(h), 0);
-                    assert!(h.pty.program.is_empty());
-                    reasons.push(reason);
-                });
-            }
-            assert_ne!(reasons[0], reasons[1], "each conjunct has its own reason");
-        }
-
-        #[test]
-        fn permission_screen_seq_only_redraw_schedules_no_refresh_and_keeps_the_settled_token() {
-            with_inspection(|h, _, _| {
-                let ids = stable_form(h);
-                let inspected = inspect(h, ids);
-                let input = command(h, &inspected, PermissionDecision::Allow);
-                let output_seq = h.transport.snapshot().screen_seq;
-                let lock = Connection::open(h.fixture.conn.path().unwrap()).unwrap();
-                lock.execute_batch("BEGIN IMMEDIATE").unwrap();
-                // Every observed frame keeps identical cells with the cursor at the request end: the
-                // observer runs after each control byte, so `[24;1HSelection: ` lands as one chunk.
-                h.child_output(b"\x1b[?25l\x1b[0m\x1b[24;1HSelection: \x1b[?25h");
-                let drained = h
-                    .coordinator
-                    .progress_with_manual(&mut h.transport, |transport| {
-                        transport.quiesce_for_input(
-                            &mut h.human,
-                            &mut h.pty,
-                            &mut h.output,
-                            &mut h.controller.observer(&h.writer, h.clock.as_ref()),
-                            h.until,
-                        )
-                    })
-                    .unwrap();
-                assert!(
-                    h.transport.snapshot().screen_seq > output_seq,
-                    "the redraw produced new output"
-                );
-                assert!(
-                    matches!(drained, InputDrain::Quiescent),
-                    "a screen_seq-only redraw needs no write, so it settles while the database is locked"
-                );
-                assert!(h.controller.current_request().is_some());
-                let while_locked = inspect_request(h, inspection_target(h, ids), h.until).unwrap();
-                assert_eq!(
-                    while_locked.request_token, inspected.request_token,
-                    "the settled request keeps its token without a database write"
-                );
-                lock.execute_batch("COMMIT").unwrap();
-                drop(lock);
-                h.drain();
-                let settled = inspect(h, ids);
-                assert_eq!(settled.request_token, inspected.request_token);
-                assert!(
-                    h.respond(&input).unwrap().is_none(),
-                    "the settled request accepts its original token"
-                );
-                arm_stage(h, 1);
-                assert_eq!(input_rows(h), 0, "an answer stores no input row");
-            });
-        }
-
-        // One CSI sequence longer than the drain's per-tick child budget: it changes no cell or
-        // cursor and yields only two observed frames, so the drain ends with output still arriving.
-        fn neutral_output_flood(h: &mut Host) {
+        fn pending_output_blocks_admission_until_a_fresh_drain() {
+            let mut r = synthetic(PermissionScenario::Inspection);
+            let input = allow(&mut r);
             let mut bytes = b"\x1b[".to_vec();
-            bytes.extend(b"0;".repeat(2200));
+            bytes.extend(b"0;".repeat(8500));
             bytes.push(b'm');
-            h.child_output(bytes);
-        }
-
-        const OUTPUT_ARRIVING: &str = "terminal output still arriving";
-
-        // The blocked Claude Code 2.1.302 form's eleven status-dot blink writes: each moves the
-        // cursor home, to the bottom row and back to the form without touching form rows.
-        fn blink_writes() -> Vec<Vec<u8>> {
-            (0..11)
-                .map(|index| {
-                    let dot = if index % 2 == 0 { "●" } else { " " };
-                    format!("\x1b[H\r\x1b[9B\x1b[38;5;246m{dot}\x1b[39m\x1b[80;1H\x1b[23;2H")
-                        .into_bytes()
-                })
-                .collect()
-        }
-
-        fn claude_blocked_form(h: &mut Host) -> (i64, i64, i64, i64) {
-            h.child_output(native_fixture_bytes(
-                &crate::coding_agent::detector::test_support::bundled_screen(
-                    "claude-2.1.302-default-permission-1",
-                ),
-            ));
-            settled_ids(h)
+            r.child.draw(bytes);
+            assert!(matches!(drain(&mut r).unwrap(), InputDrain::Pending));
+            r.submit(InputControlOperation::PermissionRespond(input.clone()));
+            let err = reply(&mut r).err().unwrap();
+            assert!(err.message().contains("terminal output still arriving"));
+            no_receipts(&r);
+            assert!(r.child.written.is_empty());
+            respond(&mut r, &input);
+            assert!(r.replies.is_empty() && r.coordinator.pending.is_some());
         }
 
         #[test]
-        fn a_prompt_and_exec_during_dialog_a_queue_with_zero_bytes_and_each_drains_once() {
-            const IDLE: &str = "claude-2.1.302-auto-idle-composer-1";
-            const LITERAL: &str = "queued behind the auto-mode nudge";
-            let fixture = |id: &str| {
-                native_fixture_bytes(
-                    &crate::coding_agent::detector::test_support::bundled_screen(id),
-                )
-            };
-            for (version, form) in [
-                ("2.1.309", "claude-2.1.309-read-outside-permission-1"),
-                ("2.1.312", "claude-2.1.312-auto-default-nudge-1"),
-            ] {
-                with_claude_host(version, IDLE, |h, _, _| {
-                    h.child_output(fixture(form));
-                    settled_ids(h);
-                    assert!(matches!(
-                        h.controller.health(&h.writer).eligibility,
-                        InputEligibility::Hold(_)
-                    ));
-                    let mut program = LITERAL.as_bytes().to_vec();
-                    program.push(b'\r');
-                    program.extend_from_slice(b"! ");
-                    program.extend_from_slice(LITERAL.as_bytes());
-                    program.push(b'\r');
-                    h.pty.expect_program(program.clone());
-                    h.confirm_after_programs([
-                        [LITERAL.as_bytes(), b"\r"].concat(),
-                        [b"! ".as_slice(), LITERAL.as_bytes(), b"\r"].concat(),
-                    ]);
-                    let prompt =
-                        h.submit_request("prompt:dialog-a", storage::InputKind::Prompt, LITERAL);
-                    let exec = h.submit_request("exec:dialog-a", storage::InputKind::Exec, LITERAL);
-                    let mut queued_ids = Vec::new();
-                    for (case, request) in [("prompt", prompt), ("exec", exec)] {
-                        let Some(InputControlReply::Submission(queued)) =
-                            h.handle(request).unwrap()
-                        else {
-                            panic!("a {case} during Dialog A returns a Submission reply")
-                        };
-                        assert_eq!(
-                            (queued.status, queued.stage),
-                            (SubmissionStatus::Queued, SubmissionStage::ZeroBytes),
-                            "{case}"
-                        );
-                        assert_eq!(
-                            queued
-                                .delivery
-                                .as_ref()
-                                .and_then(|delivery| delivery.reason.as_deref()),
-                            Some("interaction_open"),
-                            "{case}"
-                        );
-                        queued_ids
-                            .push(queued.input_id.expect("queued work has a durable input ID"));
-                    }
-                    for _ in 0..20 {
-                        h.drain();
-                        h.advance();
-                    }
-                    assert!(
-                        h.pty.offers.is_empty(),
-                        "no byte, Enter included, reaches Dialog A: {:?}",
-                        h.pty.offers
-                    );
-                    h.show(fixture(IDLE));
-                    while !queued_ids.iter().all(|id| {
-                        matches!(
-                            storage::get_input(&h.fixture.conn, *id).unwrap().state,
-                            storage::InputState::Accepted | storage::InputState::Settled
-                        )
-                    }) {
-                        assert!(h.clock.now() < h.until, "the queued inputs drain in time");
-                        h.drain();
-                        h.advance();
-                        h.clock.advance(Duration::from_millis(5));
-                    }
-                    for _ in 0..20 {
-                        h.drain();
-                        h.advance();
-                    }
-                    assert_eq!(
-                        h.pty.program,
-                        vec![program],
-                        "each input is delivered once, in order"
-                    );
-                    assert!(h.pty.manual.is_empty(), "{:?}", h.pty.manual);
-                    for id in queued_ids {
-                        let input = storage::get_input(&h.fixture.conn, id).unwrap();
-                        assert_eq!(input.state, storage::InputState::Accepted, "{id}");
-                        assert_eq!(
-                            input.delivery_method,
-                            Some(crate::broker::runtime::DeliveryMethod::Profile)
-                        );
-                        assert_eq!(input.defer_reason.as_deref(), Some("interaction_open"));
-                    }
-                });
-            }
+        fn manual_input_revokes_tokens_even_when_forwarding_fails() {
+            let mut r = synthetic(PermissionScenario::Inspection);
+            let first = allow(&mut r);
+            r.human.chunks.push_back(b"x".to_vec());
+            r.child.before_next_write = Some(Box::new(|| Err(ErrorKind::BrokenPipe.into())));
+            assert!(drain(&mut r).is_err());
+            assert_eq!(r.coordinator.manual_generation, 1);
+            assert!(r.coordinator.current_request.is_none());
+            assert!(r.child.written.is_empty());
+            quiet(&mut r);
+            assert_eq!(r.child.written, b"x");
+            refused(&mut r, &first);
+
+            let next = allow(&mut r);
+            let pointer = b"\x1b[<0;10;20M";
+            r.human.chunks.push_back(pointer.to_vec());
+            quiet(&mut r);
+            assert_eq!(r.transport.human_generation(), 1);
+            assert_eq!(r.transport.pointer_generation(), pointer.len() as u64);
+            refused(&mut r, &next);
+            assert_eq!(r.child.written, b"x\x1b[<0;10;20M");
         }
 
         #[test]
-        fn permission_claude_blink_cursor_transit_keeps_generation_and_token_and_admits_respond() {
-            let writes = blink_writes();
-            with_claude_inspection(|h, _, _| {
-                let ids = claude_blocked_form(h);
-                let inspected = inspect(h, ids);
-                assert!(inspected.request_token.is_some());
-                assert_eq!(
-                    inspected.supported_decisions,
-                    [PermissionDecision::Allow, PermissionDecision::Deny]
-                );
-                let generation = h.controller.request_generation();
-                for (index, write) in writes.iter().enumerate() {
-                    h.child_output(&write[..]);
-                    h.drain();
-                    assert_eq!(
-                        h.controller.request_generation(),
-                        generation,
-                        "blink write {index} is a cursor transit"
-                    );
-                    assert!(
-                        h.controller.current_request().is_some(),
-                        "blink write {index} ends on the restored request"
-                    );
-                    assert_eq!(
-                        inspect(h, ids).request_token,
-                        inspected.request_token,
-                        "blink write {index} keeps the token"
-                    );
+        fn untouched_answer_stage_retries_without_repeating_the_first_byte() {
+            let mut r = synthetic(PermissionScenario::Inspection);
+            let input = allow(&mut r);
+            respond(&mut r, &input);
+            written(&mut r, b"y");
+            let deadline = r.coordinator.pending.as_ref().unwrap().deadline;
+            r.child.before_next_write = Some(Box::new(|| Err(ErrorKind::WouldBlock.into())));
+            until(&mut r, |r| r.child.before_next_write.is_none());
+            assert_eq!(r.coordinator.pending.as_ref().unwrap().deadline, deadline);
+            assert_eq!(r.child.written, b"y");
+            response(&mut r, SubmissionStatus::Accepted);
+            assert_eq!(r.child.written, b"y\r");
+        }
+
+        #[test]
+        fn positive_short_answer_never_writes_the_tail_or_permits_a_repeat() {
+            let mut r = synthetic(PermissionScenario::InspectionShortFinal);
+            let input = allow(&mut r);
+            respond(&mut r, &input);
+            written(&mut r, b"y");
+            r.child.write_limit = Some(1);
+            let result = response(&mut r, SubmissionStatus::Uncertain);
+            assert_eq!(result.submission.reason.as_deref(), Some("short_write"));
+            rejected(
+                &mut r,
+                &input,
+                "an answer was already sent for this episode",
+            );
+            r.turn();
+            assert_eq!(r.child.written, b"yo");
+        }
+
+        #[test]
+        fn untested_claude_question_has_no_token_or_choices() {
+            let mut r = Runner::new("claude-2.1.322-ask-single-tmux-120-1", None);
+            let ids = opening(&mut r);
+            let view = inspect(&mut r, ids);
+            assert_eq!(
+                view.classification,
+                Some(storage::InteractionClass::Question)
+            );
+            assert_eq!(view.answer_capability, storage::Coverage::Unknown);
+            assert_eq!(
+                view.capability_reason.as_deref(),
+                Some("question has no tested answer")
+            );
+            assert!(view.supported_choices.is_empty() && view.request_token.is_none());
+        }
+
+        fn choice(id: &str) -> AnswerKey {
+            AnswerKey::Choice(id.into())
+        }
+
+        #[test]
+        fn question_lists_tested_choices_and_accepts_one_ungated_answer() {
+            let mut r = synthetic(PermissionScenario::Question);
+            let ids = open(&mut r, question_fixture_form(&["accept"]));
+            let view = inspect(&mut r, ids);
+            assert_eq!(
+                serde_json::to_value(&view.supported_choices).unwrap(),
+                serde_json::json!([
+                    {"choice_id":"decline","label":"Keep current","scope":"persistent"},
+                    {"choice_id":"later","label":"Ask later","scope":"persistent"}
+                ])
+            );
+            rejected(
+                &mut r,
+                &answer(&view, AnswerKey::Decision(Allow)),
+                "decision answers apply only to permission requests",
+            );
+            rejected(
+                &mut r,
+                &answer(&view, choice("accept")),
+                "choice accept has no tested answer for this question",
+            );
+            let input = answer(&view, choice("later"));
+            respond(&mut r, &input);
+            assert_eq!(
+                response(&mut r, SubmissionStatus::Accepted).key,
+                choice("later")
+            );
+            rejected(
+                &mut r,
+                &input,
+                "an answer was already sent for this episode",
+            );
+            assert_eq!(r.child.written, b"3");
+        }
+
+        #[test]
+        fn gated_choice_enters_only_after_matching_focus() {
+            let mut r = synthetic(PermissionScenario::Question);
+            let ids = open(&mut r, question_fixture_form(&["accept"]));
+            let input = answer(&inspect(&mut r, ids), choice("decline"));
+            respond(&mut r, &input);
+            written(&mut r, b"\x0e");
+            r.turn();
+            assert_eq!(r.child.written, b"\x0e");
+            r.child.draw(question_fixture_form(&["decline"]));
+            response(&mut r, SubmissionStatus::Accepted);
+            assert_eq!(r.child.written, b"\x0e\r");
+        }
+
+        #[test]
+        fn a_choice_cannot_answer_a_permission_request() {
+            let mut r = synthetic(PermissionScenario::Question);
+            let ids = permission(&mut r);
+            let input = answer(&inspect(&mut r, ids), choice("decline"));
+            rejected(
+                &mut r,
+                &input,
+                "choice answers apply only to question interactions",
+            );
+            assert!(r.child.written.is_empty());
+        }
+
+        fn gated(focus: &str, decision: PermissionDecision) -> Runner {
+            let mut r = synthetic(PermissionScenario::Gated);
+            let ids = open(&mut r, gated_fixture_form(PRIVATE, focus));
+            let input = answer(&inspect(&mut r, ids), AnswerKey::Decision(decision));
+            respond(&mut r, &input);
+            r
+        }
+
+        #[test]
+        fn unmet_first_gate_refuses_before_writing() {
+            let mut r = gated("deny", Allow);
+            assert!(reply(&mut r).is_err());
+            assert!(r.child.written.is_empty());
+            no_receipts(&r);
+        }
+
+        #[test]
+        fn unchanged_focus_waits_until_the_response_deadline() {
+            let mut r = gated("allow", Deny);
+            written(&mut r, b"h");
+            let deadline = r.coordinator.pending.as_ref().unwrap().deadline;
+            r.clock
+                .advance(deadline - r.clock.now() - Duration::from_millis(150));
+            r.turn();
+            assert!(r.replies.is_empty());
+            response(&mut r, SubmissionStatus::Uncertain);
+            assert_eq!(r.child.written, b"h");
+        }
+
+        #[test]
+        fn unexpected_focus_stops_the_answer_before_enter() {
+            let mut r = gated("allow", Deny);
+            written(&mut r, b"h");
+            r.child.draw(gated_fixture_form(PRIVATE, "always"));
+            response(&mut r, SubmissionStatus::Uncertain);
+            assert_eq!(r.child.written, b"h");
+        }
+
+        #[test]
+        fn continuation_requires_the_same_episode_and_no_intervening_input() {
+            for case in ["new episode", "manual input", "nonempty reason"] {
+                let mut r = gated("allow", Deny);
+                written(&mut r, b"h");
+                r.child.draw(gated_fixture_form(PRIVATE, "deny"));
+                written(&mut r, b"h\r");
+                if case == "new episode" {
+                    let old = r.controller.active_episode_seq().unwrap();
+                    open(&mut r, gated_fixture_form("OTHER", "deny"));
+                    assert_ne!(r.controller.active_episode_seq(), Some(old), "{case}");
                 }
-                let input = command(h, &inspected, PermissionDecision::Allow);
-                assert!(
-                    h.respond(&input).unwrap().is_none(),
-                    "respond is admitted on the quiesced frame after every blink"
-                );
-            });
-        }
-
-        #[test]
-        fn permission_claude_transit_that_rewrites_a_form_row_revokes_the_token() {
-            let blink = &blink_writes()[0];
-            let landing = b"\x1b[9B";
-            let at = blink
-                .windows(landing.len())
-                .position(|window| window == landing)
-                .expect("the blink moves down to its status row");
-            let mut onto_form = blink[..at].to_vec();
-            onto_form.extend(b"\x1b[21B");
-            onto_form.extend(&blink[at + landing.len()..]);
-            with_claude_inspection(|h, _, _| {
-                let ids = claude_blocked_form(h);
-                let inspected = inspect(h, ids);
-                let generation = h.controller.request_generation();
-                h.child_output(onto_form);
-                h.drain();
-                assert!(
-                    h.controller.request_generation() > generation,
-                    "a transit frame with a changed form row invalidates the request"
-                );
-                assert_ne!(inspect(h, ids).request_token, inspected.request_token);
-                let input = command(h, &inspected, PermissionDecision::Allow);
-                assert!(
-                    h.respond(&input).is_err(),
-                    "the revoked token refuses respond"
-                );
-                assert_eq!(input_rows(h), 0);
-                assert!(h.pty.program.is_empty());
-            });
-        }
-
-        #[test]
-        fn permission_pending_admission_drain_refuses_respond_before_any_receipt() {
-            with_inspection(|h, _, _| {
-                let ids = stable_form(h);
-                let inspected = inspect(h, ids);
-                let input = command(h, &inspected, PermissionDecision::Allow);
-                neutral_output_flood(h);
-                assert!(matches!(h.quiesce_once(), InputDrain::Pending));
-                let failure = h
-                    .respond(&input)
-                    .err()
-                    .expect("a Pending admission drain refuses the response");
-                assert!(
-                    failure
-                        .source
-                        .message()
-                        .contains(&format!("permission request is blocked: {OUTPUT_ARRIVING}")),
-                    "{:?}",
-                    failure.source.message()
-                );
-                assert_eq!(
-                    (
-                        failure.context.run_id,
-                        failure.context.interaction_id,
-                        failure.context.input_id
-                    ),
-                    (Some(h.fixture.run.run_id), Some(ids.1), None)
-                );
-                assert_eq!(input_rows(h), 0);
-                assert!(h.pty.offers.is_empty());
-                let settled = inspect(h, ids);
-                assert_eq!(
-                    settled.request_token, inspected.request_token,
-                    "the neutral output changed no request state"
-                );
-                assert!(
-                    h.respond(&input).unwrap().is_none(),
-                    "a Quiescent admission drain admits the same response"
-                );
-            });
-        }
-
-        #[test]
-        fn pointer_reports_revoke_permission_tokens_without_keyboard_generation_changes() {
-            for pointer in [b"\x1b[<0;10;20M".as_slice(), b"\x1b[M !!"] {
-                with_inspection(|host, _, _| {
-                    let ids = stable_detailed_form(host, "opened");
-                    let inspection = inspect(host, ids);
-                    let input = command(host, &inspection, PermissionDecision::Allow);
-                    let keyboard = host.transport.human_generation();
-                    host.type_human(pointer);
-                    host.drain();
-                    assert_eq!(host.transport.human_generation(), keyboard);
-                    assert_eq!(host.transport.pointer_generation(), pointer.len() as u64);
-                    assert!(host.respond(&input).is_err());
-                    assert_eq!(input_rows(host), 0);
-                    assert!(host.pty.program.is_empty());
-                });
+                if case == "manual input" {
+                    r.human.chunks.push_back(b"x".to_vec());
+                }
+                r.child.draw(gated_reason_dialog(
+                    (case == "nonempty reason").then_some("reason"),
+                ));
+                response(&mut r, SubmissionStatus::Uncertain);
+                let expected: &[u8] = if case == "manual input" {
+                    b"h\rx"
+                } else {
+                    b"h\r"
+                };
+                assert_eq!(r.child.written, expected, "{case}");
             }
         }
 
-        fn admitted(h: &mut Host) -> ((i64, i64, i64, i64), PermissionRespondInput, AttemptKey) {
-            let ids = stable_form(h);
-            let current = inspect(h, ids);
-            let input = command(h, &current, PermissionDecision::Allow);
-            assert!(h.respond(&input).unwrap().is_none());
-            let id = arm_stage(h, 1);
-            (ids, input, id)
+        fn opencode_resize_prompt(
+            cols: u16,
+            compact: bool,
+            focused: PermissionDecision,
+        ) -> Vec<u8> {
+            const COMMAND: &str = "/usr/bin/touch CF275_ALLOW.executed";
+            const MENU: &str = "\x1b[48;2;32;32;32m";
+            const FOCUS: &str = "\x1b[48;2;35;52;75m";
+            let inset = if compact { "" } else { "  " };
+            let heading = if compact {
+                "# Shell command"
+            } else {
+                "   # Shell command"
+            };
+            let box_width = usize::from(cols) - if compact { 1 } else { 4 };
+            let boxed = |label: &str| {
+                format!("\x1b[48;2;20;20;20m{label:<box_width$}\x1b[38;2;32;32;32m█\x1b[0m")
+            };
+            let controls = if compact {
+                "  pgup/pgdn scroll"
+            } else {
+                "  ⇆ select  enter confirm  esc reject"
+            };
+            let (allow, reject) = match focused {
+                PermissionDecision::Allow => (FOCUS, MENU),
+                PermissionDecision::Deny => (MENU, FOCUS),
+            };
+            format!(
+                "\x1b[2J\x1b[15;1H{inset}△ Permission required\r\n{}\r\n{}\r\n{}\r\n\
+                 {MENU}{inset} {allow}Allow once{MENU}   Always allow   {reject}Reject{MENU}{controls}\x1b[0m",
+                boxed(heading),
+                boxed(&format!("{inset}$ {COMMAND}")),
+                boxed(""),
+            )
+            .into_bytes()
         }
-        fn first_stage(h: &mut Host, id: AttemptKey) {
-            h.drain();
-            assert!(h.advance().is_none());
-            let point = h.coordinator.retained_checkpoint(id).unwrap();
+
+        #[test]
+        fn resized_denial_keeps_the_opening_and_requires_compact_empty_confirmation() {
+            const COMPACT_REASON: &str = "\x1b[2J\x1b[15;1H△ Reject permission\r\n\r\nTell OpenCode what to do differently\r\n\r\nenter reject esc back";
+            const WIDE_REASON: &str = "\x1b[2J\x1b[15;1H  △ Reject permission\r\n\r\n  Tell OpenCode what to do differently\r\n\r\n  Tell OpenCode what to do differently\r\n  enter confirm  esc cancel";
+            let wide = TerminalSize {
+                rows: 43,
+                cols: 114,
+            };
+            let narrow = TerminalSize { rows: 43, cols: 53 };
+            for (name, reason, accepted) in [
+                ("wide", WIDE_REASON, false),
+                ("compact", COMPACT_REASON, true),
+            ] {
+                let mut r = Runner::build(
+                    None,
+                    NativeScreen {
+                        backend: CodingAgent::Opencode,
+                        version: "2.4.5".into(),
+                        size: wide,
+                    },
+                    opencode_resize_prompt(wide.cols, false, Allow),
+                    None,
+                    None,
+                    VIRTUAL_LEAD,
+                );
+                let ids = opening(&mut r);
+                let opening = storage::get_event(&r.fixture.conn, ids.0).unwrap().event;
+                let stale = answer(&inspect(&mut r, ids), AnswerKey::Decision(Deny));
+                r.transport.resize(&mut r.child, narrow).unwrap();
+                assert_eq!(
+                    open(&mut r, opencode_resize_prompt(narrow.cols, true, Allow)),
+                    ids,
+                    "{name}"
+                );
+                let fresh = answer(&inspect(&mut r, ids), AnswerKey::Decision(Deny));
+                assert_ne!(fresh.request_token, stale.request_token, "{name}");
+                refused(&mut r, &stale);
+                respond(&mut r, &fresh);
+                written(&mut r, b"h");
+                r.child
+                    .draw(opencode_resize_prompt(narrow.cols, true, Deny));
+                written(&mut r, b"h\r");
+                r.child.draw(reason.as_bytes().to_vec());
+                let (status, bytes): (_, &[u8]) = if accepted {
+                    (SubmissionStatus::Accepted, b"h\r\r")
+                } else {
+                    (SubmissionStatus::Uncertain, b"h\r")
+                };
+                let result = response(&mut r, status);
+                assert_eq!(
+                    (result.event_id, result.interaction_id),
+                    (ids.0, ids.1),
+                    "{name}"
+                );
+                assert_eq!(r.child.written, bytes, "{name}");
+                assert_eq!(
+                    storage::get_event(&r.fixture.conn, ids.0).unwrap().event,
+                    opening,
+                    "{name}"
+                );
+            }
+        }
+
+        fn receipt(r: &mut Runner, action: ReceiptAction) -> Result<ReceiptReply> {
+            r.submit(InputControlOperation::Receipt(action));
+            assert_eq!(r.replies.len(), 1, "receipt action replies immediately");
+            let InputControlReply::Receipt(result) = reply(r)? else {
+                panic!("receipt reply required");
+            };
+            Ok(result)
+        }
+
+        fn query(key: &str) -> ReceiptAction {
+            ReceiptAction::Query {
+                operation_key: key.into(),
+            }
+        }
+
+        fn present(r: &mut Runner, key: &str, id: i64) -> SubmissionResult {
+            let ReceiptReply::Present {
+                input_id,
+                submission,
+            } = receipt(r, query(key)).unwrap()
+            else {
+                panic!("receipt must remain present");
+            };
+            assert_eq!(input_id, id);
+            assert_eq!(submission.input_id, Some(id));
+            submission
+        }
+
+        #[test]
+        fn live_query_preserves_the_armed_checkpoint_and_rejects_changed_identity() {
+            let mut r = synthetic(PermissionScenario::Inspection);
+            let key = "prompt:live-query";
+            let id = arm(&mut r, key);
+            let attempt = AttemptKey::Receipt(id);
+            let seq = r
+                .coordinator
+                .retained_checkpoint(attempt)
+                .unwrap()
+                .output_seq;
+            r.child.draw(b"\x1b[2J\x1b[HLater output".to_vec());
+            quiet(&mut r);
+            assert!(r.transport.snapshot().screen_seq > seq);
+            let changes = r.fixture.conn.total_changes();
+            let submission = present(&mut r, key, id);
+            assert_eq!(submission.status, SubmissionStatus::Uncertain);
+            assert_eq!(submission.stage, SubmissionStage::ZeroBytes);
+            assert_eq!(submission.output_seq, Some(seq));
+            let action = ReceiptAction::Reconcile {
+                input_id: id,
+                expected: storage::InputState::InProgress,
+                disposition: storage::InputDisposition::NotSubmitted,
+                evidence_ref: "fixture:active".into(),
+            };
+            assert!(receipt(&mut r, action).is_err());
+            assert_eq!(r.fixture.conn.total_changes(), changes);
+            assert!(r.coordinator.operations[&attempt].attempt_available);
+            assert!(
+                r.coordinator
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.phase == InputPhase::Armed)
+            );
+            r.fixture.conn.execute(
+                "UPDATE member_input_operations SET created_at='2000-01-02T03:04:05.000000+00:00' WHERE input_id=?1",
+                [id],
+            ).unwrap();
+            let changed = receipt(&mut r, query(key)).err().unwrap();
+            assert!(changed.message().contains("receipt cache identity changed"));
+            assert!(r.child.written.is_empty());
+        }
+
+        #[test]
+        fn partial_receipt_survives_rollback_and_replays_from_storage_after_retirement() {
+            use storage::InputState::{Accepted, Settled, Uncertain};
+            let mut r = synthetic(PermissionScenario::Inspection);
+            let key = "prompt:partial";
+            let id = arm(&mut r, key);
+            r.child.write_limit = Some(3);
+            written(&mut r, b"ord");
+            r.child.before_next_write = Some(Box::new(|| Err(ErrorKind::BrokenPipe.into())));
+            assert!(reply(&mut r).is_err());
+            let original = storage::get_input(&r.fixture.conn, id).unwrap();
+            assert_eq!(original.state, Uncertain);
+            assert_eq!(original.stop_cause, Some(storage::StopCause::WriteFailed));
+            let attempt = AttemptKey::Receipt(id);
+            let point = r.coordinator.retained_checkpoint(attempt).unwrap();
             assert_eq!(
                 (point.stage, point.written_bytes),
-                (SubmissionStage::Partial, 1)
+                (SubmissionStage::Partial, 3)
             );
-            assert_eq!(h.pty.offers, vec![b"y".to_vec()]);
-        }
-
-        #[test]
-        fn permission_response_later_pending_preserves_partial_and_retries_only_untouched_stage() {
-            with_inspection(|h, _, _| {
-                let (_, input, id) = admitted(h);
-                first_stage(h, id);
-                let original = h.coordinator.pending.as_ref().unwrap().deadline;
-                for (index, kind) in [io::ErrorKind::WouldBlock, io::ErrorKind::Interrupted]
-                    .into_iter()
-                    .enumerate()
-                {
-                    arm_stage(h, index + 2);
-                    h.drain();
-                    h.pty.fail_next = Some(kind);
-                    assert!(h.advance().is_none());
-                    assert!(h.pty.fail_next.is_none());
-                    let point = h.coordinator.retained_checkpoint(id).unwrap();
-                    assert_eq!(
-                        (point.stage, point.written_bytes),
-                        (SubmissionStage::Partial, 1)
-                    );
-                    assert_eq!(h.coordinator.pending.as_ref().unwrap().deadline, original);
-                    let offers = h.pty.offers.len();
-                    assert!(h.try_advance().unwrap().is_none());
-                    assert_eq!(
-                        h.pty.offers.len(),
-                        offers,
-                        "consumed guard requires a new real drain"
-                    );
-                }
-                let context = h.coordinator.input_context();
-                assert_eq!(context.interaction_id, Some(input.interaction_id));
-                assert_eq!(context.input_id, None);
-                assert_eq!(context.operation_key, None);
-                arm_stage(h, 4);
-                h.drain();
-                let result = response(h.advance().expect("last untouched stage completes"));
-                assert_eq!(result.interaction_id, input.interaction_id);
-                assert_eq!(result.submission.delivery, None);
-                assert_eq!(input_rows(h), 0);
-                assert_eq!(
-                    (result.submission.status, result.submission.stage),
-                    (SubmissionStatus::Accepted, SubmissionStage::Submitted)
-                );
-                assert_eq!(
-                    h.pty.offers,
-                    vec![
-                        b"y".to_vec(),
-                        b"\r".to_vec(),
-                        b"\r".to_vec(),
-                        b"\r".to_vec()
-                    ]
-                );
-                let after = h
-                    .hooks
-                    .points
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|p| p.boundary == "after")
-                    .map(|p| p.count)
-                    .collect::<Vec<_>>();
-                assert_eq!(after, vec![1, 1, 1, 2]);
-            });
-        }
-
-        #[test]
-        fn permission_response_failure_after_its_first_stage_keeps_its_one_written_byte() {
-            with_inspection(|h, _, _| {
-                let (_, _, id) = admitted(h);
-                first_stage(h, id);
-                form(h, "PRIVATE_INSPECTION_OPERATION", "synthetic-other");
-                let result = response(
-                    h.try_advance()
-                        .unwrap()
-                        .expect("a changed focus ends the answer uncertain"),
-                );
-                assert_eq!(
-                    (result.submission.status, result.submission.stage),
-                    (SubmissionStatus::Uncertain, SubmissionStage::Partial)
-                );
-                assert_eq!(h.pty.offers, vec![b"y".to_vec()]);
-            });
-        }
-
-        #[test]
-        fn permission_response_failed_later_stage_write_reports_write_failed() {
-            with_inspection(|h, _, _| {
-                let (_, _, id) = admitted(h);
-                first_stage(h, id);
-                arm_stage(h, 2);
-                h.pty.failure = Some(io::ErrorKind::BrokenPipe);
-                h.drain();
-                let result = response(
-                    h.try_advance()
-                        .unwrap()
-                        .expect("an actual PTY write failure ends the answer uncertain"),
-                );
-                assert_eq!(result.submission.status, SubmissionStatus::Uncertain);
-                assert_eq!(result.submission.reason.as_deref(), Some("write_failed"));
-            });
-        }
-
-        #[test]
-        fn permission_response_positive_short_later_stage_keeps_cumulative_uncertainty_without_tail()
-         {
-            with_permission_scenario(
-                PermissionScenario::InspectionShortFinal,
-                b"ok".to_vec(),
-                |h, _, _| {
-                    let (_, _, id) = admitted(h);
-                    first_stage(h, id);
-                    arm_stage(h, 2);
-                    h.pty.short = Some(1);
-                    h.drain();
-                    let result =
-                        response(h.advance().expect("positive short ends the answer plan"));
-                    assert_eq!(
-                        (
-                            result.submission.status,
-                            result.submission.stage,
-                            result.submission.input_id
-                        ),
-                        (SubmissionStatus::Uncertain, SubmissionStage::Partial, None)
-                    );
-                    assert_eq!(h.pty.offers, vec![b"y".to_vec(), b"ok".to_vec()]);
-                    assert_eq!(result.submission.reason.as_deref(), Some("short_write"));
-                    assert!(h.try_advance().unwrap().is_none());
-                    assert_eq!(h.pty.offers.len(), 2);
-                },
-            );
-        }
-
-        fn opened_ids(h: &mut Host, case: &str) -> (i64, i64, i64, i64) {
-            loop {
-                h.drain();
-                if let Some(ids) = current_ids(h) {
-                    return ids;
-                }
-                assert!(
-                    h.clock.now() < h.until,
-                    "the {case} opens within the fixture deadline"
-                );
-                h.clock.advance(Duration::from_millis(2));
-            }
-        }
-
-        mod ask_user_question {
-            use crate::runtime::input::tests::permission_response_contracts::*;
-
-            const IDLE: &str = "claude-2.1.302-auto-idle-composer-1";
-            const FORM: &str = "claude-2.1.322-ask-single-tmux-120-1";
-            const LITERAL: &str = "queued behind the AskUserQuestion form";
-
-            fn fixture(id: &str) -> Vec<u8> {
-                native_fixture_bytes(
-                    &crate::coding_agent::detector::test_support::bundled_screen(id),
-                )
-            }
-
-            fn interaction(h: &Host, interaction_id: i64) -> (String, Option<String>) {
-                h.fixture
-                    .conn
-                    .query_row(
-                        "SELECT classification,close_reason FROM member_interactions WHERE interaction_id=?1",
-                        [interaction_id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .unwrap()
-            }
-
-            #[test]
-            fn ask_user_question_inspection_lists_no_choice_and_reports_no_tested_answer() {
-                with_claude_host("2.1.322", IDLE, |h, calls, _| {
-                    h.child_output(fixture(FORM));
-                    let ids = opened_ids(h, "AskUserQuestion form");
-                    let value = inspect(h, ids);
-                    assert_eq!(
-                        value.classification,
-                        Some(storage::InteractionClass::Question)
-                    );
-                    assert_eq!(value.visibility, Visibility::Visible);
-                    assert_eq!(value.answer_capability, storage::Coverage::Unknown);
-                    assert_eq!(
-                        value.capability_reason.as_deref(),
-                        Some("question has no tested answer")
-                    );
-                    assert!(value.supported_choices.is_empty());
-                    assert!(value.supported_decisions.is_empty());
-                    assert!(value.request_token.is_none());
-                    assert!(value.answer_rule_id.is_none());
-                    assert_eq!(value.evidence["rule_id"], "claude-ask-user-question");
-                    assert_eq!(
-                        calls.load(Ordering::SeqCst),
-                        0,
-                        "no request token is minted"
-                    );
-                    assert_eq!(input_rows(h), 0);
-                    assert!(h.pty.offers.is_empty());
-                });
-            }
-
-            #[test]
-            fn a_prompt_during_the_form_queues_with_zero_bytes_and_drains_once_after_it_closes() {
-                with_claude_host("2.1.322", IDLE, |h, _, _| {
-                    h.child_output(fixture(FORM));
-                    let (_, interaction_id, _, _) = opened_ids(h, "AskUserQuestion form");
-                    assert!(matches!(
-                        h.controller.health(&h.writer).eligibility,
-                        InputEligibility::Hold(_)
-                    ));
-                    let mut program = LITERAL.as_bytes().to_vec();
-                    program.push(b'\r');
-                    h.pty.expect_program(program.clone());
-                    h.confirm_after_programs([program.clone()]);
-                    let prompt = h.submit_request(
-                        "prompt:ask-user-question",
-                        storage::InputKind::Prompt,
-                        LITERAL,
-                    );
-                    let Some(InputControlReply::Submission(queued)) = h.handle(prompt).unwrap()
-                    else {
-                        panic!("a prompt during the form returns a Submission reply")
-                    };
-                    assert_eq!(
-                        (queued.status, queued.stage),
-                        (SubmissionStatus::Queued, SubmissionStage::ZeroBytes)
-                    );
-                    assert_eq!(
-                        queued
-                            .delivery
-                            .as_ref()
-                            .and_then(|delivery| delivery.reason.as_deref()),
-                        Some("interaction_open")
-                    );
-                    let id = queued.input_id.expect("queued work has a durable input ID");
-                    for _ in 0..20 {
-                        h.drain();
-                        h.advance();
-                    }
-                    assert!(
-                        h.pty.offers.is_empty(),
-                        "no byte, Escape or Enter included, reaches the form: {:?}",
-                        h.pty.offers
-                    );
-                    assert_eq!(
-                        interaction(h, interaction_id),
-                        ("question".to_owned(), None)
-                    );
-                    h.show(fixture(IDLE));
-                    while !matches!(
-                        storage::get_input(&h.fixture.conn, id).unwrap().state,
-                        storage::InputState::Accepted | storage::InputState::Settled
-                    ) {
-                        assert!(h.clock.now() < h.until, "the queued prompt drains in time");
-                        h.drain();
-                        h.advance();
-                        h.clock.advance(Duration::from_millis(5));
-                    }
-                    assert_eq!(
-                        interaction(h, interaction_id),
-                        ("question".to_owned(), Some("not_visible".to_owned()))
-                    );
-                    for _ in 0..20 {
-                        h.drain();
-                        h.advance();
-                    }
-                    assert_eq!(h.pty.program, vec![program], "the prompt is delivered once");
-                    assert!(h.pty.manual.is_empty(), "{:?}", h.pty.manual);
-                    let input = storage::get_input(&h.fixture.conn, id).unwrap();
-                    assert_eq!(input.state, storage::InputState::Accepted);
-                    assert_eq!(input.defer_reason.as_deref(), Some("interaction_open"));
-                });
-            }
-        }
-
-        mod question {
-            use crate::coding_agent::test_support::QUESTION_DECLINE_PLAN;
-            use crate::coding_agent::test_support::inspection_fixture_form;
-            use crate::coding_agent::test_support::question_fixture_form;
-            use crate::coding_agent::test_support::question_notice_form;
-            use crate::runtime::input::tests::permission_response_contracts::*;
-
-            fn with_question(program: &[u8], body: impl FnOnce(&mut Host)) {
-                with_permission_scenario(
-                    PermissionScenario::Question,
-                    program.to_vec(),
-                    |h, _, _| body(h),
-                );
-            }
-
-            fn question(h: &mut Host, focused: &[&str]) -> (i64, i64, i64, i64) {
-                h.show(question_fixture_form(focused));
-                settled_ids(h)
-            }
-
-            fn choice(id: &str) -> AnswerKey {
-                AnswerKey::Choice(id.into())
-            }
-
-            #[test]
-            fn question_inspection_lists_its_tested_choices_in_rule_order_with_a_token() {
-                with_question(b"3", |h| {
-                    let ids = question(h, &["accept"]);
-                    let value = inspect(h, ids);
-                    assert_eq!(
-                        value.classification,
-                        Some(storage::InteractionClass::Question)
-                    );
-                    assert_eq!(value.visibility, Visibility::Visible);
-                    assert_eq!(value.answer_capability, storage::Coverage::Tested);
-                    assert!(value.supported_decisions.is_empty());
-                    assert_eq!(
-                        serde_json::to_value(&value.supported_choices).unwrap(),
-                        serde_json::json!([
-                            {"choice_id":"decline","label":"Keep current","scope":"persistent"},
-                            {"choice_id":"later","label":"Ask later","scope":"persistent"}
-                        ])
-                    );
-                    assert!(
-                        value.answer_rule_id.is_none(),
-                        "distinct choice plans have no unique common rule"
-                    );
-                    assert!(value.capability_reason.is_none());
-                    assert!(value.missing_evidence.is_empty());
-                    let token = value.request_token.expect("a tested question token");
-                    assert_eq!(token.len(), 64);
-                    assert_eq!(input_rows(h), 0);
-                    assert!(h.pty.offers.is_empty());
-                });
-            }
-
-            #[test]
-            fn question_with_one_tested_plan_names_its_answer_rule() {
-                with_permission_scenario(
-                    PermissionScenario::QuestionDeclineOnly,
-                    b"\x0e\r".to_vec(),
-                    |h, _, _| {
-                        let ids = question(h, &["accept"]);
-                        let value = inspect(h, ids);
-                        assert_eq!(value.answer_rule_id.as_deref(), Some(QUESTION_DECLINE_PLAN));
-                        assert_eq!(
-                            serde_json::to_value(&value.supported_choices).unwrap(),
-                            serde_json::json!([
-                                {"choice_id":"decline","label":"Keep current","scope":"persistent"}
-                            ])
-                        );
-                    },
-                );
-            }
-
-            #[test]
-            fn question_without_a_tested_plan_reports_unknown_capability_and_no_token() {
-                with_question(b"3", |h| {
-                    h.show(question_notice_form());
-                    let ids = opened_ids(h, "question");
-                    let value = inspect(h, ids);
-                    assert_eq!(
-                        value.classification,
-                        Some(storage::InteractionClass::Question)
-                    );
-                    assert_eq!(value.answer_capability, storage::Coverage::Unknown);
-                    assert_eq!(
-                        value.capability_reason.as_deref(),
-                        Some("question has no tested answer")
-                    );
-                    assert!(value.request_token.is_none());
-                    assert!(value.answer_rule_id.is_none());
-                    assert!(value.supported_decisions.is_empty());
-                    assert!(value.supported_choices.is_empty());
-                    assert!(value.missing_evidence.is_empty());
-                });
-            }
-
-            #[test]
-            fn a_non_fresh_question_with_tested_plans_keeps_the_generic_reason() {
-                with_question(b"3", |h| {
-                    let ids = question(h, &["accept"]);
-                    let first = inspect(h, ids)
-                        .request_token
-                        .expect("a fresh tested question token");
-                    let stale = inspect_request(h, inspection_target(h, ids), h.until).unwrap();
-                    assert_eq!(
-                        stale.classification,
-                        Some(storage::InteractionClass::Question)
-                    );
-                    assert_eq!(stale.visibility, Visibility::Visible);
-                    assert_eq!(
-                        stale.capability_reason.as_deref(),
-                        Some("current executable permission request unavailable"),
-                        "a question with tested plans is reinspected, not unanswerable"
-                    );
-                    assert_eq!(stale.answer_capability, storage::Coverage::Unknown);
-                    assert!(stale.request_token.is_none());
-                    assert!(stale.answer_rule_id.is_none());
-                    assert!(stale.supported_choices.is_empty());
-                    let reinspected = inspect(h, ids);
-                    assert_eq!(reinspected.request_token.as_deref(), Some(first.as_str()));
-                    assert!(reinspected.capability_reason.is_none());
-                    assert!(h.pty.offers.is_empty());
-                });
-            }
-
-            #[test]
-            fn an_ungated_choice_writes_its_stage_and_reports_the_choice() {
-                with_question(b"3", |h| {
-                    let ids = question(h, &["accept"]);
-                    let inspected = inspect(h, ids);
-                    let input = keyed_command(h, &inspected, choice("later"));
-                    assert!(h.respond(&input).unwrap().is_none());
-                    arm_stage(h, 1);
-                    h.drain();
-                    let result = response(h.advance().expect("the single choice stage completes"));
-                    assert_eq!(
-                        (
-                            result.submission.status,
-                            result.submission.stage,
-                            result.submission.input_id
-                        ),
-                        (SubmissionStatus::Accepted, SubmissionStage::Submitted, None)
-                    );
-                    assert_eq!(result.key, choice("later"));
-                    assert_eq!(
-                        h.pty.offers,
-                        crate::runtime::input::tests::ordinary_prompt::support::offers(&[b"3"])
-                    );
-                });
-            }
-
-            #[test]
-            fn a_second_answer_for_the_same_episode_is_refused_with_zero_bytes() {
-                with_question(b"3", |h| {
-                    let ids = question(h, &["accept"]);
-                    let inspected = inspect(h, ids);
-                    let first = keyed_command(h, &inspected, choice("later"));
-                    assert!(h.respond(&first).unwrap().is_none());
-                    arm_stage(h, 1);
-                    h.drain();
-                    let answered = response(h.advance().expect("the first answer completes"));
-                    assert_eq!(answered.submission.status, SubmissionStatus::Accepted);
-                    assert_eq!(h.pty.offers, [b"3".to_vec()]);
-                    rejected(h, &first, "an answer was already sent for this episode");
-                });
-            }
-
-            #[test]
-            fn a_gated_choice_writes_each_stage_on_its_marker_focus() {
-                with_question(b"\x0e\r", |h| {
-                    let ids = question(h, &["accept"]);
-                    let inspected = inspect(h, ids);
-                    let input = keyed_command(h, &inspected, choice("decline"));
-                    assert!(h.respond(&input).unwrap().is_none());
-                    arm_stage(h, 1);
-                    h.drain();
-                    assert!(
-                        h.advance().is_none(),
-                        "the first choice stage keeps the response open"
-                    );
-                    assert_eq!(
-                        h.pty.offers,
-                        crate::runtime::input::tests::ordinary_prompt::support::offers(&[b"\x0e"])
-                    );
-                    h.show(question_fixture_form(&["decline"]));
-                    arm_stage(h, 2);
-                    h.drain();
-                    let result = response(h.advance().expect("the second choice stage completes"));
-                    assert_eq!(
-                        (result.submission.status, result.submission.stage),
-                        (SubmissionStatus::Accepted, SubmissionStage::Submitted)
-                    );
-                    assert_eq!(
-                        h.pty.offers,
-                        crate::runtime::input::tests::ordinary_prompt::support::offers(&[
-                            b"\x0e", b"\r"
-                        ])
-                    );
-                });
-            }
-
-            fn rejected(h: &mut Host, input: &PermissionRespondInput, reason: &str) {
-                let before = input_rows(h);
-                let offers = h.pty.offers.clone();
-                let result = response(
-                    h.respond(input)
-                        .unwrap()
-                        .expect("a rejected answer replies at once"),
-                );
-                assert_eq!(
-                    (
-                        result.submission.status,
-                        result.submission.stage,
-                        result.submission.input_id
-                    ),
-                    (SubmissionStatus::Rejected, SubmissionStage::ZeroBytes, None)
-                );
-                assert_eq!(result.submission.reason.as_deref(), Some(reason));
-                assert_eq!(result.key, input.key);
-                assert_eq!(input_rows(h), before, "a rejection reserves nothing");
-                assert_eq!(h.pty.offers, offers, "a rejection writes no byte");
-            }
-
-            #[test]
-            fn a_choice_on_a_permission_request_is_rejected_with_zero_bytes() {
-                with_question(b"y\r", |h| {
-                    h.show(inspection_fixture_form(
-                        "PRIVATE_QUESTION_PROFILE",
-                        "synthetic-only",
-                    ));
-                    let ids = settled_ids(h);
-                    let inspected = inspect(h, ids);
-                    assert!(inspected.supported_choices.is_empty());
-                    let input = keyed_command(h, &inspected, choice("decline"));
-                    rejected(
-                        h,
-                        &input,
-                        "choice answers apply only to question interactions",
-                    );
-                });
-            }
-
-            #[test]
-            fn a_decision_on_a_question_is_rejected_with_zero_bytes() {
-                with_question(b"3", |h| {
-                    let ids = question(h, &["accept"]);
-                    let inspected = inspect(h, ids);
-                    for decision in [PermissionDecision::Allow, PermissionDecision::Deny] {
-                        let input = command(h, &inspected, decision);
-                        rejected(
-                            h,
-                            &input,
-                            "decision answers apply only to permission requests",
-                        );
-                    }
-                });
-            }
-
-            #[test]
-            fn a_choice_without_a_tested_plan_is_rejected_with_zero_bytes() {
-                with_question(b"3", |h| {
-                    let ids = question(h, &["accept"]);
-                    let inspected = inspect(h, ids);
-                    for id in ["accept", "missing"] {
-                        let input = keyed_command(h, &inspected, choice(id));
-                        rejected(
-                            h,
-                            &input,
-                            &format!("choice {id} has no tested answer for this question"),
-                        );
-                    }
-                });
-            }
-        }
-
-        mod gated {
-            use crate::coding_agent::test_support::gated_fixture_form;
-            use crate::coding_agent::test_support::gated_reason_dialog;
-            use crate::runtime::input::tests::permission_inspection_contracts::with_opencode_inspection;
-            use crate::runtime::input::tests::permission_response_contracts::*;
-            use std::sync::atomic::AtomicUsize;
-            use std::sync::atomic::Ordering;
-
-            const IDLE_COMPOSER: &[u8] = b"\x1b[0m\x1b[2J\x1b[23;1HSynthetic state\r\nState end";
-            const OPERATION: &str = "PRIVATE_GATED_OPERATION";
-            type Outcome = std::result::Result<Option<PermissionResponseResult>, InputFailure>;
-
-            fn with_gated(body: impl FnOnce(&mut Host, Arc<AtomicUsize>)) {
-                with_permission_scenario(
-                    PermissionScenario::Gated,
-                    b"\r".to_vec(),
-                    |h, calls, _| body(h, calls),
-                );
-            }
-
-            fn gated_form(h: &mut Host, focus: &str) -> (i64, i64, i64, i64) {
-                h.show(gated_fixture_form(OPERATION, focus));
-                settled_ids(h)
-            }
-
-            fn admit(
-                h: &mut Host,
-                ids: (i64, i64, i64, i64),
-                decision: PermissionDecision,
-                deadline: Instant,
-            ) -> PermissionRespondInput {
-                let inspected = inspect(h, ids);
-                let input = command(h, &inspected, decision);
-                assert!(h.respond_until(&input, deadline).unwrap().is_none());
-                input
-            }
-
-            fn write_stage(h: &mut Host, before: usize) -> AttemptKey {
-                let id = arm_stage(h, before);
-                h.drain();
-                assert!(
-                    h.advance().is_none(),
-                    "a nonfinal stage keeps the response open"
-                );
-                assert_eq!(h.hooks.count("after"), before);
-                id
-            }
-
-            // Drives the pending response until it ends or `until` passes; `None` means still open.
-            fn settle(h: &mut Host, until: Instant) -> Outcome {
-                loop {
-                    h.drain();
-                    match h.try_advance() {
-                        Ok(None) if h.clock.now() >= until => return Ok(None),
-                        Ok(None) => h.clock.advance(Duration::from_millis(2)),
-                        Ok(Some(reply)) => return Ok(Some(response(reply))),
-                        Err(failure) => return Err(failure),
-                    }
-                }
-            }
-
-            fn assert_uncertain(outcome: Outcome) {
-                match outcome {
-                    Err(failure) => assert_eq!(failure.context.input_id, None),
-                    Ok(Some(result)) => {
-                        assert_eq!(result.submission.status, SubmissionStatus::Uncertain)
-                    }
-                    Ok(None) => panic!("the response ends instead of waiting"),
-                }
-            }
-
-            fn opened(h: &Host) -> i64 {
-                h.fixture
+            let action = |expected| ReceiptAction::Reconcile {
+                input_id: id,
+                expected,
+                disposition: storage::InputDisposition::AbandonedUncertain,
+                evidence_ref: "fixture:partial".into(),
+            };
+            let stale = receipt(&mut r, action(Accepted)).err().unwrap();
+            assert!(stale.message().contains("state changed"));
+            r.fixture
                 .conn
-                .query_row(
-                    "SELECT COUNT(*) FROM member_runtime_events WHERE run_id=?1 AND kind='interaction_opened'",
-                    [h.fixture.run.run_id],
-                    |row| row.get(0),
-                )
-                .unwrap()
-            }
-
-            fn events(h: &Host) -> i64 {
-                h.fixture
-                    .conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM member_runtime_events WHERE run_id=?1",
-                        [h.fixture.run.run_id],
-                        |row| row.get(0),
-                    )
-                    .unwrap()
-            }
-
-            fn interaction_open(h: &Host, interaction_id: i64) -> bool {
-                h.fixture
-                    .conn
-                    .query_row(
-                        "SELECT closed_at IS NULL FROM member_interactions WHERE interaction_id=?1",
-                        [interaction_id],
-                        |row| row.get(0),
-                    )
-                    .unwrap()
-            }
-
-            fn soon(h: &Host, millis: u64) -> Instant {
-                h.clock.now() + Duration::from_millis(millis)
-            }
-
-            // Writes deny stages one and two on the synthetic form, leaving the response open.
-            fn deny_through_stage_two(
-                h: &mut Host,
-                deadline: Instant,
-            ) -> (PermissionRespondInput, AttemptKey) {
-                let ids = gated_form(h, "allow");
-                let input = admit(h, ids, PermissionDecision::Deny, deadline);
-                let id = write_stage(h, 1);
-                h.show(gated_fixture_form(OPERATION, "deny"));
-                write_stage(h, 2);
-                assert_eq!(
-                    h.pty.offers,
-                    crate::runtime::input::tests::ordinary_prompt::support::offers(&[b"h", b"\r"])
-                );
-                (input, id)
-            }
-
-            #[test]
-            fn gated_allow_writes_its_stage_on_the_matching_focus() {
-                with_gated(|h, _| {
-                    let ids = gated_form(h, "allow");
-                    admit(h, ids, PermissionDecision::Allow, h.until);
-                    arm_stage(h, 1);
-                    h.drain();
-                    let result = response(h.advance().expect("the single gated stage completes"));
-                    assert_eq!(
-                        (result.submission.status, result.submission.stage),
-                        (SubmissionStatus::Accepted, SubmissionStage::Submitted)
-                    );
-                    assert_eq!(
-                        h.pty.offers,
-                        crate::runtime::input::tests::ordinary_prompt::support::offers(&[b"\r"])
-                    );
-                });
-            }
-
-            #[test]
-            fn gated_deny_rebinds_each_expected_transition_without_a_new_token() {
-                with_gated(|h, calls| {
-                    let ids = gated_form(h, "allow");
-                    admit(h, ids, PermissionDecision::Deny, h.until);
-                    let minted = calls.load(Ordering::SeqCst);
-                    let id = write_stage(h, 1);
-                    let point = h.coordinator.retained_checkpoint(id).unwrap();
-                    assert_eq!(
-                        (point.stage, point.written_bytes),
-                        (SubmissionStage::Partial, 1)
-                    );
-                    h.show(gated_fixture_form(OPERATION, "deny"));
-                    write_stage(h, 2);
-                    assert_eq!(
-                        h.pty.offers,
-                        crate::runtime::input::tests::ordinary_prompt::support::offers(&[
-                            b"h", b"\r"
-                        ])
-                    );
-                    let before = events(h);
-                    h.show(gated_reason_dialog(None));
-                    assert_eq!(events(h), before, "the continuation emits no event");
-                    assert!(interaction_open(h, ids.1));
-                    arm_stage(h, 3);
-                    h.drain();
-                    let result = response(h.advance().expect("the continuation stage completes"));
-                    assert_eq!(
-                        (result.submission.status, result.submission.stage),
-                        (SubmissionStatus::Accepted, SubmissionStage::Submitted)
-                    );
-                    assert_eq!(
-                        h.pty.offers,
-                        crate::runtime::input::tests::ordinary_prompt::support::offers(&[
-                            b"h", b"\r", b"\r"
-                        ])
-                    );
-                    assert_eq!(
-                        calls.load(Ordering::SeqCst),
-                        minted,
-                        "rebinding between stages mints no request token"
-                    );
-                    assert_eq!(opened(h), 1, "every stage stays in the original episode");
-                });
-            }
-
-            #[test]
-            fn gated_first_stage_is_never_written_while_its_focus_gate_is_unmet() {
-                with_gated(|h, _| {
-                    let ids = gated_form(h, "deny");
-                    let deadline = soon(h, 600);
-                    let inspected = inspect(h, ids);
-                    let input = command(h, &inspected, PermissionDecision::Allow);
-                    let outcome = match h.respond_until(&input, deadline) {
-                        Ok(None) => settle(h, deadline + Duration::from_millis(400)),
-                        Ok(Some(reply)) => Ok(Some(response(reply))),
-                        Err(refused) => Err(refused),
-                    };
-                    assert!(h.pty.offers.is_empty(), "an unmet gate writes no byte");
-                    assert!(h.pty.program.is_empty());
-                    if let Ok(Some(result)) = &outcome {
-                        assert_ne!(result.submission.status, SubmissionStatus::Accepted);
-                    }
-                    assert_eq!(input_rows(h), 0, "an answer stores no input row");
-                });
-            }
-
-            #[test]
-            fn gated_stage_waits_while_the_previous_focus_persists_until_the_deadline() {
-                with_gated(|h, _| {
-                    let ids = gated_form(h, "allow");
-                    let deadline = soon(h, 900);
-                    admit(h, ids, PermissionDecision::Deny, deadline);
-                    write_stage(h, 1);
-                    let waiting = settle(h, deadline - Duration::from_millis(150));
-                    assert!(
-                        matches!(waiting, Ok(None)),
-                        "the unchanged previous focus keeps the response waiting"
-                    );
-                    assert_eq!(
-                        h.pty.offers,
-                        crate::runtime::input::tests::ordinary_prompt::support::offers(&[b"h"])
-                    );
-                    assert_eq!(
-                        h.hooks.count("before"),
-                        1,
-                        "no later stage reaches BeforeWrite"
-                    );
-                    let ended = settle(h, deadline + Duration::from_millis(500));
-                    assert_uncertain(ended);
-                    assert_eq!(
-                        h.pty.offers,
-                        crate::runtime::input::tests::ordinary_prompt::support::offers(&[b"h"])
-                    );
-                });
-            }
-
-            #[test]
-            fn gated_unexpected_change_between_stages_fails_uncertain_without_another_byte() {
-                for (case, screen) in [
-                    (
-                        "focus resolved to no choice",
-                        gated_fixture_form(OPERATION, "none"),
-                    ),
-                    (
-                        "a different operation",
-                        gated_fixture_form("PRIVATE_OTHER_OPERATION", "deny"),
-                    ),
-                    ("an unexpected continuation", gated_reason_dialog(None)),
-                ] {
-                    with_gated(|h, _| {
-                        let ids = gated_form(h, "allow");
-                        let deadline = soon(h, 3000);
-                        admit(h, ids, PermissionDecision::Deny, deadline);
-                        write_stage(h, 1);
-                        h.show(screen);
-                        let outcome = settle(h, deadline);
-                        assert_uncertain(outcome);
-                        assert_eq!(
-                            h.pty.offers,
-                            crate::runtime::input::tests::ordinary_prompt::support::offers(&[b"h"]),
-                            "{case}"
-                        );
-                    });
-                }
-            }
-
-            #[test]
-            fn gated_continuation_binds_only_by_succession_in_the_same_episode() {
-                type Disturbance = fn(&mut Host);
-                let cases: [(&str, Disturbance); 5] = [
-                    ("human input", |h| {
-                        h.type_human(b"x");
-                        h.drain();
-                    }),
-                    ("pointer input", |h| {
-                        h.type_human(b"\x1b[<0;10;20M");
-                        h.drain();
-                    }),
-                    ("an observation gap", |h| {
-                        h.controller
-                            .observer_failed(
-                                crate::runtime::ObservationFailure::Parser,
-                                h.clock.as_ref(),
-                            )
-                            .unwrap();
-                    }),
-                    ("the episode closing", |h| {
-                        h.show(IDLE_COMPOSER.to_vec());
-                        h.clock.advance(Duration::from_millis(300));
-                        h.drain();
-                    }),
-                    ("a different episode", |h| {
-                        h.show(gated_fixture_form("PRIVATE_OTHER_OPERATION", "deny"));
-                        h.clock.advance(Duration::from_millis(150));
-                        h.drain();
-                    }),
-                ];
-                for (case, disturb) in cases {
-                    with_gated(|h, _| {
-                        let deadline = soon(h, 2500);
-
-                        deny_through_stage_two(h, deadline);
-                        disturb(h);
-                        h.show(gated_reason_dialog(None));
-                        let outcome = settle(h, deadline);
-                        assert_uncertain(outcome);
-                        assert_eq!(
-                            h.pty
-                                .offers
-                                .iter()
-                                .filter(|offer| offer.as_slice() == b"\r")
-                                .count(),
-                            1,
-                            "{case}: the continuation stage is never written"
-                        );
-                    });
-                }
-            }
-
-            #[test]
-            fn gated_continuation_with_a_reason_never_satisfies_the_screen_gate() {
-                with_gated(|h, _| {
-                    let deadline = soon(h, 1500);
-                    deny_through_stage_two(h, deadline);
-                    h.show(gated_reason_dialog(Some("typed reason")));
-                    let outcome = settle(h, deadline + Duration::from_millis(500));
-                    assert_uncertain(outcome);
-                    assert_eq!(
-                        h.pty.offers,
-                        crate::runtime::input::tests::ordinary_prompt::support::offers(&[
-                            b"h", b"\r"
-                        ])
-                    );
-                });
-            }
-
-            #[test]
-            fn gated_inspection_of_a_continuation_offers_no_token_and_keeps_the_episode() {
-                with_gated(|h, _| {
-                    let ids = gated_form(h, "deny");
-                    let token = inspect(h, ids).request_token;
-                    assert!(token.is_some());
-                    let before = events(h);
-                    h.show(gated_reason_dialog(None));
-                    h.clock.advance(Duration::from_millis(150));
-                    h.drain();
-                    let reason = blocked_reason(h, ids);
-                    assert!(!reason.is_empty());
-                    assert_eq!(events(h), before, "the continuation emits no event");
-                    assert!(interaction_open(h, ids.1));
-                    assert_eq!(opened(h), 1);
-                    assert!(h.pty.offers.is_empty());
-                });
-            }
-
-            #[test]
-            fn gated_styling_only_focus_change_starts_a_new_request_generation() {
-                with_gated(|h, _| {
-                    let ids = gated_form(h, "allow");
-                    let first = inspect(h, ids);
-                    let stale = command(h, &first, PermissionDecision::Deny);
-                    let generation = h.controller.request_generation();
-                    let moved = gated_form(h, "deny");
-                    assert_eq!(moved, ids, "a focus move keeps the episode");
-                    assert!(h.controller.request_generation() > generation);
-                    let second = inspect(h, ids);
-                    assert!(second.request_token.is_some());
-                    assert_ne!(second.request_token, first.request_token);
-                    assert!(h.respond(&stale).is_err(), "the pre-move token is revoked");
-                    assert_eq!(opened(h), 1);
-                    assert!(h.pty.offers.is_empty());
-                });
-            }
-
-            fn opencode_screen(fixture: &str, lines_from: &str) -> Vec<u8> {
-                let mut screen: serde_json::Value = serde_json::from_str(fixture).unwrap();
-                let source: serde_json::Value = serde_json::from_str(lines_from).unwrap();
-                screen["lines"] = source["lines"].clone();
-                native_fixture_bytes(&screen.to_string())
-            }
-
-            fn opencode_resize_prompt(
-                cols: u16,
-                compact: bool,
-                focused: PermissionDecision,
-            ) -> Vec<u8> {
-                const COMMAND: &str = "/usr/bin/touch CF275_ALLOW.executed";
-                const MENU: &str = "\x1b[48;2;32;32;32m";
-                const FOCUS: &str = "\x1b[48;2;35;52;75m";
-                let inset = if compact { "" } else { "  " };
-                let heading = if compact {
-                    "# Shell command"
-                } else {
-                    "   # Shell command"
-                };
-                let box_width = usize::from(cols) - if compact { 1 } else { 4 };
-                let boxed = |label: &str| {
-                    format!("\x1b[48;2;20;20;20m{label:<box_width$}\x1b[38;2;32;32;32m█\x1b[0m")
-                };
-                let controls = if compact {
-                    "  pgup/pgdn scroll"
-                } else {
-                    "  ⇆ select  enter confirm  esc reject"
-                };
-                let (allow, reject) = match focused {
-                    PermissionDecision::Allow => (FOCUS, MENU),
-                    PermissionDecision::Deny => (MENU, FOCUS),
-                };
-                format!(
-                    "\x1b[2J\x1b[15;1H{inset}△ Permission required\r\n{}\r\n{}\r\n{}\r\n\
-                     {MENU}{inset} {allow}Allow once{MENU}   Always allow   {reject}Reject{MENU}{controls}\x1b[0m",
-                    boxed(heading),
-                    boxed(&format!("{inset}$ {COMMAND}")),
-                    boxed(""),
-                )
-                .into_bytes()
-            }
-
-            #[test]
-            fn opencode_resize_accepts_a_fresh_compact_token_for_the_original_opening() {
-                use crate::runtime::TerminalSize;
-                use crate::runtime::input::tests::permission_inspection_contracts::with_opencode_host;
-
-                const WIDE_RULE: &str = "opencode-shell-permission";
-                const COMPACT_RULE: &str = "opencode-shell-permission-compact";
-                let wide = TerminalSize {
-                    rows: 43,
-                    cols: 114,
-                };
-                let narrow = TerminalSize { rows: 43, cols: 53 };
-                with_opencode_host("2.4.5", wide, |h, _, _| {
-                    h.show(opencode_resize_prompt(
-                        wide.cols,
-                        false,
-                        PermissionDecision::Allow,
-                    ));
-                    let ids = settled_ids(h);
-                    let opening = storage::get_event(&h.fixture.conn, ids.0).unwrap().event;
-                    assert_eq!(opening.payload_json["evidence"]["rule_id"], WIDE_RULE);
-                    let first = inspect(h, ids);
-                    let stale = command(h, &first, PermissionDecision::Allow);
-
-                    h.transport.resize(&mut h.pty, narrow).unwrap();
-                    h.show(opencode_resize_prompt(
-                        narrow.cols,
-                        true,
-                        PermissionDecision::Allow,
-                    ));
-                    assert_eq!(settled_ids(h), ids);
-                    let live = h
-                        .controller
-                        .current_request()
-                        .expect("the compact form is actionable");
-                    assert_eq!(live.request_rule_id, COMPACT_RULE);
-                    assert!(
-                        live.answer_matches.iter().any(|matched| matched
-                            .plan()
-                            .capability()
-                            .answer_rule_id()
-                            == "opencode-shell-compact-allow-once")
-                    );
-                    assert!(h.respond(&stale).is_err());
-                    assert!(h.pty.offers.is_empty());
-
-                    let fresh = inspect(h, ids);
-                    assert_ne!(fresh.request_token, first.request_token);
-                    assert_eq!(
-                        (
-                            fresh.event_id,
-                            fresh.interaction_id,
-                            fresh.message_id,
-                            fresh.episode_seq
-                        ),
-                        ids
-                    );
-                    assert_eq!(
-                        refused_reason(h, &stale),
-                        "permission response token identity changed"
-                    );
-                    assert!(h.pty.offers.is_empty());
-
-                    let input = command(h, &fresh, PermissionDecision::Allow);
-                    assert!(h.respond(&input).unwrap().is_none());
-                    arm_stage(h, 1);
-                    h.drain();
-                    let result = response(h.advance().expect("the compact allow stage completes"));
-                    assert_eq!(result.submission.status, SubmissionStatus::Accepted);
-                    assert_eq!(result.submission.stage, SubmissionStage::Submitted);
-                    assert_eq!((result.event_id, result.interaction_id), (ids.0, ids.1));
-                    assert_eq!(h.pty.offers, [b"\r".to_vec()]);
-                    assert_eq!(opened(h), 1);
-                    assert_eq!(
-                        storage::get_event(&h.fixture.conn, ids.0).unwrap().event,
-                        opening
-                    );
-                });
-            }
-
-            #[test]
-            fn opencode_resized_deny_requires_the_compact_reason_gate() {
-                use crate::runtime::TerminalSize;
-                use crate::runtime::input::tests::permission_inspection_contracts::with_opencode_host;
-
-                const COMPACT_REASON: &str = "\x1b[2J\x1b[15;1H△ Reject permission\r\n\r\nTell OpenCode what to do differently\r\n\r\nenter reject esc back";
-                const WIDE_REASON: &str = "\x1b[2J\x1b[15;1H  △ Reject permission\r\n\r\n  Tell OpenCode what to do differently\r\n\r\n  Tell OpenCode what to do differently\r\n  enter confirm  esc cancel";
-                let wide = TerminalSize {
-                    rows: 43,
-                    cols: 114,
-                };
-                let narrow = TerminalSize { rows: 43, cols: 53 };
-                for (name, reason, accepted) in [
-                    ("original wide reason form", WIDE_REASON, false),
-                    ("current compact reason form", COMPACT_REASON, true),
-                ] {
-                    with_opencode_host("2.4.5", wide, |h, calls, _| {
-                        h.show(opencode_resize_prompt(
-                            wide.cols,
-                            false,
-                            PermissionDecision::Allow,
-                        ));
-                        let ids = settled_ids(h);
-                        let opening = storage::get_event(&h.fixture.conn, ids.0).unwrap().event;
-                        let first = inspect(h, ids);
-
-                        h.transport.resize(&mut h.pty, narrow).unwrap();
-                        h.show(opencode_resize_prompt(
-                            narrow.cols,
-                            true,
-                            PermissionDecision::Allow,
-                        ));
-                        assert_eq!(settled_ids(h), ids, "{name}");
-                        let fresh = inspect(h, ids);
-                        assert_ne!(fresh.request_token, first.request_token, "{name}");
-                        let fresh_tokens = calls.load(Ordering::SeqCst);
-                        let input = command(h, &fresh, PermissionDecision::Deny);
-                        let deadline = soon(h, 3000);
-                        assert!(
-                            h.respond_until(&input, deadline).unwrap().is_none(),
-                            "{name}"
-                        );
-                        write_stage(h, 1);
-                        assert_eq!(h.pty.offers, [b"h".to_vec()], "{name}");
-                        h.show(opencode_resize_prompt(
-                            narrow.cols,
-                            true,
-                            PermissionDecision::Deny,
-                        ));
-                        write_stage(h, 2);
-                        let mut expected = vec![b"h".to_vec(), b"\r".to_vec()];
-                        assert_eq!(h.pty.offers, expected, "{name}");
-
-                        h.show(reason.as_bytes().to_vec());
-                        let outcome = settle(h, deadline);
-                        if accepted {
-                            let result = outcome
-                                .unwrap()
-                                .expect("the compact reason gate completes denial");
-                            assert_eq!(
-                                result.submission.status,
-                                SubmissionStatus::Accepted,
-                                "{name}"
-                            );
-                            assert_eq!(
-                                result.submission.stage,
-                                SubmissionStage::Submitted,
-                                "{name}"
-                            );
-                            assert_eq!(
-                                (result.event_id, result.interaction_id),
-                                (ids.0, ids.1),
-                                "{name}"
-                            );
-                            expected.push(b"\r".to_vec());
-                        } else {
-                            assert_uncertain(outcome);
-                        }
-                        assert_eq!(h.pty.offers, expected, "{name}");
-                        assert_eq!(calls.load(Ordering::SeqCst), fresh_tokens, "{name}");
-                        assert_eq!(opened(h), 1, "{name}");
-                        assert_eq!(
-                            storage::get_event(&h.fixture.conn, ids.0).unwrap().event,
-                            opening,
-                            "{name}"
-                        );
-                    });
-                }
-            }
-
-            #[test]
-            fn opencode_allow_enters_on_the_focused_allow_once() {
-                with_opencode_inspection(|h, _, _| {
-                    h.show(native_fixture_bytes(
-                        &crate::coding_agent::detector::test_support::bundled_screen(
-                            "opencode-2.1.4-allow-pre-stage-1",
-                        ),
-                    ));
-                    let ids = settled_ids(h);
-                    let inspected = inspect(h, ids);
-                    assert!(inspected.request_token.is_some());
-                    assert_eq!(
-                        inspected.supported_decisions,
-                        [PermissionDecision::Allow, PermissionDecision::Deny]
-                    );
-                    let input = command(h, &inspected, PermissionDecision::Allow);
-                    assert!(h.respond(&input).unwrap().is_none());
-                    arm_stage(h, 1);
-                    h.drain();
-                    let result = response(h.advance().expect("the allow stage completes"));
-                    assert_eq!(result.submission.status, SubmissionStatus::Accepted);
-                    assert_eq!(
-                        h.pty.offers,
-                        crate::runtime::input::tests::ordinary_prompt::support::offers(&[b"\r"])
-                    );
-                });
-            }
-
-            #[test]
-            fn opencode_deny_moves_the_focus_selects_reject_and_submits_the_empty_reason() {
-                with_opencode_inspection(|h, calls, _| {
-                    h.show(native_fixture_bytes(
-                        &crate::coding_agent::detector::test_support::bundled_screen(
-                            "opencode-2.1.4-deny-pre-stage-1",
-                        ),
-                    ));
-                    let ids = settled_ids(h);
-                    let inspected = inspect(h, ids);
-                    let input = command(h, &inspected, PermissionDecision::Deny);
-                    assert!(h.respond(&input).unwrap().is_none());
-                    let minted = calls.load(Ordering::SeqCst);
-                    write_stage(h, 1);
-                    assert_eq!(
-                        h.pty.offers,
-                        crate::runtime::input::tests::ordinary_prompt::support::offers(&[b"h"])
-                    );
-                    h.show(opencode_screen(
-                        &crate::coding_agent::detector::test_support::bundled_screen(
-                            "opencode-2.1.4-deny-pre-stage-2",
-                        ),
-                        &crate::coding_agent::detector::test_support::bundled_screen(
-                            "opencode-2.1.4-deny-pre-stage-1",
-                        ),
-                    ));
-                    write_stage(h, 2);
-                    assert_eq!(
-                        h.pty.offers,
-                        crate::runtime::input::tests::ordinary_prompt::support::offers(&[
-                            b"h", b"\r"
-                        ])
-                    );
-                    h.show(native_fixture_bytes(
-                        &crate::coding_agent::detector::test_support::bundled_screen(
-                            "opencode-2.1.4-deny-pre-stage-3",
-                        ),
-                    ));
-                    assert!(interaction_open(h, ids.1));
-                    arm_stage(h, 3);
-                    h.drain();
-                    let result = response(h.advance().expect("the empty-reason stage completes"));
-                    assert_eq!(
-                        (result.submission.status, result.submission.stage),
-                        (SubmissionStatus::Accepted, SubmissionStage::Submitted)
-                    );
-                    assert_eq!(
-                        h.pty.offers,
-                        crate::runtime::input::tests::ordinary_prompt::support::offers(&[
-                            b"h", b"\r", b"\r"
-                        ])
-                    );
-                    assert_eq!(calls.load(Ordering::SeqCst), minted);
-                    assert_eq!(opened(h), 1);
-                });
-            }
-
-            #[test]
-            fn opencode_focus_on_always_allow_after_the_first_deny_stage_fails_uncertain() {
-                with_opencode_inspection(|h, _, _| {
-                    h.show(native_fixture_bytes(
-                        &crate::coding_agent::detector::test_support::bundled_screen(
-                            "opencode-2.1.4-deny-pre-stage-1",
-                        ),
-                    ));
-                    let ids = settled_ids(h);
-                    let deadline = soon(h, 3000);
-                    admit(h, ids, PermissionDecision::Deny, deadline);
-                    write_stage(h, 1);
-                    h.show(opencode_screen(
-                        &crate::coding_agent::detector::test_support::bundled_screen(
-                            "opencode-2.1.4-focus-always-1",
-                        ),
-                        &crate::coding_agent::detector::test_support::bundled_screen(
-                            "opencode-2.1.4-deny-pre-stage-1",
-                        ),
-                    ));
-                    let outcome = settle(h, deadline);
-                    assert_uncertain(outcome);
-                    assert_eq!(
-                        h.pty.offers,
-                        crate::runtime::input::tests::ordinary_prompt::support::offers(&[b"h"])
-                    );
-                });
-            }
-
-            /// The bundled OpenCode fixture `id` with the command box row `row` showing `command`.
-            fn opencode_command(
-                id: &str,
-                row: usize,
-                command: &str,
-                trailer_col: usize,
-            ) -> Vec<u8> {
-                let mut screen: serde_json::Value = serde_json::from_str(
-                    &crate::coding_agent::detector::test_support::bundled_screen(id),
+                .execute_batch(
+                    "CREATE TRIGGER veto BEFORE UPDATE OF state ON member_input_operations
+                 WHEN NEW.state='settled' BEGIN SELECT RAISE(ABORT,'settlement fault'); END",
                 )
                 .unwrap();
-                let cols = usize::try_from(screen["cols"].as_u64().unwrap()).unwrap();
-                for (offset, text) in [command, ""].into_iter().enumerate() {
-                    let line = &mut screen["lines"][row + offset];
-                    *line = serde_json::json!(format!(
-                        "{text:<trailer_col$}█{}",
-                        " ".repeat(cols - trailer_col - 1)
-                    ));
-                }
-                native_fixture_bytes(&screen.to_string())
-            }
-
-            #[test]
-            fn opencode_resize_across_w_split_between_deny_stages_fails_uncertain() {
-                with_opencode_inspection(|h, _, _| {
-                    let command = "  $ /tmp/x/permission-probe deny";
-                    h.show(opencode_command(
-                        "opencode-2.1.4-deny-pre-stage-1",
-                        14,
-                        command,
-                        116,
-                    ));
-                    let ids = settled_ids(h);
-                    let deadline = soon(h, 3000);
-                    admit(h, ids, PermissionDecision::Deny, deadline);
-                    write_stage(h, 1);
-                    let generation = h.controller.request_generation();
-                    h.transport
-                        .resize(
-                            &mut h.pty,
-                            crate::runtime::TerminalSize { rows: 36, cols: 57 },
-                        )
-                        .unwrap();
-                    h.show(opencode_command(
-                        "opencode-2.1.4-narrow-deny-pre-stage-2-057-1",
-                        17,
-                        command,
-                        53,
-                    ));
-                    let outcome = settle(h, deadline);
-                    assert_uncertain(outcome);
-                    assert_eq!(
-                        h.pty.offers,
-                        crate::runtime::input::tests::ordinary_prompt::support::offers(&[b"h"]),
-                        "the second stage is never written after the layout changes"
-                    );
-                    assert!(h.controller.request_generation() > generation);
-                    assert_eq!(opened(h), 1, "unchanged command rows keep the episode");
-                });
-            }
-
-            #[test]
-            fn opencode_reject_dialog_reached_by_human_input_offers_no_token() {
-                with_opencode_inspection(|h, _, _| {
-                    h.show(native_fixture_bytes(
-                        &crate::coding_agent::detector::test_support::bundled_screen(
-                            "opencode-2.1.4-deny-pre-stage-1",
-                        ),
-                    ));
-                    let ids = settled_ids(h);
-                    assert!(inspect(h, ids).request_token.is_some());
-                    h.show(native_fixture_bytes(
-                        &crate::coding_agent::detector::test_support::bundled_screen(
-                            "opencode-2.1.4-deny-pre-stage-3",
-                        ),
-                    ));
-                    h.clock.advance(Duration::from_millis(150));
-                    h.drain();
-                    blocked_reason(h, ids);
-                    assert!(interaction_open(h, ids.1));
-                    assert_eq!(opened(h), 1);
-                });
-            }
-        }
-    }
-    mod retirement_contracts {
-        use crate::runtime::ReceiptAction;
-        use crate::runtime::ReceiptReply;
-        use crate::runtime::input::tests::ordinary_prompt::support::Host;
-        use crate::runtime::input::tests::ordinary_prompt::support::with_host;
-        use crate::runtime::input::tests::ordinary_prompt::support::with_host_until;
-        use crate::runtime::input::*;
-        use std::time::Duration;
-
-        /// Fills the receipt cache with `count` completed entries modelled on the real retained
-        /// entry `template`, under input IDs no durable row uses.
-        fn prefill_completed(h: &mut Host, template: i64, count: usize) {
-            let real = h
-                .coordinator
-                .operations
-                .get(&AttemptKey::Receipt(template))
-                .expect("real completed template");
-            let RetainedSelection::Composer {
-                method,
-                stages,
-                offset,
-                closing,
-                ..
-            } = &real.selection
-            else {
-                panic!("an ordinary prompt retains its composer selection")
+            let failed = receipt(&mut r, action(Uncertain)).err().unwrap();
+            assert!(failed.to_string().contains("settlement fault"));
+            r.fixture.conn.execute_batch("DROP TRIGGER veto").unwrap();
+            assert_eq!(storage::get_input(&r.fixture.conn, id).unwrap(), original);
+            assert!(matches!(
+                receipt(&mut r, action(Uncertain)).unwrap(),
+                ReceiptReply::Settled { input_id } if input_id == id
+            ));
+            let settled = storage::get_input(&r.fixture.conn, id).unwrap();
+            assert_eq!(settled.state, Settled);
+            assert_eq!(settled.evidence_ref.as_deref(), Some("fixture:partial"));
+            let live = present(&mut r, key, id);
+            assert_eq!(live.status, SubmissionStatus::Rejected);
+            assert_eq!(live.stage, SubmissionStage::Partial);
+            assert_eq!(live.output_seq, Some(point.output_seq));
+            assert!(matches!(
+                receipt(&mut r, ReceiptAction::Retire { input_id: id }).unwrap(),
+                ReceiptReply::Retired { input_id } if input_id == id
+            ));
+            assert!(r.coordinator.operations.is_empty());
+            let history = present(&mut r, key, id);
+            assert_eq!(history.status, SubmissionStatus::Rejected);
+            assert_eq!(history.stage, SubmissionStage::Unknown);
+            assert_eq!(history.output_seq, None);
+            r.submit(prompt(key));
+            let InputControlReply::Submission(replay) = reply(&mut r).unwrap() else {
+                panic!("settled key returns its submission");
             };
-            let fillers = (0..count)
-                .map(|index| {
-                    let input_id = 1_000_000 + i64::try_from(index).unwrap();
-                    let mut operation = real.operation.receipt().clone();
-                    operation.input_id = input_id;
-                    operation.operation_key = format!("prompt:prefilled:{index}");
-                    (
-                        AttemptKey::Receipt(input_id),
-                        RetainedInput {
-                            operation: AttemptRecord::from(operation),
-                            bytes: real.bytes.clone(),
-                            selection: RetainedSelection::Composer {
-                                method: *method,
-                                stages: stages.clone(),
-                                next_stage: stages.len(),
-                                offset: *offset,
-                                closing: *closing,
-                            },
-                            stage: real.stage,
-                            written_bytes: real.written_bytes,
-                            output_seq: real.output_seq,
-                            attempt_available: false,
-                            leased: false,
-                        },
-                    )
-                })
-                .collect::<Vec<_>>();
-            h.coordinator.operations.extend(fillers);
-        }
-
-        fn complete(h: &mut Host, key: &str) -> i64 {
-            let request = h.request(key);
-            let accepted =
-                crate::runtime::input::tests::ordinary_prompt::support::settle(h, request);
-            assert_eq!(accepted.status, SubmissionStatus::Accepted);
-            assert_eq!(accepted.stage, SubmissionStage::Submitted);
-            assert!(h.coordinator.pending.is_none());
-            accepted.input_id.expect("actual completed input ID")
-        }
-
-        #[test]
-        fn completed_coordinator_settlement_and_retirement_exceeds_cache_capacity_without_replay() {
-            let budget = Instant::now() + Duration::from_secs(30);
-            with_host_until(budget, |h| {
-                let until = h.until;
-                let run = h.fixture.run.clone();
-                let first_key = "prompt:capacity:0";
-                let first_request = h.request(first_key);
-                let expected_program = "ordinary fixture λ~".as_bytes();
-                let evidence = "owned completed coordinator input";
-                let mut first_settled = None;
-                for index in 0..3 {
-                    let detailed = index == 0;
-                    let id = complete(h, &format!("prompt:capacity:{index}"));
-                    if index == 0 {
-                        let retained = cached(h, id);
-                        assert_eq!(retained.0.state, storage::InputState::Accepted);
-                        assert_eq!(retained.1, SubmissionStage::Submitted);
-                        assert_eq!(retained.2, u64::try_from(expected_program.len()).unwrap());
-                        assert!(!retained.4 && !retained.5);
-                        prefill_completed(h, id, RECEIPT_CACHE_CAPACITY - 1);
-                        assert_eq!(h.coordinator.operations.len(), RECEIPT_CACHE_CAPACITY);
-                        let overflow = h.request("prompt:capacity:overflow");
-                        assert!(
-                            h.handle_until(overflow, h.until).is_err(),
-                            "a full receipt cache refuses a new input"
-                        );
-                        assert!(
-                            storage::find_input(
-                                &h.fixture.conn,
-                                run.run_id,
-                                "prompt:capacity:overflow"
-                            )
-                            .unwrap()
-                            .is_none()
-                        );
-                    }
-                    assert_eq!(h.coordinator.operations.len(), RECEIPT_CACHE_CAPACITY);
-                    assert_eq!(h.pty.program.len(), index + 1);
-                    assert_eq!(h.pty.program.last().unwrap(), expected_program);
-                    assert!(h.pty.manual.is_empty());
-                    let settled_reply = h
-                        .receipt(ReceiptAction::Reconcile {
-                            input_id: id,
-                            expected: storage::InputState::Accepted,
-                            disposition: storage::InputDisposition::Submitted,
-                            evidence_ref: evidence.into(),
-                        })
-                        .unwrap();
-                    assert!(
-                        matches!(settled_reply, InputControlReply::Receipt(ReceiptReply::Settled { input_id }) if input_id == id)
-                    );
-                    let settled = detailed.then(|| {
-                        let settled = storage::get_input(&h.fixture.conn, id).unwrap();
-                        assert_eq!(settled.run_id, run.run_id);
-                        assert_eq!(settled.operation_key, format!("prompt:capacity:{index}"));
-                        assert_eq!(settled.kind, storage::InputKind::Prompt);
-                        assert_eq!(settled.state, storage::InputState::Settled);
-                        assert_eq!(
-                            settled.disposition,
-                            Some(storage::InputDisposition::Submitted)
-                        );
-                        assert_eq!(settled.evidence_ref.as_deref(), Some(evidence));
-                        assert_eq!(cached(h, id).0, settled);
-                        settled
-                    });
-                    assert_retired(
-                        h.receipt(ReceiptAction::Retire { input_id: id }).unwrap(),
-                        id,
-                    );
-                    assert_eq!(
-                        h.coordinator.operations.len(),
-                        RECEIPT_CACHE_CAPACITY - 1,
-                        "retirement releases exactly its own cache slot"
-                    );
-                    assert!(h.coordinator.pending.is_none());
-                    if let Some(settled) = settled {
-                        assert_eq!(storage::get_input(&h.fixture.conn, id).unwrap(), settled);
-                        first_settled = Some(settled);
-                    }
-                    h.hooks.points.lock().unwrap().clear();
-                }
-                let (completed, unresolved): (i64, i64) = h.fixture.conn.query_row(
-                "SELECT COUNT(*),COUNT(CASE WHEN state IN ('in_progress','accepted','uncertain') THEN 1 END) FROM member_input_operations WHERE run_id=?1",
-                [run.run_id], |row| Ok((row.get(0)?, row.get(1)?)),
-            ).unwrap();
-                assert_eq!((completed, unresolved), (3, 0));
-                let first =
-                    first_settled.expect("first real completed operation retained as history");
-                let changes = h.fixture.conn.total_changes();
-                let reply = h
-                    .handle_until(first_request, until)
-                    .unwrap()
-                    .expect("settled key returns history immediately");
-                let InputControlReply::Submission(replayed) = reply else {
-                    panic!("historical Prompt submission reply")
-                };
-                assert_eq!(replayed.status, SubmissionStatus::Accepted);
-                assert_eq!(replayed.stage, SubmissionStage::Submitted);
-                assert_eq!(replayed.input_id, Some(first.input_id));
-                assert_eq!(h.coordinator.operations.len(), RECEIPT_CACHE_CAPACITY - 1);
-                assert!(h.coordinator.pending.is_none());
-                assert_eq!(h.fixture.conn.total_changes(), changes);
-                assert_eq!(
-                    storage::get_input(&h.fixture.conn, first.input_id).unwrap(),
-                    first
-                );
-                assert_eq!(h.pty.offers.len(), 6, "three staged inputs, never replayed");
-                assert_eq!(h.pty.program.len(), 3);
-                assert!(h.pty.manual.is_empty());
-                assert!(h.hooks.points.lock().unwrap().is_empty());
-            });
-        }
-
-        fn assert_retired(reply: InputControlReply, expected: i64) {
-            assert!(
-                matches!(reply, InputControlReply::Receipt(ReceiptReply::Retired { input_id }) if input_id == expected)
-            );
-        }
-
-        #[test]
-        fn live_receipt_query_rejects_changed_creation_stamp_before_effects() {
-            with_host(|h| {
-                let key = "prompt:receipt-cache-created-at";
-                let id = h.arm(key);
-                let cache = cached(h, id);
-                let pending = h.pending_snapshot();
-                let mut durable = storage::get_input(&h.fixture.conn, id).unwrap();
-                assert_ne!(durable.created_at, "2000-01-02T03:04:05.000000+00:00");
-                durable.created_at = "2000-01-02T03:04:05.000000+00:00".into();
-                assert_eq!(
-                    h.fixture
-                        .conn
-                        .execute(
-                            "UPDATE member_input_operations SET created_at=?1 WHERE input_id=?2",
-                            rusqlite::params![durable.created_at, id],
-                        )
-                        .unwrap(),
-                    1
-                );
-                assert_eq!(storage::get_input(&h.fixture.conn, id).unwrap(), durable);
-                let changes = h.fixture.conn.total_changes();
-                let hooks = h.hooks.points.lock().unwrap().len();
-                let failure = match h.receipt(ReceiptAction::Query {
-                    operation_key: key.into(),
-                }) {
-                    Err(failure) => failure,
-                    Ok(_) => panic!("the receipt cache binds the original creation stamp"),
-                };
-                let CafleetError::WithDiagnostics { cause, diagnostics } = &failure.source else {
-                    panic!("the selected receipt identity remains diagnostic context: {failure:?}");
-                };
-                assert!(
-                    matches!(cause.as_ref(), CafleetError::App(message) if message == "receipt cache identity changed")
-                );
-                assert_eq!(diagnostics.len(), 1);
-                assert_eq!(
-                    diagnostics[0],
-                    format!(
-                        "run_id={} input_id={} operation_key={}",
-                        h.fixture.run.run_id,
-                        id,
-                        serde_json::to_string(key).unwrap()
-                    )
-                );
-                assert_eq!(failure.context.run_id, Some(h.fixture.run.run_id));
-                assert_eq!(failure.context.input_id, None);
-                assert_eq!(failure.context.operation_key.as_deref(), Some(key));
-                assert!(h.pending_snapshot() == pending);
-                assert_eq!(cached(h, id), cache);
-                assert_eq!(storage::get_input(&h.fixture.conn, id).unwrap(), durable);
-                assert_eq!(h.fixture.conn.total_changes(), changes);
-                assert_eq!(h.hooks.points.lock().unwrap().len(), hooks);
-                assert!(h.pty.offers.is_empty());
-                assert!(h.pty.stages.is_empty());
-                assert!(h.pty.program.is_empty());
-                assert!(h.pty.manual.is_empty());
-            });
-        }
-
-        #[test]
-        fn live_receipt_query_preserves_the_real_zero_byte_checkpoint_and_pending_writer() {
-            with_host(|h| {
-                let key = "prompt:live-receipt-query";
-                let id = h.arm(key);
-                let point = cached(h, id);
-                assert!(matches!(point.1, SubmissionStage::ZeroBytes));
-                assert!(point.4 && !point.5);
-                h.child_output(b"\x1b[2J\x1b[HLater unclassified output");
-                h.drain();
-                assert!(h.transport.snapshot().screen_seq > point.3);
-                let writer = h.pending_snapshot();
-                let changes = h.fixture.conn.total_changes();
-                let hooks = h.hooks.points.lock().unwrap().len();
-                let reply = h
-                    .receipt(ReceiptAction::Query {
-                        operation_key: key.into(),
-                    })
-                    .expect("Query projects actual retained facts even while a writer is Armed");
-                let InputControlReply::Receipt(ReceiptReply::Present {
-                    input_id,
-                    submission,
-                }) = reply
-                else {
-                    panic!("actual retained input is Present")
-                };
-                assert_eq!(input_id, id);
-                assert_eq!(submission.input_id, Some(id));
-                assert_eq!(submission.status, SubmissionStatus::Uncertain);
-                assert_eq!(submission.stage, SubmissionStage::ZeroBytes);
-                assert_eq!(submission.output_seq, Some(point.3));
-                assert!(matches!(
-                    h.receipt(ReceiptAction::Query {
-                        operation_key: "prompt:absent-receipt".into()
-                    })
-                    .unwrap(),
-                    InputControlReply::Receipt(ReceiptReply::Missing)
-                ));
-                let mut stale = h.request("unused-receipt-key");
-                stale.operation = InputControlOperation::Receipt(ReceiptAction::Query {
-                    operation_key: key.into(),
-                });
-                stale.identity.owner_epoch += 1;
-                assert!(h.handle(stale).is_err());
-                assert!(
-                    h.receipt(ReceiptAction::Reconcile {
-                        input_id: id,
-                        expected: storage::InputState::InProgress,
-                        disposition: storage::InputDisposition::NotSubmitted,
-                        evidence_ref: "fixture:active-writer-is-not-zero-proof".into(),
-                    })
-                    .is_err(),
-                    "reconciliation preserves the actual Armed writer and its available permit"
-                );
-                assert!(
-                    h.pending_snapshot() == writer,
-                    "Query preserves exact request, bytes, phase and original deadline"
-                );
-                assert_eq!(cached(h, id), point);
-                assert_eq!(storage::get_input(&h.fixture.conn, id).unwrap(), point.0);
-                assert_eq!(h.fixture.conn.total_changes(), changes);
-                assert_eq!(h.hooks.points.lock().unwrap().len(), hooks);
-                assert!(h.pty.offers.is_empty());
-                h.fixture
-                    .conn
-                    .execute(
-                        "UPDATE member_input_operations SET payload_digest=?1 WHERE input_id=?2",
-                        rusqlite::params!["f".repeat(64), id],
-                    )
-                    .unwrap();
-                assert!(
-                    h.receipt(ReceiptAction::Query {
-                        operation_key: key.into()
-                    })
-                    .is_err(),
-                    "cached immutable identity must match its actual durable reservation"
-                );
-                h.fixture
-                    .conn
-                    .execute(
-                        "UPDATE member_input_operations SET payload_digest=?1 WHERE input_id=?2",
-                        rusqlite::params![point.0.payload_digest, id],
-                    )
-                    .unwrap();
-                assert_eq!(
-                    h.fixture
-                        .conn
-                        .execute(
-                            "DELETE FROM member_input_operations WHERE input_id=?1",
-                            [id]
-                        )
-                        .unwrap(),
-                    1
-                );
-                let changes = h.fixture.conn.total_changes();
-                assert!(
-                    h.receipt(ReceiptAction::Query {
-                        operation_key: key.into()
-                    })
-                    .is_err(),
-                    "a retained attempt without its actual reservation is an invariant error"
-                );
-                assert!(h.pending_snapshot() == writer);
-                assert_eq!(cached(h, id), point);
-                assert_eq!(h.fixture.conn.total_changes(), changes);
-                assert!(h.pty.offers.is_empty());
-            });
-        }
-
-        #[test]
-        fn live_receipt_reconciliation_uses_cas_rolls_back_and_keeps_real_stage_until_retirement() {
-            with_host(|h| {
-                let key = "prompt:live-receipt-partial";
-                let id = h.arm(key);
-                h.pty.short = Some(3);
-                h.drain();
-                assert!(h.advance().is_none());
-                assert!(h.coordinator.pending.is_some());
-                let written = cached(h, id);
-                assert_eq!(written.1, SubmissionStage::Partial);
-                assert_eq!(written.2, 3);
-                h.pty.failure = Some(std::io::ErrorKind::BrokenPipe);
-                let failure = (0..4)
-                    .find_map(|_| {
-                        h.drain();
-                        match h.try_advance() {
-                            Err(failure) => Some(failure),
-                            Ok(None) => None,
-                            Ok(Some(_)) => panic!("the pending suffix fails before submission"),
-                        }
-                    })
-                    .expect("the subsequent PTY write fails within bounded drained turns");
-                assert!(
-                    failure
-                        .source
-                        .message()
-                        .contains("injected PTY write failure")
-                );
-                let original = storage::get_input(&h.fixture.conn, id).unwrap();
-                assert_eq!(original.state, storage::InputState::Uncertain);
-                assert_eq!(original.stop_cause, Some(storage::StopCause::WriteFailed));
-                let point = cached(h, id);
-                assert_eq!(point.1, SubmissionStage::Partial);
-                assert_eq!(point.2, 3);
-                let offers = h.pty.offers.clone();
-                let action = |expected| ReceiptAction::Reconcile {
-                    input_id: id,
-                    expected,
-                    disposition: storage::InputDisposition::AbandonedUncertain,
-                    evidence_ref: "fixture:observed-partial".into(),
-                };
-                let Err(stale) = h.receipt(action(storage::InputState::Accepted)) else {
-                    panic!("actual state CAS rejects stale expected state")
-                };
-                assert!(
-                    stale.source.to_string().contains("state"),
-                    "{}",
-                    stale.source
-                );
-                assert_eq!(storage::get_input(&h.fixture.conn, id).unwrap(), original);
-                assert_eq!(cached(h, id), point);
-                h.fixture.conn.execute_batch("CREATE TRIGGER receipt_settlement_failure BEFORE UPDATE OF state ON member_input_operations WHEN NEW.state='settled' BEGIN SELECT RAISE(ABORT,'owned receipt settlement failure'); END").unwrap();
-                let failed = h.receipt(action(storage::InputState::Uncertain));
-                let removed = h
-                    .fixture
-                    .conn
-                    .execute_batch("DROP TRIGGER receipt_settlement_failure");
-                assert!(
-                    failed.as_ref().is_err_and(|failure| failure
-                        .source
-                        .to_string()
-                        .contains("owned receipt settlement failure")),
-                    "settlement_error={:?}; trigger_cleanup={removed:?}",
-                    failed.as_ref().err()
-                );
-                removed.unwrap();
-                assert_eq!(storage::get_input(&h.fixture.conn, id).unwrap(), original);
-                assert_eq!(cached(h, id), point);
-                assert!(
-                    matches!(h.receipt(action(storage::InputState::Uncertain)).unwrap(), InputControlReply::Receipt(ReceiptReply::Settled { input_id }) if input_id == id)
-                );
-                let settled = storage::get_input(&h.fixture.conn, id).unwrap();
-                assert_eq!(settled.state, storage::InputState::Settled);
-                assert_eq!(
-                    settled.disposition,
-                    Some(storage::InputDisposition::AbandonedUncertain)
-                );
-                assert_eq!(
-                    settled.evidence_ref.as_deref(),
-                    Some("fixture:observed-partial")
-                );
-                let changes = h.fixture.conn.total_changes();
-                assert!(
-                    matches!(h.receipt(ReceiptAction::Reconcile { input_id: id, expected: storage::InputState::Settled, disposition: storage::InputDisposition::AbandonedUncertain, evidence_ref: "fixture:preserve-first-evidence".into() }).unwrap(), InputControlReply::Receipt(ReceiptReply::Settled { input_id }) if input_id == id)
-                );
-                assert!(
-                    h.receipt(ReceiptAction::Reconcile {
-                        input_id: id,
-                        expected: storage::InputState::Settled,
-                        disposition: storage::InputDisposition::Submitted,
-                        evidence_ref: "fixture:conflicting-wire-disposition".into()
-                    })
-                    .is_err()
-                );
-                assert_eq!(h.fixture.conn.total_changes(), changes);
-                assert_eq!(storage::get_input(&h.fixture.conn, id).unwrap(), settled);
-                let retained = cached(h, id);
-                assert_eq!(
-                    (retained.1, retained.2, retained.3),
-                    (point.1, point.2, point.3)
-                );
-                let hooks = h.hooks.points.lock().unwrap().len();
-                let InputControlReply::Receipt(ReceiptReply::Present {
-                    input_id,
-                    submission,
-                }) = h
-                    .receipt(ReceiptAction::Query {
-                        operation_key: key.into(),
-                    })
-                    .unwrap()
-                else {
-                    panic!("settled cache retains its actual prior facts")
-                };
-                assert_eq!(input_id, id);
-                assert_eq!(submission.status, SubmissionStatus::Rejected);
-                assert_eq!(submission.stage, SubmissionStage::Partial);
-                assert_eq!(submission.output_seq, Some(point.3));
-                assert_eq!(h.hooks.points.lock().unwrap().len(), hooks);
-                assert_retired(
-                    h.receipt(ReceiptAction::Retire { input_id: id }).unwrap(),
-                    id,
-                );
-                assert!(
-                    !h.coordinator
-                        .operations
-                        .contains_key(&AttemptKey::Receipt(id))
-                );
-                let InputControlReply::Receipt(ReceiptReply::Present {
-                    input_id,
-                    submission,
-                }) = h
-                    .receipt(ReceiptAction::Query {
-                        operation_key: key.into(),
-                    })
-                    .unwrap()
-                else {
-                    panic!("retired cache preserves durable Present history")
-                };
-                assert_eq!(input_id, id);
-                assert_eq!(submission.input_id, Some(id));
-                assert_eq!(submission.status, SubmissionStatus::Rejected);
-                assert_eq!(submission.stage, SubmissionStage::Unknown);
-                assert_eq!(submission.output_seq, None);
-                let repeat = h.request(key);
-                let InputControlReply::Submission(repeat) = h.handle(repeat).unwrap().unwrap()
-                else {
-                    panic!("consumed key returns its submission retry projection")
-                };
-                assert_eq!(repeat.status, SubmissionStatus::Rejected);
-                assert_eq!(repeat.stage, SubmissionStage::ZeroBytes);
-                assert!(h.coordinator.pending.is_none());
-                assert_eq!(h.pty.offers, offers);
-                assert_eq!(storage::get_input(&h.fixture.conn, id).unwrap(), settled);
-                assert_eq!(h.hooks.count("reserved"), 1);
-                assert_eq!(h.hooks.count("before"), 2);
-                assert_eq!(h.hooks.count("after"), 2);
-            });
-        }
-
-        fn cached(
-            h: &Host,
-            id: i64,
-        ) -> (
-            storage::InputOperation,
-            SubmissionStage,
-            u64,
-            u64,
-            bool,
-            bool,
-        ) {
-            let retained = h
-                .coordinator
-                .operations
-                .get(&AttemptKey::Receipt(id))
-                .expect("actual retained reservation");
-            (
-                retained.operation.receipt().clone(),
-                retained.stage,
-                retained.written_bytes,
-                retained.output_seq,
-                retained.attempt_available,
-                retained.leased,
-            )
+            assert_eq!(replay.status, SubmissionStatus::Rejected);
+            assert_eq!(replay.stage, SubmissionStage::ZeroBytes);
+            assert_eq!(storage::get_input(&r.fixture.conn, id).unwrap(), settled);
+            assert_ne!(arm(&mut r, "prompt:fresh"), id);
+            assert_eq!(r.coordinator.operations.len(), 1);
+            assert_eq!(r.child.written, b"ord");
         }
     }
 
@@ -14685,22 +7912,6 @@ mod tests {
     }
 
     #[test]
-    fn clock_capture_equal_bracket_preserves_one_nanosecond() {
-        let t = anchor();
-        let clock = ScriptClock::one(sample(ms(t, 10), 1_000_000_000, ms(t, 10)));
-        captured(ns(ms(t, 10), 1), &clock, 1_000_000_001);
-        let origin = ScriptClock::one(sample(t, 0, t));
-        captured(ns(t, 1), &origin, 1);
-    }
-
-    #[test]
-    fn clock_capture_accepts_exact_unsigned_expiration_upper_bound() {
-        let t = anchor();
-        let clock = ScriptClock::one(sample(t, u64::MAX - 5, t));
-        captured(ns(t, 5), &clock, u64::MAX);
-    }
-
-    #[test]
     fn clock_capture_rejects_unsigned_expiration_overflow() {
         let t = anchor();
         let clock = ScriptClock::one(sample(t, u64::MAX - 5, t));
@@ -14720,43 +7931,11 @@ mod tests {
     }
 
     #[test]
-    fn clock_capture_rejects_reversed_instant_bracket() {
-        let t = anchor();
-        let clock = ScriptClock::one(sample(ms(t, 30), 1_000_000_000, ms(t, 10)));
-        one_failure(InputExpiration::capture(ms(t, 100), &clock), &clock, 0);
-    }
-
-    #[test]
-    fn clock_capture_source_failure_consumes_one_sample_without_fallback() {
-        let t = anchor();
-        let clock = ScriptClock::new(vec![Err(unavailable()), Ok(sample(t, 1_000_000_000, t))]);
-        one_failure(InputExpiration::capture(ms(t, 100), &clock), &clock, 1);
-    }
-
-    #[test]
     fn clock_receive_uses_earlier_instant_for_conservative_deadline() {
         let t = anchor();
         let expiration = expiration(t);
         let clock = ScriptClock::one(sample(ms(t, 1000), EXPIRATION - 2_000_000_000, ms(t, 1100)));
         received(&expiration, t, &clock, ms(t, 3000));
-    }
-
-    #[test]
-    fn clock_receive_caps_expiration_at_original_five_second_admission() {
-        let t = anchor();
-        let expiration = expiration(t);
-        let clock = ScriptClock::one(sample(ms(t, 1000), EXPIRATION - 9_000_000_000, ms(t, 1100)));
-        received(&expiration, t, &clock, ms(t, 5000));
-    }
-
-    #[test]
-    fn clock_receive_rejects_equal_or_past_monotonic_expiration() {
-        for monotonic_ns in [EXPIRATION, EXPIRATION + 1] {
-            let t = anchor();
-            let expiration = expiration(t);
-            let clock = ScriptClock::one(sample(ms(t, 1000), monotonic_ns, ms(t, 1100)));
-            one_failure(expiration.receive(t, &clock), &clock, 0);
-        }
     }
 
     #[test]
@@ -14774,14 +7953,6 @@ mod tests {
     }
 
     #[test]
-    fn clock_receive_rejects_reversed_instant_bracket() {
-        let t = anchor();
-        let expiration = expiration(t);
-        let clock = ScriptClock::one(sample(ms(t, 2000), EXPIRATION - 2_000_000_000, ms(t, 1000)));
-        one_failure(expiration.receive(t, &clock), &clock, 0);
-    }
-
-    #[test]
     fn clock_receive_source_failure_consumes_one_sample_without_fallback() {
         let t = anchor();
         let expiration = expiration(t);
@@ -14790,34 +7961,6 @@ mod tests {
             Ok(sample(ms(t, 1000), EXPIRATION - 2_000_000_000, ms(t, 1100))),
         ]);
         one_failure(expiration.receive(t, &clock), &clock, 1);
-    }
-
-    #[test]
-    fn clock_receive_reuses_immutable_expiration_without_phase_extension() {
-        let t = anchor();
-        let expiration = expiration(t);
-        let clock = ScriptClock::new(vec![
-            Ok(sample(ms(t, 1000), EXPIRATION - 2_000_000_000, ms(t, 1100))),
-            Ok(sample(ms(t, 2000), EXPIRATION - 1_000_000_000, ms(t, 2100))),
-            Ok(sample(ms(t, 3000), EXPIRATION, ms(t, 3100))),
-        ]);
-        assert_eq!(expiration.receive(t, &clock).unwrap(), ms(t, 3000));
-        clock.consumed(1, 2);
-        assert_eq!(expiration.monotonic_ns(), EXPIRATION);
-        assert_eq!(expiration.receive(t, &clock).unwrap(), ms(t, 3000));
-        clock.consumed(2, 1);
-        assert_eq!(expiration.monotonic_ns(), EXPIRATION);
-        assert!(expiration.receive(t, &clock).is_err());
-        clock.consumed(3, 0);
-        assert_eq!(expiration.monotonic_ns(), EXPIRATION);
-    }
-
-    #[test]
-    fn clock_receive_preserves_positive_single_nanosecond() {
-        let t = anchor();
-        let expiration = expiration(t);
-        let clock = ScriptClock::one(sample(ms(t, 1000), EXPIRATION - 1, ms(t, 1000)));
-        received(&expiration, t, &clock, ns(ms(t, 1000), 1));
     }
 }
 

@@ -372,16 +372,10 @@ pub(crate) fn lock_member_with_reservation(
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use std::time::Duration;
-
-    use rusqlite::Connection;
-
     use crate::broker::fleets::test_support::create_fleet_fixture;
     use crate::broker::members::test_support::register;
     use crate::db::test_support::initialized_file_conn;
     use crate::pane_lock::*;
-
-    pub(super) const TEST_WORK_RESERVE: Duration = Duration::from_millis(3500);
 
     pub(crate) struct LockFixture {
         pub(crate) _dir: tempfile::TempDir,
@@ -396,9 +390,7 @@ pub(crate) mod test_support {
             let mut conn = initialized_file_conn(&dir);
             let (fleet, _) = create_fleet_fixture(&mut conn, "locks");
             let worker = register(&mut conn, fleet, "worker", Some("%2"));
-            let member = crate::broker::get_member(&conn, worker, fleet)
-                .unwrap()
-                .unwrap();
+            let member = crate::broker::active_member(&conn, worker).unwrap();
             let settings = Settings::for_database(std::path::Path::new(conn.path().unwrap()));
             Self {
                 _dir: dir,
@@ -407,437 +399,178 @@ pub(crate) mod test_support {
                 member,
             }
         }
-
-        pub(crate) fn placement(&self) -> &Placement {
-            &self.member.placement
-        }
-
-        pub(crate) fn hold(&self) -> PaneLock {
-            PaneLock::try_acquire(&self.settings.database_url, self.placement())
-                .unwrap()
-                .expect("the fixture lock is free")
-        }
-
-        pub(crate) fn hold_for(&self, hold: Duration) -> std::thread::JoinHandle<()> {
-            let guard = self.hold();
-            std::thread::spawn(move || {
-                std::thread::sleep(hold);
-                drop(guard);
-            })
-        }
-
-        pub(crate) fn writer_deadline() -> Deadline {
-            Deadline::new().reserving(TEST_WORK_RESERVE)
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use rusqlite::Connection;
+    use super::test_support::LockFixture;
+    use super::*;
+    use crate::runtime::system::test_support::TestChild;
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, symlink};
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+    use std::time::Instant;
 
-    use crate::runtime::test_support::*;
+    #[test]
+    fn runner_recovery_pane_guard_validates_the_actual_database_placement_and_named_inode() {
+        let f = LockFixture::new();
+        let url = &f.settings.database_url;
+        let pane = &f.member.placement;
+        let held = PaneLock::try_acquire(url, pane).unwrap().unwrap();
+        held.validate_binding(url, pane).unwrap();
+        let mut changed = pane.clone();
+        changed.mux_pane_id = Some("%foreign".into());
+        assert!(held.validate_binding(url, &changed).is_err());
+        let sibling = f._dir.path().join("sibling.db");
+        File::create(&sibling).unwrap();
+        let other = Settings::for_database(&sibling);
+        assert!(held.validate_binding(&other.database_url, pane).is_err());
+        let path = lock_path(url, pane).unwrap();
+        fs::rename(&path, path.with_extension("retained")).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        assert!(held.validate_binding(url, pane).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"replacement");
+    }
 
-    mod pane_guard {
-        use crate::pane_lock::PaneLock;
-        use crate::pane_lock::pane_lock_for;
-        use crate::pane_lock::tests::*;
-        #[test]
-        fn runner_recovery_pane_guard_validates_the_actual_database_placement_and_named_inode() {
-            use std::os::unix::fs::PermissionsExt;
-            let fixture = crate::pane_lock::test_support::LockFixture::new();
-            let configuration = &fixture.settings;
-            let placement = fixture.placement().clone();
-            let held = PaneLock::try_acquire(&configuration.database_url, &placement)
-                .unwrap()
-                .unwrap();
-            held.validate_binding(&configuration.database_url, &placement)
-                .unwrap();
-            let mut changed = placement.clone();
-            changed.mux_pane_id = Some("%foreign".into());
-            assert!(
-                held.validate_binding(&configuration.database_url, &changed)
-                    .is_err()
-            );
-            let sibling_path = fixture._dir.path().join("sibling.db");
-            let mut sibling = Connection::open(&sibling_path).unwrap();
-            let sibling_url = format!("sqlite:///{}", sibling_path.display());
-            crate::db::initialize(&mut sibling, &sibling_url).unwrap();
-            assert!(held.validate_binding(&sibling_url, &placement).is_err());
-            let path =
-                crate::pane_lock::lock_path(&configuration.database_url, &placement).unwrap();
-            let original = path.with_extension("retained");
-            std::fs::rename(&path, &original).unwrap();
-            std::fs::write(&path, b"replacement lock identity").unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-            assert!(
-                held.validate_binding(&configuration.database_url, &placement)
-                    .is_err()
-            );
-            assert_eq!(std::fs::read(&path).unwrap(), b"replacement lock identity");
-        }
-
-        #[test]
-        fn runner_recovery_pane_guard_selection_reuses_a_deduplicated_physical_guard() {
-            let fixture = Fixture::new();
-            let database_url = format!("sqlite:///{}", fixture.conn.path().unwrap());
-            let placement = crate::broker::get_member(
-                &fixture.conn,
-                fixture.run.member_id,
-                fixture.run.fleet_id,
-            )
+    #[test]
+    #[ignore = "pane and layout lock holder subprocess"]
+    fn lock_holder() {
+        let url = std::env::var("LOCK_DATABASE").unwrap();
+        let worker = std::env::var("LOCK_WORKER").unwrap().parse().unwrap();
+        let conn = crate::db::connect(&url).unwrap();
+        let member = crate::broker::active_member(&conn, worker).unwrap();
+        let _pane = PaneLock::try_acquire(&url, &member.placement)
             .unwrap()
+            .unwrap();
+        let _layout = LayoutLock::try_acquire(&url, member.fleet_id)
             .unwrap()
-            .placement;
-            let guards = vec![
-                PaneLock::try_acquire(&database_url, &placement)
-                    .unwrap()
-                    .unwrap(),
-            ];
-            let selected = pane_lock_for(&guards, &database_url, &placement).unwrap();
-            assert!(std::ptr::eq(selected, &guards[0]));
-            let mut shared = placement.clone();
-            shared.mux_window_id = Some("@shared".into());
-            assert!(std::ptr::eq(
-                pane_lock_for(&guards, &database_url, &shared).unwrap(),
-                &guards[0]
-            ));
-            assert!(
-                PaneLock::try_acquire(&database_url, &placement)
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(pane_lock_for(&[], &database_url, &placement).is_err());
-        }
+            .unwrap();
+        File::create("ready").unwrap();
+        std::thread::sleep(Duration::from_secs(15));
     }
 
-    mod pane_lock_wait_tests {
-        use crate::pane_lock::test_support::LockFixture;
-        use crate::pane_lock::*;
-        use std::time::Instant;
-
-        #[test]
-        fn an_uncontended_lock_is_acquired_at_once() {
-            let fixture = LockFixture::new();
-            let started = Instant::now();
-            let guard = PaneLock::acquire_within(
-                &fixture.settings.database_url,
-                fixture.placement(),
-                LockFixture::writer_deadline(),
-            )
-            .unwrap();
-            assert!(guard.is_some());
-            assert!(started.elapsed() < Duration::from_millis(200));
-        }
-
-        #[test]
-        fn a_lock_released_within_the_wait_is_acquired() {
-            let fixture = LockFixture::new();
-            let holder = fixture.hold_for(Duration::from_millis(300));
-            let started = Instant::now();
-            let guard = PaneLock::acquire_within(
-                &fixture.settings.database_url,
-                fixture.placement(),
-                LockFixture::writer_deadline(),
-            )
-            .unwrap();
-            assert!(guard.is_some());
-            assert!(started.elapsed() >= Duration::from_millis(250));
-            assert!(started.elapsed() < Duration::from_millis(1000));
-            holder.join().unwrap();
-        }
-
-        #[test]
-        fn a_lock_still_busy_at_the_reserved_deadline_returns_none() {
-            let fixture = LockFixture::new();
-            let _held = fixture.hold();
-            let started = Instant::now();
-            let guard = PaneLock::acquire_within(
-                &fixture.settings.database_url,
-                fixture.placement(),
-                LockFixture::writer_deadline(),
-            )
-            .unwrap();
-            assert!(guard.is_none());
-            let waited = started.elapsed();
-            assert!(waited >= Duration::from_millis(1400), "{waited:?}");
-            assert!(waited < Duration::from_millis(2000), "{waited:?}");
-        }
-
-        #[test]
-        fn physical_lock_identity_uses_canonical_database_backend_session_and_pane() {
-            use std::os::unix::fs::MetadataExt;
-            use std::os::unix::fs::PermissionsExt;
-            use std::os::unix::fs::symlink;
-            let fixture = LockFixture::new();
-            let url = &fixture.settings.database_url;
-            let placement = fixture.placement();
-            let alias = fixture._dir.path().join("alias.db");
-            symlink(crate::db::database_path(url).unwrap(), &alias).unwrap();
-            let alias_url = format!("sqlite:///{}", alias.display());
-            let path = lock_path(url, placement).unwrap();
-            assert_eq!(lock_path(&alias_url, placement).unwrap(), path);
-            let mut duplicate = placement.clone();
-            duplicate.mux_window_id = Some("@99".into());
-            duplicate.mux_window_name = Some("cafleet-1-9".into());
-            duplicate.window_ordinal = 9;
-            duplicate.column_side = crate::multiplexer::layout::ColumnSide::Left;
-            duplicate.coding_agent = "codex".into();
-            assert_eq!(lock_path(url, &duplicate).unwrap(), path);
-            for alternative in [
-                Placement {
-                    backend: "herdr".into(),
-                    ..placement.clone()
-                },
-                Placement {
-                    mux_session: "other".into(),
-                    ..placement.clone()
-                },
-                Placement {
-                    mux_pane_id: Some("%99".into()),
-                    ..placement.clone()
-                },
-            ] {
-                assert_ne!(lock_path(url, &alternative).unwrap(), path);
-                assert!(PaneLock::try_acquire(url, &alternative).unwrap().is_some());
-            }
-            let guard = PaneLock::try_acquire(url, placement).unwrap().unwrap();
-            let metadata = std::fs::metadata(&path).unwrap();
-            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-            std::fs::write(&path, "operator marker").unwrap();
+    #[test]
+    fn killing_the_holder_releases_both_pane_and_layout_locks() {
+        let f = LockFixture::new();
+        let url = &f.settings.database_url;
+        let fleet = f.member.fleet_id;
+        let pane = &f.member.placement;
+        let mut child = TestChild::new(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--ignored", test_path!(lock_holder)])
+                .current_dir(f._dir.path())
+                .env("LOCK_DATABASE", url)
+                .env("LOCK_WORKER", f.member.member_id.to_string())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let until = Instant::now() + Duration::from_secs(5);
+        while !f._dir.path().join("ready").try_exists().unwrap() {
+            assert_eq!(child.try_wait().unwrap(), None);
             assert!(
-                PaneLock::try_acquire(&alias_url, &duplicate)
-                    .unwrap()
-                    .is_none()
+                Instant::now() < until,
+                "lock holder did not signal readiness"
             );
-            drop(guard);
-            let _guard = PaneLock::acquire_released(&alias_url, &duplicate)
-                .unwrap()
-                .unwrap();
-            assert_eq!(std::fs::metadata(&path).unwrap().ino(), metadata.ino());
-            assert_eq!(std::fs::read(&path).unwrap(), b"operator marker");
+            std::thread::sleep(Duration::from_millis(5));
         }
+        assert!(PaneLock::try_acquire(url, pane).unwrap().is_none());
+        assert!(LayoutLock::try_acquire(url, fleet).unwrap().is_none());
+        child.kill().unwrap();
+        let status = child.poll_until(until).unwrap().expect("reap lock holder");
+        assert_eq!(status.signal(), Some(nix::libc::SIGKILL));
+        let _pane = PaneLock::acquire_released(url, pane).unwrap().unwrap();
+        let _layout = LayoutLock::acquire_within(url, fleet, Deadline::until(until))
+            .unwrap()
+            .unwrap();
     }
 
-    mod deletion_locks {
-        use crate::broker::Placement;
-        use crate::error::CafleetError;
-        use crate::pane_lock::PaneLock;
-        use crate::pane_lock::lock_deletion;
-        use crate::pane_lock::lock_path;
-        use crate::pane_lock::test_support::LockFixture;
-        use crate::pane_lock::tests::*;
-        use crate::time::Deadline;
-        use std::time::Duration;
-        use std::time::Instant;
-
-        /// The fixture's Director and member placements, in physical lock-key order.
-        fn director_and_member_in_key_order(fixture: &LockFixture) -> Vec<(i64, Placement)> {
-            let fleet = fixture.member.fleet_id;
-            let director = crate::broker::get_fleet(&fixture.conn, fleet)
-                .unwrap()
-                .unwrap()
-                .director_member_id;
-            let director_placement = crate::broker::get_member(&fixture.conn, director, fleet)
-                .unwrap()
-                .unwrap()
-                .placement;
-            let mut targets = vec![
-                (director, director_placement),
-                (fixture.member.member_id, fixture.placement().clone()),
-            ];
-            targets.sort_by_key(|(_, placement)| {
-                lock_path(&fixture.settings.database_url, placement).unwrap()
-            });
-            targets
+    #[test]
+    fn canonical_database_aliases_share_private_locks_for_each_pane_and_fleet() {
+        let f = LockFixture::new();
+        let url = &f.settings.database_url;
+        let pane = &f.member.placement;
+        let canonical = fs::canonicalize(f.conn.path().unwrap()).unwrap();
+        let alias = f._dir.path().join("alias.db");
+        symlink(&canonical, &alias).unwrap();
+        let alias = Settings::for_database(&alias).database_url;
+        let held = PaneLock::try_acquire(url, pane).unwrap().unwrap();
+        let path = lock_path(url, pane).unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        fs::write(&path, b"marker").unwrap();
+        assert!(PaneLock::try_acquire(&alias, pane).unwrap().is_none());
+        let mut backend = pane.clone();
+        backend.backend = "herdr".into();
+        let mut session = pane.clone();
+        session.mux_session = "other".into();
+        let cases = [("backend", backend), ("session", session)];
+        for (name, distinct) in cases {
+            let free = PaneLock::try_acquire(url, &distinct).unwrap();
+            assert!(free.is_some(), "{name}");
         }
+        drop(held);
+        let next = PaneLock::acquire_released(&alias, pane).unwrap().unwrap();
+        assert_eq!(next.file.metadata().unwrap().ino(), metadata.ino());
+        assert_eq!(fs::read(path).unwrap(), b"marker");
 
-        #[test]
-        fn deletion_deduplicates_physical_panes_and_revalidates_after_all_locks() {
-            let mut fixture = LockFixture::new();
-            let placement = fixture.placement().clone();
-            let member = fixture.member.member_id;
-            let locked = lock_deletion(
-                &mut fixture.conn,
-                &fixture.settings,
-                Deadline::new(),
-                |_| {
-                    Ok((
-                        (),
-                        vec![(member, placement.clone()), (member + 1, placement.clone())],
-                    ))
-                },
-                |_, _| {
-                    assert!(
-                        PaneLock::try_acquire(&fixture.settings.database_url, &placement)
-                            .unwrap()
-                            .is_none()
-                    );
-                    Ok(Some(()))
-                },
-                |_| CafleetError::App("duplicate pane remained locked".into()),
-            )
-            .unwrap();
-            assert!(
-                PaneLock::try_acquire(&fixture.settings.database_url, &placement)
-                    .unwrap()
-                    .is_none()
-            );
-            drop(locked);
-            assert!(
-                PaneLock::acquire_released(&fixture.settings.database_url, &placement)
-                    .unwrap()
-                    .is_some()
-            );
-        }
-
-        #[test]
-        fn deletion_acquires_physical_keys_in_sorted_order() {
-            let fixture = LockFixture::new();
-            let targets = director_and_member_in_key_order(&fixture);
-            let high_guard = PaneLock::try_acquire(&fixture.settings.database_url, &targets[1].1)
-                .unwrap()
-                .unwrap();
-            let low = targets[0].1.clone();
-            let settings = fixture.settings.clone();
-            let path = fixture.conn.path().unwrap().to_owned();
-            let (loaded, wait_loaded) = std::sync::mpsc::channel();
-            let thread = std::thread::spawn(move || {
-                let mut conn = Connection::open(path).unwrap();
-                let locked = lock_deletion(
-                    &mut conn,
-                    &settings,
-                    Deadline::until(Instant::now() + Duration::from_secs(2)),
-                    |_| {
-                        loaded.send(()).unwrap();
-                        Ok(((), targets.iter().rev().cloned().collect()))
-                    },
-                    |_, _| Ok(Some(())),
-                    |_| CafleetError::App("sorted lock wait expired".into()),
-                )
-                .unwrap();
-                drop(locked);
-            });
-            wait_loaded.recv_timeout(Duration::from_secs(1)).unwrap();
-            let limit = Instant::now() + Duration::from_millis(700);
-            loop {
-                if PaneLock::try_acquire(&fixture.settings.database_url, &low)
-                    .unwrap()
-                    .is_none()
-                {
-                    break;
-                }
-                assert!(
-                    Instant::now() < limit,
-                    "the lower key is owned while the higher key waits"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            drop(high_guard);
-            thread.join().unwrap();
-        }
+        let digest = crate::digest::sha256_hex(b"7");
+        let path = format!("{}.layout-locks/{digest}.lock", canonical.display());
+        let _held = LayoutLock::try_acquire(url, 7).unwrap().unwrap();
+        assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o600);
+        assert!(LayoutLock::try_acquire(&alias, 7).unwrap().is_none());
+        assert!(LayoutLock::try_acquire(url, 8).unwrap().is_some());
     }
 
-    mod layout_lock {
-        use std::os::unix::fs::PermissionsExt;
-        use std::time::Duration;
-        use std::time::Instant;
+    #[test]
+    fn deletion_deduplicates_physical_panes_and_revalidates_after_all_locks() {
+        let mut f = LockFixture::new();
+        let url = &f.settings.database_url;
+        let mut panes = [f.member.placement.clone(), f.member.placement];
+        panes[1].mux_pane_id = Some("%99".into());
+        panes.sort_by_key(|pane| lock_path(url, pane).unwrap());
+        let [low, high] = panes;
+        let mut shared = low.clone();
+        shared.mux_window_id = Some("@99".into());
+        let targets = vec![(1, high.clone()), (2, low.clone()), (3, shared.clone())];
+        let locked = lock_deletion(
+            &mut f.conn,
+            &f.settings,
+            Deadline::new(),
+            |_| Ok(((), targets.clone())),
+            |_, _| {
+                assert!(PaneLock::try_acquire(url, &low)?.is_none());
+                assert!(PaneLock::try_acquire(url, &high)?.is_none());
+                Ok(Some(()))
+            },
+            |id| panic!("duplicate lock for member {id}"),
+        )
+        .unwrap();
+        let [first, second] = &locked.guards[..] else {
+            panic!("expected one guard per distinct pane");
+        };
+        assert!(std::ptr::eq(locked.pane_lock(url, &low).unwrap(), first));
+        assert!(std::ptr::eq(locked.pane_lock(url, &shared).unwrap(), first));
+        assert!(std::ptr::eq(locked.pane_lock(url, &high).unwrap(), second));
+        drop(locked);
+        assert!(PaneLock::acquire_released(url, &low).unwrap().is_some());
+        assert!(PaneLock::acquire_released(url, &high).unwrap().is_some());
+    }
 
-        use crate::pane_lock::LAYOUT_LOCK_WAIT;
-        use crate::pane_lock::LayoutLock;
-        use crate::pane_lock::layout_lock_path;
-        use crate::time::Deadline;
-
-        fn database() -> (tempfile::TempDir, String) {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("registry.db");
-            std::fs::File::create(&path).unwrap();
-            let url = format!("sqlite:///{}", path.display());
-            (dir, url)
-        }
-
-        fn within(wait: Duration) -> Deadline {
-            Deadline::until(Instant::now() + wait)
-        }
-
-        #[test]
-        fn the_layout_lock_waits_up_to_sixty_seconds() {
-            assert_eq!(LAYOUT_LOCK_WAIT, Duration::from_secs(60));
-        }
-
-        #[test]
-        fn the_layout_lock_lives_beside_the_canonical_database_keyed_by_the_fleet_digest() {
-            let (dir, url) = database();
-            let canonical = std::fs::canonicalize(crate::db::database_path(&url).unwrap()).unwrap();
-            let mut directory = canonical.into_os_string();
-            directory.push(".layout-locks");
-            let expected = std::path::PathBuf::from(directory)
-                .join(format!("{}.lock", crate::digest::sha256_hex(b"7")));
-            assert_eq!(layout_lock_path(&url, 7).unwrap(), expected);
-            let alias = dir.path().join("alias.db");
-            std::os::unix::fs::symlink(crate::db::database_path(&url).unwrap(), &alias).unwrap();
-            let alias_url = format!("sqlite:///{}", alias.display());
-            assert_eq!(layout_lock_path(&alias_url, 7).unwrap(), expected);
-            assert_ne!(layout_lock_path(&url, 8).unwrap(), expected);
-            assert!(!expected.parent().unwrap().exists());
-            let held = LayoutLock::try_acquire(&url, 7).unwrap().unwrap();
-            let metadata = std::fs::metadata(&expected).unwrap();
-            assert!(metadata.is_file());
-            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-            assert!(
-                LayoutLock::try_acquire(&alias_url, 7).unwrap().is_none(),
-                "an aliased database path shares the fleet's layout lock"
-            );
-            drop(held);
-        }
-
-        #[test]
-        fn a_second_acquisition_blocks_until_the_holder_releases() {
-            let (_dir, url) = database();
-            let held = LayoutLock::try_acquire(&url, 1).unwrap().unwrap();
-            assert!(LayoutLock::try_acquire(&url, 1).unwrap().is_none());
-            let started = Instant::now();
-            let release = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(300));
-                drop(held);
-            });
-            let acquired = LayoutLock::acquire_within(&url, 1, within(Duration::from_secs(5)))
-                .unwrap()
-                .expect("the waiter acquires once the holder releases");
-            let waited = started.elapsed();
-            release.join().unwrap();
-            assert!(waited >= Duration::from_millis(250), "{waited:?}");
-            assert!(waited < Duration::from_secs(4), "{waited:?}");
-            assert!(LayoutLock::try_acquire(&url, 1).unwrap().is_none());
-            drop(acquired);
-            assert!(LayoutLock::try_acquire(&url, 1).unwrap().is_some());
-        }
-
-        #[test]
-        fn an_expired_wait_reports_busy_after_its_full_budget() {
-            let (_dir, url) = database();
-            let _held = LayoutLock::try_acquire(&url, 1).unwrap().unwrap();
-            let started = Instant::now();
-            assert!(
-                LayoutLock::acquire_within(&url, 1, within(Duration::from_millis(300)))
-                    .unwrap()
-                    .is_none()
-            );
-            let waited = started.elapsed();
-            assert!(waited >= Duration::from_millis(300), "{waited:?}");
-            assert!(waited < Duration::from_secs(2), "{waited:?}");
-        }
-
-        #[test]
-        fn distinct_fleets_do_not_contend() {
-            let (_dir, url) = database();
-            let _first = LayoutLock::try_acquire(&url, 1).unwrap().unwrap();
-            let started = Instant::now();
-            let second = LayoutLock::acquire_within(&url, 2, within(Duration::from_secs(5)))
-                .unwrap()
-                .expect("another fleet's layout lock is free");
-            assert!(started.elapsed() < Duration::from_secs(1));
-            drop(second);
-        }
+    #[test]
+    fn an_expired_wait_reports_busy_after_its_full_budget() {
+        let f = LockFixture::new();
+        let url = &f.settings.database_url;
+        let _held = LayoutLock::try_acquire(url, 1).unwrap().unwrap();
+        let started = Instant::now();
+        let wait = Duration::from_millis(300);
+        let deadline = Deadline::until(started + wait);
+        let acquired = LayoutLock::acquire_within(url, 1, deadline).unwrap();
+        assert!(acquired.is_none());
+        let waited = started.elapsed();
+        assert!(waited >= wait, "{waited:?}");
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
     }
 }

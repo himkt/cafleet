@@ -791,40 +791,28 @@ impl PressKeys {
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use super::{CommandRunner, Duration, HashMap, Rc, RunError};
     use std::cell::RefCell;
-    use std::collections::HashMap;
     use std::collections::VecDeque;
-    use std::rc::Rc;
 
-    use crate::multiplexer::CommandRunner;
-    use crate::multiplexer::RunError;
-
-    #[derive(Debug, Clone, PartialEq)]
-    pub(crate) enum Event {
-        Run { argv: Vec<String> },
-    }
-
+    #[derive(Default)]
     pub(crate) struct FakeRunner {
-        pub(crate) binaries: Vec<String>,
-        pub(crate) events: RefCell<Vec<Event>>,
-        pub(crate) responses: RefCell<VecDeque<Result<String, RunError>>>,
+        binary: Option<String>,
+        calls: RefCell<Vec<Vec<String>>>,
+        pub(super) timeouts: RefCell<Vec<Duration>>,
+        responses: RefCell<VecDeque<Result<String, RunError>>>,
     }
 
     impl FakeRunner {
-        fn build(binaries: Vec<String>) -> Rc<Self> {
-            Rc::new(FakeRunner {
-                binaries,
-                events: RefCell::new(Vec::new()),
-                responses: RefCell::new(VecDeque::new()),
+        pub(crate) fn with_binary(name: &str) -> Rc<Self> {
+            Rc::new(Self {
+                binary: Some(name.into()),
+                ..Self::default()
             })
         }
 
-        pub(crate) fn with_binary(name: &str) -> Rc<Self> {
-            Self::build(vec![name.to_string()])
-        }
-
         pub(crate) fn without_binaries() -> Rc<Self> {
-            Self::build(Vec::new())
+            Rc::default()
         }
 
         pub(crate) fn succeed(&self, calls: usize) {
@@ -837,43 +825,35 @@ pub(crate) mod test_support {
             self.responses.borrow_mut().push_back(response);
         }
 
-        pub(crate) fn events(&self) -> Vec<Event> {
-            self.events.borrow().clone()
-        }
-
         pub(crate) fn run_argvs(&self) -> Vec<Vec<String>> {
-            self.events
-                .borrow()
-                .iter()
-                .map(|Event::Run { argv, .. }| argv.clone())
-                .collect()
+            self.calls.borrow().clone()
         }
     }
 
     impl CommandRunner for FakeRunner {
         fn binary_exists(&self, name: &str) -> bool {
-            self.binaries.iter().any(|b| b == name)
+            self.binary.as_deref() == Some(name)
         }
 
         fn run(&self, argv: &[String]) -> Result<String, RunError> {
-            self.events.borrow_mut().push(Event::Run {
-                argv: argv.to_vec(),
-            });
+            self.calls.borrow_mut().push(argv.to_vec());
             self.responses
                 .borrow_mut()
                 .pop_front()
                 .unwrap_or_else(|| panic!("unexpected process call: {argv:?}"))
         }
 
-        fn run_for(&self, argv: &[String], _: std::time::Duration) -> Result<String, RunError> {
+        fn run_for(&self, argv: &[String], timeout: Duration) -> Result<String, RunError> {
+            self.timeouts.borrow_mut().push(timeout);
             self.run(argv)
         }
     }
 
-    pub(crate) use crate::multiplexer::argv;
-
-    pub(crate) fn run_event(parts: &[&str]) -> Event {
-        Event::Run { argv: argv(parts) }
+    pub(super) fn words(command: &str) -> Vec<String> {
+        command
+            .split_ascii_whitespace()
+            .map(str::to_owned)
+            .collect()
     }
 
     pub(crate) fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
@@ -892,599 +872,239 @@ pub(crate) mod test_support {
     pub(crate) fn herdr_error_stderr(code: &str) -> String {
         serde_json::json!({"error": {"code": code, "message": "boom"}, "id": 1}).to_string()
     }
-    use crate::multiplexer::*;
-    pub(crate) fn parse(tokens: &[&str]) -> PressKeys {
-        PressKeys::parse(
-            &tokens
-                .iter()
-                .map(|token| (*token).into())
-                .collect::<Vec<_>>(),
-        )
-        .unwrap()
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::broker::Placement;
-    use crate::multiplexer::test_support::FakeRunner;
-    use crate::multiplexer::test_support::argv;
-    use crate::multiplexer::test_support::env;
-    use crate::multiplexer::test_support::herdr_envelope;
-    use crate::multiplexer::test_support::parse;
-    use crate::multiplexer::*;
     use crate::time::Deadline;
-    use std::cell::RefCell;
+    use serde_json::json;
     use std::time::Instant;
-
-    const TMUX_SOCKET: &str = "/tmp/tmux-1000/default";
-    const HERDR_SESSION: &str = "default";
-
-    fn server(backend: &str) -> &'static str {
-        match backend {
-            "tmux" => TMUX_SOCKET,
-            "herdr" => HERDR_SESSION,
-            _ => panic!("fixture backend"),
-        }
-    }
-
-    fn adapter(backend: &str, runner: Rc<FakeRunner>) -> Box<dyn Multiplexer> {
-        multiplexer_for_server(backend, server(backend), runner).unwrap()
-    }
+    use test_support::{FakeRunner, env, herdr_envelope, herdr_error_stderr, words};
 
     #[test]
-    fn member_pane_name_joins_the_member_id_and_name_with_a_spaced_hyphen() {
-        assert_eq!(member_pane_name(12, "drafter"), "12 - drafter");
-        assert_eq!(member_pane_name(7, "lead reviewer"), "7 - lead reviewer");
-        assert_eq!(member_pane_name(3, "a - b"), "3 - a - b");
-        assert_eq!(member_pane_name(1000, " padded "), "1000 -  padded ");
-    }
-
-    #[test]
-    fn press_adapters_request_only_the_ordered_keys_and_qualify_stdout_acknowledgment() {
-        let keys = parse(&[
-            "A",
-            "a",
-            "+",
-            "-",
-            ";",
-            "Space",
-            "Escape",
-            "Enter",
-            "Tab",
-            "Backspace",
-            "Up",
-            "F12",
-            "Ctrl+A",
-            "Shift+Tab",
-        ]);
-        for (backend, pane, expected) in [
+    fn press_preserves_key_order_and_requires_a_blank_acknowledgment() {
+        let keys = PressKeys::parse(&words(
+            "A a + - ; space ESCAPE Enter Tab backspace Up f12 CTRL+A Shift+Tab",
+        ))
+        .unwrap();
+        assert_eq!(
+            keys.canonical(),
+            words("A a + - ; Space Escape Enter Tab Backspace Up F12 Ctrl+a Shift+Tab")
+        );
+        let cases = [
             (
                 "tmux",
                 "%2",
-                argv(&[
-                    "tmux",
-                    "-S",
-                    TMUX_SOCKET,
-                    "send-keys",
-                    "-t",
-                    "%2",
-                    "0x41",
-                    "0x61",
-                    "0x2b",
-                    "0x2d",
-                    "0x3b",
-                    "Space",
-                    "Escape",
-                    "Enter",
-                    "Tab",
-                    "BSpace",
-                    "Up",
-                    "F12",
-                    "C-a",
-                    "BTab",
-                ]),
+                "tmux -S srv send-keys -t %2 0x41 0x61 0x2b 0x2d 0x3b Space Escape Enter Tab BSpace Up F12 C-a BTab",
             ),
             (
                 "herdr",
                 "w1:p2",
-                argv(&[
-                    "herdr",
-                    "--session",
-                    HERDR_SESSION,
-                    "pane",
-                    "send-keys",
-                    "w1:p2",
-                    "A",
-                    "a",
-                    "plus",
-                    "minus",
-                    "semicolon",
-                    "space",
-                    "esc",
-                    "enter",
-                    "tab",
-                    "backspace",
-                    "up",
-                    "f12",
-                    "ctrl+a",
-                    "shift+tab",
-                ]),
+                "herdr --session srv pane send-keys w1:p2 A a plus minus semicolon space esc enter tab backspace up f12 ctrl+a shift+tab",
             ),
-        ] {
-            let runner = FakeRunner::with_binary(backend);
-            runner.respond(Ok(" \n\t".into()));
-            adapter(backend, runner.clone())
-                .send_keys(pane, &keys, Deadline::new())
-                .unwrap();
-            let mut actual = runner.run_argvs();
-            assert_eq!(actual.len(), 1);
-            if backend == "tmux" {
-                for value in &mut actual[0][6..11] {
-                    assert!(value.starts_with("0x") && value.len() == 4);
-                    value.make_ascii_lowercase();
-                }
-            }
-            assert_eq!(actual, vec![expected]);
-            assert!(runner.responses.borrow().is_empty());
-
-            let unreadable = FakeRunner::with_binary(backend);
-            unreadable.respond(Ok("unexpected acknowledgment".into()));
-            let failure = adapter(backend, unreadable.clone())
-                .send_keys(pane, &keys, Deadline::new())
-                .expect_err("non-whitespace stdout leaves actual effects uncertain");
-            assert!(failure.submission_started());
-            assert_eq!(unreadable.run_argvs().len(), 1);
-        }
-    }
-
-    fn placement(backend: &str) -> Placement {
-        Placement {
-            backend: backend.into(),
-            mux_session: "main".into(),
-            mux_window_id: Some("@1".into()),
-            mux_window_name: Some("main".into()),
-            window_ordinal: 0,
-            column_side: crate::multiplexer::layout::ColumnSide::Right,
-            mux_pane_id: Some(if backend == "tmux" { "%2" } else { "w1:p2" }.into()),
-            coding_agent: "codex".into(),
-            created_at: "2026-10-27T10:33:00+00:00".into(),
-            mux_server: server(backend).into(),
-        }
-    }
-
-    #[test]
-    fn press_target_validation_reads_only_the_recorded_target_on_the_recorded_server() {
-        let tmux_target = argv(&[
-            "tmux",
-            "-S",
-            TMUX_SOCKET,
-            "display-message",
-            "-p",
-            "-t",
-            "%2",
-            "#{pane_id}|#{window_id}|#{session_name}",
-        ]);
-        let valid = FakeRunner::with_binary("tmux");
-        valid.respond(Ok("%2|@1|main\n".into()));
-        adapter("tmux", valid.clone())
-            .validate_key_target(&placement("tmux"), Deadline::new())
-            .unwrap();
-        assert_eq!(valid.run_argvs(), vec![tmux_target.clone()]);
-
-        let moved = FakeRunner::with_binary("tmux");
-        moved.respond(Ok("%2|@9|main\n".into()));
-        let failure = adapter("tmux", moved.clone())
-            .validate_key_target(&placement("tmux"), Deadline::new())
-            .unwrap_err();
-        assert_eq!(failure.to_string(), PLACEMENT_MISMATCH);
-        assert_eq!(moved.run_argvs(), vec![tmux_target]);
-
-        let herdr_list = argv(&["herdr", "--session", HERDR_SESSION, "pane", "list"]);
-        let pane = serde_json::json!({"workspace_id":"main","tab_id":"@1","pane_id":"w1:p2"});
-        let valid = FakeRunner::with_binary("herdr");
-        valid.respond(Ok(herdr_envelope(
-            serde_json::json!({"panes":[pane.clone()]}),
-        )));
-        adapter("herdr", valid.clone())
-            .validate_key_target(&placement("herdr"), Deadline::new())
-            .unwrap();
-        assert_eq!(valid.run_argvs(), vec![herdr_list.clone()]);
-
-        let duplicate = FakeRunner::with_binary("herdr");
-        duplicate.respond(Ok(herdr_envelope(
-            serde_json::json!({"panes":[pane.clone(),pane]}),
-        )));
-        let failure = adapter("herdr", duplicate.clone())
-            .validate_key_target(&placement("herdr"), Deadline::new())
-            .unwrap_err();
-        assert_eq!(failure.to_string(), PLACEMENT_MISMATCH);
-        assert_eq!(duplicate.run_argvs(), vec![herdr_list]);
-    }
-
-    #[test]
-    fn a_recorded_server_needs_only_the_binary_and_rejects_an_unsupported_backend() {
-        for backend in ["tmux", "herdr"] {
-            adapter(backend, FakeRunner::with_binary(backend))
-                .ensure_available()
-                .unwrap();
-            assert_eq!(
-                adapter(backend, FakeRunner::without_binaries())
-                    .ensure_available()
-                    .unwrap_err()
-                    .to_string(),
-                format!("{backend} binary not found on PATH")
-            );
-        }
-        let failure = match multiplexer_for_server("screen", "s", FakeRunner::without_binaries()) {
-            Ok(_) => panic!("an unsupported recorded backend builds no multiplexer"),
-            Err(failure) => failure,
-        };
-        assert_eq!(
-            failure.to_string(),
-            "unsupported recorded multiplexer backend 'screen'"
-        );
-    }
-
-    #[test]
-    fn a_recorded_tmux_or_herdr_server_reads_the_requested_pane_and_reports_a_missing_one() {
-        for (reply, found) in [
-            ("main|@1|%2\n", true),
-            ("||\n", false),
-            ("main|@1|%3\n", false),
-        ] {
-            let runner = FakeRunner::with_binary("tmux");
-            runner.respond(Ok(reply.into()));
-            let context = adapter("tmux", runner.clone()).pane_context("%2").unwrap();
-            assert_eq!(context.is_some(), found, "{reply:?}");
-            assert_eq!(
-                runner.run_argvs(),
-                vec![argv(&[
-                    "tmux",
-                    "-S",
-                    TMUX_SOCKET,
-                    "display-message",
-                    "-p",
-                    "-t",
-                    "%2",
-                    "#{session_name}|#{window_id}|#{pane_id}",
-                ])]
-            );
-        }
-
-        let runner = FakeRunner::with_binary("herdr");
-        runner.respond(Ok(herdr_envelope(
-            serde_json::json!({"pane":{"workspace_id":"w1","tab_id":"w1:t1","pane_id":"w1:p2"}}),
-        )));
-        let context = adapter("herdr", runner.clone())
-            .pane_context("w1:p2")
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            (context.session, context.window_id, context.pane_id),
-            ("w1".into(), "w1:t1".into(), "w1:p2".into())
-        );
-        assert_eq!(
-            runner.run_argvs(),
-            vec![argv(&[
-                "herdr",
-                "--session",
-                HERDR_SESSION,
-                "pane",
-                "current",
-                "--pane",
-                "w1:p2",
-            ])]
-        );
-        let missing = FakeRunner::with_binary("herdr");
-        missing.respond(Err(RunError::Failed {
-            stderr: test_support::herdr_error_stderr("pane_not_found"),
-        }));
-        assert!(
-            adapter("herdr", missing)
-                .pane_context("w1:p9")
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    struct TimeoutRecorder(RefCell<Vec<Duration>>);
-
-    impl CommandRunner for TimeoutRecorder {
-        fn binary_exists(&self, _: &str) -> bool {
-            true
-        }
-        fn run(&self, _: &[String]) -> Result<String, RunError> {
-            panic!("press bounds every process by the invocation deadline")
-        }
-        fn run_for(&self, _: &[String], timeout: Duration) -> Result<String, RunError> {
-            self.0.borrow_mut().push(timeout);
-            Ok(String::new())
-        }
-    }
-
-    #[test]
-    fn press_deadline_runner_clips_each_call_to_the_remaining_deadline_and_refuses_expiry() {
-        let recorder = Rc::new(TimeoutRecorder(RefCell::default()));
-        let original = Instant::now() + Duration::from_secs(2);
-        let bounded = DeadlineRunner::wrap(recorder.clone(), Deadline::until(original));
-        assert!(
-            bounded
-                .run_for(&argv(&["fixture"]), Duration::from_secs(7))
-                .is_ok()
-        );
-        assert!(
-            bounded
-                .run_for(&argv(&["fixture"]), Duration::from_millis(500))
-                .is_ok()
-        );
-        let recorded = recorder.0.borrow().clone();
-        assert!(
-            recorded[0] > Duration::from_secs(1) && recorded[0] <= Duration::from_secs(2),
-            "{recorded:?}"
-        );
-        assert_eq!(recorded[1], Duration::from_millis(500));
-        let expired = DeadlineRunner::wrap(recorder.clone(), Deadline::until(Instant::now()));
-        assert!(
-            expired
-                .run_for(&argv(&["fixture"]), Duration::from_secs(1))
-                .is_err(),
-            "expired work starts no underlying command"
-        );
-        assert_eq!(recorder.0.borrow().len(), 2);
-    }
-    fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        let vars = env(pairs);
-        move |name: &str| vars.get(name).cloned()
-    }
-
-    #[test]
-    fn auto_detection_resolves_the_single_present_backend_or_fails() {
-        let ambiguous = "ambiguous multiplexer environment: both HERDR_ENV and TMUX are set; \
-                         unset the one that does not belong to this session";
-        let absent = "no supported multiplexer detected: neither HERDR_ENV nor TMUX is set; \
-                      run cafleet inside a tmux or herdr session";
-        for (pairs, expected) in [
-            (&[("HERDR_ENV", "1")][..], Ok(MuxBackend::Herdr)),
-            (
-                &[("TMUX", "/tmp/tmux-1000/default,123,0")],
-                Ok(MuxBackend::Tmux),
-            ),
-            (&[("HERDR_ENV", ""), ("TMUX", "")], Err(absent)),
-            (&[("HERDR_ENV", "1"), ("TMUX", "/tmp/tmux")], Err(ambiguous)),
-            (&[], Err(absent)),
-        ] {
-            assert_eq!(
-                MuxBackend::detect(&env(pairs)).map_err(|error| error.to_string()),
-                expected.map_err(str::to_owned),
-                "{pairs:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn tmux_caller_server_is_the_tmux_socket_path_before_its_last_two_commas() {
-        let runner = FakeRunner::with_binary("tmux");
-        assert_eq!(
-            caller_server(
-                MuxBackend::Tmux,
-                lookup(&[("TMUX", "/tmp/a,b/default,123,0")]),
-                runner.as_ref()
-            )
-            .unwrap(),
-            "/tmp/a,b/default"
-        );
-        assert!(runner.events().is_empty());
-    }
-
-    #[test]
-    fn tmux_caller_server_without_tmux_asks_the_default_server_for_its_socket() {
-        let default_socket = argv(DEFAULT_TMUX_SOCKET);
-        let runner = FakeRunner::with_binary("tmux");
-        runner.respond(Ok("/tmp/tmux-0/default\n".into()));
-        assert_eq!(
-            caller_server(MuxBackend::Tmux, lookup(&[("TMUX", "")]), runner.as_ref()).unwrap(),
-            "/tmp/tmux-0/default"
-        );
-        assert_eq!(runner.run_argvs(), vec![default_socket.clone()]);
-
-        for response in [
-            Err(RunError::Failed {
-                stderr: "no server running on /tmp/tmux-0/default".into(),
-            }),
-            Ok("\n".into()),
-        ] {
-            let runner = FakeRunner::with_binary("tmux");
-            runner.respond(response);
-            let failure =
-                caller_server(MuxBackend::Tmux, lookup(&[]), runner.as_ref()).unwrap_err();
-            assert!(
-                failure.to_string().contains("no tmux server found"),
-                "{failure}"
-            );
-            assert_eq!(runner.run_argvs(), vec![default_socket.clone()]);
-        }
-    }
-
-    #[test]
-    fn herdr_caller_server_prefers_the_session_then_the_matching_socket_then_default() {
-        let runner = FakeRunner::with_binary("herdr");
-        assert_eq!(
-            caller_server(
-                MuxBackend::Herdr,
-                lookup(&[
-                    ("HERDR_SESSION", "work"),
-                    ("HERDR_SOCKET_PATH", "/run/other.sock")
-                ]),
-                runner.as_ref()
-            )
-            .unwrap(),
-            "work"
-        );
-        assert_eq!(
-            caller_server(
-                MuxBackend::Herdr,
-                lookup(&[("HERDR_SESSION", "")]),
-                runner.as_ref()
-            )
-            .unwrap(),
-            "default"
-        );
-        assert!(runner.events().is_empty());
-
-        let listing = serde_json::json!({"sessions": [
-            {"name": "default", "status": "running", "socket_path": "/run/herdr.sock"},
-            {"name": "work", "status": "running", "socket_path": "/run/work.sock"},
-        ]})
-        .to_string();
-        for (socket, expected) in [("/run/work.sock", "work"), ("/run/gone.sock", "default")] {
-            let runner = FakeRunner::with_binary("herdr");
-            runner.respond(Ok(listing.clone()));
-            assert_eq!(
-                caller_server(
-                    MuxBackend::Herdr,
-                    lookup(&[("HERDR_SOCKET_PATH", socket)]),
-                    runner.as_ref()
-                )
-                .unwrap(),
-                expected
-            );
-            assert_eq!(
-                runner.run_argvs(),
-                vec![argv(&["herdr", "session", "list", "--json"])]
-            );
-        }
-    }
-
-    #[test]
-    fn capture_window_keeps_the_last_rows_after_dropping_the_visually_blank_tail() {
-        let cases = [
-            ("l1\nl2\nl3\nx\rY\n", 2, "l3\nx\rY"),
-            ("drawn1\ndrawn2\n\n\n\n\n\n\n", 2, "drawn1\ndrawn2"),
-            (
-                "scrollback\nprompt>\ncomposer\n \n\t\n\n\n",
-                2,
-                "prompt>\ncomposer",
-            ),
-            ("a\n\nb\n\n\n", 3, "a\n\nb"),
-            (
-                "top\nkept \x1b[31mred\x1b[0m\n\x1b[39m\x1b[49m\n\x1b[2K \n\n",
-                2,
-                "top\nkept \x1b[31mred\x1b[0m",
-            ),
-            (
-                "one\ntwo\x1b[0m\n\x1b[39m\x1b[49m\n \x1b[2K\n",
-                2,
-                "one\ntwo\x1b[0m",
-            ),
-            ("one\ntwo\nthree\n\n\n", 2, "two\nthree"),
-            ("raw\nbuffer\n\n \n", 20, "raw\nbuffer"),
-            ("\n \n\n", 2, ""),
-            ("a\nb\n雪", 1, "雪"),
         ];
-        for (raw, lines, expected) in cases {
+        for (backend, pane, expected) in cases {
+            let runner = FakeRunner::with_binary(backend);
+            let mux = multiplexer_for_server(backend, "srv", runner.clone()).unwrap();
+            runner.respond(Ok(" \n\t".into()));
+            mux.send_keys(pane, &keys, Deadline::new()).unwrap();
+            runner.respond(Ok("unexpected".into()));
+            let error = mux.send_keys(pane, &keys, Deadline::new()).unwrap_err();
+            assert!(error.submission_started(), "{backend}");
             assert_eq!(
-                capture_window(raw.into(), lines),
-                expected,
-                "{raw:?} {lines}"
+                runner.run_argvs(),
+                [words(expected), words(expected)],
+                "{backend}"
             );
         }
+    }
+
+    #[test]
+    fn press_checks_count_and_utf8_bytes_through_the_last_key() {
+        let count = "press requires between 1 and 64 keys";
+        assert!(PressKeys::parse(&vec!["a".into(); 64]).is_ok());
+        let cases = [
+            ("empty", vec![], count),
+            ("overflow", vec!["a".into(); 65], count),
+            (
+                "bytes",
+                vec!["a".into(), "é".repeat(17)],
+                "press key at position 2 exceeds 32 UTF-8 bytes",
+            ),
+            (
+                "invalid tail",
+                words("Enter F13"),
+                "invalid press key at position 2: \"F13\"",
+            ),
+        ];
+        for (name, tokens, expected) in cases {
+            let error = PressKeys::parse(&tokens).unwrap_err();
+            assert!(
+                matches!(error, CafleetError::Usage(message) if message == expected),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn press_requires_one_matching_pane_on_the_recorded_server() {
+        let pane = json!({"workspace_id":"main","tab_id":"@1","pane_id":"w1:p2"});
+        let list = |panes: &[&serde_json::Value]| herdr_envelope(json!({"panes":panes}));
+        let mut moved = pane.clone();
+        moved["tab_id"] = json!("@2");
+        let cases = [
+            ("tmux", "%2|@1|main".into(), true),
+            ("tmux", "%2|@2|main".into(), false),
+            ("tmux", "%2|@1".into(), false),
+            ("herdr", list(&[&pane]), true),
+            ("herdr", list(&[&pane, &pane]), false),
+            ("herdr", list(&[&moved]), false),
+        ];
+        for (backend, reply, valid) in cases {
+            let runner = FakeRunner::with_binary(backend);
+            let mux = multiplexer_for_server(backend, "srv", runner.clone()).unwrap();
+            let placement = Placement {
+                backend: backend.into(),
+                mux_session: "main".into(),
+                mux_window_id: Some("@1".into()),
+                mux_window_name: Some("main".into()),
+                window_ordinal: 0,
+                column_side: crate::multiplexer::layout::ColumnSide::Right,
+                mux_pane_id: Some(if backend == "tmux" { "%2" } else { "w1:p2" }.into()),
+                coding_agent: "codex".into(),
+                created_at: "2026-10-27T10:33:00+00:00".into(),
+                mux_server: "srv".into(),
+            };
+            runner.respond(Ok(reply.clone()));
+            let result = mux.validate_key_target(&placement, Deadline::new());
+            if valid {
+                result.unwrap();
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    PLACEMENT_MISMATCH,
+                    "{reply}"
+                );
+            }
+            let command = if backend == "tmux" {
+                "tmux -S srv display-message -p -t %2 #{pane_id}|#{window_id}|#{session_name}"
+            } else {
+                "herdr --session srv pane list"
+            };
+            assert_eq!(runner.run_argvs(), [words(command)], "{reply}");
+        }
+    }
+
+    #[test]
+    fn pane_context_distinguishes_recorded_and_missing_targets() {
+        let pane = json!({"workspace_id":"main","tab_id":"@1","pane_id":"w1:p2"});
+        let cases = [
+            (
+                "tmux",
+                "%2",
+                "main|@1|%2".to_owned(),
+                Ok("||".into()),
+                "tmux -S srv display-message -p -t %2 #{session_name}|#{window_id}|#{pane_id}",
+            ),
+            (
+                "herdr",
+                "w1:p2",
+                herdr_envelope(json!({"pane":pane})),
+                Err(RunError::Failed {
+                    stderr: herdr_error_stderr("pane_not_found"),
+                }),
+                "herdr --session srv pane current --pane w1:p2",
+            ),
+        ];
+        for (backend, id, reply, missing, command) in cases {
+            let runner = FakeRunner::with_binary(backend);
+            let mux = multiplexer_for_server(backend, "srv", runner.clone()).unwrap();
+            runner.respond(Ok(reply));
+            runner.respond(missing);
+            let expected = MultiplexerContext {
+                session: "main".into(),
+                window_id: "@1".into(),
+                pane_id: id.into(),
+            };
+            assert_eq!(mux.pane_context(id).unwrap(), Some(expected), "{backend}");
+            assert_eq!(mux.pane_context(id).unwrap(), None, "{backend}");
+            assert_eq!(
+                runner.run_argvs(),
+                [words(command), words(command)],
+                "{backend}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_commands_use_the_shorter_of_timeout_and_remaining_time() {
+        let runner = FakeRunner::without_binaries();
+        runner.succeed(2);
+        let limit = Duration::from_secs(20);
+        let deadline = Deadline::until(Instant::now() + limit);
+        let bounded = DeadlineRunner::wrap(runner.clone(), deadline);
+        let short = Duration::from_millis(500);
+        bounded.run_for(&[], Duration::from_secs(30)).unwrap();
+        bounded.run_for(&[], short).unwrap();
+        let recorded = runner.timeouts.borrow();
+        assert!(recorded[0] >= deadline.remaining().unwrap() && recorded[0] <= limit);
+        assert_eq!(recorded[1], short);
     }
 
     #[test]
     fn expired_deadlines_start_no_native_command_or_optional_layout_restore() {
         let runner = test_support::FakeRunner::without_binaries();
-        let mux = HerdrMultiplexer::for_server(runner.clone(), HERDR_SESSION)
+        let mux = HerdrMultiplexer::for_server(runner.clone(), "srv")
             .bounded(crate::time::Deadline::until(std::time::Instant::now()));
         assert!(mux.close_pane("w1:p2").is_err());
         assert!(mux.restore_after_close("w1:t1").is_err());
-        assert!(runner.events().is_empty());
+        assert!(runner.run_argvs().is_empty());
     }
 
-    fn usage(tokens: &[String], expected: &str) {
-        let failure = match PressKeys::parse(tokens) {
-            Ok(_) => panic!("the key vector is outside the common grammar"),
-            Err(failure) => failure,
-        };
-        assert!(matches!(&failure, CafleetError::Usage(message) if message == expected));
-        assert_eq!(failure.exit_code(), 2);
-    }
     #[test]
-    fn press_keys_validate_the_complete_common_grammar_and_byte_count_bounds() {
-        let keys = parse(&[
-            "A",
-            "a",
-            "+",
-            "-",
-            ";",
-            "!",
-            "~",
-            "sPaCe",
-            "ESCAPE",
-            "enter",
-            "Tab",
-            "Backspace",
-            "up",
-            "down",
-            "left",
-            "right",
-            "f1",
-            "F12",
-            "cTrL+A",
-            "CTRL+Z",
-            "sHiFt+tAb",
-        ]);
+    fn detection_requires_one_nonempty_backend_variable() {
+        let vars = env(&[("TMUX", "s"), ("HERDR_ENV", "1")]);
+        assert!(MuxBackend::detect(&vars).is_err());
+        assert!(MuxBackend::detect(&env(&[("TMUX", "")])).is_err());
         assert_eq!(
-            keys.canonical(),
-            argv(&[
-                "A",
-                "a",
-                "+",
-                "-",
-                ";",
-                "!",
-                "~",
-                "Space",
-                "Escape",
-                "Enter",
-                "Tab",
-                "Backspace",
-                "Up",
-                "Down",
-                "Left",
-                "Right",
-                "F1",
-                "F12",
-                "Ctrl+a",
-                "Ctrl+z",
-                "Shift+Tab",
-            ])
+            MuxBackend::detect(&env(&[("HERDR_ENV", "1")])).unwrap(),
+            MuxBackend::Herdr
         );
+    }
+
+    #[test]
+    fn default_tmux_discovery_clears_the_inherited_socket() {
+        let runner = FakeRunner::with_binary("tmux");
+        runner.respond(Ok("/socket\n".into()));
+        let server = caller_server(MuxBackend::Tmux, |_| None, runner.as_ref()).unwrap();
+        assert_eq!(server, "/socket");
         assert_eq!(
-            PressKeys::parse(&vec!["a".into(); 64])
-                .unwrap()
-                .canonical()
-                .len(),
-            64
+            runner.run_argvs(),
+            [words("env -u TMUX tmux display-message -p #{socket_path}")]
         );
-        usage(&[], "press requires between 1 and 64 keys");
-        usage(
-            &vec!["a".into(); 65],
-            "press requires between 1 and 64 keys",
-        );
-        let long = "é".repeat(17);
-        usage(
-            &["Enter".into(), long],
-            "press key at position 2 exceeds 32 UTF-8 bytes",
-        );
-        for invalid in ["F0", "F13", "Ctrl+1", " ", "é"] {
-            usage(
-                &["a".into(), invalid.into()],
-                &format!(
-                    "invalid press key at position 2: {}",
-                    serde_json::to_string(invalid).unwrap()
-                ),
-            );
-        }
+    }
+
+    #[test]
+    fn herdr_prefers_a_named_session_then_a_matching_socket_then_default() {
+        let runner = FakeRunner::with_binary("herdr");
+        let resolve = |vars: HashMap<String, String>| {
+            caller_server(
+                MuxBackend::Herdr,
+                |key| vars.get(key).cloned(),
+                runner.as_ref(),
+            )
+            .unwrap()
+        };
+        let mut vars = env(&[("HERDR_SESSION", "work"), ("HERDR_SOCKET_PATH", "/s")]);
+        assert_eq!(resolve(vars.clone()), "work");
+        vars.remove("HERDR_SESSION");
+        runner.respond(Ok(
+            json!({"sessions":[{"name":"other","socket_path":"/s"}]}).to_string(),
+        ));
+        assert_eq!(resolve(vars), "other");
+        assert_eq!(resolve(HashMap::new()), "default");
+        assert_eq!(runner.run_argvs(), [words("herdr session list --json")]);
     }
 }

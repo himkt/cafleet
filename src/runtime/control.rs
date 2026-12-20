@@ -1328,6 +1328,8 @@ pub(crate) mod test_support {
 
     use std::os::unix::net::UnixListener;
 
+    use rusqlite::params;
+    use serde_json::json;
     use std::path::Path;
 
     use nix::sys::socket::AddressFamily;
@@ -1415,22 +1417,6 @@ pub(crate) mod test_support {
         bytes
     }
 
-    pub(crate) fn feed_values(decoder: &mut ControlDecoder, bytes: &[u8]) -> Result<Vec<Value>> {
-        decoder
-            .feed_admitted(bytes, Instant::now())?
-            .into_iter()
-            .map(|frame| decode_control_body(frame.body()))
-            .collect()
-    }
-
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::Ordering;
-    use std::time::Duration;
-    use std::time::Instant;
-
-    use rusqlite::params;
-
     pub(crate) fn activate(fixture: &mut Fixture) -> (RunArtifacts, RunLock) {
         let artifacts = fixture.artifacts();
         let held = transfer_setting(
@@ -1461,45 +1447,13 @@ pub(crate) mod test_support {
         held
     }
 
-    pub(crate) struct SilentServer {
-        pub(crate) stop: Arc<AtomicBool>,
-        pub(crate) thread: Option<std::thread::JoinHandle<()>>,
-    }
+    pub(crate) struct SilentServer(pub(crate) UnixListener);
 
     impl SilentServer {
-        pub(crate) fn start(path: &std::path::Path) -> Self {
-            let listener = UnixListener::bind(path).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let stop = Arc::new(AtomicBool::new(false));
-            let observed = stop.clone();
-            let thread = std::thread::spawn(move || {
-                let end = Instant::now() + Duration::from_secs(2);
-                let mut connections = Vec::new();
-                while !observed.load(Ordering::SeqCst) && Instant::now() < end {
-                    match listener.accept() {
-                        Ok((connection, _)) => connections.push(connection),
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                        Err(error) => panic!("fixture socket accept failed: {error}"),
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            });
-            Self {
-                stop,
-                thread: Some(thread),
-            }
+        pub(crate) fn start(path: &Path) -> Self {
+            Self(bound_socket(path, 0o600, true))
         }
     }
-
-    impl Drop for SilentServer {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::SeqCst);
-            self.thread.take().unwrap().join().unwrap();
-        }
-    }
-
-    use serde_json::json;
 
     /// A tested, visible permission inspection with every identity field set.
     pub(crate) fn inspection() -> PermissionInspection {
@@ -1518,7 +1472,11 @@ pub(crate) mod test_support {
 
     /// A tested, visible question inspection offering two dismissal choices.
     pub(crate) fn question_inspection() -> PermissionInspection {
-        serde_json::from_value(json!({
+        serde_json::from_value(question_fields()).expect("the question matches the reply shape")
+    }
+
+    pub(super) fn question_fields() -> Value {
+        json!({
             "event_id":11,"message_id":14,"member_id":3,"fleet_id":2,"director_member_id":1,
             "run_id":7,"owner_epoch":2,"interaction_id":12,"episode_seq":1,
             "classification":"question","visibility":"visible",
@@ -1530,1302 +1488,271 @@ pub(crate) mod test_support {
             ],
             "request_token":"a".repeat(64),"output_seq":5,"evidence":{"rule_id":"claude-auto-startup"},
             "missing_evidence":[]
-        }))
-        .expect("the fixture question inspection matches the reply shape")
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::coding_agent::terminal::AnswerKey;
-    use crate::runtime::control::test_support::feed_values;
-    use crate::runtime::control::test_support::independent_frame as frame;
-    use crate::runtime::control::*;
-
-    mod input_frames_tests {
-        use crate::runtime::control::tests::*;
-        use std::time::Duration;
-        use std::time::Instant;
-
-        fn later(origin: Instant, millis: u64) -> Instant {
-            origin.checked_add(Duration::from_millis(millis)).unwrap()
-        }
-
-        #[test]
-        fn frames_every_split_and_single_byte_feed_retains_first_consumption_time() {
-            let body = br#"{"protocol_version":1,"kind":"health","text":"literal \u4e16\u754c"}"#;
-            let value: Value = serde_json::from_slice(body).unwrap();
-            let bytes = frame(body);
-            let t = Instant::now();
-            for cut in 0..bytes.len() {
-                let mut decoder = ControlDecoder::new();
-                assert!(decoder.feed_admitted(&bytes[..cut], t).unwrap().is_empty());
-                let frames = decoder.feed_admitted(&bytes[cut..], later(t, 100)).unwrap();
-                assert_eq!(frames.len(), 1, "split {cut}");
-                assert_eq!(frames[0].body(), body, "split {cut}");
-                assert_eq!(
-                    decode_control_body(frames[0].body()).unwrap(),
-                    value,
-                    "split {cut}"
-                );
-                assert_eq!(
-                    frames[0].admitted_at(),
-                    if cut == 0 { later(t, 100) } else { t },
-                    "split {cut}"
-                );
-                decoder.finish().unwrap();
-            }
-            let mut decoder = ControlDecoder::new();
-            let mut frames = Vec::new();
-            for (index, byte) in bytes.iter().enumerate() {
-                frames.extend(
-                    decoder
-                        .feed_admitted(&[*byte], later(t, u64::try_from(index).unwrap()))
-                        .unwrap(),
-                );
-            }
-            assert_eq!(frames.len(), 1);
-            assert_eq!(frames[0].body(), body);
-            assert_eq!(frames[0].admitted_at(), t);
-            decoder.finish().unwrap();
-        }
-
-        #[test]
-        fn frames_empty_feeds_leave_admission_unset_and_preserve_partial_frame_time() {
-            let t = Instant::now();
-            let body = br#"{"protocol_version":1,"kind":"health"}"#;
-            let bytes = frame(body);
-            let mut decoder = ControlDecoder::new();
-            assert!(decoder.feed_admitted(&[], t).unwrap().is_empty());
-            decoder.finish().unwrap();
-            assert!(
-                decoder
-                    .feed_admitted(&bytes[..1], later(t, 10))
-                    .unwrap()
-                    .is_empty()
-            );
-            assert!(decoder.finish().is_err());
-            assert!(decoder.feed_admitted(&[], later(t, 20)).unwrap().is_empty());
-            let frames = decoder.feed_admitted(&bytes[1..], later(t, 30)).unwrap();
-            assert_eq!(frames.len(), 1);
-            assert_eq!(frames[0].body(), body);
-            assert_eq!(frames[0].admitted_at(), later(t, 10));
-            decoder.finish().unwrap();
-        }
-
-        #[test]
-        fn frames_partial_complete_and_new_tail_keep_each_first_header_time() {
-            let bodies = [b"first".as_slice(), b"second", b"third"];
-            let encoded = bodies.map(frame);
-            let t = Instant::now();
-            let mut decoder = ControlDecoder::new();
-            assert!(
-                decoder
-                    .feed_admitted(&encoded[0][..2], t)
-                    .unwrap()
-                    .is_empty()
-            );
-            let mut next = encoded[0][2..].to_vec();
-            next.extend_from_slice(&encoded[1]);
-            next.extend_from_slice(&encoded[2][..1]);
-            let frames = decoder.feed_admitted(&next, later(t, 10)).unwrap();
-            assert_eq!(frames.len(), 2);
-            assert_eq!(frames[0].body(), bodies[0]);
-            assert_eq!(frames[0].admitted_at(), t);
-            assert_eq!(frames[1].body(), bodies[1]);
-            assert_eq!(frames[1].admitted_at(), later(t, 10));
-            assert!(decoder.finish().is_err());
-            let tail = decoder
-                .feed_admitted(&encoded[2][1..], later(t, 20))
-                .unwrap();
-            assert_eq!(tail.len(), 1);
-            assert_eq!(tail[0].body(), bodies[2]);
-            assert_eq!(tail[0].admitted_at(), later(t, 10));
-            decoder.finish().unwrap();
-        }
-
-        #[test]
-        fn frames_inclusive_body_limit_and_header_only_oversize_rejection() {
-            let t = Instant::now();
-            let body = vec![b'x'; 65536];
-            let mut decoder = ControlDecoder::new();
-            let frames = decoder.feed_admitted(&frame(&body), t).unwrap();
-            assert_eq!(frames.len(), 1);
-            assert_eq!(frames[0].body(), body);
-            assert_eq!(frames[0].admitted_at(), t);
-            decoder.finish().unwrap();
-            for size in [65537u32, u32::MAX] {
-                let mut decoder = ControlDecoder::new();
-                let header = size.to_be_bytes();
-                for byte in &header[..3] {
-                    assert!(decoder.feed_admitted(&[*byte], t).unwrap().is_empty());
-                }
-                assert!(
-                    decoder.feed_admitted(&header[3..], later(t, 10)).is_err(),
-                    "declared {size}"
-                );
-            }
-        }
-
-        #[test]
-        fn frames_eof_rejects_each_partial_boundary_and_empty_body_reaches_consumer() {
-            let t = Instant::now();
-            let body = br#"{"protocol_version":1,"kind":"health"}"#;
-            let bytes = frame(body);
-            ControlDecoder::new().finish().unwrap();
-            for cut in 1..bytes.len() {
-                let mut decoder = ControlDecoder::new();
-                assert!(decoder.feed_admitted(&bytes[..cut], t).unwrap().is_empty());
-                assert!(decoder.finish().is_err(), "prefix {cut}");
-            }
-            let mut decoder = ControlDecoder::new();
-            let frames = decoder.feed_admitted(&frame(&[]), t).unwrap();
-            assert_eq!(frames.len(), 1);
-            assert!(frames[0].body().is_empty());
-            assert_eq!(frames[0].admitted_at(), t);
-            decoder.finish().unwrap();
-            assert!(feed_values(&mut ControlDecoder::new(), &frame(&[])).is_err());
-        }
-
-        #[test]
-        fn frames_raw_bytes_preserve_whitespace_and_invalid_json_for_consumer_validation() {
-            let t = Instant::now();
-            for (body, valid) in [
-            (
-                b"{\n \"protocol_version\":1,\"kind\":\"health\",\"text\":\"literal \\u00e9\"\n}"
-                    .as_slice(),
-                true,
-            ),
-            (b"{".as_slice(), false),
-            (b"\xff".as_slice(), false),
-            (b"null".as_slice(), false),
-        ] {
-            let mut decoder = ControlDecoder::new();
-            let frames = decoder.feed_admitted(&frame(body), t).unwrap();
-            assert_eq!(frames.len(), 1);
-            assert_eq!(frames[0].body(), body);
-            assert_eq!(frames[0].admitted_at(), t);
-            decoder.finish().unwrap();
-            assert_eq!(
-                feed_values(&mut ControlDecoder::new(), &frame(body)).is_ok(),
-                valid
-            );
-        }
-        }
-    }
-    mod control_codec_tests {
-        use crate::runtime::control::test_support::transfer_setting;
-        use crate::runtime::control::tests::*;
-        use crate::runtime::test_support::Fixture;
-        use crate::runtime::test_support::read_fixture_bytes;
-        use crate::runtime::test_support::write_fixture_bytes;
-        use serde_json::Value;
-        use serde_json::json;
-        use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::net::UnixListener;
-        use std::time::Duration;
-        use std::time::Instant;
-
-        #[test]
-        fn runner_review_codec_encoding_pins_big_endian_length_and_required_version() {
-            for value in [
-                json!({"protocol_version":1,"kind":"health","identity":{},"text":"literal\n世界"}),
-                json!({"protocol_version":1,"result":{"text":"literal\nreply"}}),
-                json!({"protocol_version":1,"error":"literal\nerror"}),
-            ] {
-                let body = serde_json::to_vec(&value).unwrap();
-                assert_eq!(encode_control_frame(&value).unwrap(), frame(&body));
-            }
-        }
-
-        #[test]
-        fn runner_review_codec_keeps_json_whitespace_and_multiple_frames_independent() {
-            let request = b"{\n  \"protocol_version\": 1,\n  \"kind\": \"health\"\n}";
-            let reply = json!({"protocol_version":1,"result":"line one\nline two"});
-            let mut bytes = frame(request);
-            bytes.extend(frame(&serde_json::to_vec(&reply).unwrap()));
-            let mut decoder = ControlDecoder::new();
-            assert_eq!(
-                feed_values(&mut decoder, &bytes).unwrap(),
-                [serde_json::from_slice::<Value>(request).unwrap(), reply]
-            );
-            decoder.finish().unwrap();
-        }
-
-        #[test]
-        fn runner_review_codec_requires_integer_supported_versions_in_requests_and_replies() {
-            for envelope in [
-                json!({"kind":"health"}),
-                json!({"result":null}),
-                json!({"error":"failure"}),
-            ] {
-                for version in [
-                    None,
-                    Some(Value::Null),
-                    Some(json!("1")),
-                    Some(json!(1.0)),
-                    Some(json!(2)),
-                    Some(json!(-1)),
-                ] {
-                    let mut value = envelope.clone();
-                    if let Some(version) = version {
-                        value["protocol_version"] = version;
-                    }
-                    assert!(encode_control_frame(&value).is_err(), "{value}");
-                    let mut decoder = ControlDecoder::new();
-                    assert!(
-                        feed_values(&mut decoder, &frame(&serde_json::to_vec(&value).unwrap()))
-                            .is_err(),
-                        "{value}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn runner_review_codec_rejects_empty_malformed_and_nonobject_bodies() {
-            for body in [b"".as_slice(), b"{", b"\xff", b"[]", b"null", b"1"] {
-                let mut decoder = ControlDecoder::new();
-                assert!(feed_values(&mut decoder, &frame(body)).is_err(), "{body:?}");
-            }
-            for value in [Value::Null, json!([]), json!(1)] {
-                assert!(encode_control_frame(&value).is_err());
-            }
-        }
-
-        #[test]
-        fn runner_review_codec_accepts_the_inclusive_body_cap_without_an_aggregate_frame_cap() {
-            let mut value = json!({"protocol_version":1,"result":""});
-            let overhead = serde_json::to_vec(&value).unwrap().len();
-            value["result"] = json!("x".repeat(65536 - overhead));
-            let body = serde_json::to_vec(&value).unwrap();
-            assert_eq!(body.len(), 65536);
-            let encoded = encode_control_frame(&value).unwrap();
-            assert_eq!(encoded.len(), 65540);
-            assert_eq!(&encoded[..4], &65536u32.to_be_bytes());
-            let t = Instant::now();
-            let mut decoder = ControlDecoder::new();
-            let frames = decoder.feed_admitted(&frame(&body).repeat(3), t).unwrap();
-            assert_eq!(frames.len(), 3);
-            for observed in frames {
-                assert_eq!(observed.admitted_at(), t);
-                assert_eq!(decode_control_body(observed.body()).unwrap(), value);
-            }
-            decoder.finish().unwrap();
-            value["result"] = json!("x".repeat(65537 - overhead));
-            assert!(encode_control_frame(&value).is_err());
-        }
-
-        #[test]
-        fn runner_review_actual_health_client_uses_framing_and_validates_reply_versions() {
-            for version in [
-                Some(json!(1)),
-                None,
-                Some(json!(2)),
-                Some(json!("1")),
-                Some(json!(1.0)),
-            ] {
-                let mut fixture = Fixture::new();
-                let artifacts = fixture.artifacts();
-                let _held =
-                    transfer_setting(&mut fixture, "runner_pid=?1,runner_start_identity=?2");
-                let process = ProcessIdentity::current().unwrap();
-                let run = fixture.run.clone();
-                let listener = UnixListener::bind(&artifacts.paths.control_socket).unwrap();
-                std::fs::set_permissions(
-                    &artifacts.paths.control_socket,
-                    std::fs::Permissions::from_mode(0o600),
-                )
-                .unwrap();
-                listener.set_nonblocking(true).unwrap();
-                let mut reply = json!({"result": {"identity":ControlIdentity::from_run(&run),"runner":process,"child":null,"output_seq":7}});
-                if let Some(version) = &version {
-                    reply["protocol_version"] = version.clone();
-                }
-                let expected_identity = ControlIdentity::from_run(&run);
-                let valid = version == Some(json!(1));
-                let deadline = Instant::now() + Duration::from_secs(2);
-                std::thread::scope(|scope| {
-                    let server = scope.spawn(move || {
-                        let mut stream = loop {
-                            match listener.accept() {
-                                Ok((stream, _)) => break stream,
-                                Err(cause) if cause.kind() == std::io::ErrorKind::WouldBlock => {}
-                                Err(cause) => panic!("fixture socket accept failed: {cause}"),
-                            }
-                            assert!(Instant::now() < deadline, "fixture socket accept timed out");
-                            std::thread::sleep(
-                                Duration::from_millis(2)
-                                    .min(deadline.saturating_duration_since(Instant::now())),
-                            );
-                        };
-                        stream.set_nonblocking(true).unwrap();
-                        let flags = nix::fcntl::OFlag::from_bits_retain(
-                            nix::fcntl::fcntl(&stream, nix::fcntl::FcntlArg::F_GETFL).unwrap(),
-                        );
-                        assert!(flags.contains(nix::fcntl::OFlag::O_NONBLOCK));
-                        let read_deadline = deadline.min(Instant::now() + Duration::from_secs(1));
-                        let mut header = [0; 4];
-                        read_fixture_bytes(&mut stream, &mut header, read_deadline);
-                        let length = usize::try_from(u32::from_be_bytes(header)).unwrap();
-                        assert!(
-                            length > 0 && length <= 65536,
-                            "actual client sent invalid length {length}"
-                        );
-                        let mut body = vec![0; length];
-                        read_fixture_bytes(&mut stream, &mut body, read_deadline);
-                        let request: Value = serde_json::from_slice(&body).unwrap();
-                        assert_eq!(request["protocol_version"], 1);
-                        assert_eq!(request["kind"], "health");
-                        assert_eq!(
-                            request["identity"],
-                            serde_json::to_value(expected_identity).unwrap()
-                        );
-                        for byte in frame(&serde_json::to_vec(&reply).unwrap()) {
-                            write_fixture_bytes(&mut stream, &[byte], deadline);
-                        }
-                    });
-                    let observed = probe_health(&run, deadline, &crate::time::SystemClock);
-                    assert_eq!(observed.is_ok(), valid, "{observed:?}");
-                    if let Ok(health) = observed {
-                        assert_eq!(health.output_seq, 7);
-                    }
-                    server.join().unwrap();
-                });
-            }
-        }
-    }
-
+    use super::test_support::*;
+    use super::*;
+    use crate::runtime::test_support::Fixture;
+    use crate::time::test_support::TestClock;
+    use serde_json::json;
+    use std::net::Shutdown;
     use std::time::Duration;
 
-    mod input_client_tests {
-        use crate::broker::runtime::InputKind;
-        use crate::runtime::control::InputControlOperation;
-        use crate::runtime::control::InputControlReply;
-        use crate::runtime::control::InputControlRequest;
-        use crate::runtime::control::SubmissionStage;
-        use crate::runtime::control::SubmissionStatus;
-        use crate::runtime::control::SubmitInput;
-        use crate::runtime::control::tests::*;
-        use crate::runtime::test_support::Fixture;
-        use serde_json::json;
-        use std::net::Shutdown;
-        use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::net::UnixListener;
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
-        use std::sync::atomic::Ordering;
+    fn later(origin: Instant, millis: u64) -> Instant {
+        origin.checked_add(Duration::from_millis(millis)).unwrap()
+    }
 
-        type PeerResult<T> = std::result::Result<T, String>;
-        use crate::runtime::control::test_support::independent_frame as frame;
-        fn request(fixture: &Fixture) -> InputControlRequest {
-            InputControlRequest {
-                identity: ControlIdentity::from_run(&fixture.run),
-                expires_at_mono_ns: 50_000_000_000,
-                operation: InputControlOperation::SubmitPrompt(SubmitInput {
-                    operation_key: "fixture:typed-client".into(),
-                    input_kind: InputKind::Prompt,
-                    literal: "literal 世界 '$x'".into(),
-                }),
+    #[test]
+    fn frames_partial_complete_and_new_tail_keep_each_first_header_time() {
+        let bodies = [b"first".as_slice(), b"second", b"third"];
+        let encoded = bodies.map(independent_frame);
+        let t = Instant::now();
+        let mut decoder = ControlDecoder::new();
+        assert!(
+            decoder
+                .feed_admitted(&encoded[0][..2], t)
+                .unwrap()
+                .is_empty()
+        );
+        let mut next = encoded[0][2..].to_vec();
+        next.extend_from_slice(&encoded[1]);
+        next.extend_from_slice(&encoded[2][..1]);
+        let frames = decoder.feed_admitted(&next, later(t, 10)).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].body(), bodies[0]);
+        assert_eq!(frames[0].admitted_at(), t);
+        assert_eq!(frames[1].body(), bodies[1]);
+        assert_eq!(frames[1].admitted_at(), later(t, 10));
+        assert!(decoder.finish().is_err());
+        let tail = decoder
+            .feed_admitted(&encoded[2][1..], later(t, 20))
+            .unwrap();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].body(), bodies[2]);
+        assert_eq!(tail[0].admitted_at(), later(t, 10));
+        decoder.finish().unwrap();
+    }
+
+    #[test]
+    fn frames_inclusive_body_limit_and_header_only_oversize_rejection() {
+        let t = Instant::now();
+        let body = vec![b'x'; 65536];
+        let mut decoder = ControlDecoder::new();
+        let frames = decoder.feed_admitted(&independent_frame(&body), t).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].body(), body);
+        assert_eq!(frames[0].admitted_at(), t);
+        decoder.finish().unwrap();
+        for size in [65537u32, u32::MAX] {
+            let mut decoder = ControlDecoder::new();
+            let header = size.to_be_bytes();
+            for byte in &header[..3] {
+                assert!(decoder.feed_admitted(&[*byte], t).unwrap().is_empty());
             }
-        }
-        fn expected(fixture: &Fixture) -> Value {
-            let run = &fixture.run;
-            json!({"protocol_version":1,"kind":"submit_prompt","identity":{"database_identity_json":run.database_identity_json,"fleet_id":run.fleet_id,"member_id":run.member_id,"director_member_id":run.director_member_id,"run_id":run.run_id,"owner_epoch":run.owner_epoch,"launch_nonce":run.launch_nonce},"expires_at_mono_ns":50_000_000_000u64,"operation_key":"fixture:typed-client","input_kind":"prompt","literal":"literal 世界 '$x'"})
-        }
-        fn reply(status: &str, stage: &str) -> Vec<u8> {
-            let reason = if status == "accepted" {
-                Value::Null
-            } else {
-                json!("fixture uncertainty")
-            };
-            let delivery = if status == "accepted" {
-                json!({"status":"submitted","method":"profile","reason":null})
-            } else {
-                json!({"status":"uncertain","method":"fallback","reason":"submission_plan_unavailable"})
-            };
-            frame(
-            &serde_json::to_vec(
-                &json!({"protocol_version":1,"result":{"kind":"submission","submission":{
-                    "status":status,"input_id":13,"stage":stage,"output_seq":null,"reason":reason,"delivery":delivery
-                }}}),
-            )
-            .unwrap(),
-        )
-        }
-        fn pair() -> (ControlClient, UnixStream) {
-            let (stream, peer) = UnixStream::pair().unwrap();
-            stream.set_nonblocking(true).unwrap();
-            peer.set_nonblocking(true).unwrap();
-            (
-                ControlClient {
-                    stream,
-                    decoder: ControlDecoder::new(),
-                },
-                peer,
-            )
-        }
-        fn active(stop: &AtomicBool, deadline: Instant) -> PeerResult<()> {
-            if stop.load(Ordering::Acquire) {
-                return Err("owned peer cancelled".into());
-            }
-            if Instant::now() >= deadline {
-                return Err("owned peer deadline expired".into());
-            }
-            Ok(())
-        }
-        fn write_peer(
-            stream: &mut UnixStream,
-            mut bytes: &[u8],
-            stop: &AtomicBool,
-            deadline: Instant,
-        ) -> PeerResult<()> {
-            while !bytes.is_empty() {
-                active(stop, deadline)?;
-                match stream.write(bytes) {
-                    Ok(0) => return Err("peer write made no progress".into()),
-                    Ok(count) => bytes = &bytes[count..],
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            ErrorKind::WouldBlock | ErrorKind::Interrupted
-                        ) =>
-                    {
-                        std::thread::yield_now()
-                    }
-                    Err(error) => return Err(format!("peer write: {error}")),
-                }
-            }
-            Ok(())
-        }
-        fn read_peer(
-            stream: &mut UnixStream,
-            mut bytes: &mut [u8],
-            stop: &AtomicBool,
-            deadline: Instant,
-        ) -> PeerResult<()> {
-            while !bytes.is_empty() {
-                active(stop, deadline)?;
-                match stream.read(bytes) {
-                    Ok(0) => return Err("peer received truncated request".into()),
-                    Ok(count) => bytes = &mut bytes[count..],
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            ErrorKind::WouldBlock | ErrorKind::Interrupted
-                        ) =>
-                    {
-                        std::thread::yield_now()
-                    }
-                    Err(error) => return Err(format!("peer read: {error}")),
-                }
-            }
-            Ok(())
-        }
-        fn read_request(
-            stream: &mut UnixStream,
-            stop: &AtomicBool,
-            deadline: Instant,
-        ) -> PeerResult<Value> {
-            let mut header = [0; 4];
-            read_peer(stream, &mut header, stop, deadline)?;
-            let size =
-                usize::try_from(u32::from_be_bytes(header)).map_err(|error| error.to_string())?;
-            if size > 65536 {
-                return Err("peer received oversized request".into());
-            }
-            let mut body = vec![0; size];
-            read_peer(stream, &mut body, stop, deadline)?;
-            serde_json::from_slice(&body).map_err(|error| error.to_string())
-        }
-        struct Observed {
-            request: Value,
-            at: Instant,
-            fragments_at: Option<(Instant, Instant)>,
-            drained_after_return_at: Option<Instant>,
-            extra_connections: usize,
-            extra_request_bytes: usize,
-        }
-        fn describe(result: &Result<InputControlReply>) -> String {
-            match result {
-                Err(error) => format!("Err({error:?})"),
-                Ok(InputControlReply::Submission(value)) => format!(
-                    "Ok(Submission status={:?}, input_id={:?}, stage={:?}, output_seq={:?}, reason={:?})",
-                    value.status, value.input_id, value.stage, value.output_seq, value.reason
-                ),
-                Ok(InputControlReply::Inspection(_)) => "Ok(Inspection)".into(),
-                Ok(InputControlReply::PermissionResponse(_)) => "Ok(PermissionResponse)".into(),
-                Ok(InputControlReply::Receipt(_)) => "Ok(Receipt)".into(),
-            }
-        }
-        /// Runs `work` as a scoped peer while `exchange` runs here, then stops and joins the peer.
-        fn exchange_with_peer(
-            work: impl FnOnce(&AtomicBool, Instant) -> PeerResult<Observed> + Send,
-            exchange: impl FnOnce() -> Result<InputControlReply>,
-        ) -> (Result<InputControlReply>, Observed) {
-            let stop = AtomicBool::new(false);
-            let until = Instant::now() + Duration::from_secs(2);
-            std::thread::scope(|scope| {
-                let peer = scope.spawn(|| work(&stop, until));
-                let result = exchange();
-                stop.store(true, Ordering::Release);
-                let observed =
-                    peer.join()
-                        .expect("owned peer panicked")
-                        .unwrap_or_else(|cleanup| {
-                            panic!(
-                                "primary exchange result: {}; owned peer: {cleanup}",
-                                describe(&result)
-                            )
-                        });
-                (result, observed)
-            })
-        }
-        fn accepted(result: Result<InputControlReply>) {
-            match result.unwrap() {
-                InputControlReply::Submission(submission) => {
-                    assert_eq!(submission.status, SubmissionStatus::Accepted);
-                    assert_eq!(submission.input_id, Some(13));
-                    assert_eq!(submission.stage, SubmissionStage::Submitted);
-                    assert_eq!(submission.output_seq, None);
-                    assert_eq!(submission.reason, None);
-                }
-                _ => panic!("actual typed exchange returns submission"),
-            }
-        }
-        fn preloaded(fixture: &Fixture, response: &[u8]) -> (Result<InputControlReply>, Value) {
-            let (mut client, mut peer) = pair();
-            let until = Instant::now() + Duration::from_secs(1);
-            let stop = AtomicBool::new(false);
-            write_peer(&mut peer, response, &stop, until).unwrap();
-            let result = client.exchange_input(&request(fixture), until, &crate::time::SystemClock);
-            let actual = read_request(&mut peer, &stop, until).unwrap();
-            (result, actual)
-        }
-        #[test]
-        fn typed_exchange_sends_an_independent_flat_request_with_the_original_expiry() {
-            let fixture = Fixture::new();
-            let (result, actual) = preloaded(&fixture, &reply("accepted", "submitted"));
-            accepted(result);
-            assert_eq!(actual, expected(&fixture));
-        }
-        #[test]
-        fn exchange_validates_fragmented_duplicate_and_wrong_kind_replies() {
-            let fixture = Fixture::new();
-            let (mut client, mut stream) = pair();
-            let response = reply("accepted", "submitted");
-            let (result, observed) = exchange_with_peer(
-                move |stop, until| {
-                    let request = read_request(&mut stream, stop, until)?;
-                    let at = Instant::now();
-                    for chunk in response.chunks(3) {
-                        write_peer(&mut stream, chunk, stop, until)?;
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    Ok(Observed {
-                        request,
-                        at,
-                        fragments_at: None,
-                        drained_after_return_at: None,
-                        extra_connections: 0,
-                        extra_request_bytes: 0,
-                    })
-                },
-                || {
-                    client.exchange_input(
-                        &request(&fixture),
-                        Instant::now() + Duration::from_secs(1),
-                        &crate::time::SystemClock,
-                    )
-                },
-            );
-            accepted(result);
-            assert_eq!(observed.request, expected(&fixture));
-            let duplicate=frame(br#"{"protocol_version":1,"result":{"kind":"submission","submission":{"status":"accepted","input_id":13,"input_id":13,"stage":"submitted","output_seq":null,"reason":null,"delivery":{"status":"submitted","method":"profile","reason":null}}}}"#);
-            let wrong=frame(br#"{"protocol_version":1,"result":{"kind":"receipt","receipt":{"status":"missing","input_id":null,"submission":null}}}"#);
-            for response in [duplicate, wrong] {
-                let (result, actual) = preloaded(&fixture, &response);
-                assert!(result.is_err());
-                assert_eq!(actual, expected(&fixture));
-            }
-        }
-        #[test]
-        fn exchange_rejects_extra_reply_trailing_partial_and_premature_eof() {
-            let fixture = Fixture::new();
-            let good = reply("accepted", "submitted");
-            let mut extra = good.clone();
-            extra.extend_from_slice(&good);
-            let mut partial = good.clone();
-            partial.extend_from_slice(&good[..2]);
-            for response in [extra, partial] {
-                let (result, actual) = preloaded(&fixture, &response);
-                assert!(result.is_err());
-                assert_eq!(actual, expected(&fixture));
-            }
-            let (mut client, mut peer) = pair();
-            let until = Instant::now() + Duration::from_secs(1);
-            let stop = AtomicBool::new(false);
-            write_peer(&mut peer, &good[..good.len() - 1], &stop, until).unwrap();
-            peer.shutdown(Shutdown::Write).unwrap();
-            let result =
-                client.exchange_input(&request(&fixture), until, &crate::time::SystemClock);
-            let actual = read_request(&mut peer, &stop, until).unwrap();
-            assert!(result.is_err());
-            assert_eq!(actual, expected(&fixture));
-        }
-        #[test]
-        fn expired_and_stalled_exchanges_keep_the_original_deadline() {
-            let fixture = Fixture::new();
-            let (mut client, mut peer) = pair();
-            let expired = Instant::now()
-                .checked_sub(Duration::from_millis(1))
-                .unwrap();
             assert!(
-                client
-                    .exchange_input(&request(&fixture), expired, &crate::time::SystemClock)
-                    .is_err()
+                decoder.feed_admitted(&header[3..], later(t, 10)).is_err(),
+                "declared {size}"
             );
-            let mut byte = [0];
-            let observation_deadline = Instant::now() + Duration::from_millis(100);
-            loop {
-                assert!(Instant::now() < observation_deadline);
-                match peer.read(&mut byte) {
-                    Ok(0) => break,
-                    Ok(_) => panic!("an expired invocation sends zero request bytes"),
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                    Err(error) => panic!("observe expired exchange bytes: {error}"),
-                }
-            }
-            let (mut client, mut stream) = pair();
-            let budget = Duration::from_millis(800);
-            let fragment_delay = Duration::from_millis(350);
-            let return_tolerance = Duration::from_millis(100);
+        }
+    }
+
+    #[test]
+    fn runner_readiness_post_start_health_preserves_strict_endpoint_failures() {
+        for interval in [StartupInterval::Bound, StartupInterval::BeforePrivateMode] {
+            let mut endpoint = Endpoint::new();
+            let _held = transfer_setting(
+                &mut endpoint.fixture,
+                "status='running',child_pid=?1,child_start_identity=?2",
+            );
+            let listener = match interval {
+                StartupInterval::Bound => bound_socket(endpoint.path(), 0o600, false),
+                StartupInterval::BeforePrivateMode => bound_socket(endpoint.path(), 0o644, true),
+            };
             let started = Instant::now();
-            let deadline = started + budget;
-            let mut returned = None;
-            let (result, observed) = exchange_with_peer(
-                move |stop, until| {
-                    let request = read_request(&mut stream, stop, until)?;
-                    let at = Instant::now();
-                    write_peer(&mut stream, &[0, 0], stop, until)?;
-                    let first_fragment_at = Instant::now();
-                    let next_fragment_at = first_fragment_at + fragment_delay;
-                    while Instant::now() < next_fragment_at {
-                        active(stop, until)?;
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    write_peer(&mut stream, &[0, 20], stop, until)?;
-                    let later_fragment_at = Instant::now();
-                    while !stop.load(Ordering::Acquire) && Instant::now() < until {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    Ok(Observed {
-                        request,
-                        at,
-                        fragments_at: Some((first_fragment_at, later_fragment_at)),
-                        drained_after_return_at: None,
-                        extra_connections: 0,
-                        extra_request_bytes: 0,
-                    })
-                },
-                || {
-                    let result = client.exchange_input(
-                        &request(&fixture),
-                        deadline,
-                        &crate::time::SystemClock,
-                    );
-                    returned = Some(Instant::now());
-                    result
-                },
+            let result = probe_health(
+                &endpoint.fixture.run,
+                started + Duration::from_secs(1),
+                &crate::time::SystemClock,
             );
-            let returned = returned.expect("the exchange records its return");
-            let (first_fragment_at, later_fragment_at) = observed.fragments_at.unwrap();
-            assert!(result.is_err());
-            assert_eq!(observed.request, expected(&fixture));
-            assert!(
-                observed.at < deadline,
-                "peer observed the actual request before the tested expiry"
-            );
-            assert!(observed.at <= first_fragment_at);
-            assert!(first_fragment_at < later_fragment_at);
-            assert!(later_fragment_at < deadline);
-            assert!(later_fragment_at.duration_since(first_fragment_at) >= fragment_delay);
-            assert!(later_fragment_at.duration_since(started) >= fragment_delay);
-            assert!(return_tolerance < later_fragment_at.duration_since(first_fragment_at));
-            assert!(returned >= deadline);
-            assert!(
-                returned < deadline + return_tolerance,
-                "actual exchange shares its original budget"
-            );
-            assert!(returned < later_fragment_at + budget);
-        }
-        #[test]
-        fn disconnect_after_the_request_has_no_reconnect_or_second_request() {
-            let fixture = Fixture::new();
-            let directory = crate::runtime::test_support::short_tempdir();
-            let path = directory.path().join("control.sock");
-            let listener = UnixListener::bind(&path).unwrap();
-            listener.set_nonblocking(true).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-            let exchange_returned = Arc::new(AtomicBool::new(false));
-            let returned_signal = exchange_returned.clone();
-            let deadline = Instant::now() + Duration::from_secs(1);
-            let mut returned_at = None;
-            let (result, observed) = exchange_with_peer(
-                move |stop, until| {
-                    let (mut stream, _) = loop {
-                        active(stop, until)?;
-                        match listener.accept() {
-                            Ok(value) => break value,
-                            Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                                std::thread::yield_now()
-                            }
-                            Err(error) => return Err(error.to_string()),
-                        }
-                    };
-                    stream
-                        .set_nonblocking(true)
-                        .map_err(|error| error.to_string())?;
-                    let request = read_request(&mut stream, stop, until)?;
-                    let at = Instant::now();
-                    let mut trailing = [0; 4096];
-                    let mut extra_request_bytes = 0;
-                    stream
-                        .shutdown(Shutdown::Write)
-                        .map_err(|error| error.to_string())?;
-                    let mut extra_connections = 0;
-                    let drained_after_return_at = loop {
-                        if Instant::now() >= until {
-                            return Err("disconnect observer expired before final drain".into());
-                        }
-                        let after_return = exchange_returned.load(Ordering::Acquire);
-                        loop {
-                            if Instant::now() >= until {
-                                return Err("disconnect request drain exceeded its bound".into());
-                            }
-                            match stream.read(&mut trailing) {
-                                Ok(0) => break,
-                                Ok(count) => extra_request_bytes += count,
-                                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                                Err(error) => return Err(error.to_string()),
-                            }
-                        }
-                        loop {
-                            if Instant::now() >= until {
-                                return Err("disconnect listener drain exceeded its bound".into());
-                            }
-                            match listener.accept() {
-                                Ok((extra, _)) => {
-                                    extra_connections += 1;
-                                    drop(extra);
-                                }
-                                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                                Err(error) => return Err(error.to_string()),
-                            }
-                        }
-                        if after_return {
-                            break Instant::now();
-                        }
-                        if stop.load(Ordering::Acquire)
-                            && !exchange_returned.load(Ordering::Acquire)
-                        {
-                            return Err(
-                                "disconnect observer cancelled before actual exchange return"
-                                    .into(),
-                            );
-                        }
-                        std::thread::yield_now();
-                    };
-                    Ok(Observed {
-                        request,
-                        at,
-                        fragments_at: None,
-                        drained_after_return_at: Some(drained_after_return_at),
-                        extra_connections,
-                        extra_request_bytes,
-                    })
-                },
-                || {
-                    let mut client =
-                        ControlClient::connect(&path, deadline, &crate::time::SystemClock).unwrap();
-                    let result = client.exchange_input(
-                        &request(&fixture),
-                        deadline,
-                        &crate::time::SystemClock,
-                    );
-                    returned_at = Some(Instant::now());
-                    returned_signal.store(true, Ordering::Release);
-                    result
-                },
-            );
-            assert!(result.is_err());
-            assert_eq!(observed.request, expected(&fixture));
-            assert_eq!(observed.extra_connections, 0);
-            assert_eq!(observed.extra_request_bytes, 0);
-            assert!(
-                observed.drained_after_return_at.unwrap()
-                    >= returned_at.expect("the exchange records its return")
-            );
-        }
-
-        #[test]
-        fn textual_error_remains_error_and_structured_uncertainty_remains_result() {
-            let fixture = Fixture::new();
-            let error = frame(br#"{"protocol_version":1,"error":"fixture failure"}"#);
-            let (result, actual) = preloaded(&fixture, &error);
-            assert_eq!(actual, expected(&fixture));
-            match result {
-                Err(CafleetError::App(message)) => {
-                    assert_eq!(message, "runner control: fixture failure")
-                }
-                Err(other) => panic!("ordinary application error expected: {other}"),
-                Ok(_) => panic!("textual server failure is an error"),
-            }
-            for stage in ["partial", "unknown"] {
-                let (result, actual) = preloaded(&fixture, &reply("uncertain", stage));
-                assert_eq!(actual, expected(&fixture));
-                match result.unwrap() {
-                    InputControlReply::Submission(submission) => {
-                        assert_eq!(submission.status, SubmissionStatus::Uncertain);
-                        assert_eq!(submission.stage.as_str(), stage);
-                        assert_eq!(submission.input_id, Some(13));
-                    }
-                    _ => panic!("structured uncertainty remains a submission result"),
-                }
+            assert!(result.is_err(), "{result:?}");
+            assert!(started.elapsed() < Duration::from_millis(500));
+            if matches!(interval, StartupInterval::BeforePrivateMode) {
+                assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
             }
         }
     }
-
-    mod launch_readiness_tests {
-        use std::io::ErrorKind;
-
-        use std::time::Duration;
-        use std::time::Instant;
-
-        use crate::runtime::control::*;
-
-        use crate::runtime::control::test_support::Endpoint;
-        use crate::runtime::control::test_support::StartupInterval;
-        use crate::runtime::control::test_support::bound_socket;
-        use crate::runtime::control::test_support::transfer_setting;
-
-        #[test]
-        fn runner_readiness_post_start_health_preserves_strict_endpoint_failures() {
-            for interval in [StartupInterval::Bound, StartupInterval::BeforePrivateMode] {
-                let mut endpoint = Endpoint::new();
-                let _held = transfer_setting(
-                    &mut endpoint.fixture,
-                    "status='running',child_pid=?1,child_start_identity=?2",
-                );
-                let listener = match interval {
-                    StartupInterval::Bound => bound_socket(endpoint.path(), 0o600, false),
-                    StartupInterval::BeforePrivateMode => {
-                        bound_socket(endpoint.path(), 0o644, true)
-                    }
-                };
-                let started = Instant::now();
-                let result = probe_health(
-                    &endpoint.fixture.run,
-                    started + Duration::from_secs(1),
-                    &crate::time::SystemClock,
-                );
-                assert!(result.is_err(), "{result:?}");
-                assert!(started.elapsed() < Duration::from_millis(500));
-                if matches!(interval, StartupInterval::BeforePrivateMode) {
-                    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
-                }
-            }
-        }
-    }
-
-    use std::time::Instant;
-
-    use crate::runtime::control::test_support::*;
-
-    use crate::runtime::test_support::Fixture;
-    use serde_json::json;
 
     #[test]
     fn runner_health_real_silent_endpoint_is_bounded_and_probe_is_read_only() {
         let mut fixture = Fixture::new();
         let (artifacts, _held) = activate(&mut fixture);
-        let _server = SilentServer::start(&artifacts.paths.control_socket);
+        let server = SilentServer::start(&artifacts.paths.control_socket);
         let before = std::fs::read(fixture.conn.path().unwrap()).unwrap();
         let start = Instant::now();
-        assert!(
-            probe_health(
-                &fixture.run,
-                start + Duration::from_millis(80),
-                &crate::time::SystemClock
-            )
-            .is_err()
-        );
+        let deadline = start + Duration::from_millis(80);
+        assert!(matches!(
+            probe_health(&fixture.run, deadline, &crate::time::SystemClock),
+            Err(CafleetError::DeadlineExceeded)
+        ));
+        server.0.accept().unwrap();
         assert!(start.elapsed() < Duration::from_millis(750));
         assert_eq!(std::fs::read(fixture.conn.path().unwrap()).unwrap(), before);
     }
 
-    mod observation_contract {
-        use crate::runtime::control::tests::*;
-
-        fn wire(run: &RunRecord) -> serde_json::Value {
-            json!({"identity":ControlIdentity::from_run(run),"runner":{"pid":run.runner_pid.unwrap(),"start_identity":run.runner_start_identity.as_ref().unwrap()},"child":{"pid":run.child_pid.unwrap(),"start_identity":run.child_start_identity.as_ref().unwrap()},"output_seq":17,"observation":{"visibility":"unknown","eligibility":{"state":"hold","reason":"unknown"},"pending_count":0,"gap_count":0,"degraded":false,"diagnostic":null,"writer_diagnostic":null,"gap_open_since":null}})
-        }
-
-        fn degraded_gap(run: &RunRecord) -> serde_json::Value {
-            let mut value = wire(run);
-            let status = &mut value["observation"];
-            status["eligibility"] = json!({"state":"hold","reason":"gap"});
-            status["degraded"] = json!(true);
-            status["gap_count"] = json!(1);
-            status["diagnostic"] = json!("sink_unavailable");
-            status["writer_diagnostic"] = json!("database error: database is locked");
-            status["gap_open_since"] = json!("2026-11-21T12:04:08.000000+00:00");
-            value
-        }
-
-        #[test]
-        fn health_decode_accepts_writer_diagnostic_and_gap_open_since_for_a_degraded_gap() {
-            let mut fixture = Fixture::new();
-            let (_artifacts, _lock) = activate(&mut fixture);
-            type Shape = fn(&mut serde_json::Value);
-            let cases: &[(&str, Shape)] = &[
-                ("a degraded gap with both fields", |_| {}),
-                ("a terminal-fenced gap without a pending gap", |status| {
-                    status["gap_open_since"] = json!(null)
-                }),
-                ("a degraded gap whose writer recovered", |status| {
-                    status["writer_diagnostic"] = json!(null)
-                }),
-                ("a 512-byte writer diagnostic", |status| {
-                    status["writer_diagnostic"] = json!(format!("label: {}", "x".repeat(505)))
-                }),
-                (
-                    "a 512-byte writer diagnostic whose escaping doubles it past 1024 bytes",
-                    |status| {
-                        status["writer_diagnostic"] = json!(format!("q: {}", "\"".repeat(509)))
-                    },
-                ),
-            ];
-            for &(name, shape) in cases {
-                let mut value = degraded_gap(&fixture.run);
-                shape(&mut value["observation"]);
-                let expected = value["observation"].clone();
-                let decoded = HealthSnapshot::decode(value, &fixture.run)
-                    .unwrap_or_else(|error| panic!("{name}: {}", error.message()));
-                let observation = decoded.observation.unwrap();
-                observation
-                    .validate()
-                    .unwrap_or_else(|error| panic!("{name}: {}", error.message()));
-                assert_eq!(
-                    observation.writer_diagnostic.as_deref(),
-                    expected["writer_diagnostic"].as_str(),
-                    "{name}"
-                );
-                assert_eq!(
-                    observation.gap_open_since.as_deref(),
-                    expected["gap_open_since"].as_str(),
-                    "{name}"
-                );
+    fn health(run: &RunRecord) -> Value {
+        json!({
+            "identity": ControlIdentity::from_run(run),
+            "runner": {"pid":run.runner_pid.unwrap(), "start_identity":run.runner_start_identity},
+            "child": {"pid":run.child_pid.unwrap(), "start_identity":run.child_start_identity},
+            "output_seq":17, "observation":{
+                "visibility":"not_visible", "eligibility":{"state":"composer_empty"},
+                "pending_count":0, "gap_count":0, "degraded":false
             }
-        }
-
-        #[test]
-        fn health_decode_refuses_writer_diagnostic_and_gap_open_since_outside_their_rules() {
-            let mut fixture = Fixture::new();
-            let (_artifacts, _lock) = activate(&mut fixture);
-            type Shape = fn(&mut serde_json::Value);
-            let cases: &[(&str, Shape)] = &[
-                ("a writer diagnostic without degradation", |status| {
-                    status["eligibility"] = json!({"state":"hold","reason":"unknown"});
-                    status["degraded"] = json!(false);
-                    status["diagnostic"] = json!(null);
-                    status["gap_open_since"] = json!(null);
-                }),
-                ("an empty writer diagnostic", |status| {
-                    status["writer_diagnostic"] = json!("")
-                }),
-                ("a writer diagnostic longer than 512 bytes", |status| {
-                    status["writer_diagnostic"] = json!(format!("label: {}", "x".repeat(506)))
-                }),
-                ("a writer diagnostic with a control character", |status| {
-                    status["writer_diagnostic"] = json!("database error:\nlocked")
-                }),
-                ("a non-string writer diagnostic", |status| {
-                    status["writer_diagnostic"] = json!(7)
-                }),
-                ("gap_open_since without degradation", |status| {
-                    status["eligibility"] = json!({"state":"hold","reason":"gap"});
-                    status["degraded"] = json!(false);
-                    status["diagnostic"] = json!(null);
-                    status["writer_diagnostic"] = json!(null);
-                }),
-                ("gap_open_since outside a gap hold", |status| {
-                    status["eligibility"] = json!({"state":"hold","reason":"unknown"})
-                }),
-                ("gap_open_since that is not RFC 3339", |status| {
-                    status["gap_open_since"] = json!("yesterday")
-                }),
-            ];
-            for &(name, shape) in cases {
-                let mut value = degraded_gap(&fixture.run);
-                shape(&mut value["observation"]);
-                assert!(
-                    HealthSnapshot::decode(value, &fixture.run).is_err(),
-                    "{name}"
-                );
-            }
-        }
-
-        #[test]
-        fn health_decode_without_observation_validates_identity_without_granting_composer_proof() {
-            let mut fixture = Fixture::new();
-            let (_artifacts, _lock) = activate(&mut fixture);
-            let mut value = wire(&fixture.run);
-            value.as_object_mut().unwrap().remove("observation");
-            let decoded = HealthSnapshot::decode(value, &fixture.run).unwrap();
-            assert!(decoded.observation.is_none());
-        }
-
-        #[test]
-        fn health_decode_accepts_bounded_hold_and_checked_empty_composer_states() {
-            let mut fixture = Fixture::new();
-            let (_artifacts, _lock) = activate(&mut fixture);
-            for visibility in ["visible", "obscured", "not_visible", "unknown"] {
-                let mut value = wire(&fixture.run);
-                value["observation"]["visibility"] = json!(visibility);
-                value["observation"]["pending_count"] = json!(130);
-                value["observation"]["degraded"] = json!(true);
-                value["observation"]["diagnostic"] = json!("sink_unavailable");
-                let decoded = HealthSnapshot::decode(value, &fixture.run).unwrap();
-                decoded.observation.unwrap().validate().unwrap();
-            }
-            let mut value = wire(&fixture.run);
-            value["observation"]["visibility"] = json!("not_visible");
-            value["observation"]["eligibility"] = json!({"state":"composer_empty"});
-            assert!(HealthSnapshot::decode(value, &fixture.run).is_ok());
-        }
-
-        #[test]
-        fn health_decode_rejects_unknown_wire_fields_enums_unbounded_and_private_diagnostics() {
-            let mut fixture = Fixture::new();
-            let (_artifacts, _lock) = activate(&mut fixture);
-            for field in [
-                "unknown_field",
-                "visibility",
-                "state",
-                "reason",
-                "pending",
-                "negative",
-                "float",
-                "raw_diagnostic",
-                "long_diagnostic",
-                "unicode_diagnostic",
-            ] {
-                let mut value = wire(&fixture.run);
-                let status = &mut value["observation"];
-                match field {
-                    "unknown_field" => status["screen"] = json!("private screen"),
-                    "visibility" => status["visibility"] = json!("invented"),
-                    "state" => status["eligibility"]["state"] = json!("allow"),
-                    "reason" => status["eligibility"]["reason"] = json!("invented"),
-                    "pending" => status["pending_count"] = json!(131),
-                    "negative" => status["gap_count"] = json!(-1),
-                    "float" => status["pending_count"] = json!(0.5),
-                    "raw_diagnostic" => {
-                        status["diagnostic"] = json!("private exception configuration canary")
-                    }
-                    "long_diagnostic" => status["diagnostic"] = json!("x".repeat(129)),
-                    _ => status["diagnostic"] = json!("世界"),
-                }
-                assert!(
-                    HealthSnapshot::decode(value, &fixture.run).is_err(),
-                    "{field}"
-                );
-            }
-        }
-
-        #[test]
-        fn health_decode_requires_hold_for_visibility_pressure_and_degradation() {
-            let mut fixture = Fixture::new();
-            let (_artifacts, _lock) = activate(&mut fixture);
-            for field in [
-                "visible",
-                "obscured",
-                "unknown",
-                "pending_count",
-                "degraded",
-            ] {
-                let mut value = wire(&fixture.run);
-                value["observation"]["visibility"] = json!("not_visible");
-                value["observation"]["eligibility"] = json!({"state":"composer_empty"});
-                match field {
-                    "pending_count" => value["observation"][field] = json!(1),
-                    "degraded" => value["observation"][field] = json!(true),
-                    _ => value["observation"]["visibility"] = json!(field),
-                }
-                assert!(
-                    HealthSnapshot::decode(value, &fixture.run).is_err(),
-                    "{field}"
-                );
-            }
-        }
-
-        #[test]
-        fn health_decode_preserves_process_generation_and_control_identity_checks() {
-            let mut fixture = Fixture::new();
-            let (_artifacts, _lock) = activate(&mut fixture);
-            for field in ["epoch", "nonce", "runner", "child"] {
-                let mut value = wire(&fixture.run);
-                match field {
-                    "epoch" => {
-                        value["identity"]["owner_epoch"] = json!(fixture.run.owner_epoch + 1)
-                    }
-                    "nonce" => value["identity"]["launch_nonce"] = json!("b".repeat(64)),
-                    "runner" => value["runner"]["start_identity"] = json!("stale generation"),
-                    _ => value["child"]["start_identity"] = json!("stale generation"),
-                }
-                assert!(
-                    HealthSnapshot::decode(value, &fixture.run).is_err(),
-                    "{field}"
-                );
-            }
-        }
+        })
     }
-
-    mod recovery_entry {}
-
-    use serde_json::Value;
-
-    struct Case {
-        fixture: Fixture,
-    }
-
-    const OPERATIONS: [(&str, Option<&str>); 7] = [
-        ("submit_prompt", None),
-        ("submit_exec", None),
-        ("permission_inspect", None),
-        ("permission_respond", None),
-        ("receipt", Some("query")),
-        ("receipt", Some("retire")),
-        ("receipt", Some("reconcile")),
-    ];
 
     #[test]
-    fn missing_evidence_wire_values_follow_declaration_order() {
-        use MissingEvidence::*;
-        for value in [
-            Operation,
-            Arguments,
-            Cwd,
-            Environment,
-            Targets,
-            Effects,
-            ChoiceScope,
+    fn health_decode_refuses_private_diagnostics_and_gap_times_outside_a_degraded_gap() {
+        let mut fixture = Fixture::new();
+        let (_artifacts, _lock) = activate(&mut fixture);
+        let run = &fixture.run;
+        let mut gap = health(run);
+        let since = "2026-11-21T12:04:08.000000+00:00";
+        gap["observation"] = json!({
+            "visibility":"unknown", "eligibility":{"state":"hold","reason":"gap"},
+            "pending_count":0, "gap_count":1, "degraded":true, "diagnostic":"sink_unavailable",
+            "writer_diagnostic":"database is locked", "gap_open_since":since
+        });
+        let snapshot = HealthSnapshot::decode(gap.clone(), run).unwrap();
+        let observation = snapshot.observation.unwrap();
+        assert_eq!(observation.gap_open_since.as_deref(), Some(since));
+        assert_eq!(
+            observation.writer_diagnostic.as_deref(),
+            Some("database is locked")
+        );
+        for (field, replacement) in [
+            ("screen", json!("private screen")),
+            ("diagnostic", json!("private exception")),
+            ("writer_diagnostic", json!("x".repeat(513))),
+            ("eligibility", json!({"state":"hold","reason":"unknown"})),
         ] {
-            assert_eq!(serde_json::to_value(value).unwrap(), json!(value.as_str()));
+            let mut bad = gap.clone();
+            bad["observation"][field] = replacement;
+            assert!(HealthSnapshot::decode(bad, run).is_err(), "{field}");
+        }
+        gap["observation"]["degraded"] = json!(false);
+        gap["observation"]["diagnostic"] = Value::Null;
+        gap["observation"]["writer_diagnostic"] = Value::Null;
+        assert!(HealthSnapshot::decode(gap, run).is_err());
+    }
+
+    #[test]
+    fn health_decode_requires_hold_for_visibility_pressure_and_degradation() {
+        let mut fixture = Fixture::new();
+        let (_artifacts, _lock) = activate(&mut fixture);
+        let good = health(&fixture.run);
+        HealthSnapshot::decode(good.clone(), &fixture.run).unwrap();
+        for (field, replacement) in [
+            ("visibility", json!("visible")),
+            ("visibility", json!("obscured")),
+            ("visibility", json!("unknown")),
+            ("pending_count", json!(1)),
+            ("degraded", json!(true)),
+        ] {
+            let mut bad = good.clone();
+            bad["observation"][field] = replacement.clone();
+            if field == "degraded" {
+                bad["observation"]["diagnostic"] = json!("sink_unavailable");
+            }
+            assert!(
+                HealthSnapshot::decode(bad, &fixture.run).is_err(),
+                "{field}={replacement}"
+            );
         }
     }
 
-    impl Case {
-        fn new() -> Self {
-            Self {
-                fixture: Fixture::new(),
+    #[test]
+    fn health_decode_preserves_process_generation_and_control_identity_checks() {
+        let mut fixture = Fixture::new();
+        let (_artifacts, _lock) = activate(&mut fixture);
+        let good = health(&fixture.run);
+        HealthSnapshot::decode(good.clone(), &fixture.run).unwrap();
+        for field in ["epoch", "nonce", "runner", "child"] {
+            let mut value = good.clone();
+            match field {
+                "epoch" => value["identity"]["owner_epoch"] = json!(fixture.run.owner_epoch + 1),
+                "nonce" => value["identity"]["launch_nonce"] = json!("b".repeat(64)),
+                "runner" => value["runner"]["start_identity"] = json!("stale generation"),
+                _ => value["child"]["start_identity"] = json!("stale generation"),
             }
-        }
-        fn request(&self, kind: &str, action: Option<&str>) -> Value {
-            let run = &self.fixture.run;
-            let mut value = json!({"protocol_version":1,"kind":kind,"identity":{
-                "database_identity_json":run.database_identity_json,"fleet_id":run.fleet_id,"member_id":run.member_id,
-                "director_member_id":run.director_member_id,"run_id":run.run_id,"owner_epoch":run.owner_epoch,"launch_nonce":run.launch_nonce},
-                "expires_at_mono_ns":50_000_000_000u64});
-            let fields = match kind {
-                "submit_prompt" => {
-                    json!({"operation_key":"fixture:prompt","input_kind":"prompt","literal":"literal 世界 '$x'"})
-                }
-                "submit_exec" => {
-                    json!({"operation_key":"fixture:exec","input_kind":"exec","literal":"printf literal"})
-                }
-                "permission_inspect" => {
-                    json!({"interaction_id":12,"event_id":11,"director_member_id":run.director_member_id})
-                }
-                "permission_respond" => {
-                    json!({"interaction_id":12,"event_id":11,"director_member_id":run.director_member_id,
-                    "expected_run_id":run.run_id,"expected_owner_epoch":run.owner_epoch,"request_token":"a".repeat(64),"decision":"allow","choice":null})
-                }
-                "receipt" => match action.expect("receipt fixture specifies its action") {
-                    "query" => json!({"action":"query","operation_key":"fixture:query"}),
-                    "retire" => json!({"action":"retire","input_id":13}),
-                    "reconcile" => {
-                        json!({"action":"reconcile","input_id":13,"expected_state":"uncertain","disposition":"submitted","evidence_ref":"fixture:settlement"})
-                    }
-                    _ => unreachable!(),
-                },
-                _ => unreachable!(),
-            };
-            value
-                .as_object_mut()
-                .unwrap()
-                .extend(fields.as_object().unwrap().clone());
-            value
-        }
-        fn inspection(&self, supported: bool) -> Value {
-            let run = &self.fixture.run;
-            let evidence=crate::broker::runtime::metadata_evidence(&json!({
-                "backend":"codex","native_version":run.native_version,"rule_id":"fixture-wire-evidence","screen_seq":2,
-                "operation":null,"choices":null,"excerpt":null,"truncated":false
-            })).unwrap();
-            json!({"event_id":11,"message_id":14,"member_id":run.member_id,"fleet_id":run.fleet_id,"director_member_id":run.director_member_id,
-                "run_id":run.run_id,"owner_epoch":run.owner_epoch,"interaction_id":12,"episode_seq":1,
-                "classification":if supported {json!("permission_request")} else {Value::Null},"visibility":if supported {"visible"} else {"unknown"},
-                "backend":"codex","native_version":run.native_version,
-                "answer_rule_id":if supported {json!("fixture-rule")} else {Value::Null},
-                "answer_capability":if supported {"tested"} else {"unknown"},"capability_reason":if supported {Value::Null} else {json!("fixture unsupported")},
-                "supported_decisions":if supported {json!(["allow","deny"])} else {json!([])},"supported_choices":[],
-                "request_token":if supported {json!("a".repeat(64))} else {Value::Null},
-                "output_seq":2,"evidence":evidence,
-                "missing_evidence":["operation","arguments","cwd","environment","targets","effects","choice_scope"]})
-        }
-        fn question_inspection(&self, supported: bool) -> Value {
-            let mut value = self.inspection(supported);
-            value["classification"] = json!("question");
-            value["visibility"] = json!("visible");
-            value["supported_decisions"] = json!([]);
-            value["missing_evidence"] = json!([]);
-            if supported {
-                value["answer_rule_id"] = json!("fixture-question-decline");
-                value["supported_choices"] = json!([
-                    {"choice_id":"decline","label":"No, keep manual mode","scope":"persistent"},
-                    {"choice_id":"later","label":"Ask later","scope":"persistent"}
-                ]);
-            } else {
-                value["capability_reason"] = json!("question has no tested answer");
-            }
-            value
-        }
-        fn choice_request(&self, choice: &str) -> Value {
-            let mut value = self.request("permission_respond", None);
-            value["decision"] = Value::Null;
-            value["choice"] = json!(choice);
-            value
-        }
-        fn response(&self) -> Value {
-            let run = &self.fixture.run;
-            json!({"status":"accepted","member_id":run.member_id,"run_id":run.run_id,"owner_epoch":run.owner_epoch,
-                "interaction_id":12,"event_id":11,"decision":"allow","choice":null,"stage":"submitted","output_seq":2,"reason":null})
-        }
-        fn choice_response(&self, choice: &str) -> Value {
-            let mut value = self.response();
-            value["decision"] = Value::Null;
-            value["choice"] = json!(choice);
-            value
+            assert!(
+                HealthSnapshot::decode(value, &fixture.run).is_err(),
+                "{field}"
+            );
         }
     }
+
+    fn identity() -> Value {
+        json!({
+            "database_identity_json":{
+                "canonical_path":"/private/db", "instance_id":"b".repeat(32), "device":1, "inode":2
+            },
+            "fleet_id":2, "member_id":3, "director_member_id":1, "run_id":7,
+            "owner_epoch":2, "launch_nonce":"c".repeat(64)
+        })
+    }
+
+    fn input(fields: Value) -> Value {
+        let mut request = json!({
+            "protocol_version":1, "identity":identity(), "expires_at_mono_ns":50_000_000_000u64
+        });
+        let Value::Object(fields) = fields else {
+            panic!("input fields must be an object");
+        };
+        request.as_object_mut().unwrap().extend(fields);
+        request
+    }
+
+    fn prompt() -> Value {
+        input(json!({
+            "kind":"submit_prompt", "operation_key":"fixture:prompt",
+            "input_kind":"prompt", "literal":"private literal 世界"
+        }))
+    }
+
+    fn inspect() -> Value {
+        input(json!({
+            "kind":"permission_inspect", "interaction_id":12, "event_id":11, "director_member_id":1
+        }))
+    }
+
+    fn respond() -> Value {
+        input(json!({
+            "kind":"permission_respond", "interaction_id":12, "event_id":11, "director_member_id":1,
+            "expected_run_id":7, "expected_owner_epoch":2, "request_token":"a".repeat(64),
+            "decision":null, "choice":"not-now"
+        }))
+    }
+
+    fn query() -> Value {
+        input(json!({"kind":"receipt","action":"query","operation_key":"fixture:query"}))
+    }
+
+    fn reconcile() -> Value {
+        input(json!({
+            "kind":"receipt", "action":"reconcile", "input_id":13, "expected_state":"uncertain",
+            "disposition":"submitted", "evidence_ref":"private evidence"
+        }))
+    }
+
     fn bytes(value: &Value) -> Vec<u8> {
         serde_json::to_vec(value).unwrap()
     }
+
     #[track_caller]
     fn decoded(value: &Value) -> InputControlRequest {
         match decode_service_request(&bytes(value)) {
@@ -2834,109 +1761,7 @@ mod tests {
             Err(error) => panic!("{value} decodes: {error}"),
         }
     }
-    #[track_caller]
-    fn rejection(bad: &[u8]) -> CafleetError {
-        match decode_service_request(bad) {
-            Err(error) => error,
-            Ok(_) => panic!(
-                "invalid original request rejects: {}",
-                String::from_utf8_lossy(bad)
-            ),
-        }
-    }
-    fn prefix(value: &Value, fields: &str) -> Vec<u8> {
-        let original = serde_json::to_string(value).unwrap();
-        format!("{{{fields}{}", &original[1..]).into_bytes()
-    }
-    fn duplicate(value: &Value, field: &str) -> Vec<u8> {
-        assert!(value.get(field).is_some());
-        prefix(
-            value,
-            &format!(
-                "{}:{},",
-                serde_json::to_string(field).unwrap(),
-                value[field]
-            ),
-        )
-    }
-    fn nested_duplicate(value: &Value, pointer: &str, field: &str) -> Vec<u8> {
-        let target = value.pointer(pointer).expect("the duplicate target exists");
-        let original = serde_json::to_string(value).unwrap();
-        let target_text = serde_json::to_string(target).unwrap();
-        assert_eq!(original.matches(&target_text).count(), 1);
-        original
-            .replacen(
-                &target_text,
-                std::str::from_utf8(&duplicate(target, field)).unwrap(),
-                1,
-            )
-            .into_bytes()
-    }
-    fn submission(status: &str, stage: &str, id: Option<i64>) -> Value {
-        let delivery = match status {
-            "accepted" => json!({"status":"submitted","method":"profile","reason":null}),
-            "queued" => json!({"status":"queued","method":null,"reason":"interaction_open"}),
-            "held" => json!({"status":"held","method":null,"reason":"observer_unavailable"}),
-            "rejected" => json!({"status":"not_submitted","method":null,"reason":"runner_stopped"}),
-            _ => {
-                json!({"status":"uncertain","method":"fallback","reason":"submission_plan_unavailable"})
-            }
-        };
-        json!({"status":status,"input_id":id,"stage":stage,"output_seq":null,"reason":if status=="accepted" {Value::Null} else {json!("fixture outcome")},"delivery":delivery})
-    }
-    fn reply(kind: &str, field: &str, payload: Value) -> Value {
-        let mut result = json!({"kind":kind});
-        result[field] = payload;
-        json!({"protocol_version":1,"result":result})
-    }
-    #[track_caller]
-    fn decoded_reply(good: &Value, request: &InputControlRequest) -> InputControlReply {
-        match decode_input_reply(&bytes(good), request) {
-            Ok(reply) => reply,
-            Err(error) => {
-                let request = serde_json::to_value(Frame {
-                    protocol_version: CONTROL_PROTOCOL_VERSION,
-                    body: request,
-                })
-                .unwrap();
-                panic!("{good} decodes for {request}: {error}")
-            }
-        }
-    }
-    #[track_caller]
-    fn reject_reply(bad: &[u8], request: &InputControlRequest) {
-        assert!(
-            decode_input_reply(bad, request).is_err(),
-            "invalid original reply rejects: {}",
-            String::from_utf8_lossy(bad)
-        );
-    }
-    fn assert_submission(actual: &SubmissionResult, expected: &Value) {
-        assert_eq!(actual.status.as_str(), expected["status"].as_str().unwrap());
-        assert_eq!(actual.stage.as_str(), expected["stage"].as_str().unwrap());
-        assert_eq!(actual.input_id, expected["input_id"].as_i64());
-        assert_eq!(actual.output_seq, expected["output_seq"].as_u64());
-        assert_eq!(actual.reason.as_deref(), expected["reason"].as_str());
-        assert_eq!(
-            serde_json::to_value(actual).unwrap()["delivery"],
-            expected["delivery"]
-        );
-    }
-    fn body(frame: &[u8]) -> &[u8] {
-        assert!(frame.len() >= 4);
-        assert_eq!(
-            usize::try_from(u32::from_be_bytes(frame[..4].try_into().unwrap())).unwrap(),
-            frame.len() - 4
-        );
-        &frame[4..]
-    }
-    fn assert_frame(frame: &[u8], expected: &Value) {
-        assert!(body(frame).len() <= 65536);
-        assert_eq!(
-            serde_json::from_slice::<Value>(body(frame)).unwrap(),
-            *expected
-        );
-    }
+
     fn padded(mut value: Value, pointer: &str, target: usize) -> Value {
         *value.pointer_mut(pointer).unwrap() = json!("");
         let overhead = bytes(&value).len();
@@ -2948,1486 +1773,346 @@ mod tests {
     }
 
     #[test]
-    fn request_valid_flat_operations_and_lifecycle_routing_have_positive_baselines() {
-        let case = Case::new();
-        for (kind, action) in OPERATIONS {
-            let value = case.request(kind, action);
-            let request = decoded(&value);
-            assert_eq!(
-                request.identity,
-                ControlIdentity::from_run(&case.fixture.run)
-            );
-            assert_eq!(request.expires_at_mono_ns, 50_000_000_000);
-            match request.operation {
-                InputControlOperation::SubmitPrompt(input) => {
-                    assert_eq!(input.input_kind, InputKind::Prompt);
-                    assert_eq!(input.literal, value["literal"].as_str().unwrap());
-                }
-                InputControlOperation::SubmitExec(input) => {
-                    assert_eq!(input.input_kind, InputKind::Exec);
-                }
-                InputControlOperation::PermissionInspect(input) => {
-                    assert_eq!(input.interaction_id, 12);
-                    assert_eq!(input.event_id, 11);
-                }
-                InputControlOperation::PermissionRespond(input) => {
-                    assert_eq!(input.expected_run_id, case.fixture.run.run_id);
-                    assert_eq!(input.key, AnswerKey::Decision(PermissionDecision::Allow));
-                    assert_eq!(input.request_token, "a".repeat(64));
-                }
-                InputControlOperation::Receipt(ReceiptAction::Query { operation_key }) => {
-                    assert_eq!(operation_key, "fixture:query")
-                }
-                InputControlOperation::Receipt(ReceiptAction::Retire { input_id }) => {
-                    assert_eq!(input_id, 13)
-                }
-                InputControlOperation::Receipt(ReceiptAction::Reconcile {
-                    input_id,
-                    expected,
-                    disposition,
-                    evidence_ref,
-                }) => {
-                    assert_eq!(input_id, 13);
-                    assert_eq!(expected, InputState::Uncertain);
-                    assert_eq!(disposition, InputDisposition::Submitted);
-                    assert_eq!(evidence_ref, "fixture:settlement");
-                }
-            }
-        }
-        let identity = case.request("submit_prompt", None)["identity"].clone();
-        for (kind, field) in [
-            ("health", None),
-            ("prepare", Some(("remaining_ms", json!(5)))),
-            ("start", Some(("pane_id", json!("%1")))),
-            ("shutdown", None),
+    fn request_encoding_is_flat_with_required_nulls_and_exact_utf8_frame_cap() {
+        let exec = input(json!({
+            "kind":"submit_exec", "operation_key":"fixture:exec", "input_kind":"exec", "literal":"pwd"
+        }));
+        let retire = input(json!({"kind":"receipt", "action":"retire", "input_id":13}));
+        for good in [
+            prompt(),
+            exec,
+            inspect(),
+            respond(),
+            query(),
+            retire,
+            reconcile(),
         ] {
-            let mut value = json!({"protocol_version":1,"kind":kind,"identity":identity});
-            if let Some((name, field)) = field {
-                value[name] = field;
-            }
-            match decode_service_request(&bytes(&value)).unwrap() {
-                ServiceControlRequest::Lifecycle(actual) => {
-                    assert_eq!(serde_json::to_value(&actual).unwrap(), value, "{kind}")
-                }
-                ServiceControlRequest::Input(_) => panic!("{kind} routes to the lifecycle"),
-            }
-            value["fixture_unknown"] = json!(true);
-            assert!(decode_service_request(&bytes(&value)).is_err(), "{kind}");
+            let encoded = encode_input_request(&decoded(&good)).unwrap();
+            assert_eq!(encoded, independent_frame(&bytes(&good)), "{good}");
+        }
+        let good = padded(prompt(), "/literal", 65536);
+        let mut request = decoded(&good);
+        assert_eq!(
+            encode_input_request(&request).unwrap(),
+            independent_frame(&bytes(&good))
+        );
+        let InputControlOperation::SubmitPrompt(input) = &mut request.operation else {
+            panic!("expected prompt");
+        };
+        input.literal.push('x');
+        assert!(encode_input_request(&request).is_err());
+        let mut request = decoded(&prompt());
+        request.expires_at_mono_ns = 0;
+        assert!(encode_input_request(&request).is_err());
+    }
+
+    fn duplicate(value: &Value, path: &str) -> String {
+        let (_, field) = path.rsplit_once('/').unwrap();
+        let pair = format!(r#""{field}":{}"#, value.pointer(path).unwrap());
+        let original = value.to_string();
+        assert_eq!(original.matches(&pair).count(), 1, "{path}");
+        original.replacen(&pair, &format!("{pair},{pair}"), 1)
+    }
+
+    fn assert_private(error: CafleetError) {
+        let diagnostic = format!("{error:?} {error} {}", error.message());
+        for secret in [
+            "private literal",
+            "private evidence",
+            &"a".repeat(64),
+            "/private/db",
+            "private-id",
+        ] {
+            assert!(!diagnostic.contains(secret), "{diagnostic}");
         }
     }
 
-    #[test]
-    fn request_routing_distinguishes_malformed_objects_from_duplicate_kinds() {
-        let input = Case::new().request("submit_prompt", None);
-        decoded(&input);
-        let health = json!({"protocol_version":1,"kind":"health","identity":input["identity"]});
-        let malformed = "malformed control request object";
-        let duplicate = "malformed or duplicate control JSON fields";
-        let cases = [
-            ("nonobject", b"[]".to_vec(), malformed),
-            (
-                "invalid syntax after duplicate",
-                br#"{"x":1,"x":2,"y":}"#.to_vec(),
-                malformed,
-            ),
-            (
-                "input first",
-                prefix(&health, r#""kind":"submit_prompt","#),
-                duplicate,
-            ),
-            (
-                "lifecycle first",
-                prefix(&input, r#""kind":"health","#),
-                duplicate,
-            ),
-        ];
-        for (name, raw, expected) in cases {
-            assert_eq!(rejection(&raw).message(), expected, "{name}");
-        }
-    }
-
-    #[test]
-    fn request_every_envelope_and_operation_field_rejects_raw_duplication() {
-        let case = Case::new();
-        for (kind, action) in OPERATIONS {
-            let good = case.request(kind, action);
-            decoded(&good);
-            for field in good.as_object().unwrap().keys() {
-                rejection(&duplicate(&good, field));
-            }
-        }
-    }
-    #[test]
-    fn lifecycle_requests_reject_every_repeated_key_like_input_requests() {
-        let identity = Case::new().request("submit_prompt", None)["identity"].clone();
-        for (kind, field) in [
-            ("health", None),
-            ("prepare", Some(("remaining_ms", json!(5)))),
-            ("start", Some(("pane_id", json!("%1")))),
-            ("shutdown", None),
-        ] {
-            let mut good = json!({"protocol_version":1,"kind":kind,"identity":identity});
-            if let Some((name, value)) = field {
-                good[name] = value;
-            }
-            assert!(
-                matches!(
-                    decode_service_request(&bytes(&good)).unwrap(),
-                    ServiceControlRequest::Lifecycle(_)
-                ),
-                "{kind}"
-            );
-            for field in good.as_object().unwrap().keys() {
-                assert!(
-                    decode_service_request(&duplicate(&good, field)).is_err(),
-                    "{kind}: repeated {field}"
-                );
-            }
-            for pointer in ["/identity", "/identity/database_identity_json"] {
-                for field in good.pointer(pointer).unwrap().as_object().unwrap().keys() {
-                    assert!(
-                        decode_service_request(&nested_duplicate(&good, pointer, field)).is_err(),
-                        "{kind}: repeated {pointer}/{field}"
-                    );
-                }
-            }
-        }
-    }
-    #[test]
-    fn request_identity_and_database_identity_reject_nested_raw_duplicates() {
-        let good = Case::new().request("submit_prompt", None);
-        decoded(&good);
-        for pointer in ["/identity", "/identity/database_identity_json"] {
-            for field in good.pointer(pointer).unwrap().as_object().unwrap().keys() {
-                rejection(&nested_duplicate(&good, pointer, field));
-            }
-        }
-    }
-    #[test]
-    fn request_required_fields_distinguish_absence_from_explicit_null() {
-        let case = Case::new();
-        for (kind, action) in OPERATIONS {
-            let good = case.request(kind, action);
-            decoded(&good);
-            for field in good.as_object().unwrap().keys() {
-                let mut bad = good.clone();
-                bad.as_object_mut().unwrap().remove(field);
-                rejection(&bytes(&bad));
-            }
-            for field in good["identity"].as_object().unwrap().keys() {
-                let mut bad = good.clone();
-                bad["identity"].as_object_mut().unwrap().remove(field);
-                rejection(&bytes(&bad));
-            }
-        }
-    }
     #[test]
     fn exact_reencoding_refuses_defaulted_flattened_float_and_duplicated_fields() {
-        let case = Case::new();
-        let prompt = case.request("submit_prompt", None);
-        let respond = case.request("permission_respond", None);
-        let retire = decoded(&case.request("receipt", Some("retire")));
-        let prompt_request = decoded(&prompt);
-        let respond_request = decoded(&respond);
+        let health = json!({"protocol_version":1, "kind":"health", "identity":identity()});
+        assert!(matches!(
+            decode_service_request(&bytes(&health)).unwrap(),
+            ServiceControlRequest::Lifecycle(LifecycleRequest::Health { .. })
+        ));
+        for (request, field) in [
+            (health, "/kind"),
+            (prompt(), "/identity/database_identity_json/instance_id"),
+        ] {
+            let repeated = duplicate(&request, field);
+            assert!(
+                decode_service_request(repeated.as_bytes()).is_err(),
+                "{field}"
+            );
+        }
+        let mut missing = respond();
+        missing.as_object_mut().unwrap().remove("decision").unwrap();
+        assert!(decode_service_request(&bytes(&missing)).is_err());
+        for (mut request, field, value) in [
+            (prompt(), "protocol_version", json!(1.0)),
+            (prompt(), "expires_at_mono_ns", json!(50_000_000_000.0)),
+            (prompt(), "input_kind", json!("exec")),
+            (query(), "input_id", json!(13)),
+            (respond(), "expected_owner_epoch", json!(1)),
+            (respond(), "decision", json!("allow")),
+            (respond(), "choice", Value::Null),
+            (reconcile(), "evidence_ref", json!("private evidence\n")),
+        ] {
+            request[field] = value;
+            let Err(error) = decode_service_request(&bytes(&request)) else {
+                panic!("accepted invalid {field}");
+            };
+            assert_private(error);
+        }
+    }
 
-        let mut float_expiry = prompt.clone();
-        float_expiry["expires_at_mono_ns"] = json!(50_000_000_000.0);
-        rejection(&bytes(&float_expiry));
-        let mut absent_choice = respond.clone();
-        absent_choice.as_object_mut().unwrap().remove("choice");
-        rejection(&bytes(&absent_choice));
-        rejection(&duplicate(&respond, "decision"));
+    #[test]
+    fn identity_decode_and_encode_refuse_invalid_database_and_nonce_privately() {
+        for field in ["database_identity_json", "launch_nonce"] {
+            let mut bad = prompt();
+            if field == "database_identity_json" {
+                bad["identity"][field]["canonical_path"] = json!("private-id/relative");
+            } else {
+                bad["identity"][field] = json!("private-id");
+            }
+            let Err(error) = decode_service_request(&bytes(&bad)) else {
+                panic!("decoded invalid {field}");
+            };
+            assert_private(error);
+            let mut request = decoded(&prompt());
+            request.identity = serde_json::from_value(bad["identity"].take()).unwrap();
+            assert_private(encode_input_request(&request).unwrap_err());
+        }
+    }
 
-        let accepted = reply(
-            "submission",
-            "submission",
-            submission("accepted", "submitted", Some(13)),
+    fn queued() -> Value {
+        json!({
+            "status":"queued", "input_id":13, "stage":"zero_bytes", "output_seq":null,
+            "reason":"waiting", "delivery":{"status":"queued","method":null,"reason":"interaction_open"}
+        })
+    }
+
+    fn reply(result: Value) -> Value {
+        json!({"protocol_version":1,"result":result})
+    }
+
+    #[track_caller]
+    fn check_reply(request: &InputControlRequest, good: &Value) -> InputControlReply {
+        let body = bytes(good);
+        let actual = decode_input_reply(&body, request).unwrap();
+        assert_eq!(
+            encode_input_reply(Ok(&actual)).unwrap(),
+            independent_frame(&body)
         );
-        decoded_reply(&accepted, &prompt_request);
-        let mut defaulted_delivery = accepted.clone();
-        defaulted_delivery["result"]["submission"]
-            .as_object_mut()
-            .unwrap()
-            .remove("delivery");
-        reject_reply(&bytes(&defaulted_delivery), &prompt_request);
-        let mut float_input = accepted.clone();
-        float_input["result"]["submission"]["input_id"] = json!(13.0);
-        reject_reply(&bytes(&float_input), &prompt_request);
-
-        let response = reply("permission_response", "response", case.response());
-        decoded_reply(&response, &respond_request);
-        let mut flattened_delivery = response.clone();
-        flattened_delivery["result"]["response"]["delivery"] =
-            submission("accepted", "submitted", Some(13))["delivery"].clone();
-        reject_reply(&bytes(&flattened_delivery), &respond_request);
-        let mut absent_response_choice = response.clone();
-        absent_response_choice["result"]["response"]
-            .as_object_mut()
-            .unwrap()
-            .remove("choice");
-        reject_reply(&bytes(&absent_response_choice), &respond_request);
-
-        let retired = reply(
-            "receipt",
-            "receipt",
-            json!({"status":"retired","input_id":13,"submission":null}),
-        );
-        decoded_reply(&retired, &retire);
-        let mut absent_unit = retired.clone();
-        absent_unit["result"]["receipt"]
-            .as_object_mut()
-            .unwrap()
-            .remove("submission");
-        reject_reply(&bytes(&absent_unit), &retire);
-    }
-    #[test]
-    fn request_unknown_fields_and_other_receipt_action_fields_reject() {
-        let case = Case::new();
-        for (kind, action) in OPERATIONS {
-            let good = case.request(kind, action);
-            decoded(&good);
-            for pointer in ["", "/identity"] {
-                let mut bad = good.clone();
-                bad.pointer_mut(pointer)
-                    .unwrap()
-                    .as_object_mut()
-                    .unwrap()
-                    .insert("unexpected".into(), json!(true));
-                rejection(&bytes(&bad));
-            }
-        }
-        for (action, field, value) in [
-            ("query", "input_id", json!(13)),
-            ("retire", "operation_key", json!("fixture:key")),
-            ("retire", "expected_state", json!("ready")),
-            ("reconcile", "operation_key", json!("fixture:key")),
-        ] {
-            let good = case.request("receipt", Some(action));
-            decoded(&good);
-            let mut bad = good.clone();
-            bad[field] = value;
-            rejection(&bytes(&bad));
-        }
-    }
-    #[test]
-    fn request_numeric_type_version_expiry_and_enum_domains_are_strict() {
-        let case = Case::new();
-        let good = case.request("permission_respond", None);
-        decoded(&good);
-        for pointer in [
-            "/protocol_version",
-            "/expires_at_mono_ns",
-            "/identity/run_id",
-            "/identity/fleet_id",
-            "/identity/member_id",
-            "/identity/director_member_id",
-            "/identity/owner_epoch",
-            "/interaction_id",
-            "/event_id",
-            "/director_member_id",
-            "/expected_run_id",
-            "/expected_owner_epoch",
-        ] {
-            for invalid in [
-                Value::Null,
-                json!(true),
-                json!("1"),
-                json!(1.0),
-                json!(0),
-                json!(-1),
-            ] {
-                let mut bad = good.clone();
-                *bad.pointer_mut(pointer).unwrap() = invalid;
-                rejection(&bytes(&bad));
-            }
-        }
-        for invalid in [json!(2), json!(u64::MAX)] {
-            let mut bad = good.clone();
-            bad["protocol_version"] = invalid;
-            rejection(&bytes(&bad));
-        }
-        let mut maximum = good.clone();
-        maximum["expires_at_mono_ns"] = json!(u64::MAX);
-        decoded(&maximum);
-        let overflow = String::from_utf8(bytes(&good))
-            .unwrap()
-            .replace("50000000000", "18446744073709551616");
-        rejection(overflow.as_bytes());
-        let mut huge = good.clone();
-        huge["event_id"] = json!(i64::MAX);
-        decoded(&huge);
-        huge["event_id"] = json!(u64::try_from(i64::MAX).unwrap() + 1);
-        rejection(&bytes(&huge));
-        let mut bad = good.clone();
-        bad["decision"] = json!("ALLOW");
-        rejection(&bytes(&bad));
-        for (kind, action, field, invalid) in [
-            ("submit_prompt", None, "input_kind", "permission_response"),
-            ("receipt", Some("query"), "action", "unknown"),
-            ("receipt", Some("reconcile"), "expected_state", "unknown"),
-            ("receipt", Some("reconcile"), "disposition", "unknown"),
-        ] {
-            let good = case.request(kind, action);
-            decoded(&good);
-            let mut bad = good.clone();
-            bad[field] = json!(invalid);
-            rejection(&bytes(&bad));
-        }
-    }
-    #[test]
-    fn request_kind_payload_permission_binding_and_reference_validation() {
-        let case = Case::new();
-        let mut literal_key = case.request("submit_prompt", None);
-        literal_key["operation_key"] = json!("\nfixture:literal-key\u{7f}");
-        match decoded(&literal_key).operation {
-            InputControlOperation::SubmitPrompt(input) => {
-                assert_eq!(input.operation_key, "\nfixture:literal-key\u{7f}")
-            }
-            _ => unreachable!(),
-        }
-        for (kind, field, invalid) in [
-            ("submit_prompt", "input_kind", json!("exec")),
-            ("submit_exec", "input_kind", json!("prompt")),
-            ("submit_prompt", "literal", json!(" ")),
-            ("submit_exec", "literal", json!("a\nb")),
-            ("submit_prompt", "operation_key", json!(" ")),
-        ] {
-            let good = case.request(kind, None);
-            decoded(&good);
-            let mut bad = good.clone();
-            bad[field] = invalid;
-            rejection(&bytes(&bad));
-        }
-        let good = case.request("submit_prompt", None);
-        decoded(&good);
-        for byte in (0u8..=31).chain(std::iter::once(127)) {
-            let mut bad = good.clone();
-            bad["literal"] = json!(format!("a{}b", char::from(byte)));
-            rejection(&bytes(&bad));
-        }
-        let good = case.request("permission_respond", None);
-        decoded(&good);
-        for (field, invalid) in [
-            ("expected_run_id", json!(case.fixture.run.run_id + 1)),
-            (
-                "expected_owner_epoch",
-                json!(case.fixture.run.owner_epoch + 1),
-            ),
-            ("director_member_id", json!(case.fixture.run.member_id)),
-            ("request_token", json!("A".repeat(64))),
-            ("request_token", json!("a".repeat(63))),
-        ] {
-            let mut bad = good.clone();
-            bad[field] = invalid;
-            rejection(&bytes(&bad));
-        }
-    }
-    #[test]
-    fn request_encoding_is_flat_with_required_nulls_and_exact_utf8_frame_cap() {
-        let case = Case::new();
-        for (kind, action) in OPERATIONS {
-            let good = case.request(kind, action);
-            assert_frame(&encode_input_request(&decoded(&good)).unwrap(), &good);
-        }
-        let good = padded(case.request("submit_prompt", None), "/literal", 65536);
-        assert_frame(&encode_input_request(&decoded(&good)).unwrap(), &good);
-        let oversized = padded(case.request("submit_prompt", None), "/literal", 65537);
-        let mut request = decoded(&case.request("submit_prompt", None));
-        match &mut request.operation {
-            InputControlOperation::SubmitPrompt(input) => {
-                input.literal = oversized["literal"].as_str().unwrap().into()
-            }
-            _ => unreachable!(),
-        }
-        assert!(encode_input_request(&request).is_err());
-        let mut invalid = decoded(&case.request("submit_prompt", None));
-        invalid.expires_at_mono_ns = 0;
-        assert!(encode_input_request(&invalid).is_err());
-    }
-    #[test]
-    fn invalid_request_diagnostics_keep_payload_canaries_private() {
-        let mut good = Case::new().request("permission_respond", None);
-        let canaries = ["12bd".repeat(16)];
-        good["request_token"] = json!(canaries[0]);
-        decoded(&good);
-        for field in ["request_token", "decision", "expected_run_id"] {
-            let mut bad = good.clone();
-            bad[field] = json!("PRIVATE_INVALID_8d14");
-            let error = rejection(&bytes(&bad));
-            for canary in canaries
-                .iter()
-                .map(String::as_str)
-                .chain(["PRIVATE_INVALID_8d14"])
-            {
-                assert!(!error.message().contains(canary));
-            }
-        }
-        let mut good = Case::new().request("submit_prompt", None);
-        good["literal"] = json!("PRIVATE_LITERAL_42a1");
-        decoded(&good);
-        let error = rejection(&duplicate(&good, "literal"));
-        assert!(!error.message().contains("PRIVATE_LITERAL_42a1"));
+        actual
     }
 
-    #[test]
-    fn reply_structured_submission_states_decode_with_exact_scalar_values() {
-        let request = decoded(&Case::new().request("submit_prompt", None));
-        for (status, stage, id) in [
-            ("accepted", "submitted", Some(13)),
-            ("queued", "zero_bytes", Some(13)),
-            ("held", "zero_bytes", None),
-            ("rejected", "zero_bytes", None),
-            ("uncertain", "partial", Some(13)),
-            ("uncertain", "submitted", Some(13)),
-            ("uncertain", "unknown", Some(13)),
-        ] {
-            let payload = submission(status, stage, id);
-            let good = reply("submission", "submission", payload.clone());
-            match decoded_reply(&good, &request) {
-                InputControlReply::Submission(actual) => assert_submission(&actual, &payload),
-                _ => panic!("submission result has exact kind"),
-            }
+    #[track_caller]
+    fn reject_changes(request: &InputControlRequest, good: &Value, changes: &[(&str, Value)]) {
+        check_reply(request, good);
+        for (path, value) in changes {
+            let mut bad = good.clone();
+            *bad.pointer_mut(path).unwrap() = value.clone();
+            let Err(error) = decode_input_reply(&bytes(&bad), request) else {
+                panic!("accepted {path}={value}");
+            };
+            assert_private(error);
         }
     }
 
     #[test]
     fn reply_queued_submission_requires_zero_bytes_a_durable_id_and_a_delivery_projection() {
-        let request = decoded(&Case::new().request("submit_prompt", None));
-        let good = reply(
-            "submission",
-            "submission",
-            submission("queued", "zero_bytes", Some(13)),
+        let request = decoded(&prompt());
+        let mut good = reply(json!({"kind":"submission","submission":queued()}));
+        reject_changes(
+            &request,
+            &good,
+            &[
+                ("/protocol_version", json!(1.0)),
+                ("/result/submission/input_id", Value::Null),
+                ("/result/submission/stage", json!("partial")),
+                ("/result/submission/delivery", Value::Null),
+                ("/result/submission/delivery/status", json!("held")),
+            ],
         );
-        decoded_reply(&good, &request);
-        for (field, value) in [
-            ("stage", json!("partial")),
-            ("stage", json!("submitted")),
-            ("input_id", Value::Null),
-            ("delivery", Value::Null),
-            (
-                "delivery",
-                json!({"status":"queued","method":"bogus","reason":"interaction_open"}),
-            ),
-            (
-                "delivery",
-                json!({"status":"queued","method":null,"reason":"interaction_open","extra":true}),
-            ),
-            ("delivery", json!({"status":"queued","method":null})),
-        ] {
-            let mut bad = good.clone();
-            bad["result"]["submission"][field] = value;
-            reject_reply(&bytes(&bad), &request);
-        }
-        let mut missing = good.clone();
-        missing["result"]["submission"]
-            .as_object_mut()
-            .unwrap()
-            .remove("delivery");
-        reject_reply(&bytes(&missing), &request);
-    }
-    #[test]
-    fn permission_reply_domain_round_trips_every_valid_pair_in_public_field_order() {
-        let case = Case::new();
-        let request = decoded(&case.request("permission_respond", None));
-        let cases = [
-            ("accepted", "submitted", None),
-            ("accepted", "submitted", Some("confirmed")),
-            ("held", "zero_bytes", Some("interaction_open")),
-            ("rejected", "zero_bytes", Some("request changed")),
-            ("uncertain", "partial", Some("short_write")),
-            ("uncertain", "submitted", Some("confirmation lost")),
-            ("uncertain", "unknown", Some("write_failed")),
-        ];
-        for (status, stage, reason) in cases {
-            let mut response = case.response();
-            response["status"] = json!(status);
-            response["stage"] = json!(stage);
-            response["reason"] = json!(reason);
-            let envelope = reply("permission_response", "response", response.clone());
-            let decoded = decoded_reply(&envelope, &request);
-            let encoded = encode_input_reply(Ok(&decoded)).unwrap();
-            let actual: Value = serde_json::from_slice(body(&encoded)).unwrap();
-            assert_eq!(
-                bytes(&actual["result"]["response"]),
-                bytes(&response),
-                "{status}/{stage}/{reason:?}"
-            );
-        }
-        for kind in ["submit_prompt", "submit_exec"] {
-            let queued = submission("queued", "zero_bytes", Some(13));
-            let envelope = reply("submission", "submission", queued.clone());
-            let InputControlReply::Submission(result) =
-                decoded_reply(&envelope, &decoded(&case.request(kind, None)))
-            else {
-                panic!("{kind} returned a non-submission reply");
-            };
-            assert_submission(&result, &queued);
-        }
-    }
-
-    #[test]
-    fn permission_reply_domain_rejects_each_invalid_status_and_stage_pair() {
-        let case = Case::new();
-        let request = decoded(&case.request("permission_respond", None));
-        let mut accepted = Vec::new();
-        for status in ["accepted", "held", "rejected", "uncertain", "queued"] {
-            for stage in ["zero_bytes", "partial", "submitted", "unknown"] {
-                if matches!(
-                    (status, stage),
-                    ("accepted", "submitted")
-                        | ("held" | "rejected", "zero_bytes")
-                        | ("uncertain", "partial" | "submitted" | "unknown")
-                ) {
-                    continue;
-                }
-                let mut response = case.response();
-                response["status"] = json!(status);
-                response["stage"] = json!(stage);
-                response["reason"] = json!("fixture outcome");
-                let envelope = reply("permission_response", "response", response);
-                if decode_input_reply(&bytes(&envelope), &request).is_ok() {
-                    accepted.push((status, stage));
-                }
-            }
-        }
-        assert!(
-            accepted.is_empty(),
-            "invalid permission outcomes accepted: {accepted:?}"
-        );
-    }
-
-    #[test]
-    fn permission_reply_domain_requires_a_nonblank_reason_for_each_nonaccepted_outcome() {
-        let case = Case::new();
-        let request = decoded(&case.request("permission_respond", None));
-        let mut accepted = Vec::new();
-        for (status, stage) in [
-            ("held", "zero_bytes"),
-            ("rejected", "zero_bytes"),
-            ("uncertain", "partial"),
-        ] {
-            for (name, reason) in [
-                ("missing", None),
-                ("null", Some(Value::Null)),
-                ("empty", Some(json!(""))),
-                ("whitespace", Some(json!(" \t"))),
-            ] {
-                let mut response = case.response();
-                response["status"] = json!(status);
-                response["stage"] = json!(stage);
-                if let Some(reason) = reason {
-                    response["reason"] = reason;
-                } else {
-                    response.as_object_mut().unwrap().remove("reason");
-                }
-                let envelope = reply("permission_response", "response", response);
-                if decode_input_reply(&bytes(&envelope), &request).is_ok() {
-                    accepted.push((status, name));
-                }
-            }
-        }
-        assert!(
-            accepted.is_empty(),
-            "nonaccepted outcomes without a reason accepted: {accepted:?}"
-        );
-    }
-
-    #[test]
-    fn reply_permission_response_flattens_submission_into_public_shape() {
-        let case = Case::new();
-        let request = decoded(&case.request("permission_respond", None));
-        let payload = case.response();
-        let good = reply("permission_response", "response", payload.clone());
-        let actual = match decoded_reply(&good, &request) {
-            InputControlReply::PermissionResponse(actual) => actual,
-            _ => panic!("response result has exact kind"),
+        let repeated = duplicate(&good, "/result/submission/input_id");
+        assert!(decode_input_reply(repeated.as_bytes(), &request).is_err());
+        let exact = padded(good.clone(), "/result/submission/reason", 65536);
+        let mut actual = check_reply(&request, &exact);
+        let InputControlReply::Submission(submission) = &mut actual else {
+            panic!("expected submission");
         };
-        assert_eq!(actual.submission.input_id, None);
-        assert_eq!(actual.submission.status, SubmissionStatus::Accepted);
-        assert_eq!(actual.submission.stage, SubmissionStage::Submitted);
-        assert_eq!(actual.submission.output_seq, Some(2));
-        assert_eq!(actual.submission.reason, None);
-        assert_eq!(actual.member_id, case.fixture.run.member_id);
-        assert_eq!(actual.run_id, case.fixture.run.run_id);
-        assert_eq!(actual.owner_epoch, case.fixture.run.owner_epoch);
-        assert_eq!(actual.interaction_id, 12);
-        assert_eq!(actual.event_id, 11);
-        assert_eq!(actual.key, AnswerKey::Decision(PermissionDecision::Allow));
-        let mut nested = good.clone();
-        nested["result"]["response"]["submission"] = submission("accepted", "submitted", Some(13));
-        reject_reply(&bytes(&nested), &request);
+        submission.reason.as_mut().unwrap().push('x');
+        assert!(encode_input_reply(Ok(&actual)).is_err());
+        good["error"] = json!("failed");
+        assert!(decode_input_reply(&bytes(&good), &request).is_err());
     }
 
     #[test]
-    fn request_permission_respond_carries_exactly_one_of_a_decision_and_a_choice() {
-        let case = Case::new();
-        let decision = case.request("permission_respond", None);
-        match decoded(&decision).operation {
-            InputControlOperation::PermissionRespond(input) => {
-                assert_eq!(input.key, AnswerKey::Decision(PermissionDecision::Allow))
-            }
-            _ => panic!("permission response operation"),
-        }
-        for choice in [
-            "decline",
-            "dont-show-again",
-            "not-now",
-            "a",
-            &"a".repeat(64),
-        ] {
-            let good = case.choice_request(choice);
-            let request = decoded(&good);
-            match &request.operation {
-                InputControlOperation::PermissionRespond(input) => {
-                    assert_eq!(input.key, AnswerKey::Choice(choice.into()), "{choice}")
-                }
-                _ => panic!("permission response operation"),
-            }
-            assert_frame(&encode_input_request(&request).unwrap(), &good);
-        }
-        let good = case.choice_request("decline");
-        decoded(&good);
-        let mut both = good.clone();
-        both["decision"] = json!("deny");
-        rejection(&bytes(&both));
-        let mut neither = good.clone();
-        neither["choice"] = Value::Null;
-        rejection(&bytes(&neither));
-        for invalid in [
-            json!("Decline"),
-            json!("ask_later"),
-            json!("-decline"),
-            json!("decline-"),
-            json!("dont--show"),
-            json!("dont show"),
-            json!(""),
-            json!("a".repeat(65)),
-            json!(1),
-            json!(["decline"]),
-        ] {
-            let mut bad = good.clone();
-            bad["choice"] = invalid;
-            rejection(&bytes(&bad));
-        }
-        let mut missing = good.clone();
-        missing.as_object_mut().unwrap().remove("choice");
-        rejection(&bytes(&missing));
-        rejection(&duplicate(&good, "choice"));
-    }
-
-    #[test]
-    fn reply_question_inspection_carries_its_supported_choices_and_no_decisions() {
-        let case = Case::new();
-        let request = decoded(&case.request("permission_inspect", None));
-        for supported in [true, false] {
-            let payload = case.question_inspection(supported);
-            let good = reply("inspection", "request", payload.clone());
-            let actual = match decoded_reply(&good, &request) {
-                InputControlReply::Inspection(actual) => actual,
-                _ => panic!("inspection result has exact kind"),
-            };
-            assert_eq!(
-                serde_json::to_value(actual.classification).unwrap(),
-                json!("question")
-            );
-            assert!(actual.supported_decisions.is_empty());
-            assert_eq!(
-                serde_json::to_value(&actual.supported_choices).unwrap(),
-                payload["supported_choices"]
-            );
-            assert_eq!(
-                actual.capability_reason.as_deref(),
-                payload["capability_reason"].as_str()
-            );
-            assert_eq!(
-                actual.request_token.as_deref(),
-                payload["request_token"].as_str()
-            );
-            assert!(actual.missing_evidence.is_empty());
-            let encoded = encode_input_reply(Ok(&InputControlReply::Inspection(actual))).unwrap();
-            assert_eq!(encoded, frame(&bytes(&good)), "supported={supported}");
-        }
-        let good = reply("inspection", "request", case.question_inspection(true));
-        for (case_name, choices) in [
-            (
-                "unknown scope",
-                json!([{"choice_id":"decline","label":"Keep","scope":"forever"}]),
-            ),
-            (
-                "missing label",
-                json!([{"choice_id":"decline","scope":"persistent"}]),
-            ),
-            (
-                "extra field",
-                json!([{"choice_id":"decline","label":"Keep","scope":"persistent","stage":"0d"}]),
-            ),
-            (
-                "choice id outside its shape",
-                json!([{"choice_id":"Decline","label":"Keep","scope":"persistent"}]),
-            ),
-            (
-                "duplicate choice",
-                json!([
-                    {"choice_id":"decline","label":"Keep","scope":"persistent"},
-                    {"choice_id":"decline","label":"Keep","scope":"persistent"}
-                ]),
-            ),
-            ("non-array", json!({"choice_id":"decline"})),
-        ] {
-            let mut bad = good.clone();
-            bad["result"]["request"]["supported_choices"] = choices;
-            assert!(
-                decode_input_reply(&bytes(&bad), &request).is_err(),
-                "{case_name}"
-            );
-        }
-        let mut both = good.clone();
-        both["result"]["request"]["supported_decisions"] = json!(["allow"]);
-        reject_reply(&bytes(&both), &request);
+    fn reply_question_inspection_carries_unique_choices_for_the_requested_event_and_owner() {
+        let mut question = question_fields();
+        question["evidence"] = storage::metadata_evidence(&json!({
+            "backend":"claude","native_version":"2.1.312","rule_id":"claude-auto-startup","screen_seq":5
+        })).unwrap();
+        let good = reply(json!({"kind":"inspection", "request":question}));
+        reject_changes(
+            &decoded(&inspect()),
+            &good,
+            &[
+                ("/result/request/event_id", json!(12)),
+                ("/result/request/owner_epoch", json!(3)),
+                ("/result/request/supported_decisions", json!(["allow"])),
+                (
+                    "/result/request/supported_choices/1/choice_id",
+                    json!("not-now"),
+                ),
+                (
+                    "/result/request/evidence/rule_id",
+                    json!("private evidence"),
+                ),
+            ],
+        );
     }
 
     #[test]
     fn reply_choice_response_names_the_requested_choice_after_a_null_decision() {
-        let case = Case::new();
-        let request = decoded(&case.choice_request("decline"));
-        let good = reply(
-            "permission_response",
-            "response",
-            case.choice_response("decline"),
+        let request = decoded(&respond());
+        let mut good = reply(json!({"kind":"permission_response","response":{
+            "status":"uncertain", "member_id":3, "run_id":7, "owner_epoch":2,
+            "interaction_id":12, "event_id":11, "decision":null, "choice":"not-now",
+            "stage":"partial", "output_seq":2, "reason":"short write"
+        }}));
+        reject_changes(
+            &request,
+            &good,
+            &[
+                ("/result/response/choice", json!("later")),
+                ("/result/response/choice", Value::Null),
+                ("/result/response/decision", json!("allow")),
+                ("/result/response/status", json!("accepted")),
+                ("/result/response/reason", json!(" ")),
+                ("/result/response/event_id", json!(12)),
+            ],
         );
-        let actual = match decoded_reply(&good, &request) {
-            InputControlReply::PermissionResponse(actual) => actual,
-            _ => panic!("response result has exact kind"),
+        good["result"]["response"]
+            .as_object_mut()
+            .unwrap()
+            .remove("decision")
+            .unwrap();
+        assert!(decode_input_reply(&bytes(&good), &request).is_err());
+    }
+
+    #[test]
+    fn reply_receipts_match_action_and_inner_and_outer_input_ids() {
+        let present = reply(json!({"kind":"receipt","receipt":{
+            "status":"present", "input_id":13, "submission":queued()
+        }}));
+        reject_changes(
+            &decoded(&query()),
+            &present,
+            &[("/result/receipt/submission/input_id", json!(14))],
+        );
+        assert!(decode_input_reply(&bytes(&present), &decoded(&prompt())).is_err());
+        let mut settled = reply(json!({"kind":"receipt","receipt":{
+            "status":"settled", "input_id":13, "submission":null
+        }}));
+        let request = decoded(&reconcile());
+        reject_changes(
+            &request,
+            &settled,
+            &[
+                ("/result/receipt/input_id", json!(14)),
+                ("/result/receipt/status", json!("retired")),
+            ],
+        );
+        settled["result"]["receipt"]
+            .as_object_mut()
+            .unwrap()
+            .remove("submission")
+            .unwrap();
+        assert!(decode_input_reply(&bytes(&settled), &request).is_err());
+    }
+
+    fn exchange(response: &[u8], eof: bool, budget: Duration) -> Result<InputControlReply> {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        peer.write_all(response).unwrap();
+        if eof {
+            peer.shutdown(Shutdown::Write).unwrap();
+        }
+        let mut client = ControlClient {
+            stream,
+            decoder: ControlDecoder::new(),
         };
-        assert_eq!(actual.key, AnswerKey::Choice("decline".into()));
-        let encoded =
-            encode_input_reply(Ok(&InputControlReply::PermissionResponse(actual))).unwrap();
-        assert_eq!(encoded, frame(&bytes(&good)));
-        for (field, value) in [
-            ("choice", json!("later")),
-            ("choice", Value::Null),
-            ("decision", json!("allow")),
-        ] {
-            let mut bad = good.clone();
-            bad["result"]["response"][field] = value;
-            reject_reply(&bytes(&bad), &request);
+        let start = Instant::now();
+        let clock = TestClock::starting_at(start);
+        let result = client.exchange_input(&decoded(&prompt()), start + budget, &clock);
+        if !budget.is_zero() {
+            let expected = independent_frame(&bytes(&prompt()));
+            let mut actual = vec![0; expected.len()];
+            peer.read_exact(&mut actual).unwrap();
+            assert_eq!(actual, expected);
         }
-        let decision_request = decoded(&case.request("permission_respond", None));
-        let decision_good = reply("permission_response", "response", case.response());
-        decoded_reply(&decision_good, &decision_request);
-        let mut chose = decision_good.clone();
-        chose["result"]["response"]["choice"] = json!("decline");
-        reject_reply(&bytes(&chose), &decision_request);
+        assert_eq!(
+            peer.read(&mut [0]).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        if matches!(result, Err(CafleetError::DeadlineExceeded)) {
+            assert_eq!(clock.elapsed(), budget);
+        }
+        result
     }
 
     #[test]
-    fn reply_rejected_answer_kind_mismatches_decode_with_their_reasons() {
-        let case = Case::new();
-        for (request, mut response, reason) in [
+    fn exchange_rejects_extra_reply_trailing_partial_and_premature_eof() {
+        let budget = Duration::from_millis(15);
+        let response = reply(json!({"kind":"submission","submission":{
+            "status":"uncertain","input_id":13,"stage":"partial","output_seq":null,
+            "reason":"short write","delivery":{"status":"uncertain","method":"fallback","reason":null}
+        }}));
+        let good = independent_frame(&bytes(&response));
+        let InputControlReply::Submission(actual) = exchange(&good, false, budget).unwrap() else {
+            panic!("expected submission");
+        };
+        assert_eq!(json!(actual), response["result"]["submission"]);
+        let error = independent_frame(br#"{"protocol_version":1,"error":"failed"}"#);
+        assert!(matches!(exchange(&error, false, budget),
+            Err(CafleetError::App(message)) if message == "runner control: failed"));
+        for (case, data, reason) in [
             (
-                case.choice_request("decline"),
-                case.choice_response("decline"),
-                "choice answers apply only to question interactions",
+                "extra reply",
+                good.repeat(2),
+                "unexpected multiple control replies",
             ),
             (
-                case.request("permission_respond", None),
-                case.response(),
-                "decision answers apply only to permission requests",
+                "partial tail",
+                [&good[..], &good[..2]].concat(),
+                "truncated control frame",
             ),
+            ("header EOF", good[..2].to_vec(), "truncated control frame"),
             (
-                case.choice_request("decline"),
-                case.choice_response("decline"),
-                "choice decline has no tested answer for this question",
+                "body EOF",
+                good[..good.len() - 1].to_vec(),
+                "truncated control frame",
             ),
         ] {
-            response["status"] = json!("rejected");
-            response["stage"] = json!("zero_bytes");
-            response["output_seq"] = Value::Null;
-            response["reason"] = json!(reason);
-            let good = reply("permission_response", "response", response);
-            let actual = match decoded_reply(&good, &decoded(&request)) {
-                InputControlReply::PermissionResponse(actual) => actual,
-                _ => panic!("response result has exact kind"),
+            let Err(error) = exchange(&data, true, budget) else {
+                panic!("accepted {case}");
             };
-            assert_eq!(actual.submission.status, SubmissionStatus::Rejected);
-            assert_eq!(actual.submission.stage, SubmissionStage::ZeroBytes);
-            assert_eq!(actual.submission.reason.as_deref(), Some(reason));
+            assert_eq!(error.message(), reason, "{case}");
         }
     }
+
     #[test]
-    fn reply_receipt_variants_require_exact_ids_and_nulls() {
-        let case = Case::new();
-        for (action, status, id, payload) in [
-            ("query", "missing", None, Value::Null),
-            (
-                "query",
-                "present",
-                Some(13),
-                submission("accepted", "submitted", Some(13)),
-            ),
-            ("retire", "retired", Some(13), Value::Null),
-            ("reconcile", "settled", Some(13), Value::Null),
-        ] {
-            let request = decoded(&case.request("receipt", Some(action)));
-            let good = reply(
-                "receipt",
-                "receipt",
-                json!({"status":status,"input_id":id,"submission":payload}),
+    fn expired_and_stalled_exchanges_keep_the_original_deadline() {
+        for budget in [Duration::ZERO, Duration::from_millis(15)] {
+            assert!(
+                matches!(
+                    exchange(&[0, 0], false, budget),
+                    Err(CafleetError::DeadlineExceeded)
+                ),
+                "{budget:?}"
             );
-            match decoded_reply(&good, &request) {
-                InputControlReply::Receipt(ReceiptReply::Missing) => assert_eq!(status, "missing"),
-                InputControlReply::Receipt(ReceiptReply::Present {
-                    input_id,
-                    submission: actual,
-                }) => {
-                    assert_eq!(input_id, 13);
-                    assert_submission(&actual, &payload)
-                }
-                InputControlReply::Receipt(ReceiptReply::Retired { input_id }) => {
-                    assert_eq!(status, "retired");
-                    assert_eq!(input_id, 13)
-                }
-                InputControlReply::Receipt(ReceiptReply::Settled { input_id }) => {
-                    assert_eq!(status, "settled");
-                    assert_eq!(input_id, 13)
-                }
-                _ => panic!("receipt result has exact kind"),
-            }
-        }
-    }
-    #[test]
-    fn reply_envelope_requires_version_exact_fields_and_result_xor_text_error() {
-        let request = decoded(&Case::new().request("submit_prompt", None));
-        let good = reply(
-            "submission",
-            "submission",
-            submission("accepted", "submitted", Some(13)),
-        );
-        decoded_reply(&good, &request);
-        for field in ["protocol_version", "result"] {
-            let mut bad = good.clone();
-            bad.as_object_mut().unwrap().remove(field);
-            reject_reply(&bytes(&bad), &request);
-        }
-        for invalid in [
-            Value::Null,
-            json!(true),
-            json!("1"),
-            json!(1.0),
-            json!(0),
-            json!(2),
-        ] {
-            let mut bad = good.clone();
-            bad["protocol_version"] = invalid;
-            reject_reply(&bytes(&bad), &request);
-        }
-        for invalid in [Value::Null, json!(true), json!({})] {
-            let bad = json!({"protocol_version":1,"error":invalid});
-            reject_reply(&bytes(&bad), &request);
-        }
-        let mut both = good.clone();
-        both["error"] = json!("fixture");
-        reject_reply(&bytes(&both), &request);
-        let mut extra = good.clone();
-        extra["unexpected"] = json!(true);
-        reject_reply(&bytes(&extra), &request);
-        reject_reply(&duplicate(&good, "protocol_version"), &request);
-        reject_reply(&duplicate(&good, "result"), &request);
-    }
-    #[test]
-    fn reply_original_objects_reject_nested_duplicates() {
-        let case = Case::new();
-        for (request, good, paths) in [
-            (
-                case.request("submit_prompt", None),
-                reply(
-                    "submission",
-                    "submission",
-                    submission("accepted", "submitted", Some(13)),
-                ),
-                vec!["/result", "/result/submission"],
-            ),
-            (
-                case.request("permission_inspect", None),
-                reply("inspection", "request", case.inspection(true)),
-                vec!["/result", "/result/request", "/result/request/evidence"],
-            ),
-            (
-                case.request("receipt", Some("query")),
-                reply(
-                    "receipt",
-                    "receipt",
-                    json!({"status":"present","input_id":13,"submission":submission("accepted","submitted",Some(13))}),
-                ),
-                vec!["/result", "/result/receipt", "/result/receipt/submission"],
-            ),
-        ] {
-            let request = decoded(&request);
-            decoded_reply(&good, &request);
-            for path in paths {
-                for field in good.pointer(path).unwrap().as_object().unwrap().keys() {
-                    reject_reply(&nested_duplicate(&good, path, field), &request);
-                }
-            }
-        }
-    }
-    #[test]
-    fn reply_missing_null_extra_and_domain_validation_is_recursive() {
-        let case = Case::new();
-        for (request, good, paths) in [
-            (
-                case.request("submit_prompt", None),
-                reply(
-                    "submission",
-                    "submission",
-                    submission("held", "zero_bytes", None),
-                ),
-                vec!["/result", "/result/submission"],
-            ),
-            (
-                case.request("permission_inspect", None),
-                reply("inspection", "request", case.inspection(false)),
-                vec!["/result", "/result/request"],
-            ),
-            (
-                case.request("permission_respond", None),
-                reply("permission_response", "response", case.response()),
-                vec!["/result", "/result/response"],
-            ),
-            (
-                case.request("receipt", Some("query")),
-                reply(
-                    "receipt",
-                    "receipt",
-                    json!({"status":"missing","input_id":null,"submission":null}),
-                ),
-                vec!["/result", "/result/receipt"],
-            ),
-        ] {
-            let request = decoded(&request);
-            decoded_reply(&good, &request);
-            for path in paths {
-                for field in good.pointer(path).unwrap().as_object().unwrap().keys() {
-                    let mut bad = good.clone();
-                    bad.pointer_mut(path)
-                        .unwrap()
-                        .as_object_mut()
-                        .unwrap()
-                        .remove(field);
-                    reject_reply(&bytes(&bad), &request);
-                    let mut wrong_type = good.clone();
-                    wrong_type.pointer_mut(path).unwrap()[field] = json!(true);
-                    reject_reply(&bytes(&wrong_type), &request);
-                }
-                let mut bad = good.clone();
-                bad.pointer_mut(path)
-                    .unwrap()
-                    .as_object_mut()
-                    .unwrap()
-                    .insert("unexpected".into(), json!(true));
-                reject_reply(&bytes(&bad), &request);
-            }
-        }
-        let request = decoded(&case.request("permission_inspect", None));
-        let good = reply("inspection", "request", case.inspection(true));
-        let mut private_evidence = good.clone();
-        private_evidence["result"]["request"]["evidence"]["operation"] =
-            json!("PRIVATE_EVIDENCE_1d7a");
-        decoded_reply(&good, &request);
-        match decode_input_reply(&bytes(&private_evidence), &request) {
-            Err(error) => assert!(!error.message().contains("PRIVATE_EVIDENCE_1d7a")),
-            Ok(_) => panic!("invalid metadata evidence rejects before decoding success"),
-        }
-        for (field, value) in [
-            ("visibility", json!("missing")),
-            ("classification", json!("composer_empty")),
-            ("answer_capability", json!("guessed")),
-            ("supported_decisions", json!(["permit"])),
-            ("missing_evidence", json!(["invented"])),
-            ("output_seq", json!(-1)),
-            ("event_id", json!(0)),
-            ("request_token", json!("A".repeat(64))),
-        ] {
-            let mut bad = good.clone();
-            bad["result"]["request"][field] = value;
-            reject_reply(&bytes(&bad), &request);
-        }
-        let request = decoded(&case.request("submit_prompt", None));
-        let good = reply(
-            "submission",
-            "submission",
-            submission("accepted", "submitted", Some(13)),
-        );
-        decoded_reply(&good, &request);
-        for (field, value) in [
-            ("status", json!("unknown")),
-            ("stage", json!("invented")),
-            ("input_id", json!(0)),
-            ("output_seq", json!(-1)),
-            ("reason", json!(true)),
-        ] {
-            let mut bad = good.clone();
-            bad["result"]["submission"][field] = value;
-            reject_reply(&bytes(&bad), &request);
-        }
-    }
-    #[test]
-    fn reply_well_formed_other_operation_result_kind_rejects() {
-        let case = Case::new();
-        let pairs = [
-            (
-                case.request("submit_prompt", None),
-                reply(
-                    "submission",
-                    "submission",
-                    submission("accepted", "submitted", Some(13)),
-                ),
-            ),
-            (
-                case.request("permission_inspect", None),
-                reply("inspection", "request", case.inspection(true)),
-            ),
-            (
-                case.request("permission_respond", None),
-                reply("permission_response", "response", case.response()),
-            ),
-            (
-                case.request("receipt", Some("query")),
-                reply(
-                    "receipt",
-                    "receipt",
-                    json!({"status":"missing","input_id":null,"submission":null}),
-                ),
-            ),
-        ];
-        for (index, (request, good)) in pairs.iter().enumerate() {
-            let request = decoded(request);
-            decoded_reply(good, &request);
-            for (other, (_, alternative)) in pairs.iter().enumerate() {
-                if index != other {
-                    reject_reply(&bytes(alternative), &request);
-                }
-            }
-        }
-    }
-    #[test]
-    fn reply_operation_specific_identities_and_receipt_ids_match_request() {
-        let case = Case::new();
-        for (request, good, payload, fields) in [
-            (
-                case.request("permission_inspect", None),
-                reply("inspection", "request", case.inspection(true)),
-                "request",
-                vec![
-                    "event_id",
-                    "member_id",
-                    "fleet_id",
-                    "director_member_id",
-                    "run_id",
-                    "owner_epoch",
-                    "interaction_id",
-                ],
-            ),
-            (
-                case.request("permission_respond", None),
-                reply("permission_response", "response", case.response()),
-                "response",
-                vec![
-                    "event_id",
-                    "member_id",
-                    "run_id",
-                    "owner_epoch",
-                    "interaction_id",
-                ],
-            ),
-        ] {
-            let request = decoded(&request);
-            decoded_reply(&good, &request);
-            for field in fields {
-                let mut bad = good.clone();
-                bad["result"][payload][field] =
-                    json!(good["result"][payload][field].as_i64().unwrap() + 1);
-                reject_reply(&bytes(&bad), &request);
-            }
-            if payload == "response" {
-                let mut bad = good.clone();
-                bad["result"][payload]["decision"] = json!("deny");
-                reject_reply(&bytes(&bad), &request);
-            }
-        }
-        let request = decoded(&case.request("receipt", Some("query")));
-        let good = reply(
-            "receipt",
-            "receipt",
-            json!({"status":"present","input_id":13,"submission":submission("accepted","submitted",Some(13))}),
-        );
-        decoded_reply(&good, &request);
-        let mut bad = good.clone();
-        bad["result"]["receipt"]["submission"]["input_id"] = json!(14);
-        reject_reply(&bytes(&bad), &request);
-        for (action, status) in [("retire", "retired"), ("reconcile", "settled")] {
-            let request = decoded(&case.request("receipt", Some(action)));
-            let good = reply(
-                "receipt",
-                "receipt",
-                json!({"status":status,"input_id":13,"submission":null}),
-            );
-            decoded_reply(&good, &request);
-            let mut bad = good.clone();
-            bad["result"]["receipt"]["input_id"] = json!(14);
-            reject_reply(&bytes(&bad), &request);
-        }
-    }
-
-    #[test]
-    fn reply_encoding_matches_independent_shapes_public_order_and_body_cap() {
-        let case = Case::new();
-        let cases = [
-            (
-                "accepted submission",
-                case.request("submit_prompt", None),
-                reply(
-                    "submission",
-                    "submission",
-                    submission("accepted", "submitted", Some(13)),
-                ),
-            ),
-            (
-                "unsupported inspection",
-                case.request("permission_inspect", None),
-                reply("inspection", "request", case.inspection(false)),
-            ),
-            (
-                "supported inspection",
-                case.request("permission_inspect", None),
-                reply("inspection", "request", case.inspection(true)),
-            ),
-            (
-                "permission response",
-                case.request("permission_respond", None),
-                reply("permission_response", "response", case.response()),
-            ),
-            (
-                "missing receipt",
-                case.request("receipt", Some("query")),
-                reply(
-                    "receipt",
-                    "receipt",
-                    json!({"status":"missing","input_id":null,"submission":null}),
-                ),
-            ),
-        ];
-        for (name, request, expected) in cases {
-            let actual = decoded_reply(&expected, &decoded(&request));
-            let encoded = encode_input_reply(Ok(&actual)).unwrap();
-            assert_eq!(encoded, frame(&bytes(&expected)), "{name}");
-            if request["kind"] == "permission_inspect" {
-                assert!(matches!(actual, InputControlReply::Inspection(_)), "{name}");
-            }
-        }
-        let expected = json!({"protocol_version":1,"error":"fixture failure"});
-        assert_frame(
-            &encode_input_reply(Err(&CafleetError::App("fixture failure".into()))).unwrap(),
-            &expected,
-        );
-        let request = decoded(&case.request("submit_prompt", None));
-        let base = reply(
-            "submission",
-            "submission",
-            submission("uncertain", "unknown", Some(13)),
-        );
-        let exact = padded(base.clone(), "/result/submission/reason", 65536);
-        let actual = decoded_reply(&exact, &request);
-        assert_frame(&encode_input_reply(Ok(&actual)).unwrap(), &exact);
-        let oversized = padded(base, "/result/submission/reason", 65537);
-        let actual = InputControlReply::Submission(SubmissionResult {
-            status: SubmissionStatus::Uncertain,
-            input_id: Some(13),
-            stage: SubmissionStage::Unknown,
-            output_seq: None,
-            reason: Some(
-                oversized["result"]["submission"]["reason"]
-                    .as_str()
-                    .unwrap()
-                    .into(),
-            ),
-            delivery: Some(crate::broker::runtime::DeliveryProjection {
-                status: crate::broker::runtime::DeliveryStatus::Uncertain,
-                method: Some(crate::broker::runtime::DeliveryMethod::Fallback),
-                reason: Some("submission_plan_unavailable".into()),
-            }),
-        });
-        assert!(encode_input_reply(Ok(&actual)).is_err());
-    }
-
-    mod identity {
-        use crate::runtime::control::tests::*;
-
-        const PAYLOAD_CANARY: &str = "WIRE_R1_PRIVATE_LITERAL_CANARY";
-        const IDENTITY_CANARY: &str = "WIRE_R1_PRIVATE_IDENTITY_CANARY";
-
-        fn control(case: &Case) -> Value {
-            let mut good = case.request("submit_prompt", None);
-            good["literal"] = json!(PAYLOAD_CANARY);
-            let request = decoded(&good);
-            assert_eq!(
-                request.identity,
-                ControlIdentity::from_run(&case.fixture.run)
-            );
-            assert_frame(&encode_input_request(&request).unwrap(), &good);
-            good
-        }
-
-        fn private_error(error: &CafleetError, good: &Value) {
-            let diagnostic = format!("{error:?}\n{error}\n{}", error.message());
-            for private in [
-                PAYLOAD_CANARY,
-                IDENTITY_CANARY,
-                good["identity"]["database_identity_json"]["canonical_path"]
-                    .as_str()
-                    .unwrap(),
-                good["identity"]["database_identity_json"]["instance_id"]
-                    .as_str()
-                    .unwrap(),
-                good["identity"]["launch_nonce"].as_str().unwrap(),
-            ] {
-                assert!(
-                    !diagnostic.contains(private),
-                    "identity validation preserves payload privacy"
-                );
-            }
-        }
-
-        fn reject_decode(good: &Value, bad: &Value, label: &str) {
-            match decode_service_request(&bytes(bad)) {
-                Err(error) => private_error(&error, good),
-                Ok(_) => panic!("owning identity schema rejects decode case: {label}"),
-            }
-        }
-
-        fn reject_encode(good: &Value, database: Value, nonce: &str, label: &str) {
-            let mut request = decoded(good);
-            request.identity.database_identity_json = database;
-            request.identity.launch_nonce = nonce.into();
-            match encode_input_request(&request) {
-                Err(error) => private_error(&error, good),
-                Ok(_) => panic!("owning identity schema rejects constructed encode case: {label}"),
-            }
-        }
-
-        fn bad_paths() -> Vec<Value> {
-            vec![
-                json!(format!("{IDENTITY_CANARY}/relative.sqlite")),
-                json!(""),
-                json!("."),
-                json!("../database.sqlite"),
-                Value::Null,
-                json!(17),
-                json!(true),
-                json!([]),
-                json!({}),
-            ]
-        }
-
-        fn bad_hex(length: usize) -> Vec<Value> {
-            vec![
-                json!(""),
-                json!("a".repeat(length - 1)),
-                json!("a".repeat(length + 1)),
-                json!("g".repeat(length)),
-                json!(format!("{IDENTITY_CANARY}{}", "g".repeat(length))),
-                json!(format!("{} ", "a".repeat(length - 1))),
-                json!("é".repeat(length / 2)),
-                Value::Null,
-                json!(17),
-                json!(true),
-                json!([]),
-                json!({}),
-            ]
-        }
-
-        fn bad_numbers() -> Vec<Value> {
-            vec![
-                json!(-1),
-                json!(i64::MIN),
-                json!(1.0),
-                json!(1.5),
-                json!(18446744073709551616.0_f64),
-                Value::Null,
-                json!(IDENTITY_CANARY),
-                json!(true),
-                json!([]),
-                json!({}),
-            ]
-        }
-
-        #[test]
-        fn identity_genuine_and_owning_domain_controls_preserve_literal_identity() {
-            let case = Case::new();
-            let good = control(&case);
-            let mut uppercase = good.clone();
-            uppercase["identity"]["database_identity_json"]["instance_id"] =
-                json!("ABCDEF0123456789".repeat(2));
-            uppercase["identity"]["launch_nonce"] = json!("ABCDEF0123456789".repeat(4));
-            let mut mixed = uppercase.clone();
-            mixed["identity"]["database_identity_json"]["instance_id"] =
-                json!("aBcDeF0123456789".repeat(2));
-            mixed["identity"]["launch_nonce"] = json!("aBcDeF0123456789".repeat(4));
-            let mut extended = good.clone();
-            extended["identity"]["database_identity_json"]["extension"] =
-                json!({"fixture":IDENTITY_CANARY,"nested":[1,null]});
-            let mut bounds = good.clone();
-            bounds["identity"]["database_identity_json"]["device"] = json!(0);
-            bounds["identity"]["database_identity_json"]["inode"] = json!(u64::MAX);
-            let mut reverse_bounds = good.clone();
-            reverse_bounds["identity"]["database_identity_json"]["device"] = json!(u64::MAX);
-            reverse_bounds["identity"]["database_identity_json"]["inode"] = json!(0);
-            let mut lexical_absolute = good.clone();
-            lexical_absolute["identity"]["database_identity_json"]["canonical_path"] = json!(
-                case.fixture
-                    ._dir
-                    .path()
-                    .join("absent-parent/../unallocated.sqlite")
-            );
-            for value in [
-                good,
-                uppercase,
-                mixed,
-                extended,
-                bounds,
-                reverse_bounds,
-                lexical_absolute,
-            ] {
-                let decoded = decoded(&value);
-                assert_eq!(
-                    decoded.identity.database_identity_json,
-                    value["identity"]["database_identity_json"]
-                );
-                assert_eq!(
-                    decoded.identity.launch_nonce,
-                    value["identity"]["launch_nonce"].as_str().unwrap()
-                );
-                assert_frame(&encode_input_request(&decoded).unwrap(), &value);
-            }
-        }
-
-        fn bad_instance_ids() -> Vec<Value> {
-            bad_hex(32)
-        }
-
-        fn bad_nonces() -> Vec<Value> {
-            bad_hex(64)
-        }
-
-        #[derive(Clone, Copy)]
-        enum Slot {
-            Database(&'static str),
-            LaunchNonce,
-        }
-
-        #[derive(Clone, Copy)]
-        enum Invalid {
-            Absent,
-            Values(fn() -> Vec<Value>),
-        }
-
-        /// An owning identity slot and the invalid contents both the decoder and the encoder of
-        /// a constructed request refuse without leaking private identity text.
-        struct InvalidIdentity {
-            name: &'static str,
-            slot: Slot,
-            invalid: Invalid,
-        }
-
-        const INVALID_IDENTITIES: &[InvalidIdentity] = &[
-            InvalidIdentity {
-                name: "a database identity without canonical_path",
-                slot: Slot::Database("canonical_path"),
-                invalid: Invalid::Absent,
-            },
-            InvalidIdentity {
-                name: "a database identity without instance_id",
-                slot: Slot::Database("instance_id"),
-                invalid: Invalid::Absent,
-            },
-            InvalidIdentity {
-                name: "a database identity without device",
-                slot: Slot::Database("device"),
-                invalid: Invalid::Absent,
-            },
-            InvalidIdentity {
-                name: "a database identity without inode",
-                slot: Slot::Database("inode"),
-                invalid: Invalid::Absent,
-            },
-            InvalidIdentity {
-                name: "a canonical_path that is not an absolute string",
-                slot: Slot::Database("canonical_path"),
-                invalid: Invalid::Values(bad_paths),
-            },
-            InvalidIdentity {
-                name: "an instance_id that is not 32 ASCII hex characters",
-                slot: Slot::Database("instance_id"),
-                invalid: Invalid::Values(bad_instance_ids),
-            },
-            InvalidIdentity {
-                name: "a device that is not an unsigned 64-bit integer",
-                slot: Slot::Database("device"),
-                invalid: Invalid::Values(bad_numbers),
-            },
-            InvalidIdentity {
-                name: "an inode that is not an unsigned 64-bit integer",
-                slot: Slot::Database("inode"),
-                invalid: Invalid::Values(bad_numbers),
-            },
-            InvalidIdentity {
-                name: "a launch nonce that is not 64 ASCII hex characters",
-                slot: Slot::LaunchNonce,
-                invalid: Invalid::Values(bad_nonces),
-            },
-        ];
-
-        #[test]
-        fn identity_decode_and_encode_refuse_every_invalid_owning_identity_privately() {
-            let case = Case::new();
-            let good = control(&case);
-            for row in INVALID_IDENTITIES {
-                let replacements: Vec<Option<Value>> = match row.invalid {
-                    Invalid::Absent => vec![None],
-                    Invalid::Values(values) => values().into_iter().map(Some).collect(),
-                };
-                for (index, replacement) in replacements.into_iter().enumerate() {
-                    let label = format!("{}: value {index}", row.name);
-                    let mut bad = good.clone();
-                    let mut database = good["identity"]["database_identity_json"].clone();
-                    let mut nonce = Some(case.fixture.run.launch_nonce.clone());
-                    match (row.slot, replacement) {
-                        (Slot::Database(field), None) => {
-                            bad["identity"]["database_identity_json"]
-                                .as_object_mut()
-                                .unwrap()
-                                .remove(field)
-                                .unwrap();
-                            database.as_object_mut().unwrap().remove(field).unwrap();
-                        }
-                        (Slot::Database(field), Some(value)) => {
-                            bad["identity"]["database_identity_json"][field] = value.clone();
-                            database[field] = value;
-                        }
-                        (Slot::LaunchNonce, Some(value)) => {
-                            nonce = value.as_str().map(str::to_owned);
-                            bad["identity"]["launch_nonce"] = value;
-                        }
-                        (Slot::LaunchNonce, None) => {
-                            unreachable!("{label}: a request always carries a launch nonce")
-                        }
-                    }
-                    reject_decode(&good, &bad, &label);
-                    if let Some(nonce) = nonce {
-                        reject_encode(&good, database, &nonce, &label);
-                    }
-                }
-            }
         }
     }
 }

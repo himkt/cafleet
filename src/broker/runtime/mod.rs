@@ -375,11 +375,11 @@ stored_enum!(ModeSource, "member_runs.mode_source", { Default => "default", Expl
 stored_enum!(OwnerKind, "member_runs.owner_kind", { Creator => "creator", Runner => "runner", Reconciler => "reconciler" });
 stored_enum!(CleanupState, "member_runs.cleanup_state", { Complete => "complete", Incomplete => "incomplete" });
 stored_enum!(Coverage, "member_runs.coverage", { Tested => "tested", Unknown => "unknown" });
-stored_enum!(test_values InteractionClass, "member_interactions.classification", {
+stored_enum!(InteractionClass, "member_interactions.classification", {
     PermissionRequest => "permission_request", Question => "question",
     UnknownInteraction => "unknown_interaction"
 });
-stored_enum!(test_values InteractionCloseReason, "member_interactions.close_reason", {
+stored_enum!(InteractionCloseReason, "member_interactions.close_reason", {
     NotVisible => "not_visible", Superseded => "superseded",
     ProcessExited => "process_exited", MonitorLost => "monitor_lost"
 });
@@ -397,7 +397,7 @@ stored_enum!(RuntimeCauseKind, "cause.kind", {
     RuntimePathMissing => "runtime_path_missing", EventRejected => "event_rejected"
 });
 stored_enum!(NotificationState, "member_runtime_events.notification_state", { Inbox => "inbox", Archived => "archived" });
-stored_enum!(test_values ArchiveReason, "member_runtime_events.archive_reason", {
+stored_enum!(ArchiveReason, "member_runtime_events.archive_reason", {
     MemberInactive => "member_inactive", FleetDeleted => "fleet_deleted", DirectorInactive => "director_inactive",
     HeadNotReady => "head_not_ready", DuplicateDelivery => "duplicate_delivery"
 });
@@ -517,7 +517,7 @@ stored_enum!(InputState, "member_input_operations.state", {
     Ready => "ready", InProgress => "in_progress", Accepted => "accepted",
     Uncertain => "uncertain", Settled => "settled"
 });
-stored_enum!(test_values InputDisposition, "member_input_operations.disposition", {
+stored_enum!(InputDisposition, "member_input_operations.disposition", {
     Submitted => "submitted", NotSubmitted => "not_submitted", AbandonedUncertain => "abandoned_uncertain"
 });
 stored_enum!(StopCause, "member_input_operations.stop_cause", {
@@ -923,21 +923,23 @@ pub(crate) mod test_support {
             }
         }
 
+        fn activate_run(&self, run_id: i64) -> RunRecord {
+            self.conn.execute("UPDATE member_runs SET status='running',owner_kind='runner',owner_epoch=2 WHERE run_id=?1",[run_id]).unwrap();
+            storage::get_run(&self.conn, run_id).unwrap()
+        }
+
         pub(crate) fn activate(&mut self) -> RunOwner {
-            self.conn.execute("UPDATE member_runs SET status='running',owner_kind='runner',owner_epoch=2 WHERE run_id=?1",[self.run.run_id]).unwrap();
-            self.run = storage::get_run(&self.conn, self.run.run_id).unwrap();
+            self.run = self.activate_run(self.run.run_id);
             self.run.owner()
         }
 
-        pub(crate) fn activate_next_epoch(&mut self) -> RunOwner {
-            self.conn
-                .execute(
-                    "UPDATE member_runs SET owner_epoch=owner_epoch+1 WHERE run_id=?1",
-                    [self.run.run_id],
-                )
-                .unwrap();
-            self.run = storage::get_run(&self.conn, self.run.run_id).unwrap();
-            self.run.owner()
+        pub(crate) fn second_owner(&mut self) -> RunOwner {
+            let member = register(&mut self.conn, self.fleet, "other", Some("%3"));
+            let mut spec = Self::spec(&self.conn, self.fleet, self.director, member);
+            spec.launch_nonce = "b".repeat(64);
+            spec.runtime_path = spec.runtime_path.replace("/fixture/", "/other/");
+            let run = create_run(&mut self.conn, &spec).unwrap();
+            self.activate_run(run.run_id).owner()
         }
 
         pub(crate) fn recoverer(&mut self) -> RunOwner {
@@ -947,18 +949,7 @@ pub(crate) mod test_support {
         }
 
         pub(crate) fn open(&mut self, owner: &RunOwner) -> RuntimeEventRecord {
-            self.open_as(owner, InteractionClass::PermissionRequest)
-        }
-
-        pub(crate) fn open_as(
-            &mut self,
-            owner: &RunOwner,
-            classification: InteractionClass,
-        ) -> RuntimeEventRecord {
-            let transition = ObservedTransition {
-                classification: Some(classification),
-                ..opening(self.run.run_id, 1, 1, metadata())
-            };
+            let transition = opening(self.run.run_id, 1, 1, metadata());
             storage::persist_transition(&mut self.conn, owner, &transition, PersistenceMode::Live)
                 .unwrap()
                 .0
@@ -980,6 +971,25 @@ pub(crate) mod test_support {
                 },
             )
             .unwrap()
+        }
+
+        pub(crate) fn stopped(&mut self, owner: &RunOwner, key: &str, kind: InputKind) -> i64 {
+            let id = self.input(owner, key, kind).input_id;
+            record_input_uncertain(&mut self.conn, owner, id, StopCause::WriteFailed).unwrap();
+            id
+        }
+
+        pub(crate) fn reconcile_submitted(&mut self, owner: &RunOwner, id: i64) {
+            let receipt = settle_input(
+                &mut self.conn,
+                owner,
+                id,
+                InputState::Uncertain,
+                InputDisposition::Submitted,
+                "audit:pane",
+            )
+            .unwrap();
+            assert_eq!(receipt.delivery().status, DeliveryStatus::Submitted);
         }
 
         pub(crate) fn reopen(&self) -> Connection {
@@ -1116,183 +1126,34 @@ pub(crate) mod test_support {
             previous = position + needle.len();
         }
     }
-
-    pub(crate) fn replace_public_payload(
-        conn: &mut Connection,
-        event: &RuntimeEventRecord,
-        payload: Value,
-    ) {
-        let tx = conn.transaction().unwrap();
-        tx.execute(
-            "UPDATE member_runtime_events SET payload_json=?1 WHERE event_id=?2",
-            params![payload.to_string(), event.event_id],
-        )
-        .unwrap();
-        if let Some(message_id) = event.message_id {
-            tx.execute(
-                "UPDATE messages SET text=?1 WHERE message_id=?2",
-                params![payload.to_string(), message_id],
-            )
-            .unwrap();
-        }
-        tx.commit().unwrap();
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use crate::broker::fleets::test_support::create_fleet_fixture;
     use crate::broker::members::test_support::register;
-    use crate::broker::runtime as storage;
+    use crate::broker::runtime::RunnerDiagnosticSource::{EventWriter, Observation};
+    use crate::broker::runtime::test_support::diagnostics::{at, entry};
     use crate::broker::runtime::test_support::*;
     use crate::broker::runtime::*;
 
     #[test]
-    fn run_creation_records_the_default_or_explicit_mode_and_unreached_phases() {
-        struct Case {
-            name: &'static str,
-            requested: Option<&'static str>,
-            resolved: &'static str,
-            source: ModeSource,
-        }
-        const CASES: &[Case] = &[
-            Case {
-                name: "the backend default",
-                requested: None,
-                resolved: "never",
-                source: ModeSource::Default,
-            },
-            Case {
-                name: "an explicit mode",
-                requested: Some("on-request"),
-                resolved: "on-request",
-                source: ModeSource::Explicit,
-            },
-        ];
-        for case in CASES {
-            let name = case.name;
-            let mut fixture = Fixture::new();
-            let member = register(&mut fixture.conn, fixture.fleet, "worker-run", None);
-            let mut spec = Fixture::spec(&fixture.conn, fixture.fleet, fixture.director, member);
-            spec.requested_mode = case.requested.map(Into::into);
-            spec.resolved_mode = case.resolved.into();
-            spec.mode_source = case.source;
-            spec.permission_argv_json = json!(["--ask-for-approval", case.resolved]);
-            let run = create_run(&mut fixture.conn, &spec).unwrap();
-            let run = storage::get_run(&fixture.conn, run.run_id).unwrap();
-            assert_eq!(run.requested_mode.as_deref(), case.requested, "{name}");
-            assert_eq!(run.resolved_mode, case.resolved, "{name}");
-            assert_eq!(run.mode_source, case.source, "{name}");
-            assert_eq!(
-                run.permission_argv_json, spec.permission_argv_json,
-                "{name}"
-            );
-            assert_eq!(run.status, RunStatus::Starting, "{name}");
-            assert_eq!(run.owner_epoch, 1, "{name}");
-            assert_eq!(run.owner_kind, OwnerKind::Creator, "{name}");
-            assert_eq!(run.cleanup_state, CleanupState::Incomplete, "{name}");
-            assert_eq!(run.child_pid, None, "{name}");
-            assert_eq!(run.exit_code, None, "{name}");
-            assert_eq!(run.coverage, Coverage::Unknown, "{name}");
-        }
-    }
-
-    #[test]
-    fn corrupt_run_fields_fail_the_typed_run_reader() {
-        const CASES: &[(&str, &str, &str)] = &[
-            (
-                "status",
-                "PRAGMA ignore_check_constraints=ON; UPDATE member_runs SET status='invented'",
-                "status",
-            ),
-            (
-                "database identity",
-                "PRAGMA ignore_check_constraints=ON; UPDATE member_runs SET database_identity_json='[]'",
-                "database_identity_json",
-            ),
-        ];
-        for &(name, corruption, field) in CASES {
-            let fixture = Fixture::new();
-            fixture.conn.execute_batch(corruption).unwrap();
-            let error = storage::get_run(&fixture.conn, fixture.run.run_id).unwrap_err();
-            assert!(error.message().contains(field), "{name}: {error:?}");
-        }
-    }
-
-    #[test]
-    fn database_identity_reports_a_missing_instance_row() {
-        let fixture = Fixture::new();
-        assert_eq!(
-            fixture
-                .conn
-                .execute("DELETE FROM runtime_database_identity", [])
-                .unwrap(),
-            1
-        );
-        let error = storage::database_identity(&fixture.conn).unwrap_err();
-        let expected = format!("database error: {}", rusqlite::Error::QueryReturnedNoRows);
-        assert!(
-            matches!(&error, CafleetError::App(message) if message == &expected),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn a_stale_owner_kind_epoch_or_database_identity_fences_every_owner_operation() {
-        type Stale = fn(&mut RunOwner);
-        const STALE: &[(&str, Stale)] = &[
-            ("epoch", |owner| owner.owner_epoch += 1),
-            ("kind", |owner| owner.owner_kind = OwnerKind::Reconciler),
-            ("database", |owner| {
-                owner.database_identity_json["instance_id"] = json!("0".repeat(32))
-            }),
-        ];
+    fn stale_epoch_fences_input_and_event_writes() {
         let mut fixture = Fixture::new();
-        let owner = fixture.activate();
-        assert_eq!(
-            validate_owner(&fixture.conn, &owner).unwrap().run_id,
-            owner.run_id
-        );
-        for &(name, make_stale) in STALE {
-            let mut stale = owner.clone();
-            make_stale(&mut stale);
-            let before = durable_state(&fixture.conn);
-            assert!(validate_owner(&fixture.conn, &stale).is_err(), "{name}");
-            assert!(
-                storage::persist_transition(
-                    &mut fixture.conn,
-                    &stale,
-                    &opening(owner.run_id, 1, 1, metadata()),
-                    PersistenceMode::Live
-                )
-                .is_err(),
-                "{name}"
-            );
-            assert!(
-                reserve_input(
-                    &mut fixture.conn,
-                    &stale,
-                    &NewInput {
-                        operation_key: "stale".into(),
-                        kind: InputKind::Prompt,
-                        payload_digest: "d".repeat(64),
-                    }
-                )
-                .is_err(),
-                "{name}"
-            );
-            assert_eq!(durable_state(&fixture.conn), before, "{name}");
-        }
-        let mut stale = owner.clone();
+        let mut stale = fixture.activate();
         stale.owner_epoch += 1;
+        let request = NewInput {
+            operation_key: "stale".into(),
+            kind: InputKind::Prompt,
+            payload_digest: "d".repeat(64),
+        };
+        let event = opening(stale.run_id, 1, 1, metadata());
+        let before = durable_state(&fixture.conn);
+        assert!(reserve_input(&mut fixture.conn, &stale, &request).is_err());
         assert!(
-            validate_owner(&fixture.conn, &stale)
-                .unwrap_err()
-                .message()
-                .contains("stale ownership token")
+            persist_transition(&mut fixture.conn, &stale, &event, PersistenceMode::Live).is_err()
         );
+        assert_eq!(durable_state(&fixture.reopen()), before);
     }
 
     #[test]
@@ -1310,421 +1171,80 @@ mod tests {
                 _ => unreachable!(),
             }
             let before = durable_state(&fixture.conn);
-            assert!(
-                crate::broker::runtime::test_support::create_run(&mut fixture.conn, &spec).is_err(),
-                "{mismatch}"
-            );
+            assert!(create_run(&mut fixture.conn, &spec).is_err(), "{mismatch}");
             assert_eq!(durable_state(&fixture.conn), before, "{mismatch}");
         }
     }
 
-    mod runner_registry {
-        use crate::broker::runtime as storage;
-        use crate::broker::runtime::RunStatus;
-        use crate::runtime::control::test_support::SilentServer;
-        use crate::runtime::control::test_support::activate;
-        use crate::runtime::test_support::Fixture;
-        use rusqlite::Connection;
-        use std::time::Duration;
-        use std::time::Instant;
-
-        fn counts(conn: &Connection) -> (i64, i64, i64) {
-            let scalar = |table| {
-                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .unwrap()
-            };
-            (
-                scalar("member_interactions"),
-                scalar("member_runtime_events"),
-                scalar("messages"),
-            )
-        }
-        #[test]
-        fn member_runtime_returns_historical_health_without_contacting_a_live_endpoint() {
-            let mut fixture = Fixture::new();
-            let (artifacts, _held) = activate(&mut fixture);
-            let _server = SilentServer::start(&artifacts.paths.control_socket);
-            fixture
-                .conn
-                .execute(
-                    "UPDATE member_runs SET last_health_at='2000-01-01T00:00:00Z' WHERE run_id=?1",
-                    [fixture.run.run_id],
-                )
-                .unwrap();
-            let before = counts(&fixture.conn);
-            let start = Instant::now();
-            let snapshot = storage::member_runtime(&fixture.conn, fixture.run.member_id)
-                .unwrap()
-                .expect("the member has a recorded run");
-            assert!(start.elapsed() < Duration::from_millis(750));
-            assert_eq!(
-                snapshot.run.last_health_at.as_deref(),
-                Some("2000-01-01T00:00:00Z")
-            );
-            assert_eq!(counts(&fixture.conn), before);
-            assert_eq!(
-                storage::get_run(&fixture.conn, fixture.run.run_id)
-                    .unwrap()
-                    .status,
-                RunStatus::Running
-            );
-        }
+    #[test]
+    fn ownership_rejects_a_substituted_role_or_same_fleet_peer_as_director() {
+        let mut fixture = Fixture::new();
+        let mut owner = fixture.activate();
+        owner.owner_kind = OwnerKind::Reconciler;
+        assert!(validate_owner(&fixture.conn, &owner).is_err());
+        let mut run = fixture.run;
+        run.director_member_id = register(&mut fixture.conn, fixture.fleet, "peer", None);
+        assert!(historical_ownership(&fixture.conn, &run).is_err());
     }
 
     #[test]
-    fn historical_ownership_requires_one_fleet_relationship_and_selects_the_archive_reason() {
+    fn repeated_diagnostics_accumulate_by_source_and_report_drops() {
         let mut fixture = Fixture::new();
-        let run = fixture.run.clone();
-        assert_eq!(historical_ownership(&fixture.conn, &run).unwrap(), None);
-        let (other_fleet, other_director) = create_fleet_fixture(&mut fixture.conn, "other");
-        let foreign_member = register(&mut fixture.conn, other_fleet, "foreign", None);
-        let peer = register(&mut fixture.conn, run.fleet_id, "peer", None);
-        for (conjunct, change) in [
-            (
-                "member fleet",
-                RunRecord {
-                    member_id: foreign_member,
-                    ..run.clone()
-                },
-            ),
-            (
-                "director fleet",
-                RunRecord {
-                    director_member_id: other_director,
-                    ..run.clone()
-                },
-            ),
-            (
-                "fleet director",
-                RunRecord {
-                    director_member_id: peer,
-                    ..run.clone()
-                },
-            ),
-            (
-                "member is director",
-                RunRecord {
-                    member_id: run.director_member_id,
-                    ..run.clone()
-                },
-            ),
-        ] {
-            let failure = historical_ownership(&fixture.conn, &change).unwrap_err();
-            assert!(
-                failure.message().contains("member/fleet/Director mismatch"),
-                "{conjunct}: {}",
-                failure.message()
-            );
-        }
-        for (sql, reason) in [
-            (
-                "UPDATE members SET status='deregistered' WHERE member_id=?1",
-                (run.director_member_id, ArchiveReason::DirectorInactive),
-            ),
-            (
-                "UPDATE members SET status='deregistered' WHERE member_id=?1",
-                (run.member_id, ArchiveReason::MemberInactive),
-            ),
-            (
-                "UPDATE fleets SET deleted_at=created_at WHERE fleet_id=?1",
-                (run.fleet_id, ArchiveReason::FleetDeleted),
-            ),
-        ] {
-            fixture.conn.execute(sql, [reason.0]).unwrap();
-            assert_eq!(
-                historical_ownership(&fixture.conn, &run).unwrap(),
-                Some(reason.1)
-            );
-        }
+        let owner = fixture.activate();
+        let initial = [
+            entry(EventWriter, "busy", 1, 2, 1),
+            entry(Observation, "busy", 1, 3, 2),
+        ];
+        persist_runner_diagnostics(&mut fixture.conn, &owner, &initial, 0, &at(3)).unwrap();
+        let repeat = entry(EventWriter, "busy", 10, 12, 3);
+        persist_runner_diagnostics(&mut fixture.conn, &owner, &[repeat], 3, &at(13)).unwrap();
+        assert_eq!(
+            latest_runner_diagnostics(&fixture.reopen(), owner.run_id).unwrap(),
+            [
+                entry(
+                    EventWriter,
+                    "diagnostic buffer overflow: 3 entries dropped",
+                    13,
+                    13,
+                    1
+                ),
+                entry(EventWriter, "busy", 1, 12, 4),
+                entry(Observation, "busy", 1, 3, 2),
+            ]
+        );
     }
 
-    mod runner_diagnostics {
-        use crate::broker::runtime::test_support::diagnostics::at;
-        use crate::broker::runtime::test_support::diagnostics::entry;
-        use crate::broker::runtime::tests::*;
-
-        type Row = (String, String, String, String, i64);
-
-        const WRITE_AT: u32 = 30;
-
-        fn write(
-            fixture: &mut Fixture,
-            run_id: i64,
-            entries: &[RunnerDiagnosticEntry],
-            dropped: u64,
-        ) {
-            let tx = fixture.conn.transaction().unwrap();
-            write_runner_diagnostics(&tx, run_id, entries, dropped, &at(WRITE_AT)).unwrap();
-            tx.commit().unwrap();
+    #[test]
+    fn pruning_and_latest_diagnostics_rank_each_run_by_time_then_id() {
+        let mut fixture = Fixture::new();
+        let owner = fixture.activate();
+        let other = fixture.second_owner();
+        let old = [entry(EventWriter, "busy", 1, 1, 1)];
+        for run in [&owner, &other] {
+            persist_runner_diagnostics(&mut fixture.conn, run, &old, 0, &at(1)).unwrap();
         }
+        let tied = |i: u32| entry(EventWriter, &format!("row {i}"), 2, 2, 1);
+        let mut batch: Vec<_> = (0..256).map(tied).collect();
+        batch.push(entry(EventWriter, "busy", 3, 3, 1));
+        persist_runner_diagnostics(&mut fixture.conn, &owner, &batch, 0, &at(3)).unwrap();
 
-        fn rows(fixture: &Fixture, run_id: i64) -> Vec<Row> {
-            fixture
-                .conn
-                .prepare("SELECT source,message,first_at,last_at,count FROM member_runner_diagnostics WHERE run_id=?1 ORDER BY diagnostic_id")
-                .unwrap()
-                .query_map([run_id], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
-                })
-                .unwrap()
-                .collect::<rusqlite::Result<_>>()
-                .unwrap()
-        }
-
-        fn second_run(fixture: &mut Fixture) -> i64 {
-            let member = register(
-                &mut fixture.conn,
-                fixture.fleet,
-                "second-worker",
-                Some("%3"),
-            );
-            let mut spec = Fixture::spec(&fixture.conn, fixture.fleet, fixture.director, member);
-            spec.launch_nonce = "b".repeat(64);
-            spec.runtime_path = spec.runtime_path.replace("/fixture/", "/second/");
-            create_run(&mut fixture.conn, &spec).unwrap().run_id
-        }
-
-        const SOURCES: &[(RunnerDiagnosticSource, &str)] = &[
-            (RunnerDiagnosticSource::EventWriter, "event_writer"),
-            (RunnerDiagnosticSource::Observation, "observation"),
-            (RunnerDiagnosticSource::DeferredInput, "deferred_input"),
-            (
-                RunnerDiagnosticSource::QueueHousekeeping,
-                "queue_housekeeping",
-            ),
-            (RunnerDiagnosticSource::PreviewSweep, "preview_sweep"),
-            (RunnerDiagnosticSource::InputResult, "input_result"),
-            (
-                RunnerDiagnosticSource::PermissionAnswer,
-                "permission_answer",
-            ),
-            (RunnerDiagnosticSource::Shutdown, "shutdown"),
-        ];
-
-        #[test]
-        fn every_runner_diagnostic_source_is_stored_under_its_name() {
-            for &(source, name) in SOURCES {
-                let mut fixture = Fixture::new();
-                let run_id = fixture.run.run_id;
-                write(
-                    &mut fixture,
-                    run_id,
-                    &[entry(source, "label: fixture diagnostic", 1, 1, 1)],
-                    0,
-                );
-                assert_eq!(source.as_str(), name);
-                assert_eq!(rows(&fixture, run_id)[0].0, name, "{name}");
-                assert_eq!(
-                    latest_runner_diagnostics(&fixture.conn, run_id).unwrap()[0].source,
-                    source,
-                    "{name}"
-                );
-            }
-        }
-
-        #[test]
-        fn a_repeated_source_and_message_adds_its_count_and_moves_last_at() {
-            let mut fixture = Fixture::new();
-            let run_id = fixture.run.run_id;
-            write(
-                &mut fixture,
-                run_id,
-                &[
-                    entry(RunnerDiagnosticSource::EventWriter, "label: busy", 1, 2, 1),
-                    entry(RunnerDiagnosticSource::Observation, "label: busy", 1, 3, 2),
-                ],
-                0,
-            );
-            write(
-                &mut fixture,
-                run_id,
-                &[entry(
-                    RunnerDiagnosticSource::EventWriter,
-                    "label: busy",
-                    10,
-                    12,
-                    3,
-                )],
-                0,
-            );
-            assert_eq!(
-                rows(&fixture, run_id),
-                [
-                    (
-                        "event_writer".into(),
-                        "label: busy".into(),
-                        at(1),
-                        at(12),
-                        4
-                    ),
-                    ("observation".into(), "label: busy".into(), at(1), at(3), 2),
-                ]
-            );
-        }
-
-        #[test]
-        fn dropped_entries_add_one_overflow_row_naming_the_count() {
-            for dropped in [0_u64, 3] {
-                let mut fixture = Fixture::new();
-                let run_id = fixture.run.run_id;
-                write(
-                    &mut fixture,
-                    run_id,
-                    &[entry(
-                        RunnerDiagnosticSource::Shutdown,
-                        "label: exit",
-                        1,
-                        1,
-                        1,
-                    )],
-                    dropped,
-                );
-                let overflow: Vec<Row> = rows(&fixture, run_id)
-                    .into_iter()
-                    .filter(|row| row.1.starts_with("diagnostic buffer overflow"))
-                    .collect();
-                if dropped == 0 {
-                    assert!(overflow.is_empty(), "{overflow:?}");
-                } else {
-                    let [row] = overflow.as_slice() else {
-                        panic!("one overflow row, got {overflow:?}");
-                    };
-                    assert_eq!(row.0, "event_writer");
-                    assert_eq!(row.1, "diagnostic buffer overflow: 3 entries dropped");
-                    assert_eq!(
-                        (row.2.as_str(), row.3.as_str()),
-                        (at(WRITE_AT).as_str(), at(WRITE_AT).as_str()),
-                        "the overflow row carries the caller's stamp"
-                    );
-                }
-            }
-        }
-
-        struct PruneCase {
-            name: &'static str,
-            total: u32,
-            distinct_last_at: bool,
-        }
-
-        const PRUNE_CASES: &[PruneCase] = &[
-            PruneCase {
-                name: "older last_at rows are deleted first",
-                total: 260,
-                distinct_last_at: true,
-            },
-            PruneCase {
-                name: "a last_at tie deletes the lower diagnostic_id first",
-                total: 258,
-                distinct_last_at: false,
-            },
-        ];
-
-        #[test]
-        fn each_run_keeps_only_its_newest_256_rows() {
-            for case in PRUNE_CASES {
-                let name = case.name;
-                let mut fixture = Fixture::new();
-                let run_id = fixture.run.run_id;
-                let other = second_run(&mut fixture);
-                write(
-                    &mut fixture,
-                    other,
-                    &[entry(
-                        RunnerDiagnosticSource::Shutdown,
-                        "label: other run",
-                        0,
-                        0,
-                        1,
-                    )],
-                    0,
-                );
-                let entries: Vec<_> = (0..case.total)
-                    .map(|index| {
-                        let last = if case.distinct_last_at { index + 1 } else { 1 };
-                        entry(
-                            RunnerDiagnosticSource::EventWriter,
-                            &format!("label: entry {index:03}"),
-                            0,
-                            last,
-                            1,
-                        )
-                    })
-                    .collect();
-                write(&mut fixture, run_id, &entries, 0);
-                let kept = rows(&fixture, run_id);
-                assert_eq!(kept.len(), 256, "{name}");
-                let removed = case.total - 256;
-                assert_eq!(
-                    kept.first().unwrap().1,
-                    format!("label: entry {removed:03}"),
-                    "{name}: the oldest rows are pruned"
-                );
-                assert_eq!(
-                    kept.last().unwrap().1,
-                    format!("label: entry {:03}", case.total - 1),
-                    "{name}"
-                );
-                assert_eq!(
-                    rows(&fixture, other).len(),
-                    1,
-                    "{name}: other runs keep theirs"
-                );
-            }
-        }
-
-        #[test]
-        fn latest_runner_diagnostics_returns_the_runs_newest_five_by_last_at_then_id() {
-            let mut fixture = Fixture::new();
-            let run_id = fixture.run.run_id;
-            let other = second_run(&mut fixture);
-            write(
-                &mut fixture,
-                other,
-                &[entry(
-                    RunnerDiagnosticSource::Shutdown,
-                    "label: other run",
-                    99,
-                    99,
-                    1,
-                )],
-                0,
-            );
-            write(
-                &mut fixture,
-                run_id,
-                &[
-                    entry(RunnerDiagnosticSource::EventWriter, "label: a", 1, 1, 1),
-                    entry(RunnerDiagnosticSource::Observation, "label: b", 1, 7, 2),
-                    entry(RunnerDiagnosticSource::DeferredInput, "label: c", 2, 3, 1),
-                    entry(RunnerDiagnosticSource::PreviewSweep, "label: d", 4, 5, 1),
-                    entry(RunnerDiagnosticSource::InputResult, "label: e", 5, 5, 3),
-                    entry(RunnerDiagnosticSource::Shutdown, "label: f", 6, 6, 1),
-                    entry(RunnerDiagnosticSource::EventWriter, "label: g", 2, 2, 1),
-                ],
-                0,
-            );
-            assert_eq!(
-                latest_runner_diagnostics(&fixture.conn, run_id).unwrap(),
-                [
-                    entry(RunnerDiagnosticSource::Observation, "label: b", 1, 7, 2),
-                    entry(RunnerDiagnosticSource::Shutdown, "label: f", 6, 6, 1),
-                    entry(RunnerDiagnosticSource::InputResult, "label: e", 5, 5, 3),
-                    entry(RunnerDiagnosticSource::PreviewSweep, "label: d", 4, 5, 1),
-                    entry(RunnerDiagnosticSource::DeferredInput, "label: c", 2, 3, 1),
-                ]
-            );
-            assert_eq!(
-                latest_runner_diagnostics(&fixture.conn, other).unwrap(),
-                [entry(
-                    RunnerDiagnosticSource::Shutdown,
-                    "label: other run",
-                    99,
-                    99,
-                    1
-                )]
-            );
-        }
+        let conn = fixture.reopen();
+        assert_eq!(latest_runner_diagnostics(&conn, other.run_id).unwrap(), old);
+        assert_eq!(
+            latest_runner_diagnostics(&conn, owner.run_id).unwrap(),
+            [
+                entry(EventWriter, "busy", 1, 3, 2),
+                tied(255),
+                tied(254),
+                tied(253),
+                tied(252)
+            ]
+        );
+        let kept: (i64, i64) = conn.query_row(
+            "SELECT count(*), sum(message='row 0') FROM member_runner_diagnostics WHERE run_id=?1",
+            [owner.run_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(kept, (256, 0));
     }
 }

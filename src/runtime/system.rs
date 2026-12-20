@@ -448,11 +448,8 @@ pub(crate) mod test_support {
     use std::io;
     use std::ops::Deref;
     use std::ops::DerefMut;
-    use std::path::Path;
     use std::process::Child;
-    use std::process::Command;
     use std::process::ExitStatus;
-    use std::process::Stdio;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -468,17 +465,6 @@ pub(crate) mod test_support {
                 child,
                 cleanup_deadline: None,
             }
-        }
-        pub(crate) fn spawn(executable: &Path, arguments: &[String]) -> Self {
-            Self::new(
-                Command::new(executable)
-                    .args(arguments)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .unwrap(),
-            )
         }
         pub(crate) fn identity(&self) -> ProcessIdentity {
             ProcessIdentity::read(i64::from(self.child.id()))
@@ -542,145 +528,38 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    #[ignore = "owned launch resolution subprocess entry"]
-    fn launch_path_child() {
-        let cwd = std::env::current_dir().unwrap();
-        match resolve_launch_executable("launch-path-candidate", &cwd) {
-            Ok(path) => println!("selected={}", path.display()),
-            Err(cause) => {
-                eprintln!("{cause}");
-                std::process::exit(cause.exit_code());
-            }
-        }
-    }
-
-    fn launch_path_search(include_runnable: bool) -> std::process::Output {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = TempDir::new().unwrap();
-        let access_denied = dir.path().join("access-denied");
-        let runnable = dir.path().join("runnable");
-        for entry in [&access_denied, &runnable] {
-            std::fs::create_dir(entry).unwrap();
-        }
-        let mode = if nix::unistd::geteuid().is_root() {
-            0o640
-        } else {
-            0o641
-        };
-        for (entry, mode) in [(&access_denied, mode), (&runnable, 0o755)] {
-            let command = entry.join("launch-path-candidate");
-            std::fs::write(&command, "#!/bin/sh\nexit 0\n").unwrap();
-            std::fs::set_permissions(&command, std::fs::Permissions::from_mode(mode)).unwrap();
-        }
-        let mut entries = vec![access_denied];
-        if include_runnable {
-            entries.push(runnable);
-        }
-        crate::cli::test_support::run_test_child(
-            Command::new(std::env::current_exe().unwrap())
-                .current_dir(dir.path())
-                .env("PATH", std::env::join_paths(entries).unwrap()),
-            test_path!(launch_path_child),
-        )
-    }
-
-    #[test]
-    fn launch_path_search_continues_past_a_file_the_caller_cannot_execute() {
-        let output = launch_path_search(true);
-        assert!(output.status.success(), "{:?}", output);
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        let selected = stdout
-            .lines()
-            .find_map(|line| line.strip_prefix("selected="))
-            .unwrap();
-        assert!(
-            Path::new(selected).ends_with("runnable/launch-path-candidate"),
-            "{stdout}"
-        );
-    }
-
-    #[test]
-    fn launch_path_search_reports_permission_denied_when_its_only_match_is_inaccessible() {
-        let output = launch_path_search(false);
-        assert_eq!(output.status.code(), Some(1), "{:?}", output);
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains("Permission denied"), "{stderr}");
-    }
-
-    #[test]
     fn native_executable_resolution_uses_the_first_absolute_path_entry_as_found() {
-        use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
-        fn executable(path: &std::path::Path) {
-            std::fs::write(path, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        assert_eq!(std::env::current_dir().unwrap(), manifest);
-        let in_cwd = tempfile::Builder::new()
-            .prefix(".path-test-")
-            .tempfile_in(manifest)
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let cwd = std::env::current_dir().unwrap();
+        let local = tempfile::NamedTempFile::new_in(&cwd).unwrap();
+        local
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o755))
             .unwrap();
-        std::fs::set_permissions(in_cwd.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let name = in_cwd
-            .path()
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_owned();
-        let relative = tempfile::Builder::new()
-            .prefix(".path-test-")
-            .tempdir_in(manifest)
-            .unwrap();
-        executable(&relative.path().join(&name));
-        let relative_entry = relative.path().file_name().unwrap().to_str().unwrap();
-        let absolute = tempfile::tempdir().unwrap();
-        let unusable = absolute.path().join("unusable");
-        let directory = absolute.path().join("directory");
-        let good = absolute.path().join("good");
-        let linked = absolute.path().join("linked");
-        let dangling = absolute.path().join("dangling");
-        for dir in [&unusable, &directory, &good, &linked, &dangling] {
-            std::fs::create_dir(dir).unwrap();
-        }
-        std::fs::write(unusable.join(&name), "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(unusable.join(&name), std::fs::Permissions::from_mode(0o644))
-            .unwrap();
-        std::fs::create_dir(directory.join(&name)).unwrap();
-        executable(&good.join(&name));
-        std::os::unix::fs::symlink(good.join(&name), linked.join(&name)).unwrap();
-        std::os::unix::fs::symlink(absolute.path().join("absent"), dangling.join(&name)).unwrap();
-        let search =
-            |entries: &[&str]| find_executable_in(&OsString::from(entries.join(":")), &name);
-        let good_entry = good.to_str().unwrap();
-        assert_eq!(
-            search(&[relative_entry, "", good_entry]),
-            Some(good.join(&name)),
-            "relative and empty entries are skipped even when they hold the binary"
-        );
-        assert_eq!(
-            search(&[good_entry, relative_entry, ""]),
-            Some(good.join(&name))
-        );
-        assert_eq!(search(&[relative_entry, ""]), None);
-        assert_eq!(
-            search(&[
-                dangling.to_str().unwrap(),
-                unusable.to_str().unwrap(),
-                directory.to_str().unwrap(),
-                good_entry,
-            ]),
-            Some(good.join(&name)),
-            "dangling links, non-executable files and directories are skipped"
-        );
-        assert_eq!(
-            search(&[linked.to_str().unwrap(), good_entry]),
-            Some(linked.join(&name)),
-            "a symbolic link is used as found"
-        );
-        assert_eq!(search(&[]), None);
+        let name = local.path().file_name().unwrap().to_str().unwrap();
+        let relative = TempDir::new_in(&cwd).unwrap();
+        symlink(local.path(), relative.path().join(name)).unwrap();
+        let unusable = TempDir::new().unwrap();
+        std::fs::write(unusable.path().join(name), b"").unwrap();
+        let directory = TempDir::new().unwrap();
+        std::fs::create_dir(directory.path().join(name)).unwrap();
+        let dangling = TempDir::new().unwrap();
+        symlink(dangling.path().join("absent"), dangling.path().join(name)).unwrap();
+        let linked = TempDir::new().unwrap();
+        let candidate = linked.path().join(name);
+        symlink(local.path(), &candidate).unwrap();
+        let path = std::env::join_paths([
+            Path::new(""),
+            relative.path().strip_prefix(&cwd).unwrap(),
+            directory.path(),
+            dangling.path(),
+            unusable.path(),
+            linked.path(),
+            &cwd,
+        ])
+        .unwrap();
+        assert_eq!(find_executable_in(&path, name), Some(candidate));
     }
 
     struct ProcessFixture {
@@ -690,11 +569,11 @@ mod tests {
     impl ProcessFixture {
         fn new() -> Self {
             Self {
-                dir: tempfile::tempdir().unwrap(),
+                dir: TempDir::new().unwrap(),
             }
         }
 
-        fn run(&self, script: &str, timeout: Option<u64>) -> Result<String, RunError> {
+        fn run(&self, script: &str, seconds: u64) -> Result<String, RunError> {
             let argv = vec![
                 "/bin/sh".to_owned(),
                 "-c".to_owned(),
@@ -702,21 +581,9 @@ mod tests {
                 "cafleet-process-test".to_owned(),
                 self.dir.path().to_str().unwrap().to_owned(),
             ];
-            match timeout {
-                Some(secs) => SystemRunner.run_for(&argv, Duration::from_secs(secs)),
-                None => SystemRunner.run(&argv),
-            }
-        }
-
-        fn write(&self, name: &str, bytes: &[u8]) {
-            std::fs::write(self.dir.path().join(name), bytes).unwrap();
-        }
-
-        fn assert_direct_child_reaped(&self, result: &Result<String, RunError>) {
+            let result = SystemRunner.run_for(&argv, Duration::from_secs(seconds));
             let pid = std::fs::read_to_string(self.dir.path().join("pid"))
-                .unwrap_or_else(|error| {
-                    panic!("child PID was not recorded: {error}; runner result: {result:?}")
-                })
+                .unwrap()
                 .parse::<i32>()
                 .unwrap();
             assert_eq!(
@@ -724,48 +591,20 @@ mod tests {
                 Err(Errno::ECHILD),
                 "the runner must reap its direct child before returning"
             );
+            result
         }
-    }
-
-    fn megabyte() -> Vec<u8> {
-        (0..1024 * 1024).map(|i| b'a' + (i % 26) as u8).collect()
-    }
-
-    #[test]
-    fn timed_runner_drains_simultaneous_megabyte_streams_on_success() {
-        let fixture = ProcessFixture::new();
-        let payload = megabyte();
-        fixture.write("payload", &payload);
-        let result = fixture.run(
-            "cat \"$1/payload\" & writer=$!; cat \"$1/payload\" >&2; wait \"$writer\"",
-            Some(10),
-        );
-        fixture.assert_direct_child_reaped(&result);
-        assert_eq!(result.unwrap().as_bytes(), payload);
     }
 
     #[test]
     fn timed_runner_drains_simultaneous_megabyte_streams_on_failure() {
         let fixture = ProcessFixture::new();
-        let payload = megabyte();
-        fixture.write("payload", &payload);
+        let payload = vec![b'a'; 1024 * 1024];
+        std::fs::write(fixture.dir.path().join("payload"), &payload).unwrap();
         let result = fixture.run(
-            "cat \"$1/payload\" & writer=$!; cat \"$1/payload\" >&2; wait \"$writer\"; exit 9",
-            Some(10),
+            "head -c 1048576 /dev/zero & writer=$!; cat \"$1/payload\" >&2; wait \"$writer\"; exit 9",
+            10,
         );
-        fixture.assert_direct_child_reaped(&result);
         assert!(matches!(result, Err(RunError::Failed { stderr }) if stderr.as_bytes() == payload));
-    }
-
-    #[test]
-    fn timed_runner_kills_and_reaps_a_sleeping_direct_child_within_five_seconds() {
-        let fixture = ProcessFixture::new();
-        let start = Instant::now();
-        let result = fixture.run("exec sleep 30", Some(2));
-        let elapsed = start.elapsed();
-        fixture.assert_direct_child_reaped(&result);
-        assert!(matches!(result, Err(RunError::Timeout)), "{result:?}");
-        assert!(elapsed < Duration::from_secs(5), "elapsed: {elapsed:?}");
     }
 
     #[test]
@@ -774,10 +613,9 @@ mod tests {
         let start = Instant::now();
         let result = fixture.run(
             "while :; do printf 'stdout flood\\n'; printf 'stderr flood\\n' >&2; done",
-            Some(2),
+            2,
         );
         let elapsed = start.elapsed();
-        fixture.assert_direct_child_reaped(&result);
         assert!(matches!(result, Err(RunError::Timeout)), "{result:?}");
         assert!(elapsed < Duration::from_secs(5), "elapsed: {elapsed:?}");
     }
@@ -786,9 +624,8 @@ mod tests {
     fn timed_runner_applies_deadline_after_child_exit_with_inherited_pipes_open() {
         let fixture = ProcessFixture::new();
         let start = Instant::now();
-        let result = fixture.run("sleep 6 & exit 0", Some(2));
+        let result = fixture.run("sleep 6 & exit 0", 2);
         let elapsed = start.elapsed();
-        fixture.assert_direct_child_reaped(&result);
         assert!(matches!(result, Err(RunError::Timeout)), "{result:?}");
         assert!(elapsed < Duration::from_secs(5), "elapsed: {elapsed:?}");
     }
@@ -797,112 +634,10 @@ mod tests {
     fn timed_runner_waits_for_child_exit_even_after_both_pipes_close() {
         let fixture = ProcessFixture::new();
         let start = Instant::now();
-        let result = fixture.run("exec 1>&- 2>&-; exec sleep 30", Some(2));
+        let result = fixture.run("exec 1>&- 2>&-; exec sleep 30", 2);
         let elapsed = start.elapsed();
-        fixture.assert_direct_child_reaped(&result);
         assert!(matches!(result, Err(RunError::Timeout)), "{result:?}");
         assert!(elapsed < Duration::from_secs(5), "elapsed: {elapsed:?}");
-    }
-
-    #[test]
-    fn timed_runner_decodes_successful_stdout_as_lossy_utf8() {
-        let fixture = ProcessFixture::new();
-        fixture.write("payload", b"a\xffb\xc3");
-        let result = fixture.run("cat \"$1/payload\"", Some(10));
-        fixture.assert_direct_child_reaped(&result);
-        assert_eq!(result.unwrap(), "a\u{fffd}b\u{fffd}");
-    }
-
-    #[test]
-    fn timed_runner_decodes_failed_stderr_as_lossy_utf8() {
-        let fixture = ProcessFixture::new();
-        fixture.write("payload", b"a\xffb\xc3");
-        let result = fixture.run("cat \"$1/payload\" >&2; exit 1", Some(10));
-        fixture.assert_direct_child_reaped(&result);
-        assert!(
-            matches!(result, Err(RunError::Failed { stderr }) if stderr == "a\u{fffd}b\u{fffd}")
-        );
-    }
-
-    #[test]
-    fn untimed_runner_preserves_large_output_and_reaps_child() {
-        let fixture = ProcessFixture::new();
-        let payload = megabyte();
-        fixture.write("payload", &payload);
-        let result = fixture.run(
-            "cat \"$1/payload\" & writer=$!; cat \"$1/payload\" >&2; wait \"$writer\"",
-            None,
-        );
-        fixture.assert_direct_child_reaped(&result);
-        assert_eq!(result.unwrap().as_bytes(), payload);
-    }
-
-    #[test]
-    fn runner_preserves_binary_not_found_classification() {
-        let fixture = ProcessFixture::new();
-        let missing = fixture.dir.path().join("missing-executable");
-        let result = SystemRunner.run_for(
-            &[missing.to_str().unwrap().to_owned()],
-            Duration::from_secs(1),
-        );
-        assert!(
-            matches!(result, Err(RunError::BinaryNotFound(_))),
-            "{result:?}"
-        );
-    }
-
-    struct EndlessReader {
-        max_read: usize,
-    }
-
-    impl Read for EndlessReader {
-        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            let count = buffer.len().min(self.max_read);
-            buffer[..count].fill(b'x');
-            Ok(count)
-        }
-    }
-
-    #[test]
-    fn per_stream_budget_is_64_kib_even_with_short_reads() {
-        for max_read in [3, 8192] {
-            let mut pipe = Some(EndlessReader { max_read });
-            let mut output = Vec::new();
-            drain_pipe(&mut pipe, &mut output, usize::MAX).unwrap();
-            assert_eq!(output, vec![b'x'; 64 * 1024]);
-            assert!(pipe.is_some());
-        }
-    }
-
-    #[test]
-    fn a_drained_stream_keeps_at_most_its_cap_while_still_reading_the_budget() {
-        let mut pipe = Some(EndlessReader { max_read: 8192 });
-        let mut output = Vec::new();
-        drain_pipe(&mut pipe, &mut output, 100).unwrap();
-        assert_eq!(output, vec![b'x'; 100]);
-        assert!(pipe.is_some());
-    }
-
-    #[test]
-    fn cleanup_retry_retries_interrupted_and_preserves_other_errors() {
-        let mut attempts = 0;
-        let result = retry_interrupted(|| {
-            attempts += 1;
-            match attempts {
-                1 | 2 => Err(io::Error::from(io::ErrorKind::Interrupted)),
-                _ => Ok("reaped"),
-            }
-        });
-        assert_eq!(result.unwrap(), "reaped");
-        assert_eq!(attempts, 3);
-        let mut attempts = 0;
-        let error = retry_interrupted::<()>(|| {
-            attempts += 1;
-            Err(io::Error::other("original wait failure"))
-        })
-        .unwrap_err();
-        assert_eq!(error.to_string(), "original wait failure");
-        assert_eq!(attempts, 1);
     }
 
     mod bounded_run {
@@ -943,153 +678,24 @@ mod tests {
             assert_eq!(waits, [(0, 14), (5, 9), (10, 4)]);
         }
 
-        struct DrainClock {
-            clock: TestClock,
-            stdout: std::os::fd::OwnedFd,
-            drain_cost: Duration,
-        }
-
-        impl Clock for DrainClock {
-            fn now(&self) -> Instant {
-                let mut pipe = [PollFd::new(self.stdout.as_fd(), PollFlags::POLLIN)];
-                let readable = retry_interrupted(|| Ok(poll(&mut pipe, 0u16)?)).unwrap();
-                if readable == 0 {
-                    self.clock.now() + self.drain_cost
-                } else {
-                    self.clock.now()
-                }
-            }
-
-            fn wall_now(&self) -> jiff::Timestamp {
-                self.clock.wall_now()
-            }
-
-            fn monotonic_sample(&self) -> crate::error::Result<crate::time::MonotonicSample> {
-                self.clock.monotonic_sample()
-            }
-
-            fn sleep(&self, duration: Duration) {
-                self.clock.sleep(duration);
-            }
-
-            fn shutdown_unit(&self) -> Duration {
-                self.clock.shutdown_unit()
-            }
-
-            fn kind(&self) -> crate::time::ClockKind {
-                self.clock.kind()
-            }
-        }
-
-        #[test]
-        fn poll_budget_accounts_for_the_time_spent_draining_before_the_wait() {
-            for (cost_ms, expected_waits) in [(7, &[5u16][..]), (12, &[][..])] {
-                let mut child = waiting_child();
-                child
-                    .child
-                    .stdin
-                    .as_mut()
-                    .unwrap()
-                    .write_all(b"ready")
-                    .unwrap();
-                let stdout = child
-                    .child
-                    .stdout
-                    .as_ref()
-                    .unwrap()
-                    .as_fd()
-                    .try_clone_to_owned()
-                    .unwrap();
-                let mut ready = [PollFd::new(stdout.as_fd(), PollFlags::POLLIN)];
-                assert_eq!(
-                    retry_interrupted(|| Ok(poll(&mut ready, 5000u16)?)).unwrap(),
-                    1
-                );
-                let start = Instant::now();
-                let clock = DrainClock {
-                    clock: TestClock::starting_at(start),
-                    stdout,
-                    drain_cost: Duration::from_millis(cost_ms),
-                };
-                let until = start + Duration::from_millis(12);
-                let mut waits = Vec::new();
-                let result = collect_until_with(&mut child, until, 8, &clock, |_, timeout| {
-                    waits.push(timeout);
-                    clock.clock.advance(Duration::from_millis(12));
-                    Ok(())
-                });
-                assert!(
-                    matches!(result, Err(BoundedFailure::Deadline { exited: false })),
-                    "drain cost {cost_ms} ms"
-                );
-                assert_eq!(waits, expected_waits, "drain cost {cost_ms} ms");
-            }
-        }
-
-        fn shell(dir: &Path, body: &str) -> std::path::PathBuf {
-            crate::coding_agent::test_support::executable_stub(dir, "bounded", body)
-        }
-
-        fn run(
-            program: &Path,
-            environment: &[(&str, &Path)],
-            bound: Duration,
-            cap: usize,
-        ) -> Result<BoundedOutput, BoundedFailure> {
-            for _ in 0..50 {
-                match run_until_exit(program, &[], environment, Instant::now() + bound, cap) {
-                    Err(BoundedFailure::NotStarted(cause))
-                        if cause.raw_os_error() == Some(nix::libc::ETXTBSY) =>
-                    {
-                        std::thread::sleep(Duration::from_millis(20))
-                    }
-                    result => return result,
-                }
-            }
-            panic!("an executable stub stayed busy")
-        }
-
-        fn failure(result: Result<BoundedOutput, BoundedFailure>) -> BoundedFailure {
-            match result {
-                Ok(output) => panic!("the bounded run fails, got {:?}", output.status),
-                Err(failure) => failure,
-            }
-        }
-
-        #[test]
-        fn a_finished_child_returns_its_status_streams_and_environment_without_a_polling_tail() {
-            let dir = tempfile::tempdir().unwrap();
-            let program = shell(
-                dir.path(),
-                "printf 'out=%s\\n' \"$BOUNDED_VALUE\"; printf 'err\\n' >&2; exit 3",
-            );
-            let started = Instant::now();
-            let output = run(
-                &program,
-                &[("BOUNDED_VALUE", Path::new("/srv/value"))],
-                Duration::from_secs(5),
-                4096,
+        fn run(script: &str, bound: Duration, cap: usize) -> Result<BoundedOutput, BoundedFailure> {
+            run_until_exit(
+                Path::new("/bin/sh"),
+                &["-c", script],
+                &[],
+                Instant::now() + bound,
+                cap,
             )
-            .unwrap_or_else(|_| panic!("the bounded run finishes"));
-            assert!(
-                started.elapsed() < Duration::from_secs(1),
-                "{:?}",
-                started.elapsed()
-            );
-            assert_eq!(output.status.code(), Some(3));
-            assert_eq!(output.stdout, b"out=/srv/value\n");
-            assert_eq!(output.stderr, b"err\n");
         }
 
         #[test]
         fn each_stream_keeps_at_most_its_cap_while_the_child_runs_to_exit() {
-            let dir = tempfile::tempdir().unwrap();
-            let program = shell(
-                dir.path(),
+            let output = run(
                 "head -c 200000 /dev/zero; head -c 200000 /dev/zero >&2",
-            );
-            let output = run(&program, &[], Duration::from_secs(5), 10)
-                .unwrap_or_else(|_| panic!("the bounded run finishes"));
+                Duration::from_secs(5),
+                10,
+            )
+            .unwrap_or_else(|_| panic!("the bounded run finishes"));
             assert!(output.status.success());
             assert_eq!(output.stdout, vec![0; 10]);
             assert_eq!(output.stderr, vec![0; 10]);
@@ -1097,37 +703,16 @@ mod tests {
 
         #[test]
         fn the_deadline_kills_a_running_child_and_reports_whether_it_had_exited() {
-            let dir = tempfile::tempdir().unwrap();
-            let running = shell(dir.path(), "exec /bin/sleep 30");
             let started = Instant::now();
+            let timeout = Duration::from_millis(300);
             assert!(matches!(
-                failure(run(&running, &[], Duration::from_millis(300), 4096)),
-                BoundedFailure::Deadline { exited: false }
+                run("exec /bin/sleep 30", timeout, 4096),
+                Err(BoundedFailure::Deadline { exited: false })
             ));
-            assert!(
-                started.elapsed() < Duration::from_secs(2),
-                "{:?}",
-                started.elapsed()
-            );
-            let held = tempfile::tempdir().unwrap();
-            let holding = shell(held.path(), "/bin/sleep 30 & exit 0");
+            assert!(started.elapsed() < Duration::from_secs(2));
             assert!(matches!(
-                failure(run(&holding, &[], Duration::from_millis(300), 4096)),
-                BoundedFailure::Deadline { exited: true }
-            ));
-        }
-
-        #[test]
-        fn a_missing_program_is_not_started() {
-            let dir = tempfile::tempdir().unwrap();
-            assert!(matches!(
-                failure(run(
-                    &dir.path().join("absent"),
-                    &[],
-                    Duration::from_secs(1),
-                    4096
-                )),
-                BoundedFailure::NotStarted(_)
+                run("/bin/sleep 6 & exit 0", timeout, 4096),
+                Err(BoundedFailure::Deadline { exited: true })
             ));
         }
     }
@@ -1135,104 +720,46 @@ mod tests {
     mod deferral_span_child_mask {
         use crate::multiplexer::CommandRunner;
         use crate::runtime::system::*;
-        use nix::sys::signal::SigSet;
-        use nix::sys::signal::Signal;
+        use nix::sys::signal::{SigSet, Signal};
 
-        const BLOCKED_PREFIX: &str = "cafleet-child-blocked-set:";
-        const TERMINATION_SIGNALS: [Signal; 3] = [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP];
+        const SENTINEL: &str = "termination mask verified";
 
-        /// A shell resets an inherited signal mask at startup, so the probe child is this test
-        /// binary, which reports the mask it was started with.
         #[test]
-        #[ignore = "owned subprocess entry: reports the signal mask it inherited"]
+        #[ignore = "owned subprocess entry for inherited signal masks"]
         fn blocked_set_child() {
             let blocked = SigSet::thread_get_mask().unwrap();
-            let names = Signal::iterator()
-                .filter(|signal| blocked.contains(*signal))
-                .map(|signal| signal.as_str())
-                .collect::<Vec<_>>();
-            println!("{BLOCKED_PREFIX}{}", names.join(" "));
+            for signal in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
+                assert!(blocked.contains(signal), "child did not block {signal}");
+            }
+            println!("{SENTINEL}");
         }
 
-        fn child_arguments() -> Vec<String> {
-            [
+        #[test]
+        fn children_spawned_inside_a_deferral_span_start_with_the_termination_signals_blocked() {
+            let executable = std::env::current_exe().unwrap();
+            let args = [
                 "--exact",
                 test_path!(blocked_set_child),
                 "--ignored",
                 "--nocapture",
                 "--test-threads=1",
-                "--quiet",
-            ]
-            .map(String::from)
-            .to_vec()
-        }
+            ];
+            let mut argv = vec![executable.to_str().unwrap().to_owned()];
+            argv.extend(args.map(String::from));
+            let _span = crate::time::DeferTermination::begin().unwrap();
+            let stdout = SystemRunner.run(&argv).unwrap();
+            assert!(stdout.contains(SENTINEL), "{stdout}");
 
-        fn reported_blocked_set(stdout: &[u8]) -> Vec<String> {
-            let stdout = String::from_utf8_lossy(stdout);
-            let line = stdout
-                .lines()
-                .find_map(|line| line.strip_prefix(BLOCKED_PREFIX))
-                .unwrap_or_else(|| panic!("the probe child reported its mask: {stdout:?}"));
-            line.split_whitespace().map(str::to_owned).collect()
-        }
-
-        struct SpawnPath {
-            name: &'static str,
-            blocked_set: fn() -> Vec<String>,
-        }
-
-        const SPAWN_PATHS: [SpawnPath; 2] = [
-            SpawnPath {
-                name: "the multiplexer client runner",
-                blocked_set: || {
-                    let mut argv = vec![std::env::current_exe().unwrap().display().to_string()];
-                    argv.extend(child_arguments());
-                    let stdout = SystemRunner
-                        .run(&argv)
-                        .unwrap_or_else(|error| panic!("{error:?}"));
-                    reported_blocked_set(stdout.as_bytes())
-                },
-            },
-            SpawnPath {
-                name: "the bounded run until exit",
-                blocked_set: || {
-                    let arguments = child_arguments();
-                    let arguments = arguments.iter().map(String::as_str).collect::<Vec<_>>();
-                    match run_until_exit(
-                        &std::env::current_exe().unwrap(),
-                        &arguments,
-                        &[],
-                        Instant::now() + Duration::from_secs(10),
-                        1 << 20,
-                    ) {
-                        Ok(output) => {
-                            assert!(
-                                output.status.success(),
-                                "{}",
-                                String::from_utf8_lossy(&output.stderr)
-                            );
-                            reported_blocked_set(&output.stdout)
-                        }
-                        Err(_) => panic!("the blocked-set probe ran to completion"),
-                    }
-                },
-            },
-        ];
-
-        #[test]
-        fn children_spawned_inside_a_deferral_span_start_with_the_termination_signals_blocked() {
-            for path in SPAWN_PATHS {
-                let span = crate::time::DeferTermination::begin().unwrap();
-                let blocked = (path.blocked_set)();
-                drop(span);
-                for signal in TERMINATION_SIGNALS {
-                    assert!(
-                        blocked.iter().any(|name| name == signal.as_str()),
-                        "{}: {signal} missing from the child's blocked set {blocked:?}",
-                        path.name
-                    );
-                }
-            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let output = run_until_exit(&executable, &args, &[], deadline, 1 << 20)
+                .unwrap_or_else(|_| panic!("the bounded child did not finish"));
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(stdout.contains(SENTINEL), "{stdout}");
         }
     }
 }

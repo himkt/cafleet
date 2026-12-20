@@ -415,14 +415,15 @@ impl Registration {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
+    use crate::runtime::system::test_support::TestChild;
     use crate::runtime::test_support::FixtureProcessTable;
     use std::cell::RefCell;
-    use std::process::{Child, Command};
+    use std::process::Command;
 
     pub(crate) struct Launch {
         pub(crate) session: Session,
         pub(crate) table: FixtureProcessTable,
-        child: RefCell<Child>,
+        child: RefCell<TestChild>,
     }
 
     impl Launch {
@@ -456,10 +457,8 @@ pub(crate) mod test_support {
         }
 
         fn published(conn: &Connection, session: Session) -> Self {
-            let child = Command::new("sleep").arg("60").spawn().unwrap();
-            let native = ProcessIdentity::read(i64::from(child.id()))
-                .unwrap()
-                .unwrap();
+            let child = TestChild::new(Command::new("sleep").arg("60").spawn().unwrap());
+            let native = child.identity();
             session.publish_child(conn, &native).unwrap();
             let table = FixtureProcessTable::new(2_000_000)
                 .process(2_000_000, native.pid, &["cafleet", "fleet", "create"])
@@ -491,14 +490,17 @@ pub(crate) mod test_support {
             }
         }
 
-        pub(crate) fn bind(&self, conn: &mut Connection) -> Binding {
-            let reg = Registration::discover(
+        pub(super) fn discover(&self, conn: &Connection) -> Result<Registration> {
+            Registration::discover(
                 conn,
                 &caller::walk(&self.table),
                 &self.table,
                 CodingAgent::Codex,
             )
-            .unwrap();
+        }
+
+        pub(crate) fn bind(&self, conn: &mut Connection) -> Binding {
+            let reg = self.discover(conn).unwrap();
             broker::register_fleet(conn, "bound", |tx, fleet_id| {
                 reg.bind(tx, fleet_id)?;
                 Ok(broker::NewPlacement::director(
@@ -515,12 +517,6 @@ pub(crate) mod test_support {
             })
             .unwrap();
             self.session.binding(conn).unwrap().unwrap()
-        }
-    }
-
-    impl Drop for Launch {
-        fn drop(&mut self) {
-            self.stop_native();
         }
     }
 }
@@ -570,63 +566,13 @@ mod tests {
         let copy = dir.path().join("copied.db");
         std::fs::copy(&original, &copy).unwrap();
         let prove_refusal = |db: &Connection| {
-            assert!(
-                Registration::discover(
-                    db,
-                    &caller::walk(&launch.table),
-                    &launch.table,
-                    CodingAgent::Codex
-                )
-                .is_err()
-            );
+            assert!(launch.discover(db).is_err());
             assert!(launch.session.binding(db).is_err());
         };
         prove_refusal(&Connection::open(&copy).unwrap());
         std::fs::rename(copy, &original).unwrap();
         prove_refusal(&conn);
         prove_refusal(&Connection::open(original).unwrap());
-    }
-
-    #[test]
-    fn publication_fences_process_generations_and_detach_preserves_inbox() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
-        let launch = Launch::new(&conn);
-        assert!(launch.session.binding(&conn).unwrap().is_none());
-        let bound = launch.bind(&mut conn);
-        let retained =
-            broker::send_message(&mut conn, bound.director_id, bound.director_id, "retained")
-                .unwrap();
-        for change in [
-            "PRAGMA application_id=1128351289",
-            "UPDATE cafleet_database SET cafleet_version='different'",
-        ] {
-            let tx = conn.transaction().unwrap();
-            tx.execute_batch(change).unwrap();
-            assert!(launch.session.binding(&tx).is_err());
-            tx.rollback().unwrap();
-        }
-        let tx = conn.transaction().unwrap();
-        tx.execute(
-            "UPDATE director_sessions SET native_started_at='another-generation'",
-            [],
-        )
-        .unwrap();
-        assert!(launch.session.binding(&tx).is_err());
-        tx.rollback().unwrap();
-        assert_eq!(launch.session.binding(&conn).unwrap(), Some(bound.clone()));
-        launch.session.remove(&conn).unwrap();
-        assert!(launch.session.binding(&conn).is_err());
-        assert_eq!(
-            broker::get_message(&conn, retained.message_id).unwrap(),
-            retained
-        );
-        assert_eq!(
-            broker::require_live_fleet(&conn, bound.fleet_id)
-                .unwrap()
-                .director_member_id,
-            bound.director_id
-        );
     }
 
     #[test]
@@ -656,7 +602,7 @@ mod tests {
         )
         .unwrap();
         assert!(launch.session.remove(&conn).is_err());
-        assert_eq!(launch.session.binding(&conn).unwrap(), Some(bound));
+        assert_eq!(launch.session.binding(&conn).unwrap(), Some(bound.clone()));
         assert_eq!(broker::get_message(&conn, head.message_id).unwrap(), head);
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -674,6 +620,8 @@ mod tests {
             })
             .unwrap();
         assert_eq!(sessions, 0);
+        let fleet = broker::require_live_fleet(&conn, bound.fleet_id).unwrap();
+        assert_eq!(fleet.director_member_id, director);
         let settled = broker::get_message(&conn, head.message_id).unwrap();
         assert_eq!(settled.status, broker::MessageStatus::Uncertain);
         assert_eq!(settled.status_timestamp, reserved_at);
@@ -689,13 +637,7 @@ mod tests {
         let mut conn = initialized_file_conn(&dir);
         let launch = Launch::new(&conn);
         let mut other = Connection::open(conn.path().unwrap()).unwrap();
-        let contender = Registration::discover(
-            &other,
-            &caller::walk(&launch.table),
-            &launch.table,
-            CodingAgent::Codex,
-        )
-        .unwrap();
+        let contender = launch.discover(&other).unwrap();
         let bound = launch.bind(&mut conn);
         let conflict = broker::register_fleet(&mut other, "contender", |tx, _| {
             contender.require_unbound(tx)?;
@@ -707,15 +649,5 @@ mod tests {
             bound.fleet_id, bound.director_id
         )));
         assert_eq!(broker::list_fleets(&other).unwrap().len(), 1);
-        let tx = conn.transaction().unwrap();
-        broker::delete_fleet_rows(&tx, bound.fleet_id).unwrap();
-        assert!(launch.session.binding(&tx).unwrap().is_none());
-        tx.rollback().unwrap();
-        assert_eq!(launch.session.binding(&conn).unwrap(), Some(bound.clone()));
-        let tx = conn.transaction().unwrap();
-        broker::delete_fleet_rows(&tx, bound.fleet_id).unwrap();
-        tx.commit().unwrap();
-        assert!(launch.session.binding(&conn).unwrap().is_none());
-        assert_ne!(launch.bind(&mut conn).fleet_id, bound.fleet_id);
     }
 }

@@ -703,2534 +703,674 @@ fn perform(
 }
 
 #[cfg(test)]
-mod tests {
-    use rusqlite::Connection;
-    use serde_json::json;
-
-    use crate::broker::runtime as storage;
-    use crate::broker::runtime::*;
-    use crate::db::test_support::TableSnapshot;
-    use crate::error::CafleetError;
-    use crate::runtime::recovery::test_support::*;
-    use crate::runtime::*;
-    use std::time::Duration;
-    use std::time::Instant;
-
-    #[test]
-    fn preview_reservation_recovery_retires_the_head_after_exclusive_takeover() {
-        use crate::broker;
-
-        for (name, missing_runtime, completed_first_part) in [
-            ("ordinary takeover before result", false, false),
-            ("ordinary takeover between parts", false, true),
-            ("missing runtime before result", true, false),
-            ("missing runtime between parts", true, true),
-        ] {
-            let mut case = Case::new();
-            let before = case.fixture.run.clone();
-            let conn = &mut case.fixture.conn;
-            let head =
-                broker::send_message(conn, before.director_member_id, before.member_id, "head")
-                    .unwrap();
-            let follow_up = broker::send_message(
-                conn,
-                before.director_member_id,
-                before.member_id,
-                "follow-up",
-            )
-            .unwrap();
-            let reservation = broker::PreviewReservation {
-                recipient: before.member_id,
-                message_id: head.message_id,
-                total: 2,
-                written: 0,
-            };
-            let tx = conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .unwrap();
-            reservation.reserve(&tx, NOW).unwrap();
-            tx.commit().unwrap();
-            if completed_first_part {
-                let tx = conn
-                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                    .unwrap();
-                reservation.complete(&tx, &head.created_at).unwrap();
-                tx.commit().unwrap();
-            }
-
-            let mut host = new_host();
-            let report = recover_member_with_host(
-                conn,
-                &case.settings,
-                before.member_id,
-                host.deadline,
-                &mut host,
-            )
-            .unwrap();
-            assert!(
-                matches!(report.outcome, RecoveryOutcome::LiveOrUnreachable),
-                "{name}"
-            );
-            assert_eq!(
-                storage::get_run(conn, before.run_id).unwrap().owner(),
-                before.owner(),
-                "{name}"
-            );
-            assert_eq!(
-                broker::get_message(conn, head.message_id).unwrap(),
-                head,
-                "{name}"
-            );
-
-            case.release();
-            if missing_runtime {
-                std::fs::remove_file(&case.artifacts.paths.owner_lock).unwrap();
-            }
-            let report = case.recover(&mut new_host()).unwrap();
-            assert!(
-                matches!(report.outcome, RecoveryOutcome::Recovered),
-                "{name}"
-            );
-            let conn = &case.fixture.conn;
-            let current = storage::get_run(conn, before.run_id).unwrap();
-            assert_eq!(current.owner_kind, OwnerKind::Reconciler, "{name}");
-            assert_eq!(current.owner_epoch, before.owner_epoch + 1, "{name}");
-            let settled = broker::get_message(conn, head.message_id).unwrap();
-            assert_eq!(settled.status, broker::MessageStatus::Uncertain, "{name}");
-            assert_eq!(settled.status_timestamp, NOW, "{name}");
-            assert_eq!(
-                broker::oldest_queued_message(conn, before.member_id).unwrap(),
-                Some(follow_up),
-                "{name}"
-            );
-        }
-    }
-
-    mod unpublished_history {
-        use crate::runtime::recovery::test_support::descriptor::identity as metadata;
-        use crate::runtime::recovery::test_support::relationships::retained_history;
-        use crate::runtime::recovery::tests::*;
-        use std::path::PathBuf;
-
-        struct ArtifactWitness {
-            path: PathBuf,
-            identity: (u64, u64, u64, i64, i64),
-        }
-        fn lose_artifacts(case: &mut Case, directory: bool) -> ArtifactWitness {
-            let launch = LaunchDescriptor::new(&case.fixture.run, case.fixture.spec()).unwrap();
-            case.artifacts.write_descriptor(&launch).unwrap();
-            let descriptor = case.artifacts.paths.descriptor.clone();
-            let identity = metadata(&descriptor);
-            case.release();
-            let path = if directory {
-                let retained = case.fixture._dir.path().join("retained-runtime");
-                std::fs::rename(&case.artifacts.paths.run_dir, &retained).unwrap();
-                retained.join(descriptor.file_name().unwrap())
-            } else {
-                std::fs::remove_file(&case.artifacts.paths.owner_lock).unwrap();
-                descriptor
-            };
-            ArtifactWitness { path, identity }
-        }
-        fn original_terminal(status: RunStatus) -> Case {
-            let mut case = Case::new();
-            let event = ObservedTransition {
-                run_id: case.fixture.run.run_id,
-                event_seq: 1,
-                episode_seq: None,
-                kind: RuntimeEventKind::CoverageUnknown,
-                classification: None,
-                observed_at: NOW.into(),
-                evidence_json: evidence(&case.fixture.run, 1),
-                close_reason: None,
-                cause_json: Some(json!({"kind":"coverage_unknown"})),
-            };
-            storage::persist_transition(
-                &mut case.fixture.conn,
-                &case.fixture.run.owner(),
-                &event,
-                PersistenceMode::Live,
-            )
-            .unwrap();
-            case.fixture.conn.execute(
-        "UPDATE member_runs SET status=?1,cleanup_state='incomplete',exit_code=?2,ended_at=?3,cleanup_diagnostics_json=?4 WHERE run_id=?5",
-        rusqlite::params![status.as_str(), if status == RunStatus::Exited { Some(7) } else { None }, NOW, json!([{"kind":"retained_terminal_history"}]).to_string(), case.fixture.run.run_id],
-    ).unwrap();
-            case.refresh();
-            case
-        }
-        fn recover_missing(case: &mut Case) -> TestResult<RecoveryReport> {
-            let mut host = new_host();
-            let result = recover_member_with_host(
-                &mut case.fixture.conn,
-                &case.settings,
-                case.fixture.run.member_id,
-                host.deadline,
-                &mut host,
-            );
-            assert!(!host.calls.iter().any(|name| name == "cleanup"));
-            result
-        }
-        fn assert_terminal_bookkeeping(
-            case: &Case,
-            report: &RecoveryReport,
-            before: &RunRecord,
-            status: RunStatus,
-            prior: &[TableSnapshot],
-            artifact: &ArtifactWitness,
-        ) {
-            let current = storage::get_run(&case.fixture.conn, before.run_id).unwrap();
-            assert!(matches!(report.outcome, RecoveryOutcome::Recovered));
-            assert_eq!(report.status, status);
-            assert_eq!(current.status, status);
-            assert_eq!(current.owner_epoch, before.owner_epoch + 1);
-            assert_eq!(current.owner_kind, OwnerKind::Reconciler);
-            let process = ProcessIdentity::current().unwrap();
-            assert_eq!(current.owner_pid, process.pid);
-            assert_eq!(current.owner_start_identity, process.start_identity);
-            assert_eq!(current.exit_code, before.exit_code);
-            assert_eq!(current.cleanup_state, CleanupState::Complete);
-            assert_eq!(
-                current.recovery_origin_status,
-                before.recovery_origin_status.or(Some(before.status))
-            );
-            assert_eq!(retained_history(&case.fixture.conn), prior);
-            assert_eq!(
-                metadata(&artifact.path),
-                artifact.identity,
-                "database-only bookkeeping preserves surviving runtime artifact identity and metadata"
-            );
-            let diagnostics = current
-                .cleanup_diagnostics_json
-                .as_ref()
-                .unwrap()
-                .to_string();
-            assert!(diagnostics.contains("runtime_path_missing"));
-        }
-
-        fn original_history_cases(status: RunStatus) {
-            for directory in [false, true] {
-                let mut case = original_terminal(status);
-                let before = case.fixture.run.clone();
-                let prior = retained_history(&case.fixture.conn);
-                let artifact = lose_artifacts(&mut case, directory);
-                let report = recover_missing(&mut case).unwrap();
-                assert_terminal_bookkeeping(&case, &report, &before, status, &prior, &artifact);
-                assert!(
-                    storage::get_run(&case.fixture.conn, before.run_id)
-                        .unwrap()
-                        .cleanup_diagnostics_json
-                        .unwrap()
-                        .to_string()
-                        .contains("retained_terminal_history")
-                );
-            }
-        }
-        #[test]
-        fn runner_recovery_machine_missing_paths_preserve_original_exited_and_failed_history() {
-            original_history_cases(RunStatus::Exited);
-            original_history_cases(RunStatus::Failed);
-        }
-
-        #[test]
-        fn runner_recovery_machine_missing_paths_keep_committed_native_exit_code_signal_and_message()
-         {
-            for directory in [false, true] {
-                let mut case = Case::new();
-                case.exited_pending_cleanup(None, Some(15));
-                let before = case.fixture.run.clone();
-                let prior = retained_history(&case.fixture.conn);
-                let artifact = lose_artifacts(&mut case, directory);
-                let report = recover_missing(&mut case).unwrap();
-                assert_terminal_bookkeeping(
-                    &case,
-                    &report,
-                    &before,
-                    RunStatus::Exited,
-                    &prior,
-                    &artifact,
-                );
-                assert_eq!(events(&case).len(), 1);
-            }
-        }
-
-        #[test]
-        fn runner_recovery_terminal_bookkeeping_faults_rollback_atomically_then_retry_without_events()
-         {
-            use crate::db::test_support::FaultPlan;
-            const FAULTS: &[(&str, FaultPlan)] = &[
-                (
-                    "owner",
-                    FaultPlan::Abort {
-                        trigger: "fail_history",
-                        on: "BEFORE UPDATE OF owner_epoch ON member_runs",
-                        message: "owned history owner fault",
-                    },
-                ),
-                (
-                    "diagnostic",
-                    FaultPlan::Abort {
-                        trigger: "fail_history",
-                        on: "BEFORE UPDATE OF cleanup_diagnostics_json ON member_runs",
-                        message: "owned history diagnostic fault",
-                    },
-                ),
-                (
-                    "finish",
-                    FaultPlan::Abort {
-                        trigger: "fail_history",
-                        on: "BEFORE UPDATE OF cleanup_state ON member_runs WHEN NEW.cleanup_state='complete'",
-                        message: "owned history finish fault",
-                    },
-                ),
-                ("commit", FaultPlan::RefuseCommit),
-            ];
-            for &(fault, plan) in FAULTS {
-                let mut case = original_terminal(RunStatus::Failed);
-                let before_run = case.fixture.run.clone();
-                let prior = retained_history(&case.fixture.conn);
-                let artifact = lose_artifacts(&mut case, false);
-                plan.arm(&mut case.fixture.conn);
-                let before = rows(&case.fixture.conn);
-                let result = recover_missing(&mut case);
-                plan.clear(&mut case.fixture.conn);
-                assert!(result.is_err(), "{fault}");
-                assert_eq!(rows(&case.fixture.conn), before, "{fault}");
-                assert_eq!(metadata(&artifact.path), artifact.identity, "{fault}");
-                if fault == "commit" {
-                    let report = recover_missing(&mut case).unwrap();
-                    assert_terminal_bookkeeping(
-                        &case,
-                        &report,
-                        &before_run,
-                        RunStatus::Failed,
-                        &prior,
-                        &artifact,
-                    );
-                }
-            }
-        }
-    }
-
-    mod unpublished_missing_paths {
-        use crate::runtime::recovery::test_support::missing_paths::*;
-        use crate::runtime::recovery::tests::*;
-        #[test]
-        fn runner_recovery_missing_path_machine_termination_commits_one_atomic_database_only_loss()
-        {
-            let mut case = Case::new();
-            persist_opening(&mut case);
-            let original = case.fixture.run.clone();
-            missing_lock(&mut case);
-            let mut host = new_host();
-            let report = case.recover(&mut host).unwrap();
-            assert_loss(&case, &report, &original);
-            assert!(!case.artifacts.paths.owner_lock.exists());
-        }
-
-        #[test]
-        fn runner_recovery_of_a_released_runner_closes_its_interaction_and_records_one_runner_lost()
-        {
-            let mut case = Case::new();
-            persist_opening(&mut case);
-            case.release();
-            let report = case.recover(&mut new_host()).unwrap();
-            assert!(
-                matches!(report.outcome, RecoveryOutcome::Recovered),
-                "{:?}",
-                report.outcome
-            );
-            assert_eq!(report.status, RunStatus::Lost);
-            let kinds = |case: &Case| {
-                events(case)
-                    .iter()
-                    .map(|row| row.event.kind)
-                    .collect::<Vec<_>>()
-            };
-            let expected = [
-                RuntimeEventKind::InteractionOpened,
-                RuntimeEventKind::InteractionClosed,
-                RuntimeEventKind::RunnerLost,
-            ];
-            assert_eq!(kinds(&case), expected);
-            assert_eq!(
-                events(&case)[1].interaction.as_ref().unwrap().close_reason,
-                Some(InteractionCloseReason::MonitorLost)
-            );
-            let _ = case.recover(&mut new_host());
-            assert_eq!(kinds(&case), expected, "a second pass records nothing new");
-        }
-
-        fn deferred_receipt(case: &Case, key: &str, settled_reason: Option<&str>) -> i64 {
-            InputRow {
-                key,
-                state: if settled_reason.is_some() {
-                    "settled"
-                } else {
-                    "ready"
-                },
-                disposition: settled_reason.map(|_| "not_submitted"),
-                delivery_reason: settled_reason,
-                deferred: true,
-                ..InputRow::default()
-            }
-            .insert(case)
-        }
-
-        #[test]
-        fn result_replay_recovers_one_receipt_and_its_inbox_message() {
-            use storage::test_support::{assert_one_inbox_result, persist_result};
-
-            let mut case = Case::new();
-            let input_id = deferred_receipt(&case, "prompt:stopped", Some("runner_stopped"));
-            let already_published =
-                deferred_receipt(&case, "prompt:already-published", Some("runner_stopped"));
-            persist_result(
-                &mut case.fixture.conn,
-                &case.fixture.run,
-                1,
-                storage::input_delivery_result_cause(already_published, "zero_bytes", None),
-            );
-            case.release();
-            for _ in 0..2 {
-                case.recover(&mut new_host()).unwrap();
-                assert_one_inbox_result(&case.fixture.conn, &case.fixture.run, input_id);
-                assert_one_inbox_result(&case.fixture.conn, &case.fixture.run, already_published);
-            }
-        }
-
-        #[test]
-        fn runner_recovery_missing_path_settles_queued_receipts_runner_lost_and_publishes_durable_results_once()
-         {
-            let mut case = Case::new();
-            persist_opening(&mut case);
-            let queued = deferred_receipt(&case, "prompt:queued", None);
-            let unpublished = deferred_receipt(&case, "prompt:unpublished", Some("runner_stopped"));
-            let uncertain = InputRow {
-                key: "prompt:uncertain",
-                state: "uncertain",
-                delivery_method: Some("profile"),
-                stop_cause: Some("runner_stopped"),
-                deferred: true,
-                ..InputRow::default()
-            }
-            .insert(&case);
-            missing_lock(&mut case);
-            let report = case.recover(&mut new_host()).unwrap();
-            assert!(matches!(report.outcome, RecoveryOutcome::Recovered));
-            assert_eq!(report.status, RunStatus::Lost);
-            let lost = storage::get_input(&case.fixture.conn, queued).unwrap();
-            assert_eq!(lost.state, InputState::Settled);
-            assert_eq!(lost.disposition, Some(InputDisposition::NotSubmitted));
-            assert_eq!(lost.delivery_reason.as_deref(), Some("runner_lost"));
-            assert_eq!(
-                storage::get_input(&case.fixture.conn, unpublished)
-                    .unwrap()
-                    .delivery_reason
-                    .as_deref(),
-                Some("runner_stopped")
-            );
-            for input_id in [queued, unpublished, uncertain] {
-                assert_eq!(
-                    delivery_results(&case, input_id).len(),
-                    1,
-                    "input {input_id}"
-                );
-            }
-            let published_cause = |input_id: i64| -> Option<String> {
-                delivery_results(&case, input_id)[0]["cause"]["kind"]
-                    .as_str()
-                    .map(str::to_owned)
-            };
-            assert_eq!(
-                published_cause(uncertain).as_deref(),
-                Some("runner_stopped")
-            );
-            assert_eq!(published_cause(queued), None);
-            assert_eq!(published_cause(unpublished), None);
-            case.recover(&mut new_host()).unwrap();
-            for input_id in [queued, unpublished, uncertain] {
-                assert_eq!(
-                    delivery_results(&case, input_id).len(),
-                    1,
-                    "a repeated recovery publishes input {input_id} once"
-                );
-            }
-        }
-
-        #[test]
-        fn runner_recovery_missing_path_uses_current_lifecycle_for_atomic_archived_closure_and_loss()
-         {
-            use crate::runtime::recovery::test_support::relationships::LIFECYCLES;
-            use crate::runtime::recovery::test_support::relationships::end_lifecycle;
-            for lifecycle in LIFECYCLES {
-                let mut case = Case::new();
-                let opening = persist_opening(&mut case);
-                end_lifecycle(&mut case, lifecycle);
-                missing_lock(&mut case);
-                case.recover(&mut new_host()).unwrap();
-                let committed = events(&case);
-                assert_eq!(committed[0].event, opening);
-                assert_eq!(committed.len(), 3);
-                assert!(committed[1..].iter().all(|row| row.event.notification_state
-                    == NotificationState::Archived
-                    && row.event.message_id.is_none()
-                    && row.event.archive_reason == Some(lifecycle.archive_reason())));
-            }
-        }
-
-        #[test]
-        fn runner_recovery_missing_path_faults_rollback_owner_provenance_counters_episode_and_events_together()
-         {
-            use crate::db::test_support::FaultPlan;
-            const FAULTS: &[(&str, FaultPlan)] = &[
-                (
-                    "owner",
-                    FaultPlan::Abort {
-                        trigger: "fault",
-                        on: "BEFORE UPDATE OF owner_epoch ON member_runs",
-                        message: "injected owner failure",
-                    },
-                ),
-                (
-                    "provenance",
-                    FaultPlan::Abort {
-                        trigger: "fault",
-                        on: "BEFORE UPDATE OF cleanup_diagnostics_json ON member_runs",
-                        message: "injected provenance failure",
-                    },
-                ),
-                (
-                    "closure",
-                    FaultPlan::Abort {
-                        trigger: "fault",
-                        on: "BEFORE INSERT ON member_runtime_events WHEN NEW.kind='interaction_closed'",
-                        message: "injected closure failure",
-                    },
-                ),
-                (
-                    "loss",
-                    FaultPlan::Abort {
-                        trigger: "fault",
-                        on: "BEFORE INSERT ON member_runtime_events WHEN NEW.kind='runner_lost'",
-                        message: "injected loss failure",
-                    },
-                ),
-                (
-                    "terminal",
-                    FaultPlan::Abort {
-                        trigger: "fault",
-                        on: "BEFORE UPDATE OF status ON member_runs WHEN NEW.status='lost'",
-                        message: "injected terminal failure",
-                    },
-                ),
-                ("commit", FaultPlan::RefuseCommit),
-            ];
-            for &(fault, plan) in FAULTS {
-                let mut case = Case::new();
-                persist_opening(&mut case);
-                missing_lock(&mut case);
-                plan.arm(&mut case.fixture.conn);
-                let before = rows(&case.fixture.conn);
-                let mut host = new_host();
-                let result = case.recover(&mut host);
-                plan.clear(&mut case.fixture.conn);
-                assert!(result.is_err(), "{fault}");
-                assert_eq!(rows(&case.fixture.conn), before, "{fault}");
-            }
-        }
-
-        #[test]
-        fn runner_recovery_missing_path_expiry_after_takeover_rolls_back_the_transaction() {
-            use crate::time::Clock;
-
-            let mut case = Case::new();
-            persist_opening(&mut case);
-            missing_lock(&mut case);
-            let before = rows(&case.fixture.conn);
-            let mut host = new_host();
-            let clock = host.virtual_clock.clone().expect("a virtual host");
-            let deadline = host.deadline;
-            case.fixture
-                .conn
-                .update_hook(Some(move |_, _: &str, table: &str, _| {
-                    if table == "member_runs" && clock.now() < deadline {
-                        clock.advance(deadline.duration_since(clock.now()));
-                    }
-                }))
-                .unwrap();
-            let result = case.recover(&mut host);
-            assert!(matches!(result, Err(CafleetError::DeadlineExceeded)));
-            assert_eq!(host.clock.now(), deadline);
-            assert_eq!(rows(&case.fixture.conn), before);
-        }
-
-        #[test]
-        fn runner_recovery_missing_path_revalidates_epoch_and_placement_after_the_write_lock() {
-            type Change = (&'static str, fn(&Connection, &RunRecord));
-            let changes: [Change; 2] = [
-                ("epoch", |conn, run| bump_epoch(conn, run.run_id)),
-                ("placement", |conn, run| {
-                    assert_eq!(
-                        conn.execute(
-                            "UPDATE member_placements SET mux_session=mux_session || '-changed'
-                             WHERE member_id=?1",
-                            [run.member_id],
-                        )
-                        .unwrap(),
-                        1
-                    );
-                }),
-            ];
-            for (name, change) in changes {
-                assert_takeover_refused(name, change);
-            }
-        }
-
-        fn assert_takeover_refused(name: &str, change: fn(&Connection, &RunRecord)) {
-            use std::sync::mpsc;
-            let mut case = Case::new();
-            persist_opening(&mut case);
-            missing_lock(&mut case);
-            let original = case.fixture.run.clone();
-            let path = case.fixture.conn.path().unwrap().to_owned();
-            let (start_tx, start_rx) = mpsc::sync_channel(1);
-            let (held_tx, held_rx) = mpsc::sync_channel(1);
-            let mut start_tx = Some(start_tx);
-            let mut host = new_host();
-            host.action = Some(Box::new(move |boundary, _, deadline| {
-                if boundary == "before_takeover"
-                    && let Some(start) = start_tx.take()
-                {
-                    start.send(()).unwrap();
-                    held_rx
-                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                        .unwrap();
-                }
-                Ok(())
-            }));
-            let expected = std::thread::scope(|scope| {
-                let writer = scope.spawn(move || {
-                    start_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-                    let writer = Connection::open(path).unwrap();
-                    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-                    change(&writer, &original);
-                    let expected = rows(&writer);
-                    held_tx.send(()).unwrap();
-                    std::thread::sleep(Duration::from_millis(80));
-                    writer.execute_batch("COMMIT").unwrap();
-                    expected
-                });
-                let error = case.recover(&mut host).unwrap_err();
-                assert_eq!(
-                    error.message(),
-                    "runtime ownership or placement changed during recovery",
-                    "{name}"
-                );
-                writer.join().unwrap()
-            });
-            assert_eq!(rows(&case.fixture.conn), expected, "{name}");
-        }
-    }
-
-    use std::sync::Arc;
-
-    mod descriptor {
-        use crate::runtime::artifacts::test_support::mutate_descriptor_identity;
-        use crate::runtime::recovery::test_support::descriptor::*;
-        use crate::runtime::recovery::tests::*;
-        #[test]
-        fn runner_recovery_verified_recovery_removes_its_private_descriptor() {
-            let mut case = described_run();
-            let report = case.recover(&mut new_host()).unwrap();
-            assert!(matches!(report.outcome, RecoveryOutcome::Recovered));
-            assert_eq!(report.status, RunStatus::Lost);
-            secret_free(&serde_json::to_string(&report.cleanup_diagnostics).unwrap());
-            assert!(
-                !case.artifacts.paths.descriptor.exists(),
-                "successful creator cleanup removes its launch descriptor"
-            );
-        }
-
-        #[test]
-        fn runner_recovery_historical_descriptor_survives_reconciler_retries_until_verified_removal()
-         {
-            let mut case = described_run();
-            let bytes = owned_bytes(&case);
-            let original_epoch = case.fixture.run.owner_epoch;
-            for increment in 1..=2 {
-                let mut host = new_host();
-                host.action = Some(Box::new(|boundary, _, _| {
-                    if boundary == "before_finish" {
-                        return Err(CafleetError::App(
-                            "owned descriptor completion interruption".into(),
-                        ));
-                    }
-                    Ok(())
-                }));
-                assert!(case.recover(&mut host).is_err());
-                assert!(host.calls.iter().any(|name| name == "before_finish"));
-                case.refresh();
-                assert_eq!(case.fixture.run.owner_epoch, original_epoch + increment);
-                assert_eq!(case.fixture.run.cleanup_state, CleanupState::Incomplete);
-                assert!(
-                    owned_bytes(&case) == bytes,
-                    "interrupted cleanup retains its original descriptor"
-                );
-                assert_eq!(events(&case).len(), 1);
-            }
-            let report = case.recover(&mut new_host()).unwrap();
-            assert!(matches!(report.outcome, RecoveryOutcome::Recovered));
-            assert_eq!(events(&case).len(), 1);
-            assert!(
-                !case.artifacts.paths.descriptor.exists(),
-                "a positive historical epoch remains removable after legitimate takeovers"
-            );
-        }
-
-        #[test]
-        fn runner_recovery_foreign_epoch_before_unlink_preserves_descriptor() {
-            let mut case = described_run();
-            let original = owned_bytes(&case);
-            let database = case.fixture.conn.path().unwrap().to_owned();
-            let mut host = new_host();
-            host.action = Some(Box::new(move |boundary, run, _| {
-                if boundary != "before_finish" {
-                    return Ok(());
-                }
-                let conn = Connection::open(&database).unwrap();
-                assert!(RunLock::acquire(&conn, &run.owner()).unwrap().is_none());
-                bump_epoch(&conn, run.run_id);
-                Ok(())
-            }));
-            let result = case.recover(&mut host);
-            assert!(host.calls.iter().any(|name| name == "before_finish"));
-            incomplete(&case, result);
-            assert!(
-                owned_bytes(&case) == original,
-                "the refused descriptor remains unchanged"
-            );
-        }
-
-        #[test]
-        fn runner_recovery_refuses_a_foreign_nonce_or_symlink_privately() {
-            let cases = ["nonce", "symlink"];
-            for damage in cases {
-                let mut case = described_run();
-                let path = case.artifacts.paths.descriptor.clone();
-                if damage == "nonce" {
-                    mutate_descriptor_identity(&path, |id| id.launch_nonce = "b".repeat(64));
-                } else {
-                    let retained = case.artifacts.paths.run_dir.join("invalid-target.json");
-                    std::fs::rename(&path, &retained).unwrap();
-                    std::os::unix::fs::symlink(&retained, &path).unwrap();
-                }
-                let before = identity(&path);
-                let result = recover_released(&mut case);
-                if damage == "nonce" {
-                    assert_eq!(
-                        result.as_ref().expect_err(damage).message(),
-                        "launch descriptor identity mismatch",
-                        "{damage}"
-                    );
-                }
-                incomplete(&case, result);
-                assert_eq!(identity(&path), before, "{damage}");
-            }
-        }
-
-        #[test]
-        fn runner_recovery_missing_path_database_only_reconciliation_preserves_suspect_descriptor()
-        {
-            let mut case = described_run();
-            let before = identity(&case.artifacts.paths.descriptor);
-            missing_lock(&mut case);
-            let report = case.recover(&mut new_host()).unwrap();
-            assert!(matches!(report.outcome, RecoveryOutcome::Recovered));
-            assert_eq!(identity(&case.artifacts.paths.descriptor), before);
-            secret_free(&serde_json::to_string(&report.cleanup_diagnostics).unwrap());
-        }
-    }
-
-    mod descriptor_cleanup {
-        use crate::runtime::recovery::test_support::descriptor::*;
-        use crate::runtime::recovery::tests::*;
-        use crate::time::Clock as _;
-        #[test]
-        fn runner_recovery_coordinator_propagates_actual_unlink_failure_and_retries_historical_epoch()
-         {
-            let mut case = described_run();
-            let bytes = owned_bytes(&case);
-            let mut failed =
-                Host::with_unlink(&case, Instant::now() + Duration::from_secs(2), true);
-            let result = case.recover(&mut failed);
-            assert_eq!(
-                failed.unlink.as_ref().unwrap().calls,
-                1,
-                "the real coordinator reaches the approved unlink operation"
-            );
-            incomplete(&case, result);
-            assert!(
-                owned_bytes(&case) == bytes,
-                "the failed dispatch preserves its selected descriptor"
-            );
-            let first = events(&case)
-                .into_iter()
-                .map(|view| view.event)
-                .collect::<Vec<_>>();
-            assert_eq!(first.len(), 1);
-            let epoch = storage::get_run(&case.fixture.conn, case.fixture.run.run_id)
-                .unwrap()
-                .owner_epoch;
-            let mut retry =
-                Host::with_unlink(&case, Instant::now() + Duration::from_secs(2), false);
-            let report = case.recover(&mut retry).unwrap();
-            assert_eq!(retry.unlink.as_ref().unwrap().calls, 1);
-            assert!(matches!(report.outcome, RecoveryOutcome::Recovered));
-            assert_eq!(
-                events(&case)
-                    .into_iter()
-                    .map(|view| view.event)
-                    .collect::<Vec<_>>(),
-                first
-            );
-            assert_eq!(
-                storage::get_run(&case.fixture.conn, case.fixture.run.run_id)
-                    .unwrap()
-                    .owner_epoch,
-                epoch + 1
-            );
-            assert!(!case.artifacts.paths.descriptor.exists());
-        }
-
-        #[test]
-        fn runner_recovery_expired_original_budget_prevents_actual_unlink_dispatch() {
-            let mut case = described_run();
-            let bytes = owned_bytes(&case);
-            let mut host =
-                Host::with_unlink(&case, Instant::now() + Duration::from_millis(500), false);
-            let clock = host.virtual_clock.clone().expect("a virtual host");
-            host.action = Some(Box::new(move |boundary, _, deadline| {
-                if boundary == "before_finish" {
-                    clock.advance(deadline.saturating_duration_since(clock.now()));
-                }
-                Ok(())
-            }));
-            let result = case.recover(&mut host);
-            assert!(host.calls.iter().any(|name| name == "before_finish"));
-            assert!(host.clock.now() >= host.deadline);
-            assert_eq!(
-                host.unlink.as_ref().unwrap().calls,
-                0,
-                "the expired deadline is checked before forwarding the unlink seam"
-            );
-            incomplete(&case, result);
-            assert!(
-                owned_bytes(&case) == bytes,
-                "expiry preserves the selected descriptor"
-            );
-        }
-    }
-
-    mod identity {
-        use crate::runtime::recovery::tests::*;
-
-        #[test]
-        fn runner_recovery_creator_free_precreated_lock_is_live_or_unreachable() {
-            let mut case = Case::creator();
-            let before = rows(&case.fixture.conn);
-            let report = case.recover(&mut new_host()).unwrap();
-            assert!(matches!(report.outcome, RecoveryOutcome::LiveOrUnreachable));
-            assert_eq!(rows(&case.fixture.conn), before);
-        }
-
-        #[test]
-        fn runner_recovery_borrowed_terminal_no_work_validates_fixed_starting_identity() {
-            let mut case = Case::new();
-            case.fixture.conn.execute("UPDATE member_runs SET status='exited',cleanup_state='complete',exit_code=0,ended_at=?1 WHERE run_id=?2",rusqlite::params![NOW,case.fixture.run.run_id]).unwrap();
-            case.refresh();
-            let expected = case.fixture.run.clone();
-            let held = case.pane_lock();
-            case.release();
-            bump_epoch(&case.fixture.conn, expected.run_id);
-            let before = rows(&case.fixture.conn);
-            let mut host = new_host();
-            assert!(case.recover_held(&expected, &held, &mut host).is_err());
-            assert_eq!(rows(&case.fixture.conn), before);
-            case.refresh();
-            let matching = case.fixture.run.clone();
-            let mut host = new_host();
-            let completion = case.recover_held(&matching, &held, &mut host).unwrap();
-            assert_eq!(completion.run, matching);
-            assert_eq!(rows(&case.fixture.conn), before);
-        }
-
-        #[test]
-        fn runner_recovery_borrowed_expectations_reject_stable_run_and_concrete_placement_mismatches()
-         {
-            for field in ["nonce", "member", "pane"] {
-                let mut case = Case::new();
-                let mut expected = case.fixture.run.clone();
-                let mut placement = case.placement.clone();
-                match field {
-                    "nonce" => expected.launch_nonce = "b".repeat(64),
-                    "member" => expected.member_id += 1,
-                    "pane" => placement.mux_pane_id = Some("%foreign".into()),
-                    _ => unreachable!(),
-                }
-                let held = case.pane_lock();
-                case.release();
-                let before = rows(&case.fixture.conn);
-                let mut host = new_host();
-                assert!(
-                    recover_member_with_held_pane_lock(
-                        &mut case.fixture.conn,
-                        &case.settings,
-                        &expected,
-                        &placement,
-                        host.deadline,
-                        &held,
-                        &mut host
-                    )
-                    .is_err(),
-                    "{field}"
-                );
-                assert_eq!(rows(&case.fixture.conn), before, "{field}");
-            }
-        }
-
-        #[test]
-        fn stable_run_identity_changes_with_each_stable_field_and_ignores_mutable_state() {
-            let run = crate::runtime::test_support::Fixture::new().run;
-            let stable = stable_run_identity(&run);
-            type Change = (&'static str, fn(&mut RunRecord));
-            let changes: [Change; 18] = [
-                ("database", |run| {
-                    run.database_identity_json["instance_id"] = json!("0".repeat(32))
-                }),
-                ("fleet", |run| run.fleet_id += 1),
-                ("member", |run| run.member_id += 1),
-                ("director", |run| run.director_member_id += 1),
-                ("backend", |run| run.backend.push_str("-foreign")),
-                ("run", |run| run.run_id += 1),
-                ("nonce", |run| run.launch_nonce = "b".repeat(64)),
-                ("epoch", |run| run.owner_epoch += 1),
-                ("owner_kind", |run| {
-                    run.owner_kind = if run.owner_kind == OwnerKind::Reconciler {
-                        OwnerKind::Runner
-                    } else {
-                        OwnerKind::Reconciler
-                    }
-                }),
-                ("owner_pid", |run| run.owner_pid += 1),
-                ("owner_start", |run| {
-                    run.owner_start_identity.push_str("-foreign")
-                }),
-                ("runtime_path", |run| run.runtime_path.push_str("-foreign")),
-                ("directory", |run| {
-                    run.runtime_dir_identity_json = Some(json!({"device":0,"inode":0}))
-                }),
-                ("lock", |run| {
-                    run.run_lock_identity_json = Some(json!({"device":0,"inode":0}))
-                }),
-                ("runner_pid", |run| run.runner_pid = Some(1)),
-                ("runner_start", |run| {
-                    run.runner_start_identity = Some("foreign-generation".into())
-                }),
-                ("child_pid", |run| run.child_pid = Some(1)),
-                ("child_start", |run| {
-                    run.child_start_identity = Some("foreign-generation".into())
-                }),
-            ];
-            for (field, change) in changes {
-                let mut changed = run.clone();
-                change(&mut changed);
-                assert_ne!(stable_run_identity(&changed), stable, "{field}");
-            }
-            let mut mutable = run.clone();
-            mutable.last_health_at = Some("2000-01-01T00:00:00Z".into());
-            mutable.cleanup_diagnostics_json = Some(json!(["old bounded diagnostic"]));
-            assert_eq!(stable_run_identity(&mutable), stable);
-        }
-
-        #[test]
-        fn runner_recovery_after_snapshot_precedes_real_pane_wait_and_revalidates_stable_owner() {
-            use std::sync::mpsc;
-            let mut case = Case::new();
-            let pane = case.pane_lock();
-            let original_epoch = case.fixture.run.owner_epoch;
-            let run_id = case.fixture.run.run_id;
-            let path = case.fixture.conn.path().unwrap().to_owned();
-            let (send, receive) = mpsc::sync_channel(1);
-            let mut send = Some(send);
-            let mut host = new_host();
-            host.action = Some(Box::new(move |boundary, run, _| {
-                if boundary == "after_snapshot"
-                    && let Some(send) = send.take()
-                {
-                    assert_eq!(run.owner_epoch, original_epoch);
-                    send.send(()).unwrap();
-                }
-                if boundary == "after_takeover" {
-                    assert!(run.owner_epoch >= original_epoch + 2);
-                }
-                Ok(())
-            }));
-            std::thread::scope(|scope| {
-                let mutation = scope.spawn(move || {
-                    receive.recv_timeout(Duration::from_secs(1)).unwrap();
-                    let connection = Connection::open(path).unwrap();
-                    bump_epoch(&connection, run_id);
-                    drop(pane);
-                });
-                let result = case.recover(&mut host);
-                mutation.join().unwrap();
-                assert!(host.calls.iter().any(|name| name == "after_snapshot"));
-                match result {
-                    Ok(report) => assert_eq!(report.status, RunStatus::Lost),
-                    Err(_) => assert!(events(&case).is_empty()),
-                }
-            });
-        }
-    }
-
-    mod clock {
-        use crate::runtime::recovery::tests::*;
-
-        fn clock_case(borrowed: bool, cap: Duration, delay: Duration) {
-            let mut case = Case::new();
-            case.seed(&[opening(&case.fixture.run, 1, 1)]);
-            let expected = case.fixture.run.clone();
-            let held = borrowed.then(|| case.pane_lock());
-            case.release();
-            let mut host = Host::with_clock(Instant::now() + cap, delay);
-            let until = host.deadline;
-            let report = if let Some(held) = held.as_ref() {
-                with_database_deadline(&mut case.fixture.conn, until, |conn| {
-                    host.virtual_clock().advance(Duration::from_millis(100));
-                    host.probe.as_mut().unwrap().before_entry = host.clock.now();
-                    recover_member_with_held_pane_lock(
-                        conn,
-                        &case.settings,
-                        &expected,
-                        &case.placement,
-                        until,
-                        held,
-                        &mut host,
-                    )
-                    .map(|completion| completion.report)
-                })
-                .unwrap()
-            } else {
-                host.probe.as_mut().unwrap().before_entry = host.clock.now();
-                recover_member_with_host(
-                    &mut case.fixture.conn,
-                    &case.settings,
-                    expected.member_id,
-                    until,
-                    &mut host,
-                )
-                .unwrap()
-            };
-            assert!(matches!(report.outcome, RecoveryOutcome::Recovered));
-            assert!(host.probe.as_ref().unwrap().observed.is_some());
-        }
-
-        #[test]
-        fn runner_recovery_cleanup_keeps_its_entry_clock_after_a_wait() {
-            const CASES: &[(&str, bool, Duration, Duration)] = &[
-                (
-                    "standalone cleanup uses its original entry clock",
-                    false,
-                    Duration::from_secs(7),
-                    Duration::from_millis(150),
-                ),
-                (
-                    "borrowed cleanup keeps the entry clock and the original outer cap",
-                    true,
-                    Duration::from_millis(3300),
-                    Duration::from_millis(150),
-                ),
-            ];
-            for &(name, borrowed, budget, wait) in CASES {
-                eprintln!("case: {name}");
-                clock_case(borrowed, budget, wait);
-            }
-        }
-    }
-
-    mod completion {
-        use crate::runtime::recovery::test_support::descriptor::recover_released_with_host;
-        use crate::runtime::recovery::tests::*;
-        use rusqlite::hooks::AuthAction;
-        use rusqlite::hooks::AuthContext;
-        use rusqlite::hooks::Authorization;
-        use rusqlite::hooks::TransactionOperation;
-        use std::sync::Mutex;
-        use std::sync::atomic::AtomicBool;
-        use std::sync::atomic::Ordering;
-        use std::sync::mpsc;
-
-        type CompletedSnapshot = Arc<Mutex<Option<Vec<TableSnapshot>>>>;
-
-        fn complete(
-            conn: &Connection,
-            run_id: i64,
-            status: RunStatus,
-            foreign_owner: bool,
-        ) -> Vec<TableSnapshot> {
-            assert_eq!(conn.execute(
-        "UPDATE member_runs SET status=?1,cleanup_state='complete',exit_code=?2,ended_at=?3,cleanup_diagnostics_json=?4,owner_epoch=owner_epoch+?5 WHERE run_id=?6",
-        rusqlite::params![status.as_str(), if status == RunStatus::Exited { Some(7) } else { None }, NOW, json!([{"kind":"same_owner_completion","status":status.as_str()}]).to_string(), i64::from(foreign_owner), run_id],
-    ).unwrap(), 1);
-            rows(conn)
-        }
-
-        fn prepare(missing_path: bool) -> Case {
-            let mut case = Case::new();
-            case.release();
-            if missing_path {
-                std::fs::remove_file(&case.artifacts.paths.owner_lock).unwrap();
-            }
-            case
-        }
-
-        fn assert_completed(
-            case: &Case,
-            host: &Host,
-            report: &RecoveryReport,
-            status: RunStatus,
-            expected: &CompletedSnapshot,
-        ) {
-            assert!(matches!(report.outcome, RecoveryOutcome::Recovered));
-            assert_eq!(report.status, status);
-            assert_eq!(
-                &rows(&case.fixture.conn),
-                expected.lock().unwrap().as_ref().unwrap(),
-                "same-owner terminal completion remains immutable"
-            );
-            assert!(
-                !host
-                    .calls
-                    .iter()
-                    .any(|name| matches!(name.as_str(), "after_takeover" | "cleanup"))
-            );
-            let run = storage::get_run(&case.fixture.conn, case.fixture.run.run_id).unwrap();
-            assert_eq!(run.owner(), case.fixture.run.owner());
-            assert_eq!(
-                run.exit_code,
-                if status == RunStatus::Exited {
-                    Some(7)
-                } else {
-                    None
-                }
-            );
-            assert_eq!(
-                &report.cleanup_diagnostics,
-                run.cleanup_diagnostics_json
-                    .as_ref()
-                    .unwrap()
-                    .as_array()
-                    .unwrap()
-            );
-            assert!(events(case).is_empty());
-        }
-
-        fn immediate_completion(missing_path: bool, foreign_owner: bool, status: RunStatus) {
-            let mut case = prepare(missing_path);
-            let mut inherited_lock = (foreign_owner && !missing_path).then(|| {
-                RunLock::acquire(&case.fixture.conn, &case.fixture.run.owner())
-                    .unwrap()
-                    .unwrap()
-            });
-            let mut initial_snapshot_seen = false;
-            let expected: CompletedSnapshot = Arc::new(Mutex::new(None));
-            let published = expected.clone();
-            let path = case.fixture.conn.path().unwrap().to_owned();
-            let mut host = new_host();
-            host.action = Some(Box::new(move |boundary, run, _| {
-                if boundary == "after_snapshot" && inherited_lock.is_some() {
-                    if initial_snapshot_seen {
-                        inherited_lock.take();
-                    }
-                    initial_snapshot_seen = true;
-                }
-                if boundary == "before_takeover" {
-                    let conn = Connection::open(&path).unwrap();
-                    assert_eq!(
-                        storage::get_run(&conn, run.run_id).unwrap().owner(),
-                        run.owner()
-                    );
-                    *published.lock().unwrap() =
-                        Some(complete(&conn, run.run_id, status, foreign_owner));
-                }
-                Ok(())
-            }));
-            let result = recover_released_with_host(&mut case, &mut host);
-            if foreign_owner {
-                assert!(
-                    result.is_err(),
-                    "a terminal shortcut still validates the fixed owner"
-                );
-                assert_eq!(
-                    &rows(&case.fixture.conn),
-                    expected.lock().unwrap().as_ref().unwrap()
-                );
-            } else {
-                assert_completed(&case, &host, &result.unwrap(), status, &expected);
-            }
-        }
-
-        #[test]
-        fn runner_recovery_same_owner_completion_before_takeover_has_zero_effects() {
-            const CASES: &[(&str, bool, RunStatus)] = &[
-                ("before an ordinary takeover", false, RunStatus::Exited),
-                ("before a missing-path takeover", true, RunStatus::Failed),
-            ];
-            for &(name, missing_path, status) in CASES {
-                eprintln!("case: {name}");
-                immediate_completion(missing_path, false, status);
-            }
-        }
-
-        #[test]
-        fn runner_recovery_completed_foreign_owner_still_rejects_the_fixed_snapshot() {
-            immediate_completion(false, true, RunStatus::Lost);
-            immediate_completion(true, true, RunStatus::Exited);
-        }
-
-        fn completion_behind_write_lock(missing_path: bool, status: RunStatus) {
-            let mut case = prepare(missing_path);
-            let expected: CompletedSnapshot = Arc::new(Mutex::new(None));
-            let published = expected.clone();
-            let path = case.fixture.conn.path().unwrap().to_owned();
-            let run_id = case.fixture.run.run_id;
-            let (start, started) = mpsc::sync_channel(1);
-            let (held, is_held) = mpsc::sync_channel(1);
-            let (begin, beginning) = mpsc::sync_channel(1);
-            let armed = Arc::new(AtomicBool::new(false));
-            let observed_begin = Arc::new(AtomicBool::new(false));
-            let enabled = armed.clone();
-            let observed = observed_begin.clone();
-            let mut begin = Some(begin);
-            case.fixture
-                .conn
-                .authorizer(Some(move |context: AuthContext<'_>| {
-                    if enabled.load(Ordering::Acquire)
-                        && matches!(
-                            context.action,
-                            AuthAction::Transaction {
-                                operation: TransactionOperation::Begin
-                            }
-                        )
-                        && let Some(begin) = begin.take()
-                    {
-                        observed.store(true, Ordering::Release);
-                        begin.send(()).unwrap();
-                    }
-                    Authorization::Allow
-                }))
-                .unwrap();
-            let mut host = new_host();
-            let until = host.deadline;
-            let mut start = Some(start);
-            host.action = Some(Box::new(move |boundary, _, deadline| {
-                if boundary == "before_takeover"
-                    && let Some(start) = start.take()
-                {
-                    start.send(()).unwrap();
-                    is_held
-                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                        .unwrap();
-                    armed.store(true, Ordering::Release);
-                }
-                Ok(())
-            }));
-            let result = std::thread::scope(|scope| {
-                let writer = scope.spawn(move || {
-                    started
-                        .recv_timeout(until.saturating_duration_since(Instant::now()))
-                        .unwrap();
-                    let conn = Connection::open(path).unwrap();
-                    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-                    *published.lock().unwrap() = Some(complete(&conn, run_id, status, false));
-                    held.send(()).unwrap();
-                    beginning
-                        .recv_timeout(until.saturating_duration_since(Instant::now()))
-                        .unwrap();
-                    conn.execute_batch("COMMIT").unwrap();
-                });
-                let result = case.recover(&mut host);
-                writer.join().unwrap();
-                result
-            });
-            case.fixture
-                .conn
-                .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
-                .unwrap();
-            assert!(
-                observed_begin.load(Ordering::Acquire),
-                "the caller attempted its real immediate transaction while completion held the write lock"
-            );
-            assert_completed(&case, &host, &result.unwrap(), status, &expected);
-        }
-
-        #[test]
-        fn runner_recovery_completion_is_rechecked_after_actual_write_lock_wait() {
-            const CASES: &[(&str, bool, RunStatus)] = &[
-                ("an ordinary completion", false, RunStatus::Exited),
-                ("a missing-path completion", true, RunStatus::Lost),
-            ];
-            for &(name, missing_path, status) in CASES {
-                eprintln!("case: {name}");
-                completion_behind_write_lock(missing_path, status);
-            }
-        }
-    }
-
-    mod missing_paths {
-        use crate::runtime::recovery::tests::*;
-        #[test]
-        fn runner_recovery_missing_path_unknown_identity_preserves_open_episode_as_live_or_unreachable()
-         {
-            let mut case = Case::new();
-            persist_opening(&mut case);
-            missing_lock(&mut case);
-            let before = rows(&case.fixture.conn);
-            let mut host = new_host();
-            host.process = Evidence::Unknown;
-            let report = case.recover(&mut host).unwrap();
-            assert!(matches!(report.outcome, RecoveryOutcome::LiveOrUnreachable));
-            assert_eq!(rows(&case.fixture.conn), before);
-            assert!(
-                events(&case)[0]
-                    .interaction
-                    .as_ref()
-                    .unwrap()
-                    .closed_at
-                    .is_none()
-            );
-            assert!(!case.artifacts.paths.owner_lock.exists());
-            assert!(!host.calls.iter().any(|name| name == "cleanup"));
-        }
-
-        #[test]
-        fn runner_recovery_live_unlinked_original_lock_is_not_replaced_or_treated_as_termination() {
-            use std::os::unix::fs::PermissionsExt;
-            let mut case = Case::new();
-            persist_opening(&mut case);
-            let original_guard = case.held.as_ref().unwrap().clone();
-            missing_lock(&mut case);
-            std::fs::write(
-                &case.artifacts.paths.owner_lock,
-                b"foreign replacement inode",
-            )
-            .unwrap();
-            std::fs::set_permissions(
-                &case.artifacts.paths.owner_lock,
-                std::fs::Permissions::from_mode(0o600),
-            )
-            .unwrap();
-            let before = rows(&case.fixture.conn);
-            let mut host = new_host();
-            host.process = Evidence::Alive;
-            let report = case.recover(&mut host).unwrap();
-            assert!(matches!(report.outcome, RecoveryOutcome::LiveOrUnreachable));
-            assert_eq!(rows(&case.fixture.conn), before);
-            assert_eq!(
-                std::fs::read(&case.artifacts.paths.owner_lock).unwrap(),
-                b"foreign replacement inode"
-            );
-            assert!(
-                original_guard
-                    .validate(&case.fixture.conn, &case.fixture.run.owner())
-                    .is_err()
-            );
-        }
-        #[test]
-        fn runner_recovery_positive_pid_lock_or_strict_health_independently_keeps_the_owner_live() {
-            let cases = [
-                ("pid", Evidence::Alive, false, false),
-                ("lock", Evidence::Terminated, true, false),
-                ("health", Evidence::Terminated, false, true),
-            ];
-            for (witness, process, held, matching_health) in cases {
-                let mut case = Case::new();
-                persist_opening(&mut case);
-                if !held {
-                    missing_lock(&mut case);
-                }
-                let before = rows(&case.fixture.conn);
-                let mut host = new_host();
-                host.process = process;
-                host.matching_health = matching_health;
-                let report = recover_member_with_host(
-                    &mut case.fixture.conn,
-                    &case.settings,
-                    case.fixture.run.member_id,
-                    host.deadline,
-                    &mut host,
-                )
-                .expect(witness);
-                assert_eq!(
-                    report.outcome,
-                    RecoveryOutcome::LiveOrUnreachable,
-                    "{witness}"
-                );
-                assert_eq!(rows(&case.fixture.conn), before, "{witness}");
-                assert!(
-                    !host.calls.iter().any(|name| matches!(
-                        name.as_str(),
-                        "before_takeover" | "after_takeover" | "cleanup"
-                    )),
-                    "{witness}: {:?}",
-                    host.calls
-                );
-            }
-        }
-    }
-
-    mod relationships {
-        use crate::runtime::recovery::test_support::relationships::*;
-        #[test]
-        fn runner_recovery_refuses_a_member_fleet_change_and_keeps_valid_history_at_every_stage() {
-            const CASES: &[(&str, Stage, bool)] = &[
-                (
-                    "ordinary takeover refuses a member/fleet change",
-                    Stage::OrdinaryTakeover,
-                    true,
-                ),
-                (
-                    "ordinary takeover keeps valid history and its inbox",
-                    Stage::OrdinaryTakeover,
-                    false,
-                ),
-                (
-                    "zero-event missing-path takeover refuses a member/fleet change",
-                    Stage::MissingPathTakeover,
-                    true,
-                ),
-                (
-                    "zero-event missing-path bookkeeping keeps valid history",
-                    Stage::MissingPathTakeover,
-                    false,
-                ),
-                (
-                    "finalization refuses a member/fleet change",
-                    Stage::Finalization,
-                    true,
-                ),
-                (
-                    "a valid historical lifecycle change allows finalization",
-                    Stage::Finalization,
-                    false,
-                ),
-            ];
-            for &(name, stage, refused) in CASES {
-                eprintln!("case: {name}");
-                if refused {
-                    refusal(stage);
-                } else {
-                    historical_control(stage);
-                }
-            }
-        }
-    }
-
-    mod deferred_inputs {
-        use crate::runtime::recovery::tests::*;
-
-        fn insert(case: &Case, key: &str, state: &str, deferred: bool) -> i64 {
-            InputRow {
-                key,
-                state,
-                deferred,
-                delivery_method: (state != "ready").then_some("profile"),
-                ..InputRow::default()
-            }
-            .insert(case)
-        }
-
-        #[test]
-        fn runner_recovery_settles_a_deferred_ready_receipt_not_submitted() {
-            let mut case = Case::new();
-            let deferred = insert(&case, "prompt:deferred", "ready", true);
-            let attempted = insert(&case, "prompt:attempted", "in_progress", false);
-            let attempted_before = storage::get_input(&case.fixture.conn, attempted).unwrap();
-            let report = case.recover(&mut new_host()).unwrap();
-            assert!(
-                matches!(report.outcome, RecoveryOutcome::Recovered),
-                "{:?}",
-                report.outcome
-            );
-            let settled = storage::get_input(&case.fixture.conn, deferred).unwrap();
-            assert_eq!(settled.state, InputState::Settled);
-            assert_eq!(settled.disposition, Some(InputDisposition::NotSubmitted));
-            assert_eq!(settled.delivery_method, None);
-            assert_eq!(settled.delivery_reason.as_deref(), Some("runner_lost"));
-            assert_eq!(settled.defer_reason.as_deref(), Some("interaction_open"));
-            assert_eq!(
-                storage::get_input(&case.fixture.conn, attempted).unwrap(),
-                attempted_before,
-                "an attempt that may have written bytes keeps its reconciliation state"
-            );
-            let results = |case: &Case| delivery_results(case, deferred).len();
-            assert_eq!(
-                results(&case),
-                1,
-                "the recovery settlement publishes its deferred result"
-            );
-            case.recover(&mut new_host()).unwrap();
-            assert_eq!(
-                storage::get_input(&case.fixture.conn, deferred).unwrap(),
-                settled,
-                "a repeated recovery leaves the settled receipt unchanged"
-            );
-            assert_eq!(results(&case), 1, "the result is published once");
-        }
-    }
-
-    mod native_process_evidence {
-        use crate::runtime::recovery::NativeRecoveryHost;
-        use crate::runtime::recovery::ProcessEvidence;
-        use crate::runtime::recovery::RecoveryHost;
-        use crate::runtime::recovery::tests::*;
-        use crate::runtime::test_support::zombie;
-
-        fn evidence(process: &ProcessIdentity) -> ProcessEvidence {
-            NativeRecoveryHost
-                .process_evidence(process, Instant::now() + Duration::from_secs(5))
-                .unwrap()
-        }
-
-        #[test]
-        fn owner_process_evidence_follows_the_recorded_identity() {
-            let observed = evidence(&ProcessIdentity::current().unwrap());
-            assert!(
-                matches!(observed, ProcessEvidence::Alive),
-                "a running owner with its recorded identity is alive: {observed:?}"
-            );
-            for reaped in [false, true] {
-                let (mut child, identity) = zombie();
-                if reaped {
-                    child.wait().unwrap();
-                }
-                let observed = evidence(&identity);
-                if !reaped {
-                    child.wait().unwrap();
-                }
-                assert!(
-                    matches!(observed, ProcessEvidence::Terminated),
-                    "reaped={reaped}: {observed:?}"
-                );
-            }
-        }
-    }
-}
-
-#[cfg(test)]
 pub(crate) mod test_support {
-    use rusqlite::Connection;
-    use serde_json::json;
-
-    use crate::broker::Placement;
-    use crate::broker::fleets::test_support::create_fleet_fixture;
-    use crate::broker::runtime as storage;
-    use crate::broker::runtime::*;
-    use crate::config::Settings;
+    use super::*;
     use crate::db::test_support::TableSnapshot;
-    use crate::error::CafleetError;
-    use crate::pane_lock::PaneLock;
-    use crate::runtime::test_support::*;
-    use crate::runtime::*;
+    use crate::runtime::test_support::Fixture;
     use crate::time::Clock;
-    use crate::time::test_support::TestClock;
-    use serde_json::Value;
-    use std::io::Write;
-    use std::sync::Arc;
-    use std::time::Duration;
-    use std::time::Instant;
-    pub(crate) type TestResult<T> = std::result::Result<T, CafleetError>;
-    pub(crate) const NOW: &str = "2026-10-26T20:00:00.000000+00:00";
+    use std::path::Path;
 
-    pub(super) fn recover_member_with_host(
-        conn: &mut Connection,
-        settings: &Settings,
-        member_id: i64,
-        until: Instant,
-        host: &mut impl RecoveryHost,
-    ) -> TestResult<RecoveryReport> {
-        let snapshot = super::snapshot(conn, member_id, until, host)?;
-        check_deadline(host.clock().now(), until)?;
-        host.checkpoint(RecoveryBoundary::AfterSnapshot, &snapshot.run, until)?;
-        let pane = match snapshot.pinned.as_ref().filter(|p| p.mux_pane_id.is_some()) {
-            Some(target) => loop {
-                check_deadline(host.clock().now(), until)?;
-                if let Some(guard) = PaneLock::try_acquire(&settings.database_url, target)? {
-                    break Some(guard);
-                }
-                if matches!(
-                    with_database_deadline(conn, until, |conn| {
-                        RunLock::acquire(conn, &snapshot.run.owner())
-                    }),
-                    Ok(None)
-                ) {
-                    return super::completion(snapshot.run, RecoveryOutcome::LiveOrUnreachable)
-                        .map(|value| value.report);
-                }
-                host.clock().sleep(
-                    Duration::from_millis(5)
-                        .min(until.saturating_duration_since(host.clock().now())),
-                );
-            },
-            None => None,
-        };
-        super::recover_snapshot(conn, settings, snapshot, pane.as_ref(), host)
-            .map(|value| value.report)
-    }
+    pub(crate) const NOW: &str = "2026-10-26T20:00:00.000000+00:00";
 
     pub(crate) struct Case {
         pub(crate) fixture: Fixture,
         pub(crate) artifacts: RunArtifacts,
-        pub(crate) held: Option<Arc<RunLock>>,
+        held: Option<RunLock>,
         pub(crate) settings: Settings,
-        pub(crate) placement: Placement,
+        pub(super) placement: Placement,
     }
 
     impl Case {
         pub(crate) fn new() -> Self {
-            let mut case = Self::creator();
-            case.held
-                .as_ref()
-                .unwrap()
-                .transfer_to_runner(
-                    &mut case.fixture.conn,
-                    &case.fixture.run.owner(),
-                    ProcessIdentity::current().unwrap(),
-                )
-                .unwrap();
-            case.fixture
-                .conn
-                .execute(
-                    "UPDATE member_runs SET status='running',started_at=?1 WHERE run_id=?2",
-                    rusqlite::params![NOW, case.fixture.run.run_id],
-                )
-                .unwrap();
-            case.refresh();
-            case
+            let mut fixture = Fixture::new();
+            let (artifacts, lock, _) = fixture.running_owner();
+            Self::locked(fixture, artifacts, lock)
         }
 
-        pub(crate) fn creator() -> Self {
+        pub(super) fn creator() -> Self {
             let mut fixture = Fixture::new();
             let artifacts = fixture.artifacts();
-            let held = Arc::new(
-                RunLock::acquire(&fixture.conn, &fixture.run.owner())
+            let lock = RunLock::acquire(&fixture.conn, &fixture.run.owner())
+                .unwrap()
+                .unwrap();
+            Self::locked(fixture, artifacts, lock)
+        }
+
+        fn locked(fixture: Fixture, artifacts: RunArtifacts, lock: RunLock) -> Self {
+            let settings = Settings::for_database(Path::new(fixture.conn.path().unwrap()));
+            let placement =
+                crate::runtime::artifacts::placement_of(&fixture.conn, fixture.run.member_id)
                     .unwrap()
-                    .unwrap(),
-            );
-            let settings =
-                Settings::for_database(std::path::Path::new(fixture.conn.path().unwrap()));
-            let placement = crate::broker::get_member(
-                &fixture.conn,
-                fixture.run.member_id,
-                fixture.run.fleet_id,
-            )
-            .unwrap()
-            .unwrap()
-            .placement;
+                    .unwrap();
             Self {
                 fixture,
                 artifacts,
-                held: Some(held),
+                held: Some(lock),
                 settings,
                 placement,
             }
         }
 
-        pub(crate) fn seed(&mut self, transitions: &[ObservedTransition]) {
-            let owner = self.fixture.run.owner();
-            for transition in transitions {
-                storage::persist_transition(
-                    &mut self.fixture.conn,
-                    &owner,
-                    transition,
-                    PersistenceMode::Live,
-                )
-                .unwrap();
-            }
+        pub(crate) fn release(&mut self) {
+            drop(self.held.take().expect("case owns the run lock"));
+            self.verify_release();
         }
 
-        pub(crate) fn release(&mut self) {
-            self.held.take();
+        pub(super) fn verify_release(&self) {
+            // A parallel fork can share the released flock until exec.
+            RunLock::acquire_released(&self.fixture.conn, &self.fixture.run.owner())
+                .unwrap()
+                .expect("released owner lock");
         }
 
         pub(crate) fn refresh(&mut self) {
             self.fixture.run =
                 storage::get_run(&self.fixture.conn, self.fixture.run.run_id).unwrap();
         }
+    }
 
-        /// Commits a live `RunnerExited` transition and leaves the run's cleanup incomplete, the
-        /// state an owner leaves when it dies after recording its native exit.
-        pub(crate) fn exited_pending_cleanup(
-            &mut self,
-            code: Option<i64>,
-            signal: Option<i64>,
-        ) -> (ObservedTransition, RuntimeEventRecord) {
-            let transition = exited(&self.fixture.run, 1, code, signal);
-            let event = storage::persist_transition(
-                &mut self.fixture.conn,
-                &self.fixture.run.owner(),
-                &transition,
-                PersistenceMode::Live,
+    pub(crate) fn bump_epoch(conn: &Connection, run_id: i64) {
+        let changed = conn
+            .execute(
+                "UPDATE member_runs SET owner_epoch=owner_epoch+1 WHERE run_id=?1",
+                [run_id],
             )
-            .unwrap()
-            .0;
-            assert_eq!(
-                self.fixture
-                    .conn
-                    .execute(
-                        "UPDATE member_runs SET cleanup_state='incomplete' WHERE run_id=?1",
-                        [self.fixture.run.run_id],
-                    )
-                    .unwrap(),
-                1
-            );
-            self.refresh();
-            (transition, event)
-        }
-
-        pub(crate) fn recover(&mut self, host: &mut Host) -> TestResult<RecoveryReport> {
-            self.release();
-            recover_member_with_host(
-                &mut self.fixture.conn,
-                &self.settings,
-                self.fixture.run.member_id,
-                host.deadline,
-                host,
-            )
-        }
-
-        pub(crate) fn recover_held(
-            &mut self,
-            expected: &RunRecord,
-            held: &crate::pane_lock::PaneLock,
-            host: &mut Host,
-        ) -> TestResult<RecoveryCompletion> {
-            recover_member_with_held_pane_lock(
-                &mut self.fixture.conn,
-                &self.settings,
-                expected,
-                &self.placement,
-                host.deadline,
-                held,
-                host,
-            )
-        }
-
-        /// Runs `read` while the current process holds the run's validated original lock,
-        /// reacquiring it when the case released it.
-        pub(crate) fn with_owner_lock<T>(&self, read: impl FnOnce() -> T) -> T {
-            let run = storage::get_run(&self.fixture.conn, self.fixture.run.run_id).unwrap();
-            let current = ProcessIdentity::current().unwrap();
-            assert_eq!(
-                run.owner_pid, current.pid,
-                "the current process owns the run"
-            );
-            assert_eq!(run.owner_start_identity, current.start_identity);
-            let acquired;
-            let held = match &self.held {
-                Some(held) => held.as_ref(),
-                None => {
-                    acquired = RunLock::acquire_released(&self.fixture.conn, &run.owner())
-                        .unwrap()
-                        .expect("the actual current owner reacquires its original matching lock");
-                    &acquired
-                }
-            };
-            held.validate(&self.fixture.conn, &run.owner()).unwrap();
-            read()
-        }
-
-        pub(crate) fn pane_lock(&self) -> crate::pane_lock::PaneLock {
-            crate::pane_lock::PaneLock::try_acquire(&self.settings.database_url, &self.placement)
-                .unwrap()
-                .unwrap()
-        }
+            .unwrap();
+        assert_eq!(changed, 1);
     }
 
-    #[derive(Clone, Copy)]
-    pub(crate) enum Evidence {
-        Alive,
-        Terminated,
-        Unknown,
-    }
-    impl Evidence {
-        pub(crate) fn value(self) -> ProcessEvidence {
-            match self {
-                Self::Alive => ProcessEvidence::Alive,
-                Self::Terminated => ProcessEvidence::Terminated,
-                Self::Unknown => ProcessEvidence::Unknown,
-            }
-        }
-    }
-
-    pub(crate) type CheckpointAction =
-        Box<dyn FnMut(&str, &RunRecord, Instant) -> TestResult<()> + Send>;
-    /// Brackets the coordinator's entry clock: `after_entry` is taken at the
-    /// first snapshot checkpoint, which then pauses for `delay`.
-    pub(crate) struct ClockProbe {
-        pub(crate) before_entry: Instant,
-        pub(crate) after_entry: Option<Instant>,
-        pub(crate) delay: Duration,
-        pub(crate) observed: Option<ShutdownDeadlines>,
-    }
-    pub(crate) struct UnlinkProbe {
-        pub(crate) path: std::path::PathBuf,
-        pub(crate) calls: usize,
-        pub(crate) fail: bool,
-    }
-    pub(crate) struct Host {
-        pub(crate) deadline: Instant,
-        pub(crate) process: Evidence,
-        pub(crate) matching_health: bool,
-        pub(crate) cleanup: CleanupState,
-        pub(crate) calls: Vec<String>,
-        pub(crate) action: Option<CheckpointAction>,
-        pub(crate) probe: Option<ClockProbe>,
-        pub(crate) unlink: Option<UnlinkProbe>,
-        /// The clock recovery reads: virtual by default, real for a test that contends on a
-        /// real lock and needs the real-time budget to expire.
-        pub(crate) clock: Arc<dyn crate::time::Clock>,
-        pub(crate) virtual_clock: Option<Arc<TestClock>>,
-    }
-    impl Host {
-        /// A host on a virtual clock whose deadline lies as far ahead as `deadline` does now.
-        pub(crate) fn on_virtual_time(deadline: Instant) -> Self {
-            let clock = crate::runtime::test_support::virtual_clock();
-            Self {
-                deadline: clock.now() + deadline.saturating_duration_since(Instant::now()),
-                clock: clock.clone(),
-                virtual_clock: Some(clock),
-                ..Self::new(deadline)
-            }
-        }
-        /// A host on real time, for a caller whose deadline is real, such as a CLI command or a
-        /// test that contends on a real lock.
-        pub(crate) fn new(deadline: Instant) -> Self {
-            Self {
-                deadline,
-                process: Evidence::Terminated,
-                matching_health: false,
-                cleanup: CleanupState::Complete,
-                calls: Vec::new(),
-                action: None,
-                probe: None,
-                unlink: None,
-                clock: Arc::new(crate::time::SystemClock),
-                virtual_clock: None,
-            }
-        }
-        pub(crate) fn virtual_clock(&self) -> &TestClock {
-            self.virtual_clock
-                .as_deref()
-                .expect("this host runs on the virtual clock")
-        }
-        pub(crate) fn with_clock(deadline: Instant, delay: Duration) -> Self {
-            let mut host = Self::on_virtual_time(deadline);
-            host.probe = Some(ClockProbe {
-                before_entry: host.clock.now(),
-                after_entry: None,
-                delay,
-                observed: None,
-            });
-            host
-        }
-        pub(crate) fn with_unlink(case: &Case, deadline: Instant, fail: bool) -> Self {
-            Self {
-                unlink: Some(UnlinkProbe {
-                    path: case.artifacts.paths.descriptor.clone(),
-                    calls: 0,
-                    fail,
-                }),
-                ..Self::on_virtual_time(deadline)
-            }
-        }
-        fn assert_entry_clock(&mut self, clock: ShutdownDeadlines) {
-            let until = self.deadline;
-            let Some(probe) = &mut self.probe else {
-                return;
-            };
-            assert!(probe.observed.replace(clock).is_none());
-            let after = probe
-                .after_entry
-                .expect("actual coordinator snapshot brackets its entry");
-            let observed = [
-                clock.child_deadline(),
-                clock.display_deadline(),
-                clock.storage_deadline(),
-            ];
-            let bounds = [2, 3, 4].map(|seconds| {
-                (
-                    (probe.before_entry + Duration::from_secs(seconds)).min(until),
-                    (after + Duration::from_secs(seconds)).min(until),
-                )
-            });
-            assert!(
-                observed
-                    .iter()
-                    .zip(bounds)
-                    .all(|(actual, (lower, upper))| *actual >= lower && *actual <= upper),
-                "cleanup carries the one clock captured at common coordinator entry: observed={observed:?}, entry_bounds={bounds:?}, original_cap={until:?}"
-            );
-        }
-        pub(crate) fn check(&self, deadline: Instant) -> TestResult<()> {
-            assert_eq!(
-                deadline, self.deadline,
-                "all evidence/checkpoints share one original deadline"
-            );
-            if self.clock.now() >= deadline {
-                Err(CafleetError::DeadlineExceeded)
-            } else {
-                Ok(())
-            }
-        }
-    }
-    impl RecoveryHost for Host {
-        fn clock(&self) -> std::sync::Arc<dyn crate::time::Clock> {
-            self.clock.clone()
-        }
-        fn current_process(&mut self) -> TestResult<ProcessIdentity> {
-            self.calls.push("current_process".into());
-            ProcessIdentity::current()
-        }
-        fn process_evidence(
-            &mut self,
-            process: &ProcessIdentity,
-            deadline: Instant,
-        ) -> TestResult<ProcessEvidence> {
-            self.check(deadline)?;
-            self.calls.push(format!(
-                "process:{}:{}",
-                process.pid, process.start_identity
-            ));
-            Ok(self.process.value())
-        }
-        fn health(&mut self, run: &RunRecord, deadline: Instant) -> TestResult<RecoveryHealth> {
-            self.check(deadline)?;
-            self.calls.push("health".into());
-            if self.matching_health {
-                let snapshot = json!({
-                    "identity": ControlIdentity::from_run(run),
-                    "runner": {
-                        "pid": run.runner_pid.unwrap(),
-                        "start_identity": run.runner_start_identity.clone().unwrap(),
-                    },
-                    "child": null,
-                    "output_seq": 1,
-                });
-                HealthSnapshot::decode(snapshot, run)?;
-                Ok(RecoveryHealth::Matching)
-            } else {
-                Ok(RecoveryHealth::Unavailable(
-                    "bounded injected endpoint unavailable".into(),
-                ))
-            }
-        }
-        fn cleanup_owned(
-            &mut self,
-            _: &RunRecord,
-            clock: ShutdownDeadlines,
-        ) -> TestResult<ShutdownOutcome> {
-            self.assert_entry_clock(clock);
-            assert!(clock.child_deadline() <= self.deadline);
-            assert!(clock.display_deadline() <= self.deadline);
-            assert!(clock.storage_deadline() <= self.deadline);
-            self.calls.push("cleanup".into());
-            Ok(ShutdownOutcome {
-                cleanup_state: self.cleanup,
-                ..ShutdownOutcome::complete(None)
-            })
-        }
-        fn checkpoint(
-            &mut self,
-            boundary: RecoveryBoundary,
-            run: &RunRecord,
-            deadline: Instant,
-        ) -> TestResult<()> {
-            let snapshot = matches!(boundary, RecoveryBoundary::AfterSnapshot);
-            if snapshot && let Some(probe) = &mut self.probe {
-                assert!(probe.after_entry.replace(self.clock.now()).is_none());
-            }
-            self.check(deadline)?;
-            let name = match boundary {
-                RecoveryBoundary::AfterSnapshot => "after_snapshot",
-                RecoveryBoundary::BeforeTakeover => "before_takeover",
-                RecoveryBoundary::AfterTakeover => "after_takeover",
-                RecoveryBoundary::AfterCommit => "after_commit",
-                RecoveryBoundary::BeforeFinish => "before_finish",
-            };
-            self.calls.push(name.into());
-            assert!(
-                self.calls.len() < 1024,
-                "a bounded recovery pass makes finite progress"
-            );
-            if let Some(action) = &mut self.action {
-                action(name, run, deadline)?;
-            }
-            if snapshot && let Some(probe) = &self.probe {
-                assert!(self.clock.now() + probe.delay < deadline);
-                self.virtual_clock().advance(probe.delay);
-            }
-            Ok(())
-        }
-        fn unlink_descriptor(
-            &mut self,
-            path: &std::path::Path,
-            deadline: Instant,
-        ) -> TestResult<()> {
-            let Some(probe) = &mut self.unlink else {
-                return crate::runtime::recovery::unlink_descriptor_file(
-                    path,
-                    deadline,
-                    self.clock.as_ref(),
-                );
-            };
-            probe.calls += 1;
-            assert_eq!(path, probe.path);
-            let fail = probe.fail;
-            self.check(deadline)?;
-            if fail {
-                return Err(CafleetError::App(
-                    "owned coordinator unlink-dispatch failure".into(),
-                ));
-            }
-            std::fs::remove_file(path).map_err(|_| {
-                CafleetError::App("owned coordinator descriptor removal failed".into())
-            })
-        }
-    }
-
-    pub(crate) fn evidence(run: &RunRecord, sequence: i64) -> Value {
-        crate::broker::runtime::run_evidence(
-            run,
-            "recovery-fixture",
-            u64::try_from(sequence).unwrap(),
+    pub(crate) fn events(case: &Case) -> Vec<RuntimeEventView> {
+        let conn = &case.fixture.conn;
+        conn.prepare(
+            "SELECT event_id FROM member_runtime_events WHERE run_id=?1 ORDER BY event_seq",
         )
         .unwrap()
-    }
-    pub(crate) fn opening(run: &RunRecord, sequence: i64, episode: i64) -> ObservedTransition {
-        ObservedTransition {
-            run_id: run.run_id,
-            event_seq: sequence,
-            episode_seq: Some(episode),
-            kind: RuntimeEventKind::InteractionOpened,
-            classification: Some(InteractionClass::PermissionRequest),
-            observed_at: NOW.into(),
-            evidence_json: evidence(run, sequence),
-            close_reason: None,
-            cause_json: None,
-        }
-    }
-    pub(crate) fn exited(
-        run: &RunRecord,
-        sequence: i64,
-        code: Option<i64>,
-        signal: Option<i64>,
-    ) -> ObservedTransition {
-        ObservedTransition {
-            run_id: run.run_id,
-            event_seq: sequence,
-            episode_seq: None,
-            kind: RuntimeEventKind::RunnerExited,
-            classification: None,
-            observed_at: NOW.into(),
-            evidence_json: evidence(run, sequence),
-            close_reason: None,
-            cause_json: Some(json!({"kind":"native_exit","exit_code":code,"exit_signal":signal})),
-        }
-    }
-    pub(crate) fn events(case: &Case) -> Vec<RuntimeEventView> {
-        let ids = case
-            .fixture
-            .conn
-            .prepare(
-                "SELECT event_id FROM member_runtime_events WHERE run_id=?1 ORDER BY event_seq",
-            )
-            .unwrap()
-            .query_map([case.fixture.run.run_id], |row| row.get::<_, i64>(0))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
-        ids.into_iter()
-            .map(|id| storage::get_event(&case.fixture.conn, id).unwrap())
-            .collect()
-    }
-    pub(crate) fn new_host() -> Host {
-        Host::on_virtual_time(Instant::now() + Duration::from_secs(2))
+        .query_map([case.fixture.run.run_id], |row| row.get(0))
+        .unwrap()
+        .map(|id| storage::get_event(conn, id.unwrap()).unwrap())
+        .collect()
     }
 
     pub(crate) fn rows(conn: &Connection) -> Vec<TableSnapshot> {
         crate::db::test_support::table_snapshot(conn, |_| true)
     }
 
-    /// A prompt receipt on the case's run; `deferred` stamps `deferred_at`/`defer_reason`.
-    #[derive(Default)]
-    pub(crate) struct InputRow<'a> {
-        pub(crate) key: &'a str,
-        pub(crate) state: &'a str,
-        pub(crate) disposition: Option<&'a str>,
-        pub(crate) delivery_reason: Option<&'a str>,
-        pub(crate) delivery_method: Option<&'a str>,
-        pub(crate) stop_cause: Option<&'a str>,
-        pub(crate) deferred: bool,
+    type Checkpoint = Box<dyn FnMut(RecoveryBoundary, &RunRecord)>;
+    pub(crate) struct Host {
+        pub(super) deadline: Instant,
+        pub(super) clock: Arc<dyn Clock>,
+        pub(super) process: fn() -> ProcessEvidence,
+        pub(super) matching_health: bool,
+        pub(super) cleanup: Option<ShutdownDeadlines>,
+        pub(super) action: Checkpoint,
+        pub(super) unlinks: usize,
+        pub(super) fail_unlink: bool,
     }
 
-    impl InputRow<'_> {
-        pub(crate) fn insert(&self, case: &Case) -> i64 {
-            case.fixture
-                .conn
-                .execute(
-                    "INSERT INTO member_input_operations(run_id,operation_key,kind,payload_digest,state,disposition,delivery_reason,delivery_method,stop_cause,created_at,updated_at,deferred_at,defer_reason) VALUES(?1,?2,'prompt',?3,?4,?5,?6,?7,?8,?9,?9,?10,?11)",
-                    rusqlite::params![
-                        case.fixture.run.run_id,
-                        self.key,
-                        "d".repeat(64),
-                        self.state,
-                        self.disposition,
-                        self.delivery_reason,
-                        self.delivery_method,
-                        self.stop_cause,
-                        NOW,
-                        self.deferred.then_some(NOW),
-                        self.deferred.then_some("interaction_open"),
-                    ],
-                )
-                .unwrap();
-            case.fixture.conn.last_insert_rowid()
+    impl Host {
+        pub(crate) fn new(deadline: Instant) -> Self {
+            Self {
+                deadline,
+                clock: Arc::new(crate::time::SystemClock),
+                process: || ProcessEvidence::Terminated,
+                matching_health: false,
+                cleanup: None,
+                action: Box::new(|_, _| {}),
+                unlinks: 0,
+                fail_unlink: false,
+            }
         }
     }
 
-    pub(crate) fn delivery_results(case: &Case, input_id: i64) -> Vec<Value> {
-        case.fixture
-            .conn
-            .prepare(
-                "SELECT payload_json FROM member_runtime_events WHERE run_id=?1 AND kind='input_delivery_result' AND json_extract(payload_json,'$.input_id')=?2 ORDER BY event_seq",
+    impl RecoveryHost for Host {
+        fn clock(&self) -> Arc<dyn Clock> {
+            self.clock.clone()
+        }
+        fn current_process(&mut self) -> Result<ProcessIdentity> {
+            ProcessIdentity::current()
+        }
+        fn process_evidence(
+            &mut self,
+            _: &ProcessIdentity,
+            until: Instant,
+        ) -> Result<ProcessEvidence> {
+            assert_eq!(until, self.deadline);
+            Ok((self.process)())
+        }
+        fn health(&mut self, _: &RunRecord, until: Instant) -> Result<RecoveryHealth> {
+            assert_eq!(until, self.deadline);
+            if self.matching_health {
+                Ok(RecoveryHealth::Matching)
+            } else {
+                Ok(RecoveryHealth::Unavailable("offline".into()))
+            }
+        }
+        fn cleanup_owned(
+            &mut self,
+            _: &RunRecord,
+            deadlines: ShutdownDeadlines,
+        ) -> Result<ShutdownOutcome> {
+            self.cleanup = Some(deadlines);
+            Ok(ShutdownOutcome::complete(None))
+        }
+        fn checkpoint(
+            &mut self,
+            boundary: RecoveryBoundary,
+            run: &RunRecord,
+            until: Instant,
+        ) -> Result<()> {
+            assert_eq!(until, self.deadline);
+            (self.action)(boundary, run);
+            Ok(())
+        }
+        fn unlink_descriptor(&mut self, path: &Path, until: Instant) -> Result<()> {
+            self.unlinks += 1;
+            if self.fail_unlink {
+                return Err(error("injected unlink failure"));
+            }
+            unlink_descriptor_file(path, until, &*self.clock)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::*;
+    use super::*;
+    use crate::broker;
+    use crate::broker::fleets::test_support::create_fleet_fixture;
+    use crate::runtime::artifacts::test_support::mutate_descriptor_identity;
+    use crate::runtime::test_support::{virtual_clock, zombie};
+    use crate::time::Clock;
+    use crate::time::test_support::TestClock;
+    use ArchiveReason::DirectorInactive;
+    use InputDisposition::NotSubmitted;
+    use InteractionCloseReason::MonitorLost;
+    use RecoveryOutcome::{LiveOrUnreachable, Recovered};
+    use std::fs;
+    use std::time::Duration;
+    use storage::test_support::{assert_one_inbox_result, metadata, opening, persist_result};
+
+    fn timed_host() -> (Host, Arc<TestClock>) {
+        let clock = virtual_clock();
+        let mut host = Host::new(clock.now() + Duration::from_millis(3300));
+        host.clock = clock.clone();
+        (host, clock)
+    }
+
+    fn new_host() -> Host {
+        timed_host().0
+    }
+
+    impl Case {
+        fn recover(&mut self, host: &mut Host) -> Result<RecoveryReport> {
+            let held =
+                PaneLock::acquire_released(&self.settings.database_url, &self.placement)?.unwrap();
+            recover_member_with_held_pane_lock(
+                &mut self.fixture.conn,
+                &self.settings,
+                &self.fixture.run,
+                &self.placement,
+                host.deadline,
+                &held,
+                host,
+            )
+            .map(|completion| completion.report)
+        }
+
+        fn remove_lock(&mut self) {
+            self.release();
+            fs::remove_file(&self.artifacts.paths.owner_lock).unwrap();
+        }
+
+        fn seed(&mut self, transition: ObservedTransition) -> RuntimeEventRecord {
+            storage::persist_transition(
+                &mut self.fixture.conn,
+                &self.fixture.run.owner(),
+                &transition,
+                PersistenceMode::Live,
             )
             .unwrap()
-            .query_map(rusqlite::params![case.fixture.run.run_id, input_id], |row| {
-                row.get::<_, String>(0)
-            })
-            .unwrap()
-            .map(|text| serde_json::from_str(&text.unwrap()).unwrap())
-            .collect()
+            .0
+        }
+
+        fn open_interaction(&mut self) -> RuntimeEventRecord {
+            self.seed(opening(self.fixture.run.run_id, 1, 1, metadata()))
+        }
+
+        fn refuse_commit(&mut self) {
+            let before = rows(&self.fixture.conn);
+            self.fixture.conn.commit_hook(Some(|| true)).unwrap();
+            self.recover(&mut new_host()).unwrap_err();
+            self.fixture.conn.commit_hook(None::<fn() -> bool>).unwrap();
+            assert_eq!(rows(&self.fixture.conn), before);
+        }
     }
 
-    pub(crate) fn persist_opening(case: &mut Case) -> RuntimeEventRecord {
-        let transition = opening(&case.fixture.run, 1, 1);
-        storage::persist_transition(
-            &mut case.fixture.conn,
-            &case.fixture.run.owner(),
-            &transition,
-            PersistenceMode::Live,
-        )
-        .unwrap()
-        .0
-    }
+    #[test]
+    fn only_committed_exclusive_takeover_retires_the_reserved_head() {
+        let mut case = Case::new();
+        let run = case.fixture.run.clone();
+        let conn = &mut case.fixture.conn;
+        let send = |conn: &mut Connection, text| {
+            broker::send_message(conn, run.director_member_id, run.member_id, text).unwrap()
+        };
+        let head = send(conn, "first").message_id;
+        let next = send(conn, "next");
+        let tx = conn.transaction().unwrap();
+        broker::PreviewReservation {
+            recipient: run.member_id,
+            message_id: head,
+            total: 2,
+            written: 0,
+        }
+        .reserve(&tx, NOW)
+        .unwrap();
+        tx.commit().unwrap();
 
-    pub(crate) fn missing_lock(case: &mut Case) {
+        let before = rows(conn);
+        let report = case.recover(&mut new_host()).unwrap();
+        assert_eq!(report.outcome, LiveOrUnreachable);
+        assert_eq!(rows(&case.fixture.conn), before);
         case.release();
-        std::fs::remove_file(&case.artifacts.paths.owner_lock).unwrap();
-    }
-
-    pub(crate) fn bump_epoch(conn: &Connection, run_id: i64) {
+        case.refuse_commit();
+        case.verify_release();
+        let report = case.recover(&mut new_host()).unwrap();
+        assert_eq!(report.outcome, Recovered);
+        let conn = &case.fixture.conn;
+        let retired = broker::get_message(conn, head).unwrap();
+        assert_eq!(retired.status, broker::MessageStatus::Uncertain);
+        assert_eq!(retired.status_timestamp, NOW);
         assert_eq!(
-            conn.execute(
-                "UPDATE member_runs SET owner_epoch=owner_epoch+1 WHERE run_id=?1",
-                [run_id],
-            )
-            .unwrap(),
-            1
+            broker::oldest_queued_message(conn, run.member_id).unwrap(),
+            Some(next)
         );
     }
 
-    pub(crate) mod missing_paths {
-        use crate::runtime::recovery::test_support::*;
-        pub(crate) fn assert_loss(case: &Case, report: &RecoveryReport, original: &RunRecord) {
-            assert!(matches!(report.outcome, RecoveryOutcome::Recovered));
-            assert_eq!(report.status, RunStatus::Lost);
-            let current = storage::get_run(&case.fixture.conn, original.run_id).unwrap();
-            assert_eq!(current.owner_epoch, original.owner_epoch + 1);
-            assert_eq!(current.owner_kind, OwnerKind::Reconciler);
-            let events = events(case);
-            assert_eq!(
-                events.iter().map(|row| row.event.kind).collect::<Vec<_>>(),
-                vec![
-                    RuntimeEventKind::InteractionOpened,
-                    RuntimeEventKind::InteractionClosed,
-                    RuntimeEventKind::RunnerLost
-                ]
-            );
-            assert_eq!(
-                events[1].interaction.as_ref().unwrap().close_reason,
-                Some(InteractionCloseReason::MonitorLost)
-            );
-            assert_eq!(
-                events
-                    .iter()
-                    .map(|row| row.event.event_seq)
-                    .collect::<Vec<_>>(),
-                [1, 2, 3]
-            );
-            assert!(
-                current
-                    .cleanup_diagnostics_json
-                    .as_ref()
-                    .unwrap()
-                    .to_string()
-                    .contains("runtime_path_missing")
-            );
-        }
+    const SECRET: &str = "private-recovery-argument";
+
+    fn described_run() -> Case {
+        let case = Case::new();
+        let mut spec = case.fixture.spec();
+        spec.argv.push(SECRET.into());
+        spec.environment.push(("PRIVATE_ARG".into(), SECRET.into()));
+        let descriptor = LaunchDescriptor::new(&case.fixture.run, spec).unwrap();
+        case.artifacts.write_descriptor(&descriptor).unwrap();
+        case
     }
 
-    pub(crate) mod descriptor {
-        use crate::runtime::recovery::test_support::*;
-        use std::os::unix::fs::MetadataExt;
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::path::Path;
-
-        pub(crate) const PRIVATE_VALUE: &str = "descriptor-private-fixture-canary";
-
-        pub(crate) fn described_run() -> Case {
-            let case = Case::new();
-            let mut spec = case.fixture.spec();
-            spec.argv = vec!["/usr/bin/false".into(), PRIVATE_VALUE.into()];
-            spec.environment
-                .push(("CAFLEET_TEST_PRIVATE_VALUE".into(), PRIVATE_VALUE.into()));
-            let descriptor = LaunchDescriptor::new(&case.fixture.run, spec).unwrap();
-            case.artifacts.write_descriptor(&descriptor).unwrap();
-            case
-        }
-        pub(crate) fn identity(path: &Path) -> (u64, u64, u64, i64, i64) {
-            let value = std::fs::symlink_metadata(path).unwrap();
-            (
-                value.dev(),
-                value.ino(),
-                value.len(),
-                value.mtime(),
-                value.mtime_nsec(),
-            )
-        }
-        pub(crate) fn owned_bytes(case: &Case) -> Vec<u8> {
-            case.with_owner_lock(|| std::fs::read(&case.artifacts.paths.descriptor).unwrap())
-        }
-        pub(crate) fn write_private(path: &Path, bytes: &[u8]) {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)
-                .unwrap();
-            file.write_all(bytes).unwrap();
-            file.sync_all().unwrap();
-        }
-        pub(crate) fn secret_free(text: &str) {
-            assert!(
-                !text.contains(PRIVATE_VALUE),
-                "descriptor diagnostics preserve private spawn data"
-            );
-            assert!(
-                !text.contains("CAFLEET_TEST_PRIVATE_VALUE"),
-                "descriptor diagnostics preserve private environment names"
-            );
-        }
-        /// Recovers right after the case's owner lock is released. A child forked by a concurrent
-        /// test shares that flock until its exec closes it, which recovery reads as a live owner,
-        /// so retry that side-effect-free outcome briefly.
-        pub(crate) fn recover_released(case: &mut Case) -> TestResult<RecoveryReport> {
-            recover_released_with_host(case, &mut new_host())
-        }
-
-        pub(crate) fn recover_released_with_host(
-            case: &mut Case,
-            host: &mut Host,
-        ) -> TestResult<RecoveryReport> {
-            let until = host
-                .deadline
-                .min(Instant::now() + crate::pane_lock::PaneLock::RELEASED_LOCK_GRACE);
-            loop {
-                let result = case.recover(host);
-                let contended = matches!(
-                    &result,
-                    Ok(report) if matches!(report.outcome, RecoveryOutcome::LiveOrUnreachable)
-                );
-                if !contended || Instant::now() >= until {
-                    return result;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
-        pub(crate) fn incomplete(case: &Case, result: TestResult<RecoveryReport>) {
-            match result {
-                Err(error) => secret_free(&error.message()),
-                Ok(report) => {
-                    assert!(
-                        matches!(report.outcome, RecoveryOutcome::Recovering),
-                        "descriptor failure remains an error or incomplete outcome, got {:?}",
-                        report.outcome
-                    );
-                    assert!(!report.cleanup_diagnostics.is_empty());
-                    secret_free(&serde_json::to_string(&report.cleanup_diagnostics).unwrap());
-                }
-            }
-            let run = storage::get_run(&case.fixture.conn, case.fixture.run.run_id).unwrap();
-            assert_eq!(run.cleanup_state, CleanupState::Incomplete);
-            secret_free(&serde_json::to_string(&run.cleanup_diagnostics_json).unwrap());
-        }
+    #[test]
+    fn missing_lock_preserves_terminal_history_and_surviving_descriptor() {
+        let mut case = described_run();
+        let path = case.artifacts.paths.descriptor.clone();
+        let bytes = fs::read(&path).unwrap();
+        let run = &case.fixture.run;
+        let exit = case.seed(ObservedTransition {
+            kind: RuntimeEventKind::RunnerExited,
+            classification: None,
+            episode_seq: None,
+            cause_json: Some(json!({"kind":"native_exit","exit_code":null,"exit_signal":15})),
+            run_id: run.run_id,
+            event_seq: 1,
+            observed_at: NOW.into(),
+            evidence_json: storage::run_evidence(run, "exit", 1).unwrap(),
+            close_reason: None,
+        });
+        let id = exit.message_id.unwrap();
+        case.refresh();
+        assert_eq!(case.fixture.run.cleanup_state, CleanupState::Incomplete);
+        let before = broker::get_message(&case.fixture.conn, id).unwrap();
+        case.remove_lock();
+        let mut host = new_host();
+        let report = case.recover(&mut host).unwrap();
+        case.refresh();
+        assert_eq!(report.status, RunStatus::Exited);
+        assert!(case.fixture.run.is_settled());
+        assert_eq!(case.fixture.run.exit_code, None);
+        assert_eq!(events(&case).len(), 1);
+        assert_eq!(events(&case)[0].event, exit);
+        assert_eq!(broker::get_message(&case.fixture.conn, id).unwrap(), before);
+        assert!(host.cleanup.is_none());
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert!(!case.artifacts.paths.owner_lock.exists());
     }
 
-    pub(crate) mod relationships {
-        use crate::runtime::recovery::test_support::*;
-        use std::sync::Mutex;
+    fn deferred_receipt(case: &Case, key: &str, reason: Option<&str>) -> i64 {
+        let conn = &case.fixture.conn;
+        conn.execute(
+            "INSERT INTO member_input_operations(run_id,operation_key,kind,payload_digest,state,
+             disposition,delivery_reason,created_at,updated_at,deferred_at,defer_reason)
+             VALUES(?1,?2,'prompt',?3,?4,?5,?6,?7,?7,?7,'interaction_open')",
+            params![
+                case.fixture.run.run_id,
+                key,
+                "d".repeat(64),
+                if reason.is_some() { "settled" } else { "ready" },
+                reason.map(|_| "not_submitted"),
+                reason,
+                NOW
+            ],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
 
-        #[derive(Clone, Copy, Debug)]
-        pub(crate) enum Stage {
-            OrdinaryTakeover,
-            MissingPathTakeover,
-            Finalization,
-        }
-        impl Stage {
-            pub(crate) fn boundary(self) -> &'static str {
-                match self {
-                    Self::OrdinaryTakeover | Self::MissingPathTakeover => "before_takeover",
-                    Self::Finalization => "before_finish",
-                }
-            }
-        }
-
-        pub(crate) fn established_terminal() -> Case {
+    #[test]
+    fn result_replay_recovers_one_receipt_and_its_inbox_message() {
+        for path in ["retained", "missing"] {
             let mut case = Case::new();
-            case.exited_pending_cleanup(Some(7), None);
-            assert_eq!(case.fixture.run.status, RunStatus::Exited);
-            assert_eq!(case.fixture.run.exit_code, Some(7));
-            assert_eq!(case.fixture.run.cleanup_state, CleanupState::Incomplete);
-            case
-        }
-
-        pub(crate) fn prepare(stage: Stage) -> Case {
-            match stage {
-                Stage::OrdinaryTakeover => established_terminal(),
-                Stage::MissingPathTakeover => {
-                    let mut case = established_terminal();
-                    missing_lock(&mut case);
-                    case
-                }
-                Stage::Finalization => established_terminal(),
-            }
-        }
-
-        pub(crate) fn invoke(case: &mut Case, host: &mut Host) -> TestResult<RecoveryReport> {
-            case.release();
-            let deadline = host.deadline;
-            with_database_deadline(&mut case.fixture.conn, deadline, |conn| {
-                recover_member_with_host(
-                    conn,
-                    &case.settings,
-                    case.fixture.run.member_id,
-                    deadline,
-                    host,
-                )
-            })
-        }
-
-        fn move_member_to(conn: &Connection, run: &RunRecord, fleet_id: i64) {
-            let changed = conn
-                .execute(
-                    "UPDATE members SET fleet_id=?1 WHERE member_id=?2",
-                    rusqlite::params![fleet_id, run.member_id],
-                )
-                .unwrap();
-            assert_eq!(changed, 1);
-        }
-
-        pub(crate) fn refusal(stage: Stage) {
-            let mut case = prepare(stage);
-            let original = case.fixture.run.clone();
-            let target = create_fleet_fixture(&mut case.fixture.conn, "other-relationship-fleet").0;
-            let mutation = Connection::open(case.fixture.conn.path().unwrap()).unwrap();
-            let expected = Arc::new(Mutex::new(None));
-            let published = expected.clone();
-            let mut host = new_host();
-            host.action = Some(Box::new(move |boundary, run, deadline| {
-                if boundary != stage.boundary() {
-                    return Ok(());
-                }
-                assert!(Instant::now() < deadline);
-                assert!(published.lock().unwrap().is_none());
-                if matches!(stage, Stage::Finalization) {
-                    assert_eq!(run.status, RunStatus::Recovering);
-                    assert_eq!(run.recovery_origin_status, Some(RunStatus::Exited));
-                } else {
-                    assert_eq!(run.status, RunStatus::Exited);
-                }
-                assert_eq!(run.cleanup_state, CleanupState::Incomplete);
-                assert_eq!(run.exit_code, Some(7));
-                assert_eq!(
-                    run.owner_epoch,
-                    original.owner_epoch + i64::from(matches!(stage, Stage::Finalization))
-                );
-                let count: i64 = mutation.query_row(
-            "SELECT COUNT(*) FROM member_runtime_events WHERE run_id=?1 AND kind='runner_exited'",
-            [run.run_id], |row| row.get(0),
-        ).unwrap();
-                assert_eq!(
-                    count, 1,
-                    "terminal truth exists before the injected relationship change"
-                );
-                move_member_to(&mutation, run, target);
-                *published.lock().unwrap() = Some(rows(&mutation));
-                Ok(())
-            }));
-            let result = invoke(&mut case, &mut host);
-            let expected = expected.lock().unwrap();
-            assert!(
-                expected.is_some(),
-                "the selected actual coordinator boundary executes"
+            let queued = deferred_receipt(&case, "prompt:queued", None);
+            let stopped = deferred_receipt(&case, "prompt:stopped", Some("runner_stopped"));
+            let published = deferred_receipt(&case, "prompt:published", Some("runner_stopped"));
+            persist_result(
+                &mut case.fixture.conn,
+                &case.fixture.run,
+                1,
+                storage::input_delivery_result_cause(published, "zero_bytes", None),
             );
-            let actual = rows(&case.fixture.conn);
-            let changed = actual
-                .iter()
-                .zip(expected.as_ref().unwrap())
-                .filter_map(|(actual, expected)| {
-                    (actual != expected).then_some(actual.name.as_str())
-                })
-                .collect::<Vec<_>>();
-            assert!(
-                actual.as_slice() == expected.as_ref().unwrap().as_slice(),
-                "relationship refusal preserves the exact database after the injected change: {stage:?} changed {changed:?}"
-            );
-            assert!(
-                result.is_err(),
-                "a broker relationship mismatch rejects its actual mutation transaction"
-            );
-            if !matches!(stage, Stage::Finalization) {
-                assert!(
-                    !host
-                        .calls
-                        .iter()
-                        .any(|call| matches!(call.as_str(), "after_takeover" | "cleanup"))
-                );
-            }
-        }
-        #[derive(Clone, Copy, Debug)]
-        pub(crate) enum Lifecycle {
-            MemberInactive,
-            DirectorInactive,
-            FleetDeleted,
-        }
-        impl Lifecycle {
-            pub(crate) fn apply(self, conn: &Connection, run: &RunRecord) {
-                let changed = match self {
-                    Self::MemberInactive | Self::DirectorInactive => conn.execute(
-                        "UPDATE members SET status='deregistered' WHERE member_id=?1",
-                        [if matches!(self, Self::MemberInactive) {
-                            run.member_id
-                        } else {
-                            run.director_member_id
-                        }],
-                    ),
-                    Self::FleetDeleted => conn.execute(
-                        "UPDATE fleets SET deleted_at=?1 WHERE fleet_id=?2",
-                        rusqlite::params![NOW, run.fleet_id],
-                    ),
-                }
-                .unwrap();
-                assert_eq!(changed, 1);
-            }
-            pub(crate) fn archive_reason(self) -> ArchiveReason {
-                match self {
-                    Self::MemberInactive => ArchiveReason::MemberInactive,
-                    Self::DirectorInactive => ArchiveReason::DirectorInactive,
-                    Self::FleetDeleted => ArchiveReason::FleetDeleted,
-                }
-            }
-        }
-
-        pub(crate) const LIFECYCLES: [Lifecycle; 3] = [
-            Lifecycle::MemberInactive,
-            Lifecycle::DirectorInactive,
-            Lifecycle::FleetDeleted,
-        ];
-
-        /// Ends `lifecycle` before recovery; the member goes through real deregistration, which
-        /// also deletes its placement.
-        pub(crate) fn end_lifecycle(case: &mut Case, lifecycle: Lifecycle) {
-            if matches!(lifecycle, Lifecycle::MemberInactive) {
-                assert!(
-                    crate::broker::members::test_support::deregister_member(
-                        &mut case.fixture.conn,
-                        case.fixture.run.member_id
-                    )
-                    .unwrap()
-                );
+            if path == "missing" {
+                case.remove_lock();
+                case.refuse_commit();
             } else {
-                lifecycle.apply(&case.fixture.conn, &case.fixture.run);
+                case.release();
             }
-        }
-
-        pub(crate) fn retained_history(conn: &Connection) -> Vec<TableSnapshot> {
-            rows(conn)
-                .into_iter()
-                .filter(|table| {
-                    matches!(
-                        table.name.as_str(),
-                        "messages"
-                            | "member_runtime_events"
-                            | "member_interactions"
-                            | "member_input_operations"
-                    ) || table.name.starts_with("member_permission_")
-                })
-                .collect()
-        }
-
-        pub(crate) fn historical_control(stage: Stage) {
-            let lifecycle = Lifecycle::DirectorInactive;
-            let mut case = prepare(stage);
-            let original = case.fixture.run.clone();
-            let mutation = Connection::open(case.fixture.conn.path().unwrap()).unwrap();
-            let prior = Arc::new(Mutex::new(None));
-            let published = prior.clone();
-            let mut host = new_host();
-            host.action = Some(Box::new(move |boundary, run, _| {
-                if boundary == stage.boundary() {
-                    assert!(published.lock().unwrap().is_none());
-                    lifecycle.apply(&mutation, run);
-                    *published.lock().unwrap() = Some(retained_history(&mutation));
+            for _ in 0..2 {
+                let report = case.recover(&mut new_host()).expect(path);
+                assert_eq!(report.status, RunStatus::Lost, "{path}");
+                case.refresh();
+                let conn = &case.fixture.conn;
+                let row = storage::get_input(conn, queued).unwrap();
+                assert_eq!(row.state, InputState::Settled, "{path}");
+                assert_eq!(row.disposition, Some(NotSubmitted), "{path}");
+                assert_eq!(
+                    row.delivery_reason.as_deref(),
+                    Some("runner_lost"),
+                    "{path}"
+                );
+                let prior = storage::get_input(conn, stopped).unwrap();
+                assert_eq!(
+                    prior.delivery_reason.as_deref(),
+                    Some("runner_stopped"),
+                    "{path}"
+                );
+                for id in [queued, stopped, published] {
+                    assert_one_inbox_result(conn, &case.fixture.run, id);
                 }
-                Ok(())
-            }));
-            let report = invoke(&mut case, &mut host).unwrap();
-            assert!(prior.lock().unwrap().is_some());
-            assert!(matches!(report.outcome, RecoveryOutcome::Recovered));
-            assert_eq!(report.status, RunStatus::Exited);
-            let run = storage::get_run(&case.fixture.conn, original.run_id).unwrap();
-            assert_eq!(run.owner_epoch, original.owner_epoch + 1);
-            assert_eq!(run.owner_kind, OwnerKind::Reconciler);
-            assert_eq!(run.status, RunStatus::Exited);
-            assert_eq!(run.exit_code, Some(7));
-            assert_eq!(run.cleanup_state, CleanupState::Complete);
-            assert_eq!(
-                &retained_history(&case.fixture.conn),
-                prior.lock().unwrap().as_ref().unwrap(),
-                "{stage:?}/{lifecycle:?}"
-            );
-            assert_eq!(events(&case).len(), 1);
-            assert_eq!(
-                events(&case)[0].event.notification_state,
-                NotificationState::Inbox
-            );
-            if matches!(stage, Stage::MissingPathTakeover) {
-                assert!(!host.calls.iter().any(|call| call == "cleanup"));
             }
+        }
+    }
+
+    #[test]
+    fn missing_lock_archives_interaction_closure_before_loss() {
+        let mut case = Case::new();
+        let opening = case.open_interaction();
+        let run = case.fixture.run.clone();
+        let sql = "UPDATE members SET status='deregistered' WHERE member_id=?1";
+        case.fixture
+            .conn
+            .execute(sql, [run.director_member_id])
+            .unwrap();
+        case.remove_lock();
+        let report = case.recover(&mut new_host()).unwrap();
+        assert_eq!(report.outcome, Recovered);
+        case.refresh();
+        assert_eq!(case.fixture.run.owner_epoch, run.owner_epoch + 1);
+        let diagnostics = report.cleanup_diagnostics;
+        assert!(diagnostics.contains(&json!("runtime_path_missing")));
+        assert_eq!(case.fixture.run.owner_kind, OwnerKind::Reconciler);
+        let history = events(&case);
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].event, opening);
+        assert_eq!(history[1].event.kind, RuntimeEventKind::InteractionClosed);
+        let closed = history[1].interaction.as_ref().unwrap();
+        assert_eq!(closed.close_reason, Some(MonitorLost));
+        assert_eq!(history[2].event.kind, RuntimeEventKind::RunnerLost);
+        assert_eq!(
+            history[2].event.payload_json["cause"]["kind"],
+            "runtime_path_missing"
+        );
+        for item in &history[1..] {
+            assert_eq!(item.event.notification_state, NotificationState::Archived);
+            assert_eq!(item.event.archive_reason, Some(DirectorInactive));
+            assert_eq!(item.event.message_id, None);
+        }
+    }
+
+    #[test]
+    fn runner_recovery_missing_path_expiry_after_takeover_rolls_back_the_transaction() {
+        let mut case = Case::new();
+        case.open_interaction();
+        case.remove_lock();
+        let before = rows(&case.fixture.conn);
+        let (mut host, clock) = timed_host();
+        let deadline = host.deadline;
+        case.fixture
+            .conn
+            .update_hook(Some(move |_, _: &str, table: &str, _| {
+                if table == "member_runs" && clock.now() < deadline {
+                    clock.advance(deadline.duration_since(clock.now()));
+                }
+            }))
+            .unwrap();
+        let result = case.recover(&mut host);
+        assert!(matches!(result, Err(CafleetError::DeadlineExceeded)));
+        assert_eq!(host.clock.now(), deadline);
+        assert_eq!(rows(&case.fixture.conn), before);
+    }
+
+    #[test]
+    fn recovery_refuses_changed_descriptor_evidence_before_unlink() {
+        for fault in ["nonce", "owner", "inode", "content", "appearance", "expiry"] {
+            let mut case = described_run();
+            let path = case.artifacts.paths.descriptor.clone();
+            let spare = path.with_extension("spare");
+            if fault == "nonce" {
+                mutate_descriptor_identity(&path, |id| id.launch_nonce = "b".repeat(64));
+            }
+            let mut expected = fs::read(&path).unwrap();
+            if fault == "appearance" {
+                fs::rename(&path, &spare).unwrap();
+            }
+            if fault == "content" {
+                expected.push(b' ');
+            }
+            case.release();
+            let (mut host, clock) = timed_host();
+            let deadline = host.deadline;
+            let writer = Connection::open(case.fixture.conn.path().unwrap()).unwrap();
+            let replacement = expected.clone();
+            let target = path.clone();
+            host.action = Box::new(move |boundary, run| {
+                if matches!(boundary, RecoveryBoundary::BeforeFinish) {
+                    match fault {
+                        "owner" => bump_epoch(&writer, run.run_id),
+                        "inode" => {
+                            fs::copy(&target, &spare).unwrap();
+                            fs::rename(&spare, &target).unwrap();
+                        }
+                        "content" => fs::write(&target, &replacement).unwrap(),
+                        "appearance" => fs::rename(&spare, &target).unwrap(),
+                        "expiry" => clock.advance(deadline.duration_since(clock.now())),
+                        _ => unreachable!(),
+                    }
+                }
+            });
+            let diagnostic = match case.recover(&mut host) {
+                Err(cause) => cause.message().into_owned(),
+                Ok(report) => {
+                    assert_eq!(fault, "expiry");
+                    assert_eq!(report.outcome, RecoveryOutcome::Recovering);
+                    json!(report.cleanup_diagnostics).to_string()
+                }
+            };
+            assert_eq!(host.unlinks, 0, "{fault}");
+            assert_eq!(host.cleanup.is_none(), fault == "nonce", "{fault}");
+            assert!(!diagnostic.contains(SECRET), "{fault}");
+            assert!(!diagnostic.contains("PRIVATE_ARG"), "{fault}");
+            assert!(fs::read(path).unwrap() == expected, "{fault}");
+            case.refresh();
+            let state = case.fixture.run.cleanup_state;
+            assert_eq!(state, CleanupState::Incomplete, "{fault}");
+        }
+    }
+
+    #[test]
+    fn unlink_retry_keeps_entry_deadlines_first_origin_and_one_loss() {
+        let mut case = described_run();
+        let path = case.artifacts.paths.descriptor.clone();
+        let bytes = fs::read(&path).unwrap();
+        case.release();
+        let (mut host, clock) = timed_host();
+        let start = clock.now();
+        host.action = Box::new(move |boundary, _| {
+            if matches!(boundary, RecoveryBoundary::AfterSnapshot) {
+                clock.advance(Duration::from_millis(150));
+            }
+        });
+        host.fail_unlink = true;
+        assert_eq!(
+            case.recover(&mut host).unwrap_err().message(),
+            "injected unlink failure"
+        );
+        let cleanup = host.cleanup.unwrap();
+        assert_eq!(cleanup.child_deadline(), start + Duration::from_secs(2));
+        assert_eq!(cleanup.display_deadline(), start + Duration::from_secs(3));
+        assert_eq!(cleanup.storage_deadline(), host.deadline);
+        assert_eq!(host.unlinks, 1);
+        assert!(fs::read(&path).unwrap() == bytes);
+        case.refresh();
+        assert_eq!(case.fixture.run.cleanup_state, CleanupState::Incomplete);
+        let epoch = case.fixture.run.owner_epoch;
+        let lost = events(&case)[0].event.clone();
+        assert_eq!(lost.kind, RuntimeEventKind::RunnerLost);
+        case.verify_release();
+        let report = case.recover(&mut new_host()).unwrap();
+        case.refresh();
+        assert_eq!(report.outcome, Recovered);
+        assert_eq!(case.fixture.run.owner_epoch, epoch + 1);
+        assert_eq!(
+            case.fixture.run.recovery_origin_status,
+            Some(RunStatus::Running)
+        );
+        assert!(!path.exists());
+        assert_eq!(events(&case).len(), 1);
+        assert_eq!(events(&case)[0].event, lost);
+    }
+
+    #[test]
+    fn borrowed_lock_requires_matching_nonce_and_placement() {
+        let mut case = Case::new();
+        case.release();
+        let before = rows(&case.fixture.conn);
+        case.fixture.run.launch_nonce = "b".repeat(64);
+        case.recover(&mut new_host()).unwrap_err();
+        case.refresh();
+        case.placement.mux_pane_id = Some("%999".into());
+        case.recover(&mut new_host()).unwrap_err();
+        assert_eq!(rows(&case.fixture.conn), before);
+    }
+
+    #[test]
+    fn takeover_rechecks_completion_epoch_and_fleet_on_both_paths() {
+        for path in ["missing", "retained"] {
+            for change in ["completed", "foreign epoch", "foreign fleet", "placement"] {
+                let mut case = Case::new();
+                if path == "missing" {
+                    case.remove_lock();
+                } else {
+                    case.release();
+                }
+                let conn = &mut case.fixture.conn;
+                let other = create_fleet_fixture(conn, "other").0;
+                let writer = Connection::open(conn.path().unwrap()).unwrap();
+                let (tx, rx) = std::sync::mpsc::channel();
+                let mut host = new_host();
+                host.action = Box::new(move |boundary, run| {
+                    if matches!(boundary, RecoveryBoundary::BeforeTakeover) {
+                        let moved = "UPDATE members SET fleet_id=?1 WHERE member_id=?2";
+                        let placed = "UPDATE member_placements SET mux_session='changed'
+                                      WHERE member_id=?1";
+                        let complete = "UPDATE member_runs SET status='exited',exit_code=7,
+                            cleanup_state='complete',ended_at=?1,owner_epoch=owner_epoch+?2";
+                        let count = match change {
+                            "completed" => writer.execute(complete, (NOW, 0)),
+                            "foreign epoch" => writer.execute(complete, (NOW, 1)),
+                            "foreign fleet" => writer.execute(moved, (other, run.member_id)),
+                            "placement" => writer.execute(placed, [run.member_id]),
+                            _ => unreachable!(),
+                        };
+                        assert_eq!(count.unwrap(), 1, "{path}: {change}");
+                        tx.send(rows(&writer)).unwrap();
+                    }
+                });
+                let result = case.recover(&mut host);
+                if change == "completed" {
+                    let report = result.expect(path);
+                    assert_eq!(report.outcome, Recovered, "{path}");
+                    assert_eq!(report.status, RunStatus::Exited, "{path}");
+                } else {
+                    assert!(result.is_err(), "{path}: {change}");
+                }
+                let before = rx.try_recv().unwrap();
+                assert_eq!(rows(&case.fixture.conn), before, "{path}: {change}");
+                assert!(host.cleanup.is_none(), "{path}: {change}");
+            }
+        }
+    }
+
+    #[test]
+    fn creator_pid_uncertainty_and_health_independently_veto_takeover() {
+        for witness in ["creator", "alive", "unknown", "health"] {
+            let mut host = new_host();
+            let mut case = if witness == "creator" {
+                let mut case = Case::creator();
+                case.release();
+                case
+            } else {
+                let mut case = Case::new();
+                case.open_interaction();
+                case.remove_lock();
+                match witness {
+                    "alive" => host.process = || ProcessEvidence::Alive,
+                    "unknown" => host.process = || ProcessEvidence::Unknown,
+                    "health" => host.matching_health = true,
+                    _ => unreachable!(),
+                }
+                case
+            };
+            let before = rows(&case.fixture.conn);
+            let report = case.recover(&mut host).expect(witness);
+            assert_eq!(report.outcome, LiveOrUnreachable, "{witness}");
+            assert_eq!(rows(&case.fixture.conn), before, "{witness}");
+        }
+    }
+
+    fn evidence(process: &ProcessIdentity) -> ProcessEvidence {
+        NativeRecoveryHost
+            .process_evidence(process, Instant::now() + Duration::from_secs(5))
+            .unwrap()
+    }
+
+    #[test]
+    fn owner_process_evidence_follows_the_recorded_identity() {
+        let observed = evidence(&ProcessIdentity::current().unwrap());
+        assert!(
+            matches!(observed, ProcessEvidence::Alive),
+            "a running owner with its recorded identity is alive: {observed:?}"
+        );
+        for reaped in [false, true] {
+            let (mut child, identity) = zombie();
+            if reaped {
+                child.wait().unwrap();
+            }
+            let observed = evidence(&identity);
+            if !reaped {
+                child.wait().unwrap();
+            }
+            assert!(
+                matches!(observed, ProcessEvidence::Terminated),
+                "reaped={reaped}: {observed:?}"
+            );
         }
     }
 }
