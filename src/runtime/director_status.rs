@@ -60,17 +60,28 @@ pub(crate) struct DirectorDelivery {
 impl DirectorDelivery {
     pub(crate) fn message_delivery(&self) -> Result<Option<MessageDelivery>> {
         let (state, expected) = match self.reason.as_str() {
-            "accounting_pending" => (MessageDeliveryState::AccountingPending, DirectorDeliveryState::Held),
-            "fenced" => (MessageDeliveryState::Fenced, DirectorDeliveryState::Unavailable),
+            "accounting_pending" => (
+                MessageDeliveryState::AccountingPending,
+                DirectorDeliveryState::Held,
+            ),
+            "fenced" => (
+                MessageDeliveryState::Fenced,
+                DirectorDeliveryState::Unavailable,
+            ),
             _ => return Ok(None),
         };
-        ensure(self.delivery_state == expected, "Director delivery state and reason disagree")?;
-        let message_id = self.message_id.filter(|id| *id > 0)
+        ensure(
+            self.delivery_state == expected,
+            "Director delivery state and reason disagree",
+        )?;
+        let message_id = self
+            .message_id
+            .filter(|id| *id > 0)
             .ok_or_else(|| error("exceptional Director delivery requires a positive message ID"))?;
         Ok(Some(MessageDelivery { state, message_id }))
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.message_delivery()?.is_some() {
             return Ok(());
         }
@@ -80,7 +91,15 @@ impl DirectorDelivery {
                 (self.delivery_state, self.reason.as_str()),
                 (Ready, "ready")
                     | (Unavailable, "storage_unavailable")
-                    | (Held, "pane_busy" | "draining" | "composer_too_small" | "paste_disabled" | "waiting_for_clear" | "composer_busy")
+                    | (
+                        Held,
+                        "pane_busy"
+                            | "draining"
+                            | "composer_too_small"
+                            | "paste_disabled"
+                            | "waiting_for_clear"
+                            | "composer_busy"
+                    )
             ),
             "invalid Director delivery state and reason",
         )
@@ -113,16 +132,26 @@ struct StatusReply {
 
 impl StatusIdentity {
     fn socket_path(&self, namespace: &RuntimeNamespace) -> Result<PathBuf> {
-        ensure(self.fleet_id > 0, "Director status fleet ID must be positive")?;
-        let path = namespace.namespace_dir.join(format!("d-{}.sock", self.fleet_id));
-        ensure(!path.as_os_str().as_bytes().contains(&0), "Director status socket path contains a NUL byte")?;
+        ensure(
+            self.fleet_id > 0,
+            "Director status fleet ID must be positive",
+        )?;
+        let path = namespace
+            .namespace_dir
+            .join(format!("d-{}.sock", self.fleet_id));
+        ensure(
+            !path.as_os_str().as_bytes().contains(&0),
+            "Director status socket path contains a NUL byte",
+        )?;
         SocketAddr::from_pathname(&path).map_err(io_error)?;
         Ok(path)
     }
 }
 
 pub(crate) fn socket_path(identity: &StatusIdentity) -> Result<PathBuf> {
-    identity.socket_path(&RuntimeNamespace::for_database(&identity.database_identity)?)
+    identity.socket_path(&RuntimeNamespace::for_database(
+        &identity.database_identity,
+    )?)
 }
 
 fn frame(value: &impl Serialize) -> Result<Vec<u8>> {
@@ -131,13 +160,21 @@ fn frame(value: &impl Serialize) -> Result<Vec<u8>> {
 
 pub(crate) fn probe(identity: &StatusIdentity, clock: &dyn Clock) -> Result<DirectorDelivery> {
     let deadline = clock.now() + CLIENT_BUDGET;
-    RuntimeNamespace::for_database(&identity.database_identity)?.validate(&identity.database_identity)?;
+    RuntimeNamespace::for_database(&identity.database_identity)?
+        .validate(&identity.database_identity)?;
     let path = socket_path(identity)?;
-    let request = StatusRequest { op: Operation::MessageDeliveryStatus, identity: identity.clone() };
+    let request = StatusRequest {
+        op: Operation::MessageDeliveryStatus,
+        identity: identity.clone(),
+    };
     let mut client = ControlClient::connect_with_limit(&path, deadline, clock, MAX_FRAME)?;
     let reply = client.exchange_bytes(&frame(&request)?, deadline, clock)?;
-    let reply: StatusReply = serde_json::from_value(decode_strict_json(reply.body())?).map_err(io_error)?;
-    ensure(reply.op == request.op && reply.identity == *identity, "Director status reply identity mismatch")?;
+    let reply: StatusReply =
+        serde_json::from_value(decode_strict_json(reply.body())?).map_err(io_error)?;
+    ensure(
+        reply.op == request.op && reply.identity == *identity,
+        "Director status reply identity mismatch",
+    )?;
     let delivery = DirectorDelivery {
         delivery_state: reply.delivery_state,
         reason: reply.reason,
@@ -191,12 +228,24 @@ impl StatusEndpoint {
         namespace.initialize(&identity.database_identity)?;
         let listener = UnixListener::bind(&path).map_err(io_error)?;
         let metadata = SocketFile::metadata(&path)?;
-        let socket = SocketFile { path, device: metadata.dev(), inode: metadata.ino() };
+        let socket = SocketFile {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        };
         fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600)).map_err(io_error)?;
         let metadata = SocketFile::metadata(&socket.path)?;
-        ensure(socket.matches(&metadata) && metadata.mode() & 0o777 == 0o600, "Director status socket changed during bind")?;
+        ensure(
+            socket.matches(&metadata) && metadata.mode() & 0o777 == 0o600,
+            "Director status socket changed during bind",
+        )?;
         listener.set_nonblocking(true).map_err(io_error)?;
-        Ok(Self { identity, listener, clients: Vec::with_capacity(MAX_CLIENTS), _socket: socket })
+        Ok(Self {
+            identity,
+            listener,
+            clients: Vec::with_capacity(MAX_CLIENTS),
+            _socket: socket,
+        })
     }
 
     #[cfg(test)]
@@ -216,7 +265,11 @@ impl StatusEndpoint {
                 phase: ClientPhase::Reading(ControlDecoder::with_limit(MAX_FRAME)),
             });
         }
-        self.clients.retain_mut(|client| client.advance(&self.identity, now, &delivery).unwrap_or(false));
+        self.clients.retain_mut(|client| {
+            client
+                .advance(&self.identity, now, &delivery)
+                .is_ok_and(|keep_open| keep_open)
+        });
     }
 }
 
@@ -251,10 +304,18 @@ impl Client {
                 if frames.is_empty() {
                     return Ok(true);
                 }
-                ensure(frames.len() == 1, "unexpected multiple Director status requests")?;
+                ensure(
+                    frames.len() == 1,
+                    "unexpected multiple Director status requests",
+                )?;
                 decoder.finish()?;
-                let request: StatusRequest = serde_json::from_value(decode_strict_json(frames[0].body())?).map_err(io_error)?;
-                ensure(&request.identity == identity, "Director status request identity mismatch")?;
+                let request: StatusRequest =
+                    serde_json::from_value(decode_strict_json(frames[0].body())?)
+                        .map_err(io_error)?;
+                ensure(
+                    &request.identity == identity,
+                    "Director status request identity mismatch",
+                )?;
                 let delivery = delivery();
                 let reply = frame(&StatusReply {
                     op: request.op,
@@ -283,7 +344,9 @@ impl Client {
 fn io_progress(result: std::io::Result<usize>) -> Result<Option<usize>> {
     match result {
         Ok(count) => Ok(Some(count)),
-        Err(cause) if matches!(cause.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(None),
+        Err(cause) if matches!(cause.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+            Ok(None)
+        }
         Err(cause) => Err(io_error(cause)),
     }
 }
@@ -333,7 +396,9 @@ mod tests {
 
     fn peer(path: &Path) -> UnixStream {
         let stream = UnixStream::connect(path).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
         stream
     }
 
@@ -389,10 +454,13 @@ mod tests {
             endpoint.service(clock.now(), &delivery);
         }
         for stream in [&mut first, &mut second] {
-            assert_eq!(read_reply(stream), json!({
-                "op":"message_delivery_status", "identity":identity,
-                "delivery_state":"held", "reason":"accounting_pending", "message_id":87
-            }));
+            assert_eq!(
+                read_reply(stream),
+                json!({
+                    "op":"message_delivery_status", "identity":identity,
+                    "delivery_state":"held", "reason":"accounting_pending", "message_id":87
+                })
+            );
         }
         assert_eq!(rejected.read(&mut [0]).unwrap(), 0);
         let mut oversized = peer(&path);
@@ -403,7 +471,10 @@ mod tests {
         }
         assert_eq!(oversized.read(&mut [0]).unwrap(), 0);
         stalled.set_nonblocking(true).unwrap();
-        assert_eq!(stalled.read(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(
+            stalled.read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         clock.set_elapsed(Duration::from_millis(101));
         endpoint.service(clock.now(), &delivery);
         assert_eq!(stalled.read(&mut [0]).unwrap(), 0);
@@ -411,7 +482,10 @@ mod tests {
 
     #[test]
     fn status_probe_before_member_creation_is_read_only_during_database_contention() {
-        let home = tempfile::Builder::new().prefix("h").tempdir_in("/tmp").unwrap();
+        let home = tempfile::Builder::new()
+            .prefix("h")
+            .tempdir_in("/tmp")
+            .unwrap();
         let parent = home.path().join(".local/share/cafleet");
         std::fs::create_dir_all(&parent).unwrap();
         let path = parent.join(format!("cafleet_{}.db", crate::cli::VERSION));
@@ -427,10 +501,15 @@ mod tests {
         let competing = crate::db::connect(&settings.database_url).unwrap();
         competing.execute_batch("BEGIN EXCLUSIVE").unwrap();
         conn.busy_timeout(Duration::ZERO).unwrap();
-        let blocked = conn.query_row("SELECT fleet_id FROM director_sessions", [], |row| {
-            row.get::<_, i64>(0)
-        }).unwrap_err();
-        assert_eq!(blocked.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy));
+        let blocked = conn
+            .query_row("SELECT fleet_id FROM director_sessions", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap_err();
+        assert_eq!(
+            blocked.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
         let delivery = DirectorDelivery {
             delivery_state: DirectorDeliveryState::Held,
             reason: "accounting_pending".into(),
@@ -442,7 +521,14 @@ mod tests {
             assert_eq!(reply.delivery_state.as_str(), "held");
             assert_eq!(reply.reason, "accounting_pending");
             assert_eq!(reply.message_id, Some(87));
-            assert_eq!(std::fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::symlink_metadata(&path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
             assert!(StatusEndpoint::bind(identity.clone()).is_err());
             assert_eq!(probe(&identity, &clock).unwrap().message_id, Some(87));
         });

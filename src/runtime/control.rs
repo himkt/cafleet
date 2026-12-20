@@ -1309,8 +1309,14 @@ impl HealthSnapshot {
             observation.validate()?;
         }
         if let Some(delivery) = self.message_delivery {
-            ensure(delivery.message_id > 0, "health delivery message ID must be positive")?;
-            ensure(self.child.is_some(), "health delivery requires a started child")?;
+            ensure(
+                delivery.message_id > 0,
+                "health delivery message ID must be positive",
+            )?;
+            ensure(
+                self.child.is_some(),
+                "health delivery requires a started child",
+            )?;
         }
         ensure(
             run.runner_pid == Some(self.runner.pid)
@@ -1691,13 +1697,48 @@ mod tests {
         let good = health(&fixture.run);
         let cases = [
             ("routine", json!(null), true, true),
-            ("pending", json!({"state":"accounting_pending","message_id":37}), true, true),
-            ("fenced", json!({"state":"fenced","message_id":37}), true, true),
-            ("unknown state", json!({"state":"ready","message_id":37}), true, false),
-            ("zero ID", json!({"state":"fenced","message_id":0}), true, false),
-            ("negative ID", json!({"state":"fenced","message_id":-1}), true, false),
-            ("fractional ID", json!({"state":"fenced","message_id":1.5}), true, false),
-            ("no child", json!({"state":"accounting_pending","message_id":37}), false, false),
+            (
+                "pending",
+                json!({"state":"accounting_pending","message_id":37}),
+                true,
+                true,
+            ),
+            (
+                "fenced",
+                json!({"state":"fenced","message_id":37}),
+                true,
+                true,
+            ),
+            (
+                "unknown state",
+                json!({"state":"ready","message_id":37}),
+                true,
+                false,
+            ),
+            (
+                "zero ID",
+                json!({"state":"fenced","message_id":0}),
+                true,
+                false,
+            ),
+            (
+                "negative ID",
+                json!({"state":"fenced","message_id":-1}),
+                true,
+                false,
+            ),
+            (
+                "fractional ID",
+                json!({"state":"fenced","message_id":1.5}),
+                true,
+                false,
+            ),
+            (
+                "no child",
+                json!({"state":"accounting_pending","message_id":37}),
+                false,
+                false,
+            ),
             ("routine before child start", json!(null), false, true),
         ];
         for (name, delivery, started, accepted) in cases {
@@ -1718,7 +1759,13 @@ mod tests {
                     "{name}"
                 );
                 assert_eq!(
-                    encoded.as_object().unwrap().keys().rev().take(2).map(String::as_str)
+                    encoded
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .rev()
+                        .take(2)
+                        .map(String::as_str)
                         .collect::<Vec<_>>(),
                     ["message_delivery", "observation"],
                     "{name}"

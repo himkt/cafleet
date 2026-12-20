@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::ffi::OsString;
 use std::io::Write;
 
+mod delivery;
 pub(crate) mod fleet;
 pub(crate) mod member;
 mod message;

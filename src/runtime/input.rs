@@ -2361,13 +2361,17 @@ impl InputCoordinator {
 
     pub(super) fn retry_message_accounting(&mut self, conn: &mut Connection) {
         let owner = self.preview_owner();
-        if let Some((id, diagnostic)) =
-            self.delivery
-                .retry(&mut self.marker, conn, &owner, &self.database_url, self.services.clock.as_ref(), |tx| {
-                    Self::validate_run_binding(tx, &self.run, &self.placement, &self.lock)?;
-                    Ok(true)
-                })
-        {
+        if let Some((id, diagnostic)) = self.delivery.retry(
+            &mut self.marker,
+            conn,
+            &owner,
+            &self.database_url,
+            self.services.clock.as_ref(),
+            |tx| {
+                Self::validate_run_binding(tx, &self.run, &self.placement, &self.lock)?;
+                Ok(true)
+            },
+        ) {
             self.record_diagnostic(
                 storage::RunnerDiagnosticSource::PreviewSweep,
                 &format!("message {id}: {diagnostic}"),

@@ -1,4 +1,5 @@
 use crate::broker;
+use crate::broker::MemberKind;
 use crate::broker::MemberRecord;
 use crate::broker::NewPlacement;
 use crate::broker::members::OccupiedPane;
@@ -6,6 +7,7 @@ use crate::broker::runtime::DeliveryProjection;
 use crate::broker::runtime::RunRecord;
 use crate::broker::runtime::RunStatus;
 use crate::broker::runtime::RunnerDiagnosticEntry;
+use crate::cli::delivery::{Delivery, Source};
 use crate::cli::emit;
 use crate::cli::resolve_body;
 use crate::cli::resolve_command_body;
@@ -29,6 +31,7 @@ use crate::output::format_member_exec;
 use crate::output::format_member_list;
 use crate::output::format_member_prompt;
 use crate::runtime::observation::ObservationHealth;
+use crate::runtime::preview::MessageDelivery;
 use crate::runtime::system::SystemProbe;
 use crate::time;
 use clap::Args;
@@ -235,7 +238,7 @@ pub(crate) fn run(
         MemberCommand::Delete { member_id, json } => {
             delete(conn, settings, member_id, json, deadline)
         }
-        MemberCommand::Show { member_id, json } => show(conn, member_id, json),
+        MemberCommand::Show { member_id, json } => show(conn, settings, member_id, json),
         MemberCommand::List { fleet_id, json } => list(conn, fleet_id, json),
         MemberCommand::Prompt {
             member_id,
@@ -754,30 +757,54 @@ fn close_member_within(
     )
 }
 
-fn show(conn: &mut Connection, member_id: i64, json: bool) -> Result<(), CafleetError> {
+fn show(
+    conn: &Connection,
+    settings: &Settings,
+    member_id: i64,
+    json: bool,
+) -> Result<(), CafleetError> {
     let member = crate::broker::members::active_member(conn, member_id)?;
-    let Some(snapshot) = &member.runtime else {
-        return emit(
-            json,
-            || crate::output::json::member(&member),
-            || format_member_detail(&member),
-        );
+    let runtime = if let Some(snapshot) = &member.runtime {
+        let diagnostics = broker::runtime::latest_runner_diagnostics(conn, snapshot.run.run_id)?;
+        let probe = probe_observation(&snapshot.run, &time::SystemClock);
+        Some((diagnostics, probe))
+    } else {
+        None
     };
-    let diagnostics = broker::runtime::latest_runner_diagnostics(conn, snapshot.run.run_id)?;
-    let probe = probe_observation(&snapshot.run, &time::SystemClock);
+    let delivery = if member.kind == MemberKind::Director {
+        super::setup::director_message_delivery(conn, &member, settings)?
+    } else if let (Some(snapshot), Some((_, probe))) = (&member.runtime, &runtime) {
+        probe.message_delivery().map(|message| {
+            Delivery::new(
+                message,
+                Source::Live,
+                settings,
+                &snapshot.run.database_identity_json,
+            )
+        })
+    } else {
+        None
+    };
     emit(
         json,
         || {
             let mut value = crate::output::json::member(&member);
-            value["runtime"] = show_runtime(value["runtime"].take(), &probe, &diagnostics);
+            if let Some((diagnostics, probe)) = &runtime {
+                value["runtime"] = show_runtime(value["runtime"].take(), probe, diagnostics);
+            }
+            value["message_delivery"] = serde_json::json!(delivery);
             value
         },
         || {
-            format!(
-                "{}{}",
-                format_member_detail(&member),
-                observation_suffix(&probe)
-            )
+            let mut text = format_member_detail(&member);
+            if let Some((_, probe)) = &runtime {
+                text.push_str(&observation_suffix(probe));
+            }
+            if let Some(delivery) = &delivery {
+                let detail = super::setup::escape(&delivery.detail("state"));
+                text.push_str(&format!("\nMessage delivery: {detail}"));
+            }
+            text
         },
     )
 }
@@ -786,7 +813,7 @@ const OBSERVATION_PROBE_DEADLINE: Duration = Duration::from_secs(1);
 
 pub(crate) enum ObservationProbe {
     Skipped,
-    Answered(Option<ObservationHealth>),
+    Answered(Option<ObservationHealth>, Option<MessageDelivery>),
     Failed(String),
 }
 
@@ -794,8 +821,15 @@ impl ObservationProbe {
     fn as_str(&self) -> &'static str {
         match self {
             Self::Skipped => "skipped",
-            Self::Answered(_) => "answered",
+            Self::Answered(..) => "answered",
             Self::Failed(_) => "failed",
+        }
+    }
+
+    pub(super) fn message_delivery(&self) -> Option<MessageDelivery> {
+        match self {
+            Self::Answered(_, delivery) => *delivery,
+            Self::Skipped | Self::Failed(_) => None,
         }
     }
 }
@@ -812,7 +846,7 @@ pub(crate) fn probe_observation(run: &RunRecord, clock: &dyn time::Clock) -> Obs
         return ObservationProbe::Skipped;
     }
     match crate::runtime::probe_health(run, clock.now() + OBSERVATION_PROBE_DEADLINE, clock) {
-        Ok(snapshot) => ObservationProbe::Answered(snapshot.observation),
+        Ok(snapshot) => ObservationProbe::Answered(snapshot.observation, snapshot.message_delivery),
         Err(cause) => ObservationProbe::Failed(cause.message().into_owned()),
     }
 }
@@ -823,9 +857,11 @@ pub(crate) fn show_runtime(
     diagnostics: &[RunnerDiagnosticEntry],
 ) -> Value {
     let (observation, error) = match probe {
-        ObservationProbe::Answered(Some(health)) => (observation_json(health), Value::Null),
+        ObservationProbe::Answered(Some(health), _) => (observation_json(health), Value::Null),
         ObservationProbe::Failed(message) => (Value::Null, json!(message)),
-        ObservationProbe::Skipped | ObservationProbe::Answered(None) => (Value::Null, Value::Null),
+        ObservationProbe::Skipped | ObservationProbe::Answered(None, _) => {
+            (Value::Null, Value::Null)
+        }
     };
     let object = runtime
         .as_object_mut()
@@ -857,8 +893,8 @@ pub(crate) fn observation_suffix(probe: &ObservationProbe) -> String {
     match probe {
         ObservationProbe::Skipped => " observation=-".to_owned(),
         ObservationProbe::Failed(_) => " observation=unavailable".to_owned(),
-        ObservationProbe::Answered(None) => " observation=pending".to_owned(),
-        ObservationProbe::Answered(Some(health)) => format!(
+        ObservationProbe::Answered(None, _) => " observation=pending".to_owned(),
+        ObservationProbe::Answered(Some(health), _) => format!(
             " observation={}{}{}",
             health.eligibility.rendering(),
             if health.degraded { " degraded" } else { "" },
@@ -1978,8 +2014,13 @@ esac"#;
             let mut fixture = RunnerFixture::new();
             let member = fixture.run.member_id;
             let message = broker::send_message(
-                &mut fixture.conn, fixture.run.director_member_id, member, "private notification body",
-            ).unwrap().message_id;
+                &mut fixture.conn,
+                fixture.run.director_member_id,
+                member,
+                "private notification body",
+            )
+            .unwrap()
+            .message_id;
             let url = settings(&fixture.conn).database_url;
             let lookup = format!("cafleet message show {message} --json --database-url {url}");
             let recovery = match state {
@@ -1996,14 +2037,28 @@ esac"#;
                 let member = member.to_string();
                 let show = ["member", "show", &member];
                 let (text, _) = cli(&fixture.conn, &show, 0);
-                let line = format!("Message delivery: state={state} message={message} source=live. {recovery}");
+                let line = format!(
+                    "Message delivery: state={state} message={message} source=live. {recovery}"
+                );
                 assert!(text.lines().any(|actual| actual == line), "{state}: {text}");
-                assert!(!text.contains("private notification body"), "{state}: {text}");
+                assert!(
+                    !text.contains("private notification body"),
+                    "{state}: {text}"
+                );
                 let (json, _) = cli(&fixture.conn, &[show.as_slice(), &["--json"]].concat(), 0);
                 let value: Value = serde_json::from_str(&json).unwrap();
-                assert_eq!(value["runtime"]["observation"]["degraded"], false, "{state}");
                 assert_eq!(
-                    value.as_object().unwrap().keys().rev().take(2).map(String::as_str)
+                    value["runtime"]["observation"]["degraded"], false,
+                    "{state}"
+                );
+                assert_eq!(
+                    value
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .rev()
+                        .take(2)
+                        .map(String::as_str)
                         .collect::<Vec<_>>(),
                     ["message_delivery", "runtime"],
                     "{state}"
@@ -2011,8 +2066,15 @@ esac"#;
                 let expected = json!({
                     "state":state, "message_id":message, "source":"live", "recovery":recovery
                 });
-                assert_eq!(value["message_delivery"].to_string(), expected.to_string(), "{state}");
-                assert!(!json.contains("private notification body"), "{state}: {json}");
+                assert_eq!(
+                    value["message_delivery"].to_string(),
+                    expected.to_string(),
+                    "{state}"
+                );
+                assert!(
+                    !json.contains("private notification body"),
+                    "{state}: {json}"
+                );
             });
         }
     }
@@ -2031,15 +2093,31 @@ esac"#;
         let binding = launch.bind(&mut conn);
         let director = binding.director_id;
         let message = broker::send_message(&mut conn, director, director, "private")
-            .unwrap().message_id;
-        let publish = || launch.session.publish_sample(&conn, &binding, Sample {
-            size: TerminalSize { rows: 30, cols: 100 },
-            minimum: None,
-            state: "held",
-            reason: "accounting_pending",
-            message_id: Some(message),
-            uncertain_message_id: None,
-        }).unwrap();
+            .unwrap()
+            .message_id;
+        let next = broker::send_message(&mut conn, director, director, "another notification")
+            .unwrap()
+            .message_id;
+        let publish = || {
+            launch
+                .session
+                .publish_sample(
+                    &conn,
+                    &binding,
+                    Sample {
+                        size: TerminalSize {
+                            rows: 30,
+                            cols: 100,
+                        },
+                        minimum: None,
+                        state: "held",
+                        reason: "accounting_pending",
+                        message_id: Some(message),
+                        uncertain_message_id: None,
+                    },
+                )
+                .unwrap()
+        };
         let member = director.to_string();
         let show_json = || {
             let (output, _) = cli(&conn, &["member", "show", &member, "--json"], 0);
@@ -2056,18 +2134,40 @@ esac"#;
         assert_eq!(sampled["message_delivery"]["message_id"], message);
         assert_eq!(sampled["message_delivery"]["source"], "sampled");
         let delivery = DirectorDelivery {
+            delivery_state: DirectorDeliveryState::Unavailable,
+            reason: "fenced".into(),
+            message_id: Some(next),
+        };
+        let identity = launch.session.status_identity(&binding).unwrap();
+        with_status_endpoint(identity.clone(), delivery, || {
+            let value = show_json();
+            assert_eq!(value["message_delivery"]["state"], "fenced");
+            assert_eq!(value["message_delivery"]["message_id"], next);
+            assert_eq!(value["message_delivery"]["source"], "live");
+            let (text, _) = cli(&conn, &["member", "show", &member], 0);
+            let url = settings(&conn).database_url;
+            let prefix = format!(
+                "Message delivery: state=fenced message={next} source=live. Inspect cafleet message show {next} --json --database-url {url} "
+            );
+            assert!(text.lines().any(|line| line.starts_with(&prefix)), "{text}");
+        });
+        let delivery = DirectorDelivery {
             delivery_state: DirectorDeliveryState::Ready,
             reason: "ready".into(),
             message_id: None,
         };
         publish();
-        with_status_endpoint(launch.session.status_identity(&binding).unwrap(), delivery, || {
+        with_status_endpoint(identity, delivery, || {
             assert_eq!(show_json()["message_delivery"], Value::Null);
             let (text, _) = cli(&conn, &["member", "show", &member], 0);
             assert!(!text.contains("Message delivery:"), "{text}");
         });
 
-        conn.execute("UPDATE director_sessions SET observed_at='2026-01-01T00:00:00Z'", []).unwrap();
+        conn.execute(
+            "UPDATE director_sessions SET observed_at='2026-01-01T00:00:00Z'",
+            [],
+        )
+        .unwrap();
         assert_eq!(show_json()["message_delivery"], Value::Null);
         let (text, _) = cli(&conn, &["member", "show", &member], 0);
         assert!(!text.contains("Message delivery:"), "{text}");
@@ -2092,7 +2192,13 @@ esac"#;
         );
         for (mode, json) in [("text", false), ("JSON", true)] {
             OBSERVATION_PROBES.set(0);
-            let error = show(&mut fixture.conn, fixture.member, json).unwrap_err();
+            let error = show(
+                &fixture.conn,
+                &settings(&fixture.conn),
+                fixture.member,
+                json,
+            )
+            .unwrap_err();
             assert_eq!(error.message(), expected, "{mode}");
             assert_eq!(OBSERVATION_PROBES.get(), 0, "{mode}");
         }
@@ -2120,7 +2226,7 @@ esac"#;
             gap_open_since: Some(OPENED.into()),
             geometry: None,
         };
-        let probe = ObservationProbe::Answered(Some(health.clone()));
+        let probe = ObservationProbe::Answered(Some(health.clone()), None);
         let rendered = show_runtime(json!({"run_id":37}), &probe, &[entry]);
         let expected = json!({
             "run_id":37,"observation_probe":"answered",
@@ -2132,17 +2238,20 @@ esac"#;
         });
         assert_eq!(rendered.to_string(), expected.to_string());
         assert_eq!(observation_suffix(&probe), " observation=hold:gap degraded");
-        let below = ObservationProbe::Answered(Some(ObservationHealth {
-            eligibility: InputEligibility::Hold(GateReason::Geometry),
-            geometry: Some(PaneGeometry {
-                rows: 5,
-                columns: 40,
-                min_rows: 9,
-                min_columns: 80,
-                below_minimum: true,
+        let below = ObservationProbe::Answered(
+            Some(ObservationHealth {
+                eligibility: InputEligibility::Hold(GateReason::Geometry),
+                geometry: Some(PaneGeometry {
+                    rows: 5,
+                    columns: 40,
+                    min_rows: 9,
+                    min_columns: 80,
+                    below_minimum: true,
+                }),
+                ..health
             }),
-            ..health
-        }));
+            None,
+        );
         assert_eq!(
             observation_suffix(&below),
             " observation=hold:geometry degraded geometry=5x40 below_minimum"

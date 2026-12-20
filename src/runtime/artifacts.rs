@@ -745,7 +745,10 @@ mod tests {
             let paths = RuntimePaths::for_run(identity, run.run_id).unwrap();
             let namespace = RuntimeNamespace::for_database(identity).unwrap();
             assert_eq!(namespace.namespace_dir, paths.namespace_dir, "{name}");
-            assert_eq!(namespace.namespace_manifest, paths.namespace_manifest, "{name}");
+            assert_eq!(
+                namespace.namespace_manifest, paths.namespace_manifest,
+                "{name}"
+            );
             assert!(namespace.validate(identity).is_err(), "{name}");
             assert!(!namespace.namespace_dir.try_exists().unwrap(), "{name}");
             let winner = if name == "conflicting" {
@@ -765,14 +768,17 @@ mod tests {
             });
             let result = namespace.initialize(identity);
             if name == "conflicting" {
-                let error = result.err().expect(name);
+                let error = result.expect_err("conflicting manifest must fail initialization");
                 assert_eq!(
                     error.message(),
                     "runtime namespace identity collision",
                     "{name}"
                 );
                 assert!(namespace.validate(identity).is_err(), "{name}");
-                assert!(RunArtifacts::create(&mut fixture.conn, run.run_id).is_err(), "{name}");
+                assert!(
+                    RunArtifacts::create(&mut fixture.conn, run.run_id).is_err(),
+                    "{name}"
+                );
             } else {
                 result.unwrap();
                 namespace.validate(identity).unwrap();

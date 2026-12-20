@@ -196,13 +196,15 @@ impl DeliveryController {
         let result = match accounting::prepare_recovery(&mut self.standby, conn) {
             Ok(timeout) => {
                 let deadline = Deadline::until(clock.now() + Duration::from_millis(200));
-                pending.retry(conn, owner, deadline, validate).reusing_connection(
-                    conn,
-                    &mut self.standby,
-                    Some(database_url),
-                    &pending.write.owner,
-                    timeout,
-                )
+                pending
+                    .retry(conn, owner, deadline, validate)
+                    .reusing_connection(
+                        conn,
+                        &mut self.standby,
+                        Some(database_url),
+                        &pending.write.owner,
+                        timeout,
+                    )
             }
             Err(cause) => Accounting::Fenced(cause),
         };
@@ -218,10 +220,8 @@ impl DeliveryController {
         match result {
             Accounting::Committed => {
                 self.advance_reservation(reservation);
-                submission.resolve_accounting(
-                    part_key(reservation),
-                    AccountingResolution::Committed,
-                );
+                submission
+                    .resolve_accounting(part_key(reservation), AccountingResolution::Committed);
                 None
             }
             Accounting::Fenced(cause) => {

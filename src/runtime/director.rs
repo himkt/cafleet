@@ -519,7 +519,8 @@ impl Director {
                         }
                         self.binding = binding;
                         if retry_accounting {
-                            accounting_owner_loss = Some(error("Director binding changed before message accounting"));
+                            accounting_owner_loss =
+                                Some(error("Director binding changed before message accounting"));
                         } else {
                             self.delivery.binding_changed(&mut self.marker);
                         }
@@ -556,7 +557,9 @@ impl Director {
         }
         if retry_accounting && !io.terminate.load(Ordering::Acquire) {
             if let Some(cause) = accounting_owner_loss {
-                let id = self.delivery.message_delivery()
+                let id = self
+                    .delivery
+                    .message_delivery()
                     .expect("accounting owner loss requires pending message evidence")
                     .message_id;
                 self.delivery.binding_changed(&mut self.marker);
