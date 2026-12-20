@@ -1,6 +1,6 @@
 # Group Doctor Output for Terminal Readers
 
-**Status**: In Progress
+**Status**: Complete
 **Progress**: 4/4 tasks complete
 **Last Updated**: 2026-12-20
 
@@ -10,9 +10,9 @@ Organize interactive `cafleet doctor` output by environment, active sessions, an
 
 ## Success Criteria
 
-- [ ] On a terminal, every collected check appears once in its group and retains its full name, status, escaped detail, and any recovery command. The backend headings follow the registry.
-- [ ] At a glance, the aligned `OK`, `INFO`, `WARN`, and `ERROR` labels distinguish outcomes in plain text. Automatic color affects only the labels and respects `NO_COLOR`.
-- [ ] Redirected text and `--json` retain their stdout bytes for the same checks, and every presentation preserves the command's exit and stderr behavior.
+- [x] On a terminal, every collected check appears once in its group and retains its full name, status, escaped detail, and any recovery command. The backend headings follow the registry.
+- [x] At a glance, the aligned `OK`, `INFO`, `WARN`, and `ERROR` labels distinguish outcomes in plain text. Automatic color affects only the labels and respects `NO_COLOR`.
+- [x] Redirected text and `--json` retain their stdout bytes for the same checks, and every presentation preserves the command's exit and stderr behavior.
 
 ---
 
