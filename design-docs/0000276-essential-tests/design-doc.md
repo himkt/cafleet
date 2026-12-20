@@ -1,7 +1,7 @@
 # Reduce the Rust suite to essential behavior checks
 
 **Status**: In Progress
-**Progress**: 7/10 tasks complete
+**Progress**: 10/10 tasks complete
 **Last Updated**: 2026-12-20
 
 ## Overview
@@ -28,10 +28,10 @@ On macOS at the baseline commit, three default `mise //:test` runs each stopped 
 
 ## Success Criteria
 
-- [ ] The formatted suite uses at most 28,000 lines by the accounting below, saving at least 57,728. Account for every baseline declaration, replacement, fixture and accepted loss.
-- [ ] Every remaining group detects a distinct material failure or satisfies [SPEC §9](../../SPEC.md#9-testing-strategy). Preserve production behavior, dependency declarations, normative inputs, capture tooling and release requirements.
-- [ ] Investigate both baseline failures and demonstrate their original assertions in the replacements. Pass both local test modes and the other Step 3 checks. Identify platform-only evidence awaiting CI.
-- [ ] Contributor guidance applies the same selection rule and distinguishes exhaustive replay from representative runtime scenarios.
+- [x] The formatted suite uses at most 28,000 lines by the accounting below, saving at least 57,728. Account for every baseline declaration, replacement, fixture and accepted loss.
+- [x] Every remaining group detects a distinct material failure or satisfies [SPEC §9](../../SPEC.md#9-testing-strategy). Preserve production behavior, dependency declarations, normative inputs, capture tooling and release requirements.
+- [x] Investigate both baseline failures and demonstrate their original assertions in the replacements. Pass both local test modes and the other Step 3 checks. Identify platform-only evidence awaiting CI.
+- [x] Contributor guidance applies the same selection rule and distinguishes exhaustive replay from representative runtime scenarios.
 
 ---
 
@@ -147,11 +147,60 @@ Before each cut run affected tests via `mise //:test <filter>`, confirm the inte
 
 ### Step 3: Verify the final suite
 
-- [ ] Remove orphaned helpers and instrumentation. Check exact child launchers, platform gates and the diff for changes outside test-only code, contributor guidance and this design. <!-- completed: -->
-- [ ] Run `mise //:test`, `mise //:test -- -- --test-threads=4`, `mise //:lint`, `mise //:typecheck` and `mise //docs:build` locally. Report host, failures, pending platform-specific cases and corresponding CI jobs. <!-- completed: -->
-- [ ] Reconcile every declaration with its disposition. Record actual lines by area and category, combined savings, test listings, transfers, accepted losses and validation results in this design. Verify the ceiling. <!-- completed: -->
+- [x] Remove orphaned helpers and instrumentation. Check exact child launchers, platform gates and the diff for changes outside test-only code, contributor guidance and this design. <!-- completed: 2026-12-20T16:58 -->
+- [x] Run `mise //:test`, `mise //:test -- -- --test-threads=4`, `mise //:lint`, `mise //:typecheck` and `mise //docs:build` locally. Report host, failures, pending platform-specific cases and corresponding CI jobs. <!-- completed: 2026-12-20T16:58 -->
+- [x] Reconcile every declaration with its disposition. Record actual lines by area and category, combined savings, test listings, transfers, accepted losses and validation results in this design. Verify the ceiling. <!-- completed: 2026-12-20T16:58 -->
 
 For an authorized PR targeting `main`, require the Linux and macOS matrix in `.github/workflows/ci.yml` before merge. Report those results separately from local completion. Preserve separate release checks for build isolation with and without recordings, live registration and native acceptance.
+
+## Implementation results
+
+The formatted Rust suite at `eeba9db9` uses **26,690 lines**, 1,310 below the ceiling. The net saving is **59,038 lines (68.9%)**. The two trees now contain 73,782 lines, down 59,166. The additional 128 lines removed outside the measured modules receive no credit toward the ceiling.
+
+| Tree | Files | Physical lines | `tests` | `test_support` | `native_capture` | Other | `#[test]` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `src/` | 61 | 71,514 | 19,048 | 7,035 | 5,971 | 39,460 | 509 |
+| `crates/` | 6 | 2,268 | 607 | 0 | 0 | 1,661 | 16 |
+| Total | 67 | 73,782 | 19,655 | 7,035 | 5,971 | 41,121 | 525 |
+
+The appendix assigns all 1,493 measured declarations. All 154 Keep names remain, including the two Linux-only process checks. The 371 Rebuild anchors supply the obligations for the replacement groups below. The 968 Retire cases have no standalone successor. The 357 other declarations include consolidated cases, split controls, the lock-holder child and a check for failed delivery accounting. The measured count falls by 982 to 511. The 14 capture declarations and enclosing module match the baseline byte for byte.
+
+| Area | Tests LOC | Shared LOC | Final LOC | Saved LOC | Keep | Other declarations | Total declarations |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Service, transport and writer | 2514 | 2558 | 5072 | 6531 | 21 | 39 | 60 |
+| Other runtime and lifecycle | 2891 | 684 | 3575 | 7156 | 42 | 31 | 73 |
+| Input | 2233 | 95 | 2328 | 6837 | 9 | 49 | 58 |
+| Backend and screen evidence | 910 | 2103 | 3013 | 5506 | 8 | 23 | 31 |
+| Detector | 1772 | 280 | 2052 | 5973 | 22 | 25 | 47 |
+| Delivery and clients | 1940 | 276 | 2216 | 5399 | 11 | 21 | 32 |
+| Fleet, member and runtime CLI | 1684 | 0 | 1684 | 4144 | 7 | 27 | 34 |
+| Other CLI, output and assets | 1439 | 106 | 1545 | 4215 | 7 | 30 | 37 |
+| Storage and utilities | 989 | 458 | 1447 | 3386 | 5 | 33 | 38 |
+| Multiplexers and locks | 1150 | 115 | 1265 | 3135 | 7 | 34 | 41 |
+| Broker runtime | 861 | 348 | 1209 | 3019 | 7 | 19 | 26 |
+| Observation | 665 | 12 | 677 | 2258 | 2 | 16 | 18 |
+| Terminal library | 607 | 0 | 607 | 1479 | 6 | 10 | 16 |
+| Total | 19655 | 7035 | 26690 | 59038 | 154 | 357 | 511 |
+
+### Where the checks landed
+
+The following transfers implement the group decisions and accepted losses under Specification. Numbers refer to the appendix. Each name identifies a final test or shared entry point.
+
+- **Conformance.** `the_screen_model_meets_every_terminal_conformance_vector_of_the_specification` drives the 88 vectors. `migrated_screens_replay_every_recorded_entry_point` and `validate_provenance` cover the 792 recordings, including 105 uncited, with independent citation, gate, literal and measurement checks. `native_notifications_cover_each_recipient_and_multiplexer_boundary` checks recipient limits. Standalone terminal checks retain real PTY and restoration failures. The real signal check lives at `runner_real_pty_retains_the_numeric_native_signal_exit`. Palette sweeps and duplicate terminal signal scenarios are gone.
+- **Runtime.** The shared scenario runner replaces the separate scripted input host. Input 6810 becomes `retained_drafts_interrupt_bare_clear_confirmation_until_the_original_cutoff` and `fresh_consistent_bare_clears_confirm_at_fifty_milliseconds`. The 49/50 ms control and the interrupted timer share one setup. `open_interaction_keeps_private_idempotent_receipts_and_drains_only_survivors` combines the queue journeys. `resized_denial_keeps_the_opening_and_requires_compact_empty_confirmation` checks renewed authority. `claude_review_keeps_the_same_question_open_until_idle` and `full_channel_retries_both_original_supersession_events_in_order` replace scripted observation timelines. Per-field token and cache saturation sweeps are gone.
+- **Delivery.** `reservation_expires_without_writing_and_fresh_socket_replay_delivers_once` exercises server deduplication independently of `external_input_disconnected_reply_is_discoverable_and_matching_history_never_retypes`. `an_owned_multipart_message_precedes_waiting_explicit_input_and_a_backdated_message` checks reconstruction and ownership. `press_holds_the_pane_lock_and_defers_termination_only_during_dispatch` retains dispatch-time exclusion and mask restoration. `a_failed_delivery_record_fences_enter_and_later_messages` injects failure after a PTY write and verifies that clearing the fault grants no further writes. This covers the safety boundary observed in [issue 759](https://github.com/himkt/cafleet/issues/759). The trigger reproduces a failed update. The live lock timing remains unknown.
+- **Recovery and persistence.** `result_replay_recovers_one_receipt_and_its_inbox_message`, `unlink_retry_keeps_entry_deadlines_first_origin_and_one_loss` and `missing_lock_archives_interaction_closure_before_loss` keep independent recovery outcomes. The two `writer_finish_interrupts_` cases retain real lock and statement interruption. `failed_final_commit_reopens_with_one_part_to_retire_at_reservation_time` checks durable progress and the untouched successor. The ordinary dispatch and setup/doctor WAL checks share the older-reader fixture. Exact retry counts, synthetic interleavings and concurrent insert ordering are relinquished.
+- **Commands.** `launch_uses_its_recorded_placement_and_binds_only_on_commit` absorbs broker registration assertions. `guarded_commands_require_the_live_root_before_reading_bodies_or_acting` uses isolated command reentry. `slot_selection_keeps_geometry_probe_order_placement_and_window_name` checks the real probe arguments without slot counters. `killing_the_holder_releases_both_pane_and_layout_locks` verifies exclusion, actual death, reaping and reacquisition. The child launchers use `test_path!`. The standalone guarded and member subprocess suites and command help sweeps are gone.
+
+### Verification on macOS arm64
+
+The baseline tests at fleet 1561 and runtime CLI 338 passed together and in the four-thread suite. Default runs exposed an immediate acquisition failure following release. A concurrent fork can retain a file description until exec. The original holder was not observed, so causality remains unproven. A further baseline run under load hit doctor and native version probe deadlines. The pinned Rust 1.100.1 toolchain was selected directly for mise after a toolchain refresh timed out.
+
+- `fleet_deletion_requests_shutdown_only_for_a_live_nonterminal_owner` includes the exited run with incomplete cleanup. `Case::release` drops its owned lock and verifies bounded reacquisition. Recovery precedes close without shutdown, preserves exit 143, completes cleanup and deregisters the member.
+- `live_receipt_cli_reconciles_exec_and_prints_committed_evidence` checks JSON, storage and the barrier. `live_receipt_client_binds_query_and_commit_ack_before_one_real_retirement` acquires the released pane lock, keeps it held and checks idempotent repeat, conflicting disposition, immutable evidence and absence of further exchanges.
+- The initial replacement suite exposed four test defects involving cursor positioning, rendered error context and two draft redraws. Corrected the fixtures and assertions. Focused checks passed, including a final 134 passes and one ignored child. `mise //:test -- -- --list` reported 507 root, 16 library and three doctests. Both `mise //:test` and `mise //:test -- -- --test-threads=4` passed 497 root, 16 library and three doctests. Ten root entries are ignored by default, including six dedicated subprocess entries and four capture entries. Two Linux-only declarations explain the difference from the static count.
+- `mise //:format`, `mise //:lint`, `mise //:typecheck`, `mise //docs:build` and `git diff --check` passed. Both tracked-file `wc -l` totals reconcile. Outside the counted blocks, removed test-only helpers and instrumentation in broker (19 lines, including the enum helper), geometry (4), terminal (28), layout (7), artifacts (18), input (20), runtime exports (2), preview (4), service (10) and transport (15), plus a separator in fleet (1). The stored enum calls expand to the same production definitions. No dependency, production behavior, normative fixture or release workflow changed.
+- The Linux-only process checks and the pull request matrix for lint, test and typecheck on `ubuntu-latest` and `macos-15` await CI. Build isolation, live registration and native release acceptance remain separate release evidence.
 
 ## Appendix: Baseline test disposition
 
