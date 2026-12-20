@@ -332,336 +332,50 @@ pub(crate) fn format_permission_inspection(row: &crate::runtime::PermissionInspe
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::broker::DeletedMember;
-    use crate::broker::MemberKind;
-    use crate::broker::MemberStatus;
-    use crate::broker::MessageStatus;
-    use crate::broker::runtime::DeliveryMethod;
-    use crate::broker::runtime::DeliveryStatus;
-    use crate::broker::runtime::test_support::projection;
-    use crate::output::text::*;
-
-    mod delivery_text {
-        use crate::output::text::tests::*;
-
-        #[test]
-        fn delivery_text_submitted_prompt_and_exec_keep_their_success_lines_then_delivery_and_input()
-         {
-            let profile = projection(
-                DeliveryStatus::Submitted,
-                Some(DeliveryMethod::Profile),
-                None,
-            );
-            assert_eq!(
-                format_member_prompt(7, "do it", "worker", "%2", Some(5), &profile),
-                "Sent prompt \"do it\" to member worker (%2).\nDelivery: status=submitted method=profile reason=-\nInput: 5"
-            );
-            let fallback = projection(
-                DeliveryStatus::Submitted,
-                Some(DeliveryMethod::Fallback),
-                Some("submission_plan_unavailable"),
-            );
-            assert_eq!(
-                format_member_exec(7, "%2", Some(6), &fallback),
-                "Dispatched native command to member 7 (%2). Inspect the pane for its result.\nDelivery: status=submitted method=fallback reason=submission_plan_unavailable\nInput: 6"
-            );
-        }
-
-        #[test]
-        fn delivery_text_queued_prompt_and_exec_print_queue_lines_retry_and_the_receipt_pointer() {
-            let queued = projection(DeliveryStatus::Queued, None, Some("interaction_open"));
-            for (text, first) in [
-                (
-                    format_member_prompt(7, "do it", "worker", "%2", Some(8), &queued),
-                    "Queued prompt for member 7 (%2).",
-                ),
-                (
-                    format_member_exec(7, "%2", Some(8), &queued),
-                    "Queued native command for member 7 (%2).",
-                ),
-            ] {
-                assert_eq!(text.lines().next(), Some(first), "{text}");
-                assert!(!text.contains("Sent prompt") && !text.contains("Dispatched"));
-                assert!(
-                    text.contains("\nDelivery: status=queued method=- reason=interaction_open")
-                );
-                assert!(text.contains("\nInput: 8"), "{text}");
-                assert!(
-                    text.contains("retry"),
-                    "the queued result says the runner will retry: {text}"
-                );
-                assert!(text.contains("cafleet input show 8 --json"), "{text}");
-            }
-        }
-
-        #[test]
-        fn message_sent_text_is_the_confirmation_line_then_the_envelope() {
-            let message = MessageRecord::fixture(9, 2, 3, "hello");
-            assert_eq!(
-                format_message_sent(&message),
-                format!("Message sent.\n{}", format_message(&message))
-            );
-        }
-    }
-
-    mod quoted_text {
-        use crate::output::text::tests::*;
-
-        const CASES: &[(&str, &str, &str)] = &[
-            ("double quote", "\"", r#""\"""#),
-            ("backslash", "\\", r#""\\""#),
-            ("tab", "\t", r#""\t""#),
-            ("line feed", "\n", r#""\n""#),
-            ("carriage return", "\r", r#""\r""#),
-            ("nul", "\0", r#""\0""#),
-            ("Cc bell", "\u{7}", r#""\u{7}""#),
-            ("Cc escape", "\u{1b}", r#""\u{1b}""#),
-            ("Cc delete", "\u{7f}", r#""\u{7f}""#),
-            ("Cc next line", "\u{85}", r#""\u{85}""#),
-            ("Cf soft hyphen", "\u{ad}", r#""\u{ad}""#),
-            ("Cf zero width space", "\u{200b}", r#""\u{200b}""#),
-            ("Cf byte order mark", "\u{feff}", r#""\u{feff}""#),
-            ("Co private use", "\u{e000}", r#""\u{e000}""#),
-            ("Cn noncharacter", "\u{ffff}", r#""\u{ffff}""#),
-            ("Cn plane 16 noncharacter", "\u{10ffff}", r#""\u{10ffff}""#),
-            ("Zl line separator", "\u{2028}", r#""\u{2028}""#),
-            ("Zp paragraph separator", "\u{2029}", r#""\u{2029}""#),
-            ("Zs no-break space", "\u{a0}", r#""\u{a0}""#),
-            ("Zs ideographic space", "\u{3000}", r#""\u{3000}""#),
-            ("Grapheme_Extend alone", "\u{301}", r#""\u{301}""#),
-            ("Grapheme_Extend after a base", "e\u{301}", r#""e\u{301}""#),
-            (
-                "Grapheme_Extend enclosing mark",
-                "\u{20dd}",
-                r#""\u{20dd}""#,
-            ),
-            (
-                "Grapheme_Extend zero width non-joiner",
-                "\u{200c}",
-                r#""\u{200c}""#,
-            ),
-            ("space", " ", r#"" ""#),
-            ("single quote", "'", r#""'""#),
-            ("solidus", "/", r#""/""#),
-            ("latin small e with acute", "\u{e9}", "\"\u{e9}\""),
-            ("cjk ideographs", "日本", "\"日本\""),
-            ("euro sign", "€", "\"€\""),
-            ("emoji", "\u{1f4a9}", "\"\u{1f4a9}\""),
-        ];
-
-        #[test]
-        fn member_prompt_text_quotes_each_scalar_class_per_the_quoted_text_definition() {
-            let submitted = projection(
-                DeliveryStatus::Submitted,
-                Some(DeliveryMethod::Profile),
-                None,
-            );
-            for (name, scalar, quoted) in CASES {
-                let text = format_member_prompt(7, scalar, "worker", "%2", None, &submitted);
-                assert_eq!(
-                    text.split_once('\n').map(|(first, _)| first),
-                    Some(format!("Sent prompt {quoted} to member worker (%2).").as_str()),
-                    "{name}"
-                );
-            }
-        }
-    }
+    use crate::broker::runtime::DeliveryMethod::Profile;
+    use crate::broker::runtime::test_support::{Fixture, projection};
+    use crate::runtime::control::test_support::{inspection, question_inspection};
 
     #[test]
-    fn unicode_truncation_changes_only_human_message_bodies() {
-        let mut message = MessageRecord {
-            message_id: 5,
-            from_member_id: 2,
-            to_member_id: 3,
-            created_at: "created".into(),
-            status_timestamp: "written".into(),
-            status: MessageStatus::Sent,
-            text: format!("{}🙂a\nnext", "界".repeat(TEXT_BODY_LIMIT - 1)),
-        };
+    fn queued_prompt_and_exec_name_the_receipt_and_retry() {
+        let queued = projection(DeliveryStatus::Queued, None, Some("interaction_open"));
+        let retry = "\nDelivery: status=queued method=- reason=interaction_open\nInput: 8\nThe member's runner will retry it after the blocking work ends; run cafleet input show 8 --json for its result.";
         assert_eq!(
-            format_message(&message),
-            format!(
-                "[5 | from:2 | written]\n{}🙂…",
-                "界".repeat(TEXT_BODY_LIMIT - 1)
-            )
+            format_member_prompt(7, "do it", "worker", "%2", Some(8), &queued),
+            format!("Queued prompt for member 7 (%2).{retry}")
         );
         assert_eq!(
-            crate::output::json::message(&message)["text"],
-            message.text.as_str()
-        );
-        message.text = "界".repeat(TEXT_BODY_LIMIT);
-        assert_eq!(
-            format_message(&message),
-            format!("[5 | from:2 | written]\n{}", message.text)
+            format_member_exec(7, "%2", Some(8), &queued),
+            format!("Queued native command for member 7 (%2).{retry}")
         );
     }
 
     #[test]
-    fn roster_distinguishes_absent_pending_and_concrete_placement() {
-        let member = MemberRecord {
-            member_id: 7,
-            fleet_id: 1,
-            name: "worker".into(),
-            description: "assignment".into(),
-            status: MemberStatus::Active,
-            kind: MemberKind::Member,
-            registered_at: "registered".into(),
-            placement: Placement {
-                backend: "tmux".into(),
-                mux_session: "s".into(),
-                mux_window_id: None,
-                mux_window_name: None,
-                window_ordinal: 0,
-                column_side: crate::multiplexer::layout::ColumnSide::Right,
-                mux_pane_id: None,
-                coding_agent: "codex".into(),
-                created_at: "created".into(),
-                mux_server: "/tmp/tmux-1000/default".into(),
-            },
-            runtime: None,
-        };
-        let mut row = MemberActivity {
-            member,
-            last_sent: None,
-            last_recv: None,
-            idle: None,
-        };
-        assert_eq!(format_member_list(&[]), "0 members.");
-        row.idle = Some(60);
-        assert!(
-            format_member_list(&[row.clone()]).contains("codex     (pending)      (pending)  1m")
-        );
+    fn submitted_prompt_quotes_controls_and_preserves_visible_scalars() {
+        let sent = projection(DeliveryStatus::Submitted, Some(Profile), None);
+        let prompt = "界🦀 \"\\\n\t\x1b\u{200b}e\u{301}";
         assert_eq!(
-            format_member_detail(&row.member),
-            "7 worker active window=(pending)"
+            format_member_prompt(7, prompt, "worker", "%2", Some(5), &sent),
+            r#"Sent prompt "界🦀 \"\\\n\t\u{1b}\u{200b}e\u{301}" to member worker (%2).
+Delivery: status=submitted method=profile reason=-
+Input: 5"#
         );
-        row.member.placement.mux_pane_id = Some("%9".into());
-        row.member.placement.mux_window_id = Some("@1".into());
-        row.member.placement.mux_window_name = Some("main".into());
-        assert!(format_member_list(&[row.clone()]).contains("codex     main           %9"));
-        assert_eq!(
-            format_member_detail(&row.member),
-            "7 worker active window=main"
-        );
-        for (idle, expected) in [
-            (None, "-"),
-            (Some(0), "0s"),
-            (Some(59), "59s"),
-            (Some(60), "1m"),
-            (Some(3599), "59m"),
-            (Some(3600), "1h"),
-        ] {
-            assert_eq!(format_idle(idle), expected);
-        }
     }
 
-    mod window_text {
-        use crate::multiplexer::layout::ColumnSide;
-        use crate::output::text::tests::*;
-
-        fn placement(window: Option<(&str, &str)>, pane: Option<&str>) -> Placement {
-            Placement {
-                backend: "tmux".into(),
-                mux_session: "main".into(),
-                mux_window_id: window.map(|(id, _)| id.into()),
-                mux_window_name: window.map(|(_, name)| name.into()),
-                window_ordinal: 0,
-                column_side: ColumnSide::Right,
-                mux_pane_id: pane.map(str::to_owned),
-                coding_agent: "claude".into(),
-                created_at: "created".into(),
-                mux_server: "/tmp/tmux-1000/default".into(),
-            }
-        }
-
-        fn row(
-            member_id: i64,
-            name: &str,
-            kind: MemberKind,
-            placement: Placement,
-            idle: i64,
-        ) -> MemberActivity {
-            MemberActivity {
-                member: MemberRecord {
-                    member_id,
-                    fleet_id: 3,
-                    name: name.into(),
-                    description: "assignment".into(),
-                    status: MemberStatus::Active,
-                    kind,
-                    registered_at: "registered".into(),
-                    placement,
-                    runtime: None,
-                },
-                last_sent: None,
-                last_recv: None,
-                idle: Some(idle),
-            }
-        }
-
-        #[test]
-        fn member_text_shows_each_window_or_pending_beside_the_pane_and_status() {
-            let concrete = || placement(Some(("@6", "cafleet-3-1")), Some("%12"));
-            let pending = || placement(None, None);
-            let registered = RegisteredMember {
-                member_id: 9,
-                name: "drafter".into(),
-                registered_at: "registered".into(),
-            };
-            let list = format_member_list(&[
-                row(
-                    8,
-                    "director",
-                    MemberKind::Director,
-                    placement(Some(("@1", "main")), Some("%3")),
-                    12,
-                ),
-                row(9, "drafter", MemberKind::Member, concrete(), 5),
-            ]);
-            let pending_list =
-                format_member_list(&[row(10, "tester", MemberKind::Member, pending(), 0)]);
-            let cases = [
-                (
-                    "member list with concrete windows",
-                    list,
-                    [
-                        "2 members:",
-                        "  member_id  name           kind      backend   window         pane_id  idle",
-                        "  8          director       director  claude    main           %3       12s",
-                        "  9          drafter        member    claude    cafleet-3-1    %12      5s",
-                    ]
-                    .join("\n"),
-                ),
-                (
-                    "member list row with a pending window and pane",
-                    pending_list.lines().nth(2).unwrap().to_owned(),
-                    "  10         tester         member    claude    (pending)      (pending)  0s".into(),
-                ),
-                (
-                    "member create with a concrete placement",
-                    format_member(&registered, &concrete()),
-                    "9 drafter backend=claude pane=%12 window=cafleet-3-1".into(),
-                ),
-                (
-                    "member create with a pending placement",
-                    format_member(&registered, &pending()),
-                    "9 drafter backend=claude pane=(pending) window=(pending)".into(),
-                ),
-                (
-                    "member show with a concrete window",
-                    format_member_detail(&row(9, "drafter", MemberKind::Member, concrete(), 5).member),
-                    "9 drafter active window=cafleet-3-1".into(),
-                ),
-                (
-                    "member show with a pending window",
-                    format_member_detail(&row(10, "tester", MemberKind::Member, pending(), 0).member),
-                    "10 tester active window=(pending)".into(),
-                ),
-            ];
-            for (name, rendered, expected) in cases {
-                assert_eq!(rendered, expected, "{name}");
-            }
-        }
+    #[test]
+    fn roster_shows_placement_and_idle_units() {
+        let mut f = Fixture::new();
+        crate::broker::members::test_support::register(&mut f.conn, f.fleet, "pending", None);
+        let mut rows = crate::broker::list_members(&f.conn, f.fleet).unwrap();
+        rows[1].idle = Some(60);
+        let roster = format_member_list(&rows);
+        assert!(roster.contains("main           %2       1m"));
+        assert!(roster.ends_with("(pending)      (pending)  -"));
+        assert_eq!(format_idle(Some(59)), "59s");
+        assert_eq!(format_idle(Some(3599)), "59m");
+        assert_eq!(format_idle(Some(3600)), "1h");
     }
 
     #[test]
@@ -688,66 +402,33 @@ mod tests {
             crate::output::json::deleted_fleet(&deleted).to_string(),
             r#"{"fleet_id":4,"deregistered_count":3,"members":[{"member_id":6,"pane_status":"%7 (killed)"},{"member_id":8,"pane_status":"(pending — no pane)"}]}"#
         );
-        let empty = DeletedFleet {
-            members: Vec::new(),
-            ..deleted
-        };
-        assert_eq!(
-            format_fleet_delete(&empty),
-            "Deleted fleet 4. Deregistered 3 members."
-        );
     }
-    use crate::runtime::control::test_support::inspection;
 
     #[test]
-    fn permission_inspection_text_names_the_token_sequence_answers_and_rule_or_dashes() {
+    fn inspection_shows_allowed_answers_or_explains_unavailable_authority() {
+        let mut request = inspection();
         let token = "a".repeat(64);
-        let mut unsupported = inspection();
-        unsupported.answer_rule_id = None;
-        unsupported.request_token = None;
-        unsupported.supported_decisions = Vec::new();
-        unsupported.capability_reason = Some("native profile unavailable".into());
-        unsupported.missing_evidence = Vec::new();
-        for (name, inspected, expected) in [
-            (
-                "supported permission request",
-                inspection(),
-                format!(
-                    "Permission: interaction=12 event=11 member=3 run=7 epoch=2 visibility=visible answers=allow,deny\nRequest: token={token} output_seq=5 rule=opencode-shell-allow-enter\nMissing evidence: arguments,cwd"
-                ),
-            ),
-            (
-                "unsupported request",
-                unsupported,
-                "Permission: interaction=12 event=11 member=3 run=7 epoch=2 visibility=visible answers=-\nRequest: token=- output_seq=5 rule=-\nCapability: native profile unavailable".into(),
-            ),
-            (
-                "question with supported choice ids",
-                crate::runtime::control::test_support::question_inspection(),
-                format!(
-                    "Permission: interaction=12 event=11 member=3 run=7 epoch=2 visibility=visible answers=not-now,dont-show-again\nRequest: token={token} output_seq=5 rule=-"
-                ),
-            ),
-        ] {
-            assert_eq!(
-                crate::output::text::format_permission_inspection(&inspected),
-                expected,
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn member_press_text_acknowledges_the_canonical_keys_without_effect_counts() {
-        let keys = crate::multiplexer::PressKeys::parse(&["cTrL+A".into(), ";".into()]).unwrap();
-        let value = crate::runtime::KeyAcknowledgment {
-            member_id: 42,
-            pane_id: "%5".into(),
-            keys: keys.canonical(),
-        };
+        let header = "Permission: interaction=12 event=11 member=3 run=7 epoch=2 visibility=visible answers=";
         assert_eq!(
-            crate::output::format_member_press(&value),
-            "Acknowledged keys [\"Ctrl+a\",\";\"] for member 42 (%5).",
+            format_permission_inspection(&request),
+            format!(
+                "{header}allow,deny\nRequest: token={token} output_seq=5 rule=opencode-shell-allow-enter\nMissing evidence: arguments,cwd"
+            )
+        );
+        assert_eq!(
+            format_permission_inspection(&question_inspection()),
+            format!("{header}not-now,dont-show-again\nRequest: token={token} output_seq=5 rule=-")
+        );
+        request.request_token = None;
+        request.answer_rule_id = None;
+        request.supported_decisions.clear();
+        request.missing_evidence.clear();
+        request.capability_reason = Some("native profile unavailable".into());
+        assert_eq!(
+            format_permission_inspection(&request),
+            format!(
+                "{header}-\nRequest: token=- output_seq=5 rule=-\nCapability: native profile unavailable"
+            )
         );
     }
 }

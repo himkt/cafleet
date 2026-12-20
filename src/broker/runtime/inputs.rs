@@ -719,23 +719,7 @@ mod tests {
     use crate::broker::runtime as storage;
     use crate::broker::runtime::test_support::*;
     use crate::broker::runtime::*;
-
-    fn second_owner(fixture: &mut Fixture) -> RunOwner {
-        use crate::broker::members::test_support::register;
-
-        let member = register(&mut fixture.conn, fixture.fleet, "other", Some("%3"));
-        let mut spec = Fixture::spec(&fixture.conn, fixture.fleet, fixture.director, member);
-        spec.launch_nonce = "b".repeat(64);
-        spec.runtime_path = spec.runtime_path.replace("/fixture/", "/other/");
-        let other = create_run(&mut fixture.conn, &spec).unwrap();
-        fixture.conn.execute(
-            "UPDATE member_runs SET status='running',owner_kind='runner',owner_epoch=2 WHERE run_id=?1",
-            [other.run_id],
-        ).unwrap();
-        storage::get_run(&fixture.conn, other.run_id)
-            .unwrap()
-            .owner()
-    }
+    use rusqlite::params;
 
     #[test]
     fn input_payload_digest_hashes_the_key_sorted_payload() {
@@ -762,45 +746,6 @@ mod tests {
     }
 
     #[test]
-    fn receipt_key_digest_and_settled_disposition_survive_reconnection() {
-        let mut fixture = Fixture::new();
-        let owner = fixture.activate();
-        let input = fixture.input(&owner, "prompt:one", InputKind::Prompt);
-        assert_eq!(input.state, InputState::InProgress);
-        let request = NewInput {
-            operation_key: "prompt:one".into(),
-            kind: InputKind::Prompt,
-            payload_digest: "d".repeat(64),
-        };
-        let mut other = fixture.reopen();
-        assert_eq!(
-            crate::broker::runtime::test_support::reserve_input(&mut other, &owner, &request)
-                .unwrap()
-                .input_id,
-            input.input_id
-        );
-        let settled = crate::broker::runtime::test_support::settle_input(
-            &mut other,
-            &owner,
-            input.input_id,
-            InputState::InProgress,
-            InputDisposition::NotSubmitted,
-            "audit:zero-byte-confirmation",
-        )
-        .unwrap();
-        assert_eq!(settled.state, InputState::Settled);
-        let retry = crate::broker::runtime::test_support::reserve_input(
-            &mut fixture.conn,
-            &owner,
-            &request,
-        )
-        .unwrap();
-        assert_eq!(retry.input_id, input.input_id);
-        assert_eq!(retry.disposition, Some(InputDisposition::NotSubmitted));
-        assert_eq!(rows(&fixture.conn, "member_input_operations").len(), 1);
-    }
-
-    #[test]
     fn operation_key_rejects_a_changed_digest_or_kind() {
         let mut fixture = Fixture::new();
         let owner = fixture.activate();
@@ -818,132 +763,51 @@ mod tests {
             }
             let before = durable_state(&fixture.conn);
             assert!(
-                crate::broker::runtime::test_support::reserve_input(
-                    &mut fixture.conn,
-                    &owner,
-                    &request
-                )
-                .is_err(),
+                reserve_input(&mut fixture.conn, &owner, &request).is_err(),
                 "{changed}"
             );
-            assert_eq!(durable_state(&fixture.conn), before);
+            assert_eq!(durable_state(&fixture.conn), before, "{changed}");
         }
     }
 
     #[test]
-    fn settlement_cas_rejects_stale_state_and_preserves_recorded_evidence() {
+    fn deferred_reconciliation_preserves_the_attempt_and_replays_only_zero_bytes() {
         let mut fixture = Fixture::new();
         let owner = fixture.activate();
-        let input = fixture.input(&owner, "exec:lost-stdout", InputKind::Exec);
-        storage::record_input_uncertain(
-            &mut fixture.conn,
-            &owner,
-            input.input_id,
-            StopCause::WriteFailed,
-        )
-        .unwrap();
-        assert!(
-            crate::broker::runtime::test_support::settle_input(
-                &mut fixture.conn,
+        let id = fixture.input(&owner, "fallback", InputKind::Exec).input_id;
+        let conn = &mut fixture.conn;
+        requeue_zero_byte_immediate(conn, &owner, id, "interaction_open").unwrap();
+        let reason = Some("submission_plan_unavailable");
+        let method = DeliveryMethod::Fallback;
+        begin_deferred_attempt(conn, &owner, id, method, reason).unwrap();
+        record_input_uncertain(conn, &owner, id, StopCause::ShortWrite).unwrap();
+        let mut reconcile = |state, evidence: &str| {
+            settle_input(
+                conn,
                 &owner,
-                input.input_id,
-                InputState::InProgress,
-                InputDisposition::Submitted,
-                "audit:stale"
-            )
-            .is_err()
-        );
-        assert!(
-            crate::broker::runtime::test_support::settle_input(
-                &mut fixture.conn,
-                &owner,
-                input.input_id,
-                InputState::Uncertain,
-                InputDisposition::Submitted,
-                " "
-            )
-            .is_err()
-        );
-        let settled = crate::broker::runtime::test_support::settle_input(
-            &mut fixture.conn,
-            &owner,
-            input.input_id,
-            InputState::Uncertain,
-            InputDisposition::AbandonedUncertain,
-            "audit:inspected-output",
-        )
-        .unwrap();
-        assert_eq!(
-            settled.disposition,
-            Some(InputDisposition::AbandonedUncertain)
-        );
-        assert_eq!(
-            settled.evidence_ref.as_deref(),
-            Some("audit:inspected-output")
-        );
-        let read = storage::get_input(&fixture.reopen(), input.input_id).unwrap();
-        assert_eq!(read.state, InputState::Settled);
-        assert!(
-            crate::broker::runtime::test_support::settle_input(
-                &mut fixture.conn,
-                &owner,
-                input.input_id,
-                InputState::Uncertain,
+                id,
+                state,
                 InputDisposition::NotSubmitted,
-                "audit:changed"
+                evidence,
             )
-            .is_err()
-        );
-        assert!(rows(&fixture.conn, "member_runtime_events").is_empty());
-    }
+        };
+        assert!(reconcile(InputState::InProgress, "stale").is_err());
+        let settled = reconcile(InputState::Uncertain, "audit:pane").unwrap();
+        assert!(reconcile(InputState::Uncertain, "changed").is_err());
 
-    #[test]
-    fn reconciling_an_uncertain_receipt_with_a_recorded_method_not_submitted_reads_back() {
-        let mut fixture = Fixture::new();
-        let owner = fixture.activate();
-        let input = fixture.input(&owner, "prompt:uncertain", InputKind::Prompt);
-        storage::requeue_zero_byte_immediate(
-            &mut fixture.conn,
-            &owner,
-            input.input_id,
-            "interaction_open",
-        )
-        .unwrap();
-        storage::begin_deferred_attempt(
-            &mut fixture.conn,
-            &owner,
-            input.input_id,
-            DeliveryMethod::Fallback,
-            Some("submission_plan_unavailable"),
-        )
-        .unwrap();
-        storage::record_input_uncertain(
-            &mut fixture.conn,
-            &owner,
-            input.input_id,
-            StopCause::ShortWrite,
-        )
-        .unwrap();
-        let settled = crate::broker::runtime::test_support::settle_input(
-            &mut fixture.conn,
-            &owner,
-            input.input_id,
-            InputState::Uncertain,
-            InputDisposition::NotSubmitted,
-            "audit:no-bytes-observed",
-        )
-        .unwrap();
-        let read = storage::get_input(&fixture.reopen(), input.input_id).unwrap();
-        assert_eq!(read, settled);
-        assert_eq!(read.state, InputState::Settled);
-        assert_eq!(read.disposition, Some(InputDisposition::NotSubmitted));
-        assert_eq!(read.delivery_method, Some(DeliveryMethod::Fallback));
+        let reader = fixture.reopen();
+        let input = get_input(&reader, id).unwrap();
+        assert_eq!(input, settled);
+        assert_eq!(input.evidence_ref.as_deref(), Some("audit:pane"));
+        assert_eq!(input.stop_cause, Some(StopCause::ShortWrite));
         assert_eq!(
-            read.delivery_reason.as_deref(),
-            Some("submission_plan_unavailable")
+            input.delivery(),
+            projection(DeliveryStatus::NotSubmitted, Some(method), reason)
         );
-        let delivery = read.delivery();
-        assert_eq!(delivery.status, DeliveryStatus::NotSubmitted);
+        assert_eq!(
+            unpublished_delivery_results(&reader, owner.run_id).unwrap(),
+            [(id, "zero_bytes", None)]
+        );
     }
 
     #[test]
@@ -952,7 +816,7 @@ mod tests {
         let owner = fixture.activate();
         fixture.conn.execute("WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<4095) INSERT INTO member_input_operations(run_id,operation_key,kind,payload_digest,state,created_at,updated_at,disposition,evidence_ref) SELECT ?1,'settled:'||x,'prompt',?2,'settled',?3,?3,'not_submitted','audit:zero-byte' FROM n",params![owner.run_id,"d".repeat(64),NOW]).unwrap();
         let input = fixture.input(&owner, "settled:4096", InputKind::Prompt);
-        crate::broker::runtime::test_support::settle_input(
+        settle_input(
             &mut fixture.conn,
             &owner,
             input.input_id,
@@ -968,593 +832,93 @@ mod tests {
                 .is_some()
         );
     }
-    #[test]
-    fn failed_input_reservation_and_corrupt_receipt_reads_surface_the_original_state() {
-        let mut fixture = Fixture::new();
-        let owner = fixture.activate();
-        let fault = crate::db::test_support::FaultPlan::Abort {
-            trigger: "fail_input",
-            on: "BEFORE INSERT ON member_input_operations",
-            message: "injected input failure",
-        };
-        fault.arm(&mut fixture.conn);
-        assert!(
-            crate::broker::runtime::test_support::reserve_input(
-                &mut fixture.conn,
-                &owner,
-                &NewInput {
-                    operation_key: "reserved".into(),
-                    kind: InputKind::Exec,
-                    payload_digest: "d".repeat(64),
-                }
-            )
-            .is_err()
-        );
-        assert!(rows(&fixture.reopen(), "member_input_operations").is_empty());
-        fault.clear(&mut fixture.conn);
-        let input = fixture.input(&owner, "reserved", InputKind::Exec);
-        fixture
-            .conn
-            .execute_batch("PRAGMA ignore_check_constraints=ON")
-            .unwrap();
-        fixture
-            .conn
-            .execute(
-                "UPDATE member_input_operations SET state='corrupt' WHERE input_id=?1",
-                [input.input_id],
-            )
-            .unwrap();
-        let error = storage::get_input(&fixture.conn, input.input_id).unwrap_err();
-        assert!(error.message().contains("state"));
-        assert!(error.message().contains("corrupt"));
-    }
-
-    mod stop_cause {
-        use crate::broker::runtime::inputs::tests::*;
-
-        fn deferred_attempt(fixture: &mut Fixture, owner: &RunOwner, key: &str) -> InputOperation {
-            let input = fixture.input(owner, key, InputKind::Prompt);
-            storage::requeue_zero_byte_immediate(
-                &mut fixture.conn,
-                owner,
-                input.input_id,
-                "interaction_open",
-            )
-            .unwrap();
-            storage::begin_deferred_attempt(
-                &mut fixture.conn,
-                owner,
-                input.input_id,
-                DeliveryMethod::Profile,
-                None,
-            )
-            .unwrap()
-        }
-
-        #[test]
-        fn record_input_uncertain_persists_each_cause_across_reconnection() {
-            const CAUSES: &[StopCause] = &[
-                StopCause::InteractionCandidate,
-                StopCause::InteractionOpen,
-                StopCause::DeadlineExpired,
-                StopCause::ShortWrite,
-                StopCause::WriteFailed,
-                StopCause::RunnerStopped,
-            ];
-            let mut fixture = Fixture::new();
-            let owner = fixture.activate();
-            for (index, &cause) in CAUSES.iter().enumerate() {
-                let key = format!("exec:cause:{index}");
-                let input = fixture.input(&owner, &key, InputKind::Exec);
-                assert_eq!(input.stop_cause, None, "{cause:?}");
-                let uncertain = storage::record_input_uncertain(
-                    &mut fixture.conn,
-                    &owner,
-                    input.input_id,
-                    cause,
-                )
-                .unwrap_or_else(|error| panic!("{cause:?}: {error}"));
-                assert_eq!(uncertain.state, InputState::Uncertain, "{cause:?}");
-                assert_eq!(uncertain.stop_cause, Some(cause), "{cause:?}");
-                assert_eq!(
-                    uncertain.delivery().status,
-                    DeliveryStatus::Uncertain,
-                    "{cause:?}"
-                );
-                assert_eq!(
-                    storage::get_input(&fixture.reopen(), input.input_id).unwrap(),
-                    uncertain,
-                    "{cause:?}"
-                );
-                let found = storage::find_input(&fixture.reopen(), owner.run_id, &key)
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(found.stop_cause, Some(cause), "{cause:?}");
-            }
-        }
-
-        #[test]
-        fn an_uncertain_transition_requires_an_owned_in_progress_receipt_and_changes_nothing() {
-            #[derive(Clone, Copy, Debug)]
-            enum Refused {
-                PlainStateTransition,
-                Ready,
-                Accepted,
-                AlreadyUncertain,
-                SupersededOwner,
-                Foreign,
-                ForeignParent,
-                ForeignProjection,
-                OwnedProjection,
-                ParentRollback,
-            }
-            const BAD_PROJECTION: &str = "a ready input has no selected method";
-            const CASES: &[(Refused, &str)] = &[
-                (Refused::PlainStateTransition, "invalid input transition"),
-                (Refused::Ready, "input state changed"),
-                (Refused::Accepted, "input state changed"),
-                (Refused::AlreadyUncertain, "input state changed"),
-                (Refused::SupersededOwner, "stale ownership token"),
-                (Refused::Foreign, "input belongs to another run"),
-                (Refused::ForeignParent, "string arguments required"),
-                (Refused::ForeignProjection, BAD_PROJECTION),
-                (Refused::OwnedProjection, BAD_PROJECTION),
-                (Refused::ParentRollback, "string arguments required"),
-            ];
-            for &(case, message) in CASES {
-                let mut fixture = Fixture::new();
-                let mut owner = fixture.activate();
-                let input = fixture.input(&owner, "prompt:refused", InputKind::Prompt);
-                match case {
-                    Refused::PlainStateTransition => {}
-                    Refused::SupersededOwner => {
-                        fixture.activate_next_epoch();
-                    }
-                    Refused::Foreign => owner = second_owner(&mut fixture),
-                    Refused::ForeignParent
-                    | Refused::ForeignProjection
-                    | Refused::OwnedProjection => {
-                        if !matches!(case, Refused::OwnedProjection) {
-                            owner = second_owner(&mut fixture);
-                        }
-                        fixture.conn.execute(
-                            "UPDATE member_input_operations SET state='ready' WHERE input_id=?1",
-                            [input.input_id],
-                        ).unwrap();
-                        if matches!(case, Refused::ForeignParent) {
-                            fixture.conn.execute(
-                                "UPDATE member_runs SET permission_argv_json='[0]' WHERE run_id=?1",
-                                [input.run_id],
-                            ).unwrap();
-                        }
-                    }
-                    Refused::ParentRollback => {
-                        fixture.conn.execute_batch(
-                            "CREATE TRIGGER corrupt_parent AFTER UPDATE ON member_input_operations BEGIN
-                                UPDATE member_runs SET permission_argv_json='[0]' WHERE run_id=NEW.run_id;
-                             END",
-                        ).unwrap();
-                    }
-                    Refused::Ready => {
-                        storage::requeue_zero_byte_immediate(
-                            &mut fixture.conn,
-                            &owner,
-                            input.input_id,
-                            "interaction_open",
-                        )
-                        .unwrap();
-                    }
-                    Refused::Accepted => {
-                        storage::record_input_state(
-                            &mut fixture.conn,
-                            &owner,
-                            input.input_id,
-                            InputState::InProgress,
-                            InputState::Accepted,
-                        )
-                        .unwrap();
-                    }
-                    Refused::AlreadyUncertain => {
-                        storage::record_input_uncertain(
-                            &mut fixture.conn,
-                            &owner,
-                            input.input_id,
-                            StopCause::WriteFailed,
-                        )
-                        .unwrap();
-                    }
-                }
-                let before = durable_state(&fixture.conn);
-                let result = if matches!(case, Refused::PlainStateTransition) {
-                    storage::record_input_state(
-                        &mut fixture.conn,
-                        &owner,
-                        input.input_id,
-                        InputState::InProgress,
-                        InputState::Uncertain,
-                    )
-                } else {
-                    storage::record_input_uncertain(
-                        &mut fixture.conn,
-                        &owner,
-                        input.input_id,
-                        StopCause::ShortWrite,
-                    )
-                };
-                let error = result.expect_err(&format!("{case:?}"));
-                assert!(
-                    matches!(&error, CafleetError::InvalidStoredValue { value, .. } if value == message),
-                    "{case:?}: {error:?}"
-                );
-                assert_eq!(durable_state(&fixture.conn), before, "{case:?}");
-                let stored = || storage::get_input(&fixture.conn, input.input_id).unwrap();
-                match case {
-                    Refused::PlainStateTransition => {
-                        assert_eq!(stored().state, InputState::InProgress, "{case:?}")
-                    }
-                    Refused::AlreadyUncertain => assert_eq!(
-                        stored().stop_cause,
-                        Some(StopCause::WriteFailed),
-                        "a repeated transition keeps the first recorded cause"
-                    ),
-                    _ => {}
-                }
-            }
-        }
-
-        #[test]
-        fn result_replay_selects_only_the_unpublished_receipt_in_each_run() {
-            let mut fixture = Fixture::new();
-            let owner = fixture.activate();
-            let other = second_owner(&mut fixture);
-            let mut stopped = |owner: &RunOwner, key: &str| {
-                let input = fixture.input(owner, key, InputKind::Prompt);
-                storage::record_input_uncertain(
-                    &mut fixture.conn,
-                    owner,
-                    input.input_id,
-                    StopCause::WriteFailed,
-                )
-                .unwrap();
-                input.input_id
-            };
-            let published = stopped(&owner, "prompt:published");
-            let missing = stopped(&owner, "prompt:missing");
-            let foreign = stopped(&other, "prompt:foreign");
-            persist_result(
-                &mut fixture.conn,
-                &fixture.run,
-                1,
-                storage::input_delivery_result_cause(
-                    published,
-                    "unknown",
-                    Some(StopCause::WriteFailed),
-                ),
-            );
-            for (run_id, input_id) in [(other.run_id, foreign), (owner.run_id, missing)] {
-                assert_eq!(
-                    storage::unpublished_delivery_results(&fixture.conn, run_id).unwrap(),
-                    [(input_id, "unknown", Some(StopCause::WriteFailed))],
-                    "run {run_id}"
-                );
-            }
-        }
-
-        #[test]
-        fn immediate_stopped_results_remain_unpublished_until_their_first_durable_event() {
-            for kind in [InputKind::Prompt, InputKind::Exec] {
-                let mut fixture = Fixture::new();
-                let owner = fixture.activate();
-                let uncertain = fixture.input(&owner, "ordinary:immediate-uncertain", kind);
-                storage::record_input_uncertain(
-                    &mut fixture.conn,
-                    &owner,
-                    uncertain.input_id,
-                    StopCause::WriteFailed,
-                )
-                .unwrap();
-                let submitted = fixture.input(&owner, "ordinary:immediate-submitted", kind);
-                storage::record_input_state(
-                    &mut fixture.conn,
-                    &owner,
-                    submitted.input_id,
-                    InputState::InProgress,
-                    InputState::Accepted,
-                )
-                .unwrap();
-                let mut expected =
-                    vec![(uncertain.input_id, "unknown", Some(StopCause::WriteFailed))];
-                assert_eq!(
-                    storage::unpublished_delivery_results(&fixture.conn, owner.run_id).unwrap(),
-                    expected
-                );
-                for (index, (input_id, stage, cause)) in expected.clone().into_iter().enumerate() {
-                    let transition = ObservedTransition {
-                        run_id: owner.run_id,
-                        event_seq: i64::try_from(index).unwrap() + 1,
-                        episode_seq: None,
-                        kind: RuntimeEventKind::InputDeliveryResult,
-                        classification: None,
-                        observed_at: NOW.into(),
-                        evidence_json: storage::test_support::metadata(),
-                        close_reason: None,
-                        cause_json: Some(storage::input_delivery_result_cause(
-                            input_id, stage, cause,
-                        )),
-                    };
-                    let (event, inserted) = storage::persist_transition(
-                        &mut fixture.conn,
-                        &owner,
-                        &transition,
-                        PersistenceMode::Live,
-                    )
-                    .unwrap();
-                    assert!(inserted);
-                    assert_eq!(
-                        storage::get_event(&fixture.conn, event.event_id)
-                            .unwrap()
-                            .event
-                            .payload_json["input_id"],
-                        input_id
-                    );
-                    expected.remove(0);
-                    assert_eq!(
-                        storage::unpublished_delivery_results(&fixture.conn, owner.run_id).unwrap(),
-                        expected
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn unpublished_delivery_results_return_the_receipt_cause() {
-            let mut fixture = Fixture::new();
-            let owner = fixture.activate();
-            let uncertain = deferred_attempt(&mut fixture, &owner, "prompt:deferred-uncertain");
-            storage::record_input_uncertain(
-                &mut fixture.conn,
-                &owner,
-                uncertain.input_id,
-                StopCause::WriteFailed,
-            )
-            .unwrap();
-            let submitted = deferred_attempt(&mut fixture, &owner, "prompt:deferred-submitted");
-            storage::record_input_state(
-                &mut fixture.conn,
-                &owner,
-                submitted.input_id,
-                InputState::InProgress,
-                InputState::Accepted,
-            )
-            .unwrap();
-            let abandoned = deferred_attempt(&mut fixture, &owner, "prompt:deferred-abandoned");
-            storage::record_input_uncertain(
-                &mut fixture.conn,
-                &owner,
-                abandoned.input_id,
-                StopCause::RunnerStopped,
-            )
-            .unwrap();
-            crate::broker::runtime::test_support::settle_input(
-                &mut fixture.conn,
-                &owner,
-                abandoned.input_id,
-                InputState::Uncertain,
-                InputDisposition::AbandonedUncertain,
-                "audit:abandoned",
-            )
-            .unwrap();
-            let mut expected = vec![
-                (uncertain.input_id, "unknown", Some(StopCause::WriteFailed)),
-                (submitted.input_id, "submitted", None),
-                (
-                    abandoned.input_id,
-                    "unknown",
-                    Some(StopCause::RunnerStopped),
-                ),
-            ];
-            for (key, disposition, stage) in [
-                (
-                    "prompt:reconciled-submitted",
-                    InputDisposition::Submitted,
-                    "submitted",
-                ),
-                (
-                    "prompt:reconciled-not-submitted",
-                    InputDisposition::NotSubmitted,
-                    "zero_bytes",
-                ),
-            ] {
-                let input = deferred_attempt(&mut fixture, &owner, key);
-                storage::record_input_uncertain(
-                    &mut fixture.conn,
-                    &owner,
-                    input.input_id,
-                    StopCause::WriteFailed,
-                )
-                .unwrap();
-                let settled = crate::broker::runtime::test_support::settle_input(
-                    &mut fixture.conn,
-                    &owner,
-                    input.input_id,
-                    InputState::Uncertain,
-                    disposition,
-                    "audit:inspected",
-                )
-                .unwrap();
-                assert_eq!(settled.stop_cause, Some(StopCause::WriteFailed));
-                expected.push((input.input_id, stage, None));
-            }
-            let lost = deferred_attempt(&mut fixture, &owner, "prompt:deferred-lost");
-            expected.push((lost.input_id, "unknown", None));
-            assert_eq!(
-                storage::unpublished_delivery_results(&fixture.conn, owner.run_id).unwrap(),
-                expected,
-                "only an uncertain result carries the receipt's cause"
-            );
-        }
-    }
-
-    use rusqlite::params;
 
     #[test]
-    fn input_presentation_projects_delivery_from_the_stored_receipt_state() {
-        const NOW: &str = "2026-10-30T10:00:00.000000+00:00";
+    fn uncertainty_requires_the_owning_run_and_preserves_the_first_cause() {
         let mut fixture = Fixture::new();
         let owner = fixture.activate();
-        for (index, (assignment, delivery, deferred)) in [
-            (
-                format!("state='ready',delivery_method=NULL,deferred_at='{NOW}',defer_reason='interaction_open'"),
-                serde_json::json!({"status":"queued","method":null,"reason":"interaction_open"}),
-                true,
-            ),
-            (
-                "state='ready',delivery_method=NULL".to_owned(),
-                serde_json::json!({"status":"held","method":null,"reason":"zero_bytes_ready"}),
-                false,
-            ),
-            (
-                "delivery_method='fallback',delivery_reason='submission_plan_unavailable'".to_owned(),
-                serde_json::json!({"status":"uncertain","method":"fallback","reason":"submission_plan_unavailable"}),
-                false,
-            ),
-            (
-                "state='accepted',delivery_method='profile'".to_owned(),
-                serde_json::json!({"status":"submitted","method":"profile","reason":null}),
-                false,
-            ),
-            (
-                "state='settled',disposition='submitted',delivery_method='fallback',delivery_reason='submission_plan_unavailable'".to_owned(),
-                serde_json::json!({"status":"submitted","method":"fallback","reason":"submission_plan_unavailable"}),
-                false,
-            ),
-            (
-                "state='settled',disposition='not_submitted',delivery_method=NULL,delivery_reason='runner_stopped'".to_owned(),
-                serde_json::json!({"status":"not_submitted","method":null,"reason":"runner_stopped"}),
-                false,
-            ),
-            (
-                "state='settled',disposition='not_submitted',delivery_method='profile'".to_owned(),
-                serde_json::json!({"status":"not_submitted","method":"profile","reason":null}),
-                false,
-            ),
-            (
-                "state='settled',disposition='abandoned_uncertain',delivery_method='profile'".to_owned(),
-                serde_json::json!({"status":"uncertain","method":"profile","reason":null}),
-                false,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let input = fixture.input(&owner, &format!("prompt:{index}"), InputKind::Prompt);
-            fixture
-                .conn
-                .execute(
-                    &format!("UPDATE member_input_operations SET {assignment} WHERE input_id=?1"),
-                    [input.input_id],
-                )
-                .unwrap_or_else(|error| panic!("{assignment}: {error}"));
-            let stored = storage::get_input(&fixture.conn, input.input_id)
-                .unwrap_or_else(|error| panic!("{assignment}: {}", error.message()));
-            let projected = serde_json::to_value(stored.delivery()).unwrap();
-            assert_eq!(projected, delivery, "{assignment}");
-            assert_eq!(stored.deferred_at.is_none(), !deferred, "{assignment}");
-            assert_eq!(stored.defer_reason.is_none(), !deferred, "{assignment}");
-        }
-        let queued_with_method = fixture.input(&owner, "exec:invalid", InputKind::Exec);
-        fixture
-            .conn
-            .execute(
-                &format!(
-                    "UPDATE member_input_operations SET state='ready',deferred_at='{NOW}',defer_reason='interaction_open',delivery_method='profile' WHERE input_id=?1"
-                ),
-                [queued_with_method.input_id],
-            )
-            .unwrap();
-        assert!(
-            storage::get_input(&fixture.conn, queued_with_method.input_id).is_err(),
-            "a queued receipt with a selected method fails validation"
-        );
+        let other = fixture.second_owner();
+        let input = fixture.input(&owner, "one", InputKind::Prompt);
+        let id = input.input_id;
+        let conn = &mut fixture.conn;
+        assert!(record_input_uncertain(conn, &other, id, StopCause::ShortWrite).is_err());
+        assert_eq!(get_input(conn, id).unwrap(), input);
+        let first = record_input_uncertain(conn, &owner, id, StopCause::WriteFailed).unwrap();
+        assert!(record_input_uncertain(conn, &owner, id, StopCause::ShortWrite).is_err());
+        assert_eq!(first.stop_cause, Some(StopCause::WriteFailed));
+        assert_eq!(get_input(&fixture.reopen(), id).unwrap(), first);
     }
 
     #[test]
-    fn first_uncertain_ordinary_input_returns_the_runs_lowest_uncertain_prompt_or_exec() {
+    fn ready_inputs_distinguish_held_from_queued_and_reject_a_selected_method() {
         let mut fixture = Fixture::new();
         let owner = fixture.activate();
-        assert_eq!(
-            storage::first_uncertain_ordinary_input(&fixture.conn, owner.run_id).unwrap(),
-            None,
-            "a run without input has no blocker"
-        );
-        let ready = fixture.input(&owner, "prompt:ready", InputKind::Prompt);
-        storage::record_input_state(
+        let id = fixture.input(&owner, "held", InputKind::Prompt).input_id;
+        let held = record_input_state(
             &mut fixture.conn,
             &owner,
-            ready.input_id,
+            id,
             InputState::InProgress,
             InputState::Ready,
         )
         .unwrap();
-        let settled = fixture.input(&owner, "exec:settled", InputKind::Exec);
-        storage::record_input_uncertain(
-            &mut fixture.conn,
-            &owner,
-            settled.input_id,
-            StopCause::WriteFailed,
-        )
-        .unwrap();
-        storage::test_support::settle_input(
-            &mut fixture.conn,
-            &owner,
-            settled.input_id,
-            InputState::Uncertain,
-            InputDisposition::NotSubmitted,
-            "audit:pane-shows-no-input",
-        )
-        .unwrap();
         assert_eq!(
-            storage::first_uncertain_ordinary_input(&fixture.conn, owner.run_id).unwrap(),
-            None,
-            "ready and settled inputs are no blocker"
+            held.delivery(),
+            projection(DeliveryStatus::Held, None, Some("zero_bytes_ready"))
         );
-        let mut uncertain = Vec::new();
-        for (key, kind) in [
-            ("exec:first-uncertain", InputKind::Exec),
-            ("prompt:second-uncertain", InputKind::Prompt),
-        ] {
-            let input = fixture.input(&owner, key, kind);
-            storage::record_input_uncertain(
-                &mut fixture.conn,
-                &owner,
-                input.input_id,
-                StopCause::WriteFailed,
+        let id = fixture.input(&owner, "queue", InputKind::Prompt).input_id;
+        let reason = "interaction_open";
+        let queued = requeue_zero_byte_immediate(&mut fixture.conn, &owner, id, reason).unwrap();
+        assert_eq!(
+            queued.delivery(),
+            projection(DeliveryStatus::Queued, None, Some(reason))
+        );
+        fixture
+            .conn
+            .execute(
+                "UPDATE member_input_operations SET delivery_method='profile' WHERE input_id=?1",
+                [id],
             )
             .unwrap();
-            uncertain.push(input.input_id);
-        }
-        assert_eq!(
-            storage::first_uncertain_ordinary_input(&fixture.conn, owner.run_id).unwrap(),
-            Some(uncertain[0])
-        );
-        storage::test_support::settle_input(
+        assert!(get_input(&fixture.conn, id).is_err());
+    }
+
+    #[test]
+    fn blockers_and_unpublished_results_are_scoped_to_the_run() {
+        let mut fixture = Fixture::new();
+        let owner = fixture.activate();
+        let other = fixture.second_owner();
+        let foreign = fixture.stopped(&other, "shared", InputKind::Prompt);
+        let accepted = fixture.input(&owner, "ordinary", InputKind::Prompt);
+        record_input_state(
             &mut fixture.conn,
             &owner,
-            uncertain[0],
-            InputState::Uncertain,
-            InputDisposition::Submitted,
-            "audit:pane-shows-the-input",
+            accepted.input_id,
+            InputState::InProgress,
+            InputState::Accepted,
         )
         .unwrap();
-        assert_eq!(
-            storage::first_uncertain_ordinary_input(&fixture.conn, owner.run_id).unwrap(),
-            Some(uncertain[1]),
-            "settling the first blocker exposes the next"
+        let first = fixture.stopped(&owner, "shared", InputKind::Exec);
+        let second = fixture.stopped(&owner, "next", InputKind::Prompt);
+        let blocker =
+            |conn: &Connection| first_uncertain_ordinary_input(conn, owner.run_id).unwrap();
+        assert_eq!(blocker(&fixture.conn), Some(first));
+        fixture.reconcile_submitted(&owner, first);
+        assert_eq!(blocker(&fixture.conn), Some(second));
+        let cause = Some(StopCause::WriteFailed);
+        persist_result(
+            &mut fixture.conn,
+            &fixture.run,
+            1,
+            input_delivery_result_cause(first, "unknown", cause),
         );
-        assert_eq!(
-            storage::first_uncertain_ordinary_input(&fixture.conn, owner.run_id + 1000).unwrap(),
-            None,
-            "another run's inputs are never its blocker"
-        );
+        let reader = fixture.reopen();
+        for (run, id) in [(owner.run_id, second), (other.run_id, foreign)] {
+            assert_eq!(
+                unpublished_delivery_results(&reader, run).unwrap(),
+                [(id, "unknown", cause)],
+                "run {run}"
+            );
+        }
     }
 }

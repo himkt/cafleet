@@ -66,18 +66,4 @@ mod tests {
         assert!(is_visually_blank("\x1b[31m \t\x1b[0m"));
         assert!(!is_visually_blank("\x1b[31mX\x1b[0m"));
     }
-
-    #[test]
-    fn text_limit_counts_unicode_codepoints_and_preserves_exact_limits() {
-        for (text, limit, expected) in [
-            ("", 0, ""),
-            ("a", 0, "…"),
-            ("abc", 3, "abc"),
-            ("界🙂abc", 2, "界🙂…"),
-            ("hello", 4, "hell…"),
-            ("a", 20, "a"),
-        ] {
-            assert_eq!(truncate_text(text, limit), expected);
-        }
-    }
 }

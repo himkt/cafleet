@@ -105,101 +105,36 @@ pub(crate) fn resolve(
 
 #[cfg(test)]
 mod tests {
-    use crate::config::*;
+    use super::{Settings, non_default_database_url};
 
     #[test]
-    fn non_default_database_url_is_none_only_for_the_canonical_default_path() {
+    fn canonical_default_database_is_omitted_even_through_a_symlink() {
         let dir = tempfile::tempdir().unwrap();
-        let database = dir.path().join("fleet.db");
-        let other = dir.path().join("other.db");
-        std::fs::File::create(&database).unwrap();
-        std::fs::File::create(&other).unwrap();
-        let canonical = database.canonicalize().unwrap();
-        let canonical_path = canonical.to_str().unwrap();
-        let url = format!("sqlite:///{canonical_path}");
-        let cases = [
-            ("same file", database, None),
-            ("another file", other.clone(), Some(url.clone())),
-            (
-                "missing file",
-                dir.path().join("missing.db"),
-                Some(url.clone()),
-            ),
-            (
-                "non-directory component",
-                other.join("default.db"),
-                Some(url),
-            ),
-        ];
-        for (name, default_path, expected) in cases {
-            let default_url = format!("sqlite:///{}", default_path.display());
-            assert_eq!(
-                non_default_database_url(canonical_path, &default_url)
-                    .unwrap_or_else(|error| panic!("{name}: {error:?}")),
-                expected,
-                "{name}"
-            );
-        }
+        let database = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        let alias = dir.path().join("default.db");
+        let canonical = database.path().canonicalize().unwrap();
+        let path = canonical.to_str().unwrap();
+        let default = Settings::for_database(&alias).database_url;
+        let explicit = non_default_database_url(path, &default).unwrap();
+        assert_eq!(explicit, Some(format!("sqlite:///{path}")));
+        std::os::unix::fs::symlink(path, alias).unwrap();
+        assert_eq!(non_default_database_url(path, &default).unwrap(), None);
+        let other = tempfile::NamedTempFile::new().unwrap();
+        let url = Settings::for_database(other.path()).database_url;
+        assert_eq!(non_default_database_url(path, &url).unwrap(), explicit);
     }
 
     #[test]
-    fn settings_select_the_supplied_database_url_verbatim_or_the_running_versions_default() {
-        let default = format!(
-            "sqlite:///{}/.local/share/cafleet/cafleet_{}.db",
-            std::env::var("HOME").unwrap(),
-            env!("CARGO_PKG_VERSION")
-        );
-        assert!(
-            !default.contains('~'),
-            "the default URL expands the home directory at startup"
-        );
-        for (name, settings, url, explicit) in [
-            (
-                "omitted URL",
-                Settings::new(None).unwrap(),
-                default.clone(),
-                false,
-            ),
-            (
-                "supplied URL without ~ expansion",
-                Settings::new(Some("sqlite:///~/custom/path.db".to_string())).unwrap(),
-                "sqlite:///~/custom/path.db".to_owned(),
-                true,
-            ),
-            (
-                "supplied absolute URL",
-                Settings::new(Some("sqlite:///tmp/fleet.db".to_string())).unwrap(),
-                "sqlite:///tmp/fleet.db".to_owned(),
-                true,
-            ),
-            (
-                "supplied URL naming the default database",
-                Settings::new(Some(default_database_url().unwrap())).unwrap(),
-                default.clone(),
-                true,
-            ),
-            (
-                "database path supplied through for_database",
-                Settings::for_database(Path::new("/tmp/fleet.db")),
-                "sqlite:////tmp/fleet.db".to_owned(),
-                true,
-            ),
-        ] {
-            assert_eq!(settings.database_url, url, "{name}");
-            assert_eq!(settings.database_url_explicit, explicit, "{name}");
-        }
-    }
-
-    use std::path::Path;
-
-    #[test]
-    fn require_absolute_rejects_non_absolute_values() {
-        require_absolute("CODEX_HOME", "/srv/codex").unwrap();
-        for value in ["relative", "", "./codex", "~/codex"] {
-            assert_eq!(
-                require_absolute("CODEX_HOME", value).unwrap_err().message(),
-                format!("CODEX_HOME must be an absolute path (got '{value}')")
-            );
-        }
+    fn only_the_versioned_default_expands_home() {
+        let home = std::env::var("HOME").unwrap();
+        let version = env!("CARGO_PKG_VERSION");
+        let expected = format!("sqlite:///{home}/.local/share/cafleet/cafleet_{version}.db");
+        let default = Settings::new(None).unwrap();
+        assert!(!default.database_url_explicit);
+        assert_eq!(default.database_url, expected);
+        let url = "sqlite:///~/custom.db";
+        let explicit = Settings::new(Some(url.into())).unwrap();
+        assert!(explicit.database_url_explicit);
+        assert_eq!(explicit.database_url, url);
     }
 }

@@ -8,11 +8,19 @@ Load relevant skills through the executing backend's supported loader. Assigned 
 
 ## Project: CAFleet
 
-CAFleet multiplexes coding-agent sessions and coordinates them through durable point-to-point messages. The Rust package at the repository root builds the unified CLI with clap, rusqlite and an embedded SQL schema. The binary embeds its data files from `assets/`; the documentation site retains its own Node/pnpm toolchain.
+CAFleet multiplexes coding-agent sessions and coordinates them through durable point-to-point messages. The CLI build at the repository root embeds the database schema from `SPEC.md` and data files from `assets/`. The documentation site has its own build process.
 
 ## Commands
 
-Follow the [command rule](.claude/rules/commands.md) for project tasks and validation, and the [test placement rule](.claude/rules/code-quality.md#test-placement) when adding Rust tests.
+Follow the [command rule](.claude/rules/commands.md) for project tasks and validation.
+
+## Test selection
+
+Before adding a test or table row, identify the observable failure it would catch and check which existing tests already cover it. Add a case only for a distinct material failure or evidence required by [SPEC §9](SPEC.md#9-testing-strategy). If existing checks already cover the change, leave the suite as it is.
+
+- Prefer the shortest clear check at each required level. Extend an existing scenario or fixture when it can expose the failure. Derive expected results from the contract. Check observable effects such as persisted rows or bytes written to the child instead of internal call counts.
+- Replay every required terminal vector and recorded screen. Use representative runtime scenarios for distinct boundaries and outcomes. For example, compare every `unsubmitted_literal` fixture with its `expected_literal`, then test submission with a draft that persists until the deadline and an empty editor that confirms success.
+- When cases overlap, transfer unique assertions to the surviving checks and remove superseded cases, fixtures and test-only hooks in the same change. Follow the [test placement rule](.claude/rules/code-quality.md#test-placement) for placement and shared helpers.
 
 ## Development models
 

@@ -30,6 +30,8 @@ Only add comments where the logic is genuinely non-obvious. Do NOT add:
 
 Every Rust test is an in-file unit test. It lives in one `#[cfg(test)] mod tests` block at the end of the implementation file whose behavior it exercises, and `mise //:test` runs it.
 
+Keep each test group that detects a distinct material failure or supplies evidence required by [SPEC §9](../../SPEC.md#9-testing-strategy). Identify the defect and its observable consequence, then choose the shortest independent check at each required conformance level. When replacing tests, transfer unique assertions first and remove superseded cases and any fixtures or helpers they alone used.
+
 Keep test-only code in the production crate it exercises. Share fixture operations through inline `#[cfg(test)]` modules in that crate.
 
 - Place each test in the file that defines the entry point it asserts on. When a test drives several files, the file that owns the asserted behavior owns the test. Group related tests in nested modules inside `mod tests`.
@@ -38,7 +40,7 @@ Keep test-only code in the production crate it exercises. Share fixture operatio
 - Test production decisions and outputs. Use embedded assets as inputs or expected outputs, such as comparing installed bytes with embedded bytes.
 - Name a re-executed child test with `test_path!` beside the child, so moving a module keeps every launcher correct.
 - Test-only harness code is itself test code: it is an inline `#[cfg(test)]` module of the implementation file it instruments.
-- Write related cases as one table-driven test over a named case array, naming the case in every assertion message.
+- Write related cases as one table-driven test over a named case array, naming the case in every assertion message. Add a row for a distinct boundary, failure path or outcome.
 - Runner code in `src/runtime/` and `src/broker/runtime/` takes time from the injected `time::Clock`, and its tests use `TestClock`; real sleeps and real deadlines belong only to tests that drive real processes, PTYs, sockets or locks.
 - Drive runner behavior through the scenario harness in `src/runtime/service.rs` `test_support`, asserting events, rows and child bytes.
 

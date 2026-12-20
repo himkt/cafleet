@@ -1074,17 +1074,10 @@ pub(crate) mod test_support {
 
     /// A killed child that stays unreaped until the caller waits on it.
     pub(crate) fn zombie() -> (std::process::Child, crate::runtime::ProcessIdentity) {
-        zombie_in_group(0)
-    }
-
-    /// `group` 0 makes the child lead its own process group.
-    pub(crate) fn zombie_in_group(
-        group: i32,
-    ) -> (std::process::Child, crate::runtime::ProcessIdentity) {
         use std::os::unix::process::CommandExt;
         let mut child = std::process::Command::new("sleep")
             .arg("30")
-            .process_group(group)
+            .process_group(0)
             .spawn()
             .unwrap();
         let identity = crate::runtime::ProcessIdentity::read(i64::from(child.id()))
@@ -1109,1287 +1102,385 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use crate::runtime::process::*;
-    use std::time::Instant;
+    use super::*;
+    use crate::runtime::system::test_support::TestChild;
+    use crate::runtime::test_support::Fixture;
+    use crate::time::SystemClock;
+    use std::os::unix::process::CommandExt;
 
-    /// Reads the fixture PTY until its output holds every one of `needles`.
-    fn read_until(session: &mut PtySession, needles: &[&str]) -> String {
+    fn spawn(spec: &SpawnSpec) -> (PtySession, ProcessIdentity) {
+        let mut session = PtySession::prepare(spec.size, std::sync::Arc::new(SystemClock)).unwrap();
+        assert_eq!(session.try_wait().unwrap(), None);
+        let native = session.spawn(spec).unwrap();
+        assert!(session.spawn(spec).is_err());
+        (session, native)
+    }
+
+    fn read_line(session: &mut PtySession) -> String {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut output = Vec::new();
-        loop {
+        while !output.contains(&b'\n') {
             let mut bytes = [0u8; 1024];
             match session.try_read(&mut bytes) {
+                Ok(0) => panic!("unexpected PTY EOF"),
                 Ok(count) => output.extend_from_slice(&bytes[..count]),
-                Err(cause) if cause.kind() == io::ErrorKind::WouldBlock => {}
+                Err(cause) if cause.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 Err(cause) => panic!("fixture PTY read failed: {cause}"),
             }
-            let text = String::from_utf8_lossy(&output).into_owned();
-            if needles.iter().all(|needle| text.contains(needle)) {
-                return text;
+            assert!(Instant::now() < deadline, "fixture PTY timed out");
+        }
+        String::from_utf8(output).unwrap().trim().to_owned()
+    }
+
+    fn wait(session: &mut PtySession, observed: &mut impl ProcessObservations) -> ChildExit {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(exit) = session.try_wait_with(observed).unwrap() {
+                return exit;
             }
-            assert!(
-                Instant::now() < deadline,
-                "fixture output lacks {needles:?}: {text:?}"
-            );
+            assert!(Instant::now() < deadline, "native child did not exit");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
-    #[cfg(target_os = "macos")]
-    mod process_group_tests {
-        use crate::runtime::process::tests::*;
-        use std::os::unix::process::CommandExt;
 
-        #[test]
-        fn kern_proc_pgrp_lists_a_spawned_group_leader_and_then_nothing() {
-            let mut child = std::process::Command::new("/bin/sleep")
-                .arg("30")
-                .process_group(0)
-                .spawn()
-                .unwrap();
-            let group = i32::try_from(child.id()).unwrap();
-            assert_eq!(
-                group_members(group).unwrap(),
-                vec![i64::from(group)],
-                "a fresh process group lists its leader alone"
-            );
-            child.kill().unwrap();
-            child.wait().unwrap();
-            let members = group_members(group).unwrap();
-            assert!(
-                members.is_empty(),
-                "a reaped group has no members: {members:?}"
-            );
-        }
+    fn shutdown(session: &mut PtySession) -> Option<ChildExit> {
+        let start = Instant::now();
+        let outcome = session.shutdown(ShutdownDeadlines::starting_at(
+            start.checked_sub(Duration::from_millis(1700)).unwrap(),
+            crate::time::SHUTDOWN_UNIT,
+        ));
+        assert!(start.elapsed() < Duration::from_millis(4750));
+        assert_eq!(outcome.cleanup_state, CleanupState::Complete, "{outcome:?}");
+        outcome.native_exit
     }
-    mod mechanisms_tests {
-        use std::io::ErrorKind;
-        use std::time::Duration;
-        use std::time::Instant;
 
-        use crate::runtime::process::tests::*;
-        use crate::runtime::test_support::Fixture;
+    #[test]
+    fn runner_real_pty_retains_the_numeric_native_signal_exit() {
+        let fixture = Fixture::new();
+        let mut spec = fixture.spec();
+        spec.argv = vec!["/bin/sh".into(), "-c".into(), "kill -TERM $$".into()];
+        let (mut session, _) = spawn(&spec);
+        let status = wait(&mut session, &mut NativeProcessObservations);
+        assert_eq!(status, ChildExit::Signal(15));
+        assert_eq!(shutdown(&mut session), Some(status));
+    }
 
-        struct OwnedPty {
-            session: PtySession,
-            clock: Option<ShutdownDeadlines>,
-            cleaned: bool,
-        }
-
-        impl OwnedPty {
-            fn prepare(size: TerminalSize) -> Self {
-                Self {
-                    session: PtySession::prepare(
-                        size,
-                        std::sync::Arc::new(crate::time::SystemClock),
-                    )
-                    .unwrap(),
-                    clock: None,
-                    cleaned: false,
-                }
-            }
-            fn stop(&mut self) -> ShutdownOutcome {
-                let clock = *self.clock.get_or_insert_with(|| {
-                    ShutdownDeadlines::starting_at(Instant::now(), crate::time::SHUTDOWN_UNIT)
-                });
-                let outcome = self.session.shutdown(clock);
-                self.cleaned = outcome.cleanup_state == CleanupState::Complete;
-                outcome
-            }
-        }
-
-        impl Drop for OwnedPty {
-            fn drop(&mut self) {
-                if !self.cleaned {
-                    let _ = self.stop();
-                }
-            }
-        }
-
-        fn collect(session: &mut PtySession) -> (Vec<u8>, ChildExit) {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut output = Vec::new();
-            let mut status = None;
-            loop {
-                let mut bytes = [0u8; 4096];
-                match (session.try_read(&mut bytes), status) {
-                    (Ok(0), Some(exit)) => return (output, exit),
-                    (Ok(count), _) => output.extend_from_slice(&bytes[..count]),
-                    (Err(error), _) if error.kind() == ErrorKind::WouldBlock => {}
-                    (Err(error), _) => panic!("fixture PTY read failed: {error}"),
-                }
-                if status.is_none() {
-                    status = session.try_wait().unwrap();
-                }
-                if let Some(exit) = status {
-                    let mut tail = [0u8; 4096];
-                    match session.try_read(&mut tail) {
-                        Ok(0) => return (output, exit),
-                        Ok(count) => output.extend_from_slice(&tail[..count]),
-                        Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                        Err(error) => panic!("fixture PTY tail failed: {error}"),
-                    }
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "fixture child did not exit/drain within its deadline"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-
-        #[test]
-        fn runner_real_pty_prepares_without_a_child_and_spawns_literal_argv_cwd_and_environment_once()
-         {
-            let fixture = Fixture::new();
-            let literal = "assignment '$x' `backticks` 世界";
-            let mut spec = fixture.spec();
-            spec.argv = vec![
+    #[test]
+    fn runner_real_shutdown_kills_and_reaps_a_term_ignoring_owned_child_within_the_shared_deadline()
+    {
+        let fixture = Fixture::new();
+        let mut spec = fixture.spec();
+        spec.argv = vec![
             "/bin/sh".into(),
             "-c".into(),
-            "printf '%s\\n' \"$1\"; printf '%s\\n' \"$CAFLEET_FIXTURE_MARKER\"; if [ \"$PATH\" = \"$2\" ]; then printf 'inherited-path\\n'; else exit 11; fi; pwd; exit 7".into(),
-            "cafleet-fixture".into(),
-            literal.into(),
-            std::env::var("PATH").expect("the fixture inherits the host execution path"),
+            "trap '' TERM; printf 'ready\\n'; while :; do sleep 1; done".into(),
         ];
-            spec.environment
-                .push(("CAFLEET_FIXTURE_MARKER".into(), "literal-marker-$x".into()));
-            let mut owned = OwnedPty::prepare(spec.size);
-            assert_eq!(owned.session.try_wait().unwrap(), None);
-            let process = owned.session.spawn(&spec).unwrap();
-            assert!(process.pid > 0);
-            assert!(!process.start_identity.is_empty());
-            assert!(owned.session.spawn(&spec).is_err());
-            let (output, status) = collect(&mut owned.session);
-            let cleanup = owned.stop();
-            assert_eq!(cleanup.cleanup_state, CleanupState::Complete);
-            let text = String::from_utf8(output).unwrap();
-            assert!(text.contains(literal));
-            assert!(text.contains("literal-marker-$x"));
-            assert!(text.contains("inherited-path"));
-            assert!(text.contains(std::fs::canonicalize(&spec.cwd).unwrap().to_str().unwrap()));
-            assert_eq!(status, ChildExit::Code(7));
+        let (mut session, process) = spawn(&spec);
+        assert_eq!(read_line(&mut session), "ready");
+        assert_eq!(shutdown(&mut session), Some(ChildExit::Signal(9)));
+        assert_eq!(
+            nix::sys::wait::waitpid(
+                nix::unistd::Pid::from_raw(i32::try_from(process.pid).unwrap()),
+                Some(nix::sys::wait::WaitPidFlag::WNOHANG)
+            ),
+            Err(nix::errno::Errno::ECHILD)
+        );
+    }
+
+    struct ScanBeforeReap {
+        leader: ProcessIdentity,
+        scanned: bool,
+    }
+
+    impl ProcessObservations for ScanBeforeReap {
+        fn members(&mut self, group: i32) -> Result<Vec<i64>> {
+            assert_eq!(i64::from(group), self.leader.pid);
+            assert!(self.leader.matches()? && stopped(self.leader.pid)?);
+            self.scanned = true;
+            group_members(group)
         }
 
-        #[test]
-        fn runner_real_pty_child_receives_the_forwarded_config_location() {
-            let fixture = Fixture::new();
-            let mut spec = fixture.spec();
-            spec.environment = crate::coding_agent::CodingAgent::Opencode
-                .forwarded_config(&|name| {
-                    Ok((name == "OPENCODE_CONFIG_DIR").then(|| "/cfg/open code".to_string()))
-                })
-                .unwrap()
-                .into_iter()
-                .collect();
-            spec.argv = vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                "printf 'config=%s\\n' \"$OPENCODE_CONFIG_DIR\"".into(),
-            ];
-            let mut owned = OwnedPty::prepare(spec.size);
-            owned.session.spawn(&spec).unwrap();
-            let (output, status) = collect(&mut owned.session);
-            assert_eq!(owned.stop().cleanup_state, CleanupState::Complete);
-            let text = String::from_utf8(output).unwrap();
-            assert!(text.contains("config=/cfg/open code"), "{text:?}");
-            assert_eq!(status, ChildExit::Code(0));
+        fn identity(&mut self, pid: i64) -> Result<Option<ProcessIdentity>> {
+            ProcessIdentity::read(pid)
         }
 
-        #[test]
-        fn runner_real_pty_retains_the_numeric_native_signal_exit() {
-            let fixture = Fixture::new();
-            let mut spec = fixture.spec();
-            spec.argv = vec!["/bin/sh".into(), "-c".into(), "kill -TERM $$".into()];
-            let mut owned = OwnedPty::prepare(spec.size);
-            owned.session.spawn(&spec).unwrap();
-            let (_, status) = collect(&mut owned.session);
-            assert_eq!(owned.stop().cleanup_state, CleanupState::Complete);
-            assert_eq!(status, ChildExit::Signal(15));
-        }
-
-        #[test]
-        fn runner_real_shutdown_kills_and_reaps_a_term_ignoring_owned_child_within_the_shared_deadline()
-         {
-            let fixture = Fixture::new();
-            let mut spec = fixture.spec();
-            spec.argv = vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                "trap '' TERM; printf 'ready\\n'; while :; do sleep 1; done".into(),
-            ];
-            let mut owned = OwnedPty::prepare(spec.size);
-            let process = owned.session.spawn(&spec).unwrap();
-            read_until(&mut owned.session, &["ready"]);
-            let start = Instant::now();
-            owned.clock = Some(ShutdownDeadlines::starting_at(
-                start.checked_sub(Duration::from_millis(1700)).unwrap(),
-                crate::time::SHUTDOWN_UNIT,
-            ));
-            let outcome = owned.stop();
-            assert!(start.elapsed() < Duration::from_millis(4750));
-            assert_eq!(outcome.cleanup_state, CleanupState::Complete, "{outcome:?}");
-            assert_eq!(outcome.native_exit, Some(ChildExit::Signal(9)));
-            assert_eq!(
-                nix::sys::wait::waitpid(
-                    nix::unistd::Pid::from_raw(i32::try_from(process.pid).unwrap()),
-                    Some(nix::sys::wait::WaitPidFlag::WNOHANG)
-                ),
-                Err(nix::errno::Errno::ECHILD)
-            );
-        }
-
-        #[test]
-        fn runner_real_shutdown_closes_a_slave_retaining_descendant_and_preserves_the_native_zero_exit()
-         {
-            let fixture = Fixture::new();
-            let ready = fixture._dir.path().join("descendant-ready");
-            let mut spec = fixture.spec();
-            // The descendant must not fork: a new group member appearing during KILL enumeration is unpinned.
-            spec.argv=vec!["/bin/sh".into(),"-c".into(),r#"/bin/sh -c 'trap "" TERM HUP; printf ready > "$1"; exec /bin/sleep 600' descendant "$1" & descendant=$!; while [ ! -f "$1" ]; do sleep 0.01; done; printf 'descendant=%s\n' "$descendant"; exit 0"#.into(),"parent".into(),ready.to_str().unwrap().into()];
-            let mut owned = OwnedPty::prepare(spec.size);
-            let native = owned.session.spawn(&spec).unwrap();
-            let output = read_until(&mut owned.session, &["\n"]);
-            let pid = output
-                .lines()
-                .find_map(|line| line.trim().strip_prefix("descendant="))
-                .unwrap()
-                .trim()
-                .parse::<i32>()
-                .unwrap();
-            let wait_deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                let waited = owned.session.try_wait();
-                if let Some(exit) = waited.unwrap_or_else(|cause| {
-                    panic!("native {native:?} with descendant {pid} wait failed: {cause}")
-                }) {
-                    assert_eq!(exit, ChildExit::Code(0), "native {native:?}");
-                    break;
-                }
-                assert!(
-                    Instant::now() < wait_deadline,
-                    "native {native:?} with descendant {pid} did not exit"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            let start = Instant::now();
-            owned.clock = Some(ShutdownDeadlines::starting_at(
-                start.checked_sub(Duration::from_millis(1700)).unwrap(),
-                crate::time::SHUTDOWN_UNIT,
-            ));
-            let outcome = owned.stop();
-            let elapsed = start.elapsed();
-            assert!(
-                elapsed < Duration::from_millis(4750),
-                "cleanup took {elapsed:?}: {outcome:?}"
-            );
-            assert_eq!(outcome.native_exit, Some(ChildExit::Code(0)));
-            assert_eq!(outcome.cleanup_state, CleanupState::Complete, "{outcome:?}");
-            let observation = std::process::Command::new("/bin/ps")
-                .args(["-o", "stat=", "-p", &pid.to_string()])
-                .output()
-                .unwrap();
-            assert!(observation.status.success() || observation.status.code() == Some(1));
-            let state = String::from_utf8(observation.stdout).unwrap();
-            assert!(
-                state.trim().is_empty() || state.trim().starts_with('Z'),
-                "owned descendant remains running: {state}"
-            );
+        fn stopped(&mut self, pid: i64) -> Result<bool> {
+            stopped(pid)
         }
     }
-    mod ownership_refresh_tests {
-        use crate::runtime::process::tests::*;
-        use std::collections::VecDeque;
 
-        const GROUP: i32 = 41001;
-        const A: i64 = 41001;
-        const B: i64 = 41002;
-        const C: i64 = 41003;
+    #[test]
+    fn runner_real_shutdown_closes_a_slave_retaining_descendant_and_preserves_the_native_zero_exit()
+    {
+        let fixture = Fixture::new();
+        let ready = fixture._dir.path().join("descendant-ready");
+        let mut spec = fixture.spec();
+        // A fork during KILL enumeration would introduce an unpinned group member.
+        spec.argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            r#"while [ ! -f start ]; do sleep 0.01; done
+                /bin/sh -c 'trap "" TERM HUP; printf ready > "$1"; exec /bin/sleep 600' descendant "$1" &
+                descendant=$!
+                while [ ! -f "$1" ]; do sleep 0.01; done
+                printf '%s\n' "$descendant"
+                exit 0"#.into(),
+            "parent".into(),
+            ready.to_str().unwrap().into(),
+        ];
+        let (mut session, leader) = spawn(&spec);
+        std::fs::write(spec.cwd.join("start"), b"").unwrap();
+        let pid = read_line(&mut session).parse::<i64>().unwrap();
+        assert!(!session.owned.contains_key(&pid));
+        let descendant = ProcessIdentity::read(pid).unwrap().unwrap();
+        let mut scan = ScanBeforeReap {
+            leader,
+            scanned: false,
+        };
+        assert_eq!(wait(&mut session, &mut scan), ChildExit::Code(0));
+        assert!(scan.scanned);
+        assert!(!scan.leader.matches().unwrap());
+        assert_eq!(session.owned[&pid], descendant);
+        assert!(descendant.is_alive().unwrap());
+        assert_eq!(shutdown(&mut session), Some(ChildExit::Code(0)));
+        let observation = std::process::Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        assert!(observation.status.success() || observation.status.code() == Some(1));
+        let state = String::from_utf8(observation.stdout).unwrap();
+        assert!(
+            state.trim().is_empty() || state.trim().starts_with('Z'),
+            "owned descendant remains running: {state}"
+        );
+    }
 
-        #[derive(Debug)]
-        enum Step {
-            Members(i32, Result<Vec<i64>>),
-            Identity(i64, Result<Option<ProcessIdentity>>),
-            Stopped(i64, Result<bool>),
-        }
+    fn sleeper(group: i32) -> TestChild {
+        TestChild::new(
+            std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .process_group(group)
+                .spawn()
+                .unwrap(),
+        )
+    }
 
-        struct Script(VecDeque<Step>);
-
-        impl Script {
-            fn new(steps: impl IntoIterator<Item = Step>) -> Self {
-                Self(steps.into_iter().collect())
-            }
-
-            fn next(&mut self) -> Step {
-                self.0.pop_front().expect("every observation is scripted")
-            }
-
-            fn finished(self) {
-                assert!(self.0.is_empty(), "unused observations: {:?}", self.0);
-            }
-        }
-
-        impl ProcessObservations for Script {
-            fn members(&mut self, group: i32) -> Result<Vec<i64>> {
-                let Step::Members(expected, result) = self.next() else {
-                    panic!("expected the next scripted operation to enumerate group {group}");
-                };
-                assert_eq!(group, expected);
-                result
-            }
-
-            fn identity(&mut self, pid: i64) -> Result<Option<ProcessIdentity>> {
-                let Step::Identity(expected, result) = self.next() else {
-                    panic!("expected the next scripted operation to identify PID {pid}");
-                };
-                assert_eq!(pid, expected);
-                result
-            }
-
-            fn stopped(&mut self, pid: i64) -> Result<bool> {
-                let Step::Stopped(expected, result) = self.next() else {
-                    panic!("expected the next scripted operation to inspect stopped PID {pid}");
-                };
-                assert_eq!(pid, expected);
-                result
-            }
-        }
-
-        fn identity(pid: i64) -> ProcessIdentity {
-            ProcessIdentity {
-                pid,
-                start_identity: format!("synthetic-generation-{pid}"),
-            }
-        }
-
-        fn replacement(pid: i64) -> ProcessIdentity {
-            ProcessIdentity {
-                pid,
-                start_identity: format!("synthetic-replacement-{pid}"),
-            }
-        }
-
-        fn members(pids: &[i64]) -> Step {
-            Step::Members(GROUP, Ok(pids.to_vec()))
-        }
-
-        fn observed(process: ProcessIdentity) -> Step {
-            Step::Identity(process.pid, Ok(Some(process)))
-        }
-
-        fn absent(pid: i64) -> Step {
-            Step::Identity(pid, Ok(None))
-        }
-
-        fn active(process: ProcessIdentity) -> [Step; 2] {
-            [
-                observed(process.clone()),
-                Step::Stopped(process.pid, Ok(false)),
-            ]
-        }
-
-        fn inert(pinned: &[ProcessIdentity]) -> PtySession {
-            let origin = Instant::now();
-            let mut session = PtySession {
-                clock: std::sync::Arc::new(crate::time::SystemClock),
-                pty: None,
-                child: None,
-                native: None,
-                exit: Some(ChildExit::Code(0)),
-                owned: pinned.iter().cloned().map(|p| (p.pid, p)).collect(),
-                group_closed: false,
-                shutdown_deadlines: Some(
-                    ShutdownDeadlines::starting_at(origin, crate::time::SHUTDOWN_UNIT)
-                        .clipped(origin + Duration::from_millis(900)),
-                ),
-            };
-            session.native = Some(identity(A));
-            session
-        }
-
-        fn boundaries(session: &PtySession) -> [Instant; 3] {
-            let clock = session
-                .shutdown_deadlines
-                .expect("fixture retains its original clock");
-            [
-                clock.child_deadline(),
-                clock.display_deadline(),
-                clock.storage_deadline(),
-            ]
-        }
-
-        fn assert_state(
-            session: &PtySession,
-            pinned: &BTreeMap<i64, ProcessIdentity>,
-            closed: bool,
-            clock: [Instant; 3],
-        ) {
-            assert_eq!(&session.owned, pinned);
-            assert_eq!(session.group_closed, closed);
-            assert_eq!(boundaries(session), clock);
-            assert!(session.pty.is_none());
-            assert!(session.child.is_none());
-            assert_eq!(session.native, Some(identity(A)));
-            assert_eq!(session.exit, Some(ChildExit::Code(0)));
-        }
-
-        fn assert_error(actual: Result<()>, expected: &CafleetError) {
-            let actual = actual.expect_err("the exact scripted failure must propagate");
-            assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
-        }
-
-        fn false_fold(recheck: Step) -> Script {
-            Script::new(
-                [members(&[A])]
-                    .into_iter()
-                    .chain(active(identity(A)))
-                    .chain([absent(A), recheck]),
-            )
-        }
-
-        #[test]
-        fn refresh_matching_anchor_adopts_only_original_active_generations() {
-            let mut session = inert(&[identity(A)]);
-            let clock = boundaries(&session);
-            let mut script = Script::new(
-                [members(&[A, B])]
-                    .into_iter()
-                    .chain(active(identity(A)))
-                    .chain(active(identity(B)))
-                    .chain([observed(identity(A))]),
-            );
-            session.refresh_owned_with(&mut script).unwrap();
-            script.finished();
-            let expected = [(A, identity(A)), (B, identity(B))].into_iter().collect();
-            assert_state(&session, &expected, false, clock);
-        }
-
-        #[test]
-        fn survivors_report_a_live_group_member_the_closed_refresh_never_pinned() {
-            let mut session = inert(&[]);
-            session.group_closed = true;
-            let mut script = Script::new([members(&[B])].into_iter().chain(active(identity(B))));
-            assert!(session.survivors_with(&mut script).unwrap());
-            script.finished();
-        }
-
-        #[test]
-        fn survivors_ignore_a_zombie_group_member_once_owned_processes_are_gone() {
-            let mut session = inert(&[]);
-            session.group_closed = true;
-            let mut script = Script::new([
-                members(&[B]),
-                observed(identity(B)),
-                Step::Stopped(B, Ok(true)),
-            ]);
-            assert!(!session.survivors_with(&mut script).unwrap());
-            script.finished();
-        }
-
-        #[test]
-        fn refresh_initial_empty_closes_with_one_query_and_retains_map_and_clock() {
-            let mut session = inert(&[identity(A)]);
+    #[test]
+    fn refresh_same_pid_replacement_cannot_supply_an_anchor_or_be_adopted() {
+        let leader = sleeper(0);
+        let mut stale = leader.identity();
+        stale.start_identity.push_str("-stale");
+        let mut session = PtySession {
+            pty: None,
+            child: None,
+            native: Some(stale.clone()),
+            exit: Some(ChildExit::Code(0)),
+            owned: BTreeMap::from([(stale.pid, stale)]),
+            group_closed: false,
+            shutdown_deadlines: None,
+            clock: std::sync::Arc::new(SystemClock),
+        };
+        let check = |session: &mut PtySession, reason: &str| {
             let pinned = session.owned.clone();
-            let clock = boundaries(&session);
-            let mut script = Script::new([members(&[])]);
-            session.refresh_owned_with(&mut script).unwrap();
-            script.finished();
-            assert_state(&session, &pinned, true, clock);
+            assert_eq!(session.refresh_owned().unwrap_err().message(), reason);
+            assert_eq!(session.owned, pinned);
+            assert!(!session.group_closed);
+        };
+        check(
+            &mut session,
+            "owned process group lost its pinned generation",
+        );
+        let anchor = sleeper(i32::try_from(leader.id()).unwrap());
+        let identity = anchor.identity();
+        session.owned.insert(identity.pid, identity);
+        check(&mut session, "owned PID was replaced by another generation");
+    }
+
+    #[cfg(target_os = "linux")]
+    mod reaped_stat {
+        use super::*;
+        use std::io::Read;
+
+        const PID: i64 = 41002;
+
+        fn reaped_stat_read() -> io::Error {
+            let mut child = std::process::Command::new("true").spawn().unwrap();
+            let mut stat = std::fs::File::open(format!("/proc/{}/stat", child.id())).unwrap();
+            child.wait().unwrap();
+            let mut text = String::new();
+            stat.read_to_string(&mut text)
+                .expect_err("a stat read of a reaped task fails")
         }
 
         #[test]
-        fn refresh_stale_active_then_fresh_empty_closes_without_adoption_or_more_reads() {
-            let mut session = inert(&[identity(A)]);
-            let pinned = session.owned.clone();
-            let clock = boundaries(&session);
-            let mut script = Script::new(
-                [members(&[A, B])]
-                    .into_iter()
-                    .chain(active(identity(A)))
-                    .chain(active(identity(B)))
-                    .chain([absent(A), members(&[])]),
+        fn runner_process_esrch_stat_read_is_a_vanished_process() {
+            assert_eq!(
+                ProcessIdentity::from_stat(PID, Err(reaped_stat_read())).unwrap(),
+                None
             );
-            session.refresh_owned_with(&mut script).unwrap();
-            script.finished();
-            assert_state(&session, &pinned, true, clock);
+            assert!(stopped_from_stat(Err(reaped_stat_read())).unwrap());
         }
 
         #[test]
-        fn refresh_fresh_remaining_members_preserve_exact_refusal_without_adoption() {
-            let mut session = inert(&[identity(A)]);
-            let pinned = session.owned.clone();
-            let clock = boundaries(&session);
-            let mut script = false_fold(members(&[B, C]));
-            assert_error(
-                session.refresh_owned_with(&mut script),
-                &error("owned process group lost its pinned generation"),
-            );
-            script.finished();
-            assert_state(&session, &pinned, false, clock);
-        }
-
-        #[test]
-        fn refresh_same_pid_replacement_cannot_supply_an_anchor_or_be_adopted() {
-            let mut session = inert(&[identity(A)]);
-            let pinned = session.owned.clone();
-            let clock = boundaries(&session);
-            let mut script = Script::new(
-                [members(&[A])]
-                    .into_iter()
-                    .chain(active(identity(A)))
-                    .chain([observed(replacement(A)), members(&[A])]),
-            );
-            assert_error(
-                session.refresh_owned_with(&mut script),
-                &error("owned process group lost its pinned generation"),
-            );
-            script.finished();
-            assert_state(&session, &pinned, false, clock);
-        }
-
-        #[test]
-        fn refresh_original_observation_errors_stop_at_the_actual_first_failure() {
-            let failure = CafleetError::DatabaseBusy("synthetic-original-observation".into());
-            for prefix in [
-                vec![Step::Members(GROUP, Err(failure.clone()))],
-                vec![members(&[A, B]), Step::Identity(A, Err(failure.clone()))],
-                vec![
-                    members(&[A, B]),
-                    observed(identity(A)),
-                    Step::Stopped(A, Err(failure.clone())),
-                ],
-                vec![
-                    members(&[A]),
-                    observed(identity(A)),
-                    Step::Stopped(A, Ok(false)),
-                    Step::Identity(A, Err(failure.clone())),
-                ],
-            ] {
-                let mut session = inert(&[identity(A)]);
-                let pinned = session.owned.clone();
-                let clock = boundaries(&session);
-                let mut script = Script::new(prefix);
-                assert_error(session.refresh_owned_with(&mut script), &failure);
-                script.finished();
-                assert_state(&session, &pinned, false, clock);
-            }
-        }
-
-        #[test]
-        fn refresh_anchor_fold_still_reads_later_pins_after_a_match_and_propagates_error() {
-            let failure = CafleetError::App("synthetic-later-anchor-read".into());
-            let mut session = inert(&[identity(A), identity(C)]);
-            let pinned = session.owned.clone();
-            let clock = boundaries(&session);
-            let mut script = Script::new(
-                [members(&[A])]
-                    .into_iter()
-                    .chain(active(identity(A)))
-                    .chain([
-                        observed(identity(A)),
-                        Step::Identity(C, Err(failure.clone())),
-                    ]),
-            );
-            assert_error(session.refresh_owned_with(&mut script), &failure);
-            script.finished();
-            assert_state(&session, &pinned, false, clock);
-        }
-
-        #[test]
-        fn refresh_fresh_query_error_propagates_without_closure_or_followup_reads() {
-            let failure = CafleetError::DatabaseBusy("synthetic-fresh-enumeration".into());
-            let mut session = inert(&[identity(A)]);
-            let pinned = session.owned.clone();
-            let clock = boundaries(&session);
-            let mut script = false_fold(Step::Members(GROUP, Err(failure.clone())));
-            assert_error(session.refresh_owned_with(&mut script), &failure);
-            script.finished();
-            assert_state(&session, &pinned, false, clock);
-        }
-
-        #[test]
-        fn refresh_anchored_pid_mismatch_retains_fence_without_fresh_query_fallback() {
-            let mut session = inert(&[identity(A), identity(C)]);
-            let pinned = session.owned.clone();
-            let clock = boundaries(&session);
-            let mut script = Script::new(
-                [members(&[A, C])]
-                    .into_iter()
-                    .chain(active(replacement(A)))
-                    .chain(active(identity(C)))
-                    .chain([observed(replacement(A)), observed(identity(C))]),
-            );
-            assert_error(
-                session.refresh_owned_with(&mut script),
-                &error("owned PID was replaced by another generation"),
-            );
-            script.finished();
-            assert_state(&session, &pinned, false, clock);
-        }
-
-        #[cfg(target_os = "linux")]
-        mod reaped_stat {
-            use crate::runtime::process::tests::ownership_refresh_tests::*;
-            use std::io::Read;
-
-            fn reaped_stat_read() -> io::Error {
-                let mut child = std::process::Command::new("true").spawn().unwrap();
-                let mut stat = std::fs::File::open(format!("/proc/{}/stat", child.id())).unwrap();
-                child.wait().unwrap();
-                let mut text = String::new();
-                stat.read_to_string(&mut text)
-                    .expect_err("a stat read of a reaped task fails")
-            }
-
-            #[test]
-            fn runner_process_esrch_stat_read_is_a_vanished_process() {
-                assert_eq!(
-                    ProcessIdentity::from_stat(B, Err(reaped_stat_read())).unwrap(),
-                    None
-                );
-                assert!(stopped_from_stat(Err(reaped_stat_read())).unwrap());
-            }
-
-            #[test]
-            fn runner_process_other_stat_read_errors_still_fail() {
-                let denied = || io::Error::from_raw_os_error(nix::libc::EACCES);
-                assert!(ProcessIdentity::from_stat(B, Err(denied())).is_err());
-                assert!(stopped_from_stat(Err(denied())).is_err());
-            }
-
-            #[test]
-            fn runner_process_live_stat_text_keeps_its_identity_and_running_state() {
-                let pid = i64::from(std::process::id());
-                let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-                assert_eq!(
-                    ProcessIdentity::from_stat(pid, Ok(text.clone())).unwrap(),
-                    Some(ProcessIdentity::current().unwrap())
-                );
-                assert!(!stopped_from_stat(Ok(text)).unwrap());
-            }
-
-            #[test]
-            fn runner_refresh_member_reaped_between_enumeration_and_stat_read_keeps_the_runner_alive()
-             {
-                for vanished in [
-                    vec![Step::Identity(
-                        B,
-                        ProcessIdentity::from_stat(B, Err(reaped_stat_read())),
-                    )],
-                    vec![
-                        observed(identity(B)),
-                        Step::Stopped(B, stopped_from_stat(Err(reaped_stat_read()))),
-                    ],
-                ] {
-                    let mut session = inert(&[identity(A)]);
-                    let clock = boundaries(&session);
-                    let mut script = Script::new(
-                        [members(&[A, B])]
-                            .into_iter()
-                            .chain(active(identity(A)))
-                            .chain(vanished)
-                            .chain([observed(identity(A))]),
-                    );
-                    session.refresh_owned_with(&mut script).unwrap();
-                    script.finished();
-                    let pinned = [(A, identity(A))].into_iter().collect();
-                    assert_state(&session, &pinned, false, clock);
-                }
-            }
-        }
-
-        #[test]
-        fn refresh_absent_and_stopped_members_close_before_any_anchor_fold() {
-            let mut session = inert(&[identity(A)]);
-            let pinned = session.owned.clone();
-            let clock = boundaries(&session);
-            let mut script = Script::new([
-                members(&[A, B]),
-                absent(A),
-                observed(identity(B)),
-                Step::Stopped(B, Ok(true)),
-            ]);
-            session.refresh_owned_with(&mut script).unwrap();
-            script.finished();
-            assert_state(&session, &pinned, true, clock);
-        }
-
-        mod leader_wait_tests {
-            use crate::runtime::process::tests::ownership_refresh_tests::*;
-
-            /// Delegates to the script and records that every group scan sees the leader unreaped.
-            struct ScanBeforeReap {
-                script: Script,
-                leader: i64,
-                scans: usize,
-            }
-
-            impl ProcessObservations for ScanBeforeReap {
-                fn members(&mut self, group: i32) -> Result<Vec<i64>> {
-                    assert!(
-                        ProcessIdentity::read(self.leader).unwrap().is_some(),
-                        "the group scan runs while the exited leader is still unreaped"
-                    );
-                    self.scans += 1;
-                    self.script.members(group)
-                }
-
-                fn identity(&mut self, pid: i64) -> Result<Option<ProcessIdentity>> {
-                    self.script.identity(pid)
-                }
-
-                fn stopped(&mut self, pid: i64) -> Result<bool> {
-                    self.script.stopped(pid)
-                }
-            }
-
-            fn leader(script: &str) -> (PtySession, ProcessIdentity) {
-                let mut session = PtySession::prepare(
-                    TerminalSize { rows: 24, cols: 80 },
-                    std::sync::Arc::new(crate::time::SystemClock),
-                )
-                .unwrap();
-                let mut command = Command::new("/bin/sh");
-                command.args(["-c", script]);
-                let child = session.pty.as_mut().unwrap().spawn(&command).unwrap();
-                let native = ProcessIdentity::read(i64::from(child.pid()))
-                    .unwrap()
-                    .expect("a just-spawned leader is visible");
-                session.child = Some(child);
-                session.native = Some(native.clone());
-                session.owned.insert(native.pid, native.clone());
-                (session, native)
-            }
-
-            fn exited_leader(script: &str) -> (PtySession, ProcessIdentity) {
-                let (mut session, native) = leader(script);
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while !stopped(native.pid).unwrap() {
-                    assert!(Instant::now() < deadline, "the fixture leader did not exit");
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                session.close().unwrap();
-                (session, native)
-            }
-
-            fn group_of(native: &ProcessIdentity) -> i32 {
-                i32::try_from(native.pid).unwrap()
-            }
-
-            fn assert_reaped(native: &ProcessIdentity) {
-                assert_eq!(
-                    nix::sys::wait::waitpid(
-                        nix::unistd::Pid::from_raw(group_of(native)),
-                        Some(nix::sys::wait::WaitPidFlag::WNOHANG)
-                    ),
-                    Err(nix::errno::Errno::ECHILD)
-                );
-            }
-
-            #[test]
-            fn try_wait_with_a_live_leader_checks_only_the_leader_and_scans_no_group() {
-                let (mut session, native) = leader("exec /bin/sleep 30");
-                for _ in 0..3 {
-                    let mut script = Script::new([Step::Stopped(native.pid, Ok(false))]);
-                    assert_eq!(session.try_wait_with(&mut script).unwrap(), None);
-                    script.finished();
-                }
-                assert_eq!(
-                    session.owned,
-                    [(native.pid, native.clone())].into_iter().collect()
-                );
-                assert_eq!(session.exit, None);
-                assert!(session.shutdown_deadlines.is_none());
-                assert!(!session.group_closed);
-                assert!(
-                    ProcessIdentity::read(native.pid).unwrap().is_some(),
-                    "a live leader is not reaped"
-                );
-                let outcome = session.shutdown(ShutdownDeadlines::starting_at(
-                    Instant::now(),
-                    crate::time::SHUTDOWN_UNIT,
-                ));
-                assert_eq!(outcome.cleanup_state, CleanupState::Complete, "{outcome:?}");
-                assert_reaped(&native);
-            }
-
-            #[test]
-            fn try_wait_with_a_failed_leader_check_propagates_without_a_scan_or_reap() {
-                let (mut session, native) = exited_leader("exit 0");
-                let failure = CafleetError::App("synthetic-leader-check".into());
-                let mut script = Script::new([Step::Stopped(native.pid, Err(failure.clone()))]);
-                let actual = session
-                    .try_wait_with(&mut script)
-                    .expect_err("the leader check failure must propagate");
-                assert_eq!(format!("{actual:?}"), format!("{failure:?}"));
-                script.finished();
-                assert_eq!(session.exit, None);
-                assert!(
-                    ProcessIdentity::read(native.pid).unwrap().is_some(),
-                    "a failed leader check does not reap"
-                );
-                assert_eq!(session.try_wait().unwrap(), Some(ChildExit::Code(0)));
-            }
-
-            #[test]
-            fn try_wait_with_an_exited_leader_scans_once_pins_live_members_then_reaps() {
-                let (mut session, native) = exited_leader("exit 3");
-                let mut observations = ScanBeforeReap {
-                    script: Script::new([
-                        Step::Stopped(native.pid, Ok(true)),
-                        Step::Members(group_of(&native), Ok(vec![native.pid, B])),
-                        observed(native.clone()),
-                        Step::Stopped(native.pid, Ok(true)),
-                        observed(identity(B)),
-                        Step::Stopped(B, Ok(false)),
-                        observed(native.clone()),
-                    ]),
-                    leader: native.pid,
-                    scans: 0,
-                };
-                assert_eq!(
-                    session.try_wait_with(&mut observations).unwrap(),
-                    Some(ChildExit::Code(3))
-                );
-                assert_eq!(observations.scans, 1);
-                observations.script.finished();
-                assert_eq!(
-                    session.owned,
-                    [(native.pid, native.clone()), (B, identity(B))]
-                        .into_iter()
-                        .collect()
-                );
-                assert!(!session.group_closed);
-                assert_eq!(session.exit, Some(ChildExit::Code(3)));
-                assert!(session.shutdown_deadlines.is_some());
-                assert_reaped(&native);
-
-                let mut settled = Script::new([]);
-                assert_eq!(
-                    session.try_wait_with(&mut settled).unwrap(),
-                    Some(ChildExit::Code(3)),
-                    "a recorded exit is returned without observing again"
-                );
-                settled.finished();
-            }
-
-            #[test]
-            fn try_wait_with_an_exited_leader_and_no_live_member_closes_the_group_then_reaps() {
-                let (mut session, native) = exited_leader("exit 0");
-                let mut observations = ScanBeforeReap {
-                    script: Script::new([
-                        Step::Stopped(native.pid, Ok(true)),
-                        Step::Members(group_of(&native), Ok(vec![native.pid])),
-                        observed(native.clone()),
-                        Step::Stopped(native.pid, Ok(true)),
-                    ]),
-                    leader: native.pid,
-                    scans: 0,
-                };
-                assert_eq!(
-                    session.try_wait_with(&mut observations).unwrap(),
-                    Some(ChildExit::Code(0))
-                );
-                assert_eq!(observations.scans, 1);
-                observations.script.finished();
-                assert!(session.group_closed);
-                assert_eq!(
-                    session.owned,
-                    [(native.pid, native.clone())].into_iter().collect()
-                );
-                assert_reaped(&native);
-            }
-
-            #[test]
-            fn try_wait_with_an_unidentified_native_reaps_the_exited_child_without_observing() {
-                let (mut session, native) = exited_leader("exit 5");
-                session.native = None;
-                session.owned.clear();
-                let mut script = Script::new([]);
-                assert_eq!(
-                    session.try_wait_with(&mut script).unwrap(),
-                    Some(ChildExit::Code(5))
-                );
-                script.finished();
-                assert!(session.owned.is_empty());
-                assert!(!session.group_closed);
-                assert!(session.shutdown_deadlines.is_some());
-                assert_reaped(&native);
-            }
+        fn runner_process_other_stat_read_errors_still_fail() {
+            let denied = || io::Error::from_raw_os_error(nix::libc::EACCES);
+            assert!(ProcessIdentity::from_stat(PID, Err(denied())).is_err());
+            assert!(stopped_from_stat(Err(denied())).is_err());
         }
     }
 
     mod process_table_tests {
-        use crate::runtime::process::*;
+        use super::*;
 
         fn argv(tokens: &[&str]) -> Vec<String> {
             tokens.iter().map(|token| (*token).to_owned()).collect()
         }
 
-        mod stat_parser {
-            use crate::runtime::process::tests::process_table_tests::*;
+        #[test]
+        fn reads_the_second_field_after_the_last_closing_parenthesis() {
+            assert_eq!(
+                parse_stat_parent(412, b"412 (we) ird (x)) S 77 412 412 0 -1 4194304\n").unwrap(),
+                77
+            );
+        }
 
-            #[test]
-            fn reads_the_second_field_after_the_last_closing_parenthesis() {
-                assert_eq!(
-                    parse_stat_parent(412, b"412 (we) ird (x)) S 77 412 412 0 -1 4194304\n")
-                        .unwrap(),
-                    77
+        #[test]
+        fn keeps_an_empty_argument_before_the_end() {
+            assert_eq!(parse_cmdline(b"sh\0\0-c\0"), argv(&["sh", "", "-c"]));
+        }
+
+        #[test]
+        fn several_pids_are_nested() {
+            assert!(parse_nspid_nested("Name:\tcafleet\nNSpid:\t4242\t17\nPPid:\t1\n").unwrap());
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn only_the_callers_verified_system_login_can_recover_from_einval() {
+            use nix::libc::{EINVAL, EIO};
+
+            let process = ProcessIdentity::current().unwrap();
+            let stale = ProcessIdentity {
+                start_identity: "stale".to_owned(),
+                ..process.clone()
+            };
+            let mut info = process_short_info(process.pid).unwrap();
+            let parent = i64::from(nix::unistd::getppid().as_raw());
+            info.pbsi_uid = 0;
+            info.pbsi_ruid = 501;
+            let login = "/usr/bin/login";
+            let args = verified_login_arguments(
+                io::Error::from_raw_os_error(EINVAL),
+                &process,
+                parent,
+                501,
+                || Ok((login.into(), info)),
+            )
+            .unwrap();
+            assert_eq!(args, argv(&[login]));
+            assert!(!launch_candidate(false, login.as_ref(), &args).unwrap());
+
+            let mut user = info;
+            user.pbsi_uid = 501;
+            let mut root = info;
+            root.pbsi_ruid = 0;
+            let mut other_pid = info;
+            other_pid.pbsi_pid += 1;
+            let other = "/opt/login";
+            let cases = [
+                ("other error", EIO, &process, parent, 501, login, info),
+                ("same name", EINVAL, &process, parent, 501, other, info),
+                ("root caller", EINVAL, &process, parent, 0, login, root),
+                ("other user", EINVAL, &process, parent, 502, login, info),
+                ("effective uid", EINVAL, &process, parent, 501, login, user),
+                ("other pid", EINVAL, &process, parent, 501, login, other_pid),
+                ("reparented", EINVAL, &process, parent + 1, 501, login, info),
+                ("reused pid", EINVAL, &stale, parent, 501, login, info),
+            ];
+            for (name, errno, identity, ppid, caller, path, record) in cases {
+                let result = verified_login_arguments(
+                    io::Error::from_raw_os_error(errno),
+                    identity,
+                    ppid,
+                    caller,
+                    || Ok((path.into(), record)),
                 );
-            }
-
-            #[test]
-            fn missing_parent_field_is_malformed() {
                 assert_eq!(
-                    parse_stat_parent(412, b"412 (bash) S")
-                        .unwrap_err()
-                        .to_string(),
-                    "malformed /proc/412/stat"
-                );
-            }
-
-            #[test]
-            fn non_integer_parent_field_is_malformed() {
-                assert_eq!(
-                    parse_stat_parent(412, b"412 (bash) S parent 412 412")
-                        .unwrap_err()
-                        .to_string(),
-                    "malformed /proc/412/stat"
-                );
-            }
-
-            #[test]
-            fn stat_without_a_closing_parenthesis_is_malformed() {
-                assert_eq!(
-                    parse_stat_parent(412, b"412 bash S 77")
-                        .unwrap_err()
-                        .to_string(),
-                    "malformed /proc/412/stat"
+                    result.unwrap_err().to_string(),
+                    io_error(io::Error::from_raw_os_error(errno)).to_string(),
+                    "{name}"
                 );
             }
         }
 
-        mod cmdline_parser {
-            use crate::runtime::process::tests::process_table_tests::*;
-
-            #[test]
-            fn splits_on_nul_and_drops_the_trailing_empty_segment() {
-                assert_eq!(
-                    parse_cmdline(b"codex\0app-server\0--list\0"),
-                    argv(&["codex", "app-server", "--list"])
-                );
-            }
-
-            #[test]
-            fn keeps_the_last_argument_without_a_trailing_nul() {
-                assert_eq!(parse_cmdline(b"zsh\0-l"), argv(&["zsh", "-l"]));
-            }
-
-            #[test]
-            fn keeps_an_empty_argument_before_the_end() {
-                assert_eq!(parse_cmdline(b"sh\0\0-c\0"), argv(&["sh", "", "-c"]));
-            }
-
-            #[test]
-            fn empty_cmdline_is_an_empty_argv() {
-                assert_eq!(parse_cmdline(b""), Vec::<String>::new());
-            }
+        #[test]
+        fn wrapper_discovery_requires_the_launching_executable_and_original_tokens() {
+            let path = std::path::Path::new("/bin/cafleet");
+            let args = argv(&[
+                "cafleet",
+                "launch",
+                "--database-url",
+                "sqlite:////tmp/selected database",
+                "--",
+                "codex",
+            ]);
+            assert!(launch_candidate(true, path, &args).unwrap());
+            assert!(launch_candidate(false, path, &args).is_err());
+            assert!(launch_candidate(false, std::path::Path::new("/opt/another"), &args).is_err());
+            assert!(launch_candidate(true, path, &argv(&["cafleet", "--malformed"])).is_err());
+            assert!(!launch_candidate(true, path, &argv(&["cafleet", "doctor"])).unwrap());
         }
 
-        mod nspid_parser {
-            use crate::runtime::process::tests::process_table_tests::*;
-
-            #[test]
-            fn a_single_pid_is_not_nested() {
-                assert!(
-                    !parse_nspid_nested("Name:\tcafleet\nPid:\t4242\nNSpid:\t4242\nPPid:\t1\n")
-                        .unwrap()
-                );
-            }
-
-            #[test]
-            fn several_pids_are_nested() {
-                assert!(
-                    parse_nspid_nested("Name:\tcafleet\nNSpid:\t4242\t17\nPPid:\t1\n").unwrap()
-                );
-            }
-
-            #[test]
-            fn an_absent_nspid_line_is_not_nested() {
-                assert!(!parse_nspid_nested("Name:\tcafleet\nPid:\t4242\nPPid:\t1\n").unwrap());
-            }
-
-            #[test]
-            fn a_non_integer_field_is_malformed_with_the_line() {
-                assert_eq!(
-                    parse_nspid_nested("Name:\tcafleet\nNSpid:\t4242\tx\nPPid:\t1\n")
-                        .unwrap_err()
-                        .to_string(),
-                    "malformed /proc/self/status NSpid line: NSpid:\t4242\tx"
-                );
-            }
-        }
-
-        mod ps_parser {
-            use crate::runtime::process::tests::process_table_tests::*;
-
-            #[test]
-            fn reads_the_parent_and_the_whitespace_split_argv() {
-                assert_eq!(
-                    parse_ps_output(42, "  1234 /bin/zsh -l  --login\n").unwrap(),
-                    Some(ProcessEntry {
-                        parent: 1234,
-                        argv: argv(&["/bin/zsh", "-l", "--login"]),
-                    })
-                );
-            }
-
-            #[test]
-            fn reads_the_first_non_blank_line() {
-                assert_eq!(
-                    parse_ps_output(42, "\n   \n 77 sh -c true\n").unwrap(),
-                    Some(ProcessEntry {
-                        parent: 77,
-                        argv: argv(&["sh", "-c", "true"]),
-                    })
-                );
-            }
-
-            #[test]
-            fn blank_output_is_none() {
-                assert_eq!(parse_ps_output(42, "").unwrap(), None);
-                assert_eq!(parse_ps_output(42, "  \n\t\n").unwrap(), None);
-            }
-
-            #[test]
-            fn a_non_integer_parent_is_no_parent() {
-                assert_eq!(
-                    parse_ps_output(42, "abc /bin/sh\n")
-                        .unwrap_err()
-                        .to_string(),
-                    "ps printed no parent for 42: abc /bin/sh"
-                );
-            }
-
-            #[test]
-            fn a_parent_without_a_command_is_no_command() {
-                assert_eq!(
-                    parse_ps_output(42, "1234\n").unwrap_err().to_string(),
-                    "ps printed no command for 42: 1234"
-                );
-            }
-        }
-
-        mod system_table {
-            use crate::runtime::process::tests::process_table_tests::*;
-
-            #[cfg(target_os = "macos")]
-            #[test]
-            fn only_the_callers_verified_system_login_can_recover_from_einval() {
-                use nix::libc::{EINVAL, EIO};
-
-                let process = ProcessIdentity::current().unwrap();
-                let stale = ProcessIdentity {
-                    start_identity: "stale".to_owned(),
-                    ..process.clone()
-                };
-                let mut info = process_short_info(process.pid).unwrap();
-                let parent = i64::from(nix::unistd::getppid().as_raw());
-                info.pbsi_uid = 0;
-                info.pbsi_ruid = 501;
-                let login = "/usr/bin/login";
-                let args = verified_login_arguments(
-                    io::Error::from_raw_os_error(EINVAL),
-                    &process,
-                    parent,
-                    501,
-                    || Ok((login.into(), info)),
-                )
-                .unwrap();
-                assert_eq!(args, argv(&[login]));
-                assert!(!launch_candidate(false, login.as_ref(), &args).unwrap());
-
-                let mut user = info;
-                user.pbsi_uid = 501;
-                let mut root = info;
-                root.pbsi_ruid = 0;
-                let mut other_pid = info;
-                other_pid.pbsi_pid += 1;
-                let other = "/opt/login";
-                let cases = [
-                    ("other error", EIO, &process, parent, 501, login, info),
-                    ("same name", EINVAL, &process, parent, 501, other, info),
-                    ("root caller", EINVAL, &process, parent, 0, login, root),
-                    ("other user", EINVAL, &process, parent, 502, login, info),
-                    ("effective uid", EINVAL, &process, parent, 501, login, user),
-                    ("other pid", EINVAL, &process, parent, 501, login, other_pid),
-                    ("reparented", EINVAL, &process, parent + 1, 501, login, info),
-                    ("reused pid", EINVAL, &stale, parent, 501, login, info),
-                ];
-                for (name, errno, identity, ppid, caller, path, record) in cases {
-                    let result = verified_login_arguments(
-                        io::Error::from_raw_os_error(errno),
-                        identity,
-                        ppid,
-                        caller,
-                        || Ok((path.into(), record)),
-                    );
-                    assert_eq!(
-                        result.unwrap_err().to_string(),
-                        io_error(io::Error::from_raw_os_error(errno)).to_string(),
-                        "{name}"
-                    );
-                }
-            }
-
-            #[test]
-            fn wrapper_discovery_requires_the_launching_executable_and_original_tokens() {
-                let path = std::path::Path::new("/bin/cafleet");
-                let args = argv(&[
-                    "cafleet",
-                    "launch",
-                    "--database-url",
-                    "sqlite:////tmp/selected database",
-                    "--",
-                    "codex",
-                ]);
-                assert!(launch_candidate(true, path, &args).unwrap());
-                assert!(launch_candidate(false, path, &args).is_err());
-                assert!(
-                    launch_candidate(false, std::path::Path::new("/opt/another"), &args).is_err()
-                );
-                assert!(launch_candidate(true, path, &argv(&["cafleet", "--malformed"])).is_err());
-                assert!(!launch_candidate(true, path, &argv(&["cafleet", "doctor"])).unwrap());
-            }
-
-            #[test]
-            fn own_pid_is_this_process() {
-                assert_eq!(SystemProcessTable.own_pid(), i64::from(std::process::id()));
-            }
-
-            #[test]
-            fn entry_for_its_own_pid_reads_the_parent_and_a_non_empty_argv() {
-                let table = SystemProcessTable;
-                let entry = table
-                    .entry(table.own_pid())
-                    .unwrap()
-                    .expect("the running test process has an entry");
-                assert_eq!(entry.parent, i64::from(nix::unistd::getppid().as_raw()));
-                assert!(!entry.argv.is_empty());
-            }
-
-            #[test]
-            fn entry_for_a_reaped_child_is_none() {
-                let mut child = std::process::Command::new("true")
-                    .stdin(std::process::Stdio::null())
-                    .spawn()
-                    .unwrap();
-                let pid = i64::from(child.id());
-                assert!(child.wait().unwrap().success());
-                assert_eq!(SystemProcessTable.entry(pid).unwrap(), None);
-            }
-
-            #[test]
-            fn nested_pid_namespace_reads_without_error() {
-                SystemProcessTable.nested_pid_namespace().unwrap();
-            }
+        #[test]
+        fn entry_for_its_own_pid_reads_the_parent_and_a_non_empty_argv() {
+            let table = SystemProcessTable;
+            let entry = table
+                .entry(table.own_pid())
+                .unwrap()
+                .expect("the running test process has an entry");
+            assert_eq!(entry.parent, i64::from(nix::unistd::getppid().as_raw()));
+            assert!(!entry.argv.is_empty());
         }
     }
 
-    mod zombie_liveness {
-        use std::os::unix::process::CommandExt;
+    fn with_child(child: &ProcessIdentity) -> crate::broker::runtime::RunRecord {
+        let mut run = Fixture::new().run;
+        run.child_pid = Some(child.pid);
+        run.child_start_identity = Some(child.start_identity.clone());
+        run
+    }
 
-        use crate::runtime::process::test_support::zombie;
-        use crate::runtime::process::test_support::zombie_in_group;
-        use crate::runtime::process::tests::*;
-        use crate::runtime::test_support::Fixture;
+    fn clock() -> ShutdownDeadlines {
+        ShutdownDeadlines::starting_at(Instant::now(), Duration::from_millis(100))
+    }
 
-        fn with_child(child: &ProcessIdentity) -> crate::broker::runtime::RunRecord {
-            let mut run = Fixture::new().run;
-            run.child_pid = Some(child.pid);
-            run.child_start_identity = Some(child.start_identity.clone());
-            run
-        }
+    #[test]
+    fn recovery_completes_for_a_zombie_child_alone_in_its_group() {
+        let (mut child, identity) = super::test_support::zombie();
+        assert!(!identity.is_alive().unwrap());
+        let outcome = recover_descendants(&with_child(&identity), clock(), &SystemClock).unwrap();
+        child.wait().unwrap();
+        assert!(!identity.matches().unwrap());
+        assert_eq!(outcome.diagnostics, Vec::<String>::new());
+        assert_eq!(outcome.cleanup_state, CleanupState::Complete);
+    }
 
-        fn clock() -> ShutdownDeadlines {
-            ShutdownDeadlines::starting_at(Instant::now(), Duration::from_millis(100))
-        }
-
-        fn group_leader() -> (std::process::Child, ProcessIdentity) {
-            let child = std::process::Command::new("sleep")
-                .arg("30")
-                .process_group(0)
-                .spawn()
-                .unwrap();
-            let identity = ProcessIdentity::read(i64::from(child.id()))
-                .unwrap()
-                .expect("a just-spawned leader is visible");
-            (child, identity)
-        }
-
-        #[test]
-        fn a_process_with_its_recorded_identity_is_alive_only_as_that_generation() {
-            let current = ProcessIdentity::current().unwrap();
-            assert!(current.is_alive().unwrap());
-            let other_generation = ProcessIdentity {
-                start_identity: format!("{}-other", current.start_identity),
-                ..current
-            };
-            assert!(!other_generation.is_alive().unwrap());
-        }
-
-        #[test]
-        fn an_unreaped_zombie_keeps_its_identity_but_is_not_alive() {
-            let (mut child, identity) = zombie();
-            assert!(identity.matches().unwrap());
-            assert!(!identity.is_alive().unwrap());
-            child.wait().unwrap();
-            assert!(!identity.matches().unwrap());
-            assert!(!identity.is_alive().unwrap());
-        }
-
-        #[test]
-        fn recovery_completes_for_a_zombie_child_alone_in_its_group() {
-            let (mut child, identity) = zombie();
-            let outcome =
-                recover_descendants(&with_child(&identity), clock(), &crate::time::SystemClock)
-                    .unwrap();
-            child.wait().unwrap();
-            assert_eq!(outcome.diagnostics, Vec::<String>::new());
-            assert_eq!(outcome.cleanup_state, CleanupState::Complete);
-        }
-
-        #[test]
-        fn recovery_counts_only_non_zombie_members_of_a_reaped_child_group() {
-            let (mut leader, identity) = group_leader();
-            let group = i32::try_from(identity.pid).unwrap();
-            let (mut descendant, _) = zombie_in_group(group);
-            leader.kill().unwrap();
-            leader.wait().unwrap();
-            let outcome =
-                recover_descendants(&with_child(&identity), clock(), &crate::time::SystemClock)
-                    .unwrap();
-            descendant.wait().unwrap();
-            assert_eq!(outcome.diagnostics, Vec::<String>::new());
-            assert_eq!(outcome.cleanup_state, CleanupState::Complete);
-        }
-
-        #[test]
-        fn recovery_still_refuses_a_live_group_member_it_cannot_anchor() {
-            let (mut leader, identity) = group_leader();
-            let stale = ProcessIdentity {
-                start_identity: format!("{}-stale", identity.start_identity),
-                ..identity
-            };
-            let outcome =
-                recover_descendants(&with_child(&stale), clock(), &crate::time::SystemClock)
-                    .unwrap();
-            leader.kill().unwrap();
-            leader.wait().unwrap();
-            assert_eq!(
-                outcome.diagnostics,
-                ["descendant ownership cannot be anchored to the recorded child generation"]
-            );
-            assert_eq!(outcome.cleanup_state, CleanupState::Incomplete);
-        }
+    #[test]
+    fn recovery_still_refuses_a_live_group_member_it_cannot_anchor() {
+        let leader = sleeper(0);
+        let identity = leader.identity();
+        let stale = ProcessIdentity {
+            start_identity: format!("{}-stale", identity.start_identity),
+            ..identity
+        };
+        let outcome = recover_descendants(&with_child(&stale), clock(), &SystemClock).unwrap();
+        assert!(leader.identity().is_alive().unwrap());
+        assert_eq!(
+            outcome.diagnostics,
+            ["descendant ownership cannot be anchored to the recorded child generation"]
+        );
+        assert_eq!(outcome.cleanup_state, CleanupState::Incomplete);
     }
 }

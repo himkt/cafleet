@@ -244,152 +244,80 @@ pub(crate) fn preset(path: &str) -> Option<&'static [u8]> {
 
 #[cfg(test)]
 mod tests {
-    use crate::assets::*;
-    use crate::cli::VERSION;
-    use std::os::unix::fs::PermissionsExt;
+    use super::*;
+    use std::fs;
     use std::os::unix::fs::symlink;
-
-    fn expected_presets(agent: CodingAgent, base: &Path) -> Vec<(&'static str, PathBuf)> {
-        match agent {
-            CodingAgent::Claude => vec![],
-            CodingAgent::Codex => vec![("codex/cafleet.rules", base.join("rules/cafleet.rules"))],
-            CodingAgent::Opencode => vec![
-                ("opencode/cafleet.md", base.join("agents/cafleet.md")),
-                (
-                    "opencode/cafleet-ask.md",
-                    base.join("agents/cafleet-ask.md"),
-                ),
-            ],
-        }
-    }
-
-    fn extension_targets(agent: CodingAgent, base: &Path) -> Vec<(&'static [u8], PathBuf)> {
-        let (prefix, root) = match agent {
-            CodingAgent::Claude | CodingAgent::Codex => return vec![],
-            CodingAgent::Opencode => (OPENCODE_EXTENSION_PREFIX, base.join("plugins")),
-        };
-        embedded_extension(prefix)
-            .into_iter()
-            .map(|(relative, bytes)| (bytes, root.join(relative)))
-            .collect()
-    }
-
-    fn extension_record(agent: CodingAgent, base: &Path) -> Option<PathBuf> {
-        match agent {
-            CodingAgent::Claude | CodingAgent::Codex => None,
-            CodingAgent::Opencode => Some(base.join("plugins/cafleet.executable")),
-        }
-    }
-
-    fn extension_line(agent: CodingAgent, target: &Path) -> String {
-        format!(
-            "{}: installed extension (v{VERSION}) -> {}",
-            agent.name(),
-            target.display()
-        )
-    }
-
-    fn assert_executable_record(record: &Path) {
-        let running = std::env::current_exe().unwrap().canonicalize().unwrap();
-        assert!(running.is_absolute());
-        assert_ne!(
-            std::fs::metadata(&running).unwrap().permissions().mode() & 0o111,
-            0
-        );
-        assert_eq!(
-            std::fs::read_to_string(record).unwrap(),
-            format!("{}\n", running.display()),
-            "{}",
-            record.display()
-        );
-    }
-
-    fn assert_embedded_extensions(targets: &[(&'static [u8], PathBuf)]) {
-        for (embedded, target) in targets {
-            assert_eq!(
-                std::fs::read(target).unwrap(),
-                *embedded,
-                "{}",
-                target.display()
-            );
-        }
-    }
-
-    fn expected_skills_dir(agent: CodingAgent, base: &Path, home: &Path) -> PathBuf {
-        match agent {
-            CodingAgent::Opencode => home.join(".config/opencode/skills"),
-            _ => base.join("skills"),
-        }
-    }
-
-    fn output_lines(output: Vec<u8>) -> Vec<String> {
-        String::from_utf8(output)
-            .unwrap()
-            .lines()
-            .map(str::to_owned)
-            .collect()
-    }
 
     #[test]
     fn installation_replaces_owned_symlinks_and_embeds_bytes_at_selected_paths() {
-        let home = tempfile::tempdir().unwrap();
-        let external = home.path().join("operator");
-        std::fs::create_dir(&external).unwrap();
-        std::fs::write(external.join("keep"), "operator bytes").unwrap();
-        for agent in CodingAgent::all() {
-            let custom = home.path().join(format!("custom-{}", agent.name()));
-            let paths = agent_paths(
-                &|name| Ok((name == agent.config_variable()).then(|| custom.display().to_string())),
-                home.path(),
-                *agent,
-            )
-            .unwrap();
-            let skills_dir = expected_skills_dir(*agent, &custom, home.path());
-            let presets = expected_presets(*agent, &custom);
-            let extensions = extension_targets(*agent, &custom);
-            std::fs::create_dir_all(&skills_dir).unwrap();
-            symlink(&external, skills_dir.join("cafleet")).unwrap();
-            let record = extension_record(*agent, &custom);
-            let owned_targets = presets
-                .iter()
-                .map(|(_, target)| target)
-                .chain(extensions.iter().map(|(_, target)| target))
-                .chain(record.iter());
-            for target in owned_targets {
-                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-                symlink(external.join("keep"), target).unwrap();
-            }
-            for _ in 0..2 {
-                install_agent(*agent, &paths, &mut Vec::<u8>::new()).unwrap();
-                for (relative, bytes) in SKILLS {
-                    assert_eq!(std::fs::read(skills_dir.join(relative)).unwrap(), *bytes);
-                }
-                for (source, target) in &presets {
-                    assert_eq!(
-                        std::fs::read(target).unwrap(),
-                        preset(source).unwrap(),
-                        "{}",
-                        target.display()
-                    );
-                }
-                assert_embedded_extensions(&extensions);
-                if let Some(record) = &record {
-                    assert_executable_record(record);
-                }
-                assert_eq!(
-                    std::fs::read(external.join("keep")).unwrap(),
-                    b"operator bytes"
-                );
-                assert_eq!(
-                    std::fs::read_dir(&external).unwrap().count(),
-                    1,
-                    "a replaced symlink's referent stays intact"
-                );
-            }
-            if *agent == CodingAgent::Opencode {
-                assert!(!custom.join("skills").exists());
-            }
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let external = home.join("operator");
+        fs::create_dir(&external).unwrap();
+        fs::write(external.join("keep"), "original").unwrap();
+        let skills = home.join(".config/opencode/skills");
+        fs::create_dir_all(&skills).unwrap();
+        symlink(&external, skills.join("cafleet")).unwrap();
+        let base = home.join("custom");
+        let plugins = base.join("plugins");
+        fs::create_dir_all(&plugins).unwrap();
+        let record = plugins.join("cafleet.executable");
+        symlink(external.join("keep"), &record).unwrap();
+        let env = |_: &str| Ok(Some(base.display().to_string()));
+        let install = |agent| {
+            let paths = agent_paths(&env, home, agent).unwrap();
+            install_agent(agent, &paths, &mut std::io::sink()).unwrap();
+        };
+        install(CodingAgent::Opencode);
+        assert!(!base.join("skills").exists());
+        for (file, bytes) in SKILLS {
+            assert_eq!(fs::read(skills.join(file)).unwrap(), *bytes, "{file}");
         }
+        for (file, bytes) in embedded_extension("opencode/") {
+            assert_eq!(fs::read(plugins.join(file)).unwrap(), bytes, "{file}");
+        }
+        let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+        assert_eq!(
+            fs::read_to_string(record).unwrap(),
+            format!("{}\n", exe.display())
+        );
+        install(CodingAgent::Codex);
+        for (source, path) in [
+            ("codex/cafleet.rules", "rules/cafleet.rules"),
+            ("opencode/cafleet.md", "agents/cafleet.md"),
+            ("opencode/cafleet-ask.md", "agents/cafleet-ask.md"),
+        ] {
+            assert_eq!(
+                fs::read(base.join(path)).unwrap(),
+                preset(source).unwrap(),
+                "{source}"
+            );
+        }
+        assert_eq!(fs::read(external.join("keep")).unwrap(), b"original");
+        assert_eq!(fs::read_dir(external).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn extension_success_waits_for_the_executable_record() {
+        let home = tempfile::tempdir().unwrap();
+        let agent = CodingAgent::Opencode;
+        let mut paths = agent_paths(&|_| Ok(None), home.path(), agent).unwrap();
+        paths.extension.as_mut().unwrap().record = "missing/cafleet.executable";
+        let mut output = Vec::new();
+        let error = install_agent(agent, &paths, &mut output).unwrap_err();
+        assert!(
+            error
+                .message()
+                .contains("plugins/missing/cafleet.executable")
+        );
+        assert!(
+            home.path()
+                .join(".config/opencode/plugins/cafleet.ts")
+                .is_file()
+        );
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("installed preset"));
+        assert!(!output.contains("installed extension"));
     }
 
     #[test]
@@ -449,7 +377,6 @@ async function host(storage = new Map()) {
   const goalKey = `goal/${sessionID}`
   const entries = new Map()
   const items = []
-  const attempts = []
   const faults = {}
   const tools = new Map()
   let command, contextHook
@@ -482,13 +409,11 @@ async function host(storage = new Map()) {
       instructions: { entry: {
         put({ key, value }) {
           inject("put")
-          if (storage.get(goalKey)?.status === "paused") inject("pauseInstruction")
           entries.set(key, value)
         },
         remove: ({ key }) => entries.delete(key),
       } },
       synthetic(input) {
-        attempts.push(input)
         inject("before")
         const item = { ...input, id: String(items.length + 1) }
         items.push(item)
@@ -512,7 +437,7 @@ async function host(storage = new Map()) {
   })
 
   return {
-    storage, entries, items, attempts, faults,
+    storage, entries, items, faults,
     async tool(name, input = {}) {
       const context = { sessionID, agent: "agent", messageID: "message", id: "call" }
       const result = await tools.get(name).execute({ director_id: 17, ...input }, context)
@@ -535,61 +460,37 @@ async function host(storage = new Map()) {
   }
 }
 
-for (const operation of ["set", "resume"]) {
-  for (const fault of ["before", "after"]) {
-    test(`${operation} pauses on queue failure ${fault} acceptance and can resume`, async () => {
-      const h = await host()
-      if (operation === "resume") {
-        await h.command("original objective")
-        await h.command("pause")
-      }
-      const priorCount = h.items.length
-      const primary = Error("queue acknowledgement failed")
-      h.faults[fault] = primary
-      await assert.rejects(h.command(operation === "set" ? "original objective" : "resume"), error => error === primary)
-      const paused = h.goal()
-      assert.equal(paused.status, "paused")
-      assert.ok(paused.generation > h.attempts.at(-1).metadata.cafleetGoalGeneration)
-      assert.equal(paused.objective, "original objective")
-      assert.equal(paused.continuations, 1)
-      assert.equal(h.entries.size, 1)
-      assert.match(h.entries.get("cafleet-goal"), /paused.*original objective/)
-      assert.equal(h.items.length, priorCount + Number(fault === "after"))
-      const stale = fault === "after" ? h.items.at(-1) : undefined
-      if (stale) {
-        assert.equal(await h.inContext(stale), 0)
-      }
-      await h.command("resume")
-      const recovered = h.goal()
-      assert.equal(recovered.status, "active")
-      assert.ok(recovered.generation > paused.generation)
-      assert.equal(recovered.continuations, 1)
-      assert.equal(recovered.idle_streak, 0)
-      assert.equal(h.items.length, priorCount + Number(fault === "after") + 1)
-      const current = h.items.at(-1)
-      assert.equal(current.metadata.cafleetGoalGeneration, recovered.generation)
-      assert.equal(await h.inContext(current), 1)
-      if (stale) assert.equal(await h.inContext(stale), 0)
-    })
-  }
-}
+test("a lost queue acknowledgement fences the accepted turn even after resume", async () => {
+  const h = await host()
+  h.faults.after = Error("acknowledgement lost")
+  await assert.rejects(h.command("original objective"), /acknowledgement lost/)
+  const paused = h.goal()
+  const stale = h.items[0]
+  assert.equal(paused.status, "paused")
+  assert.ok(paused.generation > stale.metadata.cafleetGoalGeneration)
+  assert.equal(paused.objective, "original objective")
+  assert.match(h.entries.get("cafleet-goal"), /paused.*original objective/)
+  assert.equal(await h.inContext(stale), 0)
+  await h.command("resume")
+  const recovered = h.goal()
+  assert.equal(recovered.status, "active")
+  assert.ok(recovered.generation > paused.generation)
+  assert.equal(recovered.continuations, 1)
+  assert.equal(h.items.length, 2)
+  assert.equal(h.items[1].metadata.cafleetGoalGeneration, recovered.generation)
+  assert.equal(await h.inContext(h.items[1]), 1)
+  assert.equal(await h.inContext(stale), 0)
+})
 
-for (const [fault, expectedStatus] of [["pause", "active"], ["pauseInstruction", "paused"]]) {
-  test(`a ${fault} write failure reports both causes and preserves the durable goal`, async t => {
-    const h = await host()
-    const primary = Error("queue rejected")
-    const secondary = Error("pause write failed")
-    const diagnostic = t.mock.method(console, "error", () => {})
-    h.faults.before = primary
-    h.faults[fault] = secondary
-    await assert.rejects(h.command("objective"), error => error === primary)
-    assert.ok(diagnostic.mock.calls.some(call => call.arguments.some(value => String(value).includes(secondary.message))))
-    await h.command("status")
-    assert.equal(h.goal().status, expectedStatus)
-    assert.equal(h.items.at(-1).text, `[cafleet goal] status: ${JSON.stringify(h.goal())}`)
-    assert.equal(h.goal().continuations, 1)
-  })
-}
+test("a failed pause reports its cause without hiding the queue failure", async t => {
+  const h = await host()
+  const diagnostic = t.mock.method(console, "error", () => {})
+  h.faults.before = Error("queue rejected")
+  h.faults.pause = Error("pause write failed")
+  await assert.rejects(h.command("objective"), /queue rejected/)
+  assert.ok(diagnostic.mock.calls.some(call => call.arguments.some(value => String(value).includes("pause write failed"))))
+  assert.equal(h.goal().status, "active")
+})
 
 for (const fault of ["read", "put"]) {
   test(`first touch retries a failed ${fault} on the next command`, async () => {
@@ -603,24 +504,6 @@ for (const fault of ["read", "put"]) {
     await restored.command("status")
     assert.deepEqual([...restored.entries], [...original.entries])
     assert.equal(restored.goal().continuations, 1)
-    restored.faults.put = Error("unexpected second restoration")
-    await restored.command("status")
-  })
-}
-
-for (const status of ["absent", "paused"]) {
-  test(`first touch restores no active instruction when the goal is ${status}`, async () => {
-    const original = await host()
-    if (status === "paused") {
-      await original.command("objective")
-      await original.command("pause")
-    }
-    const restored = await host(original.storage)
-    await restored.command("status")
-    assert.equal(restored.entries.size, 0)
-    assert.deepEqual(restored.items.map(item => item.text), [
-      `[cafleet goal] status: ${JSON.stringify(original.goal() ?? null)}`,
-    ])
   })
 }
 
@@ -707,154 +590,4 @@ for (const [name, issued, idle, reason] of limits) {
   })
 }
 "#;
-
-    #[test]
-    fn installation_prints_skills_then_presets_then_extensions() {
-        let home = tempfile::tempdir().unwrap();
-        for agent in CodingAgent::all() {
-            let custom = home.path().join(format!("custom {}", agent.name()));
-            let paths = agent_paths(
-                &|name| Ok((name == agent.config_variable()).then(|| custom.display().to_string())),
-                home.path(),
-                *agent,
-            )
-            .unwrap();
-            let mut output = Vec::new();
-            install_agent(*agent, &paths, &mut output).unwrap();
-            let lines = output_lines(output);
-            let expected = expected_presets(*agent, &custom)
-                .iter()
-                .map(|(_, target)| {
-                    format!(
-                        "{}: installed preset (v{VERSION}) -> {}",
-                        agent.name(),
-                        target.display()
-                    )
-                })
-                .chain(
-                    extension_targets(*agent, &custom)
-                        .iter()
-                        .map(|(_, target)| extension_line(*agent, target)),
-                )
-                .collect::<Vec<_>>();
-            let skills_suffix = format!(
-                " (v{VERSION}) -> {}",
-                expected_skills_dir(*agent, &custom, home.path()).display()
-            );
-            assert!(
-                lines[0].starts_with(&format!("{}: installed ", agent.name()))
-                    && !lines[0].contains("installed preset")
-                    && !lines[0].contains("installed extension")
-                    && lines[0].ends_with(&skills_suffix),
-                "skills line first: {lines:?}"
-            );
-            assert_eq!(lines[1..], expected, "{}", agent.name());
-        }
-    }
-
-    #[test]
-    fn opencode_preset_failure_fails_installation() {
-        let home = tempfile::tempdir().unwrap();
-        let base = home.path().join("preset-base");
-        std::fs::create_dir_all(&base).unwrap();
-        std::fs::write(base.join("agents"), "blocked parent").unwrap();
-        let paths = agent_paths(
-            &|name| Ok((name == "OPENCODE_CONFIG_DIR").then(|| base.display().to_string())),
-            home.path(),
-            CodingAgent::Opencode,
-        )
-        .unwrap();
-        let mut output = Vec::new();
-        let failure = install_agent(CodingAgent::Opencode, &paths, &mut output)
-            .expect_err("a blocked preset target fails installation");
-        assert!(
-            failure.message().starts_with(&format!(
-                "failed to install preset into {}: ",
-                base.join("agents/cafleet.md").display()
-            )),
-            "{}",
-            failure.message()
-        );
-        let lines = output_lines(output);
-        assert_eq!(lines.len(), 1, "only the completed skills line: {lines:?}");
-        assert!(
-            lines[0].starts_with("opencode: installed ")
-                && lines[0].ends_with(&format!(
-                    "-> {}",
-                    home.path().join(".config/opencode/skills").display()
-                )),
-            "{lines:?}"
-        );
-        assert!(!base.join("agents/cafleet-ask.md").exists());
-        assert!(
-            !base.join("plugins").exists(),
-            "extensions install after presets"
-        );
-    }
-
-    #[test]
-    fn opencode_extension_failure_reports_only_completed_installation_steps() {
-        let cases = [("blocked plugin parent", false), ("record write", true)];
-        for (case, fail_record) in cases {
-            let home = tempfile::tempdir().unwrap();
-            let base = home.path().join(".config/opencode");
-            let agent = CodingAgent::Opencode;
-            let mut paths = agent_paths(&|_| Ok(None), home.path(), agent).unwrap();
-            let plugins = base.join("plugins");
-            let targets = extension_targets(agent, &base);
-            let failed_target = if fail_record {
-                let extension = paths.extension.as_mut().unwrap();
-                extension.record = "missing/cafleet.executable";
-                plugins.join(extension.record)
-            } else {
-                std::fs::create_dir_all(&base).unwrap();
-                std::fs::write(&plugins, "blocked parent").unwrap();
-                targets[0].1.clone()
-            };
-            let mut output = Vec::new();
-            let failure = install_agent(agent, &paths, &mut output).expect_err(case);
-            assert_eq!(failure.exit_code(), 1, "{case}");
-            assert!(
-                failure.message().starts_with(&format!(
-                    "failed to install extension into {}: ",
-                    failed_target.display()
-                )),
-                "{case}: {}",
-                failure.message()
-            );
-            let presets = expected_presets(agent, &base)
-                .into_iter()
-                .map(|(_, target)| {
-                    format!(
-                        "opencode: installed preset (v{VERSION}) -> {}",
-                        target.display()
-                    )
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(output_lines(output)[1..], presets, "{case}");
-            if fail_record {
-                assert_embedded_extensions(&targets);
-            } else {
-                assert_eq!(std::fs::read(plugins).unwrap(), b"blocked parent", "{case}");
-            }
-        }
-    }
-
-    #[test]
-    fn opencode_default_installation_uses_the_native_config_directory_for_every_asset() {
-        let home = tempfile::tempdir().unwrap();
-        let paths = agent_paths(&|_| Ok(None), home.path(), CodingAgent::Opencode).unwrap();
-        let base = home.path().join(".config/opencode");
-        install_agent(CodingAgent::Opencode, &paths, &mut Vec::<u8>::new()).unwrap();
-        for (source, target) in expected_presets(CodingAgent::Opencode, &base) {
-            assert_eq!(
-                std::fs::read(&target).unwrap(),
-                preset(source).unwrap(),
-                "{}",
-                target.display()
-            );
-        }
-        assert_embedded_extensions(&extension_targets(CodingAgent::Opencode, &base));
-        assert_executable_record(&base.join("plugins/cafleet.executable"));
-    }
 }

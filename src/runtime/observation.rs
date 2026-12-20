@@ -7550,1116 +7550,285 @@ impl ObservationHealth {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use crate::coding_agent::ScreenObservation;
-    use crate::runtime::observation::*;
-    use serde_json::json;
-    pub(crate) const NOW: &str = "2026-10-26T15:35:00.000000+00:00";
-    pub(crate) fn tracker() -> EpisodeTracker {
-        EpisodeTracker::new(1).unwrap()
-    }
-
-    pub(crate) fn open(
-        tracker: &mut EpisodeTracker,
-        value: &ScreenObservation,
-        origin: Instant,
-    ) -> EpisodeUpdate {
-        let candidate = tracker.observe(value, origin, NOW).unwrap();
-        assert!(candidate.transitions.is_empty());
-        assert!(matches!(
-            candidate.eligibility,
-            InputEligibility::Hold(GateReason::Candidate)
-        ));
-        let update = tracker
-            .observe(value, origin + Duration::from_millis(100), NOW)
-            .unwrap();
-        assert_eq!(update.transitions.len(), 1);
-        assert_eq!(
-            update.transitions[0].kind,
-            RuntimeEventKind::InteractionOpened
-        );
-        update
-    }
-
-    /// Replays one backend's bundled fixtures through a tracker at 50 ms steps, numbering
-    /// every frame so each observation carries a fresh `screen_seq`.
-    pub(crate) struct Run {
-        tracker: EpisodeTracker,
-        origin: Instant,
-        sequence: u64,
-        observe: fn(&str) -> ScreenObservation,
-    }
-
-    impl Run {
-        pub(crate) fn new(observe: fn(&str) -> ScreenObservation) -> Self {
-            Self {
-                tracker: EpisodeTracker::new(1).unwrap(),
-                origin: Instant::now(),
-                sequence: 0,
-                observe,
-            }
-        }
-
-        pub(crate) fn next_frame(&mut self, id: &str) -> ScreenObservation {
-            self.sequence += 1;
-            let mut value = (self.observe)(id);
-            value.output_seq = self.sequence;
-            value.raw_evidence["screen_seq"] = json!(self.sequence);
-            value
-        }
-
-        pub(crate) fn observe(&mut self, value: &ScreenObservation, millis: u64) -> EpisodeUpdate {
-            self.tracker
-                .observe(value, self.origin + Duration::from_millis(millis), NOW)
-                .unwrap()
-        }
-
-        fn steps(&mut self, id: &str, from: u64, until: u64) -> Vec<EpisodeUpdate> {
-            (from..=until)
-                .step_by(50)
-                .map(|millis| {
-                    let value = self.next_frame(id);
-                    self.observe(&value, millis)
-                })
-                .collect()
-        }
-
-        pub(crate) fn episode(&mut self, id: &str, from: u64, until: u64) -> Vec<TransitionDraft> {
-            self.steps(id, from, until)
-                .into_iter()
-                .flat_map(|update| update.transitions)
-                .filter(|transition| {
-                    matches!(
-                        transition.kind,
-                        RuntimeEventKind::InteractionOpened | RuntimeEventKind::InteractionClosed
-                    )
-                })
-                .collect()
-        }
-    }
-
-    /// The synthetic run settings, clock and screens the controller tests drive a writer with.
-    /// The number of interactions the writer fixture's run has opened.
-    pub(crate) fn opened(fixture: &crate::runtime::writer::test_support::WriterFixture) -> i64 {
-        fixture
-            .fixture
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM member_runtime_events WHERE run_id=?1 AND kind='interaction_opened'",
-                [fixture.fixture.run.run_id],
-                |row| row.get(0),
-            )
-            .unwrap()
-    }
-
     pub(crate) mod controller {
-        use crate::broker::runtime as storage;
-        use crate::runtime::ProcessIdentity;
-        use crate::runtime::writer::test_support::WriterFixture;
-        pub(crate) use crate::time::test_support::TestClock;
+        use crate::time::test_support::TestClock;
         use std::time::Instant;
-        pub(crate) const VERSION: &str = "0.0.1-synthetic";
-        pub(crate) const NOW: &str = "2026-10-26T16:40:00.000000+00:00";
-        use crate::coding_agent::test_support::{BehaviorOverride, PermissionScenario};
 
-        pub(in crate::runtime) fn behavior() -> BehaviorOverride {
-            BehaviorOverride::permission(PermissionScenario::RequestOnly)
-        }
-        pub(crate) fn configure(fixture: &mut WriterFixture) {
-            fixture.fixture.conn.execute("UPDATE member_runs SET native_version=?1,coverage='tested',runner_pid=owner_pid,runner_start_identity=owner_start_identity WHERE run_id=?2",rusqlite::params![VERSION,fixture.fixture.run.run_id]).unwrap();
-            fixture.fixture.run =
-                storage::get_run(&fixture.fixture.conn, fixture.fixture.run.run_id).unwrap();
-        }
-        /// A virtual clock whose wall time starts at the fixture stamp [`NOW`].
         pub(crate) fn fixture_clock() -> TestClock {
-            TestClock::starting_at(Instant::now())
-                .with_wall_origin(NOW.parse().expect("the fixture stamp is canonical"))
+            let origin = "2026-10-26T16:40:00.000000+00:00".parse().unwrap();
+            TestClock::starting_at(Instant::now()).with_wall_origin(origin)
         }
-        pub(crate) fn running(fixture: &mut WriterFixture, child: &ProcessIdentity) {
-            fixture.fixture.conn.execute("UPDATE member_runs SET status='running',child_pid=?1,child_start_identity=?2,started_at=?3 WHERE run_id=?4",rusqlite::params![child.pid,child.start_identity,NOW,fixture.fixture.run.run_id]).unwrap();
-            fixture.fixture.run =
-                storage::get_run(&fixture.fixture.conn, fixture.fixture.run.run_id).unwrap();
-        }
-        pub(crate) fn form(operation: &str) -> Vec<u8> {
-            format!("\x1b[2J\x1b[19;1HSynthetic permission request\r\nOperation: {operation}\r\n> Allow once\r\n  Deny once\r\nRequest form: synthetic-only\r\nSelection: ").into_bytes()
-        }
-        // Rewrites only the non-fingerprint detail row of `detailed_form` and returns the cursor to the end of `Selection: `.
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::controller::fixture_clock;
+    use super::*;
     use crate::coding_agent::CodingAgent;
-    use crate::coding_agent::detector::test_support::*;
-    use crate::coding_agent::test_support::{BehaviorOverride, PermissionScenario};
-    use crate::coding_agent::test_support::{
-        SYNTHETIC_VERSION as VERSION, gated_fixture_form, gated_reason_dialog,
+    use crate::coding_agent::detector::test_support::{
+        lines, replay_as_captured, screen_of, terminal,
     };
-    use crate::runtime::observation::test_support::*;
-    use crate::runtime::observation::*;
+    use crate::coding_agent::test_support::{
+        PermissionScenario, SYNTHETIC_VERSION, gated_fixture_form, gated_reason_dialog,
+    };
+    use crate::runtime::service::test_support::observation_services::kinds;
+    use crate::runtime::service::test_support::scenario::Runner;
+    use crate::runtime::test_support::Fixture;
+    use crate::runtime::writer::test_support::{Hooks, Release, WriterFixture, start, yield_until};
+    use crate::time::{Clock, test_support::TestClock};
+    use GateReason::{Candidate, Gap, Interaction, Unknown};
+    use InputEligibility::{ComposerEmpty, Hold};
+    use InteractionClass::{PermissionRequest, Question};
+    use InteractionCloseReason::{NotVisible, Superseded};
+    use RuntimeEventKind::{InteractionClosed, InteractionOpened};
     use serde_json::json;
-    mod continuation_episodes {
-        use crate::runtime::observation::tests::*;
+    use std::sync::Arc;
 
-        fn gated(bytes: &[u8], sequence: u64) -> ScreenObservation {
-            let mut state = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
-            state.feed(bytes).unwrap();
-            let mut value = Detector::new(CodingAgent::Codex, Some(VERSION))
-                .with_test_behavior(BehaviorOverride::permission(PermissionScenario::Gated))
-                .observe(&state.snapshot())
-                .unwrap();
-            value.output_seq = sequence;
-            value.raw_evidence["screen_seq"] = json!(sequence);
-            value
-        }
+    const IDLE: &str = "codex-0.177.3-composer-259-tmux-member-clear-120";
+    const TIP: &str = "claude-2.1.337-bash-command-pattern-tmux-130";
 
-        fn request(sequence: u64) -> ScreenObservation {
-            gated(
-                &gated_fixture_form("write disposable.txt", "deny"),
-                sequence,
-            )
-        }
-
-        fn dialog(sequence: u64) -> ScreenObservation {
-            let value = gated(&gated_reason_dialog(None), sequence);
-            assert_eq!(value.kind, ObservationKind::PermissionContinuation);
-            value
-        }
-
-        #[test]
-        fn continuation_keeps_the_active_episode_open_and_visible_without_events() {
-            let origin = Instant::now();
-            let mut tracker = tracker();
-            open(&mut tracker, &request(1), origin);
-            let episode = tracker.active_episode();
-            assert!(episode.is_some());
-            for (index, millis) in [200u64, 400, 2300, 4500].into_iter().enumerate() {
-                let update = tracker
-                    .observe(
-                        &dialog(2 + index as u64),
-                        origin + Duration::from_millis(millis),
-                        NOW,
-                    )
-                    .unwrap();
-                assert!(
-                    update.transitions.is_empty(),
-                    "a continuation emits no event at {millis} ms: {:?}",
-                    update.transitions
-                );
-                assert_eq!(update.visibility, Visibility::Visible, "{millis} ms");
-                assert_eq!(
-                    update.eligibility,
-                    InputEligibility::Hold(GateReason::Interaction),
-                    "{millis} ms"
-                );
-                assert_eq!(tracker.active_episode(), episode);
-            }
-            let returned = tracker
-                .observe(&request(9), origin + Duration::from_secs(5), NOW)
-                .unwrap();
-            assert!(returned.transitions.is_empty());
-            assert_eq!(returned.visibility, Visibility::Visible);
-            assert_eq!(tracker.active_episode(), episode);
-        }
-
-        #[test]
-        fn continuation_without_an_active_episode_is_an_unknown_screen() {
-            let origin = Instant::now();
-            let mut continuation = tracker();
-            let mut unknown = tracker();
-            let blank = gated(b"\x1b[0m\x1b[2J", 1);
-            for millis in [0u64, 150, 400, 2500] {
-                let at = origin + Duration::from_millis(millis);
-                let left = continuation.observe(&dialog(1 + millis), at, NOW).unwrap();
-                let mut blank = blank.clone();
-                blank.output_seq = 1 + millis;
-                blank.raw_evidence["screen_seq"] = json!(1 + millis);
-                let right = unknown.observe(&blank, at, NOW).unwrap();
-                assert!(left.transitions.is_empty(), "{millis} ms");
-                assert_eq!(left.visibility, right.visibility, "{millis} ms");
-                assert_eq!(left.eligibility, right.eligibility, "{millis} ms");
-                assert_eq!(continuation.active_episode(), None);
-            }
-        }
-    }
-    #[test]
-    fn runtime_detector_parser_bridge_visits_a_transient_candidate_before_a_later_clear() {
-        struct ParserAlgorithmBridge {
-            detector: Detector,
-            tracker: EpisodeTracker,
-            now: Instant,
-            visits: Vec<bool>,
-            candidate_holds: usize,
-            transitions: usize,
-        }
-        impl ScreenObserver for ParserAlgorithmBridge {
-            fn input_health(&self) -> ObservationHealth {
-                unreachable!("the parser bridge is never asked to quiesce input")
-            }
-            fn parser_failure(&mut self) -> std::result::Result<(), crate::error::CafleetError> {
-                Ok(())
-            }
-            fn observe(
-                &mut self,
-                screen: &ScreenSnapshot,
-            ) -> std::result::Result<(), crate::error::CafleetError> {
-                let value = self.detector.observe(screen)?;
-                self.visits.push(matches!(
-                    value.kind,
-                    ObservationKind::Interaction(InteractionClass::PermissionRequest)
-                ));
-                let update = self.tracker.observe(&value, self.now, NOW)?;
-                self.candidate_holds += usize::from(matches!(
-                    update.eligibility,
-                    InputEligibility::Hold(GateReason::Candidate)
-                ));
-                self.transitions += update.transitions.len();
-                Ok(())
-            }
-        }
-        let mut bridge = ParserAlgorithmBridge {
-            detector: Detector::new(CodingAgent::Codex, Some(VERSION)).with_test_behavior(
-                BehaviorOverride::permission(PermissionScenario::RequestOnly),
-            ),
-            tracker: tracker(),
-            now: Instant::now(),
-            visits: Vec::new(),
-            candidate_holds: 0,
-            transitions: 0,
-        };
-        let mut state = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
-        let bytes = format!(
-            "\x1b[2J\x1b[H{}\x1b[2J\x1b[Hordinary working output",
-            lines("write disposable.txt").join("\r\n")
-        );
-        state.feed_observed(bytes.as_bytes(), &mut bridge).unwrap();
-        let candidate = bridge
-            .visits
-            .iter()
-            .position(|&value| value)
-            .expect("transient complete form reaches the algorithms");
-        assert!(bridge.visits[candidate + 1..].iter().any(|&value| !value));
-        assert!(bridge.candidate_holds > 0);
-        assert_eq!(bridge.transitions, 0);
-    }
-    fn sequenced(mut value: ScreenObservation, sequence: u64) -> ScreenObservation {
-        value.output_seq = sequence;
-        value.raw_evidence["screen_seq"] = json!(sequence);
-        value
+    fn ms(millis: u64) -> Duration {
+        Duration::from_millis(millis)
     }
 
-    fn unknown(sequence: u64) -> ScreenObservation {
-        sequenced(
-            Detector::new(CodingAgent::Codex, Some(VERSION))
-                .observe(&terminal(&[], 80, false).snapshot())
-                .unwrap(),
-            sequence,
-        )
-    }
-
-    fn permission_observation(
-        scenario: PermissionScenario,
-        rows: &[String],
-        cols: u16,
-    ) -> ScreenObservation {
-        Detector::new(CodingAgent::Codex, Some(VERSION))
+    fn detector(scenario: PermissionScenario) -> Detector {
+        Detector::new(CodingAgent::Codex, Some(SYNTHETIC_VERSION))
             .with_test_behavior(BehaviorOverride::permission(scenario))
-            .observe(&terminal(rows, cols, false).snapshot())
+    }
+
+    fn form(scenario: PermissionScenario, rows: &[String]) -> ScreenObservation {
+        detector(scenario)
+            .observe(&terminal(rows, 80, false).snapshot())
             .unwrap()
     }
 
-    fn secret_observation(secret: &str, cols: u16, sequence: u64) -> ScreenObservation {
-        let mut rows = lines(secret);
-        rows[2] = format!("> Allow {secret}");
-        rows[3] = format!("  Deny {secret}");
-        let value = sequenced(
-            permission_observation(PermissionScenario::VariableChoices, &rows, cols),
-            sequence,
-        );
-        for field in ["operation", "choices", "excerpt"] {
-            assert!(
-                value.raw_evidence[field].to_string().contains(secret),
-                "canary missing from raw {field}"
-            );
-        }
-        value
+    fn captured(id: &str) -> ScreenObservation {
+        Detector::new(CodingAgent::Claude, Some("2.1.322"))
+            .observe(&replay_as_captured(id, |_| {}, None))
+            .unwrap()
     }
 
-    /// A screen an episode timeline shows the tracker; a `None` sequence keeps the fixture's own.
-    #[derive(Clone, Copy)]
-    enum Screen {
-        Permission(&'static str, Option<u64>),
-        ComposerEmpty(Option<u64>),
-        Unknown(u64),
+    struct Episodes {
+        tracker: EpisodeTracker,
+        clock: TestClock,
     }
 
-    impl Screen {
-        fn observation(self) -> ScreenObservation {
-            let (value, sequence) = match self {
-                Screen::Permission(operation, sequence) => (permission(operation), sequence),
-                Screen::ComposerEmpty(sequence) => {
-                    (state_observation("composer_empty", true), sequence)
-                }
-                Screen::Unknown(sequence) => return unknown(sequence),
-            };
-            match sequence {
-                Some(sequence) => sequenced(value, sequence),
-                None => value,
+    impl Episodes {
+        fn new() -> Self {
+            Self {
+                tracker: EpisodeTracker::new(1).unwrap(),
+                clock: fixture_clock(),
             }
         }
-    }
 
-    /// One tracker call; times are milliseconds after the timeline's origin.
-    #[derive(Clone, Copy)]
-    enum Op {
-        Observe(Screen, u64),
-        /// Opens the screen's episode: its candidate at the origin, its opening at 100 ms.
-        Open(Screen),
-        Reset,
-        Finish,
-    }
-
-    /// What one call's update must show.
-    #[derive(Clone, Copy, Debug)]
-    enum Check {
-        Transitions(usize),
-        Hold(GateReason),
-        ComposerEmpty,
-        Deadline(u64),
-        /// The first transition opens this episode.
-        Opened(i64),
-        /// The first transition closes the episode for this reason.
-        Closed(InteractionCloseReason),
-        /// The call itself is refused.
-        Refused,
-    }
-
-    struct Step {
-        op: Op,
-        checks: &'static [Check],
-    }
-
-    const fn step(op: Op, checks: &'static [Check]) -> Step {
-        Step { op, checks }
-    }
-
-    struct Timeline {
-        name: &'static str,
-        steps: &'static [Step],
-    }
-
-    use Check::Transitions;
-    use Op::Observe;
-    use Screen::ComposerEmpty;
-    use Screen::Permission;
-
-    const DISPOSABLE: &str = "write disposable.txt";
-    const FIRST: &str = "write first.txt";
-    const OTHER: &str = "write other.txt";
-    const THIRD: &str = "write third.txt";
-
-    const EPISODE_TIMELINES: &[Timeline] = &[
-        Timeline {
-            name: "the first candidate gates before the 100 ms opening boundary",
-            steps: &[
-                step(
-                    Observe(Permission(DISPOSABLE, None), 0),
-                    &[
-                        Transitions(0),
-                        Check::Hold(GateReason::Candidate),
-                        Check::Deadline(100),
-                    ],
-                ),
-                step(Observe(Permission(DISPOSABLE, None), 99), &[Transitions(0)]),
-                step(
-                    Observe(Permission(DISPOSABLE, None), 100),
-                    &[
-                        Transitions(1),
-                        Check::Opened(1),
-                        Check::Hold(GateReason::Interaction),
-                    ],
-                ),
-            ],
-        },
-        Timeline {
-            name: "an incompatible initial candidate restarts stability",
-            steps: &[
-                step(Observe(Permission(FIRST, Some(1)), 0), &[]),
-                step(Observe(Permission(OTHER, Some(2)), 99), &[Transitions(0)]),
-                step(Observe(Permission(OTHER, Some(2)), 100), &[Transitions(0)]),
-                step(
-                    Observe(Permission(OTHER, Some(2)), 199),
-                    &[Transitions(1), Check::Opened(1)],
-                ),
-            ],
-        },
-        Timeline {
-            name: "a return to the original cancels the replacement and a third form restarts it",
-            steps: &[
-                step(Op::Open(Permission(FIRST, Some(1))), &[]),
-                step(Observe(Permission(OTHER, Some(2)), 200), &[]),
-                step(Observe(Permission(FIRST, Some(3)), 250), &[Transitions(0)]),
-                step(Observe(Permission(OTHER, Some(4)), 300), &[Transitions(0)]),
-                step(Observe(Permission(THIRD, Some(5)), 350), &[Transitions(0)]),
-                step(Observe(Permission(THIRD, Some(5)), 400), &[Transitions(0)]),
-                step(Observe(Permission(THIRD, Some(5)), 450), &[Transitions(2)]),
-            ],
-        },
-        Timeline {
-            name: "a verified composer stays held until the 250 ms episode closure",
-            steps: &[
-                step(Op::Open(Permission(DISPOSABLE, Some(1))), &[]),
-                step(
-                    Observe(ComposerEmpty(Some(2)), 200),
-                    &[
-                        Transitions(0),
-                        Check::Hold(GateReason::Interaction),
-                        Check::Deadline(450),
-                    ],
-                ),
-                step(
-                    Observe(ComposerEmpty(Some(2)), 449),
-                    &[Transitions(0), Check::Hold(GateReason::Interaction)],
-                ),
-                step(
-                    Observe(ComposerEmpty(Some(2)), 450),
-                    &[
-                        Transitions(1),
-                        Check::Closed(InteractionCloseReason::NotVisible),
-                        Check::ComposerEmpty,
-                    ],
-                ),
-            ],
-        },
-        Timeline {
-            name: "uncertainty interrupts the verified boundary",
-            steps: &[
-                step(Op::Open(Permission(DISPOSABLE, Some(1))), &[]),
-                step(Observe(ComposerEmpty(Some(2)), 200), &[]),
-                step(Observe(Screen::Unknown(3), 449), &[]),
-                step(Observe(ComposerEmpty(Some(4)), 450), &[Transitions(0)]),
-                step(Observe(ComposerEmpty(Some(4)), 699), &[Transitions(0)]),
-                step(Observe(ComposerEmpty(Some(4)), 700), &[Transitions(1)]),
-            ],
-        },
-        Timeline {
-            name: "identical requests are distinct only after a verified boundary",
-            steps: &[
-                step(Op::Open(Permission(DISPOSABLE, Some(1))), &[]),
-                step(
-                    Observe(Permission(DISPOSABLE, Some(2)), 200),
-                    &[Transitions(0)],
-                ),
-                step(Observe(ComposerEmpty(Some(3)), 300), &[]),
-                step(Observe(ComposerEmpty(Some(3)), 550), &[]),
-                step(
-                    Observe(Permission(DISPOSABLE, Some(4)), 600),
-                    &[Transitions(0)],
-                ),
-                step(
-                    Observe(Permission(DISPOSABLE, Some(4)), 700),
-                    &[Transitions(1), Check::Opened(2)],
-                ),
-            ],
-        },
-        Timeline {
-            name: "a gap reset restarts an uncommitted candidate",
-            steps: &[
-                step(Observe(Permission(DISPOSABLE, None), 0), &[]),
-                step(Op::Reset, &[]),
-                step(
-                    Observe(Permission(DISPOSABLE, None), 5000),
-                    &[Transitions(0)],
-                ),
-                step(
-                    Observe(Permission(DISPOSABLE, None), 5100),
-                    &[Transitions(1)],
-                ),
-            ],
-        },
-        Timeline {
-            name: "a gap reset restarts closure debounce and keeps the active episode held",
-            steps: &[
-                step(Op::Open(Permission(DISPOSABLE, Some(1))), &[]),
-                step(Observe(ComposerEmpty(Some(2)), 200), &[]),
-                step(Op::Reset, &[]),
-                step(
-                    Observe(ComposerEmpty(Some(2)), 5000),
-                    &[Transitions(0), Check::Hold(GateReason::Interaction)],
-                ),
-                step(
-                    Observe(ComposerEmpty(Some(2)), 5249),
-                    &[Transitions(0), Check::Hold(GateReason::Interaction)],
-                ),
-                step(
-                    Observe(ComposerEmpty(Some(2)), 5250),
-                    &[Transitions(1), Check::ComposerEmpty],
-                ),
-            ],
-        },
-        Timeline {
-            name: "finish closes the active episode once with process exit",
-            steps: &[
-                step(Op::Open(Permission(DISPOSABLE, None)), &[]),
-                step(
-                    Op::Finish,
-                    &[
-                        Transitions(1),
-                        Check::Closed(InteractionCloseReason::ProcessExited),
-                    ],
-                ),
-                step(Op::Finish, &[Transitions(0)]),
-            ],
-        },
-        Timeline {
-            name: "an empty composer gates input without allocating rows",
-            steps: &[step(
-                Observe(ComposerEmpty(None), 0),
-                &[Transitions(0), Check::ComposerEmpty],
-            )],
-        },
-        Timeline {
-            name: "an unknown screen holds input without allocating rows",
-            steps: &[step(
-                Observe(Screen::Unknown(1), 0),
-                &[Check::Hold(GateReason::Unknown)],
-            )],
-        },
-        Timeline {
-            name: "a regressing output sequence is refused",
-            steps: &[
-                step(Observe(Permission(DISPOSABLE, Some(2)), 0), &[]),
-                step(
-                    Observe(Permission(DISPOSABLE, Some(1)), 100),
-                    &[Check::Refused],
-                ),
-            ],
-        },
-    ];
-
-    #[test]
-    fn runtime_episode_timelines_open_hold_and_close_on_their_boundaries() {
-        assert!(
-            EpisodeTracker::new(0).is_err(),
-            "a tracker numbering episodes from zero is refused"
-        );
-        for timeline in EPISODE_TIMELINES {
-            let name = timeline.name;
-            let origin = Instant::now();
-            let mut tracker = tracker();
-            for (index, step) in timeline.steps.iter().enumerate() {
-                let result = match step.op {
-                    Observe(screen, millis) => tracker.observe(
-                        &screen.observation(),
-                        origin + Duration::from_millis(millis),
-                        NOW,
-                    ),
-                    Op::Open(screen) => Ok(open(&mut tracker, &screen.observation(), origin)),
-                    Op::Reset => {
-                        tracker
-                            .reset_observation()
-                            .unwrap_or_else(|cause| panic!("{name}: step {index}: {cause}"));
-                        assert!(step.checks.is_empty(), "{name}: a reset yields no update");
-                        continue;
-                    }
-                    Op::Finish => tracker.finish(NOW),
-                };
-                if step
-                    .checks
-                    .iter()
-                    .any(|check| matches!(check, Check::Refused))
-                {
-                    assert!(result.is_err(), "{name}: step {index} is refused");
-                    continue;
-                }
-                let update = result.unwrap_or_else(|cause| panic!("{name}: step {index}: {cause}"));
-                for check in step.checks {
-                    let context = format!("{name}: step {index}: {check:?}");
-                    match *check {
-                        Transitions(count) => {
-                            assert_eq!(update.transitions.len(), count, "{context}")
-                        }
-                        Check::Hold(reason) => assert!(
-                            matches!(update.eligibility, InputEligibility::Hold(actual) if actual == reason),
-                            "{context}: {:?}",
-                            update.eligibility
-                        ),
-                        Check::ComposerEmpty => assert!(
-                            matches!(update.eligibility, InputEligibility::ComposerEmpty),
-                            "{context}: {:?}",
-                            update.eligibility
-                        ),
-                        Check::Deadline(millis) => assert_eq!(
-                            update.next_deadline,
-                            Some(origin + Duration::from_millis(millis)),
-                            "{context}"
-                        ),
-                        Check::Opened(episode) => {
-                            assert_eq!(
-                                update.transitions[0].kind,
-                                RuntimeEventKind::InteractionOpened,
-                                "{context}"
-                            );
-                            assert_eq!(
-                                update.transitions[0].episode_seq,
-                                Some(episode),
-                                "{context}"
-                            );
-                        }
-                        Check::Closed(reason) => {
-                            assert_eq!(
-                                update.transitions[0].kind,
-                                RuntimeEventKind::InteractionClosed,
-                                "{context}"
-                            );
-                            assert_eq!(
-                                update.transitions[0].close_reason,
-                                Some(reason),
-                                "{context}"
-                            );
-                        }
-                        Check::Refused => unreachable!("{context}: handled before the update"),
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn runtime_episode_class_and_stable_choice_changes_supersede_after_stability() {
-        for change in ["operation", "class", "choice"] {
-            let origin = Instant::now();
-            let mut tracker = tracker();
-            open(
-                &mut tracker,
-                &sequenced(permission("write disposable.txt"), 1),
-                origin,
-            );
-            let mut rows = lines("write disposable.txt");
-            let next = match change {
-                "operation" => sequenced(permission("write other.txt"), 2),
-                "class" => sequenced(
-                    permission_observation(
-                        PermissionScenario::QuestionWithPermissionLayout,
-                        &rows,
-                        80,
-                    ),
-                    2,
-                ),
-                _ => {
-                    rows[2] = "> Allow this request".into();
-                    sequenced(
-                        permission_observation(PermissionScenario::VariableChoices, &rows, 80),
-                        2,
-                    )
-                }
-            };
-            let pending = tracker
-                .observe(&next, origin + Duration::from_millis(200), NOW)
-                .unwrap();
-            assert!(pending.transitions.is_empty(), "{change}");
-            if change == "operation" {
-                assert!(matches!(pending.eligibility, InputEligibility::Hold(_)));
-                assert!(
-                    tracker
-                        .observe(&next, origin + Duration::from_millis(299), NOW)
-                        .unwrap()
-                        .transitions
-                        .is_empty()
-                );
-            }
-            let stable = tracker
-                .observe(&next, origin + Duration::from_millis(300), NOW)
-                .unwrap();
-            assert_eq!(stable.transitions.len(), 2, "{change}");
-            assert_eq!(
-                stable.transitions[0].kind,
-                RuntimeEventKind::InteractionClosed
-            );
-            assert_eq!(
-                stable.transitions[0].close_reason,
-                Some(InteractionCloseReason::Superseded)
-            );
-            assert_eq!(stable.transitions[0].episode_seq, Some(1));
-            assert_eq!(
-                stable.transitions[1].kind,
-                RuntimeEventKind::InteractionOpened
-            );
-            assert_eq!(stable.transitions[1].episode_seq, Some(2));
-            assert_eq!(
-                stable.transitions[1].classification,
-                Some(if change == "class" {
-                    InteractionClass::Question
-                } else {
-                    InteractionClass::PermissionRequest
-                })
-            );
-        }
-    }
-
-    #[test]
-    fn runtime_episode_equivalent_redraw_schedules_no_refresh_and_no_opening() {
-        let origin = Instant::now();
-        let mut tracker = tracker();
-        open(
-            &mut tracker,
-            &sequenced(permission("write disposable.txt"), 1),
-            origin,
-        );
-        let redraw = sequenced(
-            permission_observation(
-                PermissionScenario::RequestOnly,
-                &lines("write disposable.txt"),
-                100,
-            ),
-            2,
-        );
-        for (sequence, millis) in [(2, 200), (3, 300)] {
-            let update = tracker
-                .observe(
-                    &sequenced(redraw.clone(), sequence),
-                    origin + Duration::from_millis(millis),
-                    NOW,
-                )
-                .unwrap();
-            assert!(update.transitions.is_empty());
-            assert!(matches!(update.visibility, Visibility::Visible));
-        }
-    }
-
-    #[test]
-    fn runtime_episode_metadata_removes_each_screen_field_and_leaves_no_redraw_refresh() {
-        let secret = "synthetic-secret-194";
-        let origin = Instant::now();
-        let mut tracker = tracker();
-        let value = secret_observation(secret, 80, 1);
-        let opened = open(&mut tracker, &value, origin);
-        for field in ["operation", "choices", "excerpt"] {
-            assert!(opened.transitions[0].evidence_json[field].is_null());
-        }
-        assert!(
-            !opened.transitions[0]
-                .evidence_json
-                .to_string()
-                .contains(secret)
-        );
-        let event = materialize(&opened.transitions[0], 1).unwrap();
-        assert!(!serde_json::to_string(&event).unwrap().contains(secret));
-        for (sequence, detail) in [(2, "first"), (3, secret)] {
-            let mut redraw = secret_observation(secret, 100, sequence);
-            redraw.raw_evidence["excerpt"] = json!(format!("Detail: {detail}"));
-            let update = tracker
-                .observe(
-                    &redraw,
-                    origin + Duration::from_millis(100 + sequence * 100),
-                    NOW,
-                )
-                .unwrap();
-            assert!(update.transitions.is_empty());
-        }
-    }
-
-    #[test]
-    fn runtime_episode_metadata_digest_contains_no_hash_of_hidden_semantics() {
-        let origin = Instant::now();
-        let first = sequenced(permission("write first-secret.txt"), 1);
-        let second = sequenced(permission("write other-secret.txt"), 1);
-        assert!(first.fingerprint != second.fingerprint);
-        let a = open(&mut tracker(), &first, origin);
-        let b = open(&mut tracker(), &second, origin);
-        assert_eq!(
-            a.transitions[0].evidence_json,
-            b.transitions[0].evidence_json
-        );
-        assert_eq!(
-            a.transitions[0].evidence_json["evidence_digest"],
-            b.transitions[0].evidence_json["evidence_digest"]
-        );
-    }
-
-    #[test]
-    fn runtime_episode_materialize_numbers_the_draft_and_refuses_a_non_positive_sequence() {
-        let origin = Instant::now();
-        let mut tracker = tracker();
-        let update = open(&mut tracker, &permission("write disposable.txt"), origin);
-        let draft = &update.transitions[0];
-        for sequence in [1, 2, 513] {
-            let event = materialize(draft, sequence).unwrap();
-            assert_eq!(event.event_seq, sequence);
-            assert_eq!(event.observed_at, draft.observed_at);
-            assert_eq!(event.evidence_json, draft.evidence_json);
-        }
-        for sequence in [0, -1] {
-            assert!(materialize(draft, sequence).is_err());
-        }
-    }
-
-    use std::io::Write;
-    use std::time::Duration;
-    use std::time::Instant;
-
-    use crate::broker::runtime as storage;
-    use crate::runtime::service::test_support::*;
-
-    /// Shows the synthetic `form` and waits for the quiet timer to open its interaction.
-    fn quiet(fixture: &mut crate::runtime::service::test_support::ServiceFixture, form: &str) {
-        use crate::runtime::service::test_support::observation_services::count;
-        fixture
-            .master
-            .write_all(format!("{form}\r").as_bytes())
-            .unwrap();
-        fixture.read_until(&format!("Operation: write {form}.txt"));
-        crate::runtime::writer::test_support::wait_until_within(Duration::from_secs(30), || {
-            count(fixture, "interaction_opened") == 1
-        });
-    }
-
-    #[test]
-    fn input_eligibility_renders_composer_empty_or_hold_with_its_reason() {
-        for (eligibility, expected) in [
-            (InputEligibility::ComposerEmpty, "composer_empty"),
-            (
-                InputEligibility::Hold(GateReason::Candidate),
-                "hold:candidate",
-            ),
-            (
-                InputEligibility::Hold(GateReason::Interaction),
-                "hold:interaction",
-            ),
-            (InputEligibility::Hold(GateReason::Unknown), "hold:unknown"),
-            (
-                InputEligibility::Hold(GateReason::ObserverUnavailable),
-                "hold:observer_unavailable",
-            ),
-            (InputEligibility::Hold(GateReason::Gap), "hold:gap"),
-            (
-                InputEligibility::Hold(GateReason::Geometry),
-                "hold:geometry",
-            ),
-        ] {
-            assert_eq!(eligibility.rendering(), expected, "{eligibility:?}");
-        }
-    }
-
-    fn healthy_with(geometry: Option<PaneGeometry>) -> ObservationHealth {
-        ObservationHealth {
-            visibility: Visibility::NotVisible,
-            eligibility: InputEligibility::ComposerEmpty,
-            pending_count: 0,
-            gap_count: 0,
-            degraded: false,
-            diagnostic: None,
-            writer_diagnostic: None,
-            gap_open_since: None,
-            geometry,
-        }
-    }
-
-    fn pane(rows: u16, columns: u16, below_minimum: bool) -> PaneGeometry {
-        PaneGeometry {
-            rows,
-            columns,
-            min_rows: 9,
-            min_columns: 80,
-            below_minimum,
-        }
-    }
-
-    #[test]
-    fn health_geometry_reports_below_minimum_consistent_with_its_sizes() {
-        for (name, geometry, valid) in [
-            (
-                "composer geometry unavailable or child not started",
-                None,
-                true,
-            ),
-            ("at the minimum", Some(pane(9, 80, false)), true),
-            ("above the minimum", Some(pane(24, 120, false)), true),
-            ("rows below the minimum", Some(pane(8, 80, true)), true),
-            ("columns below the minimum", Some(pane(9, 79, true)), true),
-            (
-                "rows below the minimum reported clear",
-                Some(pane(8, 80, false)),
-                false,
-            ),
-            (
-                "columns below the minimum reported clear",
-                Some(pane(30, 40, false)),
-                false,
-            ),
-            (
-                "at the minimum reported below",
-                Some(pane(9, 80, true)),
-                false,
-            ),
-        ] {
-            assert_eq!(healthy_with(geometry).validate().is_ok(), valid, "{name}");
-        }
-    }
-
-    #[test]
-    fn health_geometry_follows_the_gap_start_with_its_ordered_keys() {
-        let value = serde_json::to_value(healthy_with(Some(pane(24, 120, false)))).unwrap();
-        let keys = value.as_object().unwrap().keys().collect::<Vec<_>>();
-        assert_eq!(keys[keys.len() - 2..], ["gap_open_since", "geometry"]);
-        assert_eq!(
-            value["geometry"],
-            serde_json::json!({"rows":24,"columns":120,"min_rows":9,"min_columns":80,"below_minimum":false})
-        );
-        assert_eq!(
-            value["geometry"]
-                .as_object()
+        fn at(&mut self, millis: u64, screen: &ScreenObservation) -> EpisodeUpdate {
+            self.clock.set_elapsed(ms(millis));
+            let mut frame = screen.clone();
+            frame.output_seq = millis + 1;
+            frame.raw_evidence["screen_seq"] = json!(frame.output_seq);
+            self.tracker
+                .observe(&frame, self.clock.now(), &self.clock.wall_stamp())
                 .unwrap()
-                .keys()
-                .collect::<Vec<_>>(),
-            [
-                "rows",
-                "columns",
-                "min_rows",
-                "min_columns",
-                "below_minimum"
-            ]
-        );
-        assert_eq!(
-            serde_json::to_value(healthy_with(None)).unwrap()["geometry"],
-            serde_json::Value::Null
-        );
-    }
+        }
 
-    #[test]
-    fn health_keeps_valid_zero_offset_timestamp_bytes_and_distinguishes_rejections() {
-        let cases = [
-            ("2026-01-01T00:00:00Z", None),
-            ("9999-12-31t23:59:59z", None),
-            ("2026-01-01 00:00:00.123456789012+00:00", None),
-            ("2016-12-31T23:59:60.125-00:00", None),
-            ("2026-01-01T00:00:00−00:00", None),
-            (
-                "2026-01-01T00:00:00−05:30",
-                Some("observation requires UTC time"),
-            ),
-            (
-                "2026-01-01T00:00Z",
-                Some("observation requires RFC3339 UTC time"),
-            ),
-        ];
-        for (stamp, expected_error) in cases {
-            let health = ObservationHealth {
-                eligibility: InputEligibility::Hold(GateReason::Gap),
-                degraded: true,
-                diagnostic: Some("sink_unavailable".into()),
-                gap_open_since: Some(stamp.into()),
-                ..healthy_with(None)
-            };
-            let wire = serde_json::to_vec(&health).unwrap();
-            let decoded: ObservationHealth = serde_json::from_slice(&wire).unwrap();
-            match expected_error {
-                Some(expected) => {
-                    assert_eq!(
-                        decoded.validate().unwrap_err().to_string(),
-                        expected,
-                        "{stamp}"
-                    );
-                }
-                None => {
-                    assert!(decoded.validate().is_ok(), "{stamp}");
-                    assert_eq!(decoded.gap_open_since.as_deref(), Some(stamp), "{stamp}");
-                    assert_eq!(serde_json::to_vec(&decoded).unwrap(), wire, "{stamp}");
-                }
-            }
+        fn quiet(&mut self, millis: u64, screen: &ScreenObservation) -> EpisodeUpdate {
+            let update = self.at(millis, screen);
+            assert!(update.transitions.is_empty(), "{millis} ms: {update:?}");
+            update
+        }
+
+        fn open(&mut self, millis: u64, screen: &ScreenObservation) -> TransitionDraft {
+            assert_eq!(self.quiet(millis, screen).eligibility, Hold(Candidate));
+            let update = self.at(millis + 100, screen);
+            let [opened]: [TransitionDraft; 1] = update.transitions.try_into().unwrap();
+            assert_eq!(opened.kind, InteractionOpened);
+            opened
         }
     }
 
-    mod observation_contract {
-        use crate::runtime::observation::tests::*;
-        use crate::runtime::service::test_support::observation_services::count;
-        use crate::runtime::service::test_support::observation_services::health;
-        use crate::runtime::service::test_support::observation_services::synthetic;
-        use crate::runtime::service::test_support::observation_services::wait_until;
+    #[test]
+    fn continuation_requires_an_active_matching_request() {
+        let detector = detector(PermissionScenario::Gated);
+        let request = gated_fixture_form("write disposable.txt", "deny");
+        let dialog = detector
+            .observe(&screen_of(&gated_reason_dialog(None)))
+            .unwrap();
+        assert_eq!(dialog.kind, ObservationKind::PermissionContinuation);
+        let mut episodes = Episodes::new();
+        assert_eq!(episodes.quiet(0, &dialog).eligibility, Hold(Unknown));
+        assert_eq!(episodes.tracker.active_episode(), None);
+        episodes.open(100, &detector.observe(&screen_of(&request)).unwrap());
+        episodes.quiet(250, &dialog);
+        let continued = episodes.quiet(600, &dialog);
+        assert_eq!(continued.visibility, Visibility::Visible);
+        assert_eq!(continued.eligibility, Hold(Interaction));
+        let active = episodes.tracker.active_episode();
+        assert_eq!(active, Some((1, PermissionRequest)));
+    }
+
+    #[test]
+    fn interrupted_candidates_and_verified_idle_restart_their_stability_windows() {
+        let request = form(PermissionScenario::RequestOnly, &lines("write one"));
+        let other = form(PermissionScenario::RequestOnly, &lines("write two"));
+        let unknown = detector(PermissionScenario::RequestOnly)
+            .observe(&screen_of(b"working"))
+            .unwrap();
+        let idle = captured("claude-2.1.322-ask-single-closed-tmux-120-1");
+        let mut episodes = Episodes::new();
+        let start = episodes.clock.now();
+        let candidate = episodes.quiet(0, &request);
+        assert_eq!(candidate.eligibility, Hold(Candidate));
+        assert_eq!(candidate.next_deadline, Some(start + ms(100)));
+        episodes.tracker.reset_observation().unwrap();
+        let restart = episodes.quiet(100, &request);
+        assert_eq!(restart.next_deadline, Some(start + ms(200)));
+        episodes.quiet(150, &other);
+        episodes.quiet(200, &request);
+        assert_eq!(episodes.quiet(299, &request).eligibility, Hold(Candidate));
+        let [opened]: [TransitionDraft; 1] =
+            episodes.at(300, &request).transitions.try_into().unwrap();
+        assert_eq!(opened.kind, InteractionOpened);
+        assert_eq!(opened.episode_seq, Some(1));
+        episodes.quiet(400, &idle);
+        episodes.quiet(500, &unknown);
+        let restart = episodes.quiet(650, &idle);
+        assert_eq!(restart.next_deadline, Some(start + ms(900)));
+        episodes.tracker.reset_observation().unwrap();
+        episodes.quiet(900, &idle);
+        let held = episodes.quiet(1149, &idle);
+        assert_eq!(held.visibility, Visibility::Obscured);
+        assert_eq!(held.eligibility, Hold(Interaction));
+        let boundary = episodes.at(1150, &idle);
+        assert_eq!(boundary.eligibility, ComposerEmpty);
+        let [closed]: [TransitionDraft; 1] = boundary.transitions.try_into().unwrap();
+        assert_eq!(closed.kind, InteractionClosed);
+        assert_eq!(closed.close_reason, Some(NotVisible));
+        assert_eq!(closed.episode_seq, opened.episode_seq);
+        assert_eq!(episodes.open(1200, &request).episode_seq, Some(2));
+    }
+
+    #[test]
+    fn stable_class_or_choice_changes_supersede_the_previous_episode() {
+        use PermissionScenario::{QuestionWithPermissionLayout, RequestOnly, VariableChoices};
+        let mut rows = lines("write disposable.txt");
+        let request = form(RequestOnly, &rows);
+        let question = form(QuestionWithPermissionLayout, &rows);
+        rows[2] = "> Allow this request".into();
+        let cases = [
+            ("class", question, Question),
+            ("choice", form(VariableChoices, &rows), PermissionRequest),
+        ];
+        for (name, changed, class) in cases {
+            let mut episodes = Episodes::new();
+            episodes.open(0, &request);
+            episodes.quiet(150, &changed);
+            episodes.quiet(200, &request);
+            episodes.quiet(250, &changed);
+            episodes.quiet(349, &changed);
+            let update = episodes.at(350, &changed);
+            let [close, open] = update.transitions.as_slice() else {
+                panic!("{name}: {update:?}")
+            };
+            assert_eq!(close.kind, InteractionClosed, "{name}");
+            assert_eq!(close.close_reason, Some(Superseded), "{name}");
+            assert_eq!(close.episode_seq, Some(1), "{name}");
+            assert_eq!(open.kind, InteractionOpened, "{name}");
+            assert_eq!(open.episode_seq, Some(2), "{name}");
+            assert_eq!(open.classification, Some(class), "{name}");
+        }
+    }
+
+    #[test]
+    fn opening_evidence_and_digest_exclude_private_screen_fields() {
+        let secret = |text: &str| {
+            let mut rows = lines(text);
+            rows[2] = format!("> Allow {text}");
+            rows[3] = format!("  Deny {text}");
+            form(PermissionScenario::VariableChoices, &rows)
+        };
+        let mut episodes = Episodes::new();
+        let mut value = secret("canary-one");
+        let other = secret("canary-two");
+        assert!(value.fingerprint != other.fingerprint);
+        let opened = episodes.open(0, &value);
+        for field in ["operation", "choices", "excerpt"] {
+            let raw = value.raw_evidence[field].to_string();
+            assert!(raw.contains("canary-one"), "{field}");
+            assert!(opened.evidence_json[field].is_null(), "{field}");
+        }
+        let event = materialize(&opened, 1).unwrap();
+        let encoded = serde_json::to_string(&event).unwrap();
+        assert!(!encoded.contains("canary-one"));
+        assert!(opened.evidence_json["evidence_digest"].is_string());
+        let second = Episodes::new().open(0, &other);
+        assert_eq!(opened.evidence_json, second.evidence_json);
+        value.raw_evidence["excerpt"] = json!("new detail");
+        episodes.quiet(200, &value);
+        assert_eq!(episodes.quiet(300, &value).visibility, Visibility::Visible);
+    }
+
+    #[test]
+    fn claude_review_keeps_the_same_question_open_until_idle() {
+        let tab = captured("claude-2.1.322-ask-tabs-tmux-120-1");
+        let review = captured("claude-2.1.322-ask-review-tmux-120-2");
+        let idle = captured("claude-2.1.322-ask-single-closed-tmux-120-1");
+        let mut episodes = Episodes::new();
+        let opened = episodes.open(0, &tab);
+        assert_eq!(opened.classification, Some(Question));
+        assert_eq!(opened.evidence_json["rule_id"], "claude-ask-user-question");
+        assert_eq!(review.rule_id, "claude-ask-user-question-review");
+        episodes.quiet(200, &review);
+        assert_eq!(episodes.quiet(300, &review).visibility, Visibility::Visible);
+        assert_eq!(episodes.tracker.active_episode(), Some((1, Question)));
+        episodes.quiet(400, &idle);
+        let [closed]: [TransitionDraft; 1] =
+            episodes.at(650, &idle).transitions.try_into().unwrap();
+        assert_eq!(closed.kind, InteractionClosed);
+        assert_eq!(closed.episode_seq, opened.episode_seq);
+        assert_eq!(closed.close_reason, Some(NotVisible));
+    }
+
+    mod live {
+        use super::*;
+        use crate::runtime::service::test_support::ServiceFixture;
+        use crate::runtime::service::test_support::injected_failures::*;
+        use crate::runtime::service::test_support::observation_services::{
+            count, health, synthetic, wait_until,
+        };
+        use std::io::Write;
+
+        fn quiet(fixture: &mut ServiceFixture, form: &str) -> u64 {
+            write!(fixture.master, "{form}\r").unwrap();
+            fixture.read_until(&format!("Operation: write {form}.txt"));
+            let sequence = health(fixture)["output_seq"].as_u64().unwrap();
+            wait_until(|| count(fixture, "interaction_opened") == 1);
+            sequence
+        }
+
         #[test]
-        fn service_quiet_timer_persists_one_opening_without_changing_output_sequence() {
+        fn service_links_a_quiet_opening_and_closes_it_before_exit() {
             let mut fixture = ServiceFixture::configured(false, synthetic);
             fixture.start_running();
-            fixture.master.write_all(b"form-one\r").unwrap();
-            fixture.read_until("Operation: write form-one.txt");
-            let sequence = health(&mut fixture)["output_seq"].as_u64().unwrap();
-            wait_until(|| count(&fixture, "interaction_opened") == 1);
+            let sequence = quiet(&mut fixture, "form-one");
             let after = health(&mut fixture);
             assert_eq!(after["output_seq"], sequence);
             assert_eq!(after["observation"]["visibility"], "visible");
             assert_eq!(after["observation"]["eligibility"]["state"], "hold");
-            let messages:i64=fixture.fixture.conn.query_row("SELECT COUNT(*) FROM member_runtime_events e JOIN messages m ON m.message_id=e.message_id WHERE e.run_id=?1 AND e.kind='interaction_opened'",[fixture.fixture.run.run_id],|row|row.get(0)).unwrap();
-            assert_eq!(messages, 1);
-            fixture.assert_manual_io();
+            let run = fixture.fixture.run.run_id;
             fixture.finish();
-        }
-        #[test]
-        fn service_shutdown_uses_the_active_controller_to_close_before_truthful_exit() {
-            let mut fixture = ServiceFixture::configured(
-                false,
-                crate::runtime::service::test_support::observation_services::synthetic,
-            );
-            fixture.start_running();
-            quiet(&mut fixture, "form-shutdown");
-            fixture.finish();
-            let kinds = crate::runtime::service::test_support::observation_services::kinds(
-                &fixture.fixture.conn,
-                fixture.fixture.run.run_id,
-            );
+            let db = &fixture.fixture.conn;
             assert_eq!(
-                kinds,
+                kinds(db, run),
                 ["interaction_opened", "interaction_closed", "runner_exited"]
             );
-            let reason: String = fixture
-                .fixture
-                .conn
-                .query_row(
-                    "SELECT close_reason FROM member_interactions WHERE run_id=?1",
-                    [fixture.fixture.run.run_id],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(reason, "process_exited");
+            let opening = storage::get_event(db, 1).unwrap();
+            let state = opening.event.notification_state;
+            assert_eq!(state, storage::NotificationState::Inbox);
+            let reason = opening.interaction.unwrap().close_reason;
+            assert_eq!(reason, Some(InteractionCloseReason::ProcessExited));
         }
-        #[test]
-        fn a_backend_with_detection_coverage_emits_no_coverage_unknown_whatever_its_version() {
-            for (native, coverage, expected) in [
-                (Some("0.164.0"), storage::Coverage::Tested, 0),
-                (Some("0.0.1"), storage::Coverage::Tested, 0),
-                (None, storage::Coverage::Tested, 0),
-            ] {
-                let mut fixture = ServiceFixture::configured(false, move |fixture, _| {
-                    fixture
-                        .conn
-                        .execute(
-                            "UPDATE member_runs SET native_version=?1,coverage=?2 WHERE run_id=?3",
-                            rusqlite::params![native, coverage.as_str(), fixture.run.run_id],
-                        )
-                        .unwrap();
-                    fixture.run = storage::get_run(&fixture.conn, fixture.run.run_id).unwrap();
-                });
-                fixture.start_running();
-                for _ in 0..3 {
-                    fixture.health();
-                    fixture.assert_manual_io();
-                }
-                fixture.finish();
-                let count:i64=fixture.fixture.conn.query_row("SELECT COUNT(*) FROM member_runtime_events WHERE run_id=?1 AND kind='coverage_unknown'",[fixture.fixture.run.run_id],|row|row.get(0)).unwrap();
-                assert_eq!(count, expected, "{native:?}");
-                let run =
-                    storage::get_run(&fixture.fixture.conn, fixture.fixture.run.run_id).unwrap();
-                assert_eq!(run.native_version.as_deref(), native, "{native:?}");
-                assert_eq!(run.coverage, coverage, "{native:?}");
-                if native.is_none() {
-                    assert_eq!(run.resolved_mode, "approve-for-me");
-                }
-            }
-        }
-    }
 
-    mod injected_failures {
-        use crate::runtime::observation::tests::*;
-        use crate::runtime::service::test_support::injected_failures::*;
-        use crate::runtime::service::test_support::observation_services::health;
         #[test]
         fn runner_resize_detector_failure_keeps_actual_resized_service_and_native_child() {
             let mut fixture = ServiceFixture::configured(false, |fixture, spec| {
@@ -8676,1811 +7845,384 @@ mod tests {
             assert_eq!(status.child, Some(started.child));
             assert!(health(&mut fixture)["output_seq"].as_u64().unwrap() > sequence);
             assert_live_after_fault(&mut fixture, "detector_unavailable");
+            assert_eq!(count(&fixture, "interaction_opened"), 1);
+            assert_eq!(count(&fixture, "interaction_closed"), 0);
             fixture.finish();
             assert_private_cause_stays_local(&fixture);
         }
-        #[test]
-        fn runner_detector_failures_keep_transport_and_typed_metadata() {
-            for (fault, form, fired, diagnostic) in [
-                (
-                    DetectorFault::ChildOutput,
-                    "form-output-failure",
-                    "ChildOutput/Detector",
-                    "detector_unavailable",
-                ),
-                (
-                    DetectorFault::QuietTimer,
-                    "form-quiet-failure",
-                    "QuietTimer/Detector",
-                    "detector_unavailable",
-                ),
-            ] {
-                let mut fixture = ServiceFixture::configured(false, |fixture, spec| {
-                    configure(fixture, spec, fault)
-                });
-                fixture.start_running();
-                arm(&fixture);
-                fixture
-                    .master
-                    .write_all(format!("{form}\r").as_bytes())
-                    .unwrap();
-                fixture.read_until(&format!("Operation: write {form}.txt"));
-                assert_fired(&fixture, fired);
-                assert_live_after_fault(&mut fixture, diagnostic);
-                fixture.finish();
-                assert_private_cause_stays_local(&fixture);
-            }
-        }
-    }
-    mod observer_initialization {
-        use crate::coding_agent::test_support::{BehaviorOverride, PermissionScenario};
-        use crate::runtime::observation::*;
-        use crate::runtime::writer::test_support::WriterFixture;
-
-        fn initialize(
-            backend: &str,
-            native_version: Option<&str>,
-            coverage: storage::Coverage,
-        ) -> Result<()> {
-            let WriterFixture { mut fixture, .. } = WriterFixture::new();
-            fixture
-                .conn
-                .execute(
-                    "UPDATE member_runs SET backend=?1,native_version=?2,coverage=?3 WHERE run_id=?4",
-                    rusqlite::params![
-                        backend,
-                        native_version,
-                        coverage.as_str(),
-                        fixture.run.run_id
-                    ],
-                )
-                .unwrap();
-            fixture.run = storage::get_run(&fixture.conn, fixture.run.run_id).unwrap();
-            let behavior = if backend == "codex" {
-                BehaviorOverride::permission(PermissionScenario::Inspection)
-            } else {
-                BehaviorOverride::default()
-            };
-            ObservationController::new(&fixture.run, Some(&behavior)).map(|_| ())
-        }
-
-        #[test]
-        fn observer_initialization_requires_the_backends_detection_coverage() {
-            for (backend, native_version, coverage, accepted) in [
-                (
-                    "codex",
-                    Some("0.0.1-synthetic"),
-                    storage::Coverage::Tested,
-                    true,
-                ),
-                (
-                    "codex",
-                    Some("0.0.2-synthetic"),
-                    storage::Coverage::Tested,
-                    true,
-                ),
-                (
-                    "codex",
-                    Some("0.0.0-below"),
-                    storage::Coverage::Tested,
-                    true,
-                ),
-                ("codex", None, storage::Coverage::Tested, true),
-                (
-                    "codex",
-                    Some("0.0.1-synthetic"),
-                    storage::Coverage::Unknown,
-                    false,
-                ),
-                ("codex", None, storage::Coverage::Unknown, false),
-                (
-                    "claude",
-                    Some("0.0.1-synthetic"),
-                    storage::Coverage::Unknown,
-                    true,
-                ),
-                ("claude", None, storage::Coverage::Unknown, true),
-                (
-                    "claude",
-                    Some("0.0.1-synthetic"),
-                    storage::Coverage::Tested,
-                    false,
-                ),
-                ("claude", None, storage::Coverage::Tested, false),
-            ] {
-                let result = initialize(backend, native_version, coverage);
-                assert_eq!(
-                    result.is_ok(),
-                    accepted,
-                    "{backend} {native_version:?} {coverage:?}: {:?}",
-                    result.err().map(|error| error.message().to_string())
-                );
-            }
-        }
     }
 
-    mod inspection_tests {
-        use crate::runtime::observation::test_support::controller::running;
-        use crate::runtime::observation::*;
-        use crate::runtime::writer::test_support::WriterFixture;
-
-        #[test]
-        fn permission_inspection_request_generation_exhaustion_invalidates_without_wrap() {
-            use crate::coding_agent::test_support::inspection_fixture_form;
-            use crate::coding_agent::test_support::{BehaviorOverride, PermissionScenario};
-            use crate::runtime::system::test_support::TestChild;
-
-            let until = Instant::now() + Duration::from_secs(5);
-            let clock = crate::runtime::observation::test_support::controller::fixture_clock();
-            let mut now_ms = 0;
-            let mut writer_fixture = WriterFixture::new();
-            let fixture = &mut writer_fixture.fixture;
-            fixture.conn.execute("UPDATE member_runs SET native_version='0.0.1-synthetic',coverage='tested' WHERE run_id=?1",[fixture.run.run_id]).unwrap();
-            fixture.run = storage::get_run(&fixture.conn, fixture.run.run_id).unwrap();
-            let behavior = BehaviorOverride::permission(PermissionScenario::Inspection);
-            let mut controller = ObservationController::new(&fixture.run, Some(&behavior)).unwrap();
-            let mut writer = writer_fixture.start().unwrap();
-            writer.set_deadline(until);
-            let child = TestChild::spawn(std::path::Path::new("/bin/cat"), &[]);
-            running(&mut writer_fixture, &child.identity());
-            let fixture = &writer_fixture.fixture;
-            let mut terminal = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
-            {
-                controller
-                    .started(&fixture.run, &terminal.snapshot(), &writer, &clock)
-                    .unwrap();
-                terminal
-                    .feed(&inspection_fixture_form(
-                        "overflow current request",
-                        "synthetic-only",
-                    ))
-                    .unwrap();
-                controller
-                    .observer(&writer, &clock)
-                    .observe(&terminal.snapshot())
-                    .unwrap();
-                loop {
-                    controller
-                        .poll(&terminal.snapshot(), &writer, &clock)
-                        .unwrap();
-                    if controller.current_request().is_some() {
-                        break;
-                    }
-                    assert!(
-                        Instant::now() < until,
-                        "actual current authority before original fixture deadline"
-                    );
-                    now_ms += 2;
-                    clock.set_elapsed(Duration::from_millis(now_ms));
-                }
-                assert!(controller.tracker.active_episode().is_some());
-                assert!(controller.current_request().is_some());
-                controller.request_generation = u64::MAX;
-                assert!(
-                    controller
-                        .observer_failed(ObservationFailure::Parser, &clock)
-                        .is_err()
-                );
-                assert_eq!(controller.request_generation(), u64::MAX);
-                assert!(controller.current_request().is_none());
-                terminal
-                    .feed(&inspection_fixture_form(
-                        "overflow current request",
-                        "synthetic-only",
-                    ))
-                    .unwrap();
-                let observed = Detector::new(
-                    crate::coding_agent::CodingAgent::Codex,
-                    Some("0.0.1-synthetic"),
-                )
-                .with_test_behavior(behavior)
-                .observe(&terminal.snapshot())
-                .unwrap();
-                assert_eq!(
-                    observed.match_evidence,
-                    crate::coding_agent::MatchEvidence::Complete
-                );
-                assert_eq!(
-                    observed.kind,
-                    crate::coding_agent::ObservationKind::Interaction(
-                        storage::InteractionClass::PermissionRequest
-                    )
-                );
-                let later = controller
-                    .observer(&writer, &clock)
-                    .observe(&terminal.snapshot());
-                if let Err(cause) = later {
-                    assert!(
-                        cause.message().contains("generation")
-                            || cause.message().contains("exhaust"),
-                        "explicit authority fence: {cause}"
-                    );
-                }
-                assert_eq!(controller.request_generation(), u64::MAX);
-                assert!(
-                    controller.current_request().is_none(),
-                    "a later genuine complete screen cannot restore exhausted authority"
-                );
-                now_ms += 110;
-                clock.set_elapsed(Duration::from_millis(now_ms));
-                let later = controller.poll(&terminal.snapshot(), &writer, &clock);
-                if let Err(cause) = later {
-                    assert!(
-                        cause.message().contains("generation")
-                            || cause.message().contains("exhaust"),
-                        "explicit authority fence: {cause}"
-                    );
-                }
-                assert_eq!(controller.request_generation(), u64::MAX);
-                assert!(
-                    controller.current_request().is_none(),
-                    "stable later complete evidence stays fenced"
-                );
-                assert!(
-                    controller
-                        .observer_failed(ObservationFailure::Detector, &clock)
-                        .is_err()
-                );
-                assert_eq!(controller.request_generation(), u64::MAX);
-                assert!(controller.current_request().is_none());
-            }
-            let counts = writer.finish(until);
-            let status = writer.status();
-            assert_eq!(counts, (0, 0), "{status:?}");
-            assert!(status.diagnostic.is_none(), "{status:?}");
-        }
-
-        /// The bundled OpenCode fixture `id` with its command rows replaced by `command`, each
-        /// padded to the command box with the scrollbar column `trailer_col` cells in.
-        fn opencode_form(
-            id: &str,
-            first_row: usize,
-            command: [&str; 2],
-            trailer_col: usize,
-        ) -> Vec<u8> {
-            use crate::coding_agent::detector::test_support::{fixture_alternate, fixture_bytes};
-            use crate::coding_agent::terminal::test_support::bundled_fixture_value;
-
-            let screen = bundled_fixture_value(id);
-            let cols = usize::try_from(screen["cols"].as_u64().unwrap()).unwrap();
-            fixture_bytes(
-                screen,
-                |lines| {
-                    for (offset, text) in command.iter().enumerate() {
-                        lines[first_row + offset] = format!(
-                            "{text:<trailer_col$}█{}",
-                            " ".repeat(cols - trailer_col - 1)
-                        );
-                    }
-                },
-                fixture_alternate(screen),
-                None,
-            )
-        }
-
-        #[test]
-        fn opencode_resize_across_w_split_starts_a_new_generation_and_a_rewrap_a_new_episode() {
-            use crate::runtime::system::test_support::TestChild;
-
-            let until = Instant::now() + Duration::from_secs(5);
-            let clock = crate::runtime::observation::test_support::controller::fixture_clock();
-            let now_ms = std::cell::Cell::new(0);
-            let mut writer_fixture = WriterFixture::new();
-            let fixture = &mut writer_fixture.fixture;
-            fixture.conn.execute("UPDATE member_runs SET backend='opencode',native_version='2.1.4',coverage='tested' WHERE run_id=?1",[fixture.run.run_id]).unwrap();
-            fixture.run = storage::get_run(&fixture.conn, fixture.run.run_id).unwrap();
-            let mut controller = ObservationController::new(&fixture.run, None).unwrap();
-            let mut writer = writer_fixture.start().unwrap();
-            writer.set_deadline(until);
-            let child = TestChild::spawn(std::path::Path::new("/bin/cat"), &[]);
-            running(&mut writer_fixture, &child.identity());
-            let fixture = &writer_fixture.fixture;
-            let command = ["  $ /tmp/x/permission-probe allow", ""];
-            let wide = opencode_form("opencode-2.1.4-ask-permission-1", 14, command, 116);
-            let split = opencode_form("opencode-2.1.4-narrow-permission-057-1", 27, command, 53);
-            let rewrapped = opencode_form(
-                "opencode-2.1.4-narrow-permission-057-1",
-                27,
-                ["  $ /tmp/x/", "  permission-probe allow"],
-                53,
-            );
-            let mut terminal = TerminalState::new(TerminalSize {
-                rows: 36,
-                cols: 120,
-            })
-            .unwrap();
-            {
-                controller
-                    .started(&fixture.run, &terminal.snapshot(), &writer, &clock)
-                    .unwrap();
-                let mut show =
-                    |terminal: &mut TerminalState,
-                     bytes: &[u8],
-                     until_state: &dyn Fn(&ObservationController) -> bool| {
-                        terminal.feed(bytes).unwrap();
-                        controller
-                            .observer(&writer, &clock)
-                            .observe(&terminal.snapshot())
-                            .unwrap();
-                        loop {
-                            controller
-                                .poll(&terminal.snapshot(), &writer, &clock)
-                                .unwrap();
-                            if until_state(&controller) {
-                                break;
-                            }
-                            assert!(Instant::now() < until, "the observed state settles in time");
-                            now_ms.set(now_ms.get() + 2);
-                            clock.set_elapsed(Duration::from_millis(now_ms.get()));
-                        }
-                        (
-                            controller.request_generation(),
-                            controller.tracker.active_episode().map(|(seq, _)| seq),
-                        )
-                    };
-                let (wide_generation, wide_episode) =
-                    show(&mut terminal, &wide, &|c| c.current_request().is_some());
-                assert!(wide_episode.is_some());
-                terminal
-                    .resize(TerminalSize { rows: 36, cols: 57 })
-                    .unwrap();
-                let (split_generation, split_episode) = show(&mut terminal, &split, &|c| {
-                    c.current_request().is_some() && c.request_generation() > wide_generation
-                });
-                assert!(
-                    split_generation > wide_generation,
-                    "the resize starts a new request generation"
-                );
-                assert_eq!(
-                    split_episode, wide_episode,
-                    "unchanged command rows keep the episode across the resize"
-                );
-                let (rewrap_generation, rewrap_episode) = show(&mut terminal, &rewrapped, &|c| {
-                    c.current_request().is_some()
-                        && c.tracker.active_episode().map(|(seq, _)| seq) > wide_episode
-                });
-                assert!(rewrap_generation > split_generation);
-                assert!(
-                    rewrap_episode > split_episode,
-                    "a moved row break opens a new episode"
-                );
-            }
-            assert_eq!(writer.finish(until), (0, 0));
-        }
-
-        #[test]
-        fn permission_inspection_observed_authority_has_no_debug_or_serialized_representation() {
-            assert_not_impl!(ObservedRequest: std::fmt::Debug, serde::Serialize);
-        }
+    fn running(screen: &str) -> Runner {
+        let mut runner = Runner::new(screen, None);
+        runner.settle();
+        runner
     }
-    mod controller_tests {
-        use crate::broker::runtime as storage;
-        use crate::broker::runtime::*;
-        use crate::coding_agent::test_support::{BehaviorOverride, ComposerCase};
-        use crate::runtime::observation::test_support::controller::*;
-        use crate::runtime::observation::*;
-        use crate::runtime::system::test_support::TestChild;
-        use crate::runtime::writer::test_support::*;
-        use std::os::unix::process::ExitStatusExt;
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicU64;
-        use std::sync::atomic::Ordering;
-        use std::time::Duration;
-        use std::time::Instant;
 
-        /// A controller started for a running `/bin/cat` native child on a 24×80 terminal.
-        fn started_controller(
-            fixture: &mut WriterFixture,
-            writer: &EventWriter,
-            clock: &dyn crate::time::Clock,
-            behavior: Option<&BehaviorOverride>,
-        ) -> (ObservationController, TestChild, TerminalState) {
-            let mut controller =
-                ObservationController::new(&fixture.fixture.run, behavior).unwrap();
-            let child = TestChild::spawn(std::path::Path::new("/bin/cat"), &[]);
-            running(fixture, &child.identity());
-            let terminal = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
-            controller
-                .started(&fixture.fixture.run, &terminal.snapshot(), writer, clock)
-                .unwrap();
-            (controller, child, terminal)
-        }
-
-        mod failure_handling {
-            use crate::runtime::observation::tests::controller_tests::*;
-
-            mod observation_failures {
-                use crate::runtime::observation::tests::controller_tests::failure_handling::*;
-                use std::sync::atomic::AtomicBool;
-
-                struct Fault {
-                    site: ObservationPhase,
-                    armed: AtomicBool,
-                    calls: AtomicU64,
-                }
-                impl Fault {
-                    fn new(site: ObservationPhase) -> Self {
-                        Self {
-                            site,
-                            armed: AtomicBool::new(false),
-                            calls: AtomicU64::new(0),
-                        }
-                    }
-                    fn arm(&self) {
-                        self.armed.store(true, Ordering::Release);
-                    }
-                }
-                impl ObservationHooks for Fault {
-                    fn before(
-                        &self,
-                        site: ObservationPhase,
-                        operation: ObservationOperation,
-                    ) -> Result<()> {
-                        if site == self.site && operation == ObservationOperation::Detector {
-                            self.calls.fetch_add(1, Ordering::AcqRel);
-                            if self.armed.swap(false, Ordering::AcqRel) {
-                                return Err(error("private detector failure canary"));
-                            }
-                        }
-                        Ok(())
-                    }
-                }
-
-                #[test]
-                fn runner_quiet_detector_failure_returns_typed_held_status_and_preserves_the_episode()
-                 {
-                    let fault = Arc::new(Fault::new(ObservationPhase::QuietTimer));
-                    let mut case = LiveCase::with_observation_hooks(Some(fault.clone()));
-                    case.clock.set_elapsed(Duration::from_millis(200));
-                    case.terminal
-                        .feed(&form("write candidate-after-open.txt"))
-                        .unwrap();
-                    case.controller
-                        .observer(&case.writer, &case.clock)
-                        .observe(&case.terminal.snapshot())
-                        .unwrap();
-                    let sequence = case.terminal.snapshot().screen_seq;
-                    let calls = fault.calls.load(Ordering::Acquire);
-                    fault.arm();
-                    case.clock.set_elapsed(Duration::from_millis(300));
-                    let status = case
-                        .controller
-                        .poll(&case.terminal.snapshot(), &case.writer, &case.clock)
-                        .expect("recoverable quiet detector failure preserves the live controller");
-                    assert_eq!(fault.calls.load(Ordering::Acquire), calls + 1);
-                    assert!(!fault.armed.load(Ordering::Acquire));
-                    assert_detector_gap(&status);
-                    assert_eq!(case.terminal.snapshot().screen_seq, sequence);
-                    let active = case.events()[0].interaction.clone().unwrap();
-                    assert_eq!(active.episode_seq, 1);
-                    assert!(active.closed_at.is_none());
-                    assert_eq!(
-                        crate::runtime::observation::test_support::opened(&case.fixture),
-                        1
-                    );
-                    assert!(case.child.identity().matches().unwrap());
-                }
-
-                #[test]
-                fn runner_ordered_adapter_preserves_detector_attribution_and_bounded_metadata() {
-                    let fault = Arc::new(Fault::new(ObservationPhase::ChildOutput));
-                    let mut case = LiveCase::with_observation_hooks(Some(fault.clone()));
-                    fault.arm();
-                    case.clock.set_elapsed(Duration::from_millis(200));
-                    let calls = fault.calls.load(Ordering::Acquire);
-                    let _attempt = case
-                        .controller
-                        .observer(&case.writer, &case.clock)
-                        .observe(&case.terminal.snapshot());
-                    assert_eq!(fault.calls.load(Ordering::Acquire), calls + 1);
-                    assert!(!fault.armed.load(Ordering::Acquire));
-                    let status = case.controller.status();
-                    assert_detector_gap(&status);
-                    assert_eq!(
-                        crate::runtime::observation::test_support::opened(&case.fixture),
-                        1
-                    );
-                    assert!(
-                        case.events()[0]
-                            .interaction
-                            .as_ref()
-                            .unwrap()
-                            .closed_at
-                            .is_none()
-                    );
-                    assert!(case.child.identity().matches().unwrap());
-                }
-
-                #[test]
-                fn runner_clock_and_output_sequence_invariants_propagate_outside_recoverable_failures()
-                 {
-                    for invariant in ["clock", "sequence"] {
-                        let fault = Arc::new(Fault::new(ObservationPhase::ChildOutput));
-                        let mut case = LiveCase::with_observation_hooks(Some(fault));
-                        let before = case.controller.status().gap_count;
-                        let result = if invariant == "clock" {
-                            case.clock.set_elapsed(Duration::from_millis(99));
-                            case.controller
-                                .poll(&case.terminal.snapshot(), &case.writer, &case.clock)
-                                .map(|_| ())
-                        } else {
-                            case.clock.set_elapsed(Duration::from_millis(200));
-                            let mut stale = case.terminal.snapshot();
-                            stale.screen_seq = 0;
-                            case.controller
-                                .observer(&case.writer, &case.clock)
-                                .observe(&stale)
-                        };
-                        let cause = result.expect_err(
-                            "clock/sequence corruption remains an explicit invariant error",
-                        );
-                        assert!(cause.message().contains("regress"), "{invariant}: {cause}");
-                        assert_eq!(case.controller.status().gap_count, before);
-                        assert_eq!(case.controller.status().diagnostic, None);
-                        assert!(
-                            case.events()[0]
-                                .interaction
-                                .as_ref()
-                                .unwrap()
-                                .closed_at
-                                .is_none()
-                        );
-                    }
-                }
-            }
-
-            fn timestamp(millis: u64) -> String {
-                let origin: jiff::Timestamp = NOW.parse().unwrap();
-                crate::time::format_utc(
-                    origin
-                        .checked_add(Duration::from_millis(millis))
-                        .expect("the fixture offset fits"),
-                )
-            }
-
-            /// A recoverable detector failure holds input and records a gap.
-            fn assert_detector_gap(status: &ObservationStatus) {
-                assert_eq!(status.diagnostic.as_deref(), Some("detector_unavailable"));
-                assert!(matches!(status.eligibility, InputEligibility::Hold(_)));
-                assert!(status.gap_count > 0);
-            }
-
-            struct LiveCase {
-                writer: EventWriter,
-                controller: ObservationController,
-                hooks: Arc<Hooks>,
-                child: TestChild,
-                terminal: TerminalState,
-                clock: TestClock,
-                fixture: WriterFixture,
-            }
-            impl LiveCase {
-                fn new() -> Self {
-                    Self::with_observation_hooks(None)
-                }
-                fn with_observation_hooks(
-                    observation_hooks: Option<Arc<dyn ObservationHooks>>,
-                ) -> Self {
-                    Self::build(
-                        observation_hooks,
-                        configure,
-                        form("write terminal-order.txt"),
-                    )
-                }
-                fn build(
-                    observation_hooks: Option<Arc<dyn ObservationHooks>>,
-                    configure_run: fn(&mut WriterFixture),
-                    opening: Vec<u8>,
-                ) -> Self {
-                    let mut fixture = WriterFixture::new();
-                    configure_run(&mut fixture);
-                    let hooks = Arc::new(Hooks::default());
-                    let writer = start(&fixture, hooks.clone());
-                    let mut controller =
-                        ObservationController::new(&fixture.fixture.run, Some(&behavior()))
-                            .unwrap();
-                    if let Some(hooks) = observation_hooks {
-                        controller.set_observation_hooks(hooks).unwrap();
-                    }
-                    let child = TestChild::spawn(std::path::Path::new("/bin/cat"), &[]);
-                    running(&mut fixture, &child.identity());
-                    let mut terminal =
-                        TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
-                    let clock = fixture_clock();
-                    controller
-                        .started(&fixture.fixture.run, &terminal.snapshot(), &writer, &clock)
-                        .unwrap();
-                    terminal
-                        .feed_observed(&opening, &mut controller.observer(&writer, &clock))
-                        .unwrap();
-                    clock.set_elapsed(Duration::from_millis(100));
-                    controller
-                        .poll(&terminal.snapshot(), &writer, &clock)
-                        .unwrap();
-                    crate::runtime::writer::test_support::yield_until(|| {
-                        committed(&fixture) == 1 && writer.status().pending_count == 0
-                    });
-                    Self {
-                        writer,
-                        controller,
-                        hooks,
-                        child,
-                        terminal,
-                        clock,
-                        fixture,
-                    }
-                }
-                fn exit(&mut self, millis: u64) -> u64 {
-                    assert!(self.child.identity().matches().unwrap());
-                    nix::sys::signal::kill(
-                        nix::unistd::Pid::from_raw(
-                            i32::try_from(self.child.identity().pid).unwrap(),
-                        ),
-                        nix::sys::signal::Signal::SIGTERM,
-                    )
-                    .unwrap();
-                    let until = deadline();
-                    loop {
-                        if let Some(exit) = self.child.try_wait().unwrap() {
-                            assert_eq!(exit.signal(), Some(15));
-                            break;
-                        }
-                        assert!(Instant::now() < until, "owned child exit deadline");
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    self.clock.set_elapsed(Duration::from_millis(millis));
-                    let sequence = self.terminal.snapshot().screen_seq;
-                    self.controller
-                        .child_exited(
-                            ChildExit::Signal(15),
-                            &self.terminal.snapshot(),
-                            &self.writer,
-                            &self.clock,
-                        )
-                        .unwrap();
-                    sequence
-                }
-                fn drain(&mut self, until: Instant) -> (u64, u64) {
-                    self.writer.set_deadline(until);
-                    while Instant::now() < until {
-                        self.controller
-                            .poll(&self.terminal.snapshot(), &self.writer, &self.clock)
-                            .unwrap();
-                        if !self.controller.has_pending() && self.writer.status().pending_count == 0
-                        {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    self.writer.finish(until)
-                }
-                fn events(&self) -> Vec<storage::RuntimeEventView> {
-                    let ids: Vec<i64> = self
-                    .fixture
-                    .fixture
-                    .conn
-                    .prepare(
-                        "SELECT event_id FROM member_runtime_events WHERE run_id=?1 ORDER BY event_seq",
-                    )
-                    .unwrap()
-                    .query_map([self.fixture.fixture.run.run_id], |row| row.get(0))
-                    .unwrap()
-                    .collect::<rusqlite::Result<_>>()
-                    .unwrap();
-                    ids.into_iter()
-                        .map(|id| storage::get_event(&self.fixture.fixture.conn, id).unwrap())
-                        .collect()
-                }
-            }
-            impl Drop for LiveCase {
-                fn drop(&mut self) {
-                    let unfinished = self
-                        .writer
-                        .finish(Instant::now() + Duration::from_millis(250));
-                    if unfinished != (0, 0) {
-                        eprintln!("live case fixture retained writer work: {unfinished:?}");
-                    }
-                }
-            }
-
-            #[test]
-            fn health_reports_no_writer_diagnostic_or_gap_start_while_healthy() {
-                let case = LiveCase::new();
-                let health = case.controller.health(&case.writer);
-                assert!(!health.degraded, "{health:?}");
-                assert_eq!(health.writer_diagnostic, None);
-                assert_eq!(health.gap_open_since, None);
-                health.validate().unwrap();
-            }
-
-            #[test]
-            fn health_reports_the_sanitized_writer_diagnostic_and_the_pending_gap_start() {
-                let mut case = LiveCase::new();
-                case.hooks.busy(WriterBoundary::Persist);
-                let release = Release(case.hooks.clone());
-                case.clock.set_elapsed(Duration::from_millis(200));
-                case.terminal.feed(&form("write second.txt")).unwrap();
-                case.controller
-                    .observer(&case.writer, &case.clock)
-                    .observe(&case.terminal.snapshot())
-                    .unwrap();
-                case.clock.set_elapsed(Duration::from_millis(300));
-                case.controller
-                    .poll(&case.terminal.snapshot(), &case.writer, &case.clock)
-                    .unwrap();
-                wait_until_within(Duration::from_secs(10), || {
-                    case.writer.status().diagnostic.is_some()
-                });
-                case.clock.set_elapsed(Duration::from_millis(400));
-                let opened_at = crate::time::Clock::wall_stamp(&case.clock);
-                case.controller
-                    .poll(&case.terminal.snapshot(), &case.writer, &case.clock)
-                    .unwrap();
-                let health = case.controller.health(&case.writer);
-                assert_eq!(
-                    health.eligibility,
-                    InputEligibility::Hold(GateReason::Gap),
-                    "{health:?}"
-                );
-                assert!(health.degraded, "{health:?}");
-                assert_eq!(health.diagnostic.as_deref(), Some("sink_unavailable"));
-                let writer = case.writer.status().diagnostic.unwrap();
-                assert_eq!(
-                    health.writer_diagnostic,
-                    Some(crate::broker::runtime::diagnostic_text(&writer)),
-                    "{health:?}"
-                );
-                assert_eq!(health.gap_open_since, Some(opened_at), "{health:?}");
-                health.validate().unwrap();
-                drop(release);
-            }
-
-            #[test]
-            fn health_reports_a_terminal_fenced_gap_without_a_gap_start() {
-                let mut case = LiveCase::new();
-                case.exit(300);
-                wait_until_within(Duration::from_secs(10), || {
-                    committed(&case.fixture) == 3 && case.writer.status().pending_count == 0
-                });
-                case.clock.set_elapsed(Duration::from_millis(400));
-                case.controller
-                    .observer_failed(ObservationFailure::Parser, &case.clock)
-                    .unwrap();
-                let health = case.controller.health(&case.writer);
-                assert_eq!(
-                    health.eligibility,
-                    InputEligibility::Hold(GateReason::Gap),
-                    "{health:?}"
-                );
-                assert!(health.degraded, "{health:?}");
-                assert_eq!(health.writer_diagnostic, None, "{health:?}");
-                assert_eq!(health.gap_open_since, None, "{health:?}");
-                health.validate().unwrap();
-                assert_eq!(case.drain(deadline()), (0, 0));
-                assert!(!case.controller.has_pending());
-                assert_eq!(case.controller.gap_count(), 1);
-                assert_eq!(case.controller.unsaved_gap_count(), 1);
-                let events = case.events();
-                assert_eq!(events.len(), 3);
-                assert_eq!(
-                    events.last().unwrap().event.kind,
-                    RuntimeEventKind::RunnerExited
-                );
-            }
-
-            #[test]
-            fn runner_failure_after_terminal_enqueue_never_appends_a_live_post_terminal_gap() {
-                let mut case = LiveCase::new();
-                case.hooks.busy(WriterBoundary::Persist);
-                let release = Release(case.hooks.clone());
-                case.exit(300);
-                case.hooks.wait(WriterBoundary::Persist, 2);
-                wait_until(|| case.writer.status().diagnostic.is_some());
-                case.clock.set_elapsed(Duration::from_millis(500));
-                case.controller
-                    .poll(&case.terminal.snapshot(), &case.writer, &case.clock)
-                    .unwrap();
-                case.clock.set_elapsed(Duration::from_millis(700));
-                drop(release);
-                let unfinished = case.drain(deadline());
-                let events = case.events();
-                assert_eq!(unfinished, (0, 0));
-                assert!(!case.controller.has_pending());
-                assert_eq!(case.controller.unsaved_gap_count(), 0);
-                assert_eq!(case.controller.status().gap_count, 0);
-                assert_eq!(
-                    events
-                        .iter()
-                        .map(|view| view.event.kind)
-                        .collect::<Vec<_>>(),
-                    [
-                        RuntimeEventKind::InteractionOpened,
-                        RuntimeEventKind::InteractionClosed,
-                        RuntimeEventKind::RunnerExited,
-                    ]
-                );
-                assert_eq!(events.last().unwrap().event.observed_at, timestamp(300));
-                for _ in 0..3 {
-                    case.controller
-                        .poll(&case.terminal.snapshot(), &case.writer, &case.clock)
-                        .unwrap();
-                }
-                assert_eq!(case.events().len(), events.len());
-                assert!(!case.controller.has_pending());
-            }
-        }
-
-        // Draining 64 retained pressure transitions through SQLite exceeds the shared 2 s budget under a
-        // concurrent full suite on slower storage.
-        const PRESSURE_DRAIN_BUDGET: Duration = Duration::from_secs(10);
-
-        fn assert_retained_pressure<T>(attempt: Result<T>, status: ObservationStatus) {
-            if let Err(cause) = attempt {
-                assert!(
-                    status.retained_transition || status.retained_draft || status.gap_count > 0,
-                    "observer error requires retained work or a recorded gap: {cause}"
-                );
-                assert!(
-                    matches!(status.eligibility, InputEligibility::Hold(_)),
-                    "observer error holds eligibility: {cause}"
-                );
-            }
-        }
-
-        fn event_at(fixture: &WriterFixture, sequence: i64) -> storage::RuntimeEventView {
-            let id = fixture
-                .fixture
-                .conn
-                .query_row(
-                    "SELECT event_id FROM member_runtime_events WHERE run_id=?1 AND event_seq=?2",
-                    rusqlite::params![fixture.fixture.run.run_id, sequence],
-                    |row| row.get::<_, i64>(0),
-                )
-                .unwrap();
-            storage::get_event(&fixture.fixture.conn, id).unwrap()
-        }
-
-        #[test]
-        fn claude_bash_auto_tip_persists_and_reopens_behind_a_reserved_director_message() {
-            use crate::broker::MessageStatus;
-            use crate::broker::messaging::{
-                PreviewReservation, get_message, oldest_queued_message, send_message,
-            };
-            use crate::coding_agent::detector::test_support::{
-                bundled_screen, fixture_size, native_fixture_bytes,
-            };
-            use crate::runtime::control::PermissionInspectInput;
-            use crate::runtime::input::inspection_association;
-
-            let mut fixture = WriterFixture::new();
-            fixture.fixture.conn.execute(
-                "UPDATE member_runs SET backend='claude',native_version='2.1.337',resolved_mode='default',
-                 permission_argv_json='[]',coverage='tested',runner_pid=owner_pid,runner_start_identity=owner_start_identity
-                 WHERE run_id=?1",
-                [fixture.fixture.run.run_id],
-            ).unwrap();
-            fixture.fixture.run =
-                storage::get_run(&fixture.fixture.conn, fixture.fixture.run.run_id).unwrap();
-            let director = fixture.fixture.run.director_member_id;
-            let member = fixture.fixture.run.member_id;
-            let head = send_message(
-                &mut fixture.fixture.conn,
-                member,
-                director,
-                &"x".repeat(600),
-            )
-            .unwrap();
-            let mut reservation = PreviewReservation {
-                recipient: director,
-                message_id: head.message_id,
-                total: 2,
-                written: 0,
-            };
-            let tx = fixture
-                .fixture
-                .conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .unwrap();
-            reservation.reserve(&tx, NOW).unwrap();
-            reservation.complete(&tx, NOW).unwrap();
-            tx.commit().unwrap();
-            reservation.written = 1;
-
-            let mut writer = start(&fixture, Arc::new(Hooks::default()));
-            let clock = fixture_clock();
-            let (mut controller, _child, mut terminal) =
-                started_controller(&mut fixture, &writer, &clock, None);
-            let fixture_id = "claude-2.1.337-bash-command-pattern-tmux-130";
-            let size = fixture_size(fixture_id);
-            terminal.resize(size).unwrap();
-            let opening = native_fixture_bytes(&bundled_screen(fixture_id));
-            terminal
-                .feed_observed(&opening, &mut controller.observer(&writer, &clock))
-                .unwrap();
-            assert_eq!(
-                controller.status().eligibility,
-                InputEligibility::Hold(GateReason::Candidate)
-            );
-            assert!(controller.current_request().is_none());
-            clock.set_elapsed(Duration::from_millis(99));
-            controller
-                .poll(&terminal.snapshot(), &writer, &clock)
-                .unwrap();
-            assert!(controller.active_episode_seq().is_none());
-            assert_eq!(committed(&fixture), 0);
-            let screen_seq = terminal.snapshot().screen_seq;
-            clock.set_elapsed(Duration::from_millis(100));
-            controller
-                .poll(&terminal.snapshot(), &writer, &clock)
-                .unwrap();
-            let request = controller
-                .current_request()
-                .expect("stable live permission request");
-            assert_eq!(request.request_rule_id, "claude-bash-permission-auto-tip");
-            assert_eq!(request.output_seq, screen_seq);
-            assert_eq!(request.answer_matches.len(), 2);
-            let generation = request.request_generation;
-
-            yield_until(|| committed(&fixture) == 1);
-            let opened = event_at(&fixture, 1);
-            let interaction = opened
-                .interaction
-                .as_ref()
-                .expect("opening persists its interaction");
-            assert_eq!(
-                interaction.classification,
-                InteractionClass::PermissionRequest
-            );
-            assert_eq!(interaction.episode_seq, 1);
-            let event = &opened.event;
-            assert_eq!(event.kind, RuntimeEventKind::InteractionOpened);
-            assert_eq!(event.interaction_id, Some(interaction.interaction_id));
-            assert_eq!(event.notification_state, NotificationState::Inbox);
-            assert_eq!(event.payload_json["evidence"]["screen_seq"], screen_seq);
-            let action = &event.payload_json["director_action"];
-            assert_eq!(action["kind"], "review_permission_request");
-            assert_eq!(
-                action["inspect_argv"][3],
-                interaction.interaction_id.to_string()
-            );
-            assert_eq!(action["inspect_argv"][5], event.event_id.to_string());
-            assert_eq!(action["inspect_argv"][7], director.to_string());
-            let inspect = PermissionInspectInput {
-                interaction_id: interaction.interaction_id,
-                event_id: event.event_id,
-                director_member_id: director,
-            };
-            let stored =
-                inspection_association(&fixture.fixture.conn, &fixture.fixture.run, &inspect)
-                    .unwrap();
-            assert_eq!(stored.event, *event);
-            let notice = get_message(
-                &fixture.fixture.conn,
-                event.message_id.expect("inbox message"),
-            )
-            .unwrap();
-            assert_eq!(
-                (notice.from_member_id, notice.to_member_id),
-                (member, director)
-            );
-            assert_eq!(notice.status, MessageStatus::Queued);
-            assert!(!notice.text.contains("/usr/bin/touch"));
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&notice.text).unwrap(),
-                event.payload_json
-            );
-            assert_eq!(
-                oldest_queued_message(&fixture.fixture.conn, director).unwrap(),
-                Some(head)
-            );
-
-            terminal
-                .resize(TerminalSize {
-                    rows: size.rows + 1,
-                    cols: size.cols + 1,
-                })
-                .unwrap();
-            terminal
-                .feed_observed(&opening, &mut controller.observer(&writer, &clock))
-                .unwrap();
-            clock.set_elapsed(Duration::from_millis(200));
-            controller
-                .poll(&terminal.snapshot(), &writer, &clock)
-                .unwrap();
-            assert_eq!(controller.active_episode_seq(), Some(1));
-            assert_eq!(committed(&fixture), 1);
-
-            let tx = fixture
-                .fixture
-                .conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .unwrap();
-            reservation.complete(&tx, NOW).unwrap();
-            tx.commit().unwrap();
-            assert_eq!(
-                oldest_queued_message(&fixture.fixture.conn, director).unwrap(),
-                Some(notice)
-            );
-
-            let idle = "claude-2.1.337-composer-259-tmux-member-warm-120";
-            terminal.resize(fixture_size(idle)).unwrap();
-            terminal
-                .feed_observed(
-                    &native_fixture_bytes(&bundled_screen(idle)),
-                    &mut controller.observer(&writer, &clock),
-                )
-                .unwrap();
-            assert!(controller.current_request().is_none());
-            clock.set_elapsed(Duration::from_millis(449));
-            controller
-                .poll(&terminal.snapshot(), &writer, &clock)
-                .unwrap();
-            assert_eq!(controller.active_episode_seq(), Some(1));
-            clock.set_elapsed(Duration::from_millis(450));
-            controller
-                .poll(&terminal.snapshot(), &writer, &clock)
-                .unwrap();
-            assert_eq!(controller.active_episode_seq(), None);
-            assert_eq!(
-                controller.status().eligibility,
-                InputEligibility::ComposerEmpty
-            );
-            yield_until(|| committed(&fixture) == 2);
-            let closed = event_at(&fixture, 2).event;
-            assert_eq!(closed.kind, RuntimeEventKind::InteractionClosed);
-            assert_eq!(closed.interaction_id, event.interaction_id);
-            assert!(
-                inspection_association(&fixture.fixture.conn, &fixture.fixture.run, &inspect)
-                    .is_err()
-            );
-
-            terminal.resize(size).unwrap();
-            terminal
-                .feed_observed(&opening, &mut controller.observer(&writer, &clock))
-                .unwrap();
-            clock.set_elapsed(Duration::from_millis(550));
-            controller
-                .poll(&terminal.snapshot(), &writer, &clock)
-                .unwrap();
-            let repeat = controller
-                .current_request()
-                .expect("same command opens a new request");
-            assert_eq!(repeat.episode_seq, 2);
-            assert!(repeat.request_generation > generation);
-            yield_until(|| committed(&fixture) == 3);
-            assert_ne!(
-                event_at(&fixture, 3).event.interaction_id,
-                event.interaction_id
-            );
-            assert!(
-                inspection_association(&fixture.fixture.conn, &fixture.fixture.run, &inspect)
-                    .is_err()
-            );
-            writer.finish(deadline());
-        }
-
-        #[test]
-        fn controller_quiet_poll_opens_one_episode_with_the_unchanged_parser_sequence() {
-            let mut fixture = WriterFixture::new();
-            configure(&mut fixture);
-            let hooks = Arc::new(Hooks::default());
-            let mut writer = start(&fixture, hooks);
-            let clock = fixture_clock();
-            let (mut controller, _child, mut terminal) =
-                started_controller(&mut fixture, &writer, &clock, Some(&behavior()));
-            terminal
-                .feed_observed(
-                    &form("write disposable.txt"),
-                    &mut controller.observer(&writer, &clock),
-                )
-                .unwrap();
-            let sequence = terminal.snapshot().screen_seq;
-            assert!(matches!(
-                controller.status().eligibility,
-                InputEligibility::Hold(GateReason::Candidate)
-            ));
-            clock.set_elapsed(Duration::from_millis(99));
-            controller
-                .poll(&terminal.snapshot(), &writer, &clock)
-                .unwrap();
-            assert_eq!(committed(&fixture), 0);
-            clock.set_elapsed(Duration::from_millis(100));
-            controller
-                .poll(&terminal.snapshot(), &writer, &clock)
-                .unwrap();
-            crate::runtime::writer::test_support::yield_until(|| committed(&fixture) == 1);
-            let view = storage::get_event(&fixture.fixture.conn, 1).unwrap();
-            let interaction = view
-                .interaction
-                .as_ref()
-                .expect("opening links its persisted episode");
-            assert_eq!(interaction.run_id, fixture.fixture.run.run_id);
-            assert_eq!(interaction.episode_seq, 1);
-            let event = &view.event;
-            assert_eq!(event.kind, RuntimeEventKind::InteractionOpened);
-            assert_eq!(event.interaction_id, Some(interaction.interaction_id));
-            assert_eq!(event.payload_json["evidence"]["screen_seq"], sequence);
-            assert_eq!(terminal.snapshot().screen_seq, sequence);
-            writer.finish(deadline());
-        }
-
-        #[test]
-        fn controller_actual_adapter_observes_transient_form_before_clear_without_opening() {
-            let mut fixture = WriterFixture::new();
-            configure(&mut fixture);
-            let hooks = Arc::new(Hooks::default());
-            let mut writer = start(&fixture, hooks);
-            let clock = fixture_clock();
-            let (mut controller, _child, mut terminal) =
-                started_controller(&mut fixture, &writer, &clock, Some(&behavior()));
-            let mut bytes = form("write disposable.txt");
-            bytes.extend_from_slice(b"\x1b[2J\x1b[Hworking");
-            terminal
-                .feed_observed(&bytes, &mut controller.observer(&writer, &clock))
-                .unwrap();
-            clock.set_elapsed(Duration::from_millis(100));
-            let status = controller
-                .poll(&terminal.snapshot(), &writer, &clock)
-                .unwrap();
-            assert!(matches!(status.eligibility, InputEligibility::Hold(_)));
-            assert_eq!(committed(&fixture), 0);
-            assert!(!status.retained_transition);
-            assert!(!status.retained_draft);
-            writer.finish(deadline());
-        }
-
-        #[test]
-        fn controller_typed_failures_keep_metadata_only_diagnostics_and_hold_input() {
-            for (reason, code) in [
-                (ObservationFailure::Parser, "parser_unavailable"),
-                (ObservationFailure::Detector, "detector_unavailable"),
-                (ObservationFailure::Sink, "sink_unavailable"),
-            ] {
-                let mut fixture = WriterFixture::new();
-                configure(&mut fixture);
-                let mut controller =
-                    ObservationController::new(&fixture.fixture.run, Some(&behavior())).unwrap();
-                controller
-                    .observer_failed(reason, &fixture_clock())
-                    .unwrap();
-                let status = controller.status();
-                assert!(matches!(status.eligibility, InputEligibility::Hold(_)));
-                assert_eq!(status.diagnostic.as_deref(), Some(code));
-                assert!(status.gap_count > 0);
-            }
-        }
-
-        #[test]
-        fn controller_started_validates_current_identity_and_is_single_use() {
-            let mut fixture = WriterFixture::new();
-            configure(&mut fixture);
-            let hooks = Arc::new(Hooks::default());
-            let mut writer = start(&fixture, hooks);
-            let clock = fixture_clock();
-            let mut controller = ObservationController::new(&fixture.fixture.run, None).unwrap();
-            let screen = TerminalState::new(TerminalSize { rows: 24, cols: 80 })
-                .unwrap()
-                .snapshot();
-            let small = TerminalState::new(TerminalSize { rows: 1, cols: 2 })
-                .unwrap()
-                .snapshot();
-            controller.poll(&small, &writer, &clock).unwrap();
-            assert_eq!(controller.health(&writer).geometry, None);
-            assert!(!controller.diagnostics.pending());
-            assert!(
-                controller
-                    .started(&fixture.fixture.run, &screen, &writer, &clock)
-                    .is_err()
-            );
-            let child = TestChild::spawn(std::path::Path::new("/bin/cat"), &[]);
-            running(&mut fixture, &child.identity());
-            let mut stale = fixture.fixture.run.clone();
-            stale.owner_epoch += 1;
-            assert!(
-                controller
-                    .started(&stale, &screen, &writer, &clock)
-                    .is_err()
-            );
-            controller
-                .started(&fixture.fixture.run, &screen, &writer, &clock)
-                .unwrap();
-            assert!(
-                controller
-                    .started(&fixture.fixture.run, &screen, &writer, &clock)
-                    .is_err()
-            );
-            controller.poll(&screen, &writer, &clock).unwrap();
-            controller.poll(&small, &writer, &clock).unwrap();
-            controller.poll(&small, &writer, &clock).unwrap();
-            let (entries, _) = controller.diagnostics.drain();
-            assert_eq!(entries[0].count, 1);
-            assert!(entries[0].message.contains("below the codex minimum"));
-            writer.finish(deadline());
-        }
-
-        #[test]
-        fn controller_exit_closes_the_open_episode_before_recording_the_real_native_signal() {
-            let mut fixture = WriterFixture::new();
-            configure(&mut fixture);
-            let hooks = Arc::new(Hooks::default());
-            let mut writer = start(&fixture, hooks);
-            let clock = fixture_clock();
-            let (mut controller, mut child, mut terminal) =
-                started_controller(&mut fixture, &writer, &clock, Some(&behavior()));
-            terminal
-                .feed_observed(
-                    &form("write disposable.txt"),
-                    &mut controller.observer(&writer, &clock),
-                )
-                .unwrap();
-            clock.set_elapsed(Duration::from_millis(100));
-            controller
-                .poll(&terminal.snapshot(), &writer, &clock)
-                .unwrap();
-            wait_until_within(Duration::from_secs(20), || committed(&fixture) == 1);
-            assert!(child.identity().matches().unwrap());
-            nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(i32::try_from(child.identity().pid).unwrap()),
-                nix::sys::signal::Signal::SIGTERM,
-            )
-            .unwrap();
-            let until = deadline();
-            let exit = loop {
-                if let Some(exit) = child.try_wait().unwrap() {
-                    break exit;
-                }
-                assert!(Instant::now() < until, "owned child signal exit");
-                std::thread::sleep(Duration::from_millis(2));
-            };
-            assert_eq!(exit.signal(), Some(15));
-            clock.set_elapsed(Duration::from_millis(200));
-            controller
-                .child_exited(ChildExit::Signal(15), &terminal.snapshot(), &writer, &clock)
-                .unwrap();
-            wait_until_within(Duration::from_secs(20), || committed(&fixture) == 3);
-            let kinds = crate::runtime::service::test_support::observation_services::kinds(
-                &fixture.fixture.conn,
-                fixture.fixture.run.run_id,
-            );
-            assert_eq!(
-                kinds,
-                ["interaction_opened", "interaction_closed", "runner_exited"]
-            );
-            let run = storage::get_run(&fixture.fixture.conn, fixture.fixture.run.run_id).unwrap();
-            assert_eq!(run.exit_code, None);
-            writer.finish(deadline());
-        }
-
-        fn publish_short_input_result(
-            fixture: &mut WriterFixture,
-            controller: &ObservationController,
-        ) {
-            let owner = fixture.fixture.run.owner();
-            let input = storage::test_support::reserve_input(
-                &mut fixture.fixture.conn,
-                &owner,
-                &storage::NewInput {
-                    operation_key: "prompt:stopped-by-short-write".into(),
-                    kind: storage::InputKind::Prompt,
-                    payload_digest: "d".repeat(64),
-                },
-            )
-            .unwrap();
-            storage::record_input_uncertain(
-                &mut fixture.fixture.conn,
-                &owner,
-                input.input_id,
-                storage::StopCause::ShortWrite,
-            )
-            .unwrap();
-            controller.publish_delivery_result(storage::input_delivery_result_cause(
-                input.input_id,
-                "unknown",
-                Some(storage::StopCause::ShortWrite),
-            ));
-        }
-
-        #[test]
-        fn controller_retains_both_superseded_originals_when_the_first_submit_hits_pressure() {
-            let mut fixture = WriterFixture::new();
-            configure(&mut fixture);
-            let behavior = behavior();
-            let hooks = Arc::new(Hooks::default());
-            hooks.pause(WriterBoundary::Receive);
-            let mut writer = start(&fixture, hooks.clone());
-            let release = Release(hooks.clone());
-            hooks.wait(WriterBoundary::Receive, 1);
-            let clock = fixture_clock();
-            let (mut controller, _child, mut terminal) =
-                started_controller(&mut fixture, &writer, &clock, Some(&behavior));
-            publish_short_input_result(&mut fixture, &controller);
-            controller
-                .poll(&terminal.snapshot(), &writer, &clock)
-                .unwrap();
-            assert_eq!(writer.status().pending_count, 1);
-            let mut last_opening_sequence = 0;
-            for index in 0..32 {
-                clock.set_elapsed(Duration::from_millis(index * 200));
-                terminal
-                    .feed(&form(&format!("write fixture-{index:02}.txt")))
-                    .unwrap();
-                last_opening_sequence = terminal.snapshot().screen_seq;
-                controller
-                    .observer(&writer, &clock)
-                    .observe(&terminal.snapshot())
-                    .unwrap();
-                clock.set_elapsed(Duration::from_millis(index * 200 + 100));
-                controller
-                    .poll(&terminal.snapshot(), &writer, &clock)
-                    .unwrap();
-                assert_eq!(writer.status().pending_count, index * 2 + 2);
-                assert!(!controller.has_pending());
-            }
-            assert_eq!(writer.status().pending_count, 64);
-            assert!(!writer.status().diagnostic.is_some());
-            assert_eq!(committed(&fixture), 0);
-            clock.set_elapsed(Duration::from_millis(8600));
-            let replacement = form("write final-original.txt");
-            assert_eq!(replacement[0], 0x1b);
-            terminal
-                .feed_observed(&replacement[..1], &mut controller.observer(&writer, &clock))
-                .unwrap();
-            assert!(terminal.snapshot().screen_seq > last_opening_sequence);
-            terminal
-                .feed_observed(&replacement[1..], &mut controller.observer(&writer, &clock))
-                .unwrap();
-            clock.set_elapsed(Duration::from_millis(8700));
-            let attempt = controller.poll(&terminal.snapshot(), &writer, &clock);
-            assert_retained_pressure(attempt, controller.status());
-            let original_sequence = terminal.snapshot().screen_seq;
-            assert!(controller.status().retained_transition);
-            assert!(controller.status().retained_draft);
-            assert_eq!(writer.status().pending_count, 64);
-            assert!(matches!(
-                controller.status().eligibility,
-                InputEligibility::Hold(_)
-            ));
-            let attempt = terminal.feed_observed(
-                b"\x1b[2J\x1b[Hlater output during the gap",
-                &mut controller.observer(&writer, &clock),
-            );
-            assert_retained_pressure(attempt, controller.status());
-            assert!(terminal.snapshot().screen_seq > original_sequence);
-            assert!(controller.status().retained_transition);
-            assert!(controller.status().retained_draft);
-            drop(release);
-            crate::runtime::writer::test_support::yield_until_within(PRESSURE_DRAIN_BUDGET, || {
-                let attempt = controller.poll(&terminal.snapshot(), &writer, &clock);
-                assert_retained_pressure(attempt, controller.status());
-                committed(&fixture) >= 66
-            });
-            let closed = event_at(&fixture, 65);
-            let opened = event_at(&fixture, 66);
-            assert_eq!(closed.event.kind, RuntimeEventKind::InteractionClosed);
-            assert_eq!(closed.event.payload_json["close_reason"], "superseded");
-            for (view, sequence, episode, screen) in [
-                (&closed, 65, 32, last_opening_sequence),
-                (&opened, 66, 33, original_sequence),
-            ] {
-                let interaction = view.interaction.as_ref().unwrap();
-                assert_eq!(view.event.run_id, fixture.fixture.run.run_id);
-                assert_eq!(view.event.event_seq, sequence);
-                assert_eq!(view.event.interaction_id, Some(interaction.interaction_id));
-                assert_eq!(interaction.episode_seq, episode);
-                assert_eq!(
-                    view.event.observed_at,
-                    crate::time::Clock::wall_stamp(&clock),
-                    "the supersede is observed at the clock's current moment"
-                );
-                assert_eq!(view.event.payload_json["evidence"]["screen_seq"], screen);
-            }
-            assert_eq!(opened.event.kind, RuntimeEventKind::InteractionOpened);
-            crate::runtime::writer::test_support::yield_until_within(PRESSURE_DRAIN_BUDGET, || {
-                let attempt = controller.poll(&terminal.snapshot(), &writer, &clock);
-                assert_retained_pressure(attempt, controller.status());
-                !controller.has_pending() && writer.status().pending_count == 0
-            });
-            assert_eq!(
-                writer.finish(Instant::now() + PRESSURE_DRAIN_BUDGET),
-                (0, 0)
-            );
-            assert_eq!(event_at(&fixture, 65).event, closed.event);
-            assert_eq!(event_at(&fixture, 66).event, opened.event);
-        }
-
-        struct GapRecoveryCase {
-            name: &'static str,
-            queues_delivery: bool,
-        }
-
-        const GAP_RECOVERY_CASES: &[GapRecoveryCase] = &[
-            GapRecoveryCase {
-                name: "no queued delivery",
-                queues_delivery: false,
-            },
-            GapRecoveryCase {
-                name: "delivery queued during the gap",
-                queues_delivery: true,
-            },
+    #[test]
+    fn health_geometry_matches_the_live_size_and_serializes_in_order() {
+        let runner = running(IDLE);
+        let mut health = runner.controller.health(&runner.writer);
+        health.validate().unwrap();
+        let value = serde_json::to_value(&health).unwrap();
+        let keys = value.as_object().unwrap().keys().collect::<Vec<_>>();
+        assert_eq!(keys[keys.len() - 2..], ["gap_open_since", "geometry"]);
+        let fields = value["geometry"].as_object().unwrap();
+        let expected = [
+            "rows",
+            "columns",
+            "min_rows",
+            "min_columns",
+            "below_minimum",
         ];
-
-        const IDLE_COMPOSER: &[u8] = b"\x1b[0m\x1b[2J\x1b[23;1HSynthetic state\r\nState end";
-
-        #[test]
-        fn controller_gap_recovery_reobserves_the_unchanged_screen_after_publishing_a_delivery() {
-            for case in GAP_RECOVERY_CASES {
-                let name = case.name;
-                let mut fixture = WriterFixture::new();
-                configure(&mut fixture);
-                fixture
-                    .fixture
-                    .conn
-                    .execute(
-                        "UPDATE member_runs SET coverage='unknown' WHERE run_id=?1",
-                        [fixture.fixture.run.run_id],
-                    )
-                    .unwrap();
-                fixture.fixture.run =
-                    storage::get_run(&fixture.fixture.conn, fixture.fixture.run.run_id).unwrap();
-                let behavior = BehaviorOverride::composer(ComposerCase {
-                    prompt: None,
-                    exec: None,
-                    ..ComposerCase::default()
-                });
-                let hooks = Arc::new(Hooks::default());
-                hooks.busy(WriterBoundary::Persist);
-                let mut writer = start(&fixture, hooks.clone());
-                let release = Release(hooks.clone());
-                let clock = fixture_clock();
-                let (mut controller, _child, mut terminal) =
-                    started_controller(&mut fixture, &writer, &clock, Some(&behavior));
-                wait_until_within(Duration::from_secs(20), || {
-                    writer.status().diagnostic.is_some()
-                });
-                terminal
-                    .feed_observed(IDLE_COMPOSER, &mut controller.observer(&writer, &clock))
-                    .unwrap();
-                clock.set_elapsed(Duration::from_millis(100));
-                let status = controller
-                    .poll(&terminal.snapshot(), &writer, &clock)
-                    .unwrap();
-                assert!(
-                    matches!(status.eligibility, InputEligibility::Hold(GateReason::Gap)),
-                    "{name}: a degraded writer holds input behind a gap: {:?}",
-                    status.eligibility
-                );
-                if case.queues_delivery {
-                    publish_short_input_result(&mut fixture, &controller);
-                }
-                drop(release);
-                wait_until_within(Duration::from_secs(20), || {
-                    let state = writer.status();
-                    state.diagnostic.is_none() && state.pending_count == 0
-                });
-                let mut status = controller.status();
-                for millis in [200, 300, 400] {
-                    clock.set_elapsed(Duration::from_millis(millis));
-                    status = controller
-                        .poll(&terminal.snapshot(), &writer, &clock)
-                        .unwrap();
-                }
-                assert!(
-                    matches!(status.eligibility, InputEligibility::ComposerEmpty),
-                    "{name}: the unchanged idle screen is re-observed after the gap closes: {:?}",
-                    status.eligibility
-                );
-                writer.finish(deadline());
-            }
-        }
-
-        #[test]
-        fn publish_delivery_result_queues_blocked_records_per_blocker_and_drops_a_queued_repeat() {
-            let mut fixture = WriterFixture::new();
-            configure(&mut fixture);
-            let controller =
-                ObservationController::new(&fixture.fixture.run, Some(&behavior())).unwrap();
-            let blocked = |blocker: i64| serde_json::json!({"kind":"input_delivery_stalled","input_id":null,"blocked_by_input_id":blocker,"waiting_since":NOW});
-            controller.publish_delivery_stalled(blocked(11));
-            controller.publish_delivery_stalled(blocked(12));
-            controller.publish_delivery_stalled(blocked(11));
-            let queued: Vec<serde_json::Value> = controller
-                .delivery_results
-                .lock()
-                .unwrap()
-                .iter()
-                .cloned()
-                .collect();
-            assert_eq!(queued, [blocked(11), blocked(12)]);
-        }
-
-        #[test]
-        fn controller_replaces_an_evidence_invalid_refusal_with_its_rejection_and_opens_no_gap() {
-            let mut fixture = WriterFixture::new();
-            configure(&mut fixture);
-            let hooks = Arc::new(Hooks::default());
-            let mut writer = start(&fixture, hooks);
-            let clock = fixture_clock();
-            let (mut controller, _child, terminal) =
-                started_controller(&mut fixture, &writer, &clock, Some(&behavior()));
-            let forged = TransitionDraft {
-                run_id: fixture.fixture.run.run_id,
-                episode_seq: None,
-                classification: None,
-                kind: RuntimeEventKind::CoverageUnknown,
-                observed_at: NOW.into(),
-                evidence_json: serde_json::json!({"forged": true}),
-                close_reason: None,
-                cause_json: Some(serde_json::json!({"kind":"coverage_unknown"})),
-            };
-            let update = controller.update(vec![forged]);
-            controller.retain(update).unwrap();
-            clock.set_elapsed(Duration::from_millis(100));
-            let status = controller
-                .poll(&terminal.snapshot(), &writer, &clock)
-                .unwrap();
-            assert_eq!(status.gap_count, 0, "{status:?}");
-            assert_eq!(status.diagnostic, None, "{status:?}");
-            assert!(!status.retained_transition, "{status:?}");
-            assert!(!controller.has_pending());
-            wait_until_within(Duration::from_secs(20), || {
-                committed(&fixture) == 1 && writer.status().pending_count == 0
-            });
-            let state = writer.status();
-            assert_eq!(state.diagnostic, None, "{state:?}");
-            assert_eq!(state.gap_count, 0, "{state:?}");
-            let event = event_at(&fixture, 1).event;
-            assert_eq!(event.kind, RuntimeEventKind::RunnerDegraded);
-            let cause = &event.payload_json["cause"];
-            assert_eq!(cause["kind"], "event_rejected");
-            assert_eq!(cause["rejected_kind"], "coverage_unknown");
-            assert_eq!(cause["rejected_observed_at"], NOW);
-            assert!(
-                cause["error"]
-                    .as_str()
-                    .is_some_and(|error| !error.is_empty()),
-                "{cause}"
-            );
-            assert_eq!(
-                event.payload_json["evidence"]["rule_id"],
-                "runner-lifecycle"
-            );
-            assert_eq!(
-                event.payload_json["evidence"]["screen_seq"],
-                terminal.snapshot().screen_seq
-            );
-            assert_eq!(controller.status().gap_count, 0);
-            writer.finish(deadline());
-        }
+        assert_eq!(fields.keys().collect::<Vec<_>>(), expected);
+        let geometry = health.geometry.as_mut().unwrap();
+        assert_eq!(geometry.columns, runner.transport.snapshot().cols);
+        geometry.below_minimum = !geometry.below_minimum;
+        assert!(health.validate().is_err());
     }
 
-    fn observe_claude_fixture(version: &str, id: &str) -> ScreenObservation {
-        observe_bundled(
-            CodingAgent::Claude,
-            version,
-            &replay_as_captured(id, |_| {}, None),
+    #[test]
+    fn generation_exhaustion_fences_even_complete_permission_evidence() {
+        let mut runner = running(TIP);
+        runner.run_for(ms(110));
+        let screen = runner.transport.snapshot();
+        let controller = &mut runner.controller;
+        let clock = runner.clock.as_ref();
+        let writer = &runner.writer;
+        assert!(controller.current_request().is_some());
+        controller.request_generation = u64::MAX;
+        let err = controller
+            .observer_failed(ObservationFailure::Parser, clock)
+            .unwrap_err();
+        assert!(err.message().contains("generation exhausted"));
+        assert!(controller.current_request().is_none());
+        let observed = controller.detector.observe(&screen).unwrap();
+        assert_eq!(observed.match_evidence, MatchEvidence::Complete);
+        let err = controller
+            .observer(writer, clock)
+            .observe(&screen)
+            .unwrap_err();
+        assert!(err.message().contains("generation exhausted"));
+        assert!(controller.current_request().is_none());
+        clock.advance(ms(110));
+        controller.poll(&screen, writer, clock).unwrap();
+        assert_eq!(controller.request_generation(), u64::MAX);
+        assert!(controller.current_request().is_none());
+    }
+
+    #[test]
+    fn permission_inspection_observed_authority_has_no_debug_or_serialized_representation() {
+        assert_not_impl!(ObservedRequest: std::fmt::Debug, serde::Serialize);
+    }
+
+    #[test]
+    fn regressed_clock_and_output_sequence_fail_without_a_recoverable_gap() {
+        let mut runner = running(IDLE);
+        let mut screen = runner.transport.snapshot();
+        let clock = runner.clock.as_ref();
+        let controller = &mut runner.controller;
+        let writer = &runner.writer;
+        clock.advance(ms(1));
+        let now = clock.elapsed();
+        controller.poll(&screen, writer, clock).unwrap();
+        clock.set_elapsed(now - ms(1));
+        let err = controller.poll(&screen, writer, clock).unwrap_err();
+        assert!(err.message().contains("clock regressed"));
+        clock.set_elapsed(now);
+        screen.screen_seq = 0;
+        let err = controller
+            .observer(writer, clock)
+            .observe(&screen)
+            .unwrap_err();
+        assert!(err.message().contains("sequence regressed"));
+        assert_eq!(controller.status().gap_count, 0);
+        assert_eq!(controller.status().diagnostic, None);
+    }
+
+    fn queue_delivery(fixture: &mut Fixture, controller: &ObservationController) {
+        let owner = fixture.run.owner();
+        let input = storage::test_support::reserve_input(
+            &mut fixture.conn,
+            &owner,
+            &storage::NewInput {
+                operation_key: "prompt:short".into(),
+                kind: storage::InputKind::Prompt,
+                payload_digest: "d".repeat(64),
+            },
         )
+        .unwrap();
+        let cause = storage::StopCause::ShortWrite;
+        storage::record_input_uncertain(&mut fixture.conn, &owner, input.input_id, cause).unwrap();
+        controller.publish_delivery_result(storage::input_delivery_result_cause(
+            input.input_id,
+            "unknown",
+            Some(cause),
+        ));
     }
 
-    mod bundled_claude_auto_tracker {
-        use crate::runtime::observation::tests::*;
-
-        const CLAUDE_VERSION: &str = "2.1.302";
-
-        const TIP_FORM: &str = "claude-2.1.302-access-permission-1";
-        const TIP_ALLOW_PRE_STAGE: &str = "claude-2.1.302-access-allow-pre-stage-1";
-        const TIP_ALLOW_RUNNING: &str = "claude-2.1.302-access-allow-running-1";
-
-        #[test]
-        fn tracker_opens_one_permission_episode_for_the_tip_form_and_closes_it_once_the_command_runs()
-         {
-            let mut run = Run::new(|id| observe_claude_fixture(CLAUDE_VERSION, id));
-            let form = run.episode(TIP_FORM, 0, 300);
-            assert_eq!(form.len(), 1, "{form:?}");
-            assert_eq!(form[0].kind, RuntimeEventKind::InteractionOpened);
-            assert_eq!(
-                form[0].classification,
-                Some(InteractionClass::PermissionRequest)
-            );
-            let pre_stage = run.episode(TIP_ALLOW_PRE_STAGE, 350, 600);
-            assert!(pre_stage.is_empty(), "{pre_stage:?}");
-            let running = run.episode(TIP_ALLOW_RUNNING, 650, 1100);
-            assert_eq!(running.len(), 1, "{running:?}");
-            assert_eq!(running[0].kind, RuntimeEventKind::InteractionClosed);
-            assert_eq!(running[0].episode_seq, form[0].episode_seq);
-            assert_eq!(
-                running[0].close_reason,
-                Some(InteractionCloseReason::NotVisible)
-            );
-        }
-
-        #[test]
-        fn tracker_keeps_the_claude_request_open_until_the_editor_boundaries_return() {
-            const WARM: &str = "claude-2.1.337-composer-259-tmux-member-warm-120";
-            const CUT: &str = "missing closing border";
-            let mut run = Run::new(|id| {
-                if id == CUT {
-                    let screen = replay_as_captured(WARM, |lines| lines[37].clear(), None);
-                    let observed = observe_bundled(CodingAgent::Claude, CLAUDE_VERSION, &screen);
-                    assert!(!observed.verified_noninteraction);
-                    observed
-                } else {
-                    observe_claude_fixture(CLAUDE_VERSION, id)
-                }
-            });
-            let opened = run.episode(TIP_FORM, 0, 300);
-            assert_eq!(opened.len(), 1, "{opened:?}");
-            assert_eq!(opened[0].kind, RuntimeEventKind::InteractionOpened);
-            let unresolved = run.episode(CUT, 350, 950);
-            assert!(unresolved.is_empty(), "{unresolved:?}");
-            let closed = run.episode(WARM, 1000, 1600);
-            assert_eq!(closed.len(), 1, "{closed:?}");
-            assert_eq!(closed[0].kind, RuntimeEventKind::InteractionClosed);
-            assert_eq!(closed[0].episode_seq, opened[0].episode_seq);
-        }
+    #[test]
+    fn gap_recovery_publishes_queued_delivery_and_readmits_the_unchanged_editor() {
+        let mut runner = running(IDLE);
+        let seq = runner.transport.snapshot().screen_seq;
+        assert_eq!(runner.eligibility(), ComposerEmpty);
+        runner
+            .controller
+            .observer_failed(ObservationFailure::Parser, runner.clock.as_ref())
+            .unwrap();
+        let mut health = runner.controller.health(&runner.writer);
+        assert_eq!(health.eligibility, Hold(Gap));
+        assert_eq!(health.diagnostic.as_deref(), Some("parser_unavailable"));
+        health.validate().unwrap();
+        health.gap_open_since = Some("2026-10-26T16:40:00+01:00".into());
+        assert!(health.validate().is_err());
+        queue_delivery(&mut runner.fixture, &runner.controller);
+        runner.settle();
+        let degraded = "runner_degraded";
+        let events = [degraded, degraded, "input_delivery_result"];
+        assert_eq!(runner.event_kinds(), events);
+        let gaps = runner.payloads("runner_degraded");
+        assert_eq!(gaps[0]["cause"]["kind"], "observer_error");
+        assert_eq!(gaps[1]["cause"]["kind"], "storage_recovered");
+        assert_eq!(runner.transport.snapshot().screen_seq, seq);
+        assert_eq!(runner.eligibility(), ComposerEmpty);
     }
 
-    mod bundled_claude_2_1_312_tracker {
-        use crate::runtime::observation::tests::*;
-
-        const DIALOG_A: &str = "claude-auto-default-nudge";
-        const NOTICE: &str = "claude-question-pending-notice";
-        const READ: &str = "claude-read-file-permission";
-        const BATCHED: [&str; 2] = [
-            "claude-2.1.312-read-file-batched-permission-1",
-            "claude-2.1.312-read-file-batched-allow-post-stage-1",
-        ];
-
-        fn replay_run() -> Run {
-            Run::new(|id| observe_claude_fixture("2.1.312", id))
-        }
-
-        #[test]
-        fn tracker_replaces_the_pending_notice_with_dialog_a_after_the_draft_is_cleared() {
-            let mut run = replay_run();
-            let notice = run.episode("claude-2.1.312-question-pending-notice-1", 0, 300);
-            assert_eq!(notice.len(), 1, "{notice:?}");
-            assert_eq!(notice[0].kind, RuntimeEventKind::InteractionOpened);
-            assert_eq!(notice[0].classification, Some(InteractionClass::Question));
-            assert_eq!(notice[0].evidence_json["rule_id"], NOTICE);
-            let cleared = run.episode("claude-2.1.312-question-pending-after-clear-1", 350, 900);
-            assert_eq!(cleared.len(), 2, "{cleared:?}");
-            assert_eq!(cleared[0].kind, RuntimeEventKind::InteractionClosed);
-            assert_eq!(cleared[0].episode_seq, notice[0].episode_seq);
-            assert_eq!(cleared[1].kind, RuntimeEventKind::InteractionOpened);
-            assert_eq!(cleared[1].classification, Some(InteractionClass::Question));
-            assert_eq!(cleared[1].evidence_json["rule_id"], DIALOG_A);
-            assert_ne!(cleared[1].episode_seq, notice[0].episode_seq);
-        }
-
-        #[test]
-        fn tracker_closes_the_pending_notice_without_dialog_a_after_the_draft_is_sent() {
-            let mut run = replay_run();
-            let notice = run.episode("claude-2.1.312-question-pending-send-notice-1", 0, 300);
-            assert_eq!(notice.len(), 1, "{notice:?}");
-            assert_eq!(notice[0].evidence_json["rule_id"], NOTICE);
-            let sent = run.episode("claude-2.1.312-question-pending-after-send-1", 350, 900);
-            assert_eq!(sent.len(), 1, "{sent:?}");
-            assert_eq!(sent[0].kind, RuntimeEventKind::InteractionClosed);
-            assert_eq!(sent[0].episode_seq, notice[0].episode_seq);
-            assert_eq!(
-                sent[0].close_reason,
-                Some(InteractionCloseReason::NotVisible)
-            );
-            let idle = run.episode(
-                "claude-2.1.312-question-pending-after-send-idle-1",
-                950,
-                1400,
-            );
-            assert!(idle.is_empty(), "no Dialog A episode opens: {idle:?}");
-        }
-
-        #[test]
-        fn tracker_closes_dialog_a_once_its_decline_returns_the_composer() {
-            let mut run = replay_run();
-            let opened = run.episode("claude-2.1.312-auto-default-decline-pre-stage-1", 0, 300);
-            assert_eq!(opened.len(), 1, "{opened:?}");
-            let moved = run.episode(
-                "claude-2.1.312-auto-default-decline-post-stage-1-1",
-                350,
-                700,
-            );
-            assert!(
-                moved.is_empty(),
-                "a focus move keeps the episode: {moved:?}"
-            );
-            let closed = run.episode(
-                "claude-2.1.312-auto-default-decline-continuation-1",
-                750,
-                1300,
-            );
-            assert_eq!(closed.len(), 1, "{closed:?}");
-            assert_eq!(closed[0].kind, RuntimeEventKind::InteractionClosed);
-            assert_eq!(closed[0].episode_seq, opened[0].episode_seq);
-        }
-
-        #[test]
-        fn tracker_supersedes_the_first_batched_read_with_the_second_after_its_allow() {
-            let mut run = replay_run();
-            let first = run.episode(BATCHED[0], 0, 300);
-            assert_eq!(first.len(), 1, "{first:?}");
-            assert_eq!(first[0].kind, RuntimeEventKind::InteractionOpened);
-            assert_eq!(first[0].evidence_json["rule_id"], READ);
-            let second = run.episode(BATCHED[1], 350, 900);
-            assert_eq!(second.len(), 2, "{second:?}");
-            assert_eq!(second[0].kind, RuntimeEventKind::InteractionClosed);
-            assert_eq!(
-                second[0].close_reason,
-                Some(InteractionCloseReason::Superseded)
-            );
-            assert_eq!(second[0].episode_seq, first[0].episode_seq);
-            assert_eq!(second[1].kind, RuntimeEventKind::InteractionOpened);
-            assert_eq!(second[1].evidence_json["rule_id"], READ);
-            assert_ne!(second[1].episode_seq, first[0].episode_seq);
-        }
+    #[test]
+    fn queued_stalls_are_deduplicated_per_blocker_before_persistence() {
+        let runner = running(IDLE);
+        let controller = &runner.controller;
+        let blocked = |id: i64| {
+            json!({
+                "kind":"input_delivery_stalled", "input_id":null,
+                "blocked_by_input_id":id, "waiting_since":runner.clock.wall_stamp()
+            })
+        };
+        controller.publish_delivery_stalled(blocked(11));
+        controller.publish_delivery_stalled(blocked(12));
+        controller.publish_delivery_stalled(blocked(11));
+        let queue = controller.delivery_results.lock().unwrap();
+        assert_eq!(*queue, [blocked(11), blocked(12)]);
     }
 
-    mod bundled_claude_ask_user_question_tracker {
-        use crate::runtime::observation::tests::*;
+    #[test]
+    fn invalid_evidence_is_replaced_at_the_original_sequence_without_a_gap() {
+        let mut runner = running(IDLE);
+        let controller = &mut runner.controller;
+        let stamp = runner.clock.wall_stamp();
+        let seq = runner.transport.snapshot().screen_seq;
+        let cause = json!({"kind":"coverage_unknown"});
+        let kind = RuntimeEventKind::CoverageUnknown;
+        let mut forged = controller.lifecycle(kind, cause, &stamp, seq).unwrap();
+        forged.evidence_json = json!({"forged":true});
+        controller.retain(controller.update(vec![forged])).unwrap();
+        runner.settle();
+        assert_eq!(runner.event_kinds(), ["runner_degraded"]);
+        let event = storage::get_event(&runner.fixture.conn, 1).unwrap().event;
+        assert_eq!(event.event_seq, 1);
+        let cause = &event.payload_json["cause"];
+        assert_eq!(cause["kind"], "event_rejected");
+        assert_eq!(cause["rejected_kind"], "coverage_unknown");
+        assert_eq!(cause["rejected_observed_at"], stamp);
+        let evidence = &event.payload_json["evidence"];
+        assert_eq!(evidence["screen_seq"], seq);
+        assert_eq!(evidence["rule_id"], "runner-lifecycle");
+        let health = runner.controller.health(&runner.writer);
+        assert_eq!(health.gap_count, 0);
+        assert!(!health.degraded);
+    }
 
-        const FORM_RULE: &str = "claude-ask-user-question";
-        const REVIEW_RULE: &str = "claude-ask-user-question-review";
+    fn prepared(hooks: Arc<Hooks>) -> (WriterFixture, ObservationController, EventWriter) {
+        let mut db = WriterFixture::new();
+        let fixture = &mut db.fixture;
+        let id = fixture.run.run_id;
+        let version = "UPDATE member_runs SET native_version=?1 WHERE run_id=?2";
+        let params = rusqlite::params![SYNTHETIC_VERSION, id];
+        fixture.conn.execute(version, params).unwrap();
+        fixture.run = storage::get_run(&fixture.conn, id).unwrap();
+        let behavior = BehaviorOverride::permission(PermissionScenario::RequestOnly);
+        let controller = ObservationController::new(&fixture.run, Some(&behavior)).unwrap();
+        let writer = start(&db, hooks);
+        let fixture = &mut db.fixture;
+        let running = "UPDATE member_runs SET status='running',child_pid=owner_pid,
+                       child_start_identity=owner_start_identity,started_at=?1 WHERE run_id=?2";
+        let params = rusqlite::params![fixture_clock().wall_stamp(), id];
+        fixture.conn.execute(running, params).unwrap();
+        fixture.run = storage::get_run(&fixture.conn, id).unwrap();
+        (db, controller, writer)
+    }
 
-        fn replay_run() -> Run {
-            Run::new(|id| observe_claude_fixture("2.1.322", id))
-        }
+    #[test]
+    fn startup_requires_matching_coverage_epoch_and_a_single_start() {
+        let (db, mut controller, writer) = prepared(Arc::default());
+        let mut mismatched = controller.run.clone();
+        mismatched.coverage = storage::Coverage::Unknown;
+        assert!(ObservationController::new(&mismatched, None).is_err());
+        let mut stale = db.fixture.run.clone();
+        stale.owner_epoch += 1;
+        let screen = screen_of(b"");
+        let clock = fixture_clock();
+        let mut start = |run| controller.started(run, &screen, &writer, &clock);
+        assert!(start(&stale).is_err());
+        start(&db.fixture.run).unwrap();
+        assert!(start(&db.fixture.run).is_err());
+    }
 
-        #[test]
-        fn tracker_keeps_one_question_episode_across_the_form_and_closes_it_on_the_idle_composer() {
-            let mut run = replay_run();
-            let opened = run.episode("claude-2.1.322-ask-tabs-tmux-120-1", 0, 300);
-            assert_eq!(opened.len(), 1, "{opened:?}");
-            assert_eq!(opened[0].kind, RuntimeEventKind::InteractionOpened);
-            assert_eq!(opened[0].classification, Some(InteractionClass::Question));
-            assert_eq!(opened[0].evidence_json["rule_id"], FORM_RULE);
-            let mut at = 350;
-            for id in [
-                "claude-2.1.322-ask-tabs-tmux-120-2",
-                "claude-2.1.322-ask-review-tmux-120-1",
-                "claude-2.1.322-ask-review-tmux-120-2",
-            ] {
-                let moved = run.episode(id, at, at + 300);
-                assert!(moved.is_empty(), "{id} keeps the episode: {moved:?}");
-                at += 350;
+    #[test]
+    fn parser_reports_a_transient_candidate_before_the_same_read_clears_it() {
+        struct Visits<'a>(OrderedObservation<'a>, Vec<InputEligibility>);
+        impl ScreenObserver for Visits<'_> {
+            fn input_health(&self) -> ObservationHealth {
+                self.0.input_health()
             }
-            let closed = run.episode("claude-2.1.322-ask-single-closed-tmux-120-1", at, at + 550);
-            assert_eq!(closed.len(), 1, "{closed:?}");
-            assert_eq!(closed[0].kind, RuntimeEventKind::InteractionClosed);
-            assert_eq!(closed[0].episode_seq, opened[0].episode_seq);
-            assert_eq!(
-                closed[0].close_reason,
-                Some(InteractionCloseReason::NotVisible)
-            );
+            fn parser_failure(&mut self) -> Result<()> {
+                self.0.parser_failure()
+            }
+            fn observe(&mut self, screen: &ScreenSnapshot) -> Result<()> {
+                self.0.observe(screen)?;
+                self.1.push(self.0.input_health().eligibility);
+                Ok(())
+            }
         }
+        let (db, mut controller, writer) = prepared(Arc::default());
+        let mut terminal = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
+        let clock = fixture_clock();
+        controller
+            .started(&db.fixture.run, &terminal.snapshot(), &writer, &clock)
+            .unwrap();
+        let mut visits = Visits(controller.observer(&writer, &clock), Vec::new());
+        let bytes = format!(
+            "\x1b[19;1H{}\x1b[2J\x1b[Hworking",
+            lines("write one").join("\r\n")
+        );
+        terminal
+            .feed_observed(bytes.as_bytes(), &mut visits)
+            .unwrap();
+        assert!(visits.1.contains(&Hold(Candidate)));
+        assert_eq!(visits.1.last(), Some(&Hold(Unknown)));
+        clock.advance(ms(100));
+        controller
+            .poll(&terminal.snapshot(), &writer, &clock)
+            .unwrap();
+        assert_eq!(controller.next_event_seq, 1);
+        assert!(!controller.has_pending());
+    }
 
-        #[test]
-        fn tracker_opens_the_review_screen_as_the_same_question_class() {
-            let mut run = replay_run();
-            let opened = run.episode("claude-2.1.322-ask-review-tmux-120-2", 0, 300);
-            assert_eq!(opened.len(), 1, "{opened:?}");
-            assert_eq!(opened[0].classification, Some(InteractionClass::Question));
-            assert_eq!(opened[0].evidence_json["rule_id"], REVIEW_RULE);
+    fn stable_form(
+        controller: &mut ObservationController,
+        writer: &EventWriter,
+        clock: &TestClock,
+        index: u64,
+    ) -> ScreenSnapshot {
+        let operation = format!("write file-{index}");
+        let mut screen = terminal(&lines(&operation), 80, false).snapshot();
+        screen.screen_seq = index * 10 + 4;
+        controller.observer(writer, clock).observe(&screen).unwrap();
+        clock.advance(ms(100));
+        controller.poll(&screen, writer, clock).unwrap();
+        screen
+    }
+
+    #[test]
+    fn delayed_exit_preserves_signal_order_and_time_and_fences_later_loss() {
+        let hooks = Arc::new(Hooks::default());
+        let (db, mut controller, writer) = prepared(hooks.clone());
+        let clock = fixture_clock();
+        controller
+            .started(&db.fixture.run, &screen_of(b""), &writer, &clock)
+            .unwrap();
+        let screen = stable_form(&mut controller, &writer, &clock, 1);
+        yield_until(|| writer.status().pending_count == 0);
+        hooks.busy(WriterBoundary::Persist);
+        let release = Release(hooks);
+        clock.advance(ms(200));
+        let stamp = clock.wall_stamp();
+        controller
+            .child_exited(ChildExit::Signal(15), &screen, &writer, &clock)
+            .unwrap();
+        yield_until(|| writer.status().diagnostic.is_some());
+        clock.advance(ms(200));
+        controller.poll(&screen, &writer, &clock).unwrap();
+        let health = controller.health(&writer);
+        assert_eq!(health.diagnostic.as_deref(), Some("sink_unavailable"));
+        assert!(health.writer_diagnostic.is_some());
+        health.validate().unwrap();
+        drop(release);
+        yield_until(|| writer.status().pending_count == 0);
+        let events = || kinds(&db.fixture.conn, db.fixture.run.run_id);
+        assert_eq!(
+            events(),
+            ["interaction_opened", "interaction_closed", "runner_exited"]
+        );
+        let exit = storage::get_event(&db.fixture.conn, 3).unwrap().event;
+        assert_eq!(exit.observed_at, stamp);
+        assert_eq!(exit.payload_json["cause"]["exit_signal"], 15);
+        assert_eq!(controller.status().gap_count, 0);
+        controller
+            .observer_failed(ObservationFailure::Parser, &clock)
+            .unwrap();
+        controller.poll(&screen, &writer, &clock).unwrap();
+        let health = controller.health(&writer);
+        assert_eq!(health.eligibility, Hold(Gap));
+        assert_eq!(health.gap_open_since, None);
+        assert_eq!(controller.unsaved_gap_count(), 1);
+        assert_eq!(health.pending_count, 0);
+        assert_eq!(events().len(), 3);
+    }
+
+    #[test]
+    fn full_channel_retries_both_original_supersession_events_in_order() {
+        let hooks = Arc::new(Hooks::default());
+        hooks.pause(WriterBoundary::Receive);
+        let (mut db, mut controller, mut writer) = prepared(hooks.clone());
+        let release = Release(hooks);
+        let clock = fixture_clock();
+        let mut screen = screen_of(b"");
+        controller
+            .started(&db.fixture.run, &screen, &writer, &clock)
+            .unwrap();
+        queue_delivery(&mut db.fixture, &controller);
+        controller.poll(&screen, &writer, &clock).unwrap();
+        for index in 1..=32 {
+            stable_form(&mut controller, &writer, &clock, index);
         }
-
-        #[test]
-        fn tracker_continues_the_pending_notice_into_the_form_in_one_episode() {
-            let mut run = replay_run();
-            let notice = run.episode("claude-2.1.312-question-pending-notice-1", 0, 300);
-            assert_eq!(notice.len(), 1, "{notice:?}");
-            assert_eq!(notice[0].classification, Some(InteractionClass::Question));
-            assert_eq!(
-                notice[0].evidence_json["rule_id"],
-                "claude-question-pending-notice"
-            );
-            let form = run.episode("claude-2.1.322-ask-pending-tmux-120-1", 350, 900);
-            assert!(
-                form.is_empty(),
-                "the form continues the notice's episode: {form:?}"
-            );
+        assert_eq!(writer.status().pending_count, 64);
+        assert!(!controller.has_pending());
+        screen = stable_form(&mut controller, &writer, &clock, 33);
+        let stamp = clock.wall_stamp();
+        let health = controller.health(&writer);
+        health.validate().unwrap();
+        assert_eq!(health.eligibility, Hold(Gap));
+        assert_eq!(health.diagnostic.as_deref(), Some("sink_unavailable"));
+        assert_eq!(health.gap_open_since.as_ref(), Some(&stamp));
+        assert!(controller.status().retained_transition);
+        assert_eq!(controller.pending_transition_count(), 2);
+        clock.advance(ms(300));
+        let mut later = screen_of(b"later output during the gap");
+        later.screen_seq = screen.screen_seq + 1;
+        controller
+            .observer(&writer, &clock)
+            .observe(&later)
+            .unwrap();
+        drop(release);
+        yield_until(|| writer.status().pending_count == 0);
+        controller.poll(&later, &writer, &clock).unwrap();
+        assert!(!controller.has_pending());
+        assert_eq!(
+            writer.finish(Instant::now() + Duration::from_secs(10)),
+            (0, 0)
+        );
+        for (seq, kind, episode) in [(65, InteractionClosed, 32), (66, InteractionOpened, 33)] {
+            let view = storage::get_event(&db.fixture.conn, seq).unwrap();
+            let event = view.event;
+            assert_eq!(event.kind, kind, "{seq}");
+            assert_eq!(event.event_seq, seq, "{seq}");
+            assert_eq!(view.interaction.unwrap().episode_seq, episode, "{seq}");
+            assert_eq!(event.observed_at, stamp, "{seq}");
+            let evidence = &event.payload_json["evidence"];
+            assert_eq!(evidence["screen_seq"], episode * 10 + 4, "{seq}");
+            if kind == InteractionClosed {
+                assert_eq!(event.payload_json["close_reason"], "superseded", "{seq}");
+            }
         }
     }
 }

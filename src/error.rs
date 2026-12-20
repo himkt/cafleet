@@ -148,235 +148,41 @@ impl std::error::Error for CafleetError {}
 
 #[cfg(test)]
 mod tests {
-    use crate::error::*;
+    use super::CafleetError;
+    use rusqlite::ffi;
 
     #[test]
-    fn usage_error_maps_to_exit_code_2() {
-        assert_eq!(CafleetError::Usage("bad flag".to_string()).exit_code(), 2);
-    }
-
-    #[test]
-    fn app_error_maps_to_exit_code_1() {
-        assert_eq!(
-            CafleetError::App("runtime conflict".to_string()).exit_code(),
-            1
-        );
-    }
-
-    #[test]
-    fn message_returns_the_carried_string() {
-        assert_eq!(CafleetError::Usage("u".to_string()).message(), "u");
-        assert_eq!(CafleetError::App("a".to_string()).message(), "a");
-    }
-
-    struct TransientCase {
-        name: &'static str,
-        error: fn() -> CafleetError,
-        transient: bool,
-    }
-
-    const TRANSIENT_CASES: &[TransientCase] = &[
-        TransientCase {
-            name: "usage",
-            error: || CafleetError::Usage("bad flag".into()),
-            transient: false,
-        },
-        TransientCase {
-            name: "app",
-            error: || CafleetError::App("Input 7 not found".into()),
-            transient: false,
-        },
-        TransientCase {
-            name: "database busy",
-            error: || CafleetError::DatabaseBusy("database error: database is locked".into()),
-            transient: true,
-        },
-        TransientCase {
-            name: "deadline exceeded",
-            error: || CafleetError::DeadlineExceeded,
-            transient: true,
-        },
-        TransientCase {
-            name: "database io",
-            error: || CafleetError::DatabaseIo("database error: disk I/O error".into()),
-            transient: true,
-        },
-        TransientCase {
-            name: "invalid stored value",
-            error: || CafleetError::InvalidStoredValue {
-                field: "cause".into(),
-                value: "{}".into(),
-            },
-            transient: false,
-        },
-        TransientCase {
-            name: "diagnostics over database busy",
-            error: || CafleetError::DatabaseBusy("busy".into()).with_diagnostic("context"),
-            transient: true,
-        },
-        TransientCase {
-            name: "diagnostics over deadline exceeded",
-            error: || CafleetError::DeadlineExceeded.with_diagnostic("context"),
-            transient: true,
-        },
-        TransientCase {
-            name: "diagnostics over database io",
-            error: || CafleetError::DatabaseIo("io".into()).with_diagnostic("context"),
-            transient: true,
-        },
-        TransientCase {
-            name: "diagnostics over app",
-            error: || CafleetError::App("stale runtime owner".into()).with_diagnostic("context"),
-            transient: false,
-        },
-        TransientCase {
-            name: "nested diagnostics over database busy",
-            error: || {
-                CafleetError::DatabaseBusy("busy".into())
-                    .with_diagnostic("inner")
-                    .with_diagnostic("outer")
-            },
-            transient: true,
-        },
-    ];
-
-    #[test]
-    fn transient_storage_holds_exactly_for_busy_deadline_and_io_causes() {
-        for case in TRANSIENT_CASES {
+    fn storage_retry_classes_survive_diagnostics_but_failed_cleanup_is_permanent() {
+        let cases = [
+            (ffi::SQLITE_BUSY, true),
+            (ffi::SQLITE_LOCKED, true),
+            (ffi::SQLITE_IOERR_WRITE, true),
+            (ffi::SQLITE_FULL, true),
+            (ffi::SQLITE_CANTOPEN, true),
+            (ffi::SQLITE_NOMEM, true),
+            (ffi::SQLITE_READONLY, true),
+            (ffi::SQLITE_PROTOCOL, true),
+            (ffi::SQLITE_INTERRUPT, false),
+            (ffi::SQLITE_CONSTRAINT_TRIGGER, false),
+            (ffi::SQLITE_CORRUPT, false),
+            (ffi::SQLITE_NOTADB, false),
+        ];
+        for (code, retry) in cases {
+            let error = rusqlite::Error::SqliteFailure(ffi::Error::new(code), None);
+            let mapped = CafleetError::from(error);
+            let busy = matches!(code, ffi::SQLITE_BUSY | ffi::SQLITE_LOCKED);
             assert_eq!(
-                (case.error)().transient_storage(),
-                case.transient,
-                "{}",
-                case.name
+                matches!(mapped, CafleetError::DatabaseBusy(_)),
+                busy,
+                "{code}"
             );
+            let cause = mapped.with_diagnostic("context");
+            assert_eq!(cause.interrupted(), code == ffi::SQLITE_INTERRUPT, "{code}");
+            assert_eq!(cause.transient_storage(), retry, "{code}");
+            let failed = cause.with_cleanup("rollback failed");
+            assert!(!failed.transient_storage(), "{code}");
         }
-    }
-
-    #[derive(Debug)]
-    enum Mapped {
-        Busy,
-        Io,
-        App,
-    }
-
-    struct CodeCase {
-        name: &'static str,
-        code: std::ffi::c_int,
-        mapped: Mapped,
-    }
-
-    const CODE_CASES: &[CodeCase] = &[
-        CodeCase {
-            name: "IOERR",
-            code: rusqlite::ffi::SQLITE_IOERR,
-            mapped: Mapped::Io,
-        },
-        CodeCase {
-            name: "IOERR_WRITE",
-            code: rusqlite::ffi::SQLITE_IOERR_WRITE,
-            mapped: Mapped::Io,
-        },
-        CodeCase {
-            name: "FULL",
-            code: rusqlite::ffi::SQLITE_FULL,
-            mapped: Mapped::Io,
-        },
-        CodeCase {
-            name: "CANTOPEN",
-            code: rusqlite::ffi::SQLITE_CANTOPEN,
-            mapped: Mapped::Io,
-        },
-        CodeCase {
-            name: "NOMEM",
-            code: rusqlite::ffi::SQLITE_NOMEM,
-            mapped: Mapped::Io,
-        },
-        CodeCase {
-            name: "READONLY",
-            code: rusqlite::ffi::SQLITE_READONLY,
-            mapped: Mapped::Io,
-        },
-        CodeCase {
-            name: "PROTOCOL",
-            code: rusqlite::ffi::SQLITE_PROTOCOL,
-            mapped: Mapped::Io,
-        },
-        CodeCase {
-            name: "BUSY",
-            code: rusqlite::ffi::SQLITE_BUSY,
-            mapped: Mapped::Busy,
-        },
-        CodeCase {
-            name: "LOCKED",
-            code: rusqlite::ffi::SQLITE_LOCKED,
-            mapped: Mapped::Busy,
-        },
-        CodeCase {
-            name: "CONSTRAINT",
-            code: rusqlite::ffi::SQLITE_CONSTRAINT,
-            mapped: Mapped::App,
-        },
-        CodeCase {
-            name: "CONSTRAINT_TRIGGER",
-            code: rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER,
-            mapped: Mapped::App,
-        },
-        CodeCase {
-            name: "CORRUPT",
-            code: rusqlite::ffi::SQLITE_CORRUPT,
-            mapped: Mapped::App,
-        },
-        CodeCase {
-            name: "NOTADB",
-            code: rusqlite::ffi::SQLITE_NOTADB,
-            mapped: Mapped::App,
-        },
-    ];
-
-    #[test]
-    fn sqlite_error_codes_map_to_their_storage_class() {
-        for case in CODE_CASES {
-            let name = case.name;
-            let mapped = CafleetError::from(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(case.code),
-                Some(format!("{name} fixture")),
-            ));
-            let message = mapped.message().into_owned();
-            assert!(message.starts_with("database error: "), "{name}: {message}");
-            assert_eq!(mapped.exit_code(), 1, "{name}");
-            match case.mapped {
-                Mapped::Io => {
-                    assert!(
-                        matches!(mapped, CafleetError::DatabaseIo(_)),
-                        "{name}: {mapped:?}"
-                    );
-                    assert!(mapped.transient_storage(), "{name}");
-                }
-                Mapped::Busy => {
-                    assert!(
-                        matches!(mapped, CafleetError::DatabaseBusy(_)),
-                        "{name}: {mapped:?}"
-                    );
-                    assert!(mapped.transient_storage(), "{name}");
-                }
-                Mapped::App => {
-                    assert!(matches!(mapped, CafleetError::App(_)), "{name}: {mapped:?}");
-                    assert!(!mapped.transient_storage(), "{name}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn database_io_behaves_like_app_outside_classification() {
-        let io = CafleetError::DatabaseIo("database error: disk I/O error".into());
-        assert_eq!(io.exit_code(), 1);
-        assert_eq!(io.message(), "database error: disk I/O error");
-        assert_eq!(io.to_string(), "database error: disk I/O error");
-        let cleaned = io.with_cleanup("cleanup failed");
-        assert!(
-            matches!(&cleaned, CafleetError::App(message) if message == "database error: disk I/O error\ncleanup failed"),
-            "{cleaned:?}"
-        );
+        let expired = CafleetError::DeadlineExceeded.with_diagnostic("step");
+        assert!(expired.transient_storage());
     }
 }

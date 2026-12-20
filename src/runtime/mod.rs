@@ -45,8 +45,6 @@ pub(crate) use crate::runtime::control::SubmissionResult;
 pub(crate) use crate::runtime::control::SubmissionStage;
 pub(crate) use crate::runtime::control::SubmissionStatus;
 pub(crate) use crate::runtime::control::SubmitInput;
-#[cfg(test)]
-pub(crate) use crate::runtime::control::encode_control_frame;
 pub(crate) use crate::runtime::control::probe_health;
 pub(crate) use crate::runtime::control::request_shutdown;
 pub(crate) use crate::runtime::input::*;
@@ -199,89 +197,64 @@ impl SpawnSpec {
 #[cfg(test)]
 pub(crate) mod test_support {
     pub(crate) use crate::runtime::artifacts::test_support::short_tempdir;
-    pub(crate) use crate::runtime::process::test_support::FixtureProcessTable;
-    pub(crate) use crate::runtime::process::test_support::zombie;
+    pub(crate) use crate::runtime::process::test_support::{FixtureProcessTable, zombie};
     use rusqlite::Connection;
     use serde_json::json;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Instant;
     use tempfile::TempDir;
 
     use crate::broker::fleets::test_support::create_fleet_fixture;
-    use crate::broker::members::test_support::placement;
+    use crate::broker::members::test_support::{placement, register_member};
     use crate::broker::runtime as storage;
     use crate::broker::runtime::*;
     use crate::db::test_support::initialized_file_conn;
     use crate::runtime::*;
     pub(crate) const STARTED_AT: &str = "2026-10-27T14:00:00.000000+00:00";
 
-    /// How far a runtime test's virtual clock starts ahead of real time. The database and lock
-    /// budgets keep real time, so a deadline derived from the virtual clock must lie in the real
-    /// future however little virtual time a test spends.
+    /// Deadlines from the virtual clock must stay ahead of real database and lock clocks.
     pub(crate) const VIRTUAL_LEAD: std::time::Duration = std::time::Duration::from_secs(3600);
 
     pub(crate) fn virtual_clock() -> std::sync::Arc<crate::time::test_support::TestClock> {
         std::sync::Arc::new(crate::time::test_support::TestClock::starting_at(
-            std::time::Instant::now() + VIRTUAL_LEAD,
+            Instant::now() + VIRTUAL_LEAD,
         ))
     }
 
-    pub(crate) fn read_fixture_bytes(
-        stream: &mut std::os::unix::net::UnixStream,
-        mut bytes: &mut [u8],
-        deadline: std::time::Instant,
+    fn transfer_bytes(
+        len: usize,
+        deadline: Instant,
+        mut transfer: impl FnMut(usize) -> std::io::Result<usize>,
     ) {
-        use std::io::Read;
-        while !bytes.is_empty() {
+        use std::io::ErrorKind::{Interrupted, WouldBlock};
+        let mut offset = 0;
+        while offset < len {
             assert!(
-                std::time::Instant::now() < deadline,
-                "fixture request read timed out"
+                Instant::now() < deadline,
+                "fixture I/O timed out at {offset}/{len}"
             );
-            match stream.read(bytes) {
-                Ok(0) => panic!("actual health client closed an incomplete request"),
-                Ok(count) => bytes = &mut bytes[count..],
-                Err(cause)
-                    if matches!(
-                        cause.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    std::thread::sleep(
-                        std::time::Duration::from_millis(2)
-                            .min(deadline.saturating_duration_since(std::time::Instant::now())),
-                    );
+            match transfer(offset) {
+                Ok(0) => panic!("fixture I/O stopped at {offset}/{len}"),
+                Ok(count) => offset += count,
+                Err(cause) if matches!(cause.kind(), WouldBlock | Interrupted) => {
+                    nap_until(&crate::time::SystemClock, deadline);
                 }
-                Err(cause) => panic!("fixture request read failed: {cause}"),
+                Err(cause) => panic!("fixture I/O failed at {offset}/{len}: {cause}"),
             }
         }
     }
 
-    pub(crate) fn write_fixture_bytes(
-        stream: &mut std::os::unix::net::UnixStream,
-        mut bytes: &[u8],
-        deadline: std::time::Instant,
-    ) {
-        use std::io::Write;
-        while !bytes.is_empty() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "fixture reply write timed out"
-            );
-            match stream.write(bytes) {
-                Ok(0) => panic!("fixture reply write made no progress"),
-                Ok(count) => bytes = &bytes[count..],
-                Err(cause)
-                    if matches!(
-                        cause.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    std::thread::sleep(
-                        std::time::Duration::from_millis(2)
-                            .min(deadline.saturating_duration_since(std::time::Instant::now())),
-                    );
-                }
-                Err(cause) => panic!("fixture reply write failed: {cause}"),
-            }
-        }
+    pub(crate) fn read_fixture_bytes(stream: &mut UnixStream, bytes: &mut [u8], deadline: Instant) {
+        transfer_bytes(bytes.len(), deadline, |offset| {
+            stream.read(&mut bytes[offset..])
+        });
+    }
+
+    pub(crate) fn write_fixture_bytes(stream: &mut UnixStream, bytes: &[u8], deadline: Instant) {
+        transfer_bytes(bytes.len(), deadline, |offset| {
+            stream.write(&bytes[offset..])
+        });
     }
 
     pub(crate) struct Fixture {
@@ -297,19 +270,12 @@ pub(crate) mod test_support {
             let (fleet, director) = create_fleet_fixture(&mut conn, "runner-contract");
             let mut placement = placement(Some("%2"));
             placement.coding_agent = "codex".into();
-            let member = crate::broker::members::test_support::register_member(
-                &mut conn,
-                fleet,
-                "worker",
-                "assignment",
-                &placement,
-            )
-            .unwrap()
-            .member_id;
+            let member =
+                register_member(&mut conn, fleet, "worker", "assignment", &placement).unwrap();
             let process = ProcessIdentity::current().unwrap();
             let identity = storage::database_identity(&conn).unwrap();
             let new = NewRun {
-                member_id: member,
+                member_id: member.member_id,
                 fleet_id: fleet,
                 director_member_id: director,
                 backend: "codex".into(),
@@ -344,8 +310,6 @@ pub(crate) mod test_support {
             artifacts
         }
 
-        /// Creates the run's artifacts, transfers its lock to this process as the runner and
-        /// marks the run `running`.
         pub(crate) fn running_owner(&mut self) -> (RunArtifacts, RunLock, RunOwner) {
             let artifacts = self.artifacts();
             let lock = RunLock::acquire(&self.conn, &self.run.owner())

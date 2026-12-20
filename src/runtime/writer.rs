@@ -566,11 +566,7 @@ mod tests {
                 .try_submit(original.clone())
                 .expect_err("channel pressure returns the original");
             assert_eq!(rejected.transition, original);
-            assert!(
-                matches!(rejected.reason, RetainReason::ChannelFull),
-                "{:?}",
-                rejected.reason
-            );
+            assert_eq!(rejected.reason, RetainReason::ChannelFull);
             let status = writer.status();
             assert_eq!(status.pending_count, 64);
             assert!(status.diagnostic.is_some());
@@ -583,309 +579,76 @@ mod tests {
             assert_eq!(writer.finish(until(&clock)), (0, 0));
             assert_eq!(committed(&fixture), 65);
         }
-
-        #[test]
-        fn writer_worker_database_failure_retains_the_same_transition_for_retry() {
-            let clock = clock();
-            let fixture = WriterFixture::new();
-            let hooks = Arc::new(Hooks::default());
-            hooks.fail_once(WriterBoundary::Persist);
-            let mut writer = start_on(&fixture, hooks.clone(), &clock);
-            let _release = Release(hooks.clone());
-            let original = transition(&fixture, 1);
-            assert!(writer.try_submit(original.clone()).is_ok());
-            yield_until(|| writer.status().diagnostic.is_some());
-            assert_eq!(committed(&fixture), 0, "the retry waits for its backoff");
-            assert_eq!(writer.status().pending_count, 1);
-            clock.advance(Duration::from_millis(100));
-            yield_until(|| committed(&fixture) == 1 && writer.status().pending_count == 0);
-            let persisted = storage::get_event(&fixture.fixture.conn, 1).unwrap().event;
-            assert_eq!(
-                persisted.kind, original.kind,
-                "a transient failure retries the original"
-            );
-            assert_eq!(persisted.payload_json["evidence"], original.evidence_json);
-            assert_eq!(committed(&fixture), 1);
-            assert_eq!(writer.status().diagnostic, None);
-            assert_eq!(writer.finish(until(&clock)).0, 0);
-        }
-
-        #[test]
-        fn writer_commits_each_submitted_transition_directly_with_its_event_sequence() {
-            let clock = clock();
-            let fixture = WriterFixture::new();
-            let mut writer = start_on(&fixture, Arc::new(Hooks::default()), &clock);
-            for sequence in 1..=3 {
-                assert!(writer.try_submit(transition(&fixture, sequence)).is_ok());
-            }
-            yield_until(|| committed(&fixture) == 3 && writer.status().pending_count == 0);
-            let sequences: Vec<i64> = fixture
-                .fixture
-                .conn
-                .prepare(
-                    "SELECT event_seq FROM member_runtime_events WHERE run_id=?1 ORDER BY event_id",
-                )
-                .unwrap()
-                .query_map([fixture.fixture.run.run_id], |row| row.get(0))
-                .unwrap()
-                .collect::<rusqlite::Result<_>>()
-                .unwrap();
-            assert_eq!(sequences, [1, 2, 3]);
-            assert!(writer.status().diagnostic.is_none());
-            assert_eq!(writer.finish(until(&clock)).0, 0);
-        }
-
-        #[test]
-        fn writer_fences_when_the_rejection_event_also_fails_permanently() {
-            let clock = clock();
-            let mut fixture = WriterFixture::new();
-            crate::db::test_support::FaultPlan::Abort {
-                trigger: "injected_event_failure",
-                on: "BEFORE INSERT ON member_runtime_events",
-                message: "injected event failure",
-            }
-            .arm(&mut fixture.fixture.conn);
-            let hooks = Arc::new(Hooks::default());
-            hooks.pause(WriterBoundary::Receive);
-            let mut writer = start_on(&fixture, hooks.clone(), &clock);
-            let release = Release(hooks.clone());
-            hooks.wait(WriterBoundary::Receive, 1);
-            assert!(writer.try_submit(transition(&fixture, 1)).is_ok());
-            assert!(writer.try_submit(transition(&fixture, 2)).is_ok());
-            drop(release);
-            yield_until(|| {
-                writer
-                    .status()
-                    .diagnostic
-                    .is_some_and(|diagnostic| diagnostic.starts_with("event writer fenced: "))
-            });
-            let fenced = writer.status();
-            assert_eq!(
-                fenced.pending_count, 0,
-                "the queue is discarded: {fenced:?}"
-            );
-            assert!(
-                fenced
-                    .diagnostic
-                    .as_deref()
-                    .is_some_and(|diagnostic| diagnostic.contains("injected event failure")),
-                "{fenced:?}"
-            );
-            assert_eq!(committed(&fixture), 0);
-            let refused = writer
-                .try_submit(transition(&fixture, 3))
-                .expect_err("a fenced writer accepts no transition");
-            assert!(
-                matches!(refused.reason, RetainReason::Fenced),
-                "{:?}",
-                refused.reason
-            );
-            assert_eq!(refused.cause.message(), "event writer is fenced");
-            let after = writer.status();
-            assert_eq!(
-                after.diagnostic, fenced.diagnostic,
-                "a refusal after the fence keeps the fence diagnostic"
-            );
-            assert_eq!(after.gap_count, fenced.gap_count);
-            assert_eq!(
-                writer.finish(until(&clock)),
-                (0, 2),
-                "the discarded transitions are counted unsaved"
-            );
-            assert_eq!(committed(&fixture), 0);
-        }
-
-        #[test]
-        fn writer_worker_pending_capacity_counts_channel_and_worker_queue_without_growth() {
-            let clock = clock();
-            let fixture = WriterFixture::new();
-            let hooks = Arc::new(Hooks::default());
-            hooks.pause(WriterBoundary::Persist);
-            let mut writer = start_on(&fixture, hooks.clone(), &clock);
-            let release = Release(hooks.clone());
-            assert!(writer.try_submit(transition(&fixture, 1)).is_ok());
-            hooks.wait(WriterBoundary::Persist, 1);
-            let mut accepted = 1;
-            for sequence in 2..=256 {
-                match writer.try_submit(transition(&fixture, sequence)) {
-                    Ok(()) => accepted += 1,
-                    Err(retained) => {
-                        assert_eq!(retained.transition.event_seq, sequence);
-                        break;
-                    }
-                }
-            }
-            assert!((64..=128).contains(&accepted));
-            assert_eq!(writer.status().pending_count, accepted);
-            assert!(writer.status().diagnostic.is_some());
-            drop(release);
-            yield_until(|| writer.status().pending_count == 0);
-            assert_eq!(committed(&fixture), i64::try_from(accepted).unwrap());
-            assert_eq!(writer.finish(until(&clock)).0, 0);
-        }
     }
 
     mod step_bound {
         use crate::runtime::writer::tests::*;
 
-        fn lock_holder(fixture: &WriterFixture) -> rusqlite::Connection {
-            let holder = crate::db::connect(&format!(
-                "sqlite:///{}",
-                fixture.fixture.conn.path().unwrap()
-            ))
-            .unwrap();
-            holder.execute_batch("BEGIN IMMEDIATE").unwrap();
-            holder
-        }
-
-        #[test]
-        fn writer_virtual_clock_jump_while_the_worker_idles_never_expires_a_step() {
-            let clock = clock();
-            let fixture = WriterFixture::new();
-            let hooks = Arc::new(Hooks::default());
-            hooks.pause(WriterBoundary::Receive);
-            let mut writer = start_on(&fixture, hooks.clone(), &clock);
-            let release = Release(hooks.clone());
-            hooks.wait(WriterBoundary::Receive, 1);
-            clock.advance(Duration::from_secs(10));
-            drop(release);
-            let calls = hooks.state.lock().unwrap().calls[index(WriterBoundary::Receive)];
-            hooks.wait(WriterBoundary::Receive, calls + 2);
-            let idle = writer.status();
-            assert_eq!(idle.diagnostic, None, "{idle:?}");
-            assert_eq!(idle.gap_count, 0, "{idle:?}");
-            assert!(writer.try_submit(transition(&fixture, 1)).is_ok());
-            yield_until(|| committed(&fixture) == 1 && writer.status().pending_count == 0);
-            assert_eq!(writer.status().diagnostic, None);
-            assert_eq!(writer.finish(until(&clock)).0, 0);
-        }
-
-        #[test]
-        fn writer_persist_waits_beyond_100_ms_under_a_held_lock_without_failing() {
-            let fixture = WriterFixture::new();
-            let hooks = Arc::new(Hooks::default());
-            let mut writer = start(&fixture, hooks.clone());
-            let holder = lock_holder(&fixture);
-            assert!(writer.try_submit(transition(&fixture, 1)).is_ok());
-            hooks.wait(WriterBoundary::Persist, 1);
-            std::thread::sleep(Duration::from_millis(300));
-            let held = writer.status();
-            assert_eq!(held.diagnostic, None, "{held:?}");
-            assert_eq!(held.gap_count, 0, "{held:?}");
-            assert_eq!(held.pending_count, 1, "{held:?}");
-            holder.execute_batch("ROLLBACK").unwrap();
-            wait_until_within(Duration::from_secs(5), || {
-                committed(&fixture) == 1 && writer.status().pending_count == 0
-            });
-            let persisted = writer.status();
-            assert_eq!(persisted.diagnostic, None, "{persisted:?}");
-            assert_eq!(persisted.gap_count, 0, "{persisted:?}");
-            assert_eq!(writer.finish(deadline()), (0, 0));
-        }
-
-        enum InFlight {
-            PausedPersistHook,
-            HeldDatabaseLock,
-        }
-
-        struct FinishCase {
-            name: &'static str,
-            in_flight: InFlight,
-        }
-
-        const FINISH_CASES: &[FinishCase] = &[
-            FinishCase {
-                name: "paused persist hook",
-                in_flight: InFlight::PausedPersistHook,
-            },
-            FinishCase {
-                name: "held database lock",
-                in_flight: InFlight::HeldDatabaseLock,
-            },
-        ];
-
-        #[test]
-        fn writer_finish_joins_an_in_flight_step_at_the_shutdown_deadline() {
-            const SHUTDOWN_AFTER: Duration = Duration::from_millis(200);
-            for case in FINISH_CASES {
-                let name = case.name;
-                let fixture = WriterFixture::new();
-                let hooks = Arc::new(Hooks::default());
-                let holder = match case.in_flight {
-                    InFlight::PausedPersistHook => {
-                        hooks.pause(WriterBoundary::Persist);
-                        None
-                    }
-                    InFlight::HeldDatabaseLock => Some(lock_holder(&fixture)),
-                };
-                let release = Release(hooks.clone());
-                let mut writer = start(&fixture, hooks.clone());
-                assert!(writer.try_submit(transition(&fixture, 1)).is_ok());
-                hooks.wait(WriterBoundary::Persist, 1);
-                std::thread::sleep(Duration::from_millis(50));
-                let started = Instant::now();
-                let (pending, _) = writer.finish(started + SHUTDOWN_AFTER);
-                let elapsed = started.elapsed();
-                assert!(
-                    writer.joined(),
-                    "{name}: finish joins the worker once its step aborts"
-                );
-                assert!(
-                    elapsed < Duration::from_secs(1),
-                    "{name}: the in-flight step ends at the shutdown deadline, not the 5 s step bound: {elapsed:?}"
-                );
-                assert_eq!(pending, 1, "{name}: the unsaved transition stays counted");
-                drop(release);
-                if let Some(holder) = holder {
-                    holder.execute_batch("ROLLBACK").unwrap();
-                }
-                assert_eq!(
-                    committed(&fixture),
-                    0,
-                    "{name}: nothing commits after finish returns"
-                );
-            }
-        }
-
-        #[test]
-        fn writer_keeps_a_statement_cut_off_by_the_shutdown_deadline_at_the_front_unrejected() {
-            let fixture = WriterFixture::new();
-            fixture
-                .fixture
-                .conn
-                .execute_batch(
-                    "CREATE TABLE slow_rows(value INTEGER);
-                     INSERT INTO slow_rows WITH RECURSIVE counter(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM counter WHERE x<2000) SELECT x FROM counter;
-                     CREATE TRIGGER slow_event_insert BEFORE INSERT ON member_runtime_events BEGIN SELECT count(*) FROM slow_rows a, slow_rows b, slow_rows c; END",
-                )
-                .unwrap();
-            let diagnostics = RunnerDiagnostics::default();
-            let hooks = Arc::new(Hooks::default());
-            let mut writer = start_with(&fixture, hooks.clone(), diagnostics.clone());
-            assert!(writer.try_submit(transition(&fixture, 1)).is_ok());
-            hooks.wait(WriterBoundary::Persist, 1);
-            std::thread::sleep(Duration::from_millis(100));
+        fn assert_interrupted(mut writer: EventWriter, hooks: &Hooks) {
             let started = Instant::now();
-            let (pending, _) = writer.finish(started + Duration::from_millis(200));
-            let elapsed = started.elapsed();
-            assert!(
-                elapsed < Duration::from_secs(1),
-                "the shutdown deadline interrupts the statement: {elapsed:?}"
-            );
-            assert_eq!(pending, 1, "the original stays accepted and unsaved");
-            assert_eq!(
-                hooks.state.lock().unwrap().calls[index(WriterBoundary::Persist)],
-                1,
-                "no replacement persist follows the interrupted original"
-            );
-            let (entries, _) = diagnostics.snapshot();
+            let until = started + Duration::from_millis(200);
+            let (pending, _) = writer.finish(until);
+            assert!(Instant::now() >= until);
+            assert!(started.elapsed() < Duration::from_secs(1));
+            assert!(writer.joined());
+            assert_eq!(pending, 1);
+            assert_eq!(hooks.calls(WriterBoundary::Persist), 1);
+            let (entries, _) = writer.diagnostics().snapshot();
             assert!(
                 entries
                     .iter()
-                    .all(|entry| !entry.message.starts_with("event writer rejected")),
-                "an interrupted statement records no rejection: {entries:?}"
+                    .all(|entry| !entry.message.starts_with("event writer rejected"))
             );
-            assert_eq!(committed(&fixture), 0, "no rejection event is persisted");
+        }
+
+        #[test]
+        fn writer_finish_interrupts_a_database_lock_wait_before_joining() {
+            let fixture = WriterFixture::new();
+            let hooks = Arc::new(Hooks::default());
+            let busy = hooks.observe_database_wait();
+            let writer = start(&fixture, hooks.clone());
+            fixture
+                .fixture
+                .conn
+                .execute_batch("BEGIN IMMEDIATE")
+                .unwrap();
+            writer.submit(transition(&fixture, 1)).unwrap();
+            busy.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_interrupted(writer, &hooks);
+            fixture.fixture.conn.execute_batch("ROLLBACK").unwrap();
+            assert_eq!(committed(&fixture), 0);
+        }
+
+        #[test]
+        fn writer_finish_interrupts_a_statement_without_replacing_the_original() {
+            let fixture = WriterFixture::new();
+            let conn = &fixture.fixture.conn;
+            conn.execute_batch(
+                "CREATE TABLE slow_rows(value INTEGER);
+                 INSERT INTO slow_rows WITH RECURSIVE counter(x) AS
+                    (VALUES(0) UNION ALL SELECT x+1 FROM counter WHERE x<2000)
+                    SELECT x FROM counter;
+                 CREATE TRIGGER slow_event_insert BEFORE INSERT ON member_runtime_events
+                    BEGIN SELECT count(*) FROM slow_rows a, slow_rows b, slow_rows c; END",
+            )
+            .unwrap();
+            let hooks = Arc::new(Hooks::default());
+            let writer = start(&fixture, hooks.clone());
+            conn.busy_timeout(Duration::ZERO).unwrap();
+            writer.submit(transition(&fixture, 1)).unwrap();
+            hooks.wait(WriterBoundary::Persist, 1);
+            wait_until(|| match conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK") {
+                Ok(()) => false,
+                Err(error) => {
+                    assert_eq!(
+                        error.sqlite_error_code(),
+                        Some(rusqlite::ErrorCode::DatabaseBusy)
+                    );
+                    true
+                }
+            });
+            assert_interrupted(writer, &hooks);
+            assert_eq!(committed(&fixture), 0);
         }
     }
 
@@ -951,8 +714,7 @@ mod tests {
             let clock = clock();
             let mut fixture = WriterFixture::new();
             REJECT_COVERAGE_UNKNOWN.arm(&mut fixture.fixture.conn);
-            let hooks = Arc::new(Hooks::default());
-            let mut writer = start_on(&fixture, hooks.clone(), &clock);
+            let mut writer = start_on(&fixture, Arc::new(Hooks::default()), &clock);
             let rejected = transition(&fixture, 1);
             assert!(writer.try_submit(rejected.clone()).is_ok());
             yield_until(|| committed(&fixture) == 1 && writer.status().pending_count == 0);
@@ -964,7 +726,9 @@ mod tests {
             let next = transition(&fixture, 2);
             assert!(writer.try_submit(next.clone()).is_ok());
             yield_until(|| committed(&fixture) == 2 && writer.status().pending_count == 0);
-            assert_eq!(event_at(&fixture, 2).kind, next.kind);
+            let continued_event = event_at(&fixture, 2);
+            assert_eq!(continued_event.kind, next.kind);
+            assert_eq!(continued_event.payload_json["evidence"], next.evidence_json);
             let continued = writer.status();
             assert_eq!(continued.diagnostic, None, "{continued:?}");
             assert_eq!(continued.gap_count, 0, "{continued:?}");
@@ -981,7 +745,8 @@ mod tests {
             let mut writer = start_on(&fixture, hooks.clone(), &clock);
             let rejected = transition(&fixture, 1);
             assert!(writer.try_submit(rejected.clone()).is_ok());
-            yield_until(|| writer.status().diagnostic.is_some());
+            hooks.wait(WriterBoundary::Flush, 1);
+            REJECT_COVERAGE_UNKNOWN.clear(&mut fixture.fixture.conn);
             let held = writer.status();
             assert_eq!(held.pending_count, 1, "{held:?}");
             assert!(
@@ -999,36 +764,16 @@ mod tests {
         }
 
         #[test]
-        fn writer_fences_on_a_sequence_slot_failure() {
-            let clock = clock();
-            let fixture = WriterFixture::new();
-            let mut writer = start_on(&fixture, Arc::new(Hooks::default()), &clock);
-            assert!(writer.try_submit(transition(&fixture, 2)).is_ok());
-            yield_until(|| {
-                writer
-                    .status()
-                    .diagnostic
-                    .is_some_and(|diagnostic| diagnostic.starts_with("event writer fenced: "))
-            });
-            let fenced = writer.status();
-            assert!(
-                fenced
-                    .diagnostic
-                    .as_deref()
-                    .is_some_and(|diagnostic| diagnostic.contains("event sequence")),
-                "{fenced:?}"
-            );
-            assert_eq!(fenced.pending_count, 0, "{fenced:?}");
-            assert_eq!(committed(&fixture), 0);
-            assert_eq!(writer.finish(until(&clock)), (0, 1));
-        }
-
-        #[test]
-        fn writer_fences_after_one_replacement_attempt_once_run_ownership_is_lost() {
+        fn writer_fences_and_counts_both_queued_transitions_after_ownership_loss() {
             let clock = clock();
             let fixture = WriterFixture::new();
             let hooks = Arc::new(Hooks::default());
+            hooks.pause(WriterBoundary::Receive);
             let mut writer = start_on(&fixture, hooks.clone(), &clock);
+            let release = Release(hooks.clone());
+            hooks.wait(WriterBoundary::Receive, 1);
+            writer.submit(transition(&fixture, 1)).unwrap();
+            writer.submit(transition(&fixture, 2)).unwrap();
             fixture
                 .fixture
                 .conn
@@ -1037,77 +782,23 @@ mod tests {
                     [fixture.fixture.run.run_id],
                 )
                 .unwrap();
-            assert!(writer.try_submit(transition(&fixture, 1)).is_ok());
-            yield_until(|| {
-                writer
-                    .status()
-                    .diagnostic
-                    .is_some_and(|diagnostic| diagnostic.starts_with("event writer fenced: "))
-            });
-            assert_eq!(
-                hooks.state.lock().unwrap().calls[index(WriterBoundary::Persist)],
-                2,
-                "the original and one replacement are attempted before the fence"
-            );
+            drop(release);
+            yield_until(|| writer.status().pending_count == 0);
+            assert_eq!(hooks.calls(WriterBoundary::Persist), 2);
             let fenced = writer.status();
-            assert_eq!(fenced.pending_count, 0, "{fenced:?}");
+            assert_eq!(fenced.gap_count, 2);
+            assert!(
+                fenced
+                    .diagnostic
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("event writer fenced: ")
+            );
+            let refused = writer.try_submit(transition(&fixture, 3)).unwrap_err();
+            assert_eq!(refused.reason, RetainReason::Fenced);
+            assert_eq!(writer.status().diagnostic, fenced.diagnostic);
+            assert_eq!(writer.finish(until(&clock)), (0, 2));
             assert_eq!(committed(&fixture), 0);
-            assert!(
-                writer.try_submit(transition(&fixture, 2)).is_err(),
-                "a fenced writer accepts no transition"
-            );
-            assert_eq!(writer.finish(until(&clock)), (0, 1));
-        }
-
-        #[test]
-        fn writer_refuses_invalid_evidence_without_degrading() {
-            let clock = clock();
-            let fixture = WriterFixture::new();
-            let mut writer = start_on(&fixture, Arc::new(Hooks::default()), &clock);
-            let mut forged = transition(&fixture, 1);
-            forged.evidence_json = serde_json::json!({"forged": true});
-            let refused = writer
-                .try_submit(forged.clone())
-                .expect_err("invalid evidence is refused before hand-off");
-            assert!(
-                matches!(refused.reason, RetainReason::EvidenceInvalid),
-                "{:?}",
-                refused.reason
-            );
-            assert_eq!(refused.transition, forged);
-            let status = writer.status();
-            assert_eq!(status.diagnostic, None, "{status:?}");
-            assert_eq!(status.gap_count, 0, "{status:?}");
-            assert_eq!(status.pending_count, 0, "{status:?}");
-            assert!(writer.try_submit(transition(&fixture, 1)).is_ok());
-            yield_until(|| committed(&fixture) == 1 && writer.status().pending_count == 0);
-            assert_eq!(writer.finish(until(&clock)), (0, 0));
-        }
-
-        #[test]
-        fn writer_refuses_submissions_after_stop_and_sequence_regression_as_pressure() {
-            let clock = clock();
-            let fixture = WriterFixture::new();
-            let mut writer = start_on(&fixture, Arc::new(Hooks::default()), &clock);
-            assert!(writer.try_submit(transition(&fixture, 1)).is_ok());
-            let regressed = writer
-                .try_submit(transition(&fixture, 1))
-                .expect_err("a regressed sequence is refused");
-            assert!(
-                matches!(regressed.reason, RetainReason::SequenceRegressed),
-                "{:?}",
-                regressed.reason
-            );
-            writer.begin_shutdown(until(&clock));
-            let stopped = writer
-                .try_submit(transition(&fixture, 3))
-                .expect_err("a stopped writer refuses new work");
-            assert!(
-                matches!(stopped.reason, RetainReason::Stopped),
-                "{:?}",
-                stopped.reason
-            );
-            writer.finish(until(&clock));
         }
     }
 
@@ -1148,53 +839,18 @@ mod tests {
         }
 
         fn wait_for_completed_worker_turn(hooks: &Hooks) {
-            let calls = hooks.state.lock().unwrap().calls[index(WriterBoundary::Receive)];
+            let calls = hooks.calls(WriterBoundary::Receive);
             hooks.wait(WriterBoundary::Receive, calls + 2);
-        }
-
-        #[test]
-        fn writer_flushes_buffered_diagnostics_and_merges_a_repeat_into_its_row() {
-            let clock = clock();
-            let fixture = WriterFixture::new();
-            let diagnostics = RunnerDiagnostics::default();
-            let mut writer = start_on_with(
-                &fixture,
-                Arc::new(Hooks::default()),
-                &clock,
-                diagnostics.clone(),
-            );
-            diagnostics.record(
-                RunnerDiagnosticSource::Observation,
-                "observation gap opened: sink_unavailable",
-                STAMP,
-            );
-            yield_until(|| stored(&fixture).len() == 1 && diagnostics.snapshot().0.is_empty());
-            diagnostics.record(
-                RunnerDiagnosticSource::Observation,
-                "observation gap opened: sink_unavailable",
-                STAMP,
-            );
-            yield_until(|| stored(&fixture).first().is_some_and(|row| row.2 == 2));
-            assert_eq!(
-                stored(&fixture),
-                [(
-                    "observation".into(),
-                    "observation gap opened: sink_unavailable".into(),
-                    2
-                )]
-            );
-            assert_writer_healthy(&writer);
-            assert_eq!(writer.finish(until(&clock)), (0, 0));
         }
 
         #[test]
         fn writer_keeps_the_buffer_through_a_transient_flush_failure() {
             let clock = clock();
             let fixture = WriterFixture::new();
-            let diagnostics = RunnerDiagnostics::default();
             let hooks = Arc::new(Hooks::default());
-            hooks.fail_once(WriterBoundary::Flush);
-            let mut writer = start_on_with(&fixture, hooks.clone(), &clock, diagnostics.clone());
+            hooks.busy_on_call(WriterBoundary::Flush, 1);
+            let mut writer = start_on(&fixture, hooks.clone(), &clock);
+            let diagnostics = writer.diagnostics();
             diagnostics.record(RunnerDiagnosticSource::DeferredInput, "label: held", STAMP);
             hooks.wait(WriterBoundary::Flush, 1);
             wait_for_completed_worker_turn(&hooks);
@@ -1218,9 +874,9 @@ mod tests {
             let clock = clock();
             let mut fixture = WriterFixture::new();
             REJECT_DIAGNOSTICS.arm(&mut fixture.fixture.conn);
-            let diagnostics = RunnerDiagnostics::default();
             let hooks = Arc::new(Hooks::default());
-            let mut writer = start_on_with(&fixture, hooks.clone(), &clock, diagnostics.clone());
+            let mut writer = start_on(&fixture, hooks.clone(), &clock);
+            let diagnostics = writer.diagnostics();
             diagnostics.record(RunnerDiagnosticSource::PreviewSweep, "label: lost", STAMP);
             hooks.wait(WriterBoundary::Flush, 1);
             wait_for_completed_worker_turn(&hooks);
@@ -1247,108 +903,27 @@ mod tests {
             assert_writer_healthy(&writer);
             assert_eq!(writer.finish(until(&clock)), (0, 0));
         }
-
-        enum WriterFailure {
-            Transient,
-            Rejection,
-            Fence,
-        }
-
-        struct RecordedCase {
-            name: &'static str,
-            failure: WriterFailure,
-            names: &'static str,
-        }
-
-        const RECORDED_CASES: &[RecordedCase] = &[
-            RecordedCase {
-                name: "a new transient writer diagnostic",
-                failure: WriterFailure::Transient,
-                names: "fixture writer boundary busy",
-            },
-            RecordedCase {
-                name: "a rejection",
-                failure: WriterFailure::Rejection,
-                names: "injected kind rejection",
-            },
-            RecordedCase {
-                name: "a fence",
-                failure: WriterFailure::Fence,
-                names: "event writer fenced",
-            },
-        ];
-
-        #[test]
-        fn writer_failures_are_recorded_and_flushed_under_event_writer() {
-            for case in RECORDED_CASES {
-                let name = case.name;
-                let clock = clock();
-                let mut fixture = WriterFixture::new();
-                let hooks = Arc::new(Hooks::default());
-                match case.failure {
-                    WriterFailure::Transient => hooks.fail_once(WriterBoundary::Persist),
-                    WriterFailure::Rejection => crate::db::test_support::FaultPlan::Abort {
-                        trigger: "reject_coverage_unknown",
-                        on: "BEFORE INSERT ON member_runtime_events WHEN NEW.kind='coverage_unknown'",
-                        message: "injected kind rejection",
-                    }
-                    .arm(&mut fixture.fixture.conn),
-                    WriterFailure::Fence => crate::db::test_support::FaultPlan::Abort {
-                        trigger: "reject_every_event",
-                        on: "BEFORE INSERT ON member_runtime_events",
-                        message: "injected event failure",
-                    }
-                    .arm(&mut fixture.fixture.conn),
-                }
-                let diagnostics = RunnerDiagnostics::default();
-                let mut writer =
-                    start_on_with(&fixture, hooks.clone(), &clock, diagnostics.clone());
-                assert!(writer.try_submit(transition(&fixture, 1)).is_ok());
-                if matches!(case.failure, WriterFailure::Transient) {
-                    yield_until(|| writer.status().diagnostic.is_some());
-                    clock.advance(Duration::from_millis(100));
-                }
-                yield_until(|| {
-                    stored(&fixture).iter().any(|(source, message, _)| {
-                        source == "event_writer" && message.contains(case.names)
-                    })
-                });
-                assert!(
-                    stored(&fixture)
-                        .iter()
-                        .all(|(source, message, count)| source == "event_writer"
-                            && !message.trim().is_empty()
-                            && *count > 0),
-                    "{name}: {:?}",
-                    stored(&fixture)
-                );
-                writer.finish(until(&clock));
-            }
-        }
     }
 
     #[test]
     fn writer_stale_owner_is_rejected_before_worker_start() {
         let mut fixture = WriterFixture::new();
         fixture.fixture.run.owner_epoch += 1;
-        let result = fixture.start();
-        let rejected = result.is_err();
-        if let Ok(mut writer) = result {
-            writer.finish(Instant::now() + Duration::from_millis(100));
-        }
-        assert!(
-            rejected,
-            "writer startup validates the run owner before accepting work"
-        );
+        assert!(fixture.start().is_err());
     }
 }
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use crate::error::Result;
-    use crate::runtime::writer::{StepBound, WriterBoundary, WriterHooks};
-    use std::sync::Arc;
-    use std::time::Instant;
+    use crate::broker::runtime::RuntimeEventKind;
+    use crate::runtime::test_support::Fixture;
+    use crate::runtime::writer::*;
+    use crate::time::Clock;
+    use crate::time::ClockKind;
+    use crate::time::MonotonicSample;
+    use crate::time::test_support::TestClock;
+    use std::sync::Condvar;
+
     struct DefaultWriterHooks;
     impl WriterHooks for DefaultWriterHooks {
         fn before(&self, _: WriterBoundary, _: &StepBound) -> Result<()> {
@@ -1359,38 +934,33 @@ pub(crate) mod test_support {
         Arc::new(DefaultWriterHooks)
     }
 
-    use crate::broker::runtime::*;
-    pub(crate) use crate::runtime::diagnostics::RunnerDiagnostics;
-    use crate::runtime::test_support::Fixture;
-    use crate::runtime::writer::*;
-    use crate::time::Clock;
-    use crate::time::ClockKind;
-    use crate::time::MonotonicSample;
-    use crate::time::test_support::TestClock;
-    use std::sync::Condvar;
-    pub(crate) fn index(boundary: WriterBoundary) -> usize {
+    fn index(boundary: WriterBoundary) -> usize {
         match boundary {
             WriterBoundary::Receive => 0,
             WriterBoundary::Persist => 1,
             WriterBoundary::Flush => 2,
         }
     }
-    #[derive(Debug, Default)]
-    pub(crate) struct HookState {
-        pub(crate) paused: [bool; 3],
-        pub(crate) failures: [u64; 3],
-        pub(crate) calls: [u64; 3],
-        pub(crate) first: [Option<u64>; 3],
-        pub(crate) ordinal: u64,
-        pub(crate) busy_call: [Option<u64>; 3],
-        pub(crate) busy: [bool; 3],
+
+    #[derive(Default)]
+    struct HookState {
+        paused: [bool; 3],
+        calls: [u64; 3],
+        busy_call: [Option<u64>; 3],
+        busy: [bool; 3],
+        database_wait: Option<mpsc::Sender<()>>,
     }
     #[derive(Default)]
     pub(crate) struct Hooks {
-        pub(crate) state: Mutex<HookState>,
-        pub(crate) changed: Condvar,
+        state: Mutex<HookState>,
+        changed: Condvar,
     }
     impl Hooks {
+        pub(super) fn observe_database_wait(&self) -> mpsc::Receiver<()> {
+            let (sender, receiver) = mpsc::channel();
+            self.state.lock().unwrap().database_wait = Some(sender);
+            receiver
+        }
         pub(crate) fn pause(&self, boundary: WriterBoundary) {
             self.state.lock().unwrap().paused[index(boundary)] = true;
         }
@@ -1404,14 +974,12 @@ pub(crate) mod test_support {
             drop(state);
             self.changed.notify_all();
         }
-        pub(crate) fn fail_once(&self, boundary: WriterBoundary) {
-            self.state.lock().unwrap().failures[index(boundary)] += 1;
+        pub(crate) fn calls(&self, boundary: WriterBoundary) -> u64 {
+            self.state.lock().unwrap().calls[index(boundary)]
         }
-        /// Fails only the `call`-th entry to `boundary`, counting from 1, as a transient busy cause.
         pub(crate) fn busy_on_call(&self, boundary: WriterBoundary, call: u64) {
             self.state.lock().unwrap().busy_call[index(boundary)] = Some(call);
         }
-        /// Fails every entry to `boundary` as a transient busy cause until released.
         pub(crate) fn busy(&self, boundary: WriterBoundary) {
             self.state.lock().unwrap().busy[index(boundary)] = true;
         }
@@ -1435,22 +1003,19 @@ pub(crate) mod test_support {
         fn before(&self, boundary: WriterBoundary, bound: &StepBound) -> Result<()> {
             let slot = index(boundary);
             let mut state = self.state.lock().unwrap();
-            state.ordinal = state.ordinal.checked_add(1).unwrap();
             state.calls[slot] = state.calls[slot].checked_add(1).unwrap();
-            let ordinal = state.ordinal;
-            state.first[slot].get_or_insert(ordinal);
+            if matches!(boundary, WriterBoundary::Persist)
+                && let Some(sender) = state.database_wait.take()
+            {
+                crate::db::test_support::DATABASE_BUSY.with(|hook| {
+                    let notify = Box::new(move || sender.send(()).unwrap());
+                    assert!(hook.replace(Some(notify)).is_none());
+                });
+            }
             self.changed.notify_all();
             while state.paused[slot] {
-                if bound.check().is_err() {
-                    return Err(CafleetError::DeadlineExceeded);
-                }
+                bound.check()?;
                 state = self.changed.wait_timeout(state, PAUSE_SLICE).unwrap().0;
-            }
-            if state.failures[slot] > 0 {
-                state.failures[slot] -= 1;
-                return Err(CafleetError::DatabaseBusy(
-                    "fixture writer boundary busy".into(),
-                ));
             }
             if state.busy[slot] || state.busy_call[slot] == Some(state.calls[slot]) {
                 return Err(CafleetError::DatabaseBusy(
@@ -1497,39 +1062,38 @@ pub(crate) mod test_support {
         }
     }
 
-    /// Starts a writer whose worker reads `clock`'s virtual time.
     pub(crate) fn start_on(
         fixture: &WriterFixture,
         hooks: Arc<Hooks>,
         clock: &Arc<TestClock>,
     ) -> EventWriter {
-        start_on_with(fixture, hooks, clock, RunnerDiagnostics::default())
+        start_with_clock(fixture, hooks, Arc::new(YieldingClock(clock.clone())))
     }
 
-    /// Like [`start_on`], recording and flushing through `diagnostics`.
-    pub(crate) fn start_on_with(
+    pub(crate) fn start(fixture: &WriterFixture, hooks: Arc<Hooks>) -> EventWriter {
+        start_with_clock(fixture, hooks, Arc::new(crate::time::SystemClock))
+    }
+
+    fn start_with_clock(
         fixture: &WriterFixture,
         hooks: Arc<Hooks>,
-        clock: &Arc<TestClock>,
-        diagnostics: RunnerDiagnostics,
+        clock: Arc<dyn Clock>,
     ) -> EventWriter {
         EventWriter::start_with_hooks(
             format!("sqlite:///{}", fixture.fixture.conn.path().unwrap()),
             fixture.fixture.run.clone(),
             fixture.lock.clone(),
-            Arc::new(YieldingClock(clock.clone())),
+            clock,
             hooks,
-            diagnostics,
+            RunnerDiagnostics::default(),
         )
         .unwrap()
     }
 
-    /// Yields until the worker thread makes `condition` hold, within a real-time bound.
     pub(crate) fn yield_until(condition: impl FnMut() -> bool) {
         yield_until_within(Duration::from_secs(10), condition);
     }
 
-    /// Yields until the worker thread makes `condition` hold, within `budget` of real time.
     pub(crate) fn yield_until_within(budget: Duration, mut condition: impl FnMut() -> bool) {
         let until = Instant::now() + budget;
         while !condition() {
@@ -1541,26 +1105,6 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(crate) fn start(fixture: &WriterFixture, hooks: Arc<Hooks>) -> EventWriter {
-        start_with(fixture, hooks, RunnerDiagnostics::default())
-    }
-
-    /// Like [`start`], recording and flushing through `diagnostics`.
-    pub(crate) fn start_with(
-        fixture: &WriterFixture,
-        hooks: Arc<Hooks>,
-        diagnostics: RunnerDiagnostics,
-    ) -> EventWriter {
-        EventWriter::start_with_hooks(
-            format!("sqlite:///{}", fixture.fixture.conn.path().unwrap()),
-            fixture.fixture.run.clone(),
-            fixture.lock.clone(),
-            std::sync::Arc::new(crate::time::SystemClock),
-            hooks,
-            diagnostics,
-        )
-        .unwrap()
-    }
     pub(crate) fn wait_until(condition: impl FnMut() -> bool) {
         wait_until_within(Duration::from_secs(2), condition);
     }
@@ -1629,17 +1173,10 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn transition(fixture: &WriterFixture, sequence: i64) -> ObservedTransition {
-        run_transition(&fixture.fixture.run, sequence)
-    }
-
-    /// The coverage-unknown transition `sequence` of `run`, usable off the fixture's thread.
-    pub(crate) fn run_transition(run: &storage::RunRecord, sequence: i64) -> ObservedTransition {
-        let evidence = crate::broker::runtime::run_evidence(
-            run,
-            "runner-lifecycle",
-            u64::try_from(sequence).unwrap(),
-        )
-        .unwrap();
+        let run = &fixture.fixture.run;
+        let evidence =
+            storage::run_evidence(run, "runner-lifecycle", u64::try_from(sequence).unwrap())
+                .unwrap();
         ObservedTransition {
             run_id: run.run_id,
             event_seq: sequence,

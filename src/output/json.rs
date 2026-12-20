@@ -141,36 +141,15 @@ pub(crate) fn permission_inspection(row: &crate::runtime::PermissionInspection) 
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use super::*;
+    use crate::broker::runtime::test_support::{Fixture, assert_key_order, projection};
+    use crate::broker::runtime::{
+        DeliveryMethod::Profile, DeliveryStatus::*, InputKind, StopCause,
+    };
+    use crate::runtime::control::test_support::{inspection, question_inspection};
 
-    #[test]
-    fn message_json_preserves_the_queue_state_timestamp_and_literal_body() {
-        use crate::broker::{MessageRecord, MessageStatus};
-
-        for (status, stored) in [
-            (MessageStatus::Queued, "queued"),
-            (MessageStatus::Sent, "sent"),
-            (MessageStatus::Uncertain, "uncertain"),
-        ] {
-            let row = MessageRecord {
-                status,
-                status_timestamp: "2026-12-18T00:00:02+00:00".into(),
-                ..MessageRecord::fixture(42, 7, 9, "日本語\nsecond line\u{1b}")
-            };
-            assert_eq!(
-                super::message(&row),
-                json!({
-                    "message_id": 42,
-                    "from_member_id": 7,
-                    "to_member_id": 9,
-                    "created_at": MessageRecord::FIXTURE_STAMP,
-                    "status_state": stored,
-                    "status_timestamp": "2026-12-18T00:00:02+00:00",
-                    "text": "日本語\nsecond line\u{1b}",
-                }),
-                "{stored}"
-            );
-        }
+    fn ordered(value: &Value, fields: &str) {
+        assert_key_order(value, &fields.split_whitespace().collect::<Vec<_>>());
     }
 
     #[test]
@@ -185,500 +164,155 @@ mod tests {
             serde_json::to_string(&crate::output::json::member_press(&value)).unwrap(),
             "{\"member_id\":42,\"pane_id\":\"%5\",\"keys\":[\"Ctrl+a\",\";\"],\"status\":\"acknowledged\"}",
         );
+        assert_eq!(
+            crate::output::format_member_press(&value),
+            "Acknowledged keys [\"Ctrl+a\",\";\"] for member 42 (%5)."
+        );
     }
 
-    mod delivery_outcomes {
-        use crate::broker::runtime::DeliveryMethod;
-        use crate::broker::runtime::DeliveryStatus;
-        use crate::broker::runtime::test_support::assert_key_order;
-        use crate::broker::runtime::test_support::projection;
-        use serde_json::json;
+    #[test]
+    fn exec_dispatch_depends_on_submission() {
+        let submitted = projection(Submitted, Some(Profile), None);
+        let queued = projection(Queued, None, Some("interaction_open"));
+        let render = |delivery| member_exec(7, "%2", "codex", "ls", Some(6), delivery).to_string();
+        assert_eq!(
+            render(&submitted),
+            r#"{"member_id":7,"pane_id":"%2","coding_agent":"codex","command":"ls","dispatched":true,"input_id":6,"delivery":{"status":"submitted","method":"profile","reason":null}}"#
+        );
+        assert_eq!(
+            render(&queued),
+            r#"{"member_id":7,"pane_id":"%2","coding_agent":"codex","command":"ls","dispatched":false,"input_id":6,"delivery":{"status":"queued","method":null,"reason":"interaction_open"}}"#
+        );
+    }
 
-        #[test]
-        fn prompt_and_exec_outcomes_append_delivery_and_dispatch_only_on_submission() {
-            let cases = [
-                (
-                    true,
-                    Some(5),
-                    projection(
-                        DeliveryStatus::Submitted,
-                        Some(DeliveryMethod::Profile),
-                        None,
-                    ),
-                    json!({"status":"submitted","method":"profile","reason":null}),
-                ),
-                (
-                    false,
-                    Some(6),
-                    projection(DeliveryStatus::Queued, None, Some("interaction_open")),
-                    json!({"status":"queued","method":null,"reason":"interaction_open"}),
-                ),
-                (
-                    false,
-                    None,
-                    projection(DeliveryStatus::Held, None, Some("observer_unavailable")),
-                    json!({"status":"held","method":null,"reason":"observer_unavailable"}),
-                ),
-                (
-                    false,
-                    Some(7),
-                    projection(
-                        DeliveryStatus::Uncertain,
-                        Some(DeliveryMethod::Fallback),
-                        Some("submission_plan_unavailable"),
-                    ),
-                    json!({"status":"uncertain","method":"fallback","reason":"submission_plan_unavailable"}),
-                ),
-            ];
-            for (dispatched, input_id, delivery, expected) in cases {
-                let prompt =
-                    crate::output::json::member_prompt(7, "%2", "do it", input_id, &delivery);
-                assert_key_order(
-                    &prompt,
-                    &["member_id", "pane_id", "text", "input_id", "delivery"],
-                );
-                assert_eq!(
-                    prompt,
-                    json!({"member_id":7,"pane_id":"%2","text":"do it","input_id":input_id,"delivery":expected}),
-                    "{expected}"
-                );
-                let exec = crate::output::json::member_exec(
-                    7, "%2", "codex", "ls -l", input_id, &delivery,
-                );
-                assert_key_order(
-                    &exec,
-                    &[
-                        "member_id",
-                        "pane_id",
-                        "coding_agent",
-                        "command",
-                        "dispatched",
-                        "input_id",
-                        "delivery",
-                    ],
-                );
-                assert_eq!(
-                    exec,
-                    json!({"member_id":7,"pane_id":"%2","coding_agent":"codex","command":"ls -l",
-                        "dispatched":dispatched,"input_id":input_id,"delivery":expected}),
-                    "{expected}"
-                );
-                for output in [&prompt, &exec] {
-                    assert_key_order(&output["delivery"], &["status", "method", "reason"]);
-                }
-            }
+    #[test]
+    fn activity_keeps_pending_placement_fields_in_order() {
+        let mut f = Fixture::new();
+        members::test_support::register(&mut f.conn, f.fleet, "pending", None);
+        let rows = list_members(&f.conn, f.fleet).unwrap();
+        let activity = member_activity(&rows[1]);
+        ordered(
+            &activity,
+            "member_id name kind placement last_sent last_recv idle",
+        );
+        let place = &activity["placement"];
+        let fields = "backend mux_session mux_window_id mux_window_name window_ordinal column_side mux_pane_id coding_agent created_at";
+        ordered(place, fields);
+        assert_eq!(place["mux_window_id"], "@1");
+        assert_eq!(place["mux_window_name"], "main");
+        assert_eq!(place["mux_pane_id"], "%2");
+        let pending = placement(&rows[2].member.placement);
+        ordered(&pending, fields);
+        for key in ["mux_window_id", "mux_window_name", "mux_pane_id"] {
+            assert_eq!(pending[key], Value::Null, "{key}");
         }
     }
 
-    mod placement_json {
-        use crate::broker::Placement;
-        use crate::broker::runtime::test_support::assert_key_order;
-        use crate::multiplexer::layout::ColumnSide;
-        use serde_json::Value;
-        use serde_json::json;
-
-        const PLACEMENT_KEYS: [&str; 9] = [
-            "backend",
-            "mux_session",
-            "mux_window_id",
-            "mux_window_name",
-            "window_ordinal",
-            "column_side",
-            "mux_pane_id",
-            "coding_agent",
-            "created_at",
-        ];
-
-        fn placement(concrete: bool) -> Placement {
-            Placement {
-                backend: "tmux".into(),
-                mux_session: "main".into(),
-                mux_window_id: concrete.then(|| "@6".into()),
-                mux_window_name: concrete.then(|| "cafleet-3-1".into()),
-                window_ordinal: 1,
-                column_side: ColumnSide::Left,
-                mux_pane_id: concrete.then(|| "%12".into()),
-                coding_agent: "claude".into(),
-                created_at: "2026-11-13T00:00:00+00:00".into(),
-                mux_server: "/tmp/tmux-1000/default".into(),
-            }
-        }
-
-        #[test]
-        fn a_placement_orders_its_window_and_slot_keys_before_the_pane_and_nulls_pending_ids() {
-            for (name, concrete, window_id, window_name, pane_id) in [
-                (
-                    "concrete placement",
-                    true,
-                    json!("@6"),
-                    json!("cafleet-3-1"),
-                    json!("%12"),
-                ),
-                (
-                    "pending placement",
-                    false,
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                ),
-            ] {
-                let value = crate::output::json::placement(&placement(concrete));
-                assert_key_order(&value, &PLACEMENT_KEYS);
-                assert_eq!(
-                    value,
-                    json!({
-                        "backend": "tmux",
-                        "mux_session": "main",
-                        "mux_window_id": window_id,
-                        "mux_window_name": window_name,
-                        "window_ordinal": 1,
-                        "column_side": "left",
-                        "mux_pane_id": pane_id,
-                        "coding_agent": "claude",
-                        "created_at": "2026-11-13T00:00:00+00:00",
-                    }),
-                    "{name}"
-                );
-            }
-        }
-
-        #[test]
-        fn member_activity_orders_send_and_receive_before_idle() {
-            let activity = crate::broker::MemberActivity {
-                member: crate::broker::MemberRecord {
-                    member_id: 4,
-                    fleet_id: 1,
-                    name: "worker".into(),
-                    description: String::new(),
-                    registered_at: String::new(),
-                    status: crate::broker::MemberStatus::Active,
-                    kind: crate::broker::MemberKind::Member,
-                    placement: placement(true),
-                    runtime: None,
-                },
-                last_sent: None,
-                last_recv: Some("2026-11-13T00:00:01+00:00".into()),
-                idle: Some(3),
-            };
-            let value = crate::output::json::member_activity(&activity);
-            assert_key_order(
-                &value,
-                &[
-                    "member_id",
-                    "name",
-                    "kind",
-                    "placement",
-                    "last_sent",
-                    "last_recv",
-                    "idle",
-                ],
-            );
-        }
-
-        #[test]
-        fn column_sides_render_as_their_stored_values() {
-            for (side, wire) in [(ColumnSide::Left, "left"), (ColumnSide::Right, "right")] {
-                let value = crate::output::json::placement(&Placement {
-                    column_side: side,
-                    ..placement(true)
-                });
-                assert_eq!(value["column_side"], wire);
-            }
-        }
+    #[test]
+    fn runtime_includes_deferred_but_excludes_plain_ready_inputs() {
+        let mut f = Fixture::new();
+        let owner = f.activate();
+        let event = f.open(&owner);
+        let active = f.input(&owner, "exec:active", InputKind::Exec);
+        let queued = f.input(&owner, "prompt:queued", InputKind::Prompt);
+        let plain = f.input(&owner, "prompt:plain", InputKind::Prompt);
+        f.conn
+            .execute(
+                "UPDATE member_input_operations SET state='ready' WHERE input_id IN (?1,?2)",
+                [queued.input_id, plain.input_id],
+            )
+            .unwrap();
+        f.conn.execute("UPDATE member_input_operations SET deferred_at='2026-10-30T10:00:00Z',defer_reason='interaction_open' WHERE input_id=?1", [queued.input_id]).unwrap();
+        let record = active_member(&f.conn, f.member).unwrap();
+        let output = member(&record);
+        ordered(
+            &output,
+            "member_id name description status registered_at kind placement runtime",
+        );
+        let run = &output["runtime"];
+        ordered(
+            run,
+            "run_id resolved_mode status owner_epoch last_health_at coverage current_interaction_id unresolved_input_ids owner_kind owner_pid owner_start_identity runner_pid runner_start_identity child_pid child_start_identity",
+        );
+        assert_eq!(run["run_id"], owner.run_id);
+        assert_eq!(run["current_interaction_id"], event.interaction_id.unwrap());
+        assert_eq!(run["owner_start_identity"], "fixture-start-identity");
+        assert_eq!(
+            run["unresolved_input_ids"],
+            json!([active.input_id, queued.input_id])
+        );
+        assert_eq!(
+            crate::output::format_member_detail(&record),
+            format!(
+                "{} worker active window=main\nRuntime: run={} mode=never status=running coverage=unknown",
+                f.member, owner.run_id
+            )
+        );
     }
 
-    mod runtime {
-        use crate::broker::runtime as storage;
-        use crate::broker::runtime::test_support::*;
-        use crate::broker::runtime::*;
-        use crate::output::json::tests::*;
-        use rusqlite::params;
-        use serde_json::Value;
-
-        const RUNTIME_KEYS: [&str; 15] = [
-            "run_id",
-            "resolved_mode",
-            "status",
-            "owner_epoch",
-            "last_health_at",
-            "coverage",
-            "current_interaction_id",
-            "unresolved_input_ids",
-            "owner_kind",
-            "owner_pid",
-            "owner_start_identity",
-            "runner_pid",
-            "runner_start_identity",
-            "child_pid",
-            "child_start_identity",
-        ];
-        const INPUT_KEYS: [&str; 14] = [
-            "input_id",
-            "run_id",
-            "operation_key",
-            "kind",
-            "payload_digest",
-            "state",
-            "created_at",
-            "updated_at",
-            "disposition",
-            "evidence_ref",
-            "delivery",
-            "deferred_at",
-            "defer_reason",
-            "stop_cause",
-        ];
-
-        #[test]
-        fn runtime_presentation_exposes_recorded_owner_snapshot_and_unresolved_inputs() {
-            let mut fixture = Fixture::new();
-            let owner = fixture.activate();
-            let event = fixture.open(&owner);
-            let input = fixture.input(&owner, "exec:uncertain", InputKind::Exec);
-            let queued = fixture.input(&owner, "prompt:queued", InputKind::Prompt);
-            fixture
-                .conn
-                .execute(
-                    "UPDATE member_input_operations SET state='ready',deferred_at='2026-10-30T10:00:00Z',defer_reason='interaction_open' WHERE input_id=?1",
-                    [queued.input_id],
-                )
-                .unwrap();
-            let zero_bytes = fixture.input(&owner, "prompt:zero-bytes", InputKind::Prompt);
-            fixture
-                .conn
-                .execute(
-                    "UPDATE member_input_operations SET state='ready' WHERE input_id=?1",
-                    [zero_bytes.input_id],
-                )
-                .unwrap();
-            let member = crate::broker::get_member(&fixture.conn, fixture.member, fixture.fleet)
-                .unwrap()
-                .unwrap();
-            let output = crate::output::json::member(&member);
-            assert_key_order(
-                &output,
-                &[
-                    "member_id",
-                    "name",
-                    "description",
-                    "status",
-                    "registered_at",
-                    "kind",
-                    "placement",
-                    "runtime",
-                ],
-            );
-            let runtime = &output["runtime"];
-            assert_key_order(runtime, &RUNTIME_KEYS);
-            assert_eq!(runtime["run_id"], owner.run_id);
-            assert_eq!(
-                runtime["current_interaction_id"],
+    #[test]
+    fn event_and_uncertain_input_keep_field_order_and_compact_text() {
+        let mut f = Fixture::new();
+        let owner = f.activate();
+        let event = f.open(&owner);
+        let view = runtime::get_event(&f.conn, event.event_id).unwrap();
+        let output = runtime_event(&view);
+        ordered(
+            &output,
+            "event notification_state message_id archive_reason run interaction",
+        );
+        ordered(
+            &output["interaction"],
+            "interaction_id run_id episode_seq classification evidence_digest opened_at evidence_json closed_at close_reason",
+        );
+        assert_eq!(
+            crate::output::format_runtime_event(&view),
+            format!(
+                "Event: {} run={} seq=1 kind=interaction_opened notification=inbox message={}\nRuntime: run={} mode=never status=running coverage=unknown\nInteraction: {} classification=permission_request closed_at=- close_reason=-",
+                event.event_id,
+                owner.run_id,
+                event.message_id.unwrap(),
+                owner.run_id,
                 event.interaction_id.unwrap()
-            );
-            assert_eq!(
-                runtime["unresolved_input_ids"],
-                json!([input.input_id, queued.input_id]),
-                "a queued ready input is unresolved; a plain zero-byte ready input is not"
-            );
-            assert_eq!(runtime["owner_start_identity"], "fixture-start-identity");
-            assert_eq!(runtime["child_pid"], Value::Null);
-            assert_eq!(runtime["child_start_identity"], Value::Null);
-            let director =
-                crate::broker::get_member(&fixture.conn, fixture.director, fixture.fleet)
-                    .unwrap()
-                    .unwrap();
-            assert_eq!(
-                crate::output::json::member(&director).get("runtime"),
-                Some(&Value::Null)
-            );
-            let text = crate::output::format_member_detail(&member);
-            assert_eq!(
-                text,
-                format!(
-                    "{} worker active window=main\nRuntime: run={} mode=never status=running coverage=unknown",
-                    fixture.member, owner.run_id
-                )
-            );
-            fixture
-                .conn
-                .execute(
-                    "UPDATE member_runs SET native_version='0.164.0',coverage='tested' WHERE run_id=?1",
-                    params![owner.run_id],
-                )
-                .unwrap();
-            let member = crate::broker::get_member(&fixture.conn, fixture.member, fixture.fleet)
-                .unwrap()
-                .unwrap();
-            let runtime = &crate::output::json::member(&member)["runtime"];
-            assert_eq!(runtime["coverage"], "tested");
-            assert_key_order(runtime, &RUNTIME_KEYS);
-            let line = format!(
-                "Runtime: run={} mode=never status=running coverage=tested",
+            )
+        );
+        let id = f.input(&owner, "exec:short", InputKind::Exec).input_id;
+        let input = runtime::record_input_uncertain(&mut f.conn, &owner, id, StopCause::ShortWrite)
+            .unwrap();
+        let row = &input_operation(&input)["input"];
+        ordered(
+            row,
+            "input_id run_id operation_key kind payload_digest state created_at updated_at disposition evidence_ref delivery deferred_at defer_reason stop_cause",
+        );
+        assert_eq!(row["stop_cause"], "short_write");
+        assert_eq!(
+            crate::output::format_input_operation(&input),
+            format!(
+                "Input: {id} run={} kind=exec state=uncertain disposition=-",
                 owner.run_id
-            );
-            assert_eq!(
-                crate::output::format_member_detail(&member),
-                format!("{} worker active window=main\n{line}", fixture.member)
-            );
-            let view = storage::get_event(&fixture.conn, event.event_id).unwrap();
-            assert_key_order(
-                &crate::output::json::runtime_event(&view)["run"],
-                &RUNTIME_KEYS,
-            );
-            assert_eq!(
-                crate::output::format_runtime_event(&view)
-                    .lines()
-                    .nth(1)
-                    .unwrap(),
-                line
-            );
-        }
-
-        #[test]
-        fn event_and_input_read_wrappers_follow_the_approved_order_and_compact_text() {
-            let mut fixture = Fixture::new();
-            let owner = fixture.activate();
-            let event = fixture.open(&owner);
-            let view = storage::get_event(&fixture.conn, event.event_id).unwrap();
-            let output = crate::output::json::runtime_event(&view);
-            assert_key_order(
-                &output,
-                &[
-                    "event",
-                    "notification_state",
-                    "message_id",
-                    "archive_reason",
-                    "run",
-                    "interaction",
-                ],
-            );
-            assert_key_order(
-                &output["interaction"],
-                &[
-                    "interaction_id",
-                    "run_id",
-                    "episode_seq",
-                    "classification",
-                    "evidence_digest",
-                    "opened_at",
-                    "evidence_json",
-                    "closed_at",
-                    "close_reason",
-                ],
-            );
-            assert_eq!(
-                crate::output::format_runtime_event(&view),
-                format!(
-                    "Event: {} run={} seq=1 kind=interaction_opened notification=inbox message={}\nRuntime: run={} mode=never status=running coverage=unknown\nInteraction: {} classification=permission_request closed_at=- close_reason=-",
-                    event.event_id,
-                    owner.run_id,
-                    event.message_id.unwrap(),
-                    owner.run_id,
-                    event.interaction_id.unwrap()
-                )
-            );
-            let input = fixture.input(&owner, "exec:lost-output", InputKind::Exec);
-            let output = crate::output::json::input_operation(&input);
-            assert_key_order(&output["input"], &INPUT_KEYS);
-            assert_eq!(
-                crate::output::format_input_operation(&input),
-                format!(
-                    "Input: {} run={} kind=exec state=in_progress disposition=-",
-                    input.input_id, owner.run_id
-                )
-            );
-        }
-
-        #[test]
-        fn input_presentation_reports_the_recorded_stop_cause_and_keeps_the_text_line() {
-            let mut fixture = Fixture::new();
-            let owner = fixture.activate();
-            let caused = fixture.input(&owner, "prompt:caused", InputKind::Prompt);
-            let caused = storage::record_input_uncertain(
-                &mut fixture.conn,
-                &owner,
-                caused.input_id,
-                StopCause::ShortWrite,
             )
-            .unwrap();
-            let output = crate::output::json::input_operation(&caused);
-            assert_eq!(output["input"]["stop_cause"], "short_write");
-            assert_eq!(
-                crate::output::format_input_operation(&caused),
-                format!(
-                    "Input: {} run={} kind=prompt state=uncertain disposition=-",
-                    caused.input_id, owner.run_id
-                )
-            );
-            let settled = crate::broker::runtime::test_support::settle_input(
-                &mut fixture.conn,
-                &owner,
-                caused.input_id,
-                InputState::Uncertain,
-                InputDisposition::AbandonedUncertain,
-                "audit:inspected",
-            )
-            .unwrap();
-            assert_eq!(
-                crate::output::json::input_operation(&settled)["input"]["stop_cause"],
-                "short_write",
-                "reconciliation keeps the recorded cause"
-            );
-            let plain = fixture.input(&owner, "prompt:plain", InputKind::Prompt);
-            assert_eq!(
-                crate::output::json::input_operation(&plain)["input"]["stop_cause"],
-                Value::Null
-            );
-        }
+        );
+    }
 
-        #[test]
-        fn permission_inspection_request_orders_its_identity_and_capability_keys() {
-            let inspection = crate::runtime::control::test_support::inspection();
-            let output = crate::output::json::permission_inspection(&inspection);
-            assert_key_order(&output, &["request"]);
-            let request = &output["request"];
-            assert_key_order(
-                request,
-                &[
-                    "event_id",
-                    "message_id",
-                    "member_id",
-                    "fleet_id",
-                    "director_member_id",
-                    "run_id",
-                    "owner_epoch",
-                    "interaction_id",
-                    "episode_seq",
-                    "classification",
-                    "visibility",
-                    "backend",
-                    "native_version",
-                    "answer_rule_id",
-                    "answer_capability",
-                    "capability_reason",
-                    "supported_decisions",
-                    "supported_choices",
-                    "request_token",
-                    "output_seq",
-                    "evidence",
-                    "missing_evidence",
-                ],
-            );
-            assert_eq!(request["backend"], "opencode");
-            assert_eq!(request["native_version"], "2.1.4");
-            assert_eq!(request["answer_rule_id"], "opencode-shell-allow-enter");
-            assert_eq!(request["answer_capability"], "tested");
-            let question = crate::output::json::permission_inspection(
-                &crate::runtime::control::test_support::question_inspection(),
-            );
-            assert_eq!(question["request"]["supported_decisions"], json!([]));
-            assert_eq!(
-                question["request"]["supported_choices"],
-                json!([
-                    {"choice_id":"not-now","label":"Not now","scope":"persistent"},
-                    {"choice_id":"dont-show-again","label":"Don't show again","scope":"persistent"}
-                ])
-            );
-        }
+    #[test]
+    fn inspection_orders_capabilities_and_preserves_question_choices() {
+        let output = permission_inspection(&inspection());
+        ordered(&output, "request");
+        let request = &output["request"];
+        ordered(
+            request,
+            "event_id message_id member_id fleet_id director_member_id run_id owner_epoch interaction_id episode_seq classification visibility backend native_version answer_rule_id answer_capability capability_reason supported_decisions supported_choices request_token output_seq evidence missing_evidence",
+        );
+        assert_eq!(request["answer_rule_id"], "opencode-shell-allow-enter");
+        assert_eq!(request["answer_capability"], "tested");
+        let question = &permission_inspection(&question_inspection())["request"];
+        assert_eq!(question["supported_decisions"], json!([]));
+        assert_eq!(
+            question["supported_choices"],
+            json!([
+                {"choice_id":"not-now","label":"Not now","scope":"persistent"},
+                {"choice_id":"dont-show-again","label":"Don't show again","scope":"persistent"}
+            ])
+        );
     }
 }

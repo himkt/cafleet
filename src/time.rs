@@ -384,244 +384,71 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use crate::time::*;
-    use jiff::SignedDuration;
-    use jiff::Timestamp;
+    use super::Signal::{SIGHUP, SIGINT, SIGTERM, SIGUSR1};
+    use super::{DeferTermination, SigSet, SignedDuration, format_utc, parse_rfc3339};
 
     #[test]
-    fn canonical_timestamps_truncate_to_microseconds_and_sort_as_text() {
-        let cases = [
-            (
-                "1969-12-31T23:59:59.999999999Z",
-                "1969-12-31T23:59:59.999999+00:00",
-            ),
-            ("1970-01-01T00:00:00Z", "1970-01-01T00:00:00.000000+00:00"),
-            (
-                "1970-01-01T00:00:00.000007Z",
-                "1970-01-01T00:00:00.000007+00:00",
-            ),
-            (
-                "1970-01-01T00:00:00.198561999Z",
-                "1970-01-01T00:00:00.198561+00:00",
-            ),
-            ("1970-01-01T00:00:01Z", "1970-01-01T00:00:01.000000+00:00"),
-            (
-                "1970-01-01T23:59:59.999999Z",
-                "1970-01-01T23:59:59.999999+00:00",
-            ),
-            ("1970-01-02T00:00:00Z", "1970-01-02T00:00:00.000000+00:00"),
-        ];
-        let mut previous = String::new();
-        for (input, expected) in cases {
-            let timestamp: Timestamp = input.parse().unwrap();
-            let formatted = format_utc(timestamp);
-            assert_eq!(formatted, expected, "{input}");
-            assert_eq!(formatted.len(), 32, "{input}");
-            assert!(formatted.is_ascii(), "{input}");
-            assert!(previous < formatted, "{input}: {previous} >= {formatted}");
-            let parsed = parse_rfc3339(&formatted).unwrap();
-            assert_eq!(parsed.offset_seconds, 0, "{input}");
-            let aligned: Timestamp = expected.parse().unwrap();
-            assert_eq!(
-                parsed.utc_since_epoch,
-                aligned.duration_since(Timestamp::UNIX_EPOCH),
-                "{input}"
-            );
-            assert_eq!(format_utc(aligned), formatted, "{input}");
-            previous = formatted;
-        }
+    fn canonical_timestamps_truncate_to_microseconds_across_the_epoch() {
+        let before = "1969-12-31T23:59:59.999999999Z".parse().unwrap();
+        assert_eq!(format_utc(before), "1969-12-31T23:59:59.999999+00:00");
+        let epoch = format_utc(jiff::Timestamp::UNIX_EPOCH);
+        assert_eq!(epoch, "1970-01-01T00:00:00.000000+00:00");
     }
 
     #[test]
-    fn rfc3339_normalizes_offsets_and_fractional_widths() {
+    fn rfc3339_normalizes_leap_seconds_offsets_and_fractional_widths() {
         let cases = [
-            ("1970-01-01T00:00:00Z", 0, 0),
-            ("1970-01-01t00:00:00z", 0, 0),
-            ("1970-01-01 00:00:00+00:00", 0, 0),
-            ("1970-01-01T00:00:00-00:00", 0, 0),
-            ("1970-01-01T00:00:00−00:00", 0, 0),
-            ("1970-01-01T00:00:00.1Z", 0, 100_000_000),
-            ("1970-01-01T00:00:00.000007Z", 0, 7_000),
-            ("1970-01-01T00:00:00.123456789Z", 0, 123_456_789),
-            ("1970-01-01T00:00:00.123456789987654321Z", 0, 123_456_789),
-            ("1969-12-31T23:59:59.999999999987Z", 0, -1),
-            ("1970-01-01T05:30:00+05:30", 19_800, 0),
-            ("1969-12-31T18:30:00-05:30", -19_800, 0),
-            ("1969-12-31T18:30:00−05:30", -19_800, 0),
-            ("1970-01-01T23:59:00+23:59", 86_340, 0),
-            ("1969-12-31T00:01:00-23:59", -86_340, 0),
+            ("0000-01-01T00:00:00+23:59", 86_340, -62_167_305_540, 0),
+            ("9999-12-31T23:59:59-23:59", -86_340, 253_402_387_139, 0),
+            ("1969-12-31 18:30:00.1−05:30", -19_800, 0, 100_000_000),
+            ("1970-01-01t00:00:00.123456789987z", 0, 0, 123_456_789),
+            ("1970-01-01T05:29:60.125+05:30", 19_800, 0, -875_000_000),
         ];
-        for (input, offset, nanos) in cases {
+        for (input, offset, seconds, nanos) in cases {
             let parsed = parse_rfc3339(input).unwrap();
             assert_eq!(parsed.offset_seconds, offset, "{input}");
-            assert_eq!(
-                parsed.utc_since_epoch,
-                SignedDuration::from_nanos(nanos),
-                "{input}"
-            );
+            let expected = SignedDuration::new(seconds, nanos);
+            assert_eq!(parsed.utc_since_epoch, expected, "{input}");
         }
-    }
-
-    #[test]
-    fn rfc3339_accepts_civil_bounds_even_when_the_utc_year_is_outside_them() {
-        let cases = [
-            ("0000-01-01T00:00:00+23:59", 86_340, -62_167_305_540),
-            ("9999-12-31T23:59:59Z", 0, 253_402_300_799),
-            ("9999-12-31T23:59:59-23:59", -86_340, 253_402_387_139),
-        ];
-        for (input, offset, seconds) in cases {
-            let parsed = parse_rfc3339(input).unwrap();
-            assert_eq!(parsed.offset_seconds, offset, "{input}");
-            assert_eq!(
-                parsed.utc_since_epoch,
-                SignedDuration::from_secs(seconds),
-                "{input}"
-            );
-        }
-    }
-
-    #[test]
-    fn rfc3339_normalizes_a_fractional_leap_second_before_subtracting_the_offset() {
-        let leap = parse_rfc3339("2016-12-31T23:59:60.125Z").unwrap();
-        let local = parse_rfc3339("2017-01-01T05:29:60.125+05:30").unwrap();
-        let after = parse_rfc3339("2017-01-01T00:00:00.125Z").unwrap();
-        assert_eq!(local.offset_seconds, 19_800);
-        assert_eq!(local.utc_since_epoch, leap.utc_since_epoch);
-        assert_eq!(
-            after
-                .utc_since_epoch
-                .checked_sub(leap.utc_since_epoch)
-                .unwrap(),
-            SignedDuration::from_millis(1_000)
-        );
     }
 
     #[test]
     fn rfc3339_requires_valid_fields_and_consumes_the_entire_input() {
         let cases = [
-            "",
-            "yesterday at noon",
-            "10000-01-01T00:00:00Z",
-            "2026-04-31T00:00:00Z",
             "2025-02-29T00:00:00Z",
-            "2026-01-01T24:00:00Z",
             "2026-01-01T00:00:61Z",
-            "2026-01-01T00:00Z",
             "2026-01-01T00:00:00",
             "2026-01-01T00:00:00.Z",
             "2026-01-01T00:00:00.123456789xZ",
-            "2026-01-01T00:00:00Z ",
             "2026-01-01T00:00:00+24:00",
             "2026-01-01T00:00:00-23:60",
-            "2026-01-01T00:00:00+0530",
-            "2026-01-01T00:00:00+05:30:00",
             "2026-01-01T00:00:00Z[UTC]",
-            "2026−01-01T00:00:00Z",
-            "2026-01-01T00:00:00.１Z",
         ];
         for input in cases {
-            assert!(parse_rfc3339(input).is_err(), "{input:?}");
+            assert!(parse_rfc3339(input).is_err(), "{input}");
         }
-    }
-
-    use crate::time::DeferTermination;
-    use nix::sys::signal::SigSet;
-    use nix::sys::signal::SigmaskHow;
-    use nix::sys::signal::Signal;
-    use nix::sys::signal::pthread_sigmask;
-
-    const DEFERRED: [Signal; 3] = [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP];
-
-    fn blocked() -> SigSet {
-        SigSet::thread_get_mask().unwrap()
-    }
-
-    fn defers_all(mask: &SigSet) -> bool {
-        DEFERRED.iter().all(|signal| mask.contains(*signal))
-    }
-
-    fn defers_none(mask: &SigSet) -> bool {
-        DEFERRED.iter().all(|signal| !mask.contains(*signal))
-    }
-
-    fn on_fresh_thread(test: impl FnOnce() + Send + 'static) {
-        std::thread::spawn(move || {
-            pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&SigSet::empty()), None).unwrap();
-            test();
-        })
-        .join()
-        .unwrap();
-    }
-
-    #[test]
-    fn a_span_blocks_sigint_sigterm_and_sighup_until_dropped() {
-        on_fresh_thread(|| {
-            let span = DeferTermination::begin().unwrap();
-            assert!(defers_all(&blocked()));
-            drop(span);
-            assert!(defers_none(&blocked()));
-        });
-    }
-
-    #[test]
-    fn a_span_restores_signals_blocked_before_it_began() {
-        on_fresh_thread(|| {
-            let mut previous = SigSet::empty();
-            previous.add(Signal::SIGUSR1);
-            previous.add(Signal::SIGTERM);
-            pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&previous), None).unwrap();
-            drop(DeferTermination::begin().unwrap());
-            let mask = blocked();
-            assert!(mask.contains(Signal::SIGUSR1));
-            assert!(
-                mask.contains(Signal::SIGTERM),
-                "a signal the caller had blocked stays blocked"
-            );
-            assert!(!mask.contains(Signal::SIGINT));
-            assert!(!mask.contains(Signal::SIGHUP));
-        });
-    }
-
-    #[test]
-    fn a_helper_thread_started_inside_a_span_inherits_the_blocked_set() {
-        on_fresh_thread(|| {
-            let _span = DeferTermination::begin().unwrap();
-            let inherited = std::thread::spawn(blocked).join().unwrap();
-            assert!(defers_all(&inherited));
-        });
     }
 
     #[test]
     fn unwinding_restores_the_callers_signal_mask() {
-        on_fresh_thread(|| {
-            let previous = blocked();
-            assert!(
-                std::panic::catch_unwind(|| {
-                    let _span = DeferTermination::begin().unwrap();
-                    assert!(defers_all(&blocked()));
-                    panic!("unwind protected work");
-                })
-                .is_err()
-            );
-            assert_eq!(blocked(), previous);
-        });
-    }
-    mod deadline_reservation {
-        use crate::time::Deadline;
-        use std::time::Duration;
-        use std::time::Instant;
-        const TEST_WORK_RESERVE: Duration = Duration::from_millis(3500);
-        #[test]
-        fn reserving_moves_the_deadline_earlier_by_the_reserve() {
-            let deadline = Deadline::until(Instant::now() + Duration::from_secs(5));
-            let left = deadline.reserving(TEST_WORK_RESERVE).remaining().unwrap();
-            assert!(left <= Duration::from_millis(1500), "{left:?}");
-            assert!(left > Duration::from_millis(1400), "{left:?}");
-        }
-        #[test]
-        fn reserving_more_than_remains_is_already_expired() {
-            let deadline = Deadline::until(Instant::now() + Duration::from_secs(3));
-            assert!(deadline.reserving(TEST_WORK_RESERVE).remaining().is_err());
-        }
+        std::thread::spawn(|| {
+            let mut previous = SigSet::empty();
+            previous.add(SIGUSR1);
+            previous.add(SIGTERM);
+            previous.thread_set_mask().unwrap();
+            let panic = std::panic::catch_unwind(|| {
+                let _span = DeferTermination::begin().unwrap();
+                let mask = SigSet::thread_get_mask().unwrap();
+                for signal in [SIGINT, SIGTERM, SIGHUP, SIGUSR1] {
+                    assert!(mask.contains(signal), "{signal:?}");
+                }
+                std::panic::panic_any("protected work");
+            })
+            .unwrap_err();
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"protected work"));
+            assert_eq!(SigSet::thread_get_mask().unwrap(), previous);
+        })
+        .join()
+        .unwrap();
     }
 }

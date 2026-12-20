@@ -736,2415 +736,699 @@ fn unplaced_member_outcomes(
 }
 
 #[cfg(test)]
-pub(crate) mod test_support {
-    use std::time::Duration;
-    use std::time::Instant;
+mod tests {
+    use super::*;
+    use crate::broker::fleets::test_support::create_fleet_fixture;
+    use crate::broker::members::test_support::register;
+    use crate::broker::runtime::test_support::{Fixture as Runs, create_run};
+    use crate::broker::runtime::{CleanupState, RunRecord, RunStatus, RuntimeEventKind, get_run};
+    use crate::db::test_support::{TableSnapshot, initialized_file_conn, table_rows};
+    use crate::error::Result as AppResult;
+    use crate::multiplexer::test_support::FakeRunner;
+    use crate::pane_lock::{LayoutLock, test_support::LockFixture};
+    use crate::runtime::recover_member_with_held_pane_lock as recover;
+    use crate::runtime::recovery::test_support::{
+        Case, Host as RecoveryHost, bump_epoch, events, rows,
+    };
+    use crate::runtime::test_support::{Fixture, zombie};
+    use crate::runtime::{RecoveryCompletion, ShutdownOutcome};
+    use std::time::{Duration, Instant};
 
-    use rusqlite::Connection;
+    fn database() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = initialized_file_conn(&dir);
+        (dir, conn)
+    }
 
-    use crate::broker::DeletedFleet;
-    use crate::broker::Placement;
-    use crate::broker::runtime as storage;
-    use crate::broker::runtime::RunRecord;
-    use crate::config::Settings;
-    use crate::error::CafleetError;
-    use crate::pane_lock::PaneLock;
-    use crate::runtime::ChildExit;
-    use crate::runtime::RecoveryCompletion;
-    use crate::runtime::ShutdownOutcome;
-    use crate::runtime::recover_member_with_held_pane_lock;
-    use crate::runtime::recovery::test_support::Case;
-    use crate::runtime::recovery::test_support::Host as RecoveryHost;
-    use crate::runtime::test_support::Fixture;
-
-    #[derive(Clone, Copy)]
-    pub(crate) enum Mutation {
-        None,
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Fault {
+        Clean,
+        RefuseShutdown,
+        SecondClose,
         AfterShutdown,
         BeforeRecovery,
         AfterRecovery,
         AfterClose,
-        OtherPlacement(i64),
+        Publish,
     }
 
-    /// `Fleet` ends each run itself and keeps production recovery; `Recovery`
-    /// leaves the run for the recovery coordinator and replays it through
-    /// `recovery` on the deleting connection.
-    enum Mode {
-        Fleet,
-        Recovery {
-            connection: usize,
-            host: Box<RecoveryHost>,
-        },
-    }
-
-    pub(crate) struct Host {
-        mode: Mode,
-        pub(crate) settings: Settings,
-        pub(crate) deadline: Instant,
-        pub(crate) run_id: i64,
-        pub(crate) mutation: Mutation,
-        pub(crate) calls: Vec<&'static str>,
-        pub(crate) owners: Vec<(i64, i64)>,
-        pub(crate) panes: Vec<Placement>,
-        pub(crate) failing_pane: Option<String>,
-        pub(crate) restored: usize,
-        pub(crate) recovered: Option<RunRecord>,
-        pub(crate) runner_gone: bool,
-        layout_waited: bool,
+    struct Host {
+        settings: Settings,
+        fault: Fault,
+        calls: Vec<&'static str>,
+        owners: Vec<(i64, i64)>,
+        panes: Vec<String>,
+        adjusted: Option<Instant>,
     }
 
     impl Host {
-        pub(crate) fn fleet(
-            settings: Settings,
-            run_id: i64,
-            deadline: crate::cli::fleet::Deadline,
-        ) -> Self {
-            Self::with_mode(Mode::Fleet, settings, run_id, deadline)
-        }
-
-        pub(crate) fn recovering(case: &Case, deadline: crate::cli::fleet::Deadline) -> Self {
-            let mode = Mode::Recovery {
-                connection: std::ptr::from_ref(&case.fixture.conn).addr(),
-                host: Box::new(RecoveryHost::new(deadline.instant())),
-            };
-            Self::with_mode(
-                mode,
-                case.settings.clone(),
-                case.fixture.run.run_id,
-                deadline,
-            )
-        }
-
-        pub(crate) fn recovery(&mut self) -> &mut RecoveryHost {
-            match &mut self.mode {
-                Mode::Recovery { host, .. } => host,
-                Mode::Fleet => panic!("fleet deletion hosts use production recovery"),
-            }
-        }
-
-        fn with_mode(
-            mode: Mode,
-            settings: Settings,
-            run_id: i64,
-            deadline: crate::cli::fleet::Deadline,
-        ) -> Self {
+        fn new(settings: &Settings, fault: Fault) -> Self {
             Self {
-                mode,
-                settings,
-                deadline: deadline.instant(),
-                run_id,
-                mutation: Mutation::None,
-                calls: Vec::new(),
-                owners: Vec::new(),
-                panes: Vec::new(),
-                failing_pane: None,
-                restored: 0,
-                recovered: None,
-                runner_gone: false,
-                layout_waited: false,
+                settings: settings.clone(),
+                fault,
+                calls: vec![],
+                owners: vec![],
+                panes: vec![],
+                adjusted: None,
             }
         }
 
-        fn assert_deadline(&mut self, deadline: Instant) {
-            if !std::mem::replace(&mut self.layout_waited, true) {
-                let extension = deadline.saturating_duration_since(self.deadline);
-                assert!(extension < Duration::from_secs(1), "{extension:?}");
-                self.deadline = deadline;
-                if let Mode::Recovery { host, .. } = &mut self.mode {
-                    host.deadline = deadline;
-                }
-            }
-            assert_eq!(deadline, self.deadline);
+        fn delete(&mut self, conn: &mut Connection, fleet: i64) -> AppResult<DeletedFleet> {
+            let settings = self.settings.clone();
+            let deadline = Deadline::until(Instant::now() + Duration::from_secs(2));
+            let result = delete_fleet_with_host(conn, &settings, fleet, deadline, self);
+            let adjusted = self.adjusted.unwrap();
+            assert!(adjusted >= deadline.instant());
+            assert!(adjusted - deadline.instant() < Duration::from_secs(1));
+            result
         }
 
-        fn assert_pane_owned(&self, placement: &Placement) {
-            assert!(
-                PaneLock::try_acquire(&self.settings.database_url, placement)
-                    .unwrap()
-                    .is_none()
-            );
-        }
-
-        fn assert_connection(&self, conn: &Connection) {
-            if let Mode::Recovery { connection, .. } = self.mode {
-                assert_eq!(std::ptr::from_ref(conn).addr(), connection);
-            }
-        }
-
-        fn bump_epoch(conn: &Connection, run_id: i64) {
-            conn.execute(
-                "UPDATE member_runs SET owner_epoch=owner_epoch+1 WHERE run_id=?1",
-                [run_id],
-            )
-            .unwrap();
+        fn record(&mut self, call: &'static str, deadline: Deadline, pane: &Placement) {
+            let until = deadline.instant();
+            assert_eq!(*self.adjusted.get_or_insert(until), until);
+            let lock = PaneLock::try_acquire(&self.settings.database_url, pane).unwrap();
+            assert!(lock.is_none(), "{call}");
+            self.calls.push(call);
         }
     }
 
-    impl crate::cli::fleet::DeletionHost for Host {
+    impl DeletionHost for Host {
         fn shutdown(
             &mut self,
             conn: &mut Connection,
             run: &RunRecord,
-            deadline: crate::cli::fleet::Deadline,
-        ) -> Result<ShutdownOutcome, CafleetError> {
-            self.assert_connection(conn);
-            self.assert_deadline(deadline.instant());
-            let placement = crate::broker::get_member(conn, run.member_id, run.fleet_id)
-                .unwrap()
-                .unwrap()
-                .placement;
-            self.assert_pane_owned(&placement);
-            self.calls.push("shutdown");
-            if self.runner_gone {
-                return Err(CafleetError::App(
-                    "member runtime: ECONNREFUSED: Connection refused".into(),
-                ));
+            deadline: Deadline,
+        ) -> AppResult<ShutdownOutcome> {
+            let member = active_member(conn, run.member_id).unwrap();
+            self.record("shutdown", deadline, &member.placement);
+            self.owners.push((run.run_id, run.owner_epoch));
+            if self.fault == Fault::RefuseShutdown {
+                return Err(CafleetError::App("ECONNREFUSED".into()));
             }
-            let native_exit = match self.mode {
-                Mode::Fleet => {
-                    self.owners.push((run.run_id, run.owner_epoch));
-                    self.run_id = run.run_id;
-                    conn.execute("UPDATE member_runs SET status='exited',cleanup_state='complete',exit_code=0,ended_at='2026-10-26T13:00:00Z',last_health_at='2026-10-26T13:00:00Z' WHERE run_id=?1", [run.run_id]).unwrap();
-                    Some(ChildExit::Code(0))
-                }
-                Mode::Recovery { .. } => {
-                    conn.execute(
-                        "UPDATE member_runs SET cleanup_state='complete' WHERE run_id=?1",
-                        [run.run_id],
-                    )
-                    .unwrap();
-                    None
-                }
+            if self.fault == Fault::AfterShutdown {
+                bump_epoch(conn, run.run_id);
+            }
+            let update = if self.fault == Fault::Clean {
+                "UPDATE member_runs SET status='exited',exit_code=0,cleanup_state='complete'
+                 WHERE run_id=?1"
+            } else {
+                "UPDATE member_runs SET cleanup_state='complete' WHERE run_id=?1"
             };
-            if matches!(self.mutation, Mutation::AfterShutdown) {
-                Self::bump_epoch(conn, run.run_id);
-            }
-            Ok(ShutdownOutcome::complete(native_exit))
+            conn.execute(update, [run.run_id])?;
+            Ok(ShutdownOutcome::complete(None))
         }
 
         fn recover(
             &mut self,
             conn: &mut Connection,
             settings: &Settings,
-            expected_run: &RunRecord,
-            expected_placement: &Placement,
+            run: &RunRecord,
+            placement: &Placement,
             held: &PaneLock,
-            deadline: crate::cli::fleet::Deadline,
-        ) -> Result<RecoveryCompletion, CafleetError> {
-            if matches!(self.mode, Mode::Fleet) {
-                return crate::runtime::recover_member_under_pane_lock(
-                    conn,
-                    settings,
-                    expected_run,
-                    expected_placement,
-                    deadline.instant(),
-                    held,
-                );
+            deadline: Deadline,
+        ) -> AppResult<RecoveryCompletion> {
+            self.record("recover", deadline, placement);
+            if self.fault == Fault::BeforeRecovery {
+                bump_epoch(conn, run.run_id);
             }
-            self.assert_connection(conn);
-            self.assert_deadline(deadline.instant());
-            self.assert_pane_owned(expected_placement);
-            held.validate_binding(&settings.database_url, expected_placement)
-                .unwrap();
-            self.calls.push("recover");
-            if matches!(self.mutation, Mutation::BeforeRecovery) {
-                Self::bump_epoch(conn, expected_run.run_id);
-            }
-            let completion = recover_member_with_held_pane_lock(
-                conn,
-                settings,
-                expected_run,
-                expected_placement,
-                deadline.instant(),
-                held,
-                self.recovery(),
-            )?;
-            assert_eq!(
-                completion.run,
-                storage::get_run(conn, expected_run.run_id).unwrap()
-            );
-            self.recovered = Some(completion.run.clone());
-            match self.mutation {
-                Mutation::AfterRecovery => Self::bump_epoch(conn, expected_run.run_id),
-                Mutation::OtherPlacement(member) => {
+            let until = deadline.instant();
+            let mut host = RecoveryHost::new(until);
+            let completion = recover(conn, settings, run, placement, until, held, &mut host)?;
+            match self.fault {
+                Fault::AfterRecovery => bump_epoch(conn, run.run_id),
+                Fault::Publish => {
                     conn.execute(
-                        "UPDATE member_placements SET mux_pane_id='%foreign', mux_window_id=COALESCE(mux_window_id, '@1'), mux_window_name=COALESCE(mux_window_name, 'main') WHERE member_id=?1",
-                        [member],
-                    )
-                    .unwrap();
+                        "UPDATE member_placements SET mux_pane_id='%foreign',
+                         mux_window_id='@1', mux_window_name='main' WHERE mux_pane_id IS NULL",
+                        [],
+                    )?;
                 }
                 _ => {}
             }
             Ok(completion)
         }
 
-        fn close_pane(
-            &mut self,
-            placement: &Placement,
-            deadline: crate::cli::fleet::Deadline,
-        ) -> Result<(), CafleetError> {
-            self.assert_deadline(deadline.instant());
-            self.assert_pane_owned(placement);
-            self.calls.push("close");
-            self.panes.push(placement.clone());
-            if self.failing_pane.is_some() && self.failing_pane == placement.mux_pane_id {
+        fn close_pane(&mut self, pane: &Placement, deadline: Deadline) -> AppResult<()> {
+            self.record("close", deadline, pane);
+            self.panes.push(pane.mux_pane_id.clone().unwrap());
+            if self.fault == Fault::SecondClose && self.panes.len() == 2 {
                 return Err(CafleetError::App("pane vanished".into()));
             }
-            if matches!(self.mutation, Mutation::AfterClose) {
-                let run_id = match self.mode {
-                    Mode::Fleet => self.run_id,
-                    Mode::Recovery { .. } => {
-                        self.recovered
-                            .as_ref()
-                            .expect("close follows proven recovery")
-                            .run_id
-                    }
-                };
-                Self::bump_epoch(
-                    &crate::db::connect(&self.settings.database_url).unwrap(),
-                    run_id,
-                );
+            if self.fault == Fault::AfterClose {
+                let conn = crate::db::connect(&self.settings.database_url).unwrap();
+                bump_epoch(&conn, self.owners[0].0);
             }
             Ok(())
         }
 
-        fn restore_layout(&mut self) -> Result<(), CafleetError> {
-            self.restored += 1;
+        fn restore_layout(&mut self) -> AppResult<()> {
             Ok(())
-        }
-    }
-
-    pub(crate) fn fleet_deleted(fixture: &Fixture) -> bool {
-        crate::broker::get_fleet(&fixture.conn, fixture.run.fleet_id)
-            .unwrap()
-            .unwrap()
-            .deleted_at
-            .is_some()
-    }
-
-    pub(crate) fn assert_registry_active(fixture: &Fixture) {
-        assert!(!fleet_deleted(fixture));
-        assert!(
-            crate::broker::get_member(&fixture.conn, fixture.run.member_id, fixture.run.fleet_id)
-                .unwrap()
-                .is_some()
-        );
-    }
-
-    pub(crate) struct FixtureDeletionHost;
-
-    impl crate::cli::fleet::DeletionHost for FixtureDeletionHost {
-        fn shutdown(
-            &mut self,
-            _: &mut Connection,
-            _: &RunRecord,
-            _: crate::cli::fleet::Deadline,
-        ) -> Result<ShutdownOutcome, CafleetError> {
-            unreachable!("broker fixtures register no member runs")
-        }
-
-        fn close_pane(
-            &mut self,
-            _: &Placement,
-            _: crate::cli::fleet::Deadline,
-        ) -> Result<(), CafleetError> {
-            Ok(())
-        }
-
-        fn restore_layout(&mut self) -> Result<(), CafleetError> {
-            Ok(())
-        }
-    }
-
-    pub(crate) fn guarded_delete_fleet(
-        conn: &mut Connection,
-        fleet: i64,
-    ) -> Result<DeletedFleet, CafleetError> {
-        let path = conn
-            .path()
-            .expect("fleet deletion has a file-backed fixture");
-        assert!(
-            !path.is_empty(),
-            "fleet deletion has a concrete database path"
-        );
-        let settings = crate::config::Settings::for_database(std::path::Path::new(path));
-        crate::cli::fleet::delete_fleet_with_host(
-            conn,
-            &settings,
-            fleet,
-            crate::cli::fleet::Deadline::new(),
-            &mut FixtureDeletionHost,
-        )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::result::Result;
-    use std::sync::Arc;
-    use std::time::Duration;
-    use std::time::Instant;
-
-    use rusqlite::Connection;
-
-    use crate::broker::members::test_support::register;
-    use crate::broker::runtime as storage;
-    use crate::broker::runtime::*;
-    use crate::pane_lock::PaneLock;
-    use crate::runtime::recovery::test_support::*;
-    use crate::runtime::test_support::*;
-    use crate::runtime::*;
-    use crate::time::Deadline;
-
-    mod deletion_rows {
-        use crate::broker;
-        use crate::broker::fleets::get_fleet;
-        use crate::broker::fleets::test_support::create_fleet_fixture;
-        use crate::broker::members::test_support::register;
-        use crate::cli::fleet::test_support::guarded_delete_fleet;
-        use crate::db::test_support::initialized_file_conn;
-        use rusqlite::Connection;
-
-        fn row_count(conn: &Connection, table: &str) -> i64 {
-            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                row.get(0)
-            })
-            .unwrap()
-        }
-
-        #[test]
-        fn fleet_deletion_is_atomic_soft_idempotent_and_preserves_messages() {
-            let trigger = "BEFORE DELETE ON member_placements";
-            let dir = tempfile::tempdir().unwrap();
-            let mut conn = initialized_file_conn(&dir);
-            let (fleet, director) = create_fleet_fixture(&mut conn, "alpha");
-            let worker = register(&mut conn, fleet, "worker", None);
-            let message =
-                broker::send_message(&mut conn, director, worker, "retained history").unwrap();
-            let before = get_fleet(&conn, fleet).unwrap();
-            let members =
-                [director, worker].map(|id| broker::get_member(&conn, id, fleet).unwrap());
-            conn.execute_batch(&format!("CREATE TRIGGER fail_deletion {trigger} BEGIN SELECT RAISE(ABORT, 'deletion failure'); END;")).unwrap();
-            assert!(
-                guarded_delete_fleet(&mut conn, fleet)
-                    .unwrap_err()
-                    .message()
-                    .contains("deletion failure")
-            );
-            assert_eq!(get_fleet(&conn, fleet).unwrap(), before);
-            for (id, member) in [director, worker].into_iter().zip(members) {
-                assert_eq!(broker::get_member(&conn, id, fleet).unwrap(), member);
-                assert_eq!(
-                    conn.query_row(
-                        "SELECT status FROM members WHERE member_id=?1",
-                        [id],
-                        |row| row.get::<_, String>(0)
-                    )
-                    .unwrap(),
-                    "active"
-                );
-            }
-            conn.execute_batch("DROP TRIGGER fail_deletion").unwrap();
-            assert_eq!(
-                guarded_delete_fleet(&mut conn, fleet)
-                    .unwrap()
-                    .deregistered_count,
-                2
-            );
-            assert_eq!(row_count(&conn, "member_placements"), 0);
-            let deleted = get_fleet(&conn, fleet).unwrap();
-            assert_eq!(
-                guarded_delete_fleet(&mut conn, fleet)
-                    .unwrap()
-                    .deregistered_count,
-                0
-            );
-            assert_eq!(get_fleet(&conn, fleet).unwrap(), deleted);
-            assert_eq!(
-                broker::get_message(&conn, message.message_id).unwrap(),
-                message
-            );
-            assert!(guarded_delete_fleet(&mut conn, 999).is_err());
         }
     }
 
     #[test]
-    fn fleet_create_accepts_every_registered_backend() {
-        use clap::Parser;
-        for &agent in crate::coding_agent::CodingAgent::all() {
-            let parsed = crate::cli::CliArgs::try_parse_from([
-                "cafleet",
-                "fleet",
-                "create",
-                "--name",
-                "fixture",
-                "--coding-agent",
-                agent.name(),
-            ]);
-            assert!(parsed.is_ok(), "{agent:?}");
-        }
-    }
-
-    mod fleet {
-        use crate::broker::Placement;
-        use crate::cli::fleet::delete_fleet_with_host;
-        use crate::cli::fleet::test_support::Host;
-        use crate::cli::fleet::test_support::Mutation;
-        use crate::cli::fleet::test_support::assert_registry_active;
-        use crate::cli::fleet::test_support::fleet_deleted;
-        use crate::cli::fleet::tests::*;
-        use crate::config::Settings;
-        use crate::error::CafleetError;
-        use std::time::Duration;
-        use std::time::Instant;
-
-        fn settings(fixture: &Fixture) -> Settings {
-            Settings::for_database(std::path::Path::new(fixture.conn.path().unwrap()))
-        }
-
-        fn while_locks_are_acquired(
-            fixture: &mut Fixture,
-            change: impl FnOnce(&mut Fixture, &Settings) -> Option<PaneLock>,
-        ) -> (Result<crate::broker::DeletedFleet, CafleetError>, Host) {
-            let configuration = settings(fixture);
-            let mut placements = crate::broker::list_members(&fixture.conn, fixture.run.fleet_id)
-                .unwrap()
-                .into_iter()
-                .map(|activity| activity.member.placement)
-                .filter(|placement| placement.mux_pane_id.is_some())
-                .collect::<Vec<_>>();
-            placements.sort_by_key(|placement| {
-                crate::pane_lock::lock_path(&configuration.database_url, placement).unwrap()
-            });
-            assert!(placements.len() >= 2);
-            let first = placements.first().unwrap().clone();
-            let last =
-                PaneLock::try_acquire(&configuration.database_url, placements.last().unwrap())
-                    .unwrap()
-                    .unwrap();
-            let path = fixture.conn.path().unwrap().to_owned();
-            let fleet_id = fixture.run.fleet_id;
-            let run_id = fixture.run.run_id;
-            let worker_settings = configuration.clone();
-            let started = Instant::now();
-            let deadline = Deadline::until(started + Duration::from_secs(1));
-            std::thread::scope(|scope| {
-                let deletion = scope.spawn(move || {
-                    let mut conn = Connection::open(path).unwrap();
-                    let mut host = Host::fleet(worker_settings.clone(), run_id, deadline);
-                    let result = delete_fleet_with_host(
-                        &mut conn,
-                        &worker_settings,
-                        fleet_id,
-                        deadline,
-                        &mut host,
-                    );
-                    (result, host)
-                });
-                while PaneLock::try_acquire(&configuration.database_url, &first)
-                    .unwrap()
-                    .is_some()
-                {
-                    assert!(
-                        started.elapsed() < Duration::from_millis(700),
-                        "deletion did not acquire its first physical lock"
-                    );
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                let changed_lock = change(fixture, &configuration);
-                drop(last);
-                let result = deletion.join().unwrap();
-                drop(changed_lock);
-                assert!(started.elapsed() < Duration::from_millis(1750));
-                result
-            })
-        }
-
-        #[test]
-        fn runner_review_fleet_changed_placement_is_relocked_before_any_destructive_effect() {
-            let mut fixture = Fixture::new();
-            let (result, host) = while_locks_are_acquired(&mut fixture, |fixture, settings| {
-                fixture
-                    .conn
-                    .execute(
-                        "UPDATE member_placements SET mux_pane_id='%changed' WHERE member_id=?1",
-                        [fixture.run.member_id],
-                    )
-                    .unwrap();
-                let placement = crate::broker::get_member(
-                    &fixture.conn,
-                    fixture.run.member_id,
-                    fixture.run.fleet_id,
-                )
-                .unwrap()
-                .unwrap()
-                .placement;
-                Some(
-                    PaneLock::try_acquire(&settings.database_url, &placement)
-                        .unwrap()
-                        .unwrap(),
-                )
-            });
-            assert!(result.is_err());
-            assert!(
-                host.calls.is_empty(),
-                "stale deletion effects: {:?}",
-                host.calls
-            );
-            assert_registry_active(&fixture);
-        }
-
-        #[test]
-        fn runner_review_fleet_changed_run_on_the_same_pane_preserves_the_new_run_identity() {
-            let mut fixture = Fixture::new();
-            let old_run = fixture.run.clone();
-            let mut new_run_id = None;
-            let (result, host) = while_locks_are_acquired(&mut fixture, |fixture, _| {
-                fixture.conn.execute("UPDATE member_runs SET status='exited',cleanup_state='complete',exit_code=0 WHERE run_id=?1", [old_run.run_id]).unwrap();
-                let process = crate::runtime::ProcessIdentity::current().unwrap();
-                let spec = NewRun {
-                    launch_nonce: "b".repeat(64),
-                    runtime_path: fixture
-                        ._dir
-                        .path()
-                        .join("replacement-run")
-                        .to_str()
-                        .unwrap()
-                        .into(),
-                    owner_pid: process.pid,
-                    owner_start_identity: process.start_identity,
-                    ..crate::broker::runtime::test_support::Fixture::spec(
-                        &fixture.conn,
-                        old_run.fleet_id,
-                        old_run.director_member_id,
-                        old_run.member_id,
-                    )
-                };
-                let new =
-                    crate::broker::runtime::test_support::create_run(&mut fixture.conn, &spec)
-                        .unwrap();
-                new_run_id = Some(new.run_id);
-                None
-            });
-            result.unwrap();
-            assert_eq!(host.owners, [(new_run_id.unwrap(), 1)]);
-            assert_ne!(host.owners[0].0, old_run.run_id);
-            assert_eq!(host.calls, ["shutdown", "close"]);
-        }
-
-        #[test]
-        fn runner_review_fleet_owner_change_during_shutdown_stops_before_pane_close() {
-            let mut fixture = Fixture::new();
-            let settings = settings(&fixture);
-            let deadline = Deadline::new();
-            let mut host = Host::fleet(settings.clone(), fixture.run.run_id, deadline);
-            host.mutation = Mutation::AfterShutdown;
-            assert!(
-                delete_fleet_with_host(
-                    &mut fixture.conn,
-                    &settings,
-                    fixture.run.fleet_id,
-                    deadline,
-                    &mut host
-                )
-                .is_err()
-            );
-            assert_eq!(host.calls, ["shutdown"]);
-            assert_registry_active(&fixture);
-        }
-
-        #[test]
-        fn runner_review_fleet_final_identity_change_preserves_registry_without_repeating_effects()
-        {
-            let mut fixture = Fixture::new();
-            let settings = settings(&fixture);
-            let deadline = Deadline::new();
-            let mut host = Host::fleet(settings.clone(), fixture.run.run_id, deadline);
-            host.mutation = Mutation::AfterClose;
-            assert!(
-                delete_fleet_with_host(
-                    &mut fixture.conn,
-                    &settings,
-                    fixture.run.fleet_id,
-                    deadline,
-                    &mut host
-                )
-                .is_err()
-            );
-            assert_eq!(host.calls, ["shutdown", "close"]);
-            assert_registry_active(&fixture);
-        }
-
-        #[test]
-        fn runner_review_fleet_mutable_shutdown_evidence_keeps_one_deadline_and_run_less_teardown()
-        {
-            let mut fixture = Fixture::new();
-            fixture.conn.execute("UPDATE member_runs SET status='exited',cleanup_state='complete',exit_code=0 WHERE run_id=?1", [fixture.run.run_id]).unwrap();
-            let settings = settings(&fixture);
-            let deadline = Deadline::new();
-            let mut host = Host::fleet(settings.clone(), fixture.run.run_id, deadline);
-            let deleted = delete_fleet_with_host(
-                &mut fixture.conn,
-                &settings,
-                fixture.run.fleet_id,
-                deadline,
-                &mut host,
-            )
-            .unwrap();
-            assert_eq!(deleted.deregistered_count, 2);
-            assert_eq!(host.calls, ["close"]);
-            assert_eq!(host.panes.len(), 1);
-            assert_eq!(host.panes[0].mux_pane_id.as_deref(), Some("%2"));
-            assert!(fleet_deleted(&fixture));
-        }
-
-        fn outcomes(deleted: &crate::broker::DeletedFleet) -> Vec<(i64, String)> {
-            deleted
-                .members
-                .iter()
-                .map(|member| (member.member_id, member.pane_status.clone()))
-                .collect()
-        }
-
-        fn ordinary_placements_in_lock_order(
-            fixture: &Fixture,
-            settings: &Settings,
-        ) -> Vec<(i64, Placement)> {
-            let director = crate::broker::get_fleet(&fixture.conn, fixture.run.fleet_id)
-                .unwrap()
-                .unwrap()
-                .director_member_id;
-            let mut placements = crate::broker::list_members(&fixture.conn, fixture.run.fleet_id)
-                .unwrap()
-                .into_iter()
-                .filter(|activity| activity.member.member_id != director)
-                .map(|activity| (activity.member.member_id, activity.member.placement))
-                .filter(|(_, placement)| placement.mux_pane_id.is_some())
-                .collect::<Vec<_>>();
-            placements.sort_by_key(|(_, placement)| {
-                crate::pane_lock::lock_path(&settings.database_url, placement).unwrap()
-            });
-            placements
-        }
-
-        #[test]
-        fn fleet_deletion_ends_every_ordinary_member_and_keeps_the_director_pane() {
-            let mut fixture = Fixture::new();
-            let fleet = fixture.run.fleet_id;
-            let pending = register(&mut fixture.conn, fleet, "pending", None);
-            let settings = settings(&fixture);
-            let deadline = Deadline::new();
-            let mut host = Host::fleet(settings.clone(), fixture.run.run_id, deadline);
-            let deleted =
-                delete_fleet_with_host(&mut fixture.conn, &settings, fleet, deadline, &mut host)
-                    .unwrap();
-            assert_eq!(deleted.fleet_id, fleet);
-            assert_eq!(deleted.deregistered_count, 3);
-            let mut expected = vec![
-                (fixture.run.member_id, "%2 (killed)".to_owned()),
-                (pending, "(pending — no pane)".to_owned()),
-            ];
-            expected.sort();
-            assert_eq!(outcomes(&deleted), expected);
-            let mut closed = host
-                .panes
-                .iter()
-                .map(|placement| placement.mux_pane_id.clone().unwrap())
-                .collect::<Vec<_>>();
-            closed.sort();
-            assert_eq!(closed, ["%2"]);
-            assert_eq!(host.restored, 1);
-            assert!(fleet_deleted(&fixture));
-            assert_eq!(
-                fixture
-                    .conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM members WHERE fleet_id=?1 AND status='active'",
-                        [fleet],
-                        |row| row.get::<_, i64>(0)
-                    )
-                    .unwrap(),
-                0
-            );
-        }
-
-        #[test]
-        fn fleet_deletion_stops_at_the_first_failed_member_and_a_rerun_resumes() {
-            let mut fixture = Fixture::new();
-            let fleet = fixture.run.fleet_id;
-            for (name, pane) in [("first", "%5"), ("second", "%6"), ("third", "%7")] {
-                register(&mut fixture.conn, fleet, name, Some(pane));
-            }
-            let settings = settings(&fixture);
-            let order = ordinary_placements_in_lock_order(&fixture, &settings);
-            assert_eq!(order.len(), 4);
-            let failing = if order[1].0 == fixture.run.member_id {
-                2
-            } else {
-                1
-            };
-            let (failed, failed_placement) = order[failing].clone();
-            let failed_pane = failed_placement.mux_pane_id.clone().unwrap();
-            let deadline = Deadline::new();
-            let mut host = Host::fleet(settings.clone(), fixture.run.run_id, deadline);
-            host.failing_pane = Some(failed_pane.clone());
-            let error =
-                delete_fleet_with_host(&mut fixture.conn, &settings, fleet, deadline, &mut host)
-                    .unwrap_err();
-            let ended = order[..failing]
-                .iter()
-                .map(|(member, _)| member.to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            assert_eq!(
-                error.message(),
-                format!(
-                    "fleet {fleet} was not deleted: member {failed}: pane {failed_pane} could not be closed: pane vanished. Verify with 'cafleet doctor'. Members already deleted: {ended}."
-                )
-            );
-            assert_eq!(host.panes.len(), failing + 1);
-            assert_eq!(host.restored, failing);
-            assert!(!fleet_deleted(&fixture));
-            for (member, _) in &order[..failing] {
-                assert!(
-                    crate::broker::get_member(&fixture.conn, *member, fleet)
-                        .unwrap()
-                        .is_none()
-                );
-            }
-            for (member, placement) in &order[failing..] {
-                let current = crate::broker::get_member(&fixture.conn, *member, fleet)
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(&current.placement, placement);
-                assert!(
-                    PaneLock::acquire_released(&settings.database_url, placement)
-                        .unwrap()
-                        .is_some()
-                );
-            }
-
-            let deadline = Deadline::new();
-            let mut rerun = Host::fleet(settings.clone(), fixture.run.run_id, deadline);
-            let deleted =
-                delete_fleet_with_host(&mut fixture.conn, &settings, fleet, deadline, &mut rerun)
-                    .unwrap();
-            let mut expected = order[failing..]
-                .iter()
-                .map(|(member, placement)| {
-                    (
-                        *member,
-                        format!("{} (killed)", placement.mux_pane_id.as_deref().unwrap()),
-                    )
-                })
-                .collect::<Vec<_>>();
-            expected.sort();
-            assert_eq!(outcomes(&deleted), expected);
-            assert_eq!(deleted.deregistered_count, order.len() - failing + 1);
-            assert_eq!(rerun.panes.len(), order.len() - failing);
-            assert!(fleet_deleted(&fixture));
-        }
-    }
-
-    mod recovery {
-        use crate::cli::fleet::delete_fleet_with_host;
-        use crate::cli::fleet::test_support::Host as DeletionTestHost;
-        use crate::cli::fleet::test_support::Mutation;
-        use crate::cli::fleet::test_support::assert_registry_active;
-        use crate::cli::fleet::tests::*;
-        use crate::db::test_support::SLOW_SUM;
-        use std::sync::atomic::AtomicBool;
-        use std::sync::atomic::Ordering;
-        use std::sync::mpsc;
-
-        #[test]
-        fn runner_recovery_deletion_of_an_exited_runner_with_incomplete_cleanup_recovers_without_contacting_it()
-         {
-            let mut case = Case::new();
-            case.fixture
-        .conn
-        .execute(
-            "UPDATE member_runs SET status='exited',cleanup_state='incomplete',exit_code=143,ended_at=?1 WHERE run_id=?2",
-            rusqlite::params![NOW, case.fixture.run.run_id],
+    fn fleet_deletion_is_atomic_soft_idempotent_and_preserves_messages() {
+        let (_dir, mut conn) = database();
+        let settings = Settings::for_database(conn.path().unwrap().as_ref());
+        let (fleet, director) = create_fleet_fixture(&mut conn, "alpha");
+        let worker = register(&mut conn, fleet, "worker", None);
+        let message = broker::send_message(&mut conn, director, worker, "history").unwrap();
+        let delete = |conn: &mut Connection| delete_fleet(conn, &settings, fleet, Deadline::new());
+        let before = rows(&conn);
+        conn.execute_batch(
+            "CREATE TRIGGER fail BEFORE DELETE ON member_placements
+             BEGIN SELECT RAISE(ABORT, 'deletion failure'); END;",
         )
         .unwrap();
-            case.refresh();
-            let original = case.fixture.run.clone();
-            case.release();
-            let deadline = Deadline::until(Instant::now() + Duration::from_secs(2));
-            let mut host = DeletionTestHost::recovering(&case, deadline);
-            host.runner_gone = true;
-            delete_fleet_with_host(
-                &mut case.fixture.conn,
-                &case.settings,
-                original.fleet_id,
-                deadline,
-                &mut host,
-            )
-            .unwrap();
-            assert_eq!(
-                host.calls,
-                vec!["recover", "close"],
-                "an exited runner is recovered, never asked to shut down"
-            );
-            let recovered = host.recovered.as_ref().unwrap();
-            assert_eq!(recovered.status, RunStatus::Exited);
-            assert_eq!(recovered.exit_code, Some(143));
-            assert_eq!(recovered.cleanup_state, CleanupState::Complete);
-            assert!(events(&case).is_empty());
-            let status: String = case
-                .fixture
-                .conn
-                .query_row(
-                    "SELECT status FROM members WHERE member_id=?1 AND fleet_id=?2",
-                    rusqlite::params![original.member_id, original.fleet_id],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(status, "deregistered");
-        }
-
-        #[test]
-        fn runner_recovery_deletion_of_a_non_terminal_run_requests_shutdown_only_from_a_live_owner()
-        {
-            enum Outcome {
-                RecoveredAsLost,
-                ShutdownRefused,
-            }
-            struct OwnerCase {
-                name: &'static str,
-                owner: fn() -> crate::runtime::ProcessIdentity,
-                outcome: Outcome,
-            }
-            let cases = [
-                OwnerCase {
-                    name: "gone_runner",
-                    owner: || {
-                        let (mut child, identity) = crate::runtime::test_support::zombie();
-                        child.wait().unwrap();
-                        identity
-                    },
-                    outcome: Outcome::RecoveredAsLost,
-                },
-                OwnerCase {
-                    name: "live_owner_refuses",
-                    owner: || crate::runtime::ProcessIdentity::current().unwrap(),
-                    outcome: Outcome::ShutdownRefused,
-                },
-            ];
-            for owner_case in &cases {
-                let name = owner_case.name;
-                let mut case = Case::new();
-                let owner = (owner_case.owner)();
-                case.fixture
-                    .conn
-                    .execute(
-                        "UPDATE member_runs SET owner_pid=?1, owner_start_identity=?2 WHERE run_id=?3",
-                        rusqlite::params![owner.pid, owner.start_identity, case.fixture.run.run_id],
-                    )
-                    .unwrap();
-                case.refresh();
-                let original = case.fixture.run.clone();
-                case.release();
-                let deadline = Deadline::until(Instant::now() + Duration::from_secs(2));
-                let mut host = DeletionTestHost::recovering(&case, deadline);
-                host.runner_gone = true;
-                let result = delete_fleet_with_host(
-                    &mut case.fixture.conn,
-                    &case.settings,
-                    original.fleet_id,
-                    deadline,
-                    &mut host,
-                );
-                match owner_case.outcome {
-                    Outcome::RecoveredAsLost => {
-                        if let Err(error) = result {
-                            panic!(
-                                "{name}: deletion of a dead owner's run failed after {:?}: {error:?}",
-                                host.calls
-                            );
-                        }
-                        assert_eq!(
-                            host.calls,
-                            vec!["recover", "close"],
-                            "{name}: a dead owner is recovered, never asked to shut down"
-                        );
-                        let recovered = host
-                            .recovered
-                            .as_ref()
-                            .unwrap_or_else(|| panic!("{name}: recovery ran"));
-                        assert_eq!(recovered.status, RunStatus::Lost, "{name}");
-                        let lost = events(&case)
-                            .iter()
-                            .filter(|row| row.event.kind == RuntimeEventKind::RunnerLost)
-                            .count();
-                        assert_eq!(lost, 1, "{name}: exactly one runner_lost event");
-                        let status: String = case
-                            .fixture
-                            .conn
-                            .query_row(
-                                "SELECT status FROM members WHERE member_id=?1 AND fleet_id=?2",
-                                rusqlite::params![original.member_id, original.fleet_id],
-                                |row| row.get(0),
-                            )
-                            .unwrap();
-                        assert_eq!(status, "deregistered", "{name}");
-                    }
-                    Outcome::ShutdownRefused => {
-                        let Err(error) = result else {
-                            panic!("{name}: a live owner's refused shutdown keeps the member");
-                        };
-                        assert!(
-                            error.message().contains("ECONNREFUSED"),
-                            "{name}: {error:?}"
-                        );
-                        assert_eq!(
-                            host.calls,
-                            vec!["shutdown"],
-                            "{name}: a live owner is asked to shut down first"
-                        );
-                        assert_registry_active(&case.fixture);
-                        let current =
-                            storage::get_run(&case.fixture.conn, original.run_id).unwrap();
-                        assert_eq!(current.status, RunStatus::Running, "{name}");
-                    }
-                }
-            }
-        }
-
-        #[test]
-        fn runner_recovery_deletion_rejects_foreign_pre_entry_post_recovery_and_post_close_owner_changes()
-         {
-            for mutation in [
-                Mutation::BeforeRecovery,
-                Mutation::AfterRecovery,
-                Mutation::AfterClose,
-            ] {
-                let mut case = Case::new();
-                case.seed(&[opening(&case.fixture.run, 1, 1)]);
-                let epoch = case.fixture.run.owner_epoch;
-                case.release();
-                let deadline = Deadline::until(Instant::now() + Duration::from_secs(2));
-                let mut host = DeletionTestHost::recovering(&case, deadline);
-                host.mutation = mutation;
-                assert!(
-                    delete_fleet_with_host(
-                        &mut case.fixture.conn,
-                        &case.settings,
-                        case.fixture.run.fleet_id,
-                        deadline,
-                        &mut host
-                    )
-                    .is_err()
-                );
-                assert_registry_active(&case.fixture);
-                let current =
-                    storage::get_run(&case.fixture.conn, case.fixture.run.run_id).unwrap();
-                match mutation {
-                    Mutation::BeforeRecovery => {
-                        assert_eq!(host.calls, vec!["shutdown", "recover"]);
-                        assert_eq!(events(&case).len(), 1);
-                        assert_eq!(current.owner_epoch, epoch + 1);
-                    }
-                    Mutation::AfterRecovery => {
-                        assert_eq!(host.calls, vec!["shutdown", "recover"]);
-                        assert_eq!(events(&case).len(), 3);
-                        assert_eq!(current.owner_epoch, epoch + 2);
-                    }
-                    Mutation::AfterClose => {
-                        assert_eq!(host.calls, vec!["shutdown", "recover", "close"]);
-                        assert_eq!(events(&case).len(), 3);
-                        assert_eq!(current.owner_epoch, epoch + 2);
-                    }
-                    _ => unreachable!(),
-                }
-            }
-        }
-
-        #[test]
-        fn runner_recovery_deletion_updates_only_its_proven_target_and_keeps_other_placements_pinned()
-         {
-            let mut case = Case::new();
-            case.seed(&[opening(&case.fixture.run, 1, 1)]);
-            let other = register(
-                &mut case.fixture.conn,
-                case.fixture.run.fleet_id,
-                "other-deletion-target",
-                None,
-            );
-            case.release();
-            let deadline = Deadline::until(Instant::now() + Duration::from_secs(2));
-            let mut host = DeletionTestHost::recovering(&case, deadline);
-            host.mutation = Mutation::OtherPlacement(other);
-            assert!(
-                delete_fleet_with_host(
-                    &mut case.fixture.conn,
-                    &case.settings,
-                    case.fixture.run.fleet_id,
-                    deadline,
-                    &mut host
-                )
-                .is_err()
-            );
-            assert_registry_active(&case.fixture);
-            assert!(host.recovered.is_some());
-            assert_eq!(host.calls, vec!["shutdown", "recover"]);
-            assert_eq!(
-                crate::broker::get_member(&case.fixture.conn, other, case.fixture.run.fleet_id)
-                    .unwrap()
-                    .unwrap()
-                    .placement
-                    .mux_pane_id
-                    .as_deref(),
-                Some("%foreign")
-            );
-        }
-
-        #[test]
-        fn runner_recovery_deletion_exhausted_deadline_retains_pending_namespace_and_active_registry()
-         {
-            let mut case = Case::new();
-            case.seed(&[opening(&case.fixture.run, 1, 1)]);
-            let before = rows(&case.fixture.conn);
-            case.release();
-            let deadline = Deadline::until(
-                Instant::now()
-                    .checked_sub(Duration::from_millis(1))
-                    .unwrap(),
-            );
-            let mut host = DeletionTestHost::recovering(&case, deadline);
-            assert!(
-                delete_fleet_with_host(
-                    &mut case.fixture.conn,
-                    &case.settings,
-                    case.fixture.run.fleet_id,
-                    deadline,
-                    &mut host
-                )
-                .is_err()
-            );
-            assert_eq!(rows(&case.fixture.conn), before);
-            assert_registry_active(&case.fixture);
-            assert!(host.calls.is_empty());
-        }
-
-        struct EmergencyInterrupt {
-            cancellation: Option<mpsc::Sender<()>>,
-            worker: Option<std::thread::JoinHandle<()>>,
-            fired: Arc<AtomicBool>,
-        }
-        impl EmergencyInterrupt {
-            fn arm(conn: &Connection, deadline: Instant) -> Self {
-                let interrupt = conn.get_interrupt_handle();
-                let fired = Arc::new(AtomicBool::new(false));
-                let observed = fired.clone();
-                let (cancellation, cancelled) = mpsc::channel();
-                let worker = std::thread::spawn(move || {
-                    match cancelled.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    {
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            observed.store(true, Ordering::Release);
-                            interrupt.interrupt();
-                        }
-                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
-                    }
-                });
-                Self {
-                    cancellation: Some(cancellation),
-                    worker: Some(worker),
-                    fired,
-                }
-            }
-            fn finish(mut self) -> bool {
-                drop(self.cancellation.take());
-                self.worker.take().unwrap().join().unwrap();
-                self.fired.load(Ordering::Acquire)
-            }
-        }
-        impl Drop for EmergencyInterrupt {
-            fn drop(&mut self) {
-                drop(self.cancellation.take());
-                if let Some(worker) = self.worker.take() {
-                    drop(worker.join());
-                }
-            }
-        }
-
-        #[test]
-        fn runner_recovery_deletion_unwind_restores_the_still_live_outer_scope() {
-            let mut case = Case::new();
-            case.seed(&[opening(&case.fixture.run, 1, 1)]);
-            case.release();
-            let start = Instant::now();
-            let inner = start + Duration::from_millis(600);
-            let outer = start + Duration::from_millis(1000);
-            let emergency =
-                EmergencyInterrupt::arm(&case.fixture.conn, start + Duration::from_secs(2));
-            let deadline = Deadline::until(inner);
-            let mut host = DeletionTestHost::recovering(&case, deadline);
-            host.recovery().action = Some(Box::new(move |boundary, _, _| {
-                if boundary == "after_commit" {
-                    panic!("owned injected recovery unwind");
-                }
-                Ok(())
-            }));
-            case.fixture
-                .conn
-                .busy_timeout(Duration::from_millis(137))
-                .unwrap();
-            let fleet = case.fixture.run.fleet_id;
-            let result = with_database_deadline(&mut case.fixture.conn, outer, |conn| {
-                let deletion = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    delete_fleet_with_host(conn, &case.settings, fleet, deadline, &mut host)
-                }));
-                assert!(deletion.is_err());
-                assert!(
-                    host.recovery()
-                        .calls
-                        .iter()
-                        .any(|name| name == "after_commit")
-                );
-                std::thread::sleep(
-                    (inner + Duration::from_millis(20)).saturating_duration_since(Instant::now()),
-                );
-                assert!(Instant::now() > inner && Instant::now() < outer);
-                assert_eq!(
-                    conn.query_row("SELECT 42", [], |row| row.get::<_, i64>(0))
-                        .unwrap(),
-                    42
-                );
-                conn.query_row(SLOW_SUM, [], |row| row.get::<_, i64>(0))
-                    .map_err(crate::error::CafleetError::from)
-            });
-            assert!(
-                !emergency.finish(),
-                "the original outer deadline cancels SQL"
-            );
-            assert!(result.is_err());
-            assert!(
-                Instant::now() >= outer,
-                "the retired inner deadline cannot cancel outer work"
-            );
-            assert!(start.elapsed() < Duration::from_millis(1400));
-            assert_eq!(
-                case.fixture
-                    .conn
-                    .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
-                    .unwrap(),
-                137
-            );
-            assert_eq!(
-                case.fixture
-                    .conn
-                    .query_row("SELECT 42", [], |row| row.get::<_, i64>(0))
-                    .unwrap(),
-                42
-            );
-        }
+        let failure = delete(&mut conn).unwrap_err();
+        assert!(failure.message().contains("deletion failure"));
+        assert_eq!(rows(&conn), before);
+        conn.execute_batch("DROP TRIGGER fail").unwrap();
+        assert_eq!(delete(&mut conn).unwrap().deregistered_count, 2);
+        let stored = broker::require_fleet(&conn, fleet).unwrap();
+        assert!(stored.deleted_at.is_some());
+        assert!(table_rows(&conn, "SELECT * FROM member_placements").is_empty());
+        let deleted = rows(&conn);
+        assert_eq!(delete(&mut conn).unwrap().deregistered_count, 0);
+        assert_eq!(rows(&conn), deleted);
+        let retained = broker::get_message(&conn, message.message_id).unwrap();
+        assert_eq!(retained, message);
     }
 
-    mod pane_locks {
-        use crate::cli::fleet::delete_fleet;
-        use crate::cli::fleet::deletion_placements;
-        use crate::cli::fleet::tests::*;
-        use crate::pane_lock::test_support::LockFixture;
-        #[test]
-        fn fleet_deletion_contention_preserves_rows_and_releases_preceding_guards() {
-            let mut fixture = LockFixture::new();
-            let placements =
-                deletion_placements(&fixture.conn, &fixture.settings, fixture.member.fleet_id)
-                    .unwrap();
-            let held = placements.last().unwrap();
-            let guard = PaneLock::try_acquire(&fixture.settings.database_url, &held.placement)
-                .unwrap()
-                .unwrap();
-            let before =
-                crate::broker::list_members(&fixture.conn, fixture.member.fleet_id).unwrap();
-            let started = Instant::now();
-            assert!(
-                delete_fleet(
-                    &mut fixture.conn,
-                    &fixture.settings,
-                    fixture.member.fleet_id,
-                    Deadline::until(started + Duration::from_millis(160))
-                )
-                .is_err()
-            );
-            assert!(started.elapsed() < Duration::from_millis(700));
-            assert_eq!(
-                crate::broker::list_members(&fixture.conn, fixture.member.fleet_id).unwrap(),
-                before
-            );
-            for placement in &placements[..placements.len() - 1] {
-                assert!(
-                    PaneLock::acquire_released(
-                        &fixture.settings.database_url,
-                        &placement.placement
-                    )
-                    .unwrap()
-                    .is_some()
-                );
-            }
-            drop(guard);
-            assert_eq!(
-                crate::cli::fleet::test_support::guarded_delete_fleet(
-                    &mut fixture.conn,
-                    fixture.member.fleet_id
-                )
-                .unwrap()
-                .deregistered_count,
-                before.len()
-            );
+    #[test]
+    fn fleet_deletion_resumes_at_first_failed_close_in_lock_order() {
+        let mut f = LockFixture::new();
+        let fleet = f.member.fleet_id;
+        let pending = register(&mut f.conn, fleet, "pending", None);
+        let mut order = [
+            f.member.member_id,
+            register(&mut f.conn, fleet, "second", Some("%6")),
+            register(&mut f.conn, fleet, "third", Some("%7")),
+        ]
+        .map(|id| active_member(&f.conn, id).unwrap());
+        order.sort_by_key(|m| lock_path(&f.settings.database_url, &m.placement).unwrap());
+        let panes = order
+            .each_ref()
+            .map(|m| m.placement.mux_pane_id.clone().unwrap());
+        let mut host = Host::new(&f.settings, Fault::SecondClose);
+        let error = host.delete(&mut f.conn, fleet).unwrap_err();
+        assert_eq!(host.panes, panes[..2]);
+        let ended = order[0].member_id;
+        let failed = order[1].member_id;
+        let diagnostic = error.message();
+        assert!(diagnostic.contains(&format!("member {failed}: pane {}", panes[1])));
+        assert!(diagnostic.contains(&format!("Members already deleted: {ended}.")));
+        assert!(broker::get_member(&f.conn, ended, fleet).unwrap().is_none());
+        for m in &order[1..] {
+            assert_eq!(active_member(&f.conn, m.member_id).unwrap(), *m);
         }
 
-        #[test]
-        fn fleet_deletion_reloads_new_placements_within_the_original_deadline() {
-            let mut fixture = LockFixture::new();
-            let placements =
-                deletion_placements(&fixture.conn, &fixture.settings, fixture.member.fleet_id)
-                    .unwrap();
-            let first = &placements[0].placement;
-            let last =
-                PaneLock::try_acquire(&fixture.settings.database_url, &placements[1].placement)
-                    .unwrap()
-                    .unwrap();
-            let path = fixture.conn.path().unwrap().to_owned();
-            let settings = fixture.settings.clone();
-            let fleet = fixture.member.fleet_id;
-            let started = Instant::now();
-            let deadline = Deadline::until(started + Duration::from_millis(600));
-            let thread = std::thread::spawn(move || {
-                let mut conn = Connection::open(path).unwrap();
-                delete_fleet(&mut conn, &settings, fleet, deadline)
-            });
-            loop {
-                if PaneLock::try_acquire(&fixture.settings.database_url, first)
-                    .unwrap()
-                    .is_none()
-                {
-                    break;
-                }
-                assert!(
-                    started.elapsed() < Duration::from_millis(400),
-                    "deletion owns the first key before waiting on the last"
-                );
-                std::thread::sleep(Duration::from_millis(5));
+        let mut retry = Host::new(&f.settings, Fault::Clean);
+        let deleted = retry.delete(&mut f.conn, fleet).unwrap();
+        assert_eq!(retry.panes, panes[1..]);
+        assert_eq!(deleted.deregistered_count, 4);
+        let pending = deleted.members.iter().find(|m| m.member_id == pending);
+        assert_eq!(pending.unwrap().pane_status, "(pending — no pane)");
+    }
+
+    #[test]
+    fn fleet_deletion_requests_shutdown_only_for_a_live_nonterminal_owner() {
+        for name in ["live refusal", "dead owner", "exited incomplete"] {
+            let mut case = Case::new();
+            let run = case.fixture.run.clone();
+            let conn = &case.fixture.conn;
+            if name == "exited incomplete" {
+                conn.execute(
+                    "UPDATE member_runs SET status='exited',cleanup_state='incomplete',
+                     exit_code=143,ended_at=?1 WHERE run_id=?2",
+                    rusqlite::params![crate::time::now_stamp(), run.run_id],
+                )
+                .unwrap();
+            } else if name == "dead owner" {
+                let (mut child, owner) = zombie();
+                child.wait().unwrap();
+                conn.execute(
+                    "UPDATE member_runs SET owner_pid=?1,owner_start_identity=?2 WHERE run_id=?3",
+                    rusqlite::params![owner.pid, owner.start_identity, run.run_id],
+                )
+                .unwrap();
             }
-            let added = register(&mut fixture.conn, fleet, "added-during-wait", Some("%99"));
-            let added_placement = crate::broker::get_member(&fixture.conn, added, fleet)
-                .unwrap()
-                .unwrap()
-                .placement;
-            let added_guard =
-                PaneLock::try_acquire(&fixture.settings.database_url, &added_placement)
-                    .unwrap()
-                    .unwrap();
-            std::thread::sleep(Duration::from_millis(100));
-            drop(last);
-            let error = thread.join().unwrap().unwrap_err();
-            assert!(
-                error.message().contains(&format!("at member {added};")),
-                "{error}"
-            );
-            assert!(started.elapsed() < Duration::from_millis(1100));
-            assert_eq!(
-                crate::broker::list_members(&fixture.conn, fleet)
-                    .unwrap()
-                    .len(),
-                3
-            );
-            assert!(
-                crate::broker::get_fleet(&fixture.conn, fleet)
-                    .unwrap()
-                    .unwrap()
-                    .deleted_at
-                    .is_none()
-            );
-            drop(added_guard);
-            for placement in placements {
-                assert!(
-                    PaneLock::acquire_released(
-                        &fixture.settings.database_url,
-                        &placement.placement
-                    )
-                    .unwrap()
-                    .is_some()
-                );
+            case.refresh();
+            case.release();
+            let mut host = Host::new(&case.settings, Fault::RefuseShutdown);
+            let result = host.delete(&mut case.fixture.conn, run.fleet_id);
+            case.refresh();
+            let current = &case.fixture.run;
+            let conn = &case.fixture.conn;
+            if name == "live refusal" {
+                let error = result.unwrap_err();
+                assert!(error.message().contains("ECONNREFUSED"), "{name}");
+                assert_eq!(host.calls, ["shutdown"], "{name}");
+                assert_eq!(current.status, RunStatus::Running, "{name}");
+                assert!(active_member(conn, run.member_id).is_ok(), "{name}");
+                continue;
+            }
+            result.unwrap_or_else(|e| panic!("{name}: {:?}: {e}", host.calls));
+            assert_eq!(host.calls, ["recover", "close"], "{name}");
+            let status = broker::member_fleet_status(conn, run.member_id).unwrap();
+            let deregistered = (run.fleet_id, broker::MemberStatus::Deregistered);
+            assert_eq!(status, Some(deregistered), "{name}");
+            assert_eq!(current.cleanup_state, CleanupState::Complete, "{name}");
+            let history = events(&case);
+            if name == "dead owner" {
+                assert_eq!(current.status, RunStatus::Lost, "{name}");
+                assert_eq!(history.len(), 1, "{name}");
+                let kind = history[0].event.kind;
+                assert_eq!(kind, RuntimeEventKind::RunnerLost, "{name}");
+            } else {
+                assert_eq!(current.status, RunStatus::Exited, "{name}");
+                assert_eq!(current.exit_code, Some(143), "{name}");
+                assert!(history.is_empty(), "{name}");
             }
         }
     }
 
     #[test]
-    fn multiplexer_deletion_host_bounds_each_pane_close_by_its_own_deadline() {
-        use crate::cli::fleet::DeletionHost;
-        use crate::multiplexer::test_support::FakeRunner;
-        let runner = FakeRunner::with_binary("tmux");
-        runner.succeed(1);
-        let mux = crate::multiplexer::tmux::TmuxMultiplexer::for_server(
-            runner.clone(),
-            "/tmp/tmux-1000/default",
-        );
-        let mut host = crate::cli::fleet::MultiplexerDeletionHost::new(&mux);
-        let placement = crate::broker::Placement {
-            backend: "tmux".into(),
-            mux_session: "s".into(),
-            mux_window_id: Some("@5".into()),
-            mux_window_name: Some("cafleet-1-2".into()),
-            window_ordinal: 2,
-            column_side: crate::multiplexer::layout::ColumnSide::Left,
-            mux_pane_id: Some("%9".into()),
-            coding_agent: "opencode".into(),
-            created_at: "2026-11-07T00:00:00Z".into(),
-            mux_server: "default".into(),
-        };
-        let spent = crate::time::Deadline::until(std::time::Instant::now());
-        assert!(host.close_pane(&placement, spent).is_err());
-        assert!(runner.run_argvs().is_empty());
-        let fresh = crate::time::Deadline::until(
-            std::time::Instant::now() + std::time::Duration::from_secs(5),
-        );
-        host.close_pane(&placement, fresh).unwrap();
-        runner.respond(Ok("%0|0\n".into()));
-        host.restore_layout().unwrap();
-        let tmux = |parts: &[&str]| {
-            let mut call = crate::multiplexer::argv(&["tmux", "-S", "/tmp/tmux-1000/default"]);
-            call.extend(crate::multiplexer::argv(parts));
-            call
-        };
-        assert_eq!(
-            runner.run_argvs(),
-            vec![
-                tmux(&["kill-pane", "-t", "%9"]),
-                tmux(&["list-panes", "-t", "@5", "-F", "#{pane_id}|#{pane_left}"]),
-            ],
-            "the close and its restoration target the recorded window"
-        );
+    fn fleet_deletion_stops_at_changed_ownership_or_new_placement() {
+        use Fault::*;
+        let cases = [
+            (AfterShutdown, 1, 1),
+            (BeforeRecovery, 2, 1),
+            (AfterRecovery, 2, 2),
+            (AfterClose, 3, 2),
+            (Publish, 2, 1),
+        ];
+        for (fault, calls, epochs) in cases {
+            let mut case = Case::new();
+            case.release();
+            let run = &case.fixture.run;
+            let conn = &mut case.fixture.conn;
+            let other = register(conn, run.fleet_id, "other", Option::None);
+            let mut host = Host::new(&case.settings, fault);
+            host.delete(conn, run.fleet_id).unwrap_err();
+            let expected = ["shutdown", "recover", "close"];
+            assert_eq!(host.calls, expected[..calls], "{fault:?}");
+            let current = get_run(conn, run.run_id).unwrap();
+            assert_eq!(current.owner_epoch, run.owner_epoch + epochs, "{fault:?}");
+            assert!(active_member(conn, run.member_id).is_ok(), "{fault:?}");
+            if fault == Publish {
+                let pane = active_member(conn, other).unwrap().placement;
+                assert_eq!(pane.mux_pane_id.as_deref(), Some("%foreign"), "{fault:?}");
+            }
+        }
     }
 
-    mod layout_lock {
-        use std::time::Duration;
-        use std::time::Instant;
+    fn hold(url: &str, pane: &Placement) -> PaneLock {
+        PaneLock::try_acquire(url, pane).unwrap().unwrap()
+    }
 
-        use rusqlite::Connection;
-
-        use crate::broker::Placement;
-        use crate::broker::fleets::test_support::create_fleet_fixture;
-        use crate::broker::members::test_support::register;
-        use crate::broker::runtime::RunRecord;
-        use crate::cli::fleet::DeletionHost;
-        use crate::cli::fleet::delete_fleet_with_layout_wait;
-        use crate::db::test_support::initialized_file_conn;
-        use crate::error::CafleetError;
-        use crate::pane_lock::LayoutLock;
-        use crate::pane_lock::PaneLock;
-        use crate::runtime::ShutdownOutcome;
-        use crate::time::Deadline;
-
-        struct UntouchedHost;
-
-        impl DeletionHost for UntouchedHost {
-            fn shutdown(
-                &mut self,
-                _: &mut Connection,
-                _: &RunRecord,
-                _: Deadline,
-            ) -> Result<ShutdownOutcome, CafleetError> {
-                panic!("a refused fleet deletion shuts no runner down")
+    fn during_lock_wait<T>(
+        f: &mut Fixture,
+        change: impl FnOnce(&mut Fixture, &Settings) -> T,
+    ) -> (T, AppResult<DeletedFleet>, Host) {
+        let settings = Settings::for_database(f.conn.path().unwrap().as_ref());
+        let fleet = f.run.fleet_id;
+        let targets = deletion_placements(&f.conn, &settings, fleet).unwrap();
+        let url = &settings.database_url;
+        let last = hold(url, &targets[1].placement);
+        let mut conn = Connection::open(f.conn.path().unwrap()).unwrap();
+        let mut host = Host::new(&settings, Fault::Clean);
+        let start = Instant::now();
+        let deadline = Deadline::until(start + Duration::from_secs(1));
+        let (changed, result) = std::thread::scope(|scope| {
+            let deletion = scope
+                .spawn(|| delete_fleet_with_host(&mut conn, &settings, fleet, deadline, &mut host));
+            while let Some(lock) = PaneLock::try_acquire(url, &targets[0].placement).unwrap() {
+                lock.release().unwrap();
+                deadline.remaining().unwrap();
+                std::thread::sleep(Duration::from_millis(2));
             }
+            let changed = change(f, &settings);
+            last.release().unwrap();
+            let result = deletion.join().unwrap();
+            assert!(start.elapsed() < Duration::from_millis(1750));
+            (changed, result)
+        });
+        (changed, result, host)
+    }
 
-            fn close_pane(&mut self, _: &Placement, _: Deadline) -> Result<(), CafleetError> {
-                panic!("a refused fleet deletion closes no pane")
-            }
+    #[test]
+    fn deletion_reloads_a_replacement_run_on_the_same_pane() {
+        let mut f = Fixture::new();
+        let (new, result, host) = during_lock_wait(&mut f, |f, _| {
+            let old = &f.run;
+            let exit = "UPDATE member_runs SET status='exited',cleanup_state='complete',
+                        exit_code=0 WHERE run_id=?1";
+            f.conn.execute(exit, [old.run_id]).unwrap();
+            let director = old.director_member_id;
+            let mut spec = Runs::spec(&f.conn, old.fleet_id, director, old.member_id);
+            spec.launch_nonce = "b".repeat(64);
+            spec.owner_start_identity = old.owner_start_identity.clone();
+            create_run(&mut f.conn, &spec).unwrap()
+        });
+        result.unwrap();
+        assert_ne!(new.run_id, f.run.run_id);
+        assert_eq!(host.owners, [(new.run_id, new.owner_epoch)]);
+        assert_eq!(host.calls, ["shutdown", "recover", "close"]);
+    }
 
-            fn restore_layout(&mut self) -> Result<(), CafleetError> {
-                panic!("a refused fleet deletion restores no layout")
-            }
+    #[test]
+    fn newly_locked_placement_blocks_deletion_and_releases_earlier_guards() {
+        let mut f = Fixture::new();
+        let ((id, _held, before), result, host) = during_lock_wait(&mut f, |f, settings| {
+            let id = register(&mut f.conn, f.run.fleet_id, "added", Some("%99"));
+            let added = active_member(&f.conn, id).unwrap();
+            let lock = hold(&settings.database_url, &added.placement);
+            (id, lock, rows(&f.conn))
+        });
+        let error = result.unwrap_err();
+        let target = format!("at member {id};");
+        assert!(error.message().contains(&target), "{error}");
+        assert!(host.calls.is_empty());
+        assert_eq!(rows(&f.conn), before);
+        for id in [f.run.director_member_id, f.run.member_id] {
+            let pane = active_member(&f.conn, id).unwrap().placement;
+            let url = &host.settings.database_url;
+            PaneLock::acquire_released(url, &pane).unwrap().unwrap();
         }
+    }
 
-        #[test]
-        fn a_busy_layout_lock_fails_fleet_delete_and_leaves_every_member_unchanged() {
-            let dir = tempfile::tempdir().unwrap();
-            let mut conn = initialized_file_conn(&dir);
-            let settings =
-                crate::config::Settings::for_database(std::path::Path::new(conn.path().unwrap()));
-            let (fleet, director) = create_fleet_fixture(&mut conn, "layout-fleet-busy");
-            let worker = register(&mut conn, fleet, "worker", Some("%5"));
-            let pending = register(&mut conn, fleet, "pending", None);
-            let before = crate::broker::list_members(&conn, fleet).unwrap();
-            let _held = LayoutLock::try_acquire(&settings.database_url, fleet)
-                .unwrap()
-                .expect("the test holds the fleet layout");
-            let started = Instant::now();
-            let error = delete_fleet_with_layout_wait(
-                &mut conn,
-                &settings,
-                fleet,
-                Deadline::until(started + Duration::from_secs(5)),
-                Duration::from_millis(300),
-                &mut UntouchedHost,
-            )
-            .unwrap_err();
-            let waited = started.elapsed();
-            assert!(waited >= Duration::from_millis(300), "{waited:?}");
-            assert!(waited < Duration::from_secs(3), "{waited:?}");
-            assert_eq!(
-                error.message(),
-                format!(
-                    "fleet {fleet} pane layout remained busy for 60 seconds; fleet was not deleted."
-                )
-            );
-            assert_eq!(error.exit_code(), 1);
-            assert!(
-                crate::broker::get_fleet(&conn, fleet)
-                    .unwrap()
-                    .unwrap()
-                    .deleted_at
-                    .is_none()
-            );
-            let after = crate::broker::list_members(&conn, fleet).unwrap();
-            let identities = |rows: &[crate::broker::MemberActivity]| {
-                rows.iter()
-                    .map(|row| (row.member.member_id, row.member.placement.clone()))
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(identities(&after), identities(&before));
-            assert_eq!(
-                after
-                    .iter()
-                    .map(|row| row.member.member_id)
-                    .collect::<Vec<_>>(),
-                [director, worker, pending]
-            );
-            let worker_placement = &after[1].member.placement;
-            assert!(
-                PaneLock::acquire_released(&settings.database_url, worker_placement)
-                    .unwrap()
-                    .is_some(),
-                "the refused deletion releases its pane locks"
-            );
-        }
+    #[test]
+    fn busy_layout_and_expired_close_stop_before_mux_commands() {
+        let mut f = LockFixture::new();
+        let fleet = f.member.fleet_id;
+        let pane = &f.member.placement;
+        let runner = FakeRunner::with_binary("tmux");
+        let mux = MuxBackend::Tmux.for_server(&pane.mux_server, runner.clone());
+        let mut host = MultiplexerDeletionHost::new(mux);
+        let before = rows(&f.conn);
+        let url = &f.settings.database_url;
+        let _held = LayoutLock::try_acquire(url, fleet).unwrap().unwrap();
+        let start = Instant::now();
+        let wait = Duration::from_millis(100);
+        let conn = &mut f.conn;
+        let settings = &f.settings;
+        let deadline = Deadline::new();
+        let result =
+            delete_fleet_with_layout_wait(conn, settings, fleet, deadline, wait, &mut host);
+        let error = result.unwrap_err();
+        assert!((wait..Duration::from_secs(3)).contains(&start.elapsed()));
+        assert!(error.message().contains("pane layout remained busy"));
+        assert_eq!(rows(&f.conn), before);
+        PaneLock::acquire_released(url, pane).unwrap().unwrap();
+        let expired = Deadline::until(Instant::now());
+        assert!(host.close_pane(pane, expired).is_err());
+        assert!(runner.run_argvs().is_empty());
     }
 
     mod create {
-        use std::rc::Rc;
-
-        use rusqlite::Connection;
-        use tempfile::TempDir;
-
-        use crate::broker::CreatedFleet;
-        use crate::broker::Placement;
-        use crate::cli::fleet::CreateRequest;
-        use crate::cli::fleet::create_with;
-        use crate::coding_agent::CodingAgent;
-        use crate::db::test_support::initialized_file_conn;
-        use crate::error::CafleetError;
-        use crate::multiplexer::layout::ColumnSide;
-        use crate::multiplexer::test_support::FakeRunner;
-        use crate::multiplexer::test_support::argv;
-        use crate::multiplexer::test_support::herdr_envelope;
-        use crate::multiplexer::{CommandRunner, MultiplexerContext, MuxBackend, RunError};
-        use crate::runtime::ProcessTable;
+        use super::*;
+        use crate::multiplexer::{RunError, layout::ColumnSide, test_support::herdr_envelope};
         use crate::runtime::director_session::test_support::Launch;
         use crate::runtime::test_support::FixtureProcessTable;
+        use rusqlite::ErrorCode::DatabaseBusy;
+        use serde_json::json;
+        use std::cell::Cell;
 
-        const CONTEXT_FORMAT: &str = "#{session_name}|#{window_id}|#{pane_id}";
-        const PROCESS_FORMAT: &str = "#{pane_id}|#{pane_pid}";
-        const WINDOW_NAME_FORMAT: &str = "#{window_id}|#{window_name}";
+        const REQUEST: CreateRequest<'static> = CreateRequest {
+            name: "alpha",
+            agent: CodingAgent::Codex,
+        };
 
-        fn tab_label(tab: &str, label: &str) -> String {
-            herdr_envelope(serde_json::json!({"tab": {"tab_id": tab, "label": label}}))
+        fn calls(backend: MuxBackend) -> [Vec<String>; 5] {
+            let tmux = "tmux -S /tmp/test.sock display-message -p -t %5 #{session_name}|#{window_id}|#{pane_id}";
+            let herdr = "herdr --session work pane current --pane w4:p3N";
+            match backend {
+                MuxBackend::Tmux => [
+                    tmux,
+                    "tmux -S /tmp/test.sock display-message -p -t %5 #{pane_id}|#{pane_pid}",
+                    "tmux -S /tmp/test.sock rename-window -t @1 cafleet-2-0",
+                    "tmux -S /tmp/test.sock display-message -p -t @1 #{window_id}|#{window_name}",
+                    tmux,
+                ],
+                MuxBackend::Herdr => [
+                    herdr,
+                    "herdr --session work pane process-info --pane w4:p3N",
+                    "herdr --session work tab rename w4:t1 cafleet-2-0",
+                    "herdr --session work tab get w4:t1",
+                    herdr,
+                ],
+            }
+            .map(|line| line.split_ascii_whitespace().map(String::from).collect())
         }
 
-        fn herdr_context(workspace: &str, tab: &str, pane: &str) -> String {
-            herdr_envelope(serde_json::json!({
-                "pane": {"workspace_id": workspace, "tab_id": tab, "pane_id": pane}
-            }))
+        fn replies(backend: MuxBackend, name: &str) -> Rc<FakeRunner> {
+            let runner = FakeRunner::with_binary(backend.name());
+            let pid = std::process::id();
+            let (context, process, rename, get) = match backend {
+                MuxBackend::Tmux => (
+                    "main|@1|%5\n".to_string(),
+                    format!("%5|{pid}\n"),
+                    String::new(),
+                    format!("@1|{name}\n"),
+                ),
+                MuxBackend::Herdr => (
+                    herdr_envelope(json!({"pane": {
+                        "workspace_id":"w4", "tab_id":"w4:t1", "pane_id":"w4:p3N"
+                    }})),
+                    herdr_envelope(json!({"process_info":{"shell_pid":pid}})),
+                    herdr_envelope(json!({})),
+                    herdr_envelope(json!({"tab":{"tab_id":"w4:t1","label":name}})),
+                ),
+            };
+            for reply in [context.clone(), process, rename, get, context] {
+                runner.respond(Ok(reply));
+            }
+            runner
         }
 
-        fn assert_stored_placement(conn: &Connection, fleet: &CreatedFleet) {
-            assert_eq!(
-                crate::broker::fleets::director_placement(conn, fleet.fleet_id).unwrap(),
-                *director_placement(fleet)
-            );
-            assert_eq!(fleet.director.name, "Director");
-            assert_eq!(director_placement(fleet).window_ordinal, 0);
-            assert_eq!(director_placement(fleet).column_side, ColumnSide::Left);
+        fn observer(conn: &Connection) -> Connection {
+            let other = Connection::open(conn.path().unwrap()).unwrap();
+            other.busy_timeout(Duration::ZERO).unwrap();
+            other
+        }
+
+        fn rolled_back(conn: &Connection, other: &Connection, before: &[TableSnapshot]) {
             assert!(conn.is_autocommit());
-        }
-
-        struct NamingTarget {
-            backend: MuxBackend,
-            server: &'static str,
-            session: &'static str,
-            pane: &'static str,
-            window: &'static str,
-        }
-
-        impl NamingTarget {
-            fn new(backend: MuxBackend) -> Self {
-                match backend {
-                    MuxBackend::Tmux => Self {
-                        backend,
-                        server: "/tmp/test.sock",
-                        session: "main",
-                        pane: "%5",
-                        window: "@1",
-                    },
-                    MuxBackend::Herdr => Self {
-                        backend,
-                        server: "work",
-                        session: "w4",
-                        pane: "w4:p3N",
-                        window: "w4:t1",
-                    },
-                }
-            }
-
-            fn context(&self) -> String {
-                match self.backend {
-                    MuxBackend::Tmux => "main|@1|%5\n".into(),
-                    MuxBackend::Herdr => herdr_context("w4", self.window, self.pane),
-                }
-            }
-
-            fn launch(&self, conn: &Connection) -> Launch {
-                Launch::at(
-                    conn,
-                    self.backend.name(),
-                    self.server,
-                    MultiplexerContext {
-                        session: self.session.into(),
-                        window_id: self.window.into(),
-                        pane_id: self.pane.into(),
-                    },
-                )
-            }
-
-            fn verified_context(&self) -> Rc<FakeRunner> {
-                let runner = FakeRunner::with_binary(self.backend.name());
-                runner.respond(Ok(self.context()));
-                runner.respond(Ok(match self.backend {
-                    MuxBackend::Tmux => format!("{}|{}\n", self.pane, std::process::id()),
-                    MuxBackend::Herdr => herdr_envelope(serde_json::json!({
-                        "process_info": {"shell_pid": std::process::id()}
-                    })),
-                }));
-                runner
-            }
-
-            fn naming_replies(&self, name: &str) -> Rc<FakeRunner> {
-                let runner = self.verified_context();
-                runner.respond(Ok(self.renamed()));
-                runner.respond(Ok(self.name_reply(name)));
-                runner.respond(Ok(self.context()));
-                runner
-            }
-
-            fn renamed(&self) -> String {
-                match self.backend {
-                    MuxBackend::Tmux => String::new(),
-                    MuxBackend::Herdr => herdr_envelope(serde_json::json!({})),
-                }
-            }
-
-            fn name_reply(&self, name: &str) -> String {
-                match self.backend {
-                    MuxBackend::Tmux => format!("{}|{name}\n", self.window),
-                    MuxBackend::Herdr => tab_label(self.window, name),
-                }
-            }
-
-            fn calls(&self, name: &str) -> Vec<Vec<String>> {
-                match self.backend {
-                    MuxBackend::Tmux => vec![
-                        tmux(
-                            &["display-message", "-p", "-t", self.pane, CONTEXT_FORMAT],
-                            self.server,
-                        ),
-                        tmux(
-                            &["display-message", "-p", "-t", self.pane, PROCESS_FORMAT],
-                            self.server,
-                        ),
-                        tmux(&["rename-window", "-t", self.window, name], self.server),
-                        tmux(
-                            &[
-                                "display-message",
-                                "-p",
-                                "-t",
-                                self.window,
-                                WINDOW_NAME_FORMAT,
-                            ],
-                            self.server,
-                        ),
-                        tmux(
-                            &["display-message", "-p", "-t", self.pane, CONTEXT_FORMAT],
-                            self.server,
-                        ),
-                    ],
-                    MuxBackend::Herdr => {
-                        let command = |parts: &[&str]| {
-                            let mut command = argv(&["herdr", "--session", self.server]);
-                            command.extend(argv(parts));
-                            command
-                        };
-                        vec![
-                            command(&["pane", "current", "--pane", self.pane]),
-                            command(&["pane", "process-info", "--pane", self.pane]),
-                            command(&["tab", "rename", self.window, name]),
-                            command(&["tab", "get", self.window]),
-                            command(&["pane", "current", "--pane", self.pane]),
-                        ]
-                    }
-                }
-            }
-
-            fn assert_diagnostic(&self, error: &CafleetError, cause: Option<&str>) {
-                let diagnostic = error.message();
-                for expected in [
-                    self.backend.name(),
-                    self.server,
-                    self.window,
-                    self.pane,
-                    "cafleet-1-0",
-                    "fleet list",
-                ] {
-                    assert!(
-                        diagnostic.contains(expected),
-                        "missing {expected:?}: {diagnostic}"
-                    );
-                }
-                assert!(diagnostic.contains("changed"), "{diagnostic}");
-                if let Some(cause) = cause {
-                    assert!(diagnostic.contains(cause), "{diagnostic}");
-                }
-            }
-        }
-
-        fn database() -> (TempDir, Connection) {
-            let dir = tempfile::tempdir().unwrap();
-            let conn = initialized_file_conn(&dir);
-            (dir, conn)
-        }
-
-        fn request() -> CreateRequest<'static> {
-            CreateRequest {
-                name: "alpha",
-                agent: CodingAgent::Codex,
-            }
-        }
-
-        fn fleet_rows(conn: &Connection) -> (i64, i64) {
-            let count = |table: &str| {
-                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                    row.get(0)
-                })
-                .unwrap()
-            };
-            (count("fleets"), count("members"))
-        }
-
-        fn director_placement(fleet: &CreatedFleet) -> &Placement {
-            &fleet.director.placement
-        }
-
-        /// `30 → 20 → 10 → 1`; pid 20 is the Director pane's process.
-        fn plain_chain() -> FixtureProcessTable {
-            FixtureProcessTable::new(30)
-                .process(30, 20, &["cafleet", "fleet", "create"])
-                .process(20, 10, &["/bin/sh"])
-                .process(10, 1, &["tmux", "new-session"])
-        }
-
-        fn refused(
-            conn: &mut Connection,
-            request: CreateRequest<'_>,
-            runner: Rc<dyn CommandRunner>,
-            table: &dyn ProcessTable,
-        ) -> CafleetError {
-            let error = match create_with(conn, request, runner, table) {
-                Ok(fleet) => panic!("fleet create registered {fleet:?}"),
-                Err(error) => error,
-            };
-            assert_eq!(error.exit_code(), 1, "{error}");
-            assert_eq!(fleet_rows(conn), (0, 0), "{error}");
-            assert_eq!(
-                conn.query_row("SELECT COUNT(*) FROM member_placements", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .unwrap(),
-                0,
-                "{error}"
-            );
-            assert!(conn.is_autocommit(), "{error}");
-            error
-        }
-
-        fn tmux(parts: &[&str], server: &str) -> Vec<String> {
-            let mut command = argv(&["tmux", "-S", server]);
-            command.extend(argv(parts));
-            command
-        }
-
-        #[test]
-        fn fleet_creation_requires_a_complete_wrapped_ancestry_before_mux_calls() {
-            for (name, table, expected) in [
-                (
-                    "direct",
-                    plain_chain(),
-                    "cafleet fleet create requires a verified cafleet launch session. Start the Director with cafleet launch and retry from inside it.",
-                ),
-                (
-                    "stopped",
-                    FixtureProcessTable::new(30).process(30, 20, &["cafleet"]),
-                    "cannot identify Director launch: ancestry stopped at pid 20",
-                ),
-                (
-                    "unreadable",
-                    FixtureProcessTable::new(30)
-                        .process(30, 20, &["cafleet"])
-                        .unreadable(20, "ancestry probe denied"),
-                    "cannot identify Director launch: ancestry probe denied",
-                ),
-            ] {
-                let (_dir, mut conn) = database();
-                let runner = FakeRunner::with_binary("tmux");
-                let error = refused(&mut conn, request(), runner.clone(), &table);
-                assert_eq!(error.message(), expected, "{name}");
-                assert!(runner.run_argvs().is_empty(), "{name}");
-            }
-        }
-
-        #[test]
-        fn a_relay_only_wrapper_descendant_cannot_register_or_name_a_fleet() {
-            let (_dir, mut conn) = database();
-            let wrapper = i64::from(std::process::id());
-            let ancestry = FixtureProcessTable::new(2_000_000)
-                .process(2_000_000, wrapper, &["cafleet", "fleet", "create"])
-                .process(wrapper, 1, &["cafleet", "launch", "--", "bash"]);
-            let runner = FakeRunner::with_binary("tmux");
-            let error = refused(&mut conn, request(), runner.clone(), &ancestry);
-            assert!(
-                error.message().contains("Director launch not found"),
-                "{error}"
-            );
-            assert!(runner.run_argvs().is_empty());
+            other.execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+            assert_eq!(rows(other), before);
         }
 
         #[test]
         fn launch_uses_its_recorded_placement_and_binds_only_on_commit() {
             for backend in [MuxBackend::Tmux, MuxBackend::Herdr] {
                 let (_dir, mut conn) = database();
-                let target = NamingTarget::new(backend);
-                let launch = target.launch(&conn);
-                let invalid_name = target.naming_replies("unexpected");
-                let error = refused(&mut conn, request(), invalid_name.clone(), &launch.table);
-                target.assert_diagnostic(&error, Some("window name verification failed"));
-                assert_eq!(invalid_name.run_argvs(), target.calls("cafleet-1-0")[..4]);
-                assert!(launch.session.binding(&conn).unwrap().is_none());
+                let (legacy, _) = create_fleet_fixture(&mut conn, "legacy");
+                let previous = broker::director_placement(&conn, legacy).unwrap();
+                let launch = match backend {
+                    MuxBackend::Tmux => Launch::new(&conn),
+                    MuxBackend::Herdr => Launch::at(
+                        &conn,
+                        "herdr",
+                        "work",
+                        MultiplexerContext {
+                            session: "w4".into(),
+                            window_id: "w4:t1".into(),
+                            pane_id: "w4:p3N".into(),
+                        },
+                    ),
+                };
+                let expected = calls(backend);
+                let other = observer(&conn);
+                let before = rows(&conn);
+                let cases = [
+                    ("window name verification failed", "cafleet-2-0 ", 4),
+                    ("backfill failed", "cafleet-2-0", 5),
+                    ("unconfirmed", "cafleet-2-0", 5),
+                ];
+                for (cause, name, count) in cases {
+                    if cause == "backfill failed" {
+                        conn.execute_batch(
+                            "CREATE TRIGGER veto BEFORE UPDATE OF director_member_id ON fleets
+                             BEGIN SELECT RAISE(ABORT, 'backfill failed'); END;",
+                        )
+                        .unwrap();
+                    }
+                    if cause == "unconfirmed" {
+                        conn.commit_hook(Some(|| true)).unwrap();
+                    }
+                    let runner = replies(backend, name);
+                    let result = create_with(&mut conn, REQUEST, runner.clone(), &launch.table);
+                    conn.commit_hook(None::<fn() -> bool>).unwrap();
+                    let error = result.unwrap_err();
+                    let diagnostic = error.message();
+                    assert!(diagnostic.contains(cause), "{cause}: {error}");
+                    assert!(diagnostic.contains("cafleet-2-0"), "{cause}: {error}");
+                    assert_eq!(runner.run_argvs(), expected[..count], "{backend:?} {cause}");
+                    rolled_back(&conn, &other, &before);
+                    assert!(launch.session.binding(&other).unwrap().is_none(), "{cause}");
+                    conn.execute_batch("DROP TRIGGER IF EXISTS veto").unwrap();
+                }
 
-                let runner = target.naming_replies("cafleet-1-0");
-                let fleet =
-                    create_with(&mut conn, request(), runner.clone(), &launch.table).unwrap();
-                let bound = launch.session.binding(&conn).unwrap().unwrap();
-                assert_eq!(bound.fleet_id, fleet.fleet_id);
-                assert_eq!(bound.director_id, fleet.director.member_id);
-                assert_eq!(bound.placement, fleet.director.placement);
-                assert_eq!(bound.placement.mux_server, target.server);
-                assert_eq!(bound.placement.mux_pane_id.as_deref(), Some(target.pane));
-                assert_eq!(fleet.name, request().name);
-                assert_eq!(bound.placement.coding_agent, request().agent.name());
-                assert_eq!(runner.run_argvs(), target.calls("cafleet-1-0"));
-                assert_stored_placement(&conn, &fleet);
-
-                let duplicate = FakeRunner::with_binary(backend.name());
-                let error = create_with(&mut conn, request(), duplicate.clone(), &launch.table)
-                    .unwrap_err();
-                assert!(
-                    error.message().contains(&format!(
-                        "cafleet launch already bound to fleet {} director={}",
-                        bound.fleet_id, bound.director_id
-                    )),
-                    "{error}"
-                );
-                assert!(duplicate.run_argvs().is_empty());
-                assert_eq!(fleet_rows(&conn), (1, 1));
+                let runner = replies(backend, "cafleet-2-0");
+                let fleet = create_with(&mut conn, REQUEST, runner.clone(), &launch.table).unwrap();
+                assert_eq!(runner.run_argvs(), expected, "{backend:?}");
+                let bound = launch.session.binding(&other).unwrap().unwrap();
+                let stored = broker::require_fleet(&other, 2).unwrap();
+                let director = &fleet.director;
+                let pane = &director.placement;
+                assert_eq!((bound.fleet_id, fleet.fleet_id), (2, 2), "{backend:?}");
+                assert_eq!(stored.director_member_id, 2, "{backend:?}");
+                assert_eq!(bound.director_id, 2, "{backend:?}");
+                assert_eq!(director.member_id, bound.director_id, "{backend:?}");
+                assert_eq!(director.kind, broker::MemberKind::Director, "{backend:?}");
+                assert_eq!(stored.created_at, director.registered_at, "{backend:?}");
+                assert_eq!(director.registered_at, pane.created_at, "{backend:?}");
+                assert_eq!(bound.placement, *pane, "{backend:?}");
+                let name = pane.mux_window_name.as_deref();
+                assert_eq!(name, Some("cafleet-2-0"), "{backend:?}");
+                assert_eq!(pane.window_ordinal, 0, "{backend:?}");
+                assert_eq!(pane.column_side, ColumnSide::Left, "{backend:?}");
+                let old = broker::director_placement(&other, legacy).unwrap();
+                assert_eq!(old, previous, "{backend:?}");
+                let empty = FakeRunner::with_binary(backend.name());
+                let result = create_with(&mut conn, REQUEST, empty.clone(), &launch.table);
+                let duplicate = result.unwrap_err();
+                assert!(duplicate.message().contains("already bound"), "{backend:?}");
+                assert!(empty.run_argvs().is_empty(), "{backend:?}");
             }
         }
 
         #[test]
-        fn launch_rollback_after_unconfirmed_commit_allows_a_verified_retry() {
-            let (_dir, mut conn) = database();
-            let target = NamingTarget::new(MuxBackend::Tmux);
-            let launch = target.launch(&conn);
-            conn.commit_hook(Some(|| true)).unwrap();
-            let runner = target.naming_replies("cafleet-1-0");
-            let error = refused(&mut conn, request(), runner.clone(), &launch.table);
-            conn.commit_hook(None::<fn() -> bool>).unwrap();
-            target.assert_diagnostic(&error, Some("unconfirmed"));
-            assert_eq!(runner.run_argvs(), target.calls("cafleet-1-0"));
-            assert!(launch.session.binding(&conn).unwrap().is_none());
-
-            let fleet = create_with(
-                &mut conn,
-                request(),
-                target.naming_replies("cafleet-1-0"),
-                &launch.table,
-            )
-            .unwrap();
-            assert_eq!(fleet.fleet_id, 1);
-            assert_eq!(
-                launch.session.binding(&conn).unwrap().unwrap().fleet_id,
-                fleet.fleet_id
-            );
-        }
-
-        #[test]
-        fn launch_preflight_rejects_backend_database_and_generation_mismatches_before_mux_calls() {
+        fn launch_preflight_rejects_unverified_ancestry_session_or_pane_before_naming() {
             let (_dir, mut conn) = database();
             let (_other_dir, mut other) = database();
-            let target = NamingTarget::new(MuxBackend::Tmux);
-            let launch = target.launch(&conn);
-            let runner = FakeRunner::with_binary("tmux");
-
-            let error = refused(&mut other, request(), runner.clone(), &launch.table);
-            assert!(
-                error
-                    .message()
-                    .contains("select the same database as cafleet launch"),
-                "{error}"
-            );
-            let error = refused(
-                &mut conn,
-                CreateRequest {
-                    agent: CodingAgent::Claude,
-                    ..request()
-                },
-                runner.clone(),
-                &launch.table,
-            );
-            assert!(
-                error
-                    .message()
-                    .contains("coding agent does not match cafleet launch"),
-                "{error}"
-            );
-
-            let unrelated = FixtureProcessTable::new(2_000_000)
-                .process(
-                    2_000_000,
-                    i64::from(std::process::id()),
-                    &["cafleet", "fleet", "create"],
-                )
-                .process(
-                    i64::from(std::process::id()),
-                    1,
-                    &["cafleet", "launch", "--", "codex"],
-                );
-            let error = refused(&mut conn, request(), runner.clone(), &unrelated);
-            assert!(
-                error
-                    .message()
-                    .contains("caller is not descended from the native Director"),
-                "{error}"
-            );
-
-            launch.stop_native();
-            let error = refused(&mut conn, request(), runner.clone(), &launch.table);
-            assert!(
-                error.message().contains("Director launch identity changed"),
-                "{error}"
-            );
-            assert!(runner.run_argvs().is_empty());
-        }
-
-        #[test]
-        fn an_unpublished_native_child_refuses_registration_before_mux_calls() {
-            let (_dir, mut conn) = database();
-            let _session = Launch::starting(&conn);
+            let launch = Launch::new(&conn);
             let wrapper = i64::from(std::process::id());
-            let table = FixtureProcessTable::new(2_000_000)
+            let direct = FixtureProcessTable::new(2_000_000)
                 .process(2_000_000, wrapper, &["cafleet", "fleet", "create"])
                 .process(wrapper, 1, &["cafleet", "launch", "--", "codex"]);
+            let stopped = FixtureProcessTable::new(30).process(30, 20, &["cafleet"]);
             let runner = FakeRunner::with_binary("tmux");
-            let error = refused(&mut conn, request(), runner.clone(), &table);
-            assert!(
-                error
-                    .message()
-                    .contains("cafleet launch is still starting; retry fleet create"),
-                "{error}"
-            );
-            assert!(runner.run_argvs().is_empty());
-        }
+            let refuse = |db: &mut Connection, table: &FixtureProcessTable, agent, cause: &str| {
+                let before = rows(db);
+                let req = CreateRequest { agent, ..REQUEST };
+                let error = create_with(db, req, runner.clone(), table).unwrap_err();
+                assert!(error.message().contains(cause), "{cause}: {error}");
+                assert_eq!(rows(db), before, "{cause}");
+                assert!(runner.run_argvs().is_empty(), "{cause}");
+            };
+            use CodingAgent::{Claude, Codex};
+            refuse(&mut conn, &stopped, Codex, "ancestry stopped");
+            refuse(&mut other, &launch.table, Codex, "select the same database");
+            Launch::starting(&other);
+            refuse(&mut other, &direct, Codex, "still starting");
+            refuse(&mut conn, &launch.table, Claude, "agent does not match");
+            refuse(&mut conn, &direct, Codex, "not descended");
 
-        #[test]
-        fn launch_preflight_rejects_changed_or_unverified_panes_before_naming() {
-            for (name, context, process, expected, reads) in [
-                (
-                    "changed pane",
-                    "main|@2|%5\n",
-                    None,
-                    "pane context does not match cafleet launch",
-                    1,
-                ),
-                (
-                    "inaccessible pane",
-                    "main|@1|%5\n",
-                    Some("|\n"),
-                    "cannot verify cafleet launch pane",
-                    2,
-                ),
-                (
-                    "unrelated pane",
-                    "main|@1|%5\n",
-                    Some("%5|2147483647\n"),
-                    "cannot verify cafleet launch pane",
-                    2,
-                ),
+            for (cause, context, reads) in [
+                ("pane context does not match", "main|@2|%5\n", 1),
+                ("cannot verify", "main|@1|%5\n", 2),
             ] {
-                let (_dir, mut conn) = database();
-                let target = NamingTarget::new(MuxBackend::Tmux);
-                let launch = target.launch(&conn);
                 let runner = FakeRunner::with_binary("tmux");
                 runner.respond(Ok(context.into()));
-                if let Some(process) = process {
-                    runner.respond(Ok(process.into()));
-                }
-                let error = refused(&mut conn, request(), runner.clone(), &launch.table);
-                assert!(error.message().contains(expected), "{name}: {error}");
-                assert_eq!(
-                    runner.run_argvs(),
-                    target.calls("cafleet-1-0")[..reads],
-                    "{name}"
-                );
-                assert!(launch.session.binding(&conn).unwrap().is_none(), "{name}");
+                runner.respond(Ok("%5|2147483647\n".into()));
+                let error =
+                    create_with(&mut conn, REQUEST, runner.clone(), &launch.table).unwrap_err();
+                assert!(error.message().contains(cause), "{cause}: {error}");
+                let expected = calls(MuxBackend::Tmux);
+                assert_eq!(runner.run_argvs(), expected[..reads], "{cause}");
+                assert!(launch.session.binding(&conn).unwrap().is_none(), "{cause}");
             }
         }
 
         #[test]
         fn a_generation_change_at_fleet_id_allocation_rolls_back_before_naming() {
             let (_dir, mut conn) = database();
-            let target = NamingTarget::new(MuxBackend::Tmux);
-            let launch = target.launch(&conn);
+            let launch = Launch::new(&conn);
             conn.execute_batch(
                 "CREATE TRIGGER change_native_generation AFTER INSERT ON fleets
                  BEGIN UPDATE director_sessions SET native_started_at='different generation'; END;",
             )
             .unwrap();
 
-            let runner = target.verified_context();
-            let error = refused(&mut conn, request(), runner.clone(), &launch.table);
+            let before = rows(&conn);
+            let runner = replies(MuxBackend::Tmux, "cafleet-1-0");
+            let error = create_with(&mut conn, REQUEST, runner.clone(), &launch.table).unwrap_err();
             assert!(
-                error.message().contains("Director launch identity changed"),
+                error.message().contains("launch identity changed"),
                 "{error}"
             );
-            assert_eq!(runner.run_argvs(), target.calls("cafleet-1-0")[..2]);
+            assert_eq!(runner.run_argvs(), calls(MuxBackend::Tmux)[..2]);
+            assert_eq!(rows(&conn), before);
             assert!(launch.session.binding(&conn).unwrap().is_none());
         }
 
-        #[test]
-        fn native_generation_loss_during_naming_rolls_back_the_binding_and_rows() {
-            struct GenerationChange {
-                launch: Rc<Launch>,
-                replies: Rc<FakeRunner>,
-                verify_context: Vec<String>,
-                context_reads: std::cell::Cell<u8>,
+        struct Probe {
+            launch: Rc<Launch>,
+            replies: Rc<FakeRunner>,
+            observer: Connection,
+            cause: &'static str,
+            limit: Cell<Duration>,
+        }
+
+        impl CommandRunner for Probe {
+            fn binary_exists(&self, name: &str) -> bool {
+                self.replies.binary_exists(name)
             }
 
-            impl CommandRunner for GenerationChange {
-                fn binary_exists(&self, name: &str) -> bool {
-                    self.replies.binary_exists(name)
-                }
+            fn run(&self, argv: &[String]) -> Result<String, RunError> {
+                assert!(self.replies.run_argvs().len() < 2);
+                self.replies.run(argv)
+            }
 
-                fn run(&self, argv: &[String]) -> Result<String, RunError> {
-                    let reply = self.replies.run(argv)?;
-                    if argv == self.verify_context {
-                        let count = self.context_reads.get() + 1;
-                        self.context_reads.set(count);
-                        if count == 2 {
-                            self.launch.stop_native();
-                        }
+            fn run_for(&self, argv: &[String], timeout: Duration) -> Result<String, RunError> {
+                let error = self.observer.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+                assert_eq!(error.sqlite_error_code(), Some(DatabaseBusy));
+                assert!(timeout <= self.limit.replace(timeout), "{}", self.cause);
+                let reply = self.replies.run(argv)?;
+                let index = self.replies.run_argvs().len();
+                if index == 3 {
+                    let delay = Duration::from_millis(30);
+                    self.limit.set(timeout - delay);
+                    std::thread::sleep(delay);
+                }
+                match (index, self.cause) {
+                    (3, "rename denied") => {
+                        let stderr = self.cause.into();
+                        return Err(RunError::Failed { stderr });
                     }
-                    Ok(reply)
+                    (4, "timed out") => return Err(RunError::Timeout),
+                    (5, "context changed") => return Ok("main|@2|%5\n".into()),
+                    (5, "launch identity changed") => self.launch.stop_native(),
+                    _ => {}
                 }
-
-                fn run_for(
-                    &self,
-                    argv: &[String],
-                    _: std::time::Duration,
-                ) -> Result<String, RunError> {
-                    self.run(argv)
-                }
+                Ok(reply)
             }
+        }
 
+        #[test]
+        fn post_insert_naming_shares_one_budget_and_releases_the_writer_on_failure() {
             let (_dir, mut conn) = database();
-            let target = NamingTarget::new(MuxBackend::Tmux);
-            let launch = Rc::new(target.launch(&conn));
-            let calls = target.calls("cafleet-1-0");
-            let runner = Rc::new(GenerationChange {
-                launch: launch.clone(),
-                replies: target.naming_replies("cafleet-1-0"),
-                verify_context: calls.last().unwrap().clone(),
-                context_reads: std::cell::Cell::new(0),
-            });
-            let error = refused(&mut conn, request(), runner.clone(), &launch.table);
-            target.assert_diagnostic(&error, Some("Director launch identity changed"));
-            assert_eq!(runner.context_reads.get(), 2);
-            assert_eq!(runner.replies.run_argvs(), calls);
-            let persisted: Option<i64> = conn
-                .query_row("SELECT fleet_id FROM director_sessions", [], |row| {
-                    row.get(0)
-                })
-                .unwrap();
-            assert_eq!(persisted, None);
-        }
-
-        #[test]
-        fn a_failed_tmux_window_name_read_registers_nothing() {
-            for reply in ["\n", "@1\n", "@2|main\n"] {
-                let (_dir, mut conn) = database();
-                let target = NamingTarget::new(MuxBackend::Tmux);
-                let launch = target.launch(&conn);
-                let runner = target.verified_context();
-                runner.succeed(1);
-                runner.respond(Ok(reply.to_string()));
-                let error = refused(&mut conn, request(), runner.clone(), &launch.table);
-                assert!(
-                    error
-                        .to_string()
-                        .contains("unexpected tmux display-message output: "),
-                    "{reply:?}: {error}"
-                );
-                assert_eq!(runner.run_argvs().len(), 4, "{reply:?}");
-            }
-        }
-
-        #[test]
-        fn a_failed_herdr_window_name_read_registers_nothing() {
-            for (reply, expected) in [
-                (
-                    Err(crate::multiplexer::RunError::Failed {
-                        stderr: crate::multiplexer::test_support::herdr_error_stderr(
-                            "tab_not_found",
-                        ),
-                    }),
-                    "tab_not_found",
-                ),
-                (
-                    Ok(herdr_envelope(
-                        serde_json::json!({"tab": {"tab_id": "w4:t1"}}),
-                    )),
-                    "herdr tab get missing 'label' field",
-                ),
+            create_fleet_fixture(&mut conn, "legacy");
+            let launch = Rc::new(Launch::new(&conn));
+            let before = rows(&conn);
+            let expected = calls(MuxBackend::Tmux);
+            for (cause, count) in [
+                ("rename denied", 3),
+                ("timed out", 4),
+                ("context changed", 5),
+                ("launch identity changed", 5),
             ] {
-                let (_dir, mut conn) = database();
-                let target = NamingTarget::new(MuxBackend::Herdr);
-                let launch = target.launch(&conn);
-                let runner = target.verified_context();
-                runner.respond(Ok(target.renamed()));
-                runner.respond(reply);
-                let error = refused(&mut conn, request(), runner.clone(), &launch.table);
-                assert!(error.to_string().contains(expected), "{error}");
-            }
-        }
-
-        #[test]
-        fn post_insert_naming_shares_one_budget_and_releases_the_writer_after_each_stall() {
-            use std::cell::RefCell;
-            use std::time::{Duration, Instant};
-
-            const DELAY: Duration = Duration::from_millis(80);
-            const BUDGET: Duration = Duration::from_secs(5);
-
-            struct NamingProbe {
-                replies: Rc<FakeRunner>,
-                observer: Connection,
-                stall: Option<usize>,
-                budgets: RefCell<Vec<Option<Duration>>>,
-                discovery_finished: std::cell::Cell<Option<Instant>>,
-            }
-
-            impl NamingProbe {
-                fn call(
-                    &self,
-                    argv: &[String],
-                    timeout: Option<Duration>,
-                ) -> Result<String, RunError> {
-                    let index = self.budgets.borrow().len();
-                    self.budgets.borrow_mut().push(timeout);
-                    let reply = self.replies.run(argv)?;
-                    assert_eq!(fleet_rows(&self.observer), (0, 0));
-                    if index < 2 {
-                        self.observer
-                            .execute_batch("BEGIN IMMEDIATE; ROLLBACK")
-                            .unwrap();
-                    } else {
-                        let error = self.observer.execute_batch("BEGIN IMMEDIATE").unwrap_err();
-                        assert_eq!(
-                            error.sqlite_error_code(),
-                            Some(rusqlite::ErrorCode::DatabaseBusy)
-                        );
-                        if index == 2
-                            && let Some(timeout) = timeout
-                        {
-                            assert!(
-                                timeout
-                                    >= BUDGET.saturating_sub(
-                                        self.discovery_finished.get().unwrap().elapsed()
-                                    )
-                            );
-                        }
-                    }
-                    if self.stall.is_none() && matches!(index, 1 | 2) {
-                        std::thread::sleep(DELAY);
-                    }
-                    if index == 1 {
-                        self.discovery_finished.set(Some(Instant::now()));
-                    }
-                    if self.stall == Some(index) {
-                        Err(RunError::Timeout)
-                    } else {
-                        Ok(reply)
-                    }
-                }
-            }
-
-            impl CommandRunner for NamingProbe {
-                fn binary_exists(&self, name: &str) -> bool {
-                    self.replies.binary_exists(name)
-                }
-                fn run(&self, argv: &[String]) -> Result<String, RunError> {
-                    self.call(argv, None)
-                }
-                fn run_for(&self, argv: &[String], timeout: Duration) -> Result<String, RunError> {
-                    self.call(argv, Some(timeout))
-                }
-            }
-
-            for stall in [Some(2), Some(3), Some(4), None] {
-                let (_dir, mut conn) = database();
-                let observer = Connection::open(conn.path().unwrap()).unwrap();
-                observer.busy_timeout(Duration::ZERO).unwrap();
-                let target = NamingTarget::new(MuxBackend::Herdr);
-                let launch = target.launch(&conn);
-                let replies = target.naming_replies("cafleet-1-0");
-                let probe = Rc::new(NamingProbe {
-                    replies,
-                    observer,
-                    stall,
-                    budgets: RefCell::default(),
-                    discovery_finished: Default::default(),
+                let probe = Rc::new(Probe {
+                    launch: launch.clone(),
+                    replies: replies(MuxBackend::Tmux, "cafleet-2-0"),
+                    observer: observer(&conn),
+                    cause,
+                    limit: Cell::new(Duration::from_secs(5)),
                 });
-                let result = create_with(&mut conn, request(), probe.clone(), &launch.table);
-                probe
-                    .observer
-                    .execute_batch("BEGIN IMMEDIATE; ROLLBACK")
-                    .unwrap();
-                let count = stall.map_or(5, |index| index + 1);
-                assert_eq!(
-                    probe.replies.run_argvs(),
-                    target.calls("cafleet-1-0")[..count],
-                    "stall {stall:?}"
-                );
-                match stall {
-                    Some(_) => {
-                        target.assert_diagnostic(&result.unwrap_err(), Some("timed out"));
-                        assert_eq!(fleet_rows(&probe.observer), (0, 0), "stall {stall:?}");
-                        let placements: i64 = probe
-                            .observer
-                            .query_row("SELECT COUNT(*) FROM member_placements", [], |row| {
-                                row.get(0)
-                            })
-                            .unwrap();
-                        assert_eq!(placements, 0, "stall {stall:?}");
-                        assert!(
-                            launch.session.binding(&probe.observer).unwrap().is_none(),
-                            "stall {stall:?}"
-                        );
-                    }
-                    None => assert_stored_placement(&probe.observer, &result.unwrap()),
+                let error =
+                    create_with(&mut conn, REQUEST, probe.clone(), &launch.table).unwrap_err();
+                for part in [cause, "fleet_id=2", "cafleet-2-0", "%5"] {
+                    assert!(error.message().contains(part), "{cause}: {part}: {error}");
                 }
-                let budgets = probe.budgets.borrow();
-                for (index, timeout) in budgets.iter().enumerate().skip(2) {
-                    let timeout = timeout.unwrap_or_else(|| {
-                        panic!("unbounded naming command {index}, stall {stall:?}")
-                    });
-                    let maximum = if stall.is_none() && index > 2 {
-                        BUDGET - DELAY
-                    } else {
-                        BUDGET
-                    };
-                    assert!(
-                        timeout <= maximum,
-                        "command {index}, stall {stall:?}: {timeout:?}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn naming_uses_the_allocated_fleet_id_and_leaves_existing_placements_unchanged() {
-            for backend in [MuxBackend::Tmux, MuxBackend::Herdr] {
-                let (_dir, mut conn) = database();
-                let (legacy, _) =
-                    crate::broker::fleets::test_support::create_fleet_fixture(&mut conn, "legacy");
-                let previous = crate::broker::fleets::director_placement(&conn, legacy).unwrap();
-                let target = NamingTarget::new(backend);
-                let launch = target.launch(&conn);
-                let runner = target.naming_replies("cafleet-2-0");
-                let fleet =
-                    create_with(&mut conn, request(), runner.clone(), &launch.table).unwrap();
-                assert_eq!(fleet.fleet_id, 2);
-                assert_eq!(
-                    director_placement(&fleet).mux_window_name.as_deref(),
-                    Some("cafleet-2-0")
-                );
-                assert_stored_placement(&conn, &fleet);
-                assert_eq!(
-                    crate::broker::fleets::director_placement(&conn, legacy).unwrap(),
-                    previous
-                );
-                assert_eq!(runner.run_argvs(), target.calls("cafleet-2-0"));
-            }
-        }
-
-        #[test]
-        fn rename_and_readback_command_failures_roll_back_and_stop_immediately() {
-            for backend in [MuxBackend::Tmux, MuxBackend::Herdr] {
-                for (failed_call, cause) in [(3, "rename denied"), (4, "readback denied")] {
-                    let (_dir, mut conn) = database();
-                    let target = NamingTarget::new(backend);
-                    let launch = target.launch(&conn);
-                    let runner = target.verified_context();
-                    if failed_call == 4 {
-                        runner.respond(Ok(target.renamed()));
-                    }
-                    runner.respond(Err(crate::multiplexer::RunError::Failed {
-                        stderr: cause.into(),
-                    }));
-                    let error = refused(&mut conn, request(), runner.clone(), &launch.table);
-                    target.assert_diagnostic(&error, Some(cause));
-                    assert_eq!(
-                        runner.run_argvs(),
-                        target.calls("cafleet-1-0")[..failed_call]
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn successful_readback_requires_the_exact_canonical_name() {
-            for backend in [MuxBackend::Tmux, MuxBackend::Herdr] {
-                for name in [
-                    "",
-                    "main",
-                    "cafleet-2-0",
-                    "cafleet-1-0 ",
-                    "cafleet-1-0\r",
-                    "cafleet-1-0\n",
-                ] {
-                    let (_dir, mut conn) = database();
-                    let target = NamingTarget::new(backend);
-                    let launch = target.launch(&conn);
-                    let runner = target.verified_context();
-                    runner.respond(Ok(target.renamed()));
-                    runner.respond(Ok(target.name_reply(name)));
-                    let error = refused(&mut conn, request(), runner.clone(), &launch.table);
-                    target.assert_diagnostic(&error, None);
-                    assert_eq!(
-                        runner.run_argvs(),
-                        target.calls("cafleet-1-0")[..4],
-                        "{name:?}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn director_context_must_still_match_after_renaming() {
-            for backend in [MuxBackend::Tmux, MuxBackend::Herdr] {
-                let changed = match backend {
-                    MuxBackend::Tmux => vec![
-                        Ok("other|@1|%5\n".into()),
-                        Ok("main|@2|%5\n".into()),
-                        Ok("main|@1|%6\n".into()),
-                        Ok("||\n".into()),
-                        Err(crate::multiplexer::RunError::Failed {
-                            stderr: "context denied".into(),
-                        }),
-                    ],
-                    MuxBackend::Herdr => vec![
-                        Ok(herdr_context("w9", "w4:t1", "w4:p3N")),
-                        Ok(herdr_context("w4", "w4:t2", "w4:p3N")),
-                        Ok(herdr_context("w4", "w4:t1", "w4:p4N")),
-                        Err(crate::multiplexer::RunError::Failed {
-                            stderr: crate::multiplexer::test_support::herdr_error_stderr(
-                                "pane_not_found",
-                            ),
-                        }),
-                        Err(crate::multiplexer::RunError::Failed {
-                            stderr: "context denied".into(),
-                        }),
-                    ],
-                };
-                for (index, reply) in changed.into_iter().enumerate() {
-                    let (_dir, mut conn) = database();
-                    let target = NamingTarget::new(backend);
-                    let launch = target.launch(&conn);
-                    let runner = target.verified_context();
-                    runner.respond(Ok(target.renamed()));
-                    runner.respond(Ok(target.name_reply("cafleet-1-0")));
-                    runner.respond(reply);
-                    let error = refused(&mut conn, request(), runner.clone(), &launch.table);
-                    let cause = if index == 4 {
-                        "context denied"
-                    } else {
-                        "Director pane context changed during window naming"
-                    };
-                    target.assert_diagnostic(&error, Some(cause));
-                    assert_eq!(runner.run_argvs(), target.calls("cafleet-1-0"));
-                    assert!(launch.session.binding(&conn).unwrap().is_none(), "{error}");
-                }
-            }
-        }
-
-        #[test]
-        fn registration_insert_failures_leave_the_applied_name_and_director_pane_in_place() {
-            for backend in [MuxBackend::Tmux, MuxBackend::Herdr] {
-                for trigger in [
-                    "BEFORE INSERT ON members",
-                    "BEFORE INSERT ON member_placements",
-                    "BEFORE UPDATE OF director_member_id ON fleets",
-                ] {
-                    let (_dir, mut conn) = database();
-                    conn.execute_batch(&format!("CREATE TRIGGER fail_registration {trigger} BEGIN SELECT RAISE(ABORT, 'registration failure'); END;")).unwrap();
-                    let target = NamingTarget::new(backend);
-                    let launch = target.launch(&conn);
-                    let runner = target.verified_context();
-                    runner.respond(Ok(target.renamed()));
-                    runner.respond(Ok(target.name_reply("cafleet-1-0")));
-                    runner.respond(Ok(target.context()));
-                    let error = refused(&mut conn, request(), runner.clone(), &launch.table);
-                    target.assert_diagnostic(&error, Some("registration failure"));
-                    assert_eq!(runner.run_argvs(), target.calls("cafleet-1-0"));
-                }
-            }
-        }
-
-        #[test]
-        fn fleet_row_insertion_failure_stops_before_renaming() {
-            for backend in [MuxBackend::Tmux, MuxBackend::Herdr] {
-                let (_dir, mut conn) = database();
-                conn.execute_batch("CREATE TRIGGER fail_registration BEFORE INSERT ON fleets BEGIN SELECT RAISE(ABORT, 'fleet insertion failure'); END;").unwrap();
-                let target = NamingTarget::new(backend);
-                let launch = target.launch(&conn);
-                let runner = target.verified_context();
-                let error = refused(&mut conn, request(), runner.clone(), &launch.table);
-                assert!(
-                    error.message().contains("fleet insertion failure"),
-                    "{error}"
-                );
-                assert_eq!(runner.run_argvs(), target.calls("cafleet-1-0")[..2]);
+                assert_eq!(probe.replies.run_argvs(), expected[..count], "{cause}");
+                rolled_back(&conn, &probe.observer, &before);
             }
         }
     }

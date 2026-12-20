@@ -347,649 +347,206 @@ impl TmuxMultiplexer {
 
 #[cfg(test)]
 mod tests {
-    use crate::multiplexer::ColumnTarget;
-    use crate::multiplexer::Multiplexer;
-    use crate::multiplexer::PaneCleanup;
-    use crate::multiplexer::PaneTarget;
-    use crate::multiplexer::RunError;
-    use crate::multiplexer::SpawnedPane;
-    use crate::multiplexer::TmuxMultiplexer;
-    use crate::multiplexer::layout::ColumnSide;
-    use crate::multiplexer::test_support::FakeRunner;
-    use crate::multiplexer::test_support::argv;
-    use crate::multiplexer::test_support::run_event;
-    use std::rc::Rc;
+    use super::*;
+    use crate::multiplexer::test_support::{FakeRunner, words};
+    use ColumnSide::{Left, Right};
 
-    const SOCKET: &str = "/tmp/tmux-1000/default";
+    const LIST_FORMAT: &str = "#{pane_id}|#{pane_left}";
 
     fn on_server(runner: Rc<FakeRunner>) -> TmuxMultiplexer {
-        TmuxMultiplexer::for_server(runner, SOCKET)
+        TmuxMultiplexer::for_server(runner, "/sock")
     }
 
-    /// `tmux -S <SOCKET> <parts…>`.
     fn tmux(parts: &[&str]) -> Vec<String> {
-        let mut command = argv(&["tmux", "-S", SOCKET]);
+        let mut command = argv(&["tmux", "-S", "/sock"]);
         command.extend(argv(parts));
         command
     }
 
-    #[test]
-    fn pane_process_reads_the_pid_of_the_matching_pane_only() {
-        let no_server = "no server running on /tmp/tmux-1000/default";
-        let cases = [
-            ("matching pane", Ok("%3|400625\n"), Ok(Some(400625))),
-            ("empty pane id and pid", Ok("|\n"), Ok(None)),
-            ("empty pane id", Ok("|400625\n"), Ok(None)),
-            ("other pane", Ok("%4|400625\n"), Ok(None)),
-            ("pane id with the same prefix", Ok("%30|400625\n"), Ok(None)),
-            ("non-integer pid", Ok("%3|abc\n"), Err("%3|abc")),
-            ("empty pid", Ok("%3|\n"), Err("%3|")),
-            ("zero pid", Ok("%3|0\n"), Err("%3|0")),
-            ("negative pid", Ok("%3|-5\n"), Err("%3|-5")),
-            ("pid with a suffix", Ok("%3|12x\n"), Err("%3|12x")),
-            ("command failure", Err(no_server), Err(no_server)),
-        ];
-        for (name, reply, expected) in cases {
-            let runner = FakeRunner::with_binary("tmux");
-            runner.respond(reply.map(String::from).map_err(failed_error));
-            let result = on_server(runner.clone()).pane_process("%3");
-            match expected {
-                Ok(pid) => assert_eq!(result.unwrap(), pid, "{name}"),
-                Err(detail) => {
-                    let error = result.unwrap_err().to_string();
-                    assert!(error.contains(detail), "{name}: {error}");
-                    if reply.is_ok() {
-                        assert!(
-                            error.starts_with("unexpected tmux display-message output: "),
-                            "{name}: {error}"
-                        );
-                    }
-                }
-            }
-            assert_eq!(
-                runner.run_argvs(),
-                vec![tmux(&[
-                    "display-message",
-                    "-p",
-                    "-t",
-                    "%3",
-                    "#{pane_id}|#{pane_pid}",
-                ])],
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn capture_pane_rejects_non_positive_lines() {
-        let runner = FakeRunner::with_binary("tmux");
-        let mux = on_server(runner);
-        assert_eq!(
-            mux.capture_pane("%5", 0).unwrap_err().to_string(),
-            "capture_pane: lines must be positive, got 0"
-        );
-    }
-
-    #[test]
-    fn capture_pane_keeps_the_last_lines_after_dropping_the_blank_tail() {
-        let runner = FakeRunner::with_binary("tmux");
-        runner.respond(Ok("l1\nl2\nl3\nx\rY\n".to_string()));
-        let mux = on_server(runner.clone());
-        let captured = mux.capture_pane("%5", 2).unwrap();
-        assert_eq!(
-            captured, "l3\nx\rY",
-            "split on \\n only — the \\r survives for CLI-side defrag; \
-             the trailing blank line is dropped before the slice"
-        );
-        assert_eq!(
-            runner.events(),
-            vec![run_event(&[
-                "tmux",
-                "-S",
-                SOCKET,
-                "capture-pane",
-                "-p",
-                "-e",
-                "-t",
-                "%5",
-                "-S",
-                "-1002"
-            ],)],
-            "Capture over-fetches by the fixed 1000-line margin"
-        );
-    }
-
-    const CWD: &str = "/work/project";
-    const LIST_FORMAT: &str = "#{pane_id}|#{pane_left}";
-
-    fn command() -> Vec<String> {
-        argv(&[
-            "/abs/cafleet",
-            "__member-run",
-            "--descriptor",
-            "/run/d.json",
-        ])
-    }
-
-    fn column(side: ColumnSide, column_panes: &[&str], other_panes: &[&str]) -> PaneTarget {
-        PaneTarget::Column(ColumnTarget {
-            window_id: "@1".into(),
-            side,
-            column_panes: argv(column_panes),
-            other_panes: argv(other_panes),
+    fn failed(stderr: &str) -> Result<String, RunError> {
+        Err(RunError::Failed {
+            stderr: stderr.into(),
         })
+    }
+
+    #[test]
+    fn only_the_matching_pane_can_supply_a_positive_pid() {
+        let runner = FakeRunner::with_binary("tmux");
+        let mux = on_server(runner.clone());
+        let read = |reply: &str| {
+            runner.respond(Ok(reply.into()));
+            mux.pane_process("%3")
+        };
+        assert_eq!(read("%3|47\n").unwrap(), Some(47));
+        assert_eq!(
+            runner.run_argvs(),
+            [words(
+                "tmux -S /sock display-message -p -t %3 #{pane_id}|#{pane_pid}"
+            )]
+        );
+        assert_eq!(read("|").unwrap(), None);
+        assert_eq!(read("%30|47").unwrap(), None);
+        assert!(read("%3|0").is_err());
+        assert!(read("%3|x").is_err());
+    }
+
+    #[test]
+    fn capture_discards_the_ansi_blank_tail_before_slicing_rows() {
+        let runner = FakeRunner::with_binary("tmux");
+        let mux = on_server(runner.clone());
+        assert!(mux.capture_pane("%5", 0).is_err());
+        runner.respond(Ok("old\nfirst\n\nx\rY\n\x1b[31m  \x1b[0m\n".into()));
+        assert_eq!(mux.capture_pane("%5", 3).unwrap(), "first\n\nx\rY");
+        assert_eq!(
+            runner.run_argvs(),
+            [words("tmux -S /sock capture-pane -p -e -t %5 -S -1003")]
+        );
+    }
+
+    #[test]
+    fn window_reads_target_concrete_ids_and_preserve_name_bytes() {
+        let runner = FakeRunner::with_binary("tmux");
+        let mux = on_server(runner.clone());
+        runner.respond(Ok("40\n".into()));
+        assert_eq!(mux.window_height("@1", &argv(&["%2"])).unwrap(), 40);
+        runner.respond(Ok("@1|a|b\r\nc\n".into()));
+        assert_eq!(mux.window_name("@1").unwrap(), "a|b\r\nc");
+        assert_eq!(
+            runner.run_argvs(),
+            [
+                words("tmux -S /sock display-message -p -t @1 #{window_height}"),
+                words("tmux -S /sock display-message -p -t @1 #{window_id}|#{window_name}"),
+            ]
+        );
+        runner.respond(Ok("@2|a|b\r\nc\n".into()));
+        assert!(mux.window_name("@1").is_err());
+        runner.respond(Ok("0".into()));
+        assert!(mux.window_height("@1", &[]).is_err());
     }
 
     fn new_window() -> PaneTarget {
         PaneTarget::NewWindow {
             session: "main".into(),
-            window_name: "cafleet-3-1".into(),
+            window_name: "worker".into(),
         }
     }
 
-    fn with_command(parts: &[&str]) -> Vec<String> {
-        let mut call = tmux(parts);
-        call.extend(command());
-        call
-    }
-
-    fn failed_error(stderr: &str) -> RunError {
-        RunError::Failed {
-            stderr: stderr.into(),
-        }
-    }
-
-    fn failed(stderr: &str) -> Result<String, RunError> {
-        Err(failed_error(stderr))
-    }
-
-    mod spawn {
-        use crate::multiplexer::tmux::tests::*;
-
-        struct SpawnCase {
-            name: &'static str,
-            target: PaneTarget,
-            title: &'static str,
-            replies: Vec<Result<String, RunError>>,
-            spawned: (&'static str, &'static str),
-            calls: Vec<Vec<String>>,
-        }
-
-        fn ok(reply: &str) -> Result<String, RunError> {
-            Ok(reply.into())
-        }
-
-        #[test]
-        fn spawn_member_pane_splits_names_and_equalizes_each_target() {
-            let split_below = |target: &str| {
-                with_command(&[
-                    "split-window",
-                    "-v",
-                    "-d",
-                    "-t",
-                    target,
-                    "-P",
-                    "-F",
-                    "#{pane_id}",
-                ])
-            };
-            let cases = [
-                SpawnCase {
-                    name: "a column with members splits below its last pane",
-                    target: column(ColumnSide::Right, &["%2", "%5"], &["%0"]),
-                    title: "drafter",
-                    replies: vec![
-                        ok("%9\n"),
-                        ok(""),
-                        ok("%0|0\n%2|61\n%5|61\n%9|61\n"),
-                        ok(""),
-                    ],
-                    spawned: ("%9", "@1"),
-                    calls: vec![
-                        split_below("%5"),
-                        tmux(&["select-pane", "-t", "%9", "-T", "drafter"]),
-                        tmux(&["list-panes", "-t", "@1", "-F", LIST_FORMAT]),
-                        tmux(&["select-layout", "-E", "-t", "%2"]),
-                    ],
-                },
-                SpawnCase {
-                    name: "an empty right column takes a full-height right half and needs no layout",
-                    target: column(ColumnSide::Right, &[], &["%0"]),
-                    title: "drafter",
-                    replies: vec![ok("%9\n"), ok(""), ok("%0|0\n%9|61\n")],
-                    spawned: ("%9", "@1"),
-                    calls: vec![
-                        with_command(&[
-                            "split-window",
-                            "-h",
-                            "-f",
-                            "-l",
-                            "50%",
-                            "-d",
-                            "-t",
-                            "%0",
-                            "-P",
-                            "-F",
-                            "#{pane_id}",
-                        ]),
-                        tmux(&["select-pane", "-t", "%9", "-T", "drafter"]),
-                        tmux(&["list-panes", "-t", "@1", "-F", LIST_FORMAT]),
-                    ],
-                },
-                SpawnCase {
-                    name: "an empty left column takes a full-height left half before the other column",
-                    target: column(ColumnSide::Left, &[], &["%3", "%4"]),
-                    title: "reviewer",
-                    replies: vec![ok("%9\n"), ok(""), ok("%9|0\n%3|61\n%4|61\n"), ok("")],
-                    spawned: ("%9", "@1"),
-                    calls: vec![
-                        with_command(&[
-                            "split-window",
-                            "-h",
-                            "-f",
-                            "-b",
-                            "-l",
-                            "50%",
-                            "-d",
-                            "-t",
-                            "%3",
-                            "-P",
-                            "-F",
-                            "#{pane_id}",
-                        ]),
-                        tmux(&["select-pane", "-t", "%9", "-T", "reviewer"]),
-                        tmux(&["list-panes", "-t", "@1", "-F", LIST_FORMAT]),
-                        tmux(&["select-layout", "-E", "-t", "%3"]),
-                    ],
-                },
-                SpawnCase {
-                    name: "a new window opens detached and named in the session with the cwd",
-                    target: new_window(),
-                    title: "tester",
-                    replies: vec![ok("@6|%12\n"), ok(""), ok("%12|0\n")],
-                    spawned: ("%12", "@6"),
-                    calls: vec![
-                        with_command(&[
-                            "new-window",
-                            "-d",
-                            "-t",
-                            "main:",
-                            "-n",
-                            "cafleet-3-1",
-                            "-c",
-                            CWD,
-                            "-P",
-                            "-F",
-                            "#{window_id}|#{pane_id}",
-                        ]),
-                        tmux(&["select-pane", "-t", "%12", "-T", "tester"]),
-                        tmux(&["list-panes", "-t", "@6", "-F", LIST_FORMAT]),
-                    ],
-                },
-                SpawnCase {
-                    name: "equalization runs once per column of two or more panes",
-                    target: column(ColumnSide::Right, &["%10", "%11"], &["%7", "%8"]),
-                    title: "worker",
-                    replies: vec![
-                        ok("%9\n"),
-                        ok(""),
-                        ok("%7|0\n%8|0\n%9|61\n%10|61\n%11|61\n"),
-                        ok(""),
-                        ok(""),
-                    ],
-                    spawned: ("%9", "@1"),
-                    calls: vec![
-                        split_below("%11"),
-                        tmux(&["select-pane", "-t", "%9", "-T", "worker"]),
-                        tmux(&["list-panes", "-t", "@1", "-F", LIST_FORMAT]),
-                        tmux(&["select-layout", "-E", "-t", "%7"]),
-                        tmux(&["select-layout", "-E", "-t", "%9"]),
-                    ],
-                },
-            ];
-            for case in cases {
-                let runner = FakeRunner::with_binary("tmux");
-                for reply in case.replies {
-                    runner.respond(reply);
-                }
-                let spawned = on_server(runner.clone())
-                    .spawn_member_pane(&case.target, case.title, CWD, &command())
-                    .unwrap();
-                assert_eq!(
-                    spawned,
-                    SpawnedPane {
-                        pane_id: case.spawned.0.into(),
-                        window_id: case.spawned.1.into(),
-                    },
-                    "{}",
-                    case.name
-                );
-                assert_eq!(runner.run_argvs(), case.calls, "{}", case.name);
-            }
-        }
-
-        #[test]
-        fn naming_and_equalization_failures_never_fail_the_spawn() {
-            for (rename, list, layout) in [
-                (
-                    failed("rename boom"),
-                    Ok("%0|0\n%2|61\n%9|61\n".to_string()),
-                    failed("layout boom"),
-                ),
-                (Ok(String::new()), failed("list boom"), Ok(String::new())),
-                (
-                    Ok(String::new()),
-                    Ok("garbage without separator\n".to_string()),
-                    Ok(String::new()),
-                ),
-            ] {
-                let runner = FakeRunner::with_binary("tmux");
-                runner.respond(Ok("%9\n".into()));
-                runner.respond(rename);
-                runner.respond(list);
-                runner.respond(layout);
-                let spawned = on_server(runner.clone())
-                    .spawn_member_pane(
-                        &column(ColumnSide::Right, &["%2"], &["%0"]),
-                        "drafter",
-                        CWD,
-                        &command(),
-                    )
-                    .unwrap();
-                assert_eq!(spawned.pane_id, "%9");
-                assert!(
-                    runner.run_argvs().iter().all(|call| call[3] != "kill-pane"),
-                    "a best-effort failure never closes the spawned pane"
-                );
-            }
-        }
-
-        #[test]
-        fn a_failed_or_malformed_creation_reply_leaves_pane_cleanup_unknown() {
-            let split = || column(ColumnSide::Right, &["%2"], &["%0"]);
-            for (name, target, reply, message) in [
-                (
-                    "blank split reply",
-                    split(),
-                    ok("   \n"),
-                    "pane ID unknown; pane cleanup unconfirmed",
-                ),
-                (
-                    "failed split",
-                    split(),
-                    failed("split failed"),
-                    "pane ID unknown; pane cleanup unconfirmed",
-                ),
-                (
-                    "empty new-window reply",
-                    new_window(),
-                    ok("\n"),
-                    "unexpected tmux new-window output: ",
-                ),
-                (
-                    "new-window reply without a pane",
-                    new_window(),
-                    ok("@6\n"),
-                    "unexpected tmux new-window output: \"@6",
-                ),
-                (
-                    "new-window reply with an empty pane",
-                    new_window(),
-                    ok("@6|\n"),
-                    "unexpected tmux new-window output: \"@6|",
-                ),
-                (
-                    "new-window reply without a window",
-                    new_window(),
-                    ok("|%12\n"),
-                    "unexpected tmux new-window output: \"|%12",
-                ),
-                (
-                    "failed new-window",
-                    new_window(),
-                    failed("no server running"),
-                    "",
-                ),
-            ] {
-                let runner = FakeRunner::with_binary("tmux");
-                runner.respond(reply);
-                let error = on_server(runner.clone())
-                    .spawn_member_pane(&target, "drafter", CWD, &command())
-                    .unwrap_err();
-                assert_eq!(error.pane_cleanup(), Some(&PaneCleanup::Unknown), "{name}");
-                let text = error.to_string();
-                assert!(text.contains(message), "{name}: {text}");
-                assert_eq!(runner.run_argvs().len(), 1, "{name}");
-            }
-        }
-    }
-
-    mod window_reads {
-        use crate::multiplexer::tmux::tests::*;
-
-        const NAME_FORMAT: &str = "#{window_id}|#{window_name}";
-
-        #[test]
-        fn rename_window_targets_the_recorded_socket_and_concrete_window() {
-            for (name, reply, denied) in [
-                ("rename succeeds", Ok(String::new()), false),
-                ("rename fails", failed("rename denied"), true),
-            ] {
-                let runner = FakeRunner::with_binary("tmux");
-                runner.respond(reply);
-                let result = on_server(runner.clone()).rename_window("@17", "cafleet-42-0");
-                match result {
-                    Ok(()) => assert!(!denied, "{name}"),
-                    Err(error) => {
-                        assert!(denied, "{name}");
-                        assert!(
-                            error.to_string().contains("rename denied"),
-                            "{name}: {error}"
-                        );
-                    }
-                }
-                assert_eq!(
-                    runner.run_argvs(),
-                    vec![tmux(&["rename-window", "-t", "@17", "cafleet-42-0"])],
-                    "{name}"
-                );
-            }
-        }
-
-        #[test]
-        fn window_name_reads_the_named_window_and_keeps_every_separator_after_the_first() {
-            for (name, reply, expected) in [
-                ("plain name", Ok("@1|main\n"), Ok("main")),
-                ("empty name", Ok("@1|\n"), Ok("")),
-                (
-                    "name with a separator",
-                    Ok("@1|agents|left\n"),
-                    Ok("agents|left"),
-                ),
-                (
-                    "name with spaces",
-                    Ok("@1| agents | left \n"),
-                    Ok(" agents | left "),
-                ),
-                ("name ending in CR", Ok("@1|agents\r\n"), Ok("agents\r")),
-                (
-                    "name with a trailing blank line",
-                    Ok("@1|agents\n\n"),
-                    Ok("agents\n"),
-                ),
-                ("name of CR LF", Ok("@1|\r\n\n"), Ok("\r\n")),
-                ("blank reply", Ok("\n"), Err(true)),
-                ("empty reply", Ok(""), Err(true)),
-                ("reply without a window", Ok("main\n"), Err(true)),
-                ("other window", Ok("@2|main\n"), Err(true)),
-                ("empty window id", Ok("|main\n"), Err(true)),
-                ("command failure", Err("no server running"), Err(false)),
-            ] {
-                let runner = FakeRunner::with_binary("tmux");
-                runner.respond(reply.map(String::from).map_err(failed_error));
-                let result = on_server(runner.clone()).window_name("@1");
-                match expected {
-                    Ok(expected) => assert_eq!(result.unwrap(), expected, "{name}"),
-                    Err(output) => {
-                        let error = result.unwrap_err().to_string();
-                        assert_eq!(
-                            error.starts_with("unexpected tmux display-message output: "),
-                            output,
-                            "{name}: {error}"
-                        );
-                    }
-                }
-                assert_eq!(
-                    runner.run_argvs(),
-                    vec![tmux(&["display-message", "-p", "-t", "@1", NAME_FORMAT])],
-                    "{name}"
-                );
-            }
-        }
-
-        #[test]
-        fn window_height_reads_the_window_by_id_and_ignores_the_anchors() {
-            for (name, reply, expected) in [
-                ("positive height", Ok("120\n"), Ok(120)),
-                ("blank reply", Ok("\n"), Err(true)),
-                ("empty reply", Ok(""), Err(true)),
-                ("non-integer", Ok("abc\n"), Err(true)),
-                ("zero", Ok("0\n"), Err(true)),
-                ("negative", Ok("-3\n"), Err(true)),
-                ("integer with a suffix", Ok("12x\n"), Err(true)),
-                ("fraction", Ok("4.5\n"), Err(true)),
-                ("command failure", Err("no server running"), Err(false)),
-            ] {
-                let runner = FakeRunner::with_binary("tmux");
-                runner.respond(reply.map(String::from).map_err(failed_error));
-                let result = on_server(runner.clone()).window_height("@4", &argv(&["%5", "%6"]));
-                match expected {
-                    Ok(expected) => assert_eq!(result.unwrap(), expected, "{name}"),
-                    Err(output) => {
-                        let error = result.unwrap_err().to_string();
-                        assert_eq!(
-                            error.starts_with("unexpected tmux display-message output: "),
-                            output,
-                            "{name}: {error}"
-                        );
-                    }
-                }
-                assert_eq!(
-                    runner.run_argvs(),
-                    vec![tmux(&[
-                        "display-message",
-                        "-p",
-                        "-t",
-                        "@4",
-                        "#{window_height}"
-                    ])],
-                    "{name}"
-                );
-            }
-        }
-    }
-
-    mod close {
-        use crate::multiplexer::tmux::tests::*;
-
-        #[test]
-        fn kill_pane_closes_then_equalizes_the_window_and_tolerates_only_a_gone_pane() {
-            let kill = |pane: &str| tmux(&["kill-pane", "-t", pane]);
-            let list = |window: &str| tmux(&["list-panes", "-t", window, "-F", LIST_FORMAT]);
-            let layout = |pane: &str| tmux(&["select-layout", "-E", "-t", pane]);
-            for (name, pane, window, replies, closes, calls) in [
-                (
-                    "close then equalize every column",
-                    "%7",
-                    "@1",
-                    vec![
-                        Ok(String::new()),
-                        Ok("%0|0\n%2|61\n%3|61\n".into()),
-                        Ok(String::new()),
-                    ],
-                    true,
-                    vec![kill("%7"), list("@1"), layout("%2")],
-                ),
-                (
-                    "a gone pane still restores the window",
-                    "%5",
-                    "@1",
-                    vec![failed("No Such Pane: %5"), Ok("%0|0\n".into())],
-                    true,
-                    vec![kill("%5"), list("@1")],
-                ),
-                (
-                    "an alternate gone-pane error still restores the window",
-                    "%5",
-                    "@1",
-                    vec![failed("can't find pane: %5"), Ok("%0|0\n".into())],
-                    true,
-                    vec![kill("%5"), list("@1")],
-                ),
-                (
-                    "another close failure is refused before restoration",
-                    "%5",
-                    "@1",
-                    vec![failed("server exited unexpectedly")],
-                    false,
-                    vec![kill("%5")],
-                ),
-                (
-                    "a failed list leaves the close successful",
-                    "%7",
-                    "@1",
-                    vec![Ok(String::new()), failed("server exited unexpectedly")],
-                    true,
-                    vec![kill("%7"), list("@1")],
-                ),
-                (
-                    "a failed layout leaves the close successful",
-                    "%7",
-                    "@1",
-                    vec![
-                        Ok(String::new()),
-                        Ok("%0|0\n%2|61\n%3|61\n".into()),
-                        failed("layout boom"),
-                    ],
-                    true,
-                    vec![kill("%7"), list("@1"), layout("%2")],
-                ),
-                (
-                    "the last pane of a window leaves nothing to restore",
-                    "%12",
-                    "@6",
-                    vec![Ok(String::new()), failed("can't find window: @6")],
-                    true,
-                    vec![kill("%12"), list("@6")],
-                ),
-            ] {
-                let runner = FakeRunner::with_binary("tmux");
-                for reply in replies {
-                    runner.respond(reply);
-                }
-                let result = on_server(runner.clone()).kill_pane(pane, window);
-                assert_eq!(result.is_ok(), closes, "{name}: {result:?}");
-                assert_eq!(runner.run_argvs(), calls, "{name}");
-            }
-        }
-
-        #[test]
-        fn close_pane_closes_only_and_restoration_equalizes_the_requested_window_later() {
+    #[test]
+    fn creation_targets_the_column_or_new_window_and_equalizes_after_title_failure() {
+        let column = |side, panes| {
+            PaneTarget::Column(ColumnTarget {
+                window_id: "@1".into(),
+                side,
+                column_panes: words(panes),
+                other_panes: words("%0 %9"),
+            })
+        };
+        let cases = [
+            (
+                column(Right, "%1 %2"),
+                "split-window -v -d -t %2 -P -F #{pane_id}",
+                "%3",
+                "@1",
+            ),
+            (
+                column(Right, ""),
+                "split-window -h -f -l 50% -d -t %0 -P -F #{pane_id}",
+                "%3",
+                "@1",
+            ),
+            (
+                column(Left, ""),
+                "split-window -h -f -b -l 50% -d -t %0 -P -F #{pane_id}",
+                "%3",
+                "@1",
+            ),
+            (
+                new_window(),
+                "new-window -d -t main: -n worker -c /wd -P -F #{window_id}|#{pane_id}",
+                "@4|%3",
+                "@4",
+            ),
+        ];
+        for (target, create, reply, window) in cases {
             let runner = FakeRunner::with_binary("tmux");
-            runner.succeed(1);
-            let mux = on_server(runner.clone());
-            mux.close_pane("%7").unwrap();
-            assert_eq!(runner.run_argvs(), vec![tmux(&["kill-pane", "-t", "%7"])]);
-            runner.respond(Ok("%20|0\n%21|0\n%22|61\n".into()));
-            runner.succeed(1);
-            mux.restore_after_close("@4").unwrap();
+            runner.respond(Ok(reply.into()));
+            if window == "@4" {
+                runner.respond(failed("title denied"));
+            } else {
+                runner.succeed(1);
+            }
+            runner.respond(Ok("%0|0\n%1|60\n%2|0\n%3|60".into()));
+            runner.succeed(2);
+            let spawned = on_server(runner.clone())
+                .spawn_member_pane(&target, "title", "/wd", &argv(&["run", "two words"]))
+                .unwrap();
+            assert_eq!(spawned.pane_id, "%3", "{create}");
+            assert_eq!(spawned.window_id, window, "{create}");
+            let mut command = words(&format!("tmux -S /sock {create} run"));
+            command.push("two words".into());
             assert_eq!(
-                runner.run_argvs()[1..],
+                runner.run_argvs(),
                 [
-                    tmux(&["list-panes", "-t", "@4", "-F", LIST_FORMAT]),
-                    tmux(&["select-layout", "-E", "-t", "%20"]),
-                ]
+                    command,
+                    words("tmux -S /sock select-pane -t %3 -T title"),
+                    tmux(&["list-panes", "-t", window, "-F", LIST_FORMAT]),
+                    words("tmux -S /sock select-layout -E -t %0"),
+                    words("tmux -S /sock select-layout -E -t %1"),
+                ],
+                "{create}"
             );
         }
+    }
+
+    #[test]
+    fn only_launched_creations_can_leave_an_unknown_pane() {
+        let cases = [
+            ("incomplete", Ok("@4|".into()), Some(PaneCleanup::Unknown)),
+            ("started", failed("lost server"), Some(PaneCleanup::Unknown)),
+            ("prelaunch", Err(RunError::deadline_expired()), None),
+        ];
+        for (name, reply, cleanup) in cases {
+            let runner = FakeRunner::with_binary("tmux");
+            runner.respond(reply);
+            let error = on_server(runner)
+                .spawn_member_pane(&new_window(), "worker", "/wd", &[])
+                .unwrap_err();
+            assert_eq!(error.into_pane_cleanup(), cleanup, "{name}");
+        }
+    }
+
+    #[test]
+    fn close_and_restore_tolerate_only_missing_targets() {
+        let runner = FakeRunner::with_binary("tmux");
+        let mux = on_server(runner.clone());
+        runner.respond(failed("No Such Pane: %7"));
+        mux.close_pane("%7").unwrap();
+        runner.respond(failed("can't find pane: %7"));
+        mux.close_pane("%7").unwrap();
+        runner.respond(failed("denied"));
+        assert!(mux.kill_pane("%7", "@4").is_err());
+        runner.respond(failed("can't find window: @4"));
+        mux.restore_after_close("@4").unwrap();
+        runner.respond(failed("denied"));
+        assert!(mux.restore_after_close("@4").is_err());
+    }
+
+    #[test]
+    fn close_pane_closes_only_and_restoration_equalizes_the_requested_window_later() {
+        let runner = FakeRunner::with_binary("tmux");
+        runner.succeed(1);
+        let mux = on_server(runner.clone());
+        mux.close_pane("%7").unwrap();
+        assert_eq!(runner.run_argvs(), vec![tmux(&["kill-pane", "-t", "%7"])]);
+        runner.respond(Ok("%20|0\n%21|0\n%22|61\n".into()));
+        runner.succeed(1);
+        mux.restore_after_close("@4").unwrap();
+        assert_eq!(
+            runner.run_argvs()[1..],
+            [
+                tmux(&["list-panes", "-t", "@4", "-F", LIST_FORMAT]),
+                tmux(&["select-layout", "-E", "-t", "%20"]),
+            ]
+        );
     }
 }

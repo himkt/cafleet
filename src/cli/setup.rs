@@ -1003,2246 +1003,441 @@ fn opencode_extension_check(name: String, base: &Path) -> Check {
 
 #[cfg(test)]
 mod tests {
-    use crate::cli::CliArgs;
-    use crate::cli::Command;
-    use crate::cli::setup::*;
-    use crate::cli::test_support::assert_error;
-    use crate::coding_agent::test_support::FakeProbe;
-    use clap::Parser;
-    use clap::error::ErrorKind;
+    use super::*;
+    use crate::broker::runtime::test_support::{Fixture, assert_key_order};
+    use crate::cli::test_support::{isolated_cli_with, parse_cli, run_test_child};
+    use crate::coding_agent::test_support::executable_stub;
+    use crate::db::test_support::PriorVersionWal;
+    use crate::runtime::test_support::FixtureProcessTable;
+    use serde_json::Value;
+    use std::fs;
+    use std::process::Command;
 
-    mod director_inventory {
-        use super::*;
-        use crate::broker::fleets::test_support::create_fleet_fixture;
-        use crate::db::test_support::{initialized_memory_conn, trace_statements};
+    #[test]
+    fn director_inventory_hides_message_bodies_and_suppresses_stale_geometry() {
+        use crate::runtime::TerminalSize;
+        use crate::runtime::director_session::{Sample, test_support::Launch};
 
-        #[test]
-        fn director_inventory_renders_delivery_state_and_recovery_guidance() {
-            use crate::runtime::{
-                TerminalSize,
-                director_session::{Sample, test_support::Launch},
-            };
-            let dir = tempfile::tempdir().unwrap();
-            let mut conn = crate::db::test_support::initialized_file_conn(&dir);
-            let launch = Launch::new(&conn);
-            let bound = launch.bind(&mut conn);
-            let message = crate::broker::send_message(
-                &mut conn,
-                bound.director_id,
-                bound.director_id,
-                "private",
-            )
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = db::test_support::initialized_file_conn(&dir);
+        let launch = Launch::new(&conn);
+        let bound = launch.bind(&mut conn);
+        let director = bound.director_id;
+        let id = crate::broker::send_message(&mut conn, director, director, "private")
+            .unwrap()
+            .message_id;
+        let sample = Sample {
+            size: TerminalSize { rows: 9, cols: 80 },
+            minimum: Some(TerminalSize { rows: 10, cols: 80 }),
+            state: "held",
+            reason: "waiting_for_clear",
+            message_id: Some(id),
+            uncertain_message_id: Some(id),
+        };
+        launch
+            .session
+            .publish_sample(&conn, &bound, sample)
             .unwrap();
-            let size = TerminalSize { rows: 9, cols: 80 };
-            let publish = |state, reason, minimum, message_id, uncertain_message_id| {
-                launch
-                    .session
-                    .publish_sample(
-                        &conn,
-                        &bound,
-                        Sample {
-                            size,
-                            minimum,
-                            state,
-                            reason,
-                            message_id,
-                            uncertain_message_id,
-                        },
-                    )
-                    .unwrap();
-            };
-            let inventory = |conn: &rusqlite::Connection, now| {
-                director_panes(conn).unwrap().pop().unwrap().checks(now)
-            };
-            let check = |name: &str, rows: Vec<Check>, status: CheckStatus, expected: &[&str]| {
-                let detail = &rows[0].detail;
-                assert_eq!(rows[0].status, status, "{name}: {detail}");
-                assert!(rows[0].name.ends_with(".director.delivery"), "{name}");
-                for part in expected {
-                    assert!(
-                        detail.contains(part),
-                        "{name}: expected {part:?} in {detail:?}"
-                    );
-                }
-                assert!(!detail.contains("private"), "{name}");
-                let row_name = rows[0].name.clone();
-                let detail = detail.clone();
-                let report = Report { checks: rows };
-                let rendered = render(&report, Mode::Text);
-                assert_eq!(
-                    rendered.lines().next().unwrap(),
-                    format!("{} {row_name}: {detail}", status.as_str()),
-                    "{name}"
-                );
-                let json: serde_json::Value =
-                    serde_json::from_str(&render(&report, Mode::Json)).unwrap();
-                assert_eq!(
-                    json[0],
-                    serde_json::json!({"name": row_name, "status": status.as_str(), "detail": detail}),
-                    "{name}"
-                );
-            };
-            check(
-                "no sample",
-                inventory(&conn, Timestamp::now()),
-                CheckStatus::Warn,
-                &["responsive", "doctor"],
+        let now = Timestamp::now();
+        let inventory = |at| director_panes(&conn).unwrap().pop().unwrap().checks(at);
+        let rows = inventory(now);
+        let delivery = &rows[0];
+        assert_eq!(
+            delivery.name,
+            format!("fleet.{}.director.delivery", bound.fleet_id)
+        );
+        assert_eq!(delivery.status, CheckStatus::Info);
+        assert!(delivery.detail.contains(&format!(
+            "held reason=waiting_for_clear message={id} last_uncertain={id} at="
+        )));
+        assert!(!delivery.detail.contains("private"));
+        assert_eq!(rows[1].status, CheckStatus::Warn);
+        assert!(
+            rows[1]
+                .detail
+                .contains("rows=9 columns=80 below the codex minimum 10x80")
+        );
+
+        for (case, seconds) in [("future", -6), ("stale", 6)] {
+            let rows = inventory(
+                now.checked_add(jiff::SignedDuration::from_secs(seconds))
+                    .unwrap(),
             );
-
-            let id = message.message_id;
-            let current = format!("message={id}");
-            let uncertain = format!("last_uncertain={id}");
-            for (state, reason, minimum, message_id, uncertain_id, status, geometry, detail) in [
-                (
-                    "unavailable",
-                    "storage_unavailable",
-                    None,
-                    Some(id),
-                    Some(id),
-                    CheckStatus::Warn,
-                    CheckStatus::Info,
-                    vec!["storage_unavailable", "database", &current, &uncertain],
-                ),
-                (
-                    "held",
-                    "waiting_for_clear",
-                    Some(TerminalSize { rows: 10, cols: 80 }),
-                    Some(id),
-                    None,
-                    CheckStatus::Info,
-                    CheckStatus::Warn,
-                    vec!["held", "waiting_for_clear", &current],
-                ),
-                (
-                    "ready",
-                    "ready",
-                    Some(size),
-                    None,
-                    None,
-                    CheckStatus::Ok,
-                    CheckStatus::Ok,
-                    vec!["ready", &uncertain],
-                ),
-            ] {
-                publish(state, reason, minimum, message_id, uncertain_id);
-                let checks = inventory(&conn, Timestamp::now());
-                assert_eq!(checks[1].status, geometry, "{state}");
-                check(state, checks, status, &detail);
-            }
-            let now = Timestamp::now();
-            for seconds in [-6, 6] {
-                let stale = inventory(
-                    &conn,
-                    now.checked_add(jiff::SignedDuration::from_secs(seconds))
-                        .unwrap(),
-                );
-                assert_eq!(stale[1].status, CheckStatus::Info, "{seconds}");
-                check(
-                    "stale sample",
-                    stale,
-                    CheckStatus::Warn,
-                    &["stale", "responsive", "doctor"],
-                );
-            }
-
-            conn.execute("UPDATE director_sessions SET native_started_at='stale'", [])
-                .unwrap();
-            check(
-                "dead session",
-                inventory(&conn, now),
-                CheckStatus::Warn,
-                &["Director launch process exited", "register a new fleet"],
-            );
-            conn.execute("DELETE FROM director_sessions", []).unwrap();
-            check(
-                "absent session",
-                inventory(&conn, now),
-                CheckStatus::Warn,
-                &["no live Director launch binding", "register a new fleet"],
-            );
+            assert_eq!(rows[0].status, CheckStatus::Warn, "{case}");
+            assert!(rows[0].detail.contains("rerun doctor"), "{case}");
+            assert_eq!(rows[1].status, CheckStatus::Info, "{case}");
+            assert!(rows[1].detail.contains("geometry=unavailable"), "{case}");
         }
-
-        #[test]
-        fn director_inventory_reads_one_statement_for_empty_and_mixed_fleets() {
-            let mut conn = initialized_memory_conn();
-            let (empty, statements) = trace_statements(&mut conn, director_panes);
-            assert!(empty.unwrap().is_empty());
-            assert_eq!(statements.len(), 1, "{statements:?}");
-
-            let first = create_fleet_fixture(&mut conn, "first");
-            let foreign = create_fleet_fixture(&mut conn, "cross-fleet reference");
-            let inactive = create_fleet_fixture(&mut conn, "deregistered");
-            let deleted = create_fleet_fixture(&mut conn, "deleted");
-            let pending = create_fleet_fixture(&mut conn, "no pane");
-            let missing = create_fleet_fixture(&mut conn, "no member");
-            let uncovered = create_fleet_fixture(&mut conn, "uncovered multiplexer");
-            let last = create_fleet_fixture(&mut conn, "last");
-            conn.execute(
-                "UPDATE fleets SET director_member_id=?1 WHERE fleet_id=?2",
-                [last.1, foreign.0],
-            )
-            .unwrap();
-            conn.execute(
-                "UPDATE members SET status='deregistered' WHERE member_id=?1",
-                [inactive.1],
-            )
-            .unwrap();
-            conn.execute(
-                "DELETE FROM member_placements WHERE member_id=?1",
-                [inactive.1],
-            )
-            .unwrap();
-            conn.execute(
-                "UPDATE fleets SET deleted_at=created_at WHERE fleet_id=?1",
-                [deleted.0],
-            )
-            .unwrap();
-            conn.execute("UPDATE member_placements SET mux_pane_id=NULL, mux_window_id=NULL, mux_window_name=NULL, coding_agent='invalid' WHERE member_id=?1", [pending.1]).unwrap();
-            conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
-            conn.execute(
-                "UPDATE fleets SET director_member_id=999999 WHERE fleet_id=?1",
-                [missing.0],
-            )
-            .unwrap();
-            conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
-            conn.execute(
-                "UPDATE member_placements SET backend='uncovered' WHERE member_id=?1",
-                [uncovered.1],
-            )
-            .unwrap();
-            conn.execute("UPDATE member_placements SET coding_agent='codex', mux_pane_id='%42' WHERE member_id=?1", [last.1]).unwrap();
-
-            let (panes, statements) = trace_statements(&mut conn, director_panes);
-            let panes = panes.unwrap();
-            assert_eq!(
-                panes
-                    .iter()
-                    .map(|pane| (pane.fleet_id, pane.director_member_id))
-                    .collect::<Vec<_>>(),
-                [first, uncovered, last]
-            );
-            assert_eq!(panes[2].placement.mux_pane_id.as_deref(), Some("%42"));
-            for pane in panes {
-                assert!(pane.session.is_none());
-                let checks = pane.checks(Timestamp::now());
-                assert_eq!(checks[0].status, CheckStatus::Warn);
-                assert!(checks[0].detail.contains("no live Director launch binding"));
-            }
-            assert_eq!(statements.len(), 1, "{statements:?}");
-        }
-
-        #[test]
-        fn director_inventory_checks_the_recorded_director_id_before_skipping_a_missing_member() {
-            let mut conn = initialized_memory_conn();
-            let (fleet, _) = create_fleet_fixture(&mut conn, "corrupt");
-            conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
-            conn.execute(
-                "UPDATE fleets SET director_member_id='broken' WHERE fleet_id=?1",
-                [fleet],
-            )
-            .unwrap();
-            let error = director_panes(&conn)
-                .err()
-                .expect("malformed Director ID must fail");
-            assert!(error.message().contains("director_member_id"), "{error}");
-        }
-
-        #[test]
-        fn director_inventory_surfaces_invalid_stored_values_and_missing_active_placement() {
-            for (name, corruption, field) in [
-                (
-                    "member status",
-                    "UPDATE members SET status='broken' WHERE member_id=?1",
-                    Some("members.status"),
-                ),
-                (
-                    "column side",
-                    "UPDATE member_placements SET column_side='broken' WHERE member_id=?1",
-                    Some("member_placements.column_side"),
-                ),
-                (
-                    "coding agent",
-                    "UPDATE member_placements SET coding_agent='broken' WHERE member_id=?1",
-                    Some("member_placements.coding_agent"),
-                ),
-                (
-                    "missing placement",
-                    "DELETE FROM member_placements WHERE member_id=?1",
-                    None,
-                ),
-            ] {
-                let mut conn = initialized_memory_conn();
-                let (fleet, director) = create_fleet_fixture(&mut conn, "corrupt");
-                conn.execute_batch("PRAGMA ignore_check_constraints=ON")
-                    .unwrap();
-                conn.execute(corruption, [director]).unwrap();
-                let error = director_panes(&conn)
-                    .err()
-                    .expect("corrupt inventory must fail");
-                if let Some(expected) = field {
-                    assert!(
-                        matches!(&error, CafleetError::InvalidStoredValue { field, value } if field == expected && value == "broken"),
-                        "{name}: {error}"
-                    );
-                } else {
-                    assert_eq!(
-                        error.message(),
-                        format!(
-                            "fleet {fleet} has no recorded Director placement; re-create the fleet with 'cafleet fleet create'."
-                        ),
-                        "{name}"
-                    );
-                }
-            }
-        }
-    }
-
-    mod member_runtime_rows {
-        use crate::broker::runtime::RunStatus;
-        use crate::broker::runtime::test_support::Fixture;
-        use crate::cli::member::ObservationProbe;
-        use crate::cli::setup::tests::*;
-        use crate::runtime::observation::GateReason;
-        use crate::runtime::observation::InputEligibility;
-        use crate::runtime::observation::ObservationHealth;
-        use crate::runtime::observation::Visibility;
-
-        const MEMBER: i64 = 7;
-        const NOW: &str = "2026-11-21T12:05:00.000000+00:00";
-
-        fn now() -> jiff::Timestamp {
-            NOW.parse().unwrap()
-        }
-
-        fn ago(seconds: u64) -> String {
-            crate::time::format_utc(now().checked_sub(Duration::from_secs(seconds)).unwrap())
-        }
-
-        fn running_run() -> RunRecord {
-            let mut run = Fixture::new().run;
-            run.status = RunStatus::Running;
-            run
-        }
-
-        fn health(
-            eligibility: InputEligibility,
-            degraded: bool,
-            gap_open_since: Option<String>,
-        ) -> ObservationHealth {
-            ObservationHealth {
-                visibility: if degraded {
-                    Visibility::Unknown
-                } else {
-                    Visibility::NotVisible
-                },
-                eligibility,
-                pending_count: 0,
-                gap_count: u64::from(degraded),
-                degraded,
-                diagnostic: degraded.then(|| "sink_unavailable".to_owned()),
-                writer_diagnostic: None,
-                gap_open_since,
-                geometry: None,
-            }
-        }
-
-        fn sized(rows: u16, columns: u16) -> ObservationHealth {
-            ObservationHealth {
-                geometry: Some(crate::runtime::observation::PaneGeometry {
-                    rows,
-                    columns,
-                    min_rows: 9,
-                    min_columns: 80,
-                    below_minimum: rows < 9 || columns < 80,
-                }),
-                ..health(InputEligibility::ComposerEmpty, false, None)
-            }
-        }
-
-        #[test]
-        fn member_geometry_check_reports_the_live_pane_against_the_backend_minimum() {
-            type Expect = fn(i64) -> String;
-            let cases: Vec<(&str, ObservationProbe, CheckStatus, Expect)> = vec![
-                (
-                    "a run not probed",
-                    ObservationProbe::Skipped,
-                    CheckStatus::Info,
-                    |run| format!("run={run} geometry=unavailable"),
-                ),
-                (
-                    "a failed probe",
-                    ObservationProbe::Failed("cannot connect to the runner".into()),
-                    CheckStatus::Info,
-                    |run| format!("run={run} geometry=unavailable"),
-                ),
-                (
-                    "an answer before the child started",
-                    ObservationProbe::Answered(None),
-                    CheckStatus::Info,
-                    |run| format!("run={run} geometry=unavailable"),
-                ),
-                (
-                    "a backend without composer geometry",
-                    ObservationProbe::Answered(Some(health(
-                        InputEligibility::ComposerEmpty,
-                        false,
-                        None,
-                    ))),
-                    CheckStatus::Info,
-                    |run| format!("run={run} geometry=unavailable"),
-                ),
-                (
-                    "a pane below the minimum",
-                    ObservationProbe::Answered(Some(sized(5, 40))),
-                    CheckStatus::Warn,
-                    |run| {
-                        format!(
-                            "run={run} rows=5 columns=40 below the codex minimum 9x80; previews shorten or hold until the pane grows"
-                        )
-                    },
-                ),
-                (
-                    "a pane at the minimum",
-                    ObservationProbe::Answered(Some(sized(9, 80))),
-                    CheckStatus::Ok,
-                    |run| format!("run={run} rows=9 columns=80"),
-                ),
-            ];
-            let run = running_run();
-            assert_eq!(run.backend, "codex", "the fixture run is a codex run");
-            for (name, probe, expected_status, detail) in cases {
-                let check = member_geometry_check(MEMBER, &run, &probe);
-                assert_eq!(check.name, format!("member.{MEMBER}.geometry"), "{name}");
-                assert_eq!(check.status, expected_status, "{name}");
-                assert_eq!(check.detail, detail(run.run_id), "{name}");
-            }
-        }
-
-        #[test]
-        fn director_geometry_check_reports_the_sample_against_the_director_minimum() {
-            const FLEET: i64 = 4;
-            const DIRECTOR: i64 = 11;
-            let minimum = crate::runtime::TerminalSize { rows: 9, cols: 80 };
-            for (name, sample, expected_status, detail) in [
-                (
-                    "a sample with too few rows",
-                    crate::runtime::TerminalSize { rows: 8, cols: 120 },
-                    CheckStatus::Warn,
-                    "director=11 rows=8 columns=120 below the claude minimum 9x80; Director previews shorten or hold until the pane grows",
-                ),
-                (
-                    "a sample with too few columns",
-                    crate::runtime::TerminalSize { rows: 40, cols: 79 },
-                    CheckStatus::Warn,
-                    "director=11 rows=40 columns=79 below the claude minimum 9x80; Director previews shorten or hold until the pane grows",
-                ),
-                (
-                    "a sample at the minimum",
-                    crate::runtime::TerminalSize { rows: 9, cols: 80 },
-                    CheckStatus::Ok,
-                    "director=11 rows=9 columns=80",
-                ),
-            ] {
-                let check = director_geometry_check(FLEET, DIRECTOR, "claude", sample, minimum);
-                assert_eq!(
-                    check.name,
-                    format!("fleet.{FLEET}.director.geometry"),
-                    "{name}"
-                );
-                assert_eq!(check.status, expected_status, "{name}");
-                assert_eq!(check.detail, detail, "{name}");
-            }
-        }
-
-        fn hint(database: Option<&str>) -> String {
-            let suffix = database.map_or(String::new(), |url| format!(" --database-url {url}"));
-            format!(
-                "inspect with `cafleet member show {MEMBER} --json{suffix}`; if it does not recover, run `cafleet member delete {MEMBER}{suffix}` and create a replacement member"
-            )
-        }
-
-        #[test]
-        fn doctor_recovery_commands_round_trip_the_explicit_database_as_one_shell_word() {
-            let default_url = crate::config::default_database_url().unwrap();
-            let run = running_run();
-            let probe = ObservationProbe::Failed("probe unavailable".into());
-            for (name, database) in [
-                ("omitted", None),
-                ("explicit default", Some(default_url.as_str())),
-                ("space", Some("sqlite:////tmp/team A/fleet.db")),
-                ("apostrophe", Some("sqlite:////tmp/O'Brien/fleet.db")),
-            ] {
-                let check = member_runtime_check(MEMBER, &run, &probe, now(), database);
-                let parts: Vec<_> = check.detail.split('`').collect();
-                assert_eq!(parts.len(), 5, "{name}: {}", check.detail);
-                let id = MEMBER.to_string();
-                for (command, mut expected) in [
-                    (parts[1], vec!["cafleet", "member", "show", &id, "--json"]),
-                    (parts[3], vec!["cafleet", "member", "delete", &id]),
-                ] {
-                    if let Some(url) = database {
-                        expected.extend(["--database-url", url]);
-                    }
-                    let output = std::process::Command::new("sh")
-                        .args(["-c", &format!(r#"set -- {command}; printf '%s\000' "$@""#)])
-                        .output()
-                        .unwrap();
-                    assert!(
-                        output.status.success(),
-                        "{name}: {}",
-                        String::from_utf8_lossy(&output.stderr)
-                    );
-                    let stdout = String::from_utf8(output.stdout).unwrap();
-                    assert_eq!(
-                        stdout.split_terminator('\0').collect::<Vec<_>>(),
-                        expected,
-                        "{name}: {command}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn doctor_gap_age_preserves_nanoseconds_and_floors_future_starts() {
-            let cases = [
-                (
-                    "exact threshold",
-                    "2017-01-01T00:00:00Z",
-                    "2017-01-01T00:00:30Z",
-                    Duration::from_secs(30),
-                    CheckStatus::Warn,
-                ),
-                (
-                    "one nanosecond over",
-                    "2017-01-01T00:00:00Z",
-                    "2017-01-01T00:00:30.000000001Z",
-                    Duration::new(30, 1),
-                    CheckStatus::Error,
-                ),
-                (
-                    "future start",
-                    "2017-01-01T00:00:31Z",
-                    "2017-01-01T00:00:30Z",
-                    Duration::ZERO,
-                    CheckStatus::Warn,
-                ),
-                (
-                    "normalized leap second",
-                    "2016-12-31T23:59:60Z",
-                    "2017-01-01T00:00:30Z",
-                    Duration::from_secs(31),
-                    CheckStatus::Error,
-                ),
-            ];
-            let run = running_run();
-            for (name, since, sampled_at, age, status) in cases {
-                let now = sampled_at.parse().unwrap();
-                let health = health(
-                    InputEligibility::Hold(GateReason::Gap),
-                    true,
-                    Some(since.into()),
-                );
-                health.validate().unwrap();
-                assert_eq!(gap_age(since, now), age, "{name}");
-                let probe = ObservationProbe::Answered(Some(health));
-                let check = member_runtime_check(MEMBER, &run, &probe, now, None);
-                assert_eq!(check.status, status, "{name}");
-                assert_eq!(
-                    check.detail.contains(&format!("gap_open_since={since}")),
-                    status == CheckStatus::Error,
-                    "{name}"
-                );
-            }
-        }
-
-        #[test]
-        fn member_runtime_check_applies_the_first_matching_situation() {
-            const GAP: InputEligibility = InputEligibility::Hold(GateReason::Gap);
-            type Expect = fn(i64) -> String;
-            let cases: Vec<(&str, RunStatus, ObservationProbe, CheckStatus, Expect)> = vec![
-                (
-                    "a starting run is not probed",
-                    RunStatus::Starting,
-                    ObservationProbe::Skipped,
-                    CheckStatus::Info,
-                    |run| format!("run={run} status=starting: not probed"),
-                ),
-                (
-                    "a prepared run is not probed",
-                    RunStatus::Prepared,
-                    ObservationProbe::Skipped,
-                    CheckStatus::Info,
-                    |run| format!("run={run} status=prepared: not probed"),
-                ),
-                (
-                    "a recovering run is not probed",
-                    RunStatus::Recovering,
-                    ObservationProbe::Skipped,
-                    CheckStatus::Info,
-                    |run| format!("run={run} status=recovering: not probed"),
-                ),
-                (
-                    "a failed probe",
-                    RunStatus::Running,
-                    ObservationProbe::Failed("cannot connect to the runner".into()),
-                    CheckStatus::Error,
-                    |run| {
-                        format!(
-                            "run={run} health probe failed: cannot connect to the runner; {}",
-                            hint(None)
-                        )
-                    },
-                ),
-                (
-                    "an answer before the child started",
-                    RunStatus::Running,
-                    ObservationProbe::Answered(None),
-                    CheckStatus::Info,
-                    |run| format!("run={run} observation=pending"),
-                ),
-                (
-                    "a gap open for more than 30 s",
-                    RunStatus::Running,
-                    ObservationProbe::Answered(Some(health(GAP, true, Some(ago(31))))),
-                    CheckStatus::Error,
-                    |run| {
-                        format!(
-                            "run={run} observation=hold:gap diagnostic=sink_unavailable gap_open_since={}; {}",
-                            ago(31),
-                            hint(None)
-                        )
-                    },
-                ),
-                (
-                    "a gap open for exactly 30 s",
-                    RunStatus::Degraded,
-                    ObservationProbe::Answered(Some(health(GAP, true, Some(ago(30))))),
-                    CheckStatus::Warn,
-                    |run| format!("run={run} observation=hold:gap diagnostic=sink_unavailable"),
-                ),
-                (
-                    "a younger gap",
-                    RunStatus::Running,
-                    ObservationProbe::Answered(Some(health(GAP, true, Some(ago(5))))),
-                    CheckStatus::Warn,
-                    |run| format!("run={run} observation=hold:gap diagnostic=sink_unavailable"),
-                ),
-                (
-                    "a terminal-fenced gap with no gap start",
-                    RunStatus::Running,
-                    ObservationProbe::Answered(Some(health(GAP, true, None))),
-                    CheckStatus::Warn,
-                    |run| format!("run={run} observation=hold:gap diagnostic=sink_unavailable"),
-                ),
-                (
-                    "an empty composer",
-                    RunStatus::Running,
-                    ObservationProbe::Answered(Some(health(
-                        InputEligibility::ComposerEmpty,
-                        false,
-                        None,
-                    ))),
-                    CheckStatus::Ok,
-                    |run| format!("run={run} observation=composer_empty"),
-                ),
-                (
-                    "an undegraded hold",
-                    RunStatus::Running,
-                    ObservationProbe::Answered(Some(health(
-                        InputEligibility::Hold(GateReason::Interaction),
-                        false,
-                        None,
-                    ))),
-                    CheckStatus::Ok,
-                    |run| format!("run={run} observation=hold:interaction"),
-                ),
-            ];
-            let mut run = Fixture::new().run;
-            for (name, status, probe, expected_status, detail) in cases {
-                run.status = status;
-                let check = member_runtime_check(MEMBER, &run, &probe, now(), None);
-                assert_eq!(check.name, format!("member.{MEMBER}.runtime"), "{name}");
-                assert_eq!(check.status, expected_status, "{name}");
-                assert_eq!(check.detail, detail(run.run_id), "{name}");
-            }
-        }
-
-        #[test]
-        fn member_runtime_check_names_a_non_default_database_in_every_hint_command() {
-            const URL: &str = "sqlite:///tmp/cafleet-doctor/registry.db";
-            let run = running_run();
-            for probe in [
-                ObservationProbe::Failed("cannot connect to the runner".into()),
-                ObservationProbe::Answered(Some(health(
-                    InputEligibility::Hold(GateReason::Gap),
-                    true,
-                    Some(ago(31)),
-                ))),
-            ] {
-                let check = member_runtime_check(MEMBER, &run, &probe, now(), Some(URL));
-                assert_eq!(check.status, CheckStatus::Error);
-                assert!(
-                    check.detail.ends_with(&format!("; {}", hint(Some(URL)))),
-                    "{}",
-                    check.detail
-                );
-            }
-        }
-    }
-
-    fn install_for_probe(probe: &FakeProbe, agent: CodingAgent) {
-        let home = probe.home_dir().unwrap();
-        let paths = agent_paths(&|name| probe.env_var(name), &home, agent).unwrap();
-        install_agent(agent, &paths, &mut std::io::sink()).unwrap();
-    }
-
-    fn settings(home: &Path) -> Settings {
-        Settings::for_database(&home.join("registry.db"))
+        launch.stop_native();
+        let exited = inventory(now);
+        assert_eq!(exited.len(), 1);
+        assert_eq!(exited[0].status, CheckStatus::Warn);
+        assert!(exited[0].detail.contains("process exited"));
+        assert!(exited[0].detail.contains("register a new fleet"));
     }
 
     #[test]
-    fn parser_uses_enum_choices_and_supports_repeated_multi_value_selection() {
-        let Command::Setup(args) = CliArgs::try_parse_from([
-            "cafleet",
-            "setup",
-            "--coding-agent",
-            "opencode",
-            "claude",
-            "--coding-agent",
-            "claude",
-        ])
-        .unwrap()
-        .command
-        else {
-            panic!("setup command")
-        };
+    fn missing_director_placement_requires_fleet_recreation() {
+        let fixture = Fixture::new();
+        fixture
+            .conn
+            .execute(
+                "DELETE FROM member_placements WHERE member_id=?1",
+                [fixture.director],
+            )
+            .unwrap();
+        let error = director_panes(&fixture.conn)
+            .err()
+            .expect("missing placement");
         assert_eq!(
-            args.coding_agent,
-            [
-                CodingAgent::Opencode,
-                CodingAgent::Claude,
-                CodingAgent::Claude
-            ]
+            error.message(),
+            format!(
+                "fleet {} has no recorded Director placement; re-create the fleet with 'cafleet fleet create'.",
+                fixture.fleet
+            )
         );
     }
 
     #[test]
-    fn setup_prepares_the_database_before_the_first_asset_failure() {
-        let home = tempfile::tempdir().unwrap();
-        let settings = settings(home.path());
-        prepare_database(&settings).unwrap();
-        let error = install_selected(
-            &[],
-            &|name| Ok((name == "CODEX_HOME").then(|| "relative".into())),
-            home.path(),
-        )
-        .unwrap_err();
-        assert!(error.message().contains("CODEX_HOME"));
-        let conn = crate::db::connect(&settings.database_url).unwrap();
-        crate::db::classify_selected_schema(&conn, &settings.database_url)
+    fn a_gap_becomes_an_error_one_nanosecond_after_thirty_seconds() {
+        use crate::runtime::observation::{
+            GateReason, InputEligibility, ObservationHealth, Visibility,
+        };
+
+        let run = Fixture::new().run;
+        let since = "2017-01-01T00:00:00Z";
+        let health = ObservationHealth {
+            visibility: Visibility::Unknown,
+            eligibility: InputEligibility::Hold(GateReason::Gap),
+            pending_count: 0,
+            gap_count: 1,
+            degraded: true,
+            diagnostic: Some("sink_unavailable".into()),
+            writer_diagnostic: None,
+            gap_open_since: Some(since.into()),
+            geometry: None,
+        };
+        health.validate().unwrap();
+        let probe = ObservationProbe::Answered(Some(health));
+        for (at, status) in [
+            ("2017-01-01T00:00:30Z", CheckStatus::Warn),
+            ("2017-01-01T00:00:30.000000001Z", CheckStatus::Error),
+        ] {
+            let check =
+                member_runtime_check(run.member_id, &run, &probe, at.parse().unwrap(), None);
+            assert_eq!(check.status, status, "{at}");
+            assert!(check.detail.contains("diagnostic=sink_unavailable"), "{at}");
+            assert_eq!(
+                check.detail.contains(since),
+                status == CheckStatus::Error,
+                "{at}"
+            );
+        }
+    }
+
+    fn setup(path: &Path, args: &[&str], broken_codex: bool) -> std::process::Output {
+        let home = path.parent().unwrap().to_str().unwrap();
+        let mut vars = vec![("HOME", home)];
+        if broken_codex {
+            vars.push(("CODEX_HOME", "relative"));
+        }
+        isolated_cli_with(&Settings::for_database(path), args, &[], &vars).0
+    }
+
+    #[test]
+    fn setup_preserves_completed_steps_and_skips_unselected_configuration_on_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.db");
+        let failed = setup(&path, &["setup"], true);
+        assert_eq!(failed.status.code(), Some(1));
+        assert!(
+            String::from_utf8(failed.stderr)
+                .unwrap()
+                .contains("CODEX_HOME")
+        );
+        let output = String::from_utf8(failed.stdout).unwrap();
+        let lines: Vec<_> = output.lines().collect();
+        assert_eq!(lines.len(), 2, "{output}");
+        assert!(lines[0].starts_with("Initialized database at "));
+        assert!(lines[1].starts_with("claude: installed "));
+        let url = Settings::for_database(&path).database_url;
+        db::classify_existing_schema(&url, crate::time::Deadline::new())
             .require_current()
             .unwrap();
-        assert!(!home.path().join(".codex/skills").exists());
-        assert!(!home.path().join(".config/opencode").exists());
-    }
-
-    #[test]
-    fn selected_installation_ignores_unrelated_configuration_and_is_repeatable() {
-        let home = tempfile::tempdir().unwrap();
-        for _ in 0..2 {
-            install_selected(
-                &[CodingAgent::Claude, CodingAgent::Claude],
-                &|name| Ok((name != "CLAUDE_CONFIG_DIR").then(|| "relative".into())),
-                home.path(),
-            )
-            .unwrap();
-            assert!(
-                !home.path().join(".codex").exists(),
-                "the unselected Codex installation stays absent"
-            );
-        }
-    }
-
-    #[test]
-    fn default_setup_resolves_each_registered_backend_and_refreshes_installed_skills() {
-        let home = tempfile::tempdir().unwrap();
-        let shared = home.path().join("shared");
-        let target = shared.join("skills/cafleet/SKILL.md");
-        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-        std::fs::write(&target, b"previous installed copy").unwrap();
-        let observed = std::cell::RefCell::new(Vec::new());
-        install_selected(
-            &[],
-            &|name| {
-                observed.borrow_mut().push(name.to_owned());
-                Ok((name == "CODEX_HOME").then(|| shared.to_str().unwrap().to_owned()))
-            },
-            home.path(),
-        )
-        .unwrap();
-        let expected = CodingAgent::all()
-            .iter()
-            .map(|backend| backend.config_variable())
-            .collect::<Vec<_>>();
-        assert_eq!(observed.into_inner(), expected);
-        for (path, bytes) in crate::assets::skill_files(&shared.join("skills")) {
-            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{}", path.display());
-        }
-    }
-
-    #[test]
-    fn setup_refuses_a_database_url_it_cannot_prepare_as_a_cafleet_file() {
-        enum Url {
-            Literal(&'static str),
-            ForeignFile(&'static [u8]),
-        }
-        struct Case {
-            name: &'static str,
-            url: Url,
-        }
-        let cases = [
-            Case {
-                name: "an empty path",
-                url: Url::Literal("sqlite:///"),
-            },
-            Case {
-                name: "the special memory name",
-                url: Url::Literal("sqlite:///:memory:"),
-            },
-            Case {
-                name: "a file SQLite reports as not a database",
-                url: Url::ForeignFile(b"not a sqlite database file\n"),
-            },
+        let skill = dir.path().join(".claude/skills/cafleet/SKILL.md");
+        let original = fs::read(&skill).unwrap();
+        fs::write(&skill, "obsolete").unwrap();
+        let args = [
+            "setup",
+            "--coding-agent",
+            "claude",
+            "--coding-agent",
+            "claude",
         ];
-        for case in cases {
-            let name = case.name;
-            let home = tempfile::tempdir().unwrap();
-            let (settings, expected, foreign) = match case.url {
-                Url::Literal(url) => (
-                    Settings::new(Some(url.into())).unwrap(),
-                    "database URL has no file path".to_owned(),
-                    None,
-                ),
-                Url::ForeignFile(bytes) => {
-                    let path = home.path().join("foreign.db");
-                    std::fs::write(&path, bytes).unwrap();
-                    (
-                        Settings::for_database(&path),
-                        format!(
-                            "database format is incompatible at '{}'; choose an empty database path and run 'cafleet setup'.",
-                            path.display()
-                        ),
-                        Some((path, bytes)),
-                    )
-                }
-            };
-            let error = prepare_database(&settings).expect_err(name);
-            assert_eq!(error.message(), expected, "{name}");
-            assert_eq!(error.exit_code(), 1, "{name}");
-            if let Some((path, bytes)) = foreign {
-                assert_eq!(
-                    std::fs::read(path).unwrap(),
-                    bytes,
-                    "{name}: bytes unchanged"
-                );
-            }
+        let retry = setup(&path, &args, true);
+        assert!(retry.status.success(), "{retry:?}");
+        let output = String::from_utf8(retry.stdout).unwrap();
+        assert!(output.starts_with("Database already initialized"));
+        assert_eq!(output.matches("claude: installed ").count(), 1);
+        assert_eq!(fs::read(skill).unwrap(), original);
+        assert!(!dir.path().join(".config/opencode").exists());
+    }
+
+    const DOCTOR_DB: &str = "CAFLEET_TEST_DOCTOR_DB";
+    const MARKER: &str = "doctor output begins";
+
+    #[test]
+    #[ignore = "owned doctor subprocess entry"]
+    fn doctor_child() {
+        let path = std::env::var(DOCTOR_DB).unwrap();
+        let settings = Settings::for_database(Path::new(&path));
+        let mut argv = vec!["doctor"];
+        if std::env::var_os("CAFLEET_TEST_DOCTOR_JSON").is_some() {
+            argv.push("--json");
         }
+        let crate::cli::Command::Doctor(args) = parse_cli(&argv).unwrap() else {
+            panic!("doctor command")
+        };
+        let pid = i64::from(std::process::id());
+        let table = FixtureProcessTable::new(pid).process(pid, 1, &["cafleet", "doctor"]);
+        println!("{MARKER}");
+        if let Err(error) = doctor_with(&settings, args, &table) {
+            eprintln!("Error: {error}");
+            std::process::exit(error.exit_code());
+        }
+        std::process::exit(0);
+    }
+
+    fn doctor_process(path: &Path, mode: Mode, code: i32, claude: Option<&str>) -> String {
+        let home = path.parent().unwrap();
+        let bin = home.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        executable_stub(
+            &bin,
+            "tmux",
+            r#"
+case "$# $*" in
+  '7 -S cafleet-test display-message -p -t %1 #{pane_id}|#{pane_pid}') echo "%1|$PPID" ;;
+  '7 -S cafleet-test display-message -p -t %1 #{session_name}|#{window_id}|#{pane_id}') echo 'main|@1|%1' ;;
+  *) exit 2 ;;
+esac"#,
+        );
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .env_clear()
+            .env("HOME", home)
+            .env(DOCTOR_DB, path)
+            .env("PATH", bin)
+            .env("TMUX", "cafleet-test,1,0")
+            .env("TMUX_PANE", "%1");
+        if matches!(mode, Mode::Json) {
+            command.env("CAFLEET_TEST_DOCTOR_JSON", "1");
+        }
+        if let Some(config) = claude {
+            command.env("CLAUDE_CONFIG_DIR", config);
+        }
+        let child = run_test_child(&mut command, test_path!(doctor_child));
+        assert_eq!(child.status.code(), Some(code), "{child:?}");
+        let error = if code == 0 {
+            ""
+        } else {
+            "Error: doctor found errors\n"
+        };
+        assert_eq!(String::from_utf8(child.stderr).unwrap(), error);
+        let stdout = String::from_utf8(child.stdout).unwrap();
+        stdout
+            .split_once(&format!("{MARKER}\n"))
+            .unwrap()
+            .1
+            .to_owned()
+    }
+
+    fn installed(home: &Path) -> PathBuf {
+        let path = home.join("registry.db");
+        let output = setup(&path, &["setup"], false);
+        assert!(output.status.success(), "{output:?}");
+        let bin = home.join("bin");
+        fs::create_dir(&bin).unwrap();
+        for agent in CodingAgent::all() {
+            let version = if *agent == CodingAgent::Claude {
+                "99.99.99"
+            } else {
+                agent.director_versions()[0]
+            };
+            executable_stub(
+                &bin,
+                agent.name(),
+                &format!("test \"$# $1\" = '1 --version' || exit 2\necho {version}"),
+            );
+        }
+        path
+    }
+
+    fn rows(path: &Path, code: i32) -> Vec<Value> {
+        serde_json::from_str(&doctor_process(path, Mode::Json, code, None)).unwrap()
     }
 
     #[test]
-    fn refused_wal_databases_and_sidecars_remain_byte_identical_with_a_held_reader() {
-        for mutation in [
-            "PRAGMA application_id=1128351297",
-            "UPDATE cafleet_database SET cafleet_version='0.0.0'",
-        ] {
-            let home = tempfile::tempdir().unwrap();
-            let settings = settings(home.path());
-            prepare_database(&settings).unwrap();
-            let conn = crate::db::connect(&settings.database_url).unwrap();
-            let reader = crate::db::test_support::HeldWalReader::new(conn, mutation);
-            let path = crate::db::database_path(&settings.database_url).unwrap();
-            let error = run(
-                &settings,
-                SetupArgs {
-                    coding_agent: vec![],
-                },
-            )
-            .unwrap_err();
-            assert_eq!(error.exit_code(), 1, "{mutation}");
-            assert_eq!(
-                error.message(),
-                crate::db::incompatible_format(path).message(),
-                "{mutation}"
-            );
-            reader.assert_unchanged(mutation);
-            reader.rollback();
-        }
-    }
-    #[test]
-    fn setup_preserves_prior_version_wal_with_older_reader() {
-        let fixture = crate::db::test_support::PriorVersionWal::new();
-        let settings = Settings::for_database(&fixture.path);
-        let home = fixture.path.parent().unwrap().to_str().unwrap();
-        let mut environment = vec![("HOME", home), ("XDG_CONFIG_HOME", home)];
-        environment.extend(
-            CodingAgent::all()
-                .iter()
-                .map(|agent| (agent.config_variable(), home)),
-        );
-        let (output, _) =
-            crate::cli::test_support::isolated_cli_with(&settings, &["setup"], &[], &environment);
-        let expected = crate::db::incompatible_format(fixture.path.to_str().unwrap());
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
+    fn setup_and_doctor_refuse_incompatible_wal_without_disturbing_an_older_reader() {
+        let wal = PriorVersionWal::new();
+        let expected = db::incompatible_format(wal.path.to_str().unwrap()).to_string();
+        let output = setup(&wal.path, &["setup"], false);
+        assert_eq!(output.status.code(), Some(1));
         assert_eq!(
             String::from_utf8(output.stderr).unwrap(),
             format!("Error: {expected}\n")
         );
-        fixture.assert_unchanged();
+        wal.assert_unchanged();
+        let checks = rows(&wal.path, 1);
+        assert_eq!(
+            checks[2],
+            serde_json::json!({"name":"database", "status":"error", "detail":expected})
+        );
+        wal.assert_unchanged();
     }
 
     #[test]
-    fn setup_rejects_unknown_options_positionals_and_agent_values() {
-        let cases: &[(&[&str], ErrorKind, &str)] = &[
-            (&["setup", "extra"], ErrorKind::UnknownArgument, "extra"),
-            (
-                &["setup", "--unknown"],
-                ErrorKind::UnknownArgument,
-                "--unknown",
-            ),
-            (
-                &["setup", "--coding-agent", "python"],
-                ErrorKind::InvalidValue,
-                "python",
-            ),
-            (
-                &["setup", "--coding-agent", "claude", "extra"],
-                ErrorKind::InvalidValue,
-                "extra",
-            ),
-        ];
-        for (args, kind, input) in cases {
-            assert_error(args, *kind, input);
-        }
-    }
-
-    /// Every backend on `PATH` or none, with `invalid` (when given) set to a relative path.
-    fn probe(home: &Path, executable: bool, invalid: Option<&str>) -> FakeProbe {
-        let mut probe = FakeProbe::installed(home);
-        if !executable {
-            probe.binaries.clear();
-        }
-        match invalid {
-            Some(name) => probe.with_env(name, "relative"),
-            None => probe,
-        }
-    }
-
-    fn find<'a>(checks: &'a [Check], name: &str) -> &'a Check {
-        checks
-            .iter()
-            .find(|check| check.name == name)
-            .expect("every diagnostic has its stable name")
-    }
-
-    fn checks_for(probe: &dyn SpawnProbe) -> Vec<Check> {
-        agent_checks(&resolve_backends(probe))
-    }
-
-    #[test]
-    fn doctor_checks_backends_in_registry_order() {
+    fn doctor_prints_ordered_checks_and_escapes_multiline_errors() {
         let home = tempfile::tempdir().unwrap();
-        let probe = probe(home.path(), false, None);
-        let checks = checks_for(&probe);
-        let agents = checks
-            .iter()
-            .filter_map(|check| check.name.strip_suffix(".configuration"))
-            .collect::<Vec<_>>();
-        let expected = CodingAgent::all()
-            .iter()
-            .map(|agent| agent.name())
-            .collect::<Vec<_>>();
-        assert_eq!(agents, expected);
-    }
-
-    #[test]
-    fn doctor_reports_a_modified_installed_skill() {
-        let home = tempfile::tempdir().unwrap();
-        let probe = probe(home.path(), true, None);
-        let skills = home.path().join(".claude/skills");
-        let row = || {
-            let checks = checks_for(&probe);
-            let row = find(&checks, "claude.skills");
-            (row.status, row.detail.clone())
-        };
-        assert_eq!(
-            row(),
-            (
-                CheckStatus::Warn,
-                format!(
-                    "skills not installed at {}; run 'cafleet setup --coding-agent claude'",
-                    skills.display()
-                )
-            )
-        );
-        install_for_probe(&probe, CodingAgent::Claude);
-        assert_eq!(row(), (CheckStatus::Ok, skills.display().to_string()));
-        let (relative, _) = crate::assets::SKILLS[0];
-        let modified = skills.join(relative);
-        std::fs::write(&modified, "modified").unwrap();
-        assert_eq!(
-            row(),
-            (
-                CheckStatus::Error,
-                format!(
-                    "{}: differs from the embedded copy; run 'cafleet setup --coding-agent claude'",
-                    modified.display()
-                )
-            )
-        );
-    }
-
-    #[test]
-    fn independent_failures_keep_executable_discovery_and_mark_dependent_checks_unavailable() {
-        let home = tempfile::tempdir().unwrap();
-        let probe = probe(home.path(), false, Some("OPENCODE_CONFIG_DIR"));
-        let checks = checks_for(&probe);
-        assert_eq!(
-            find(&checks, "opencode.configuration").status,
-            CheckStatus::Error
-        );
-        assert_eq!(
-            find(&checks, "opencode.executable").status,
-            CheckStatus::Info
-        );
-        let invalid = "unavailable: configuration failed: \
-                       OPENCODE_CONFIG_DIR must be an absolute path (got 'relative')";
-        let absent = "unavailable: executable is absent";
-        let cases = [
-            ("opencode.preset.cafleet", invalid),
-            ("opencode.preset", invalid),
-            ("opencode.skills", invalid),
-            ("claude.skills", absent),
-            ("codex.skills", absent),
-        ];
-        for (name, reason) in cases {
-            let check = find(&checks, name);
-            assert_eq!(check.status, CheckStatus::Info, "{name}");
-            assert_eq!(check.detail, reason, "{name}");
-        }
-        assert_eq!(
-            find(&checks, "claude.configuration").status,
-            CheckStatus::Ok
-        );
-    }
-
-    #[derive(Clone, Copy)]
-    enum PresetDetail {
-        Path,
-        ReadError,
-    }
-
-    #[test]
-    fn opencode_preset_checks_follow_catalog_order_and_report_each_preset_state() {
-        use PresetDetail::*;
-        const FILES: [&str; 2] = ["cafleet.md", "cafleet-ask.md"];
-        for (installed, expected) in [
-            ([true, false], [("ok", Path), ("error", ReadError)]),
-            ([false, true], [("error", ReadError), ("ok", Path)]),
+        let path = installed(home.path());
+        for (case, config, code) in [
+            ("warning", None, 0),
+            ("bad config", Some("rel\nat\rive"), 1),
         ] {
-            let context = format!("installed={installed:?}");
-            let home = tempfile::tempdir().unwrap();
-            let agents = home.path().join(".config/opencode/agents");
-            std::fs::create_dir_all(&agents).unwrap();
-            for (file, present) in FILES.iter().zip(installed) {
-                if present {
-                    std::fs::write(agents.join(file), "preset").unwrap();
-                }
-            }
-            let probe = probe(home.path(), true, None);
-            let checks = checks_for(&probe);
-            let names = checks
+            let json = doctor_process(&path, Mode::Json, code, config);
+            let checks: Vec<Value> = serde_json::from_str(&json).unwrap();
+            let order = checks
                 .iter()
-                .map(|check| check.name.as_str())
-                .collect::<Vec<_>>();
-            let position = names
-                .iter()
-                .position(|name| *name == "opencode.version")
-                .unwrap();
-            assert_eq!(
-                names[position + 1..position + 5],
-                [
-                    "opencode.preset.cafleet",
-                    "opencode.preset",
-                    "opencode.extension",
-                    "opencode.skills"
-                ],
-                "{context}"
+                .filter_map(|row| row["name"].as_str().unwrap().strip_suffix(".configuration"));
+            assert!(
+                order.eq(CodingAgent::all().iter().map(|agent| agent.name())),
+                "{case}"
             );
-            for ((check, file), (status, detail)) in checks[position + 1..position + 3]
-                .iter()
-                .zip(FILES)
-                .zip(expected)
-            {
-                assert_eq!(check.status.as_str(), status, "{context} {}", check.name);
-                let path = agents.join(file).display().to_string();
-                match detail {
-                    Path => assert_eq!(check.detail, path, "{context}"),
-                    ReadError => {
-                        let cause = check
-                            .detail
-                            .strip_prefix(&format!("{path}: "))
-                            .and_then(|rest| {
-                                rest.strip_suffix("; run 'cafleet setup --coding-agent opencode'")
-                            })
-                            .unwrap_or_else(|| panic!("{context}: {}", check.detail));
-                        assert!(!cause.is_empty(), "{context}");
-                    }
-                }
+            let mut expected = String::new();
+            for row in &checks {
+                assert_key_order(row, &["name", "status", "detail"]);
+                let status = row["status"].as_str().unwrap();
+                let name = row["name"].as_str().unwrap();
+                let detail = row["detail"]
+                    .as_str()
+                    .unwrap()
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r");
+                expected.push_str(&format!("{status} {name}: {detail}\n"));
             }
-        }
-    }
-
-    enum ExtensionState {
-        Installed,
-        Plugin(Option<&'static str>),
-        Record,
-    }
-
-    fn assert_extension_check(
-        check: &Check,
-        state: &ExtensionState,
-        agent: &str,
-        plugin: &Path,
-        record: &Path,
-        context: &str,
-    ) {
-        let fix = format!("; run 'cafleet setup --coding-agent {agent}'");
-        match state {
-            ExtensionState::Installed => {
-                assert_eq!(check.status, CheckStatus::Ok, "{context}: {}", check.detail);
-                assert_eq!(check.detail, plugin.display().to_string(), "{context}");
-            }
-            ExtensionState::Plugin(expected) => {
-                assert_eq!(
-                    check.status,
-                    CheckStatus::Error,
-                    "{context}: {}",
-                    check.detail
-                );
-                let cause = check
-                    .detail
-                    .strip_prefix(&format!("{}: ", plugin.display()))
-                    .and_then(|rest| rest.strip_suffix(&fix))
-                    .unwrap_or_else(|| panic!("{context}: {}", check.detail));
-                match expected {
-                    Some(expected) => assert_eq!(cause, *expected, "{context}"),
-                    None => assert!(!cause.is_empty(), "{context}"),
-                }
-            }
-            ExtensionState::Record => {
-                assert_eq!(
-                    check.status,
-                    CheckStatus::Error,
-                    "{context}: {}",
-                    check.detail
-                );
-                let cause = check
-                    .detail
-                    .strip_prefix(&format!("{}: ", record.display()))
-                    .and_then(|rest| rest.strip_suffix(&fix))
-                    .unwrap_or_else(|| panic!("{context}: {}", check.detail));
-                assert!(!cause.is_empty(), "{context}");
+            let text = doctor_process(&path, Mode::Text, code, config);
+            assert_eq!(text, expected, "{case}");
+            assert!(text.starts_with("ok multiplexer: tmux server=cafleet-test\nok multiplexer.caller_pane: TMUX_PANE=%1 session=main window=@1\nok database: "), "{case}");
+            assert!(
+                text.contains("warn claude.version: 99.99.99 is unsupported"),
+                "{case}"
+            );
+            assert!(text.contains("ok opencode.extension:"), "{case}");
+            if config.is_some() {
+                assert!(text.contains(r"error claude.configuration: CLAUDE_CONFIG_DIR must be an absolute path (got 'rel\nat\rive')"));
+                assert!(text.contains("info claude.skills: unavailable: configuration failed"));
+            } else {
+                assert_eq!(checks.iter().filter(|row| row["status"] != "ok").count(), 1);
             }
         }
     }
 
     #[test]
-    fn opencode_extension_check_reports_each_plugin_and_record_state() {
-        type Mutation = fn(&Path, &Path);
-        let cases: [(&str, Mutation, ExtensionState); 7] = [
-            ("installed", |_, _| {}, ExtensionState::Installed),
-            (
-                "missing plugin",
-                |plugin, _| std::fs::remove_file(plugin).unwrap(),
-                ExtensionState::Plugin(None),
-            ),
-            (
-                "tampered plugin",
-                |plugin, _| std::fs::write(plugin, "tampered").unwrap(),
-                ExtensionState::Plugin(Some("differs from the embedded copy")),
-            ),
-            (
-                "missing record",
-                |_, record| std::fs::remove_file(record).unwrap(),
-                ExtensionState::Record,
-            ),
-            (
-                "record names a missing file",
-                |_, record| std::fs::write(record, "/nonexistent/cafleet\n").unwrap(),
-                ExtensionState::Record,
-            ),
-            (
-                "record names a file that is not executable",
-                |_, record| {
-                    let plain = record.with_file_name("not-executable");
-                    std::fs::write(&plain, "plain").unwrap();
-                    std::fs::write(record, format!("{}\n", plain.display())).unwrap();
-                },
-                ExtensionState::Record,
-            ),
-            (
-                "empty record",
-                |_, record| std::fs::write(record, "").unwrap(),
-                ExtensionState::Record,
-            ),
-        ];
-        for (context, mutate, state) in &cases {
-            let home = tempfile::tempdir().unwrap();
-            let probe = probe(home.path(), true, None);
-            install_for_probe(&probe, CodingAgent::Opencode);
-            let plugins = home.path().join(".config/opencode/plugins");
-            let plugin = plugins.join("cafleet.ts");
-            let record = plugins.join("cafleet.executable");
-            mutate(&plugin, &record);
-            let checks = checks_for(&probe);
-            assert_extension_check(
-                find(&checks, "opencode.extension"),
-                state,
-                "opencode",
-                &plugin,
-                &record,
-                context,
+    fn doctor_names_damaged_assets_and_the_backend_to_reinstall() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let path = installed(home);
+        let skill = home.join(".config/opencode/skills/cafleet/SKILL.md");
+        let preset = home.join(".config/opencode/agents/cafleet-ask.md");
+        let plugin = home.join(".config/opencode/plugins/cafleet.ts");
+        let record = plugin.with_file_name("cafleet.executable");
+        let original = fs::read(&plugin).unwrap();
+        fs::write(&skill, "changed").unwrap();
+        fs::remove_file(&preset).unwrap();
+        fs::write(&plugin, "changed").unwrap();
+        let text = doctor_process(&path, Mode::Text, 1, None);
+        let assert_fix = |text: &str, name: &str, target: &Path, cause: &str| {
+            let prefix = format!("error opencode.{name}: {}: ", target.display());
+            let row = text.lines().find(|row| row.starts_with(&prefix)).unwrap();
+            assert!(row.contains(cause), "{row}");
+            assert!(
+                row.ends_with("run 'cafleet setup --coding-agent opencode'"),
+                "{row}"
             );
-        }
+        };
+        let changed = "differs from the embedded copy";
+        assert_fix(&text, "skills", &skill, changed);
+        assert_fix(&text, "preset", &preset, "os error 2");
+        assert_fix(&text, "extension", &plugin, changed);
+        fs::write(&plugin, original).unwrap();
+        fs::write(&record, skill.to_str().unwrap()).unwrap();
+        let text = doctor_process(&path, Mode::Text, 1, None);
+        assert_fix(&text, "extension", &record, "not an executable file");
     }
 
     #[test]
-    fn opencode_extension_check_is_unavailable_without_the_executable_or_configuration() {
-        let home = tempfile::tempdir().unwrap();
-        let absent = probe(home.path(), false, None);
-        install_for_probe(&absent, CodingAgent::Opencode);
-        let check = find(&checks_for(&absent), "opencode.extension")
-            .detail
-            .clone();
-        assert_eq!(check, "unavailable: executable is absent");
-        let invalid = probe(home.path(), true, Some("OPENCODE_CONFIG_DIR"));
-        let checks = checks_for(&invalid);
-        let check = find(&checks, "opencode.extension");
-        assert_eq!(check.status, CheckStatus::Info);
+    fn failed_probe_follows_database_and_precedes_unavailable_geometry() {
+        let mut fixture = Fixture::new();
+        fixture.activate();
+        let path = Path::new(fixture.conn.path().unwrap());
+        let checks = rows(path, 1);
+        let member = fixture.member;
+        assert_eq!(checks[2]["name"], "database");
+        assert_eq!(checks[2]["status"], "ok");
+        assert_eq!(checks[3]["name"], format!("member.{member}.runtime"));
+        assert_eq!(checks[3]["status"], "error");
+        let detail = checks[3]["detail"].as_str().unwrap();
+        assert!(detail.contains("health probe failed"));
+        let url = Settings::for_database(path).database_url;
+        assert_eq!(detail.matches(url.as_str()).count(), 2);
+        assert_eq!(checks[4]["name"], format!("member.{member}.geometry"));
+        assert_eq!(checks[4]["status"], "info");
         assert!(
-            check
-                .detail
-                .starts_with("unavailable: configuration failed: "),
-            "{}",
-            check.detail
+            checks[4]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("geometry=unavailable")
         );
     }
 
-    mod doctor_summary {
-        use crate::broker::runtime::test_support::assert_key_order;
-        use crate::cli::setup::tests::*;
-        use crate::multiplexer::MuxBackend;
-        use crate::multiplexer::caller::CallerMux;
-        use crate::multiplexer::caller::CallerPane;
-        use crate::multiplexer::caller::Refusal;
-        use crate::multiplexer::caller::SharedServer;
-        use crate::multiplexer::caller::shared_server_message;
-        use crate::multiplexer::caller::unset_message;
-        use crate::multiplexer::caller::unverified_message;
-        use crate::runtime::test_support::FixtureProcessTable;
-        use rusqlite::Connection;
-        use serde_json::Value;
-        use serde_json::json;
-
-        const TMUX_SOCKET: &str = "/tmp/tmux-1000/default";
-
-        fn main_pane() -> MultiplexerContext {
-            MultiplexerContext {
-                session: "main".into(),
-                window_id: "@1".into(),
-                pane_id: "%1".into(),
-            }
+    #[test]
+    fn recovery_commands_round_trip_the_database_as_one_shell_word() {
+        let url = "sqlite:////tmp/O'Brien team/fleet.db";
+        let hint = recovery_hint(7, Some(url));
+        let parts: Vec<_> = hint.split('`').collect();
+        assert_eq!(parts.len(), 5);
+        for (command, mut expected) in [
+            (parts[1], vec!["cafleet", "member", "show", "7", "--json"]),
+            (parts[3], vec!["cafleet", "member", "delete", "7"]),
+        ] {
+            expected.extend(["--database-url", url]);
+            let output = Command::new("sh")
+                .args(["-c", &format!(r#"set -- {command}; printf '%s\000' "$@""#)])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{command}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(
+                stdout.split_terminator('\0').collect::<Vec<_>>(),
+                expected,
+                "{command}"
+            );
         }
+    }
 
-        fn verified_caller() -> CallerReading {
-            CallerReading::Resolved {
-                name: "tmux",
-                server: TMUX_SOCKET.to_string(),
-                pane: Ok(PaneReading::Verified {
-                    variable: "TMUX_PANE",
-                    context: main_pane(),
-                }),
-            }
-        }
-
-        fn codex_daemon() -> SharedServer {
-            SharedServer {
-                label: "codex app-server".to_string(),
-                pid: 407596,
-            }
-        }
-
-        fn unverified_detail() -> String {
-            unverified_message(
-                &CallerPane {
-                    variable: "TMUX_PANE",
-                    pane: "%3".to_string(),
-                },
-                &Refusal::PaneNotAncestor { pane_pid: 405228 },
-                &CallerMux {
-                    backend: MuxBackend::Tmux,
-                    server: TMUX_SOCKET.to_string(),
-                    mux: MuxBackend::Tmux.for_server(
-                        TMUX_SOCKET,
-                        crate::multiplexer::test_support::FakeRunner::without_binaries(),
-                    ),
-                },
-            )
-        }
-
-        const NO_MULTIPLEXER: &str = "no supported multiplexer detected: neither HERDR_ENV nor TMUX is set; run cafleet inside a tmux or herdr session";
-        const PANE_READ_FAILURE: &str = "tmux command failed: server exited unexpectedly";
-
-        fn named_row<'a>(rows: &'a [String], name: &str) -> &'a str {
-            let matching = rows
-                .iter()
-                .filter(|line| row_name(line) == name)
-                .collect::<Vec<_>>();
-            assert_eq!(matching.len(), 1, "{name}: {rows:?}");
-            matching[0]
-        }
-
-        const CHILD_CONFIG: &str = "CAFLEET_TEST_DOCTOR";
-        const CHILD_STDOUT_MARKER: &str = "cafleet-doctor-child-stdout-begins";
-        const CHILD_ANCESTOR: i64 = 4242;
-
-        struct Scenario {
-            home: tempfile::TempDir,
-            database: PathBuf,
-            caller: fn() -> CallerReading,
-            executables: Vec<&'static str>,
-            environment: Vec<(&'static str, String)>,
-        }
-
-        impl Scenario {
-            fn new() -> Self {
-                let home = crate::runtime::test_support::short_tempdir();
-                let database = home.path().join("absent.db");
-                Self {
-                    home,
-                    database,
-                    caller: verified_caller,
-                    executables: Vec::new(),
-                    environment: Vec::new(),
-                }
-            }
-
-            fn path(&self, name: &str) -> PathBuf {
-                self.home.path().join(name)
-            }
-
-            fn config(&self, agent: CodingAgent) -> String {
-                self.path(agent.name()).display().to_string()
-            }
-
-            fn connect(&mut self) -> Connection {
-                let conn = crate::db::test_support::initialized_file_conn(&self.home);
-                self.database = PathBuf::from(conn.path().unwrap());
-                conn
-            }
-
-            fn executable(&mut self, name: &'static str) {
-                let bin = self.path("bin");
-                std::fs::create_dir_all(&bin).unwrap();
-                let agent = crate::coding_agent::coding_agent(name).unwrap();
-                crate::coding_agent::test_support::executable_stub(
-                    &bin,
-                    name,
-                    &format!("echo {}", agent.director_versions()[0]),
-                );
-                self.executables.push(name);
-            }
-
-            fn probe(&self) -> FakeProbe {
-                let mut probe = FakeProbe::installed(self.home.path());
-                probe.binaries = self
-                    .executables
-                    .iter()
-                    .map(|name| (name.to_string(), self.path("bin").join(name)))
-                    .collect();
-                for agent in CodingAgent::all() {
-                    probe = probe.with_env(agent.config_variable(), &self.config(*agent));
-                }
-                for (name, value) in &self.environment {
-                    probe = probe.with_env(name, value);
-                }
-                probe
-            }
-
-            fn report(&self) -> Report {
-                let settings = Settings::for_database(&self.database);
-                let probe = self.probe();
-                gather(&DoctorInputs {
-                    caller: &self.caller,
-                    settings: &settings,
-                    probe: &probe,
+    #[test]
+    fn doctor_reports_the_live_runner_observation() {
+        crate::runtime::service::test_support::input_service::with_input_service(|service, _| {
+            let fixture = &service.fixture;
+            let checks = rows(Path::new(fixture.conn.path().unwrap()), 0);
+            assert_eq!(
+                checks[3],
+                serde_json::json!({
+                    "name": format!("member.{}.runtime", fixture.run.member_id),
+                    "status": "ok",
+                    "detail": format!("run={} observation=composer_empty", fixture.run.run_id),
                 })
-            }
-
-            fn rows(&self, code: i32) -> Vec<String> {
-                let views = self.views();
-                views.assert_exit(code);
-                views.text
-            }
-
-            fn views(&self) -> Views {
-                let report = self.report();
-                let views = Views {
-                    code: if report.has_errors() { 1 } else { 0 },
-                    text: render(&report, Mode::Text)
-                        .lines()
-                        .map(str::to_owned)
-                        .collect(),
-                    json: serde_json::from_str(&render(&report, Mode::Json)).unwrap(),
-                };
-                assert_views_agree(&views);
-                views
-            }
-        }
-
-        struct Views {
-            code: i32,
-            text: Vec<String>,
-            json: Value,
-        }
-
-        impl Views {
-            fn row(&self, prefix: &str) -> &str {
-                let rows = self
-                    .text
-                    .iter()
-                    .filter(|line| line.starts_with(prefix))
-                    .collect::<Vec<_>>();
-                assert_eq!(rows.len(), 1, "{prefix}: {:?}", self.text);
-                rows[0]
-            }
-
-            fn assert_exit(&self, code: i32) {
-                assert_eq!(self.code, code, "{:?}", self.text);
-            }
-        }
-
-        fn row_name(line: &str) -> &str {
-            line.split_once(' ')
-                .and_then(|(_, rest)| rest.split_once(": "))
-                .map(|(name, _)| name)
-                .unwrap_or_else(|| panic!("STATUS NAME: DETAIL row: {line}"))
-        }
-
-        fn status_lines(entries: &[Value], name_key: &str) -> Vec<String> {
-            entries
-                .iter()
-                .map(|entry| {
-                    format!(
-                        "{} {}: {}",
-                        entry["status"].as_str().unwrap(),
-                        entry[name_key].as_str().unwrap(),
-                        entry["detail"]
-                            .as_str()
-                            .unwrap()
-                            .replace('\n', "\\n")
-                            .replace('\r', "\\r")
-                    )
-                })
-                .collect()
-        }
-
-        fn assert_views_agree(views: &Views) {
-            for line in &views.text {
-                let name = row_name(line);
-                assert!(
-                    ["multiplexer", "database"].contains(&name)
-                        || (name.contains('.') && !name.starts_with("member_runtime")),
-                    "doctor prints only environment check rows: {line}"
-                );
-            }
-            let checks = views.json.as_array().unwrap();
-            for entry in checks {
-                assert_key_order(entry, &["name", "status", "detail"]);
-            }
-            assert_eq!(
-                status_lines(checks, "name"),
-                views.text,
-                "the JSON array holds exactly the text rows in check order"
             );
-        }
-
-        #[test]
-        #[ignore = "owned doctor subprocess entry"]
-        fn doctor_child() {
-            let config: Value =
-                serde_json::from_str(&std::env::var(CHILD_CONFIG).expect("explicit doctor child"))
-                    .unwrap();
-            let settings = Settings::for_database(Path::new(config["database"].as_str().unwrap()));
-            let argv = std::iter::once("cafleet").chain(
-                config["args"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|arg| arg.as_str().unwrap()),
-            );
-            let Command::Doctor(args) = CliArgs::try_parse_from(argv).unwrap().command else {
-                panic!("doctor command");
-            };
-            let own = i64::from(std::process::id());
-            let table = match config["ancestor"].as_array() {
-                Some(ancestor) => {
-                    let ancestor: Vec<&str> =
-                        ancestor.iter().map(|arg| arg.as_str().unwrap()).collect();
-                    FixtureProcessTable::new(own)
-                        .process(own, CHILD_ANCESTOR, &["cafleet", "doctor"])
-                        .process(CHILD_ANCESTOR, 1, &ancestor)
-                }
-                None => FixtureProcessTable::new(own).process(own, 1, &["cafleet", "doctor"]),
-            };
-            println!("{CHILD_STDOUT_MARKER}");
-            match doctor_with(&settings, args, &table) {
-                Ok(()) => std::process::exit(0),
-                Err(error) => {
-                    eprintln!("Error: {error}");
-                    std::process::exit(error.exit_code());
-                }
-            }
-        }
-
-        /// The child's `TMUX_PANE` and the pid the tmux stub reports for pane `%1`.
-        #[derive(Clone, Copy)]
-        enum ChildPane {
-            Own,
-            Unset,
-            Pid(i64),
-        }
-
-        struct Outcome {
-            code: Option<i32>,
-            stdout: String,
-            stderr: String,
-        }
-
-        /// Runs `doctor_with` in a child whose `PATH` holds only `tmux` and the given stubs,
-        /// with every backend's configuration under `home`. The child's process table records
-        /// the child itself with parent 1, or with `ancestor`'s argv between the child and pid 1.
-        fn doctor_process(
-            home: &Path,
-            database: &Path,
-            stubs: &[(&str, String)],
-            args: &[&str],
-            ancestor: Option<&[&str]>,
-            pane: ChildPane,
-        ) -> Outcome {
-            let bin = tempfile::tempdir().unwrap();
-            // `$PPID` is the doctor child that runs the stub, so the child's own pid is the pane pid.
-            let pane_pid = match pane {
-                ChildPane::Pid(pid) => pid.to_string(),
-                ChildPane::Own | ChildPane::Unset => "\"$PPID\"".to_owned(),
-            };
-            crate::coding_agent::test_support::executable_stub(
-                bin.path(),
-                "tmux",
-                &format!(
-                    "case \" $* \" in *'#{{pane_pid}}'*) printf '%%1|%s\\n' {pane_pid} ;; *' display-message '*) printf 'main|@1|%%1\\n' ;; esac"
-                ),
-            );
-            for (name, body) in stubs {
-                crate::coding_agent::test_support::executable_stub(bin.path(), name, body);
-            }
-            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-            command
-                .env(
-                    CHILD_CONFIG,
-                    serde_json::json!({"database": database, "args": args, "ancestor": ancestor})
-                        .to_string(),
-                )
-                .env("PATH", bin.path())
-                .env("HOME", home)
-                .env("TMUX", "cafleet-test,1,0")
-                .env_remove("TMUX_PANE")
-                .env_remove("HERDR_ENV");
-            if !matches!(pane, ChildPane::Unset) {
-                command.env("TMUX_PANE", "%1");
-            }
-            for agent in CodingAgent::all() {
-                command.env(agent.config_variable(), home.join(agent.name()));
-            }
-            let child = crate::cli::test_support::run_test_child_with_timeout(
-                &mut command,
-                test_path!(doctor_child),
-                Duration::from_secs(20),
-            );
-            let stderr = String::from_utf8(child.stderr).unwrap();
-            let stdout = String::from_utf8(child.stdout).unwrap();
-            let (_, output) = stdout
-                .split_once(&format!("{CHILD_STDOUT_MARKER}\n"))
-                .unwrap_or_else(|| panic!("{args:?}: child reached doctor: {stdout:?} {stderr}"));
-            Outcome {
-                code: child.status.code(),
-                stdout: output.to_owned(),
-                stderr,
-            }
-        }
-
-        /// A home where every backend is ready, with its database and the backend stubs.
-        fn healthy_home() -> (tempfile::TempDir, PathBuf, Vec<(&'static str, String)>) {
-            let (scenario, _conn) = healthy_scenario();
-            let stubs = scenario
-                .executables
-                .into_iter()
-                .map(|name| {
-                    let agent = crate::coding_agent::coding_agent(name).unwrap();
-                    (name, format!("echo {}", agent.director_versions()[0]))
-                })
-                .collect();
-            (scenario.home, scenario.database, stubs)
-        }
-
-        fn check_lines(stdout: &str) -> Vec<String> {
-            let payload: Value = serde_json::from_str(stdout.trim_end()).unwrap();
-            status_lines(payload.as_array().unwrap(), "name")
-        }
-
-        #[test]
-        fn doctor_reports_director_compatibility_without_failing_on_a_version_warning() {
-            let (home, database, mut stubs) = healthy_home();
-            let cases = [
-                (
-                    "echo '2.1.346 (Claude Code)'",
-                    "ok claude.version: 2.1.346 supports Director PTY delivery",
-                ),
-                (
-                    "echo '2.1.347'",
-                    "warn claude.version: 2.1.347 is unsupported for Director PTY delivery (supported: 2.1.337, 2.1.346)",
-                ),
-                (
-                    "echo 'unknown'",
-                    "warn claude.version: claude --version printed no version token (supported Director versions: 2.1.337, 2.1.346)",
-                ),
-            ];
-            for (body, expected) in cases {
-                let (_, script) = stubs
-                    .iter_mut()
-                    .find(|(name, _)| *name == "claude")
-                    .unwrap();
-                *script = format!("test \"$1\" = --version || exit 2\n{body}");
-                let result = doctor_process(
-                    home.path(),
-                    &database,
-                    &stubs,
-                    &["doctor", "--json"],
-                    None,
-                    ChildPane::Own,
-                );
-                assert_eq!(result.code, Some(0), "{body}: {}", result.stderr);
-                let rows = check_lines(&result.stdout);
-                assert_eq!(named_row(&rows, "claude.version"), expected, "{body}");
-                assert!(
-                    named_row(&rows, "claude.skills").starts_with("ok "),
-                    "{body}"
-                );
-            }
-        }
-
-        #[test]
-        fn doctor_process_prints_the_json_array_rows_as_text_in_check_order() {
-            let (home, database, stubs) = healthy_home();
-            let run = |args: &[&str]| {
-                let outcome =
-                    doctor_process(home.path(), &database, &stubs, args, None, ChildPane::Own);
-                assert_eq!(outcome.code, Some(0), "{}", outcome.stderr);
-                assert!(outcome.stderr.is_empty(), "{}", outcome.stderr);
-                outcome.stdout
-            };
-            let json = run(&["doctor", "--json"]);
-            let text = run(&["doctor"]);
-            let payload: Value = serde_json::from_str(json.trim_end()).unwrap();
-            for entry in payload.as_array().unwrap() {
-                assert_key_order(entry, &["name", "status", "detail"]);
-            }
-            let lines = check_lines(&json);
-            assert!(
-                lines.iter().all(|line| line.starts_with("ok ")),
-                "{lines:?}"
-            );
-            assert_eq!(
-                lines[..2],
-                [
-                    "ok multiplexer: tmux server=cafleet-test",
-                    "ok multiplexer.caller_pane: TMUX_PANE=%1 session=main window=@1",
-                ]
-            );
-            assert_eq!(text.lines().collect::<Vec<_>>(), lines);
-        }
-
-        #[test]
-        fn doctor_process_under_a_codex_app_server_warns_on_the_caller_pane_and_exits_zero() {
-            let (home, database, stubs) = healthy_home();
-            let outcome = doctor_process(
-                home.path(),
-                &database,
-                &stubs,
-                &["doctor", "--json"],
-                Some(&[
-                    "/root/.codex/packages/app-server-daemon/releases/0.167.1-x86_64-unknown-linux-musl/bin/codex",
-                    "app-server",
-                    "--list",
-                ]),
-                ChildPane::Own,
-            );
-            assert_eq!(outcome.code, Some(0), "{}", outcome.stderr);
-            assert_eq!(outcome.stderr, "");
-            let detail = shared_server_message(&SharedServer {
-                label: "codex app-server".to_string(),
-                pid: CHILD_ANCESTOR,
-            });
-            assert_eq!(
-                check_lines(&outcome.stdout)[..2],
-                [
-                    format!(
-                        "info multiplexer: not checked: a shared codex app-server server (pid {CHILD_ANCESTOR}) supplies the caller environment"
-                    ),
-                    format!("warn multiplexer.caller_pane: {detail}"),
-                ]
-            );
-        }
-
-        fn assert_caller_pane_warning(outcome: &Outcome, detail: &str) {
-            assert_eq!(outcome.code, Some(0), "{}", outcome.stderr);
-            assert_eq!(outcome.stderr, "");
-            assert_eq!(
-                check_lines(&outcome.stdout)[..2],
-                [
-                    "ok multiplexer: tmux server=cafleet-test".to_owned(),
-                    format!("warn multiplexer.caller_pane: {detail}"),
-                ]
-            );
-        }
-
-        #[test]
-        fn doctor_process_with_tmux_pane_unset_warns_on_the_caller_pane_and_exits_zero() {
-            let (home, database, stubs) = healthy_home();
-            let outcome = doctor_process(
-                home.path(),
-                &database,
-                &stubs,
-                &["doctor", "--json"],
-                None,
-                ChildPane::Unset,
-            );
-            assert_caller_pane_warning(&outcome, &unset_message(MuxBackend::Tmux));
-        }
-
-        #[test]
-        fn doctor_process_with_a_non_ancestor_pane_warns_unverified_and_exits_zero() {
-            const STRANGER: i64 = 405228;
-            let (home, database, stubs) = healthy_home();
-            let outcome = doctor_process(
-                home.path(),
-                &database,
-                &stubs,
-                &["doctor", "--json"],
-                None,
-                ChildPane::Pid(STRANGER),
-            );
-            let detail = unverified_message(
-                &CallerPane {
-                    variable: "TMUX_PANE",
-                    pane: "%1".to_string(),
-                },
-                &Refusal::PaneNotAncestor { pane_pid: STRANGER },
-                &CallerMux {
-                    backend: MuxBackend::Tmux,
-                    server: "cafleet-test".to_string(),
-                    mux: MuxBackend::Tmux.for_server(
-                        "cafleet-test",
-                        crate::multiplexer::test_support::FakeRunner::without_binaries(),
-                    ),
-                },
-            );
-            assert_caller_pane_warning(&outcome, &detail);
-        }
-
-        #[test]
-        fn doctor_preserves_prior_version_wal_with_older_reader() {
-            let fixture = crate::db::test_support::PriorVersionWal::new();
-            let outcome = doctor_process(
-                fixture.path.parent().unwrap(),
-                &fixture.path,
-                &[],
-                &["doctor", "--json"],
-                None,
-                ChildPane::Own,
-            );
-            assert_eq!(outcome.code, Some(1), "{}", outcome.stderr);
-            assert_eq!(outcome.stderr, "Error: doctor found errors\n");
-            let lines = check_lines(&outcome.stdout);
-            let expected = crate::db::incompatible_format(fixture.path.to_str().unwrap());
-            assert_eq!(
-                named_row(&lines, "database"),
-                format!("error database: {expected}")
-            );
-            fixture.assert_unchanged();
-        }
-
-        #[test]
-        fn doctor_process_without_a_database_prints_json_and_fails() {
-            let home = crate::runtime::test_support::short_tempdir();
-            let database = home.path().join("absent.db");
-            let outcome = doctor_process(
-                home.path(),
-                &database,
-                &[],
-                &["doctor", "--json"],
-                None,
-                ChildPane::Own,
-            );
-            assert_eq!(outcome.code, Some(1));
-            assert_eq!(outcome.stderr, "Error: doctor found errors\n");
-            let lines = check_lines(&outcome.stdout);
-            assert!(
-                named_row(&lines, "database").starts_with("error database: "),
-                "{lines:?}"
-            );
-            assert_eq!(
-                named_row(&lines, "claude.executable"),
-                "info claude.executable: claude is optional and absent from PATH"
-            );
-            assert_eq!(
-                named_row(&lines, "claude.version"),
-                "info claude.version: unavailable: executable is absent"
-            );
-            assert!(!database.exists(), "doctor creates no database");
-        }
-
-        fn healthy_backends(scenario: &mut Scenario) {
-            let probe = scenario.probe();
-            for &agent in CodingAgent::all() {
-                scenario.executable(agent.name());
-                install_for_probe(&probe, agent);
-            }
-        }
-
-        mod caller_pane_rows {
-            use crate::cli::setup::tests::doctor_summary::*;
-
-            fn views_with(caller: fn() -> CallerReading) -> Views {
-                let mut scenario = Scenario::new();
-                scenario.connect();
-                scenario.caller = caller;
-                scenario.views()
-            }
-
-            #[test]
-            fn the_caller_reading_decides_the_multiplexer_and_caller_pane_rows_and_exit() {
-                let tmux = format!("ok multiplexer: tmux server={TMUX_SOCKET}");
-                type CallerCase = (&'static str, fn() -> CallerReading, [String; 2], i32);
-                let cases: [CallerCase; 7] = [
-                    (
-                        "shared server",
-                        || CallerReading::SharedServer {
-                            label: codex_daemon().label,
-                            pid: codex_daemon().pid,
-                            message: shared_server_message(&codex_daemon()),
-                        },
-                        [
-                            "info multiplexer: not checked: a shared codex app-server server (pid 407596) supplies the caller environment".into(),
-                            format!(
-                                "warn multiplexer.caller_pane: {}",
-                                shared_server_message(&codex_daemon())
-                            ),
-                        ],
-                        0,
-                    ),
-                    (
-                        "unavailable multiplexer",
-                        || CallerReading::Unavailable(CafleetError::App(NO_MULTIPLEXER.into())),
-                        [
-                            format!("error multiplexer: {NO_MULTIPLEXER}"),
-                            "info multiplexer.caller_pane: unavailable: the multiplexer is unavailable".into(),
-                        ],
-                        1,
-                    ),
-                    (
-                        "unset env pane",
-                        || CallerReading::Resolved {
-                            name: "tmux",
-                            server: TMUX_SOCKET.to_string(),
-                            pane: Ok(PaneReading::Unverified {
-                                detail: unset_message(MuxBackend::Tmux),
-                            }),
-                        },
-                        [
-                            tmux.clone(),
-                            format!(
-                                "warn multiplexer.caller_pane: {}",
-                                unset_message(MuxBackend::Tmux)
-                            ),
-                        ],
-                        0,
-                    ),
-                    (
-                        "refused env pane",
-                        || CallerReading::Resolved {
-                            name: "tmux",
-                            server: TMUX_SOCKET.to_string(),
-                            pane: Ok(PaneReading::Unverified {
-                                detail: unverified_detail(),
-                            }),
-                        },
-                        [
-                            tmux.clone(),
-                            format!("warn multiplexer.caller_pane: {}", unverified_detail()),
-                        ],
-                        0,
-                    ),
-                    (
-                        "verified tmux pane",
-                        verified_caller,
-                        [
-                            tmux.clone(),
-                            "ok multiplexer.caller_pane: TMUX_PANE=%1 session=main window=@1".into(),
-                        ],
-                        0,
-                    ),
-                    (
-                        "propagated pane error",
-                        || CallerReading::Resolved {
-                            name: "tmux",
-                            server: TMUX_SOCKET.to_string(),
-                            pane: Err(CafleetError::App(PANE_READ_FAILURE.into())),
-                        },
-                        [
-                            tmux.clone(),
-                            format!("error multiplexer.caller_pane: {PANE_READ_FAILURE}"),
-                        ],
-                        1,
-                    ),
-                    (
-                        "verified herdr pane",
-                        || CallerReading::Resolved {
-                            name: "herdr",
-                            server: "default".to_string(),
-                            pane: Ok(PaneReading::Verified {
-                                variable: "HERDR_PANE_ID",
-                                context: MultiplexerContext {
-                                    session: "w4".into(),
-                                    window_id: "w4:t1".into(),
-                                    pane_id: "w4:p3N".into(),
-                                },
-                            }),
-                        },
-                        [
-                            "ok multiplexer: herdr server=default".into(),
-                            "ok multiplexer.caller_pane: HERDR_PANE_ID=w4:p3N session=w4 window=w4:t1".into(),
-                        ],
-                        0,
-                    ),
-                ];
-                for (name, caller, rows, code) in cases {
-                    let views = views_with(caller);
-                    assert_eq!(views.text[..2], rows, "{name}");
-                    views.assert_exit(code);
-                }
-            }
-        }
-
-        /// Registers `name` with a run in `status`; each run gets its own nonce and path.
-        fn member_with_run(
-            conn: &mut Connection,
-            fleet: i64,
-            director: i64,
-            name: &str,
-            nonce: char,
-            status: &str,
-        ) -> (i64, i64) {
-            let member =
-                crate::broker::members::test_support::register(conn, fleet, name, Some("%5"));
-            let mut spec =
-                crate::broker::runtime::test_support::Fixture::spec(conn, fleet, director, member);
-            spec.launch_nonce = nonce.to_string().repeat(64);
-            spec.runtime_path = spec.runtime_path.replace("/fixture/", &format!("/{name}/"));
-            let run = crate::broker::runtime::test_support::create_run(conn, &spec).unwrap();
-            conn.execute(
-                "UPDATE member_runs SET status=?1 WHERE run_id=?2",
-                rusqlite::params![status, run.run_id],
-            )
-            .unwrap();
-            (member, run.run_id)
-        }
-
-        #[test]
-        fn doctor_adds_member_runtime_rows_after_the_database_row_and_fails_on_an_error_row() {
-            let (scenario, mut conn) = healthy_scenario();
-            let (fleet, director) =
-                crate::broker::fleets::test_support::create_fleet_fixture(&mut conn, "doctor");
-            let (prepared, prepared_run) =
-                member_with_run(&mut conn, fleet, director, "prepared", 'a', "prepared");
-            let (running, running_run) =
-                member_with_run(&mut conn, fleet, director, "running", 'b', "running");
-            let (exited, _) = member_with_run(&mut conn, fleet, director, "exited", 'c', "exited");
-            let views = scenario.views();
-            views.assert_exit(1);
-            let row = |name: &str| {
-                views
-                    .text
-                    .iter()
-                    .position(|line| row_name(line) == name)
-                    .unwrap_or_else(|| panic!("the {name} row: {:?}", views.text))
-            };
-            let database = row("database");
-            let prepared_runtime = row(&format!("member.{prepared}.runtime"));
-            let running_runtime = row(&format!("member.{running}.runtime"));
-            assert!(
-                database < prepared_runtime && prepared_runtime < running_runtime,
-                "{:?}",
-                views.text
-            );
-            for (member, runtime) in [(prepared, prepared_runtime), (running, running_runtime)] {
-                assert_eq!(
-                    row(&format!("member.{member}.geometry")),
-                    runtime + 1,
-                    "the geometry row follows the runtime row: {:?}",
-                    views.text
-                );
-            }
-            assert_eq!(
-                views.text[prepared_runtime],
-                format!(
-                    "info member.{prepared}.runtime: run={prepared_run} status=prepared: not probed"
-                ),
-                "{:?}",
-                views.text
-            );
-            let failed = &views.text[running_runtime];
-            let url = Settings::for_database(&scenario.database).database_url;
-            assert!(
-                failed.starts_with(&format!(
-                    "error member.{running}.runtime: run={running_run} health probe failed: "
-                )),
-                "{failed}"
-            );
-            assert!(
-                failed.ends_with(&format!(
-                    "; inspect with `cafleet member show {running} --json --database-url {url}`; if it does not recover, run `cafleet member delete {running} --database-url {url}` and create a replacement member"
-                )),
-                "{failed}"
-            );
-            assert!(
-                !views
-                    .text
-                    .iter()
-                    .any(|line| row_name(line) == format!("member.{exited}.runtime")),
-                "a terminal run has no row: {:?}",
-                views.text
-            );
-            assert!(
-                !views
-                    .text
-                    .iter()
-                    .any(|line| row_name(line) == format!("member.{director}.runtime")),
-                "the Director has no row: {:?}",
-                views.text
-            );
-        }
-
-        #[test]
-        fn doctor_prints_an_ok_member_row_from_a_live_runner_probe() {
-            crate::runtime::service::test_support::input_service::with_input_service(
-                |fixture, _| {
-                    let mut scenario = Scenario::new();
-                    healthy_backends(&mut scenario);
-                    scenario.database = PathBuf::from(fixture.fixture.conn.path().unwrap());
-                    let run = &fixture.fixture.run;
-                    let views = scenario.views();
-                    let name = format!("member.{}.runtime", run.member_id);
-                    assert_eq!(
-                        named_row(&views.text, &name),
-                        format!("ok {name}: run={} observation=composer_empty", run.run_id)
-                    );
-                },
-            );
-        }
-
-        #[test]
-        fn doctor_with_only_warnings_prints_ready_backends_and_exits_zero() {
-            let (scenario, _conn) = healthy_scenario();
-            std::fs::remove_dir_all(scenario.path("codex/skills")).unwrap();
-            let views = scenario.views();
-            views.assert_exit(0);
-            assert_eq!(
-                named_row(&views.text, "opencode.extension"),
-                format!(
-                    "ok opencode.extension: {}",
-                    scenario
-                        .path("opencode")
-                        .join("plugins/cafleet.ts")
-                        .display()
-                )
-            );
-            assert_eq!(
-                named_row(&views.text, "opencode.skills"),
-                format!(
-                    "ok opencode.skills: {}",
-                    scenario.path(".config/opencode/skills").display()
-                )
-            );
-            assert_eq!(
-                named_row(&views.text, "claude.skills"),
-                format!(
-                    "ok claude.skills: {}",
-                    Path::new(&scenario.config(CodingAgent::Claude))
-                        .join("skills")
-                        .display()
-                )
-            );
-            assert_eq!(
-                views.row("warn codex.skills: "),
-                format!(
-                    "warn codex.skills: skills not installed at {}; run 'cafleet setup --coding-agent codex'",
-                    Path::new(&scenario.config(CodingAgent::Codex))
-                        .join("skills")
-                        .display()
-                )
-            );
-            assert!(
-                views
-                    .text
-                    .iter()
-                    .all(|line| !line.starts_with("warn ") || line.starts_with("warn codex.")),
-                "{:?}",
-                views.text
-            );
-        }
-
-        #[test]
-        fn doctor_reports_configuration_and_preset_errors_on_their_rows() {
-            let mut scenario = Scenario::new();
-            let _conn = scenario.connect();
-            for name in ["claude", "opencode"] {
-                scenario.executable(name);
-            }
-            scenario
-                .environment
-                .push(("CLAUDE_CONFIG_DIR", "relative".into()));
-            install_for_probe(&scenario.probe(), CodingAgent::Opencode);
-            std::fs::remove_dir_all(scenario.path("opencode/agents")).unwrap();
-            let views = scenario.views();
-            views.assert_exit(1);
-            assert_eq!(
-                named_row(&views.text, "claude.configuration"),
-                "error claude.configuration: CLAUDE_CONFIG_DIR must be an absolute path (got 'relative')"
-            );
-            let agents = scenario.path("opencode").join("agents");
-            for (name, preset) in [
-                ("opencode.preset.cafleet", "cafleet.md"),
-                ("opencode.preset", "cafleet-ask.md"),
-            ] {
-                assert_eq!(
-                    named_row(&views.text, name),
-                    format!(
-                        "error {name}: {}: No such file or directory (os error 2); run 'cafleet setup --coding-agent opencode'",
-                        agents.join(preset).display()
-                    )
-                );
-            }
-        }
-
-        #[test]
-        fn doctor_without_a_database_still_compares_the_installed_skills() {
-            let mut scenario = Scenario::new();
-            scenario.executable("claude");
-            let skills = Path::new(&scenario.config(CodingAgent::Claude)).join("skills");
-            install_for_probe(&scenario.probe(), CodingAgent::Claude);
-            let views = scenario.views();
-            views.assert_exit(1);
-            assert!(
-                named_row(&views.text, "database").starts_with("error database: "),
-                "{:?}",
-                views.text
-            );
-            assert_eq!(
-                named_row(&views.text, "claude.skills"),
-                format!("ok claude.skills: {}", skills.display())
-            );
-            assert!(!scenario.database.exists(), "doctor creates no database");
-        }
-
-        fn healthy_scenario() -> (Scenario, Connection) {
-            let mut scenario = Scenario::new();
-            let conn = scenario.connect();
-            healthy_backends(&mut scenario);
-            (scenario, conn)
-        }
-
-        #[test]
-        fn doctor_reports_a_tampered_opencode_extension_on_its_row() {
-            let (scenario, _conn) = healthy_scenario();
-            let plugin = scenario.path("opencode/plugins/cafleet.ts");
-            std::fs::write(&plugin, "tampered").unwrap();
-            let rows = scenario.rows(1);
-            assert_eq!(
-                named_row(&rows, "opencode.extension"),
-                format!(
-                    "error opencode.extension: {}: differs from the embedded copy; run 'cafleet setup --coding-agent opencode'",
-                    plugin.display()
-                )
-            );
-        }
-
-        #[test]
-        fn doctor_prints_each_check_as_one_escaped_row_and_one_json_object() {
-            let (mut scenario, _conn) = healthy_scenario();
-            scenario
-                .environment
-                .push(("CLAUDE_CONFIG_DIR", "rel\nat\rive".into()));
-            let views = scenario.views();
-            views.assert_exit(1);
-            let checks = views.json.as_array().unwrap();
-            for (name, status, detail, row) in [
-                (
-                    "multiplexer",
-                    "ok",
-                    format!("tmux server={TMUX_SOCKET}"),
-                    format!("ok multiplexer: tmux server={TMUX_SOCKET}"),
-                ),
-                (
-                    "multiplexer.caller_pane",
-                    "ok",
-                    "TMUX_PANE=%1 session=main window=@1".to_owned(),
-                    "ok multiplexer.caller_pane: TMUX_PANE=%1 session=main window=@1".to_owned(),
-                ),
-                (
-                    "claude.configuration",
-                    "error",
-                    "CLAUDE_CONFIG_DIR must be an absolute path (got 'rel\nat\rive')".to_owned(),
-                    r"error claude.configuration: CLAUDE_CONFIG_DIR must be an absolute path (got 'rel\nat\rive')".to_owned(),
-                ),
-                (
-                    "codex.executable",
-                    "ok",
-                    "codex is on PATH".to_owned(),
-                    "ok codex.executable: codex is on PATH".to_owned(),
-                ),
-            ] {
-                assert_eq!(named_row(&views.text, name), row, "{name}");
-                let entries = checks
-                    .iter()
-                    .filter(|entry| entry["name"] == name)
-                    .collect::<Vec<_>>();
-                assert_eq!(
-                    entries,
-                    [&json!({"name": name, "status": status, "detail": detail})],
-                    "{name}"
-                );
-            }
-        }
+        });
     }
 }

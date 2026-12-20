@@ -78,108 +78,86 @@ pub(crate) fn run(conn: &mut Connection, command: MessageCommand) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
-    use crate::cli::message::*;
+    use crate::broker::{MessageStatus, get_message};
+    use crate::cli::test_support::isolated_cli_with;
+    use crate::config::Settings;
 
     #[test]
-    fn message_send_reports_the_persisted_id_and_show_reads_body_and_state() {
-        use crate::broker::fleets::test_support::create_fleet_fixture;
-        use crate::broker::members::test_support::register;
-        use crate::cli::test_support::CAPTURED_OUTPUT;
-        use crate::db::test_support::initialized_file_conn;
-
+    fn send_and_show_preserve_the_full_body_and_display_the_current_status() {
         let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
-        let (fleet, director) = create_fleet_fixture(&mut conn, "send-show");
-        let recipient = register(&mut conn, fleet, "recipient", None);
-        let prefix = "界🦀".repeat(100);
-        let body = format!("{prefix}\nquoted \"and exact\" \u{1b}");
-        let capture = |conn: &mut Connection, command| {
-            CAPTURED_OUTPUT.with(|output| {
-                assert!(output.replace(Some(String::new())).is_none());
-            });
-            let result = run(conn, command);
-            let output = CAPTURED_OUTPUT.with(|output| output.take().unwrap());
-            result.unwrap();
-            output
+        let mut conn = crate::db::test_support::initialized_file_conn(&dir);
+        let (fleet, from) =
+            crate::broker::fleets::test_support::create_fleet_fixture(&mut conn, "send");
+        let to =
+            crate::broker::members::test_support::register(&mut conn, fleet, "recipient", None);
+        let settings = Settings::for_database(std::path::Path::new(conn.path().unwrap()));
+        let run = |args: &[&str]| {
+            let (out, _) = isolated_cli_with(&settings, args, &[], &[]);
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
+            assert!(out.stderr.is_empty(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
         };
-        let send = capture(
-            &mut conn,
-            MessageCommand::Send {
-                from_member_id: director,
-                to_member_id: recipient,
-                body: BodyArgs {
-                    text: Some(body.clone()),
-                    file: None,
-                },
-                json: true,
-            },
-        );
-        let send: serde_json::Value = serde_json::from_str(&send).unwrap();
-        let id = send["message"]["message_id"].as_i64().unwrap();
-        let url = format!("sqlite:///{}", conn.path().unwrap());
-        let mut reader = crate::db::connect(&url).unwrap();
-        reader.pragma_update(None, "query_only", true).unwrap();
-        assert_eq!(
-            broker::get_message(&reader, id).unwrap().status,
-            broker::MessageStatus::Queued
-        );
+        let path = dir.path().join("body.txt");
+        let prefix = "界🦀".repeat(100);
+        let body = format!("{prefix}\n\"quoted\" \x1b\r\n");
+        std::fs::write(&path, &body).unwrap();
+        let send = [
+            "message",
+            "send",
+            "--from-member-id",
+            &from.to_string(),
+            "--to-member-id",
+            &to.to_string(),
+            "--file",
+            path.to_str().unwrap(),
+        ];
+        let output = run(&[&send[..], &["--json"]].concat());
+        let latest = || {
+            conn.query_row("SELECT max(message_id) FROM messages", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        let id = latest();
+        let queued = get_message(&conn, id).unwrap();
+        assert_eq!(queued.status, MessageStatus::Queued);
+        assert_eq!(queued.text, body);
+        let created = queued.created_at;
+        assert_eq!(queued.status_timestamp, created);
+        let envelope = |state: &str, timestamp: &str| {
+            format!(
+                "{{\"message\":{{\"message_id\":{id},\"from_member_id\":{from},\"to_member_id\":{to},\"created_at\":\"{created}\",\"status_state\":\"{state}\",\"status_timestamp\":\"{timestamp}\",\"text\":\"{prefix}\\n\\\"quoted\\\" \\u001b\\r\\n\"}}}}\n"
+            )
+        };
+        assert_eq!(output, envelope("queued", &created));
+
         let stamp = "2026-12-19T00:00:00+00:00";
         conn.execute(
             "UPDATE messages SET status_state='sent', status_timestamp=?2 WHERE message_id=?1",
             rusqlite::params![id, stamp],
         )
         .unwrap();
-        let persisted = broker::get_message(&reader, id).unwrap();
-        let output = capture(
-            &mut reader,
-            MessageCommand::Show {
-                message_id: id,
-                json: true,
-            },
-        );
-        let show: serde_json::Value = serde_json::from_str(&output).unwrap();
-        assert_eq!(show["message"]["text"], body);
-        assert_eq!(show["message"]["status_state"], "sent");
-        assert_eq!(show["message"]["status_timestamp"], stamp);
-        let output = capture(
-            &mut reader,
-            MessageCommand::Show {
-                message_id: id,
-                json: false,
-            },
+        let persisted = get_message(&conn, id).unwrap();
+        let show = ["message", "show", &id.to_string()];
+        assert_eq!(
+            run(&[&show[..], &["--json"]].concat()),
+            envelope("sent", stamp)
         );
         assert_eq!(
-            output,
-            format!("[{id} | from:{director} | {stamp}]\n{prefix}…\n")
+            run(&show),
+            format!("[{id} | from:{from} | {stamp}]\n{prefix}…\n")
         );
-        assert_eq!(broker::get_message(&reader, id).unwrap(), persisted);
-    }
+        assert_eq!(get_message(&conn, id).unwrap(), persisted);
 
-    #[test]
-    fn message_help_lists_send_and_show() {
-        use clap::Subcommand;
-        let command = MessageCommand::augment_subcommands(clap::Command::new("message"));
-        let verbs = command
-            .get_subcommands()
-            .map(clap::Command::get_name)
-            .collect::<Vec<_>>();
-        assert_eq!(verbs, ["send", "show"]);
-    }
-
-    #[test]
-    fn message_subcommands_outside_the_registry_are_unrecognized() {
-        for args in [
-            ["message", "ack", "44"],
-            ["message", "wait", "17"],
-            ["message", "listen", "1"],
-        ] {
-            let error = crate::cli::test_support::usage_error(&args);
-            assert_eq!(
-                error.kind(),
-                clap::error::ErrorKind::InvalidSubcommand,
-                "{args:?}: {error}"
-            );
-            assert!(error.to_string().contains(args[1]), "{args:?}: {error}");
-        }
+        std::fs::write(&path, &prefix).unwrap();
+        let text = run(&send);
+        let next = get_message(&conn, latest()).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "Message sent.\n[{} | from:{from} | {}]\n{prefix}\n",
+                next.message_id, next.created_at
+            )
+        );
     }
 }

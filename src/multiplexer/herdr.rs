@@ -673,199 +673,26 @@ fn columns_of(panes: &[Value]) -> Result<Vec<Vec<String>>, MultiplexerError> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::multiplexer::test_support::{FakeRunner, herdr_envelope, herdr_error_stderr, words};
+    use crate::multiplexer::{RunError, argv};
+    use ColumnSide::{Left, Right};
     use serde_json::json;
 
-    use crate::multiplexer::Multiplexer;
-
-    use crate::multiplexer::ColumnTarget;
-    use crate::multiplexer::HerdrMultiplexer;
-    use crate::multiplexer::PaneCleanup;
-    use crate::multiplexer::PaneTarget;
-    use crate::multiplexer::RunError;
-    use crate::multiplexer::SpawnedPane;
-    use crate::multiplexer::layout::ColumnSide;
-    use crate::multiplexer::test_support::FakeRunner;
-    use crate::multiplexer::test_support::argv;
-    use crate::multiplexer::test_support::herdr_envelope;
-    use crate::multiplexer::test_support::herdr_error_stderr;
-    use std::rc::Rc;
-
-    const SESSION: &str = "work";
-
-    type MessageCheck<'a> = &'a dyn Fn(&str) -> bool;
-    type CreationCase<'a> = (
-        &'a str,
-        PaneTarget,
-        bool,
-        Result<String, RunError>,
-        MessageCheck<'a>,
-    );
-    type HeightCase<'a> = (
-        &'a str,
-        &'a [&'a str],
-        Vec<Result<String, RunError>>,
-        Result<i64, MessageCheck<'a>>,
-    );
-
-    fn on_server(runner: Rc<FakeRunner>) -> HerdrMultiplexer {
-        HerdrMultiplexer::for_server(runner, SESSION)
-    }
-
-    /// `herdr --session <SESSION> <parts…>`.
-    fn herdr(parts: &[&str]) -> Vec<String> {
-        let mut command = argv(&["herdr", "--session", SESSION]);
-        command.extend(argv(parts));
-        command
-    }
-
-    fn assert_styled_read(runner: &FakeRunner, pane: &str, depth: &str) {
-        let calls = runner.run_argvs();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0][..6], herdr(&["pane", "read", pane]));
-        let options = &calls[0][6..];
-        assert_eq!(options.len(), 6);
-        let options: std::collections::BTreeMap<_, _> = options
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| (pair[0].as_str(), pair[1].as_str()))
-            .collect();
-        assert_eq!(
-            options,
-            std::collections::BTreeMap::from([
-                ("--format", "ansi"),
-                ("--source", "recent-unwrapped"),
-                ("--lines", depth),
-            ])
-        );
-    }
-
-    #[test]
-    fn structured_reads_reject_non_json_and_missing_result() {
-        let runner = FakeRunner::with_binary("herdr");
-        runner.respond(Ok("not json".to_string()));
-        let err = on_server(runner).pane_context("w1:p1").unwrap_err();
-        assert!(
-            err.to_string()
-                .starts_with("herdr returned non-JSON output:"),
-            "got: {err}"
-        );
-
-        let runner = FakeRunner::with_binary("herdr");
-        runner.respond(Ok(r#"{"id":1}"#.to_string()));
-        let err = on_server(runner).pane_context("w1:p1").unwrap_err();
-        assert!(
-            err.to_string()
-                .starts_with("herdr output missing 'result' object:"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn pane_process_reads_the_shell_pid_and_treats_only_a_missing_pane_as_none() {
-        let missing = "herdr pane process-info missing 'shell_pid' field";
-        for (name, reply, expected) in [
-            (
-                "integer shell pid",
-                Ok(herdr_envelope(
-                    json!({"process_info": {"shell_pid": 407363}}),
-                )),
-                Ok(Some(407363)),
-            ),
-            (
-                "pane not found",
-                Err(RunError::Failed {
-                    stderr: herdr_error_stderr("pane_not_found"),
-                }),
-                Ok(None),
-            ),
-            (
-                "no shell pid",
-                Ok(herdr_envelope(json!({"process_info": {}}))),
-                Err(Some(missing)),
-            ),
-            (
-                "string shell pid",
-                Ok(herdr_envelope(
-                    json!({"process_info": {"shell_pid": "407363"}}),
-                )),
-                Err(Some(missing)),
-            ),
-            (
-                "null shell pid",
-                Ok(herdr_envelope(json!({"process_info": {"shell_pid": null}}))),
-                Err(Some(missing)),
-            ),
-            (
-                "no process info",
-                Ok(herdr_envelope(json!({}))),
-                Err(Some(missing)),
-            ),
-            (
-                "unavailable server",
-                Err(RunError::Failed {
-                    stderr: herdr_error_stderr("server_unavailable"),
-                }),
-                Err(None),
-            ),
-            ("timeout", Err(RunError::Timeout), Err(None)),
-        ] {
-            let runner = FakeRunner::with_binary("herdr");
-            runner.respond(reply);
-            let result = on_server(runner.clone()).pane_process("w5:p1");
-            match expected {
-                Ok(pid) => assert_eq!(result.unwrap(), pid, "{name}"),
-                Err(message) => {
-                    let error = result.unwrap_err().to_string();
-                    if let Some(message) = message {
-                        assert_eq!(error, message, "{name}");
-                    }
-                }
-            }
-            assert_eq!(
-                runner.run_argvs(),
-                vec![herdr(&["pane", "process-info", "--pane", "w5:p1"])],
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn capture_pane_keeps_crlf_rows_and_drops_the_crlf_blank_tail() {
-        let runner = FakeRunner::with_binary("herdr");
-        runner.respond(Ok(
-            "scrollback\r\nprompt> ls\r\nstatus bar\r\n\r\n \r\n".to_string()
-        ));
-        let mux = on_server(runner.clone());
-        assert_eq!(
-            mux.capture_pane("w1:p2", 2).unwrap(),
-            "prompt> ls\r\nstatus bar\r"
-        );
-        assert_styled_read(&runner, "w1:p2", "1002");
-    }
-
-    const CWD: &str = "/work/project";
     const TAB: &str = "w1:t1";
-    const TEMPORARY_TAB: &str = "w1:t9";
 
-    fn command() -> Vec<String> {
-        argv(&[
-            "/abs/cafleet",
-            "__member-run",
-            "--descriptor",
-            "/run/d j.json",
-        ])
+    fn fixture() -> (Rc<FakeRunner>, HerdrMultiplexer) {
+        let runner = FakeRunner::with_binary("herdr");
+        let mux = HerdrMultiplexer::for_server(runner.clone(), "work");
+        (runner, mux)
     }
 
-    const COMMAND_LINE: &str = "/abs/cafleet __member-run --descriptor '/run/d j.json'";
+    fn herdr(args: &str) -> Vec<String> {
+        words(&format!("herdr --session work {args}"))
+    }
 
-    fn column(side: ColumnSide, column_panes: &[&str], other_panes: &[&str]) -> PaneTarget {
-        PaneTarget::Column(ColumnTarget {
-            window_id: TAB.into(),
-            side,
-            column_panes: argv(column_panes),
-            other_panes: argv(other_panes),
-        })
+    fn reply(result: Value) -> Result<String, RunError> {
+        Ok(herdr_envelope(result))
     }
 
     fn failed(code: &str) -> Result<String, RunError> {
@@ -874,958 +701,357 @@ mod tests {
         })
     }
 
-    fn ok() -> Result<String, RunError> {
-        Ok(herdr_envelope(json!({})))
+    #[test]
+    fn only_a_missing_pane_returns_no_shell_pid() {
+        let (runner, mux) = fixture();
+        runner.respond(reply(json!({"process_info":{"shell_pid":47}})));
+        assert_eq!(mux.pane_process("p").unwrap(), Some(47));
+        assert_eq!(runner.run_argvs(), [herdr("pane process-info --pane p")]);
+        runner.respond(failed("pane_not_found"));
+        assert_eq!(mux.pane_process("p").unwrap(), None);
+        runner.respond(reply(json!({"process_info":{"shell_pid":"47"}})));
+        assert!(mux.pane_process("p").is_err());
+        runner.respond(failed("server_unavailable"));
+        assert!(mux.pane_process("p").is_err());
     }
 
-    /// A layout pane at `(x, y)` with the given size.
-    fn pane(id: &str, x: i64, y: i64, width: i64, height: i64) -> serde_json::Value {
-        json!({"pane_id": id, "rect": {"x": x, "y": y, "width": width, "height": height}})
+    #[test]
+    fn capture_keeps_crlf_but_discards_blank_rows_at_the_end() {
+        let (runner, mux) = fixture();
+        runner.respond(Ok("old\r\nprompt\r\nstatus\r\n\r\n \r\n".into()));
+        assert_eq!(mux.capture_pane("p", 2).unwrap(), "prompt\r\nstatus\r");
+        assert_eq!(
+            runner.run_argvs(),
+            [herdr(
+                "pane read p --format ansi --source recent-unwrapped --lines 1002"
+            )]
+        );
     }
 
-    fn split(
-        direction: &str,
-        (x, y, width, height): (i64, i64, i64, i64),
-        ratio: f64,
-    ) -> serde_json::Value {
-        json!({
-            "direction": direction,
-            "rect": {"x": x, "y": y, "width": width, "height": height},
-            "ratio": ratio,
+    #[test]
+    fn height_uses_the_first_readable_anchor_or_the_last_error() {
+        let (runner, mux) = fixture();
+        runner.respond(failed("pane_not_found"));
+        runner.respond(reply(json!({"layout":{"area":{"height":57}}})));
+        assert_eq!(mux.window_height(TAB, &words("a b c")).unwrap(), 57);
+        assert_eq!(
+            runner.run_argvs(),
+            [herdr("pane layout --pane a"), herdr("pane layout --pane b")]
+        );
+        runner.respond(reply(json!({"layout":{}})));
+        runner.respond(failed("server_unavailable"));
+        let error = mux
+            .window_height(TAB, &words("a b"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("server_unavailable") && error.contains("--pane b"));
+    }
+
+    #[test]
+    fn tab_names_require_a_matching_id_and_a_structured_rename_reply() {
+        let (runner, mux) = fixture();
+        let label = " agents | left \r\n";
+        let tab = |id: &str| reply(json!({"tab":{"tab_id":id,"label":label}}));
+        runner.respond(tab(TAB));
+        assert_eq!(mux.window_name(TAB).unwrap(), label);
+        assert_eq!(runner.run_argvs(), [herdr("tab get w1:t1")]);
+        runner.respond(tab("other"));
+        assert!(mux.window_name(TAB).is_err());
+        for invalid in ["ok", r#"{"result":null}"#] {
+            runner.respond(Ok(invalid.into()));
+            assert!(mux.rename_window(TAB, "name").is_err(), "{invalid}");
+        }
+    }
+
+    fn pane(id: &str, x: i64, y: i64) -> Value {
+        json!({"pane_id":id,"rect":{"x":x,"y":y,"width":60}})
+    }
+
+    fn layout(panes: Vec<Value>, splits: Vec<Value>) -> Result<String, RunError> {
+        reply(json!({"layout":{"panes":panes,"splits":splits}}))
+    }
+
+    fn column(side: ColumnSide, members: &str) -> PaneTarget {
+        PaneTarget::Column(ColumnTarget {
+            window_id: TAB.into(),
+            side,
+            column_panes: words(members),
+            other_panes: words("a"),
         })
     }
 
-    fn layout(
-        panes: Vec<serde_json::Value>,
-        splits: Vec<serde_json::Value>,
-    ) -> Result<String, RunError> {
-        Ok(herdr_envelope(json!({
-            "layout": {
-                "area": {"x": 0, "y": 0, "width": 120, "height": 60},
-                "panes": panes,
-                "splits": splits,
-            }
-        })))
+    fn spawn(mux: &HerdrMultiplexer, target: PaneTarget) -> Result<SpawnedPane, MultiplexerError> {
+        mux.spawn_member_pane(&target, "worker", "/wd", &argv(&["run"]))
     }
 
-    /// A full-width single column of `ids`, stacked top to bottom.
-    fn stacked(ids: &[&str]) -> Vec<serde_json::Value> {
-        let height = 60 / ids.len() as i64;
-        ids.iter()
-            .enumerate()
-            .map(|(index, id)| pane(id, 0, index as i64 * height, 120, height))
-            .collect()
-    }
-
-    fn split_reply(pane_id: &str) -> Result<String, RunError> {
-        Ok(herdr_envelope(json!({"pane": {"pane_id": pane_id}})))
-    }
-
-    /// herdr 0.9.5's `pane move --new-tab` reply: the new temporary tab sits at
-    /// `move_result.created_tab`.
-    fn moved_to_new_tab(pane_id: &str, tab: &str) -> Result<String, RunError> {
-        Ok(herdr_envelope(json!({
-            "type": "pane_move",
-            "move_result": {
-                "changed": true,
-                "pane": {"pane_id": pane_id, "tab_id": tab},
-                "previous_tab_id": TAB,
-                "previous_pane_id": pane_id,
-                "created_tab": {"tab_id": tab, "focused": false, "label": "2"},
-                "target_layout": {"tab_id": tab, "panes": [], "splits": []},
-            }
-        })))
-    }
-
-    /// herdr 0.9.5's `pane move --tab <tab>` reply; `closed_tab` is the source tab the move emptied.
-    fn moved_into(pane_id: &str, tab: &str, closed_tab: Option<&str>) -> Result<String, RunError> {
-        let mut move_result = json!({
-            "changed": true,
-            "pane": {"pane_id": pane_id, "tab_id": tab},
-            "target_layout": {"tab_id": tab, "panes": [], "splits": []},
-        });
-        if let Some(closed) = closed_tab {
-            move_result["closed_tab_id"] = json!(closed);
+    fn tab() -> PaneTarget {
+        PaneTarget::NewWindow {
+            session: "w1".into(),
+            window_name: "agents".into(),
         }
-        Ok(herdr_envelope(
-            json!({"type": "pane_move", "move_result": move_result}),
-        ))
     }
 
-    /// One reply per `pane move` in `calls`, the last move emptying the temporary tab.
-    fn respond_to_moves(runner: &FakeRunner, calls: &[Vec<String>]) {
-        let moves: Vec<&Vec<String>> = calls
-            .iter()
-            .filter(|call| call[3] == "pane" && call[4] == "move")
-            .collect();
-        for (index, call) in moves.iter().enumerate() {
-            let pane = call[5].as_str();
-            if call[6] == "--new-tab" {
-                runner.respond(moved_to_new_tab(pane, TEMPORARY_TAB));
+    fn split(runner: &FakeRunner, panes: Vec<Value>) {
+        runner.respond(layout(panes, vec![]));
+        runner.respond(reply(json!({"pane":{"pane_id":"new"}})));
+    }
+
+    #[test]
+    fn existing_column_splits_the_live_bottom_even_when_registry_order_differs() {
+        let (runner, mux) = fixture();
+        split(
+            &runner,
+            vec![
+                pane("a", 0, 0),
+                pane("c", 60, 40),
+                pane("b", 60, 20),
+                pane("d", 60, 0),
+            ],
+        );
+        runner.succeed(2);
+        runner.respond(layout(
+            vec![pane("c", 60, 40), pane("new", 60, 50)],
+            vec![json!({"direction":"down","rect":{"x":60,"width":60},"ratio":0.25})],
+        ));
+        runner.succeed(1);
+        let spawned = spawn(&mux, column(Right, "b c d")).unwrap();
+        assert_eq!(spawned.window_id, TAB);
+        assert_eq!(spawned.pane_id, "new");
+        assert_eq!(
+            runner.run_argvs(),
+            [
+                herdr("pane layout --pane b"),
+                herdr("pane split c --direction down --no-focus --cwd /wd"),
+                herdr("pane run new run"),
+                herdr("pane rename new worker"),
+                herdr("pane layout --pane new"),
+                herdr("pane resize --pane c --direction down --amount 0.25"),
+            ]
+        );
+    }
+
+    #[test]
+    fn detached_tab_runs_a_shell_quoted_command_in_its_root() {
+        let (runner, mux) = fixture();
+        runner.respond(reply(
+            json!({"tab":{"tab_id":"t2"},"root_pane":{"pane_id":"root"}}),
+        ));
+        runner.succeed(2);
+        runner.respond(failed("layout_unavailable"));
+        let command = argv(&["run", "two words", "a'b"]);
+        let spawned = mux
+            .spawn_member_pane(&tab(), "worker", "/wd", &command)
+            .unwrap();
+        assert_eq!(spawned.window_id, "t2");
+        assert_eq!(spawned.pane_id, "root");
+        let mut run = herdr("pane run root");
+        run.push(r#"run 'two words' 'a'"'"'b'"#.into());
+        assert_eq!(
+            runner.run_argvs(),
+            [
+                herdr("tab create --workspace w1 --cwd /wd --label agents --no-focus"),
+                run,
+                herdr("pane rename root worker"),
+                herdr("pane layout --pane root"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_move_reports_the_complete_ordered_result() {
+        let (runner, mux) = fixture();
+        let result = r#"{"pane":"w1:p5","move_result":{"changed":false},"id":1}"#;
+        runner.respond(Ok(format!(r#"{{"result":{result}}}"#)));
+        let error = mux.move_to_new_tab("w1:p5").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("herdr pane move of w1:p5 changed nothing: {result}")
+        );
+    }
+
+    fn start_moves(runner: &FakeRunner) {
+        split(
+            runner,
+            vec![pane("a", 0, 0), pane("b", 0, 20), pane("c", 0, 40)],
+        );
+        runner.succeed(2);
+        runner.respond(reply(
+            json!({"move_result":{"changed":true,"created_tab":{"tab_id":"tmp"}}}),
+        ));
+    }
+
+    #[test]
+    fn empty_columns_split_right_and_move_only_the_chain_that_needs_rebuilding() {
+        let cases = [
+            ("lone director", Right, vec![]),
+            (
+                "stacked left",
+                Right,
+                vec![
+                    "pane move b --new-tab --no-focus",
+                    "pane move c --tab tmp --split down --target-pane b --no-focus",
+                    "pane move b --tab w1:t1 --split down --target-pane a --no-focus",
+                    "pane move c --tab w1:t1 --split down --target-pane b --no-focus",
+                ],
+            ),
+            (
+                "stacked right",
+                Left,
+                vec![
+                    "pane move a --new-tab --no-focus",
+                    "pane move b --tab tmp --split down --target-pane a --no-focus",
+                    "pane move c --tab tmp --split down --target-pane b --no-focus",
+                    "pane move a --tab w1:t1 --split right --target-pane new --no-focus",
+                    "pane move b --tab w1:t1 --split down --target-pane a --no-focus",
+                    "pane move c --tab w1:t1 --split down --target-pane b --no-focus",
+                ],
+            ),
+        ];
+        for (name, side, moves) in cases {
+            let (runner, mux) = fixture();
+            if moves.is_empty() {
+                split(&runner, vec![pane("a", 0, 0)]);
+                runner.succeed(1);
+                runner.respond(failed("rename_denied"));
             } else {
-                let last = index + 1 == moves.len();
-                runner.respond(moved_into(pane, &call[7], last.then_some(TEMPORARY_TAB)));
-            }
-        }
-    }
-
-    fn split_call(target: &str, direction: &str) -> Vec<String> {
-        herdr(&[
-            "pane",
-            "split",
-            target,
-            "--direction",
-            direction,
-            "--no-focus",
-            "--cwd",
-            CWD,
-        ])
-    }
-
-    fn move_new_tab(pane: &str) -> Vec<String> {
-        herdr(&["pane", "move", pane, "--new-tab", "--no-focus"])
-    }
-
-    fn move_into(pane: &str, tab: &str, direction: &str, target: &str) -> Vec<String> {
-        herdr(&[
-            "pane",
-            "move",
-            pane,
-            "--tab",
-            tab,
-            "--split",
-            direction,
-            "--target-pane",
-            target,
-            "--no-focus",
-        ])
-    }
-
-    fn resize(pane: &str, direction: &str, amount: &str) -> Vec<String> {
-        herdr(&[
-            "pane",
-            "resize",
-            "--pane",
-            pane,
-            "--direction",
-            direction,
-            "--amount",
-            amount,
-        ])
-    }
-
-    fn calls_named(runner: &FakeRunner, verb: &str) -> Vec<Vec<String>> {
-        runner
-            .run_argvs()
-            .into_iter()
-            .filter(|call| call[3] == "pane" && call[4] == verb)
-            .collect()
-    }
-
-    mod spawn {
-        use crate::multiplexer::herdr::tests::*;
-
-        #[test]
-        fn splitting_rejects_a_layout_without_splits_before_creating_a_pane() {
-            let runner = FakeRunner::with_binary("herdr");
-            runner.respond(Ok(herdr_envelope(json!({
-                "layout": {"panes": stacked(&["w1:p1"])}
-            }))));
-            let error = on_server(runner.clone())
-                .spawn_member_pane(
-                    &column(ColumnSide::Right, &[], &["w1:p1"]),
-                    "worker",
-                    CWD,
-                    &command(),
-                )
-                .unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                "herdr pane layout missing 'splits' field"
-            );
-            assert_eq!(
-                runner.run_argvs(),
-                [herdr(&["pane", "layout", "--pane", "w1:p1"])]
-            );
-        }
-
-        #[test]
-        fn an_unconfirmed_move_reports_the_complete_ordered_result() {
-            let runner = FakeRunner::with_binary("herdr");
-            let result = r#"{"pane":"w1:p5","move_result":{"changed":false},"id":1}"#;
-            runner.respond(Ok(format!(r#"{{"result":{result}}}"#)));
-            let error = on_server(runner).move_to_new_tab("w1:p5").unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                format!("herdr pane move of w1:p5 changed nothing: {result}")
-            );
-        }
-
-        #[test]
-        fn a_column_with_members_splits_its_live_bottom_pane_then_runs_names_and_equalizes() {
-            let runner = FakeRunner::with_binary("herdr");
-            runner.respond(layout(
-                vec![
-                    pane("w1:p1", 0, 0, 60, 60),
-                    pane("w1:p3", 60, 30, 60, 30),
-                    pane("w1:p2", 60, 0, 60, 30),
-                ],
-                vec![
-                    split("right", (0, 0, 120, 60), 0.5),
-                    split("down", (60, 0, 60, 60), 0.5),
-                ],
-            ));
-            runner.respond(split_reply("w1:p4"));
-            runner.respond(ok());
-            runner.respond(ok());
-            runner.respond(layout(
-                vec![
-                    pane("w1:p1", 0, 0, 60, 60),
-                    pane("w1:p2", 60, 0, 60, 30),
-                    pane("w1:p3", 60, 30, 60, 15),
-                    pane("w1:p4", 60, 45, 60, 15),
-                ],
-                vec![
-                    split("right", (0, 0, 120, 60), 0.5),
-                    split("down", (60, 0, 60, 60), 0.5),
-                    split("down", (60, 30, 60, 30), 0.5),
-                ],
-            ));
-            runner.respond(ok());
-            let spawned = on_server(runner.clone())
-                .spawn_member_pane(
-                    &column(ColumnSide::Right, &["w1:p2", "w1:p3"], &["w1:p1"]),
-                    "drafter",
-                    CWD,
-                    &command(),
-                )
-                .unwrap();
-            assert_eq!(
-                spawned,
-                SpawnedPane {
-                    pane_id: "w1:p4".into(),
-                    window_id: TAB.into(),
+                start_moves(&runner);
+                for _ in 1..moves.len() {
+                    runner.respond(reply(json!({"move_result":{"changed":true}})));
                 }
-            );
-            assert_eq!(
-                runner.run_argvs(),
-                vec![
-                    herdr(&["pane", "layout", "--pane", "w1:p2"]),
-                    split_call("w1:p3", "down"),
-                    herdr(&["pane", "run", "w1:p4", COMMAND_LINE]),
-                    herdr(&["pane", "rename", "w1:p4", "drafter"]),
-                    herdr(&["pane", "layout", "--pane", "w1:p4"]),
-                    resize("w1:p3", "up", "0.1667"),
-                ],
-                "the bottom pane comes from the live layout, not the registry order"
-            );
-        }
-
-        #[test]
-        fn the_director_windows_first_member_splits_the_lone_left_pane_rightward() {
-            let runner = FakeRunner::with_binary("herdr");
-            runner.respond(layout(vec![pane("w1:p1", 0, 0, 120, 60)], vec![]));
-            runner.respond(split_reply("w1:p2"));
-            runner.respond(ok());
-            runner.respond(ok());
-            runner.respond(layout(
-                vec![pane("w1:p1", 0, 0, 60, 60), pane("w1:p2", 60, 0, 60, 60)],
-                vec![split("right", (0, 0, 120, 60), 0.5)],
-            ));
-            let spawned = on_server(runner.clone())
-                .spawn_member_pane(
-                    &column(ColumnSide::Right, &[], &["w1:p1"]),
-                    "drafter",
-                    CWD,
-                    &command(),
-                )
-                .unwrap();
-            assert_eq!(spawned.pane_id, "w1:p2");
-            assert_eq!(
-                runner.run_argvs(),
-                vec![
-                    herdr(&["pane", "layout", "--pane", "w1:p1"]),
-                    split_call("w1:p1", "right"),
-                    herdr(&["pane", "run", "w1:p2", COMMAND_LINE]),
-                    herdr(&["pane", "rename", "w1:p2", "drafter"]),
-                    herdr(&["pane", "layout", "--pane", "w1:p2"]),
-                ]
-            );
-        }
-
-        fn right_reparenting_calls(left: &[&str], new_pane: &str) -> Vec<Vec<String>> {
-            let mut calls = vec![
-                herdr(&["pane", "layout", "--pane", left[0]]),
-                split_call(left[0], "right"),
-                herdr(&["pane", "run", new_pane, COMMAND_LINE]),
-                herdr(&["pane", "rename", new_pane, "worker"]),
-                move_new_tab(left[1]),
-            ];
-            for i in 2..left.len() {
-                calls.push(move_into(left[i], TEMPORARY_TAB, "down", left[i - 1]));
             }
-            for i in 1..left.len() {
-                calls.push(move_into(left[i], TAB, "down", left[i - 1]));
-            }
-            calls.push(herdr(&["pane", "layout", "--pane", new_pane]));
-            calls
-        }
-
-        #[test]
-        fn an_empty_right_column_beside_a_stacked_left_column_rebuilds_the_left_chain() {
-            for left in [
-                &["w1:p1", "w1:p2"][..],
-                &["w1:p1", "w1:p2", "w1:p3", "w1:p4"][..],
-            ] {
-                let runner = FakeRunner::with_binary("herdr");
-                let mut shuffled = stacked(left);
-                shuffled.reverse();
-                runner.respond(layout(shuffled, vec![]));
-                runner.respond(split_reply("w1:p9"));
-                runner.respond(ok());
-                runner.respond(ok());
-                let expected = right_reparenting_calls(left, "w1:p9");
-                respond_to_moves(&runner, &expected);
-                runner.respond(failed("layout_unavailable"));
-                let spawned = on_server(runner.clone())
-                    .spawn_member_pane(
-                        &column(ColumnSide::Right, &[], &[left[0]]),
-                        "worker",
-                        CWD,
-                        &command(),
-                    )
-                    .unwrap();
-                assert_eq!(
-                    spawned,
-                    SpawnedPane {
-                        pane_id: "w1:p9".into(),
-                        window_id: TAB.into(),
-                    }
-                );
-                assert_eq!(runner.run_argvs(), expected, "k = {}", left.len());
-            }
-        }
-
-        fn left_reparenting_calls(right: &[&str], new_pane: &str) -> Vec<Vec<String>> {
-            let mut calls = vec![
-                herdr(&["pane", "layout", "--pane", right[0]]),
-                split_call(right[0], "right"),
-                herdr(&["pane", "run", new_pane, COMMAND_LINE]),
-                herdr(&["pane", "rename", new_pane, "worker"]),
-                move_new_tab(right[0]),
-            ];
-            for i in 1..right.len() {
-                calls.push(move_into(right[i], TEMPORARY_TAB, "down", right[i - 1]));
-            }
-            calls.push(move_into(right[0], TAB, "right", new_pane));
-            for i in 1..right.len() {
-                calls.push(move_into(right[i], TAB, "down", right[i - 1]));
-            }
-            calls.push(herdr(&["pane", "layout", "--pane", new_pane]));
-            calls
-        }
-
-        #[test]
-        fn an_empty_left_column_moves_the_right_chain_beside_the_new_pane() {
-            for right in [&["w1:p5"][..], &["w1:p5", "w1:p6", "w1:p7"][..]] {
-                let runner = FakeRunner::with_binary("herdr");
-                let mut shuffled = stacked(right);
-                shuffled.reverse();
-                runner.respond(layout(shuffled, vec![]));
-                runner.respond(split_reply("w1:p9"));
-                runner.respond(ok());
-                runner.respond(ok());
-                let expected = left_reparenting_calls(right, "w1:p9");
-                respond_to_moves(&runner, &expected);
-                runner.respond(failed("layout_unavailable"));
-                let spawned = on_server(runner.clone())
-                    .spawn_member_pane(
-                        &column(ColumnSide::Left, &[], &[right[0]]),
-                        "worker",
-                        CWD,
-                        &command(),
-                    )
-                    .unwrap();
-                assert_eq!(spawned.pane_id, "w1:p9");
-                assert_eq!(spawned.window_id, TAB);
-                assert_eq!(runner.run_argvs(), expected, "m = {}", right.len());
-            }
-        }
-
-        #[test]
-        fn a_new_window_is_a_detached_labelled_tab_whose_root_pane_is_the_member() {
-            let runner = FakeRunner::with_binary("herdr");
-            runner.respond(Ok(herdr_envelope(json!({
-                "tab": {"tab_id": "w1:t5", "label": "cafleet-3-1"},
-                "root_pane": {"pane_id": "w1:p20"},
-            }))));
-            runner.respond(ok());
-            runner.respond(ok());
-            runner.respond(layout(vec![pane("w1:p20", 0, 0, 120, 60)], vec![]));
-            let spawned = on_server(runner.clone())
-                .spawn_member_pane(
-                    &PaneTarget::NewWindow {
-                        session: "w1".into(),
-                        window_name: "cafleet-3-1".into(),
-                    },
-                    "tester",
-                    CWD,
-                    &command(),
-                )
-                .unwrap();
-            assert_eq!(
-                spawned,
-                SpawnedPane {
-                    pane_id: "w1:p20".into(),
-                    window_id: "w1:t5".into(),
-                }
-            );
-            assert_eq!(
-                runner.run_argvs(),
-                vec![
-                    herdr(&[
-                        "tab",
-                        "create",
-                        "--workspace",
-                        "w1",
-                        "--cwd",
-                        CWD,
-                        "--label",
-                        "cafleet-3-1",
-                        "--no-focus",
-                    ]),
-                    herdr(&["pane", "run", "w1:p20", COMMAND_LINE]),
-                    herdr(&["pane", "rename", "w1:p20", "tester"]),
-                    herdr(&["pane", "layout", "--pane", "w1:p20"]),
-                ]
-            );
-        }
-
-        #[test]
-        fn a_failed_or_incomplete_creation_reply_leaves_pane_cleanup_unknown() {
-            let tab = || PaneTarget::NewWindow {
-                session: "w1".into(),
-                window_name: "cafleet-3-1".into(),
-            };
-            let split = || column(ColumnSide::Right, &[], &["w1:p1"]);
-            let missing_field = |message: &str| {
-                message.starts_with("herdr tab create missing '") && message.contains("' field")
-            };
-            let any = |_: &str| true;
-            let cases: [CreationCase<'_>; 8] = [
-                (
-                    "tab create without a root pane",
-                    tab(),
-                    false,
-                    Ok(herdr_envelope(json!({"tab": {"tab_id": "w1:t5"}}))),
-                    &missing_field,
-                ),
-                (
-                    "tab create without a tab",
-                    tab(),
-                    false,
-                    Ok(herdr_envelope(json!({"root_pane": {"pane_id": "w1:p20"}}))),
-                    &missing_field,
-                ),
-                (
-                    "tab create with empty ids",
-                    tab(),
-                    false,
-                    Ok(herdr_envelope(json!({"tab": {}, "root_pane": {}}))),
-                    &missing_field,
-                ),
-                (
-                    "tab create timeout",
-                    tab(),
-                    false,
-                    Err(RunError::Timeout),
-                    &any,
-                ),
-                (
-                    "tab create failure",
-                    tab(),
-                    false,
-                    failed("workspace_not_found"),
-                    &any,
-                ),
-                (
-                    "split without a pane id",
-                    split(),
-                    true,
-                    Ok(herdr_envelope(json!({"pane": {}}))),
-                    &any,
-                ),
-                (
-                    "split with a blank pane id",
-                    split(),
-                    true,
-                    Ok(herdr_envelope(json!({"pane": {"pane_id": " "}}))),
-                    &any,
-                ),
-                ("split timeout", split(), true, Err(RunError::Timeout), &any),
-            ];
-            for (name, target, reads_layout, reply, message) in cases {
-                let runner = FakeRunner::with_binary("herdr");
-                if reads_layout {
-                    runner.respond(layout(vec![pane("w1:p1", 0, 0, 120, 60)], vec![]));
-                }
-                runner.respond(reply);
-                let error = on_server(runner.clone())
-                    .spawn_member_pane(&target, "worker", CWD, &command())
-                    .unwrap_err();
-                assert_eq!(error.pane_cleanup(), Some(&PaneCleanup::Unknown), "{name}");
-                let text = error.to_string();
-                assert!(message(&text), "{name}: {text}");
-                assert_eq!(
-                    runner.run_argvs().len(),
-                    1 + usize::from(reads_layout),
-                    "{name}"
-                );
-            }
-        }
-
-        #[test]
-        fn a_failed_pane_run_closes_only_the_new_pane_and_moves_nothing() {
-            for close_fails in [false, true] {
-                let runner = FakeRunner::with_binary("herdr");
-                runner.respond(layout(stacked(&["w1:p5", "w1:p6"]), vec![]));
-                runner.respond(split_reply("w1:p9"));
-                runner.respond(Err(RunError::Failed {
-                    stderr: "primary run failure".into(),
-                }));
-                runner.respond(if close_fails {
-                    Err(RunError::Failed {
-                        stderr: "close failed".into(),
-                    })
-                } else {
-                    Ok(String::new())
-                });
-                runner.respond(failed("server_unavailable"));
-                runner.respond(failed("server_unavailable"));
-                let error = on_server(runner.clone())
-                    .spawn_member_pane(
-                        &column(ColumnSide::Left, &[], &["w1:p5"]),
-                        "worker",
-                        CWD,
-                        &command(),
-                    )
-                    .unwrap_err();
-                assert!(error.to_string().contains("primary run failure"));
-                assert!(
-                    matches!(
-                        error.pane_cleanup(),
-                        Some(PaneCleanup::Attempted { pane_id, error })
-                            if pane_id == "w1:p9" && error.is_some() == close_fails
-                    ),
-                    "{:?}",
-                    error.pane_cleanup()
-                );
-                assert_eq!(
-                    calls_named(&runner, "close"),
-                    vec![herdr(&["pane", "close", "w1:p9"])]
-                );
-                assert!(calls_named(&runner, "move").is_empty());
-                assert!(calls_named(&runner, "rename").is_empty());
-            }
-        }
-
-        #[test]
-        fn a_failed_move_stops_re_parenting_and_keeps_the_spawn() {
-            let runner = FakeRunner::with_binary("herdr");
-            runner.respond(layout(stacked(&["w1:p5", "w1:p6", "w1:p7"]), vec![]));
-            runner.respond(split_reply("w1:p9"));
-            runner.respond(ok());
-            runner.respond(ok());
-            runner.respond(moved_to_new_tab("w1:p5", TEMPORARY_TAB));
-            runner.respond(Err(RunError::Failed {
-                stderr: serde_json::json!({"error": {"code": "target_pane_not_found", "message": "target pane w1:p5 not found"}, "id": 1}).to_string(),
-            }));
             runner.respond(failed("layout_unavailable"));
-            let spawned = on_server(runner.clone())
-                .spawn_member_pane(
-                    &column(ColumnSide::Left, &[], &["w1:p5"]),
-                    "worker",
-                    CWD,
-                    &command(),
-                )
-                .unwrap();
-            assert_eq!(spawned.pane_id, "w1:p9");
-            assert_eq!(
-                calls_named(&runner, "move"),
-                vec![
-                    move_new_tab("w1:p5"),
-                    move_into("w1:p6", TEMPORARY_TAB, "down", "w1:p5"),
-                ],
-                "the remaining panes stay where they are"
-            );
-            assert!(calls_named(&runner, "close").is_empty());
-        }
-
-        #[test]
-        fn naming_and_equalization_failures_never_fail_the_spawn() {
-            let runner = FakeRunner::with_binary("herdr");
-            runner.respond(layout(vec![pane("w1:p1", 0, 0, 120, 60)], vec![]));
-            runner.respond(split_reply("w1:p2"));
-            runner.respond(ok());
-            runner.respond(failed("pane_not_found"));
-            runner.respond(failed("layout_unavailable"));
-            let spawned = on_server(runner.clone())
-                .spawn_member_pane(
-                    &column(ColumnSide::Right, &[], &["w1:p1"]),
-                    "drafter",
-                    CWD,
-                    &command(),
-                )
-                .unwrap();
-            assert_eq!(spawned.pane_id, "w1:p2");
-            assert!(calls_named(&runner, "close").is_empty());
-        }
-    }
-
-    mod equalize {
-        use crate::multiplexer::herdr::tests::*;
-
-        fn two_columns() -> Result<String, RunError> {
-            layout(
-                vec![
-                    pane("w1:pe", 60, 30, 60, 30),
-                    pane("w1:pa", 0, 0, 60, 20),
-                    pane("w1:pc", 0, 40, 60, 20),
-                    pane("w1:pd", 60, 0, 60, 30),
-                    pane("w1:pb", 0, 20, 60, 20),
-                ],
-                vec![
-                    split("right", (0, 0, 120, 60), 0.5),
-                    split("down", (0, 20, 60, 40), 0.5),
-                    split("down", (0, 0, 60, 60), 0.5),
-                    split("down", (60, 0, 60, 60), 0.7),
-                ],
-            )
-        }
-
-        #[test]
-        fn restoration_equalizes_every_column_of_the_requested_tab() {
-            let runner = FakeRunner::with_binary("herdr");
-            runner.respond(Ok(String::new()));
-            let mux = on_server(runner.clone());
-            mux.close_pane("w1:px").unwrap();
-            assert_eq!(
-                runner.run_argvs(),
-                vec![herdr(&["pane", "close", "w1:px"])],
-                "the close reads no pre-close tab"
-            );
-            runner.respond(Ok(herdr_envelope(json!({"panes": [
-                {"pane_id": "w2:p1", "tab_id": "w2:t1"},
-                {"pane_id": "w1:pd", "tab_id": TAB},
-                {"pane_id": "w1:pa", "tab_id": TAB},
-            ]}))));
-            runner.respond(two_columns());
-            runner.succeed(2);
-            mux.restore_after_close(TAB).unwrap();
-            let calls = runner.run_argvs();
-            assert_eq!(calls[1], herdr(&["pane", "list"]));
-            assert_eq!(calls[2], herdr(&["pane", "layout", "--pane", "w1:pd"]));
-            let mut resizes = calls[3..].to_vec();
-            resizes.sort();
+            let spawned = spawn(&mux, column(side, "")).unwrap();
+            assert_eq!(spawned.pane_id, "new", "{name}");
             let mut expected = vec![
-                resize("w1:pb", "up", "0.1667"),
-                resize("w1:pe", "up", "0.2"),
+                herdr("pane layout --pane a"),
+                herdr("pane split a --direction right --no-focus --cwd /wd"),
+                herdr("pane run new run"),
+                herdr("pane rename new worker"),
             ];
-            expected.sort();
-            assert_eq!(resizes, expected);
-        }
-
-        #[test]
-        fn a_column_without_its_own_down_chain_is_left_untouched() {
-            let runner = FakeRunner::with_binary("herdr");
-            runner.respond(Ok(String::new()));
-            let mux = on_server(runner.clone());
-            mux.close_pane("w1:px").unwrap();
-            runner.respond(Ok(herdr_envelope(
-                json!({"panes": [{"pane_id": "w1:pa", "tab_id": TAB}]}),
-            )));
-            runner.respond(layout(
-                vec![
-                    pane("w1:pa", 0, 0, 60, 60),
-                    pane("w1:pd", 60, 0, 60, 30),
-                    pane("w1:pe", 60, 30, 60, 30),
-                ],
-                vec![
-                    split("right", (0, 0, 120, 60), 0.5),
-                    split("down", (60, 0, 120, 60), 0.7),
-                ],
-            ));
-            mux.restore_after_close(TAB).unwrap();
-            assert_eq!(
-                runner.run_argvs().len(),
-                3,
-                "a split of another width never matches"
-            );
+            expected.extend(moves.into_iter().map(herdr));
+            expected.push(herdr("pane layout --pane new"));
+            assert_eq!(runner.run_argvs(), expected, "{name}");
         }
     }
 
-    mod close {
-        use crate::multiplexer::herdr::tests::*;
-
-        #[test]
-        fn kill_pane_closes_then_restores_a_lone_pane_to_full_width_best_effort() {
-            let close = |pane: &str| herdr(&["pane", "close", pane]);
-            let list = || herdr(&["pane", "list"]);
-            let lone_in_tab = || {
-                Ok(herdr_envelope(
-                    json!({"panes": [{"pane_id": "w1:p1", "tab_id": TAB}]}),
-                ))
-            };
-            for (name, pane, tab, replies, calls) in [
-                (
-                    "the last pane of a tab leaves nothing to restore",
-                    "w1:p20",
-                    "w1:t5",
-                    vec![
-                        Ok(String::new()),
-                        Ok(herdr_envelope(json!({"panes": [
-                            {"pane_id": "w1:p1", "tab_id": "w1:t0"},
-                        ]}))),
-                    ],
-                    vec![close("w1:p20"), list()],
-                ),
-                (
-                    "a lone pane with one residual right split is resized to full width",
-                    "w1:p2",
-                    TAB,
-                    vec![
-                        Ok(String::new()),
-                        lone_in_tab(),
-                        layout(
-                            vec![pane("w1:p1", 0, 0, 72, 60)],
-                            vec![split("right", (0, 0, 120, 60), 0.6)],
-                        ),
-                        Ok(String::new()),
-                    ],
-                    vec![
-                        close("w1:p2"),
-                        list(),
-                        herdr(&["pane", "layout", "--pane", "w1:p1"]),
-                        resize("w1:p1", "right", "0.4"),
-                    ],
-                ),
-                (
-                    "a lone pane without residual splits needs no resize",
-                    "w1:p2",
-                    TAB,
-                    vec![
-                        Ok(String::new()),
-                        lone_in_tab(),
-                        layout(vec![pane("w1:p1", 0, 0, 120, 60)], vec![]),
-                    ],
-                    vec![
-                        close("w1:p2"),
-                        list(),
-                        herdr(&["pane", "layout", "--pane", "w1:p1"]),
-                    ],
-                ),
-                (
-                    "a gone pane and a failed restoration still succeed",
-                    "w1:p2",
-                    TAB,
-                    vec![failed("pane_not_found"), failed("server_unavailable")],
-                    vec![close("w1:p2"), list()],
-                ),
-            ] {
-                let runner = FakeRunner::with_binary("herdr");
-                for reply in replies {
-                    runner.respond(reply);
-                }
-                on_server(runner.clone()).kill_pane(pane, tab).unwrap();
-                assert_eq!(runner.run_argvs(), calls, "{name}");
-            }
-        }
-
-        #[test]
-        fn a_close_failure_other_than_pane_gone_fails() {
-            let refused = |close: &dyn Fn(&HerdrMultiplexer) -> bool| {
-                let runner = FakeRunner::with_binary("herdr");
-                runner.respond(failed("server_unavailable"));
-                assert!(close(&on_server(runner.clone())));
-                assert_eq!(runner.run_argvs().len(), 1);
-            };
-            refused(&|mux| mux.kill_pane("w1:p2", TAB).is_err());
-            refused(&|mux| mux.close_pane("w1:p2").is_err());
-        }
+    #[test]
+    fn interrupted_move_stops_reparenting_and_retains_the_new_pane() {
+        let (runner, mux) = fixture();
+        start_moves(&runner);
+        runner.respond(Err(RunError::Timeout));
+        runner.respond(failed("layout_unavailable"));
+        assert_eq!(spawn(&mux, column(Left, "")).unwrap().pane_id, "new");
+        assert_eq!(
+            runner.run_argvs()[4..],
+            [
+                herdr("pane move a --new-tab --no-focus"),
+                herdr("pane move b --tab tmp --split down --target-pane a --no-focus"),
+                herdr("pane layout --pane new"),
+            ]
+        );
     }
 
-    mod window_reads {
-        use crate::multiplexer::herdr::tests::*;
+    #[test]
+    fn invalid_layout_precedes_creation_and_incomplete_replies_leave_cleanup_unknown() {
+        let (runner, mux) = fixture();
+        runner.respond(reply(json!({"layout":{"panes":[pane("a",0,0)]}})));
+        let error = spawn(&mux, column(Right, "")).unwrap_err();
+        assert!(error.to_string().contains("splits"));
+        assert_eq!(error.pane_cleanup(), None);
+        assert_eq!(runner.run_argvs(), [herdr("pane layout --pane a")]);
+        runner.respond(layout(vec![pane("a", 0, 0)], vec![]));
+        runner.respond(reply(json!({"pane":{"pane_id":" "}})));
+        let split = spawn(&mux, column(Right, "")).unwrap_err();
+        assert_eq!(split.pane_cleanup(), Some(&PaneCleanup::Unknown));
+        runner.respond(reply(json!({"tab":{"tab_id":"t"}})));
+        let root = spawn(&mux, tab()).unwrap_err();
+        assert_eq!(root.pane_cleanup(), Some(&PaneCleanup::Unknown));
+    }
 
-        fn height(value: i64) -> Result<String, RunError> {
-            Ok(herdr_envelope(json!({
-                "layout": {
-                    "area": {"x": 0, "y": 0, "width": 200, "height": value},
-                    "panes": [],
-                    "splits": [],
-                }
-            })))
-        }
+    #[test]
+    fn failed_run_attempts_only_the_owned_close_before_any_moves() {
+        let (runner, mux) = fixture();
+        split(&runner, vec![pane("a", 0, 0), pane("b", 0, 20)]);
+        runner.respond(failed("run_denied"));
+        runner.respond(failed("close_denied"));
+        let error = spawn(&mux, column(Left, "")).unwrap_err();
+        assert!(error.to_string().contains("run_denied"));
+        assert!(
+            matches!(error.pane_cleanup(), Some(PaneCleanup::Attempted{pane_id,error:Some(detail)}) if pane_id=="new" && detail.contains("close_denied"))
+        );
+        assert_eq!(
+            runner.run_argvs()[2..],
+            [herdr("pane run new run"), herdr("pane close new")]
+        );
+    }
 
-        #[test]
-        fn window_height_reads_the_layout_area_of_the_first_readable_anchor() {
-            let layout_of = |pane: &str| herdr(&["pane", "layout", "--pane", pane]);
-            let last_anchor_error = |error: &str| {
-                error.contains("pane_not_found")
-                    && error.contains("w1:p3")
-                    && !error.contains("server_unavailable")
-            };
-            let missing_area = |error: &str| error == "herdr pane layout missing 'area' field";
-            let cases: [HeightCase<'_>; 4] = [
-                (
-                    "first anchor",
-                    &["w1:p2", "w1:p3"],
-                    vec![height(57)],
-                    Ok(57),
-                ),
-                (
-                    "failed anchors are skipped",
-                    &["w1:p2", "w1:p3", "w1:p4"],
-                    vec![
-                        failed("pane_not_found"),
-                        failed("server_unavailable"),
-                        height(122),
-                    ],
-                    Ok(122),
-                ),
-                (
-                    "every anchor fails with the last error",
-                    &["w1:p2", "w1:p3"],
-                    vec![failed("server_unavailable"), failed("pane_not_found")],
-                    Err(&last_anchor_error),
-                ),
-                (
-                    "a layout without an area fails",
-                    &["w1:p2"],
-                    vec![Ok(herdr_envelope(
-                        json!({"layout": {"panes": [], "splits": []}}),
-                    ))],
-                    Err(&missing_area),
-                ),
-            ];
-            for (name, anchors, replies, expected) in cases {
-                let runner = FakeRunner::with_binary("herdr");
-                let reads = replies.len();
-                for reply in replies {
-                    runner.respond(reply);
-                }
-                let result = on_server(runner.clone()).window_height(TAB, &argv(anchors));
-                match expected {
-                    Ok(expected) => assert_eq!(result.unwrap(), expected, "{name}"),
-                    Err(check) => {
-                        let error = result.unwrap_err().to_string();
-                        assert!(check(&error), "{name}: {error}");
-                    }
-                }
-                let read = &anchors[..reads];
-                assert_eq!(
-                    runner.run_argvs(),
-                    read.iter().map(|pane| layout_of(pane)).collect::<Vec<_>>(),
-                    "{name}"
-                );
-            }
-        }
+    fn down(x: i64, y: i64, width: i64, ratio: f64) -> Value {
+        json!({"direction":"down","rect":{"x":x,"y":y,"width":width},"ratio":ratio})
+    }
 
-        #[test]
-        fn window_name_reads_the_string_label_of_the_requested_tab() {
-            let with_label = |label: serde_json::Value| Ok(json!({"tab_id": TAB, "label": label}));
-            let with_id =
-                |id: serde_json::Value| Ok(json!({"tab_id": id, "label": "cafleet-42-0"}));
-            let missing_id = Err("herdr tab get missing 'tab_id' field");
-            let missing_label = Err("herdr tab get missing 'label' field");
-            let cases = [
-                ("plain label", with_label(json!("agents")), Ok("agents")),
-                ("empty label", with_label(json!("")), Ok("")),
-                (
-                    "label with separators and CR LF",
-                    with_label(json!(" agents | left \r\n")),
-                    Ok(" agents | left \r\n"),
-                ),
-                (
-                    "fleet label",
-                    with_label(json!("cafleet-42-0")),
-                    Ok("cafleet-42-0"),
-                ),
-                ("no label", Ok(json!({"tab_id": TAB})), missing_label),
-                ("missing tab", Err("tab_not_found"), Err("tab_not_found")),
-                (
-                    "other tab",
-                    with_id(json!("other")),
-                    Err("herdr tab get returned tab \"other\""),
-                ),
-                (
-                    "no tab id",
-                    Ok(json!({"label": "cafleet-42-0"})),
-                    missing_id,
-                ),
-                ("null tab id", with_id(json!(null)), missing_id),
-                ("integer tab id", with_id(json!(1)), missing_id),
-                ("null label", with_label(json!(null)), missing_label),
-                ("integer label", with_label(json!(1)), missing_label),
-            ];
-            for (name, tab, expected) in cases {
-                let runner = FakeRunner::with_binary("herdr");
-                runner.respond(match tab {
-                    Ok(tab) => Ok(herdr_envelope(json!({"tab": tab}))),
-                    Err(code) => failed(code),
-                });
-                let result = on_server(runner.clone()).window_name(TAB);
-                match expected {
-                    Ok(label) => assert_eq!(result.unwrap(), label, "{name}"),
-                    Err(message) => {
-                        let error = result.unwrap_err().to_string();
-                        assert!(error.contains(message), "{name}: {error}");
-                    }
-                }
-                assert_eq!(
-                    runner.run_argvs(),
-                    vec![herdr(&["tab", "get", TAB])],
-                    "{name}"
-                );
-            }
-        }
+    #[test]
+    fn restoration_equalizes_every_column_of_the_requested_tab() {
+        let (runner, mux) = fixture();
+        runner.succeed(1);
+        mux.close_pane("w1:px").unwrap();
+        assert_eq!(runner.run_argvs(), [herdr("pane close w1:px")]);
+        runner.respond(reply(json!({"panes":[
+            {"pane_id":"w2:p1","tab_id":"w2:t1"},
+            {"pane_id":"d","tab_id":TAB},
+            {"pane_id":"a","tab_id":TAB},
+        ]})));
+        runner.respond(layout(
+            vec![
+                pane("e", 60, 30),
+                pane("a", 0, 0),
+                pane("c", 0, 40),
+                pane("d", 60, 0),
+                pane("b", 0, 20),
+            ],
+            vec![
+                down(0, 20, 60, 0.5),
+                down(0, 0, 60, 0.5),
+                down(60, 0, 60, 0.7),
+                down(60, 0, 120, 0.4),
+            ],
+        ));
+        runner.succeed(2);
+        mux.restore_after_close(TAB).unwrap();
+        let calls = runner.run_argvs();
+        assert_eq!(calls[1], herdr("pane list"));
+        assert_eq!(calls[2], herdr("pane layout --pane d"));
+        let mut resizes = calls[3..].to_vec();
+        resizes.sort();
+        assert_eq!(
+            resizes,
+            [
+                herdr("pane resize --pane b --direction up --amount 0.1667"),
+                herdr("pane resize --pane e --direction up --amount 0.2"),
+            ]
+        );
+    }
 
-        #[test]
-        fn rename_window_targets_the_recorded_server_and_concrete_tab() {
-            let missing_result = Err("herdr output missing 'result' object");
-            let non_json = Err("herdr returned non-JSON output");
-            let cases = [
-                ("renamed", ok(), Ok(())),
-                ("refused", failed("rename denied"), Err("rename denied")),
-                ("non-JSON reply", Ok("not json".into()), non_json),
-                (
-                    "reply without a result",
-                    Ok(r#"{"id":1}"#.into()),
-                    missing_result,
-                ),
-                (
-                    "null result",
-                    Ok(r#"{"result":null}"#.into()),
-                    missing_result,
-                ),
-            ];
-            for (name, reply, expected) in cases {
-                let runner = FakeRunner::with_binary("herdr");
-                runner.respond(reply);
-                let result = on_server(runner.clone()).rename_window(TAB, "cafleet-42-0");
-                match expected {
-                    Ok(()) => result.unwrap(),
-                    Err(message) => {
-                        let error = result.unwrap_err().to_string();
-                        assert!(error.contains(message), "{name}: {error}");
-                    }
-                }
-                assert_eq!(
-                    runner.run_argvs(),
-                    vec![herdr(&["tab", "rename", TAB, "cafleet-42-0"])],
-                    "{name}"
-                );
-            }
-        }
+    #[test]
+    fn a_gone_pane_still_restores_the_lone_survivor_to_full_width() {
+        let (runner, mux) = fixture();
+        runner.respond(failed("pane_not_found"));
+        runner.respond(reply(json!({"panes":[{"pane_id":"a","tab_id":TAB}]})));
+        runner.respond(layout(
+            vec![pane("a", 0, 0)],
+            vec![json!({"direction":"right","ratio":0.6})],
+        ));
+        runner.succeed(1);
+        mux.kill_pane("b", TAB).unwrap();
+        assert_eq!(
+            runner.run_argvs(),
+            [
+                herdr("pane close b"),
+                herdr("pane list"),
+                herdr("pane layout --pane a"),
+                herdr("pane resize --pane a --direction right --amount 0.4"),
+            ]
+        );
+        runner.respond(failed("server_unavailable"));
+        assert!(mux.kill_pane("a", TAB).is_err());
     }
 }

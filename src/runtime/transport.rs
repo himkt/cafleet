@@ -633,13 +633,6 @@ impl Transport {
     pub(super) fn take_input_drain(&mut self) -> Option<DrainedInput> {
         self.input_drain.take()
     }
-    /// The human generation and output sequence of the retained drain proof.
-    #[cfg(test)]
-    pub(super) fn drained(&self) -> Option<(u64, u64)> {
-        self.input_drain
-            .as_ref()
-            .map(|drain| (drain.human_generation, drain.output_seq))
-    }
     pub(super) fn drain_blocker(&self) -> Option<&str> {
         self.drain_blocker.as_deref()
     }
@@ -1340,12 +1333,6 @@ impl TerminalState {
         self.resize_seq = sequence;
         Ok(())
     }
-    /// A fresh terminal of the capture's size with each captured row written at its row
-    /// position, carrying exactly the cursor and screen mode the capture reports.
-    #[cfg(test)]
-    pub(crate) fn replay(capture: &crate::multiplexer::ScreenCapture) -> Result<ScreenSnapshot> {
-        Self::replay_rows(capture, 0..capture.rows)
-    }
 
     #[cfg(test)]
     pub(crate) fn replay_rows(
@@ -1401,8 +1388,6 @@ impl TerminalState {
         sequence: u64,
         #[cfg(test)] title: &std::sync::Mutex<String>,
     ) -> ScreenSnapshot {
-        #[cfg(test)]
-        test_support::SNAPSHOT_COUNT.with(|count| count.set(count.get() + 1));
         let TerminalSize { rows, cols } = view.size().into();
         ScreenSnapshot {
             #[cfg(test)]
@@ -1437,3812 +1422,531 @@ impl Display for cafleet_terminal::attached::Output<'_> {
 
 #[cfg(test)]
 mod tests {
-    use crate::runtime::transport::test_support::FakeDisplay;
-    use crate::runtime::transport::test_support::FakeInput;
-    use crate::runtime::transport::test_support::FakePty;
-    use crate::runtime::transport::test_support::Observer;
+    use crate::runtime::test_support::virtual_clock;
+    use crate::runtime::transport::test_support::{FakeDisplay, FakeInput, FakePty, Observer};
     use crate::runtime::transport::*;
-
-    #[test]
-    fn runner_transport_bracketed_paste_selection_follows_the_child_mode_2004() {
-        let mut transport = transport();
-        let mut pty = FakePty::new(b"", 1);
-        assert!(!transport.bracketed_paste());
-        pty.output.chunks.push_back(b"\x1b[?2004h".to_vec());
-        one_tick(&mut transport, &mut FakeInput::default(), &mut pty);
-        assert!(transport.bracketed_paste());
-        pty.output.chunks.push_back(b"\x1b[?2004l".to_vec());
-        one_tick(&mut transport, &mut FakeInput::default(), &mut pty);
-        assert!(!transport.bracketed_paste());
-    }
-
-    #[test]
-    fn runner_terminal_cursor_updates_and_resize_remain_consistent_with_dimensions() {
-        let mut terminal = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
-        terminal.feed(b"\x1b[4;7Hchoice").unwrap();
-        let before = terminal.snapshot();
-        assert_eq!(before.cursor, Some((3, 12)));
-        terminal
-            .resize(TerminalSize {
-                rows: 40,
-                cols: 120,
-            })
-            .unwrap();
-        let resized = terminal.snapshot();
-        assert_eq!((resized.rows, resized.cols), (40, 120));
-        assert!(resized.view().contents().contains("choice"));
-        assert_eq!(resized.screen_seq, before.screen_seq + 1);
-    }
-
-    const EMOJI_WITH_TWO_PRESENTATION_SELECTORS: &[u8] = b"\xe2\x98\xba\xef\xb8\x8f\xef\xb8\x8f";
-
-    #[test]
-    fn runner_transport_resizes_the_pty_to_the_pane_size_while_the_screen_stays_two_columns_wide() {
-        let mut transport = Transport::new(
-            TerminalSize { rows: 1, cols: 1 },
-            TransportLimits {
-                input_bytes: 65536,
-                display_bytes: 65536,
-                bytes_per_tick: 16384,
-            },
-            Arc::new(TestClock::starting_at(Instant::now())),
-        )
-        .unwrap();
-        let created = transport.snapshot();
-        assert_eq!((created.rows, created.cols), (1, 2));
-        let mut pty = FakePty::new(
-            EMOJI_WITH_TWO_PRESENTATION_SELECTORS,
-            EMOJI_WITH_TWO_PRESENTATION_SELECTORS.len(),
-        );
-        one_tick(&mut transport, &mut FakeInput::default(), &mut pty);
-        let panes = [
-            TerminalSize { rows: 1, cols: 2 },
-            TerminalSize { rows: 1, cols: 1 },
-        ];
-        for pane in panes {
-            let before = transport.snapshot().screen_seq;
-            transport.resize(&mut pty, pane).unwrap();
-            assert_eq!(transport.screen_seq(), before + 1, "resize to {pane:?}");
-            assert_eq!(
-                transport.resize_generation(),
-                before + 1,
-                "resize to {pane:?}"
-            );
-            pty.output
-                .chunks
-                .push_back(EMOJI_WITH_TWO_PRESENTATION_SELECTORS.to_vec());
-            one_tick(&mut transport, &mut FakeInput::default(), &mut pty);
-            let resized = transport.snapshot();
-            assert_eq!(
-                (resized.rows, resized.cols),
-                (1, 2),
-                "the screen model after the pane resize to {pane:?}"
-            );
-            assert!(
-                resized.screen_seq > before,
-                "the runner keeps consuming child output after the pane resize to {pane:?}"
-            );
-        }
-        assert_eq!(
-            pty.sizes, panes,
-            "the PTY receives every pane size unchanged"
-        );
-    }
-
-    #[test]
-    fn duplicate_pane_sizes_preserve_screen_and_manual_submit_evidence() {
-        let initial = TerminalSize { rows: 20, cols: 80 };
-        let narrow = TerminalSize { rows: 20, cols: 65 };
-        let mut transport = Transport::new(
-            initial,
-            TransportLimits {
-                input_bytes: 1024,
-                display_bytes: 1024,
-                bytes_per_tick: 128,
-            },
-            crate::runtime::test_support::virtual_clock(),
-        )
-        .unwrap();
-        transport.set_preview_submit(b"\r");
-        let mut pty = FakePty::new(b"original draft", 128);
-        one_tick(&mut transport, &mut FakeInput::default(), &mut pty);
-        let initial_sequence = transport.screen_seq();
-        let initial_resize = transport.resize_generation();
-        transport.resize(&mut pty, initial).unwrap();
-        assert_eq!(transport.screen_seq(), initial_sequence);
-        assert_eq!(transport.resize_generation(), initial_resize);
-        assert!(transport.preview_screen_current());
-        assert!(pty.sizes.is_empty());
-
-        transport.resize(&mut pty, narrow).unwrap();
-        assert!(transport.screen_seq() > initial_sequence);
-        assert!(transport.resize_generation() > initial_resize);
-        assert!(!transport.preview_screen_current());
-        pty.output
-            .chunks
-            .push_back(b"\x1b[2J\x1b[Hcurrent draft".to_vec());
-        one_tick(&mut transport, &mut FakeInput::default(), &mut pty);
-        let repainted = transport.screen_seq();
-        let resize = transport.resize_generation();
-        let proof = Arc::new(());
-        transport.verify_preview_chat(repainted, &proof);
-
-        transport.resize(&mut pty, narrow).unwrap();
-        transport.resize(&mut pty, narrow).unwrap();
-        assert_eq!(pty.sizes, [narrow]);
-        assert_eq!(transport.screen_seq(), repainted);
-        assert_eq!(transport.resize_generation(), resize);
-        assert!(transport.preview_screen_current());
-        one_tick(&mut transport, &mut FakeInput::new(b"\r", 128), &mut pty);
-        assert_eq!(pty.written, b"\r");
-        assert_eq!(transport.verified_manual_submit(), Some((1, repainted)));
-        assert!(!transport.preview_screen_current());
-
-        transport.resize(&mut pty, initial).unwrap();
-        pty.output.chunks.push_back(b"\x1b[2J\x1b[H".to_vec());
-        one_tick(&mut transport, &mut FakeInput::default(), &mut pty);
-        assert!(transport.preview_screen_current());
-        assert_eq!(transport.verified_manual_submit(), Some((1, repainted)));
-    }
-
-    mod capture_replay {
-        use crate::multiplexer::ScreenCapture;
-        use crate::runtime::transport::*;
-
-        fn capture(
-            (rows, cols): (u16, u16),
-            cursor: Option<(u16, u16)>,
-            alternate_screen: Option<bool>,
-            body: &str,
-        ) -> ScreenCapture {
-            ScreenCapture {
-                rows,
-                cols,
-                cursor,
-                alternate_screen,
-                body: body.to_owned(),
-            }
-        }
-
-        fn rows_of(snapshot: &ScreenSnapshot) -> Vec<String> {
-            snapshot.view().rows(0, snapshot.cols).collect()
-        }
-
-        #[test]
-        fn a_tmux_capture_replays_every_row_at_its_position_with_its_cursor_and_screen_mode() {
-            for alternate in [false, true] {
-                let snapshot = TerminalState::replay(&capture(
-                    (4, 20),
-                    Some((3, 8)),
-                    Some(alternate),
-                    "row one\nrow two\n\nlast row\n",
-                ))
-                .unwrap();
-                assert_eq!((snapshot.rows, snapshot.cols), (4, 20), "{alternate}");
-                assert_eq!(
-                    rows_of(&snapshot),
-                    ["row one", "row two", "", "last row"],
-                    "{alternate}"
-                );
-                assert_eq!(snapshot.cursor, Some((3, 8)), "{alternate}");
-                assert_eq!(snapshot.alternate_screen, Some(alternate));
-                assert_eq!(
-                    snapshot.view().alternate_screen(),
-                    alternate,
-                    "the replay enters the alternate screen exactly when the capture is on it"
-                );
-            }
-        }
-
-        #[test]
-        fn a_full_width_row_leaves_the_next_row_at_its_own_position() {
-            let full = "0123456789";
-            let snapshot = TerminalState::replay(&capture(
-                (3, 10),
-                Some((2, 0)),
-                Some(false),
-                &format!("{full}\nnext\nlast\n"),
-            ))
-            .unwrap();
-            assert_eq!(rows_of(&snapshot), [full, "next", "last"]);
-        }
-
-        #[test]
-        fn a_herdr_capture_replays_crlf_styled_rows_without_cursor_or_screen_mode() {
-            let snapshot = TerminalState::replay(&capture(
-                (3, 30),
-                None,
-                None,
-                "› \x1b[2mAsk anything\x1b[0m\r\n\r\nstatus line\r\n",
-            ))
-            .unwrap();
-            assert_eq!((snapshot.rows, snapshot.cols), (3, 30));
-            assert_eq!(rows_of(&snapshot), ["› Ask anything", "", "status line"]);
-            assert!(
-                snapshot.view().cell(0, 2).unwrap().dim(),
-                "the replay keeps the captured cell styles"
-            );
-            assert!(!snapshot.view().cell(2, 0).unwrap().dim());
-            assert_eq!(snapshot.cursor, None);
-            assert_eq!(snapshot.alternate_screen, None);
-            assert!(!snapshot.view().alternate_screen());
-        }
-
-        #[test]
-        fn a_body_without_its_trailing_blank_rows_replays_at_the_viewport_height() {
-            let snapshot = TerminalState::replay(&capture(
-                (5, 20),
-                None,
-                None,
-                "\r\nfirst row\r\n\r\nlast row\r\n",
-            ))
-            .unwrap();
-            assert_eq!((snapshot.rows, snapshot.cols), (5, 20));
-            assert_eq!(rows_of(&snapshot), ["", "first row", "", "last row", ""]);
-        }
-
-        #[test]
-        fn a_herdr_capture_preserves_rows_wider_than_its_layout() {
-            let snapshot = TerminalState::replay(&capture(
-                (3, 5),
-                None,
-                None,
-                "\x1b[2m12345678界\x1b[0m\r\nnext\r\nlast\r\n",
-            ))
-            .unwrap();
-            assert_eq!((snapshot.rows, snapshot.cols), (3, 10));
-            assert_eq!(rows_of(&snapshot), ["12345678界", "next", "last"]);
-        }
-
-        #[test]
-        fn every_runner_snapshot_carries_its_cursor_and_screen_mode() {
-            let mut terminal = TerminalState::new(TerminalSize { rows: 5, cols: 20 }).unwrap();
-            terminal.feed(b"\x1b[2;4Hx").unwrap();
-            let primary = terminal.snapshot();
-            assert_eq!(primary.cursor, Some((1, 4)));
-            assert_eq!(primary.alternate_screen, Some(false));
-            terminal.feed(b"\x1b[?1049h").unwrap();
-            assert_eq!(terminal.snapshot().alternate_screen, Some(true));
-        }
-    }
-
-    #[test]
-    fn runner_transport_visits_a_transient_screen_before_a_later_clear_in_one_fragment() {
-        let mut terminal = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
-        let mut observer = Observer::default();
-        terminal
-            .feed_observed(b"candidate request\x1b[2J\x1b[Hcomposer", &mut observer)
-            .unwrap();
-        assert_eq!(
-            observer.screens,
-            [
-                (17, "candidate request".to_owned()),
-                (18, "candidate request".to_owned()),
-                (21, String::new()),
-                (22, String::new()),
-                (32, "composer".to_owned()),
-            ]
-        );
-    }
-
-    #[test]
-    fn observed_snapshots_copy_the_title_and_sequence_only_when_requested() {
-        use crate::runtime::transport::test_support::SNAPSHOT_COUNT;
-
-        #[derive(Default)]
-        struct SelectiveObserver {
-            steps: usize,
-            snapshots: Vec<(u64, String)>,
-        }
-
-        impl ScreenObserver for SelectiveObserver {
-            fn observe(&mut self, screen: &ScreenSnapshot) -> Result<()> {
-                self.snapshots
-                    .push((screen.screen_seq, screen.title.clone()));
-                Ok(())
-            }
-
-            fn observe_step(&mut self, snapshot: impl FnOnce() -> ScreenSnapshot) -> Result<()> {
-                self.steps += 1;
-                if matches!(self.steps, 3 | 6) {
-                    self.observe(&snapshot())?;
-                }
-                Ok(())
-            }
-
-            fn input_health(&self) -> ObservationHealth {
-                unreachable!("observation does not quiesce input")
-            }
-
-            fn parser_failure(&mut self) -> Result<()> {
-                panic!("the OSC title feed must succeed")
-            }
-        }
-
-        let mut terminal = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
-        terminal.feed(b"ready").unwrap();
-        terminal
-            .resize(TerminalSize { rows: 25, cols: 80 })
-            .unwrap();
-        let mut observer = SelectiveObserver::default();
-        SNAPSHOT_COUNT.set(0);
-        let first = b"\x1b]0;first\xff\x07";
-        let next = b"\x1b]2;next\x07";
-        let input = [first.as_slice(), next.as_slice(), b"tail"].concat();
-        terminal.feed_observed(&input, &mut observer).unwrap();
-        terminal.feed_observed(b"", &mut observer).unwrap();
-
-        assert_eq!(observer.steps, 7);
-        assert_eq!(SNAPSHOT_COUNT.get(), 2);
-        assert_eq!(
-            observer.snapshots,
-            [
-                (6 + first.len() as u64, "first�".to_owned()),
-                (6 + (first.len() + next.len()) as u64, "next".to_owned()),
-            ]
-        );
-        assert_eq!(terminal.sequence, 6 + input.len() as u64);
-        assert_eq!(terminal.child_output_seq, terminal.sequence);
-        assert_eq!(terminal.resize_seq, 6);
-    }
-
-    #[test]
-    fn child_sequence_overflow_fences_observation_before_any_step_of_the_read() {
-        #[derive(Default)]
-        struct FailureObserver {
-            observations: usize,
-            parser_failures: usize,
-        }
-
-        impl ScreenObserver for FailureObserver {
-            fn observe(&mut self, _: &ScreenSnapshot) -> Result<()> {
-                self.observations += 1;
-                Ok(())
-            }
-
-            fn input_health(&self) -> ObservationHealth {
-                unreachable!("observation does not quiesce input")
-            }
-
-            fn parser_failure(&mut self) -> Result<()> {
-                self.parser_failures += 1;
-                Ok(())
-            }
-        }
-
-        let mut transport = transport();
-        let mut human = FakeInput::default();
-        let mut display = FakeDisplay::default();
-        let mut observer = FailureObserver::default();
-        let mut pty = FakePty::new(b"a\rb", 16);
-        transport.terminal.sequence = u64::MAX - 2;
-        let before = transport.snapshot();
-        let previous_child = transport.terminal.child_output_seq;
-        let previous_resize = transport.terminal.resize_seq;
-
-        let result = transport.tick(&mut human, &mut pty, &mut display, &mut observer);
-        assert!(
-            matches!(result, Err(ref err) if err.message().contains("terminal sequence exhausted"))
-        );
-        assert_eq!(observer.parser_failures, 1);
-        assert_eq!(observer.observations, 0);
-        assert!(!transport.observation_complete());
-        assert!(transport.observation_remainder.is_none());
-        assert_eq!(transport.screen_seq(), before.screen_seq);
-        assert_eq!(
-            transport.snapshot().view().contents(),
-            before.view().contents()
-        );
-        assert_eq!(transport.terminal.child_output_seq, previous_child);
-        assert_eq!(transport.terminal.resize_seq, previous_resize);
-
-        pty.output.chunks.push_back(b"x".to_vec());
-        transport
-            .tick(&mut human, &mut pty, &mut display, &mut observer)
-            .unwrap();
-        assert!(!transport.observation_complete());
-    }
-
-    use crate::runtime::observation::test_support::controller::fixture_clock;
-    use crate::runtime::transport::REPLY_PREFIX_BOUND;
-    use crate::runtime::writer::test_support::Hooks;
-    use crate::runtime::writer::test_support::Release;
-    use crate::runtime::writer::test_support::WriterFixture;
-    use crate::runtime::writer::test_support::committed;
-    use crate::runtime::writer::test_support::start;
-    use crate::runtime::writer::test_support::transition;
     use crate::time::Clock as _;
     use crate::time::test_support::TestClock;
-    use std::cell::Cell;
-    use std::cell::RefCell;
-    use std::io;
-    use std::io::ErrorKind;
-    use std::panic::AssertUnwindSafe;
-    use std::panic::catch_unwind;
-    use std::panic::resume_unwind;
-    use std::rc::Rc;
-    use std::time::Duration;
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Site {
-        Human,
-        ManualWrite,
-        Child,
-        DisplayWrite,
-        Flush,
-        Observe,
-        Health,
-    }
-
-    /// The harness's endpoint call trace and the virtual clock every fake endpoint reads.
-    struct Recorder {
-        sites: RefCell<Vec<Site>>,
+    struct Link {
+        transport: Transport,
+        human: FakeInput,
+        pty: FakePty,
+        display: FakeDisplay,
+        observer: Observer,
         clock: Arc<TestClock>,
-    }
-
-    impl std::ops::Deref for Recorder {
-        type Target = RefCell<Vec<Site>>;
-
-        fn deref(&self) -> &Self::Target {
-            &self.sites
-        }
-    }
-
-    impl Recorder {
-        /// Advances the virtual clock just past `deadline`, as a call blocking that long would.
-        fn block_past(&self, deadline: Instant) {
-            self.clock.advance(
-                deadline.saturating_duration_since(self.clock.now()) + Duration::from_millis(1),
-            );
-        }
-    }
-
-    type Trace = Rc<Recorder>;
-
-    #[derive(Debug)]
-    enum Read {
-        Data(Vec<u8>),
-        Interrupted,
-        Eof,
-        Error(ErrorKind),
-    }
-
-    #[derive(Debug)]
-    struct ReadRecord {
-        capacity: usize,
-        count: Option<usize>,
-        entered: Instant,
-        returned: Instant,
-    }
-
-    struct Reader {
-        steps: VecDeque<Read>,
-        fill: Option<u8>,
-        width: usize,
-        delay_until: Option<Instant>,
-        calls: Vec<ReadRecord>,
-        bytes: Vec<u8>,
-        trace: Trace,
-        site: Site,
-    }
-
-    impl Reader {
-        fn new(site: Site, trace: &Trace, steps: impl IntoIterator<Item = Read>) -> Self {
-            Self {
-                steps: steps.into_iter().collect(),
-                fill: None,
-                width: usize::MAX,
-                delay_until: None,
-                calls: Vec::new(),
-                bytes: Vec::new(),
-                trace: trace.clone(),
-                site,
-            }
-        }
-
-        fn data(site: Site, trace: &Trace, bytes: &[u8], width: usize) -> Self {
-            assert!(width > 0);
-            Self::new(
-                site,
-                trace,
-                bytes.chunks(width).map(|b| Read::Data(b.to_vec())),
-            )
-        }
-    }
-
-    impl ByteInput for Reader {
-        fn try_read(&mut self, target: &mut [u8]) -> io::Result<usize> {
-            assert!(!target.is_empty(), "an actual read has positive capacity");
-            let entered = self.trace.clock.now();
-            self.trace.borrow_mut().push(self.site);
-            if let Some(until) = self.delay_until.take() {
-                self.trace.block_past(until);
-            }
-            let result = match self.steps.pop_front() {
-                Some(Read::Data(mut bytes)) => {
-                    assert!(!bytes.is_empty());
-                    let count = target.len().min(bytes.len()).min(self.width);
-                    target[..count].copy_from_slice(&bytes[..count]);
-                    bytes.drain(..count);
-                    if !bytes.is_empty() {
-                        self.steps.push_front(Read::Data(bytes));
-                    }
-                    Ok(count)
-                }
-                Some(Read::Interrupted) => Err(ErrorKind::Interrupted.into()),
-                Some(Read::Eof) => Ok(0),
-                Some(Read::Error(kind)) => Err(io::Error::new(kind, "fixture read failure")),
-                None => match self.fill {
-                    Some(byte) => {
-                        let count = target.len().min(self.width);
-                        target[..count].fill(byte);
-                        Ok(count)
-                    }
-                    None => Err(ErrorKind::WouldBlock.into()),
-                },
-            };
-            if let Ok(count) = result {
-                self.bytes.extend_from_slice(&target[..count]);
-            }
-            self.calls.push(ReadRecord {
-                capacity: target.len(),
-                count: result.as_ref().ok().copied(),
-                entered,
-                returned: self.trace.clock.now(),
-            });
-            result
-        }
-    }
-
-    struct DrainPty {
-        reader: Reader,
-        offered: Vec<Vec<u8>>,
-        bytes: Vec<u8>,
-        max_write: usize,
-        write_error: Option<ErrorKind>,
-        resize_error: bool,
-    }
-
-    impl DrainPty {
-        fn new(trace: &Trace) -> Self {
-            Self {
-                reader: Reader::new(Site::Child, trace, []),
-                offered: Vec::new(),
-                bytes: Vec::new(),
-                max_write: usize::MAX,
-                write_error: None,
-                resize_error: false,
-            }
-        }
-    }
-
-    impl ByteInput for DrainPty {
-        fn try_read(&mut self, target: &mut [u8]) -> io::Result<usize> {
-            self.reader.try_read(target)
-        }
-    }
-
-    impl PtyIo for DrainPty {
-        fn wait_writable(&mut self, _: Instant) -> io::Result<()> {
-            Ok(())
-        }
-
-        fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            assert!(!bytes.is_empty());
-            self.reader.trace.borrow_mut().push(Site::ManualWrite);
-            self.offered.push(bytes.to_vec());
-            if let Some(kind) = self.write_error {
-                return Err(io::Error::new(kind, "fixture PTY write failure"));
-            }
-            let count = bytes.len().min(self.max_write);
-            self.bytes.extend_from_slice(&bytes[..count]);
-            Ok(count)
-        }
-
-        fn resize(&mut self, _: TerminalSize) -> Result<()> {
-            if self.resize_error {
-                Err(error("fixture resize failure"))
-            } else {
-                Ok(())
-            }
-        }
-
-        fn close(&mut self) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    struct DrainOutput {
-        trace: Trace,
-        offered: Vec<Vec<u8>>,
-        bytes: Vec<u8>,
-        max_write: usize,
-        write_error: Option<ErrorKind>,
-        flush_error: Option<ErrorKind>,
-        flushes: usize,
-    }
-
-    impl DrainOutput {
-        fn new(trace: &Trace) -> Self {
-            Self {
-                trace: trace.clone(),
-                offered: Vec::new(),
-                bytes: Vec::new(),
-                max_write: usize::MAX,
-                write_error: None,
-                flush_error: None,
-                flushes: 0,
-            }
-        }
-    }
-
-    impl Display for DrainOutput {
-        fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            assert!(!bytes.is_empty());
-            self.trace.borrow_mut().push(Site::DisplayWrite);
-            self.offered.push(bytes.to_vec());
-            if let Some(kind) = self.write_error {
-                return Err(io::Error::new(kind, "fixture display write failure"));
-            }
-            let count = bytes.len().min(self.max_write);
-            self.bytes.extend_from_slice(&bytes[..count]);
-            Ok(count)
-        }
-
-        fn try_flush(&mut self) -> io::Result<()> {
-            self.trace.borrow_mut().push(Site::Flush);
-            self.flushes += 1;
-            match self.flush_error {
-                Some(kind) => Err(io::Error::new(kind, "fixture flush failure")),
-                None => Ok(()),
-            }
-        }
-    }
-
-    #[derive(Default)]
-    struct Observations {
-        screens: RefCell<Vec<u64>>,
-        health_reads: Cell<usize>,
-        last_health: RefCell<Option<ObservationHealth>>,
-    }
-
-    struct Measured<O> {
-        inner: O,
-        trace: Trace,
-        facts: Rc<Observations>,
-    }
-
-    impl<O: ScreenObserver> ScreenObserver for Measured<O> {
-        fn observe(&mut self, screen: &ScreenSnapshot) -> Result<()> {
-            self.trace.borrow_mut().push(Site::Observe);
-            self.facts.screens.borrow_mut().push(screen.screen_seq);
-            self.inner.observe(screen)
-        }
-
-        fn parser_failure(&mut self) -> Result<()> {
-            self.inner.parser_failure()
-        }
-
-        fn input_health(&self) -> ObservationHealth {
-            self.trace.borrow_mut().push(Site::Health);
-            self.facts
-                .health_reads
-                .set(self.facts.health_reads.get() + 1);
-            let health = self.inner.input_health();
-            self.facts.last_health.replace(Some(health.clone()));
-            health
-        }
-    }
-
-    struct Harness {
-        fixture: WriterFixture,
-        writer: EventWriter,
-        controller: ObservationController,
-        clock: TestClock,
-        hooks: Arc<Hooks>,
-        release: Option<Release>,
         until: Instant,
-        trace: Trace,
-        observations: Rc<Observations>,
     }
 
-    impl Harness {
+    impl Link {
         fn new() -> Self {
-            let time = Arc::new(TestClock::starting_at(Instant::now()));
-            let until = time.now() + Duration::from_secs(4);
-            let fixture = WriterFixture::new();
-            let controller = ObservationController::new(&fixture.fixture.run, None).unwrap();
-            let hooks = Arc::new(Hooks::default());
-            let release = Some(Release(hooks.clone()));
-            let mut writer = start(&fixture, hooks.clone());
-            writer.set_deadline(until);
+            let clock = virtual_clock();
+            let limits = TransportLimits {
+                input_bytes: 64,
+                display_bytes: 64,
+                bytes_per_tick: 32,
+            };
+            let size = TerminalSize { rows: 24, cols: 80 };
             Self {
-                fixture,
-                writer,
-                controller,
-                clock: fixture_clock(),
-                hooks,
-                release,
-                until,
-                trace: Rc::new(Recorder {
-                    sites: RefCell::default(),
-                    clock: time,
-                }),
-                observations: Rc::default(),
+                transport: Transport::new(size, limits, clock.clone()).unwrap(),
+                human: FakeInput::default(),
+                pty: FakePty::new(b"", 32),
+                display: FakeDisplay::default(),
+                observer: Observer::default(),
+                until: clock.now() + Duration::from_secs(1),
+                clock,
             }
         }
 
-        fn time(&self) -> &Arc<TestClock> {
-            &self.trace.clock
-        }
-
-        /// A transport with these limits on the harness's virtual clock.
-        fn transport(&self, bytes: usize, input: usize, display: usize) -> Transport {
-            Transport::new(
-                TerminalSize { rows: 24, cols: 80 },
-                TransportLimits {
-                    input_bytes: input,
-                    display_bytes: display,
-                    bytes_per_tick: bytes,
-                },
-                self.time().clone(),
-            )
-            .unwrap()
-        }
-
-        fn drain(
-            &mut self,
-            drain_transport: &mut Transport,
-            human: &mut Reader,
-            pty: &mut DrainPty,
-            output: &mut DrainOutput,
-            until: Instant,
-        ) -> Result<InputDrain> {
-            drain_transport.quiesce_for_input(
-                human,
-                pty,
-                output,
-                &mut Measured {
-                    inner: self.controller.observer(&self.writer, &self.clock),
-                    trace: self.trace.clone(),
-                    facts: self.observations.clone(),
-                },
-                until,
+        fn tick(&mut self) -> Result<TransportProgress> {
+            self.transport.tick(
+                &mut self.human,
+                &mut self.pty,
+                &mut self.display,
+                &mut self.observer,
             )
         }
 
-        fn drain_with(
-            &mut self,
-            transport: &mut Transport,
-            io: &mut Endpoints,
-        ) -> Result<InputDrain> {
-            let until = self.until;
-            self.drain(transport, &mut io.human, &mut io.pty, &mut io.output, until)
-        }
-
-        fn tick_with(
-            &mut self,
-            transport: &mut Transport,
-            io: &mut Endpoints,
-        ) -> Result<TransportProgress> {
-            transport.tick(
-                &mut io.human,
-                &mut io.pty,
-                &mut io.output,
-                &mut self.controller.observer(&self.writer, &self.clock),
-            )
-        }
-
-        fn seal(&mut self, drain_transport: &mut Transport) {
-            let mut human = Reader::new(Site::Human, &self.trace, []);
-            let mut pty = DrainPty::new(&self.trace);
-            let mut output = DrainOutput::new(&self.trace);
-            let result = self.drain(
-                drain_transport,
-                &mut human,
-                &mut pty,
-                &mut output,
+        fn drain(&mut self) -> Result<InputDrain> {
+            self.transport.quiesce_for_input(
+                &mut self.human,
+                &mut self.pty,
+                &mut self.display,
+                &mut self.observer,
                 self.until,
-            );
-            assert_eq!(result.unwrap(), InputDrain::Quiescent);
-            assert_eq!(
-                drain_transport.drained(),
-                Some((
-                    drain_transport.human_generation(),
-                    drain_transport.snapshot().screen_seq
-                ))
-            );
-            assert_eq!(human.calls.len(), 1);
-            assert_eq!(pty.reader.calls.len(), 1);
+            )
         }
 
-        fn control(&mut self) {
-            let mut drain_transport = self.transport(64, 64, 64);
-            self.seal(&mut drain_transport);
-            assert!(drain_transport.take_input_drain().is_some());
-            assert!(drain_transport.take_input_drain().is_none());
-            self.reset_observations();
+        fn pending(&mut self) {
+            assert_eq!(self.drain().unwrap(), InputDrain::Pending);
+            assert!(self.transport.take_input_drain().is_none());
         }
 
-        fn reset_observations(&mut self) {
-            self.trace.borrow_mut().clear();
-            self.observations = Rc::default();
-        }
-
-        fn finish(&mut self) {
-            drop(self.release.take());
-            let result = self.writer.finish(self.until);
-            assert!(
-                self.writer.joined(),
-                "writer cleanup has no confirmed join: {result:?}"
-            );
-            assert_eq!(result, (0, 0));
-        }
-    }
-
-    struct Endpoints {
-        human: Reader,
-        pty: DrainPty,
-        output: DrainOutput,
-    }
-
-    impl Endpoints {
-        fn new(trace: &Trace, human: Reader) -> Self {
-            Self {
-                human,
-                pty: DrainPty::new(trace),
-                output: DrainOutput::new(trace),
-            }
-        }
-    }
-
-    fn with_harness(body: impl FnOnce(&mut Harness)) {
-        let mut harness = Harness::new();
-        let primary = catch_unwind(AssertUnwindSafe(|| body(&mut harness)));
-        let cleanup = catch_unwind(AssertUnwindSafe(|| harness.finish()));
-        if let Err(panic) = primary.and(cleanup) {
-            resume_unwind(panic);
-        }
-    }
-
-    fn assert_pending(result: Result<InputDrain>, drain_transport: &mut Transport) {
-        assert_eq!(result.unwrap(), InputDrain::Pending);
-        assert!(drain_transport.take_input_drain().is_none());
-    }
-
-    fn assert_deadline(result: Result<InputDrain>, drain_transport: &mut Transport) {
-        assert!(
-            matches!(result, Err(CafleetError::DeadlineExceeded)),
-            "{result:?}"
-        );
-        assert!(drain_transport.take_input_drain().is_none());
-    }
-
-    fn assert_bounds(human: &Reader, pty: &DrainPty, output: &DrainOutput, bytes: usize) {
-        assert!(human.calls.len() <= 8);
-        assert!(pty.reader.calls.len() <= 8);
-        assert!(pty.offered.len() <= 8);
-        assert!(output.offered.len() <= 8);
-        assert!(output.flushes <= 8);
-        assert!(human.bytes.len() <= bytes);
-        assert!(pty.reader.bytes.len() <= bytes);
-        assert!(pty.bytes.len() <= bytes);
-        assert!(output.bytes.len() <= bytes);
-        assert!(
-            human
-                .calls
-                .iter()
-                .chain(&pty.reader.calls)
-                .all(|r| r.capacity <= bytes.min(16384))
-        );
-    }
-
-    #[test]
-    fn drain_actual_quiet_round_seals_health_without_granting_composer_eligibility() {
-        with_harness(|h| {
-            let mut drain_transport = h.transport(32, 32, 32);
-            assert_eq!(drain_transport.human_generation(), 0);
-            assert!(drain_transport.take_input_drain().is_none());
-            h.seal(&mut drain_transport);
-            assert_eq!(h.observations.health_reads.get(), 1);
-            assert_eq!(
-                *h.trace.borrow(),
-                vec![Site::Human, Site::Child, Site::Flush, Site::Health]
-            );
-            let health = h.observations.last_health.borrow();
-            let health = health.as_ref().expect("actual adapter supplied health");
-            assert!(!health.degraded);
-            assert_eq!(health.pending_count, 0);
-            assert_eq!(
-                health.eligibility,
-                InputEligibility::Hold(GateReason::Unknown)
-            );
-            assert_eq!(
-                serde_json::to_value(health).unwrap(),
-                serde_json::to_value(h.controller.health(&h.writer)).unwrap()
-            );
-            assert!(drain_transport.take_input_drain().is_some());
-            assert!(drain_transport.take_input_drain().is_none());
-        });
-    }
-
-    #[test]
-    fn preview_final_readiness_preserves_late_input_and_consumes_authority_once() {
-        with_harness(|h| {
-            for (name, outer, child, readiness) in [
-                ("quiet", "", "", PreviewReadiness::Ready),
-                ("manual key", "\r", "", PreviewReadiness::Changed),
-                ("redraw", "", "dialog", PreviewReadiness::Changed),
-                ("both", "draft", "dialog", PreviewReadiness::Changed),
-            ] {
-                let mut transport = h.transport(64, 64, 64);
-                h.seal(&mut transport);
-                let proof = transport.take_input_drain().unwrap();
-                let mut human = FakeInput::new(outer.as_bytes(), 64);
-                let mut pty = FakePty::new(child.as_bytes(), 64);
-                assert_eq!(
-                    transport
-                        .preview_ready(&proof, &mut human, &mut pty, h.until)
-                        .unwrap(),
-                    readiness,
-                    "{name}"
-                );
-                let ready = readiness == PreviewReadiness::Ready;
-                let outcome = transport.write_preview(&proof, &mut pty, b"\r", h.until);
-                assert_eq!(
-                    matches!(outcome, Ok(ProgrammaticWrite::Complete { bytes: 1 })),
-                    ready,
-                    "{name}"
-                );
-                assert!(
-                    transport
-                        .write_preview(&proof, &mut pty, b"\r", h.until)
-                        .is_err(),
-                    "{name}"
-                );
-                one_tick(&mut transport, &mut human, &mut pty);
-                assert_eq!(
-                    pty.written,
-                    if ready { b"\r" } else { outer.as_bytes() },
-                    "{name}"
-                );
-                assert_eq!(transport.snapshot().view().contents(), child, "{name}");
-            }
-        });
-    }
-
-    #[test]
-    fn interrupted_preview_read_requires_a_new_proof_with_the_same_screen() {
-        with_harness(|h| {
-            for site in [Site::Human, Site::Child] {
-                let mut transport = h.transport(64, 64, 64);
-                h.seal(&mut transport);
-                let proof = transport.take_input_drain().unwrap();
-                let sequence = transport.screen_seq();
-                let mut human = Reader::new(Site::Human, &h.trace, []);
-                let mut pty = DrainPty::new(&h.trace);
-                match site {
-                    Site::Human => human.steps.push_back(Read::Interrupted),
-                    Site::Child => pty.reader.steps.push_back(Read::Interrupted),
-                    _ => unreachable!(),
-                }
-
-                assert_eq!(
-                    transport
-                        .preview_ready(&proof, &mut human, &mut pty, h.until)
-                        .unwrap(),
-                    PreviewReadiness::Interrupted,
-                    "{site:?}"
-                );
-                assert_eq!(transport.screen_seq(), sequence, "{site:?}");
-                assert!(
-                    transport
-                        .write_preview(&proof, &mut pty, b"\r", h.until)
-                        .is_err(),
-                    "{site:?}"
-                );
-                assert!(pty.bytes.is_empty(), "{site:?}");
-
-                h.seal(&mut transport);
-                let fresh = transport.take_input_drain().unwrap();
-                assert_eq!(transport.screen_seq(), sequence, "{site:?}");
-                assert_eq!(
-                    transport
-                        .preview_ready(&fresh, &mut human, &mut pty, h.until)
-                        .unwrap(),
-                    PreviewReadiness::Ready,
-                    "{site:?}"
-                );
-                assert!(
-                    matches!(
-                        transport.write_preview(&fresh, &mut pty, b"\r", h.until),
-                        Ok(ProgrammaticWrite::Complete { bytes: 1 })
-                    ),
-                    "{site:?}"
-                );
-                assert_eq!(pty.bytes, b"\r", "{site:?}");
-            }
-        });
-    }
-
-    #[test]
-    fn a_preview_write_consumes_one_proof_after_partial_or_zero_progress() {
-        with_harness(|h| {
-            let mut transport = h.transport(64, 64, 64);
-            let mut human = FakeInput::default();
-            let mut pty = FakePty::new(b"", 64);
-            pty.write_steps.extend([
-                Ok(1),
-                Err(ErrorKind::WouldBlock.into()),
-                Err(ErrorKind::Interrupted.into()),
-                Ok(0),
-                Ok(2),
-            ]);
-            let literal = "界".as_bytes();
-            for (name, bytes) in [
-                ("partial scalar", literal),
-                ("would block", &literal[1..]),
-                ("interrupted", &literal[1..]),
-                ("zero byte result", &literal[1..]),
-                ("final continuation", &literal[1..]),
-            ] {
-                h.seal(&mut transport);
-                let proof = transport.take_input_drain().unwrap();
-                assert_eq!(
-                    transport
-                        .preview_ready(&proof, &mut human, &mut pty, h.until)
-                        .unwrap(),
-                    PreviewReadiness::Ready,
-                    "{name}"
-                );
-                let before = pty.offers.len();
-                let result = transport
-                    .write_preview(&proof, &mut pty, bytes, h.until)
-                    .unwrap();
-                match name {
-                    "partial scalar" => assert!(
-                        matches!(result, ProgrammaticWrite::Partial { bytes: 1 }),
-                        "{name}"
-                    ),
-                    "final continuation" => assert!(
-                        matches!(result, ProgrammaticWrite::Complete { bytes: 2 }),
-                        "{name}"
-                    ),
-                    _ => assert!(matches!(result, ProgrammaticWrite::Pending), "{name}"),
-                }
-                assert!(
-                    transport
-                        .write_preview(&proof, &mut pty, bytes, h.until)
-                        .is_err(),
-                    "{name}"
-                );
-                assert_eq!(pty.offers.len(), before + 1, "{name}");
-            }
-            assert_eq!(pty.written, literal);
-        });
-    }
-
-    #[test]
-    fn previews_require_child_output_after_the_last_forwarded_key_and_resize() {
-        with_harness(|h| {
-            let mut transport = h.transport(64, 64, 64);
-            let mut human = FakeInput::new(b"x", 1);
-            let mut pty = FakePty::new(b"old screen", 64);
-            pty.blocked = true;
-            one_tick(&mut transport, &mut human, &mut pty);
-            pty.blocked = false;
-            one_tick(&mut transport, &mut human, &mut pty);
-            assert_eq!(pty.written, b"x");
-            assert!(!transport.preview_screen_current());
-            pty.output.chunks.push_back(b"draft".to_vec());
-            one_tick(&mut transport, &mut human, &mut pty);
-            assert!(transport.preview_screen_current());
-            transport
-                .resize(&mut pty, TerminalSize { rows: 29, cols: 97 })
+        fn proof(&mut self) -> DrainedInput {
+            assert_eq!(self.drain().unwrap(), InputDrain::Quiescent);
+            let proof = self.transport.take_input_drain().unwrap();
+            self.transport
+                .validate_permission(&proof, self.until)
                 .unwrap();
-            assert!(!transport.preview_screen_current());
-            pty.output.chunks.push_back(b"resized".to_vec());
-            one_tick(&mut transport, &mut human, &mut pty);
-            assert!(transport.preview_screen_current());
-        });
-    }
+            proof
+        }
 
-    #[test]
-    fn a_menu_escape_allows_previews_after_reply_expiry_and_redraw() {
-        for sequence in ["\x1b", "\x1b[", "\x1b[20", "\x1b[13;"] {
-            let clock = crate::runtime::test_support::virtual_clock();
-            let mut transport = transport_with_clock(clock.clone());
-            transport.set_preview_submit(b"\r");
-            let mut pty = FakePty::new(b"", 64);
-            let mut input = FakeInput::new(sequence.as_bytes(), 64);
-            one_tick(&mut transport, &mut input, &mut pty);
-            assert!(transport.manual_input_pending());
-            pty.output.chunks.push_back(b"editor".to_vec());
-            one_tick(&mut transport, &mut input, &mut pty);
-            clock.advance(REPLY_PREFIX_BOUND);
-            one_tick(&mut transport, &mut input, &mut pty);
-            assert_eq!(
-                transport.manual_input_pending(),
-                sequence != "\x1b",
-                "{sequence:?}"
-            );
-            if sequence == "\x1b" {
-                assert!(transport.preview_screen_current());
-            }
+        fn ready(&mut self, proof: &DrainedInput) -> PreviewReadiness {
+            self.transport
+                .preview_ready(proof, &mut self.human, &mut self.pty, self.until)
+                .unwrap()
+        }
+
+        fn write(&mut self, proof: &DrainedInput, bytes: &[u8]) -> Result<ProgrammaticWrite> {
+            self.transport
+                .write_preview(proof, &mut self.pty, bytes, self.until)
         }
     }
 
     #[test]
-    fn preview_monitor_distinguishes_submit_keys_from_paste_and_replies() {
-        let mut transport = transport();
+    fn narrow_resize_requires_fresh_output_and_duplicate_preserves_submit_evidence() {
+        let mut link = Link::new();
+        let narrow = TerminalSize { rows: 1, cols: 1 };
+        link.transport.resize(&mut link.pty, narrow).unwrap();
+        assert!(!link.transport.preview_screen_current());
+        let screen = link.transport.snapshot();
+        assert_eq!((screen.rows, screen.cols), (1, 2));
+        assert_eq!(link.proof().resize_seq(), 1);
+
+        let bytes = "界".as_bytes();
+        link.pty.output.chunks.push_back(bytes[..1].to_vec());
+        let mut partial = link.proof();
+        assert_eq!(partial.output_seq(), 2);
+        link.pty.output.chunks.push_back(bytes[1..].to_vec());
+        let current = link.proof();
+        assert_eq!(current.output_seq(), 4);
+        partial.turn = current.turn;
+        let transport = &mut link.transport;
+        assert!(transport.validate_ordinary(&partial, link.until).is_err());
+        let chat = Arc::new(());
         transport.set_preview_submit(b"\r");
-        let mut pty = FakePty::new(b"", 1);
-        for (chunk, pending, submits) in [
-            ("\x1b[20", true, 0),
-            ("0~", true, 0),
-            ("first\r\n", true, 0),
-            ("", true, 0),
-            ("second\r\x1b[2", true, 0),
-            ("01~", false, 0),
-            ("\x1b[1;3R", false, 0),
-            ("\r", false, 1),
-            ("\x1b[13;", true, 1),
-            ("1u", false, 2),
-            ("\x1b[27;1;13~", false, 3),
-        ] {
-            one_tick(
-                &mut transport,
-                &mut FakeInput::new(chunk.as_bytes(), 1),
-                &mut pty,
-            );
-            assert_eq!(transport.manual_input_pending(), pending, "{chunk:?}");
-            assert_eq!(transport.manual_submit_generation(), submits, "{chunk:?}");
-        }
+        transport.verify_preview_chat(4, &chat);
+        transport.resize(&mut link.pty, narrow).unwrap();
+        transport.validate_permission(&current, link.until).unwrap();
+        assert!(transport.preview_screen_current());
+        assert_eq!(link.pty.sizes, [narrow]);
+        link.human.chunks.push_back(b"\r".to_vec());
+        link.tick().unwrap();
+        assert_eq!(link.transport.verified_manual_submit(), Some((1, 4)));
+        assert!(!link.transport.preview_screen_current());
     }
 
     #[test]
-    fn preview_paste_and_submit_sequences_survive_pauses_beyond_reply_expiry() {
-        let opener = b"\x1b[200~";
-        for (key, input) in [
-            (b"\r".as_slice(), opener.as_slice()),
-            (b"\r", b"\x1b[13;1u"),
-            (b"\x1b[42~", b"\x1b[42~"),
-        ] {
-            for split in 1..input.len() {
-                let clock = crate::runtime::test_support::virtual_clock();
-                let mut transport = transport_with_clock(clock.clone());
-                let mut pty = FakePty::new(b"", 16);
-                transport.set_preview_submit(key);
-                one_tick(
-                    &mut transport,
-                    &mut FakeInput::new(&input[..split], 16),
-                    &mut pty,
-                );
-                clock.advance(REPLY_PREFIX_BOUND);
-                one_tick(&mut transport, &mut FakeInput::default(), &mut pty);
-                assert!(transport.manual_input_pending(), "{input:?} at {split}");
-                one_tick(
-                    &mut transport,
-                    &mut FakeInput::new(&input[split..], 16),
-                    &mut pty,
-                );
-                if input == opener {
-                    one_tick(
-                        &mut transport,
-                        &mut FakeInput::new(b"[cafleet #123]\r", 16),
-                        &mut pty,
-                    );
-                    for &byte in b"\x1b[201~" {
-                        assert!(transport.manual_input_pending(), "{input:?} at {split}");
-                        clock.advance(REPLY_PREFIX_BOUND);
-                        one_tick(&mut transport, &mut FakeInput::new(&[byte], 1), &mut pty);
-                    }
-                    assert_eq!(
-                        transport.manual_submit_generation(),
-                        0,
-                        "{input:?} at {split}"
-                    );
-                } else {
-                    assert_eq!(
-                        transport.manual_submit_generation(),
-                        1,
-                        "{input:?} at {split}"
-                    );
-                }
-                assert!(!transport.manual_input_pending(), "{input:?} at {split}");
-            }
-        }
+    fn failed_resize_invalidates_the_turn_without_changing_the_screen() {
+        let mut link = Link::new();
+        let proof = link.proof();
+        link.pty.fail_resize = true;
+        let size = TerminalSize { rows: 20, cols: 60 };
+        assert!(link.transport.resize(&mut link.pty, size).is_err());
+        assert_eq!(link.transport.screen_seq(), proof.output_seq());
+        assert!(
+            link.transport
+                .validate_ordinary(&proof, link.until)
+                .is_err()
+        );
+        assert_eq!(link.proof().resize_seq(), 0);
+    }
+
+    #[test]
+    fn late_input_or_interruption_revokes_preview_authority_and_preserves_bytes() {
+        let mut link = Link::new();
+        let proof = link.proof();
+        link.human.chunks.push_back(b"x".to_vec());
+        assert_eq!(link.ready(&proof), PreviewReadiness::Changed);
+        assert!(link.write(&proof, b"!").is_err());
+        link.pty.output.chunks.push_back(b"echo".to_vec());
+        let proof = link.proof();
+        assert_eq!(link.pty.written, b"x");
+        link.pty.output.interruptions = 1;
+        assert_eq!(link.ready(&proof), PreviewReadiness::Interrupted);
+        assert!(link.write(&proof, b"!").is_err());
+        let proof = link.proof();
+        link.pty.output.chunks.push_back(b"dialog".to_vec());
+        assert_eq!(link.ready(&proof), PreviewReadiness::Changed);
+        assert!(link.write(&proof, b"!").is_err());
+        link.pty.output.interruptions = 1;
+        link.pending();
+        assert_eq!(link.display.bytes, b"echodialog");
+        link.proof();
+        assert_eq!(link.pty.written, b"x");
+        assert_eq!(link.display.bytes, b"echodialog");
+    }
+
+    #[test]
+    fn preview_authority_is_consumed_even_for_partial_or_blocked_writes() {
+        let mut link = Link::new();
+        let bytes = "界".as_bytes();
+        let proof = link.proof();
+        assert!(link.write(&proof, bytes).is_err());
+        assert_eq!(link.ready(&proof), PreviewReadiness::Ready);
+        link.pty.max_write = 1;
+        assert!(matches!(
+            link.write(&proof, bytes),
+            Ok(ProgrammaticWrite::Partial { bytes: 1 })
+        ));
+        assert!(link.write(&proof, &bytes[1..]).is_err());
+
+        link.pty.blocked = true;
+        let proof = link.proof();
+        assert_eq!(link.ready(&proof), PreviewReadiness::Ready);
+        assert!(matches!(
+            link.write(&proof, &bytes[1..]),
+            Ok(ProgrammaticWrite::Pending)
+        ));
+        link.pty.blocked = false;
+        link.pty.max_write = 2;
+        assert!(link.write(&proof, &bytes[1..]).is_err());
+        let proof = link.proof();
+        assert_eq!(link.ready(&proof), PreviewReadiness::Ready);
+        assert!(matches!(
+            link.write(&proof, &bytes[1..]),
+            Ok(ProgrammaticWrite::Complete { bytes: 2 })
+        ));
+        assert!(link.write(&proof, bytes).is_err());
+        assert_eq!(link.pty.written, bytes);
+    }
+
+    #[test]
+    fn continuation_observes_redraw_before_forwarding_retained_keys() {
+        let mut link = Link::new();
+        link.human = FakeInput::new(b"manual\r", 3);
+        link.pty.output = FakeInput::new(b"redraw", 2);
+        let result = link.transport.quiesce_for_preview_continuation(
+            &mut link.human,
+            &mut link.pty,
+            &mut link.display,
+            &mut link.observer,
+            link.until,
+        );
+        assert_eq!(result.unwrap(), InputDrain::Pending);
+        assert!(link.transport.take_input_drain().is_none());
+        assert!(link.pty.offers.is_empty());
+        assert_eq!(link.transport.snapshot().view().contents(), "redraw");
+        assert_eq!(link.proof().human_generation(), 7);
+        assert_eq!(link.pty.written, b"manual\r");
+        assert_eq!(link.display.bytes, b"redraw");
     }
 
     #[test]
     fn paste_across_prefix_expiry_attributes_submit_to_the_last_written_byte() {
-        let clock = crate::runtime::test_support::virtual_clock();
-        let mut transport = transport_with_clock(clock.clone());
-        transport.set_preview_submit(b"\r");
+        let mut link = Link::new();
+        link.transport.set_preview_submit(b"\r");
         let proof = Arc::new(());
-        let screen = transport.screen_seq();
-        transport.verify_preview_chat(screen, &proof);
+        let screen = link.transport.screen_seq();
+        link.transport.verify_preview_chat(screen, &proof);
 
-        let mut pty = FakePty::new(b"", 16);
-        let mut human = FakeInput::new(b"\x1b[", 16);
-        one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(pty.written, b"\x1b[");
-        assert_eq!(transport.human_generation(), 0);
-        assert_eq!(transport.editor_input_generation(), 0);
-        assert!(transport.manual_input_pending());
+        link.human = FakeInput::new(b"\x1b[", 16);
+        link.tick().unwrap();
+        assert_eq!(link.pty.written, b"\x1b[");
+        assert_eq!(link.transport.human_generation(), 0);
+        assert_eq!(link.transport.editor_input_generation(), 0);
+        assert!(link.transport.manual_input_pending());
 
-        clock.advance(REPLY_PREFIX_BOUND - Duration::from_millis(1));
-        one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(transport.human_generation(), 0);
+        link.clock
+            .advance(REPLY_PREFIX_BOUND - Duration::from_millis(1));
+        link.tick().unwrap();
+        assert_eq!(link.transport.human_generation(), 0);
 
-        clock.advance(Duration::from_millis(1));
-        one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(transport.human_generation(), 2);
-        assert_eq!(transport.editor_input_generation(), 1);
-        assert_eq!(transport.verified_manual_submit(), None);
+        link.clock.advance(Duration::from_millis(1));
+        link.tick().unwrap();
+        assert_eq!(link.transport.human_generation(), 2);
+        assert_eq!(link.transport.editor_input_generation(), 1);
+        assert_eq!(link.transport.verified_manual_submit(), None);
 
-        let remainder = b"200~\x1b[I\x1b[201~\r";
-        pty.max_write = remainder.len() - 1;
-        human.chunks.push_back(remainder.to_vec());
-        one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(transport.human_generation(), 2 + remainder.len() as u64);
-        assert_eq!(transport.pointer_generation(), 0);
-        assert_eq!(transport.editor_input_generation(), 2);
-        assert_eq!(transport.manual_submit_generation(), 1);
-        assert_eq!(transport.pending_input_bytes(), 1);
-        assert_eq!(transport.verified_manual_submit(), None);
-
-        one_tick(&mut transport, &mut human, &mut pty);
+        let remainder = b"200~\r\x1b[I\x1b[201~\r";
+        link.pty.max_write = remainder.len() - 1;
+        link.human.chunks.push_back(remainder.to_vec());
+        link.tick().unwrap();
         assert_eq!(
-            pty.written,
+            link.transport.human_generation(),
+            2 + remainder.len() as u64
+        );
+        assert_eq!(link.transport.pointer_generation(), 0);
+        assert_eq!(link.transport.editor_input_generation(), 2);
+        assert_eq!(link.transport.manual_submit_generation(), 1);
+        assert_eq!(link.transport.pending_input_bytes(), 1);
+        assert_eq!(link.transport.verified_manual_submit(), None);
+
+        link.tick().unwrap();
+        assert_eq!(
+            link.pty.written,
             [b"\x1b[".as_slice(), remainder.as_slice()].concat()
         );
-        assert_eq!(transport.pending_input_bytes(), 0);
-        assert_eq!(transport.verified_manual_submit(), Some((1, screen)));
-        assert_eq!(transport.editor_input_generation(), 2);
+        assert_eq!(link.transport.pending_input_bytes(), 0);
+        assert_eq!(link.transport.verified_manual_submit(), Some((1, screen)));
+        assert_eq!(link.transport.editor_input_generation(), 2);
     }
 
     #[test]
-    fn a_malformed_prefix_schedules_its_submit_at_the_recovery_offset() {
-        let mut transport = transport();
-        transport.set_preview_submit(b";");
-        let proof = Arc::new(());
-        let screen = transport.screen_seq();
-        transport.verify_preview_chat(screen, &proof);
-
-        let mut pty = FakePty::new(b"", 16);
-        let mut human = FakeInput::new(b"\x1b[1;", 16);
-        one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(pty.written, b"\x1b[1;");
-        assert_eq!(transport.manual_submit_generation(), 0);
-
-        pty.blocked = true;
-        human.chunks.push_back(b"\x1b[I".to_vec());
-        one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(transport.human_generation(), 4);
-        assert_eq!(transport.editor_input_generation(), 1);
-        assert_eq!(transport.manual_submit_generation(), 1);
-        assert_eq!(transport.verified_manual_submit(), None);
-
-        pty.blocked = false;
-        pty.max_write = 1;
-        one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(pty.written, b"\x1b[1;\x1b");
-        assert_eq!(transport.pending_input_bytes(), 2);
-        assert_eq!(transport.verified_manual_submit(), Some((1, screen)));
-
-        pty.max_write = 16;
-        one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(pty.written, b"\x1b[1;\x1b[I");
-        assert_eq!(transport.human_generation(), 4);
-        assert_eq!(transport.editor_input_generation(), 1);
+    fn submit_matching_survives_prefix_expiry() {
+        let mut link = Link::new();
+        link.transport.set_preview_submit(b"\r");
+        link.human = FakeInput::new(b"\x1b[13;", 5);
+        link.tick().unwrap();
+        link.clock.advance(REPLY_PREFIX_BOUND);
+        link.tick().unwrap();
+        assert!(link.transport.manual_input_pending());
+        link.human.chunks.push_back(b"1u".to_vec());
+        link.tick().unwrap();
+        assert_eq!(link.transport.manual_submit_generation(), 1);
+        assert!(!link.transport.manual_input_pending());
     }
 
     #[test]
-    fn a_flush_resolves_submit_matching_without_scheduling_a_forwarded_submit() {
-        for (name, eof) in [("expiry", false), ("EOF", true)] {
-            let clock = crate::runtime::test_support::virtual_clock();
-            let mut transport = transport_with_clock(clock.clone());
-            transport.set_preview_submit(b"\x1b[");
-            let proof = Arc::new(());
-            transport.verify_preview_chat(transport.screen_seq(), &proof);
-
-            let mut pty = FakePty::new(b"", 16);
-            pty.blocked = true;
-            let mut human = FakeInput::new(b"\x1b[", 16);
-            one_tick(&mut transport, &mut human, &mut pty);
-            assert_eq!(transport.human_generation(), 0, "{name}");
-            assert_eq!(transport.manual_submit_generation(), 0, "{name}");
-            assert_eq!(transport.pending_input_bytes(), 2, "{name}");
-
-            if eof {
-                human.eof = true;
-            } else {
-                clock.advance(REPLY_PREFIX_BOUND);
-            }
-            pty.blocked = false;
-            one_tick(&mut transport, &mut human, &mut pty);
-            assert_eq!(pty.written, b"\x1b[", "{name}");
-            assert_eq!(transport.human_generation(), 2, "{name}");
-            assert_eq!(transport.editor_input_generation(), 1, "{name}");
-            assert_eq!(transport.manual_submit_generation(), 1, "{name}");
-            assert_eq!(transport.verified_manual_submit(), None, "{name}");
-
-            one_tick(&mut transport, &mut human, &mut pty);
-            assert_eq!(transport.human_generation(), 2, "{name}");
-            assert_eq!(transport.manual_submit_generation(), 1, "{name}");
-        }
-    }
-
-    #[test]
-    fn input_accounting_only_invalidates_editor_evidence_for_editor_input() {
-        let mut transport = transport();
-        let mut pty = FakePty::new(b"", 16);
-        let mut sent = Vec::new();
-        for (name, bytes, human, pointer, editor) in [
-            ("reply", b"\x1b[I".as_slice(), 0, 0, 0),
-            (
-                "SGR motion with modifiers",
-                b"\x1b[<63;1;1M".as_slice(),
-                0,
-                10,
-                0,
-            ),
-            (
-                "X10 motion with modifiers",
-                b"\x1b[M_AA".as_slice(),
-                0,
-                16,
-                0,
-            ),
-            ("SGR release", b"\x1b[<63;1;1m".as_slice(), 0, 26, 1),
-            ("manual contact", b"ab".as_slice(), 2, 26, 2),
-            (
-                "too-large SGR button code",
-                b"\x1b[<291;1;1M".as_slice(),
-                2,
-                37,
-                3,
-            ),
-        ] {
-            one_tick(&mut transport, &mut FakeInput::new(bytes, 16), &mut pty);
-            sent.extend_from_slice(bytes);
-            assert_eq!(pty.written, sent, "{name}");
-            assert_eq!(transport.human_generation(), human, "{name}");
-            assert_eq!(transport.pointer_generation(), pointer, "{name}");
-            assert_eq!(transport.editor_input_generation(), editor, "{name}");
-        }
-    }
-
-    #[test]
-    fn each_new_prefix_byte_restarts_the_expiration_bound() {
-        for (name, first, last) in [
-            ("CSI", b"\x1b[".as_slice(), b'1'),
-            ("X10", b"\x1b[M ".as_slice(), b'!'),
-        ] {
-            let clock = crate::runtime::test_support::virtual_clock();
-            let mut transport = transport_with_clock(clock.clone());
-            let mut pty = FakePty::new(b"", 16);
-            one_tick(&mut transport, &mut FakeInput::new(first, 16), &mut pty);
-            clock.advance(Duration::from_millis(60));
-            one_tick(&mut transport, &mut FakeInput::new(&[last], 16), &mut pty);
-
-            for elapsed in [40, 59] {
-                clock.advance(Duration::from_millis(elapsed));
-                one_tick(&mut transport, &mut FakeInput::default(), &mut pty);
-                assert_eq!(transport.human_generation(), 0, "{name} +{elapsed} ms");
-                assert_eq!(transport.pointer_generation(), 0, "{name} +{elapsed} ms");
-            }
-
-            clock.advance(Duration::from_millis(1));
-            one_tick(&mut transport, &mut FakeInput::default(), &mut pty);
-            assert_eq!(
-                transport.human_generation(),
-                (first.len() + 1) as u64,
-                "{name}"
-            );
-            assert_eq!(transport.pointer_generation(), 0, "{name}");
-            assert_eq!(transport.editor_input_generation(), 1, "{name}");
-            assert_eq!(pty.written, [first, &[last]].concat(), "{name}");
-        }
-    }
-
-    #[test]
-    fn opening_delimiter_and_paste_are_skipped_by_the_submit_matcher() {
-        for (name, split) in [("one read", false), ("across expiry", true)] {
-            let clock = crate::runtime::test_support::virtual_clock();
-            let mut transport = transport_with_clock(clock.clone());
-            transport.set_preview_submit(b"~");
-            let mut pty = FakePty::new(b"", 16);
-            let opener = b"\x1b[200~";
-            let mut human = if split {
-                let mut human = FakeInput::new(&opener[..2], 16);
-                one_tick(&mut transport, &mut human, &mut pty);
-                clock.advance(REPLY_PREFIX_BOUND);
-                human.chunks.push_back(opener[2..].to_vec());
-                human
-            } else {
-                FakeInput::new(opener, 16)
-            };
-
-            one_tick(&mut transport, &mut human, &mut pty);
-            assert_eq!(transport.manual_submit_generation(), 0, "{name}");
-            human.chunks.push_back(b"~\x1b[201~".to_vec());
-            one_tick(&mut transport, &mut human, &mut pty);
-            assert_eq!(transport.manual_submit_generation(), 0, "{name}");
-            human.chunks.push_back(b"~".to_vec());
-            one_tick(&mut transport, &mut human, &mut pty);
-            assert_eq!(transport.manual_submit_generation(), 1, "{name}");
-            assert_eq!(pty.written, b"\x1b[200~~\x1b[201~~", "{name}");
-        }
-    }
-
-    #[test]
-    fn preview_submit_sequence_spans_reads_and_ignores_terminal_replies() {
-        let mut transport = transport();
-        transport.set_preview_submit(b"xyx");
-        let mut pty = FakePty::new(b"", 1);
-        for (chunk, pending, submits) in [
-            ("\r", false, 0),
-            ("xx", true, 0),
-            ("\x1b[1;3R", true, 0),
-            ("y", true, 0),
-            ("x", false, 1),
-            ("\x1b[200~xyx\x1b[201~", false, 1),
-            ("xyx", false, 2),
-        ] {
-            one_tick(
-                &mut transport,
-                &mut FakeInput::new(chunk.as_bytes(), 1),
-                &mut pty,
-            );
-            assert_eq!(transport.manual_input_pending(), pending, "{chunk:?}");
-            assert_eq!(transport.manual_submit_generation(), submits, "{chunk:?}");
-        }
-    }
-
-    #[test]
-    fn preview_continuation_observes_child_output_while_retaining_outer_input() {
-        with_harness(|h| {
-            let mut transport = h.transport(64, 64, 64);
-            let outer = "manual 世界\r".as_bytes();
-            let child = b"native redraw\r\n";
-            let mut human = Reader::data(Site::Human, &h.trace, outer, 3);
-            let mut pty = DrainPty::new(&h.trace);
-            pty.reader = Reader::data(Site::Child, &h.trace, child, 3);
-            pty.max_write = 2;
-            let mut output = DrainOutput::new(&h.trace);
-            let result = transport.quiesce_for_preview_continuation(
-                &mut human,
-                &mut pty,
-                &mut output,
-                &mut Measured {
-                    inner: h.controller.observer(&h.writer, &h.clock),
-                    trace: h.trace.clone(),
-                    facts: h.observations.clone(),
-                },
-                h.until,
-            );
-            assert_pending(result, &mut transport);
-            assert!(transport.manual_input_pending());
-            assert!(pty.offered.is_empty());
-            assert_eq!(output.bytes, child);
-            let child_sequence = u64::try_from(child.len()).unwrap();
-            assert_eq!(transport.screen_seq(), child_sequence);
-            assert_eq!(
-                h.observations.screens.borrow().last(),
-                Some(&child_sequence)
-            );
-
-            assert_eq!(
-                h.drain(&mut transport, &mut human, &mut pty, &mut output, h.until)
-                    .unwrap(),
-                InputDrain::Quiescent
-            );
-            assert!(transport.take_input_drain().is_some());
-            assert_eq!(human.bytes, outer);
-            assert_eq!(pty.bytes, outer);
-            assert_eq!(output.bytes, child);
-            assert!(!transport.manual_input_pending());
-        });
-    }
-
-    #[test]
-    fn drain_fragmented_reads_and_partial_writes_preserve_real_bytes_and_sequence() {
-        with_harness(|h| {
-            let human_bytes = "literal 世界\r".as_bytes();
-            let child_bytes = b"child\r\n";
-            let mut drain_transport = h.transport(64, 64, 64);
-            let mut human = Reader::data(Site::Human, &h.trace, human_bytes, 4);
-            let mut pty = DrainPty::new(&h.trace);
-            pty.reader = Reader::data(Site::Child, &h.trace, child_bytes, 2);
-            pty.max_write = 3;
-            let mut output = DrainOutput::new(&h.trace);
-            output.max_write = 3;
-            let result = h.drain(
-                &mut drain_transport,
-                &mut human,
-                &mut pty,
-                &mut output,
-                h.until,
-            );
-            assert_eq!(result.unwrap(), InputDrain::Quiescent);
-            assert_eq!(
-                drain_transport.drained(),
-                Some((
-                    u64::try_from(human_bytes.len()).unwrap(),
-                    u64::try_from(child_bytes.len()).unwrap()
-                ))
-            );
-            assert_eq!(pty.bytes, human_bytes);
-            assert_eq!(output.bytes, child_bytes);
-            assert_eq!(
-                drain_transport.snapshot().screen_seq,
-                u64::try_from(child_bytes.len()).unwrap()
-            );
-            assert!(
-                drain_transport
-                    .snapshot()
-                    .view()
-                    .contents()
-                    .contains("child")
-            );
-            assert_eq!(drain_transport.pending_input_bytes(), 0);
-            assert_eq!(drain_transport.pending_display_bytes(), 0);
-            assert_eq!(h.observations.health_reads.get(), 1);
-            assert!(
-                h.observations
-                    .screens
-                    .borrow()
-                    .windows(2)
-                    .all(|pair| pair[0] <= pair[1])
-            );
-            assert_bounds(&human, &pty, &output, 64);
-            assert!(drain_transport.take_input_drain().is_some());
-        });
-    }
-
-    #[test]
-    fn drain_interrupted_reads_require_a_later_actual_same_round_wouldblock_pair() {
-        for (step, on_human) in [
-            (Read::Interrupted, true),
-            (Read::Interrupted, false),
-            (Read::Eof, true),
-            (Read::Eof, false),
-        ] {
-            with_harness(|h| {
-                let mut drain_transport = h.transport(32, 32, 32);
-                let mut io = Endpoints::new(&h.trace, Reader::new(Site::Human, &h.trace, []));
-                let interrupted = matches!(step, Read::Interrupted);
-                if on_human {
-                    io.human.steps.push_back(step);
-                } else {
-                    io.pty.reader.steps.push_back(step);
-                }
-                let result = h.drain_with(&mut drain_transport, &mut io);
-                assert_pending(result, &mut drain_transport);
-                assert_eq!(drain_transport.human_generation(), 0);
-                assert_eq!(h.observations.health_reads.get(), 0);
-                assert!(io.human.calls.len() <= 1 && io.pty.reader.calls.len() <= 1);
-                assert_bounds(&io.human, &io.pty, &io.output, 32);
-                if interrupted {
-                    h.seal(&mut drain_transport);
-                    assert!(drain_transport.take_input_drain().is_some());
-                }
-            });
-        }
-    }
-
-    #[test]
-    fn drain_round_and_separate_byte_quotas_bound_continuously_readable_sources() {
-        for (bytes, width, expected_reads, expected_bytes) in [(64, 1, 8, 8), (4, usize::MAX, 1, 4)]
-        {
-            with_harness(|h| {
-                h.control();
-                let mut drain_transport = h.transport(bytes, 128, 128);
-                let mut human = Reader::new(Site::Human, &h.trace, []);
-                human.fill = Some(b'h');
-                human.width = width;
-                let mut pty = DrainPty::new(&h.trace);
-                pty.reader.fill = Some(b'c');
-                pty.reader.width = width;
-                let mut output = DrainOutput::new(&h.trace);
-                let result = h.drain(
-                    &mut drain_transport,
-                    &mut human,
-                    &mut pty,
-                    &mut output,
-                    h.until,
-                );
-                assert_pending(result, &mut drain_transport);
-                assert_eq!(human.calls.len(), expected_reads);
-                assert_eq!(pty.reader.calls.len(), expected_reads);
-                assert_eq!(human.bytes.len(), expected_bytes);
-                assert_eq!(pty.reader.bytes.len(), expected_bytes);
-                assert_eq!(pty.bytes.len(), expected_bytes);
-                assert_eq!(output.bytes.len(), expected_bytes);
-                assert_eq!(h.observations.health_reads.get(), 0);
-                assert_bounds(&human, &pty, &output, bytes);
-                human.fill = None;
-                pty.reader.fill = None;
-                assert!(matches!(
-                    h.drain(
-                        &mut drain_transport,
-                        &mut human,
-                        &mut pty,
-                        &mut output,
-                        h.until
-                    )
-                    .unwrap(),
-                    InputDrain::Quiescent
-                ));
-            });
-        }
-        with_harness(|h| {
-            h.control();
-            let mut drain_transport = h.transport(64, 64, 64);
-            let mut human = Reader::data(Site::Human, &h.trace, b"1234567", 1);
-            let mut pty = DrainPty::new(&h.trace);
-            let mut output = DrainOutput::new(&h.trace);
-            let result = h
-                .drain(
-                    &mut drain_transport,
-                    &mut human,
-                    &mut pty,
-                    &mut output,
-                    h.until,
-                )
-                .unwrap();
-            assert_eq!(result, InputDrain::Quiescent);
-            assert_eq!(drain_transport.drained().map(|(human, _)| human), Some(7));
-            assert_eq!(human.calls.len(), 8);
-            assert_eq!(h.observations.health_reads.get(), 1);
-        });
-    }
-
-    #[test]
-    fn drain_full_manual_queue_supplies_no_read_proof_and_preserves_order_on_release() {
-        with_harness(|h| {
-            let mut drain_transport = h.transport(16, 4, 32);
-            let mut io = Endpoints::new(
-                &h.trace,
-                Reader::data(Site::Human, &h.trace, b"abcdefgh", 8),
-            );
-            io.pty.write_error = Some(ErrorKind::WouldBlock);
-            let result = h.drain_with(&mut drain_transport, &mut io);
-            assert_pending(result, &mut drain_transport);
-            assert_eq!(io.human.calls.len(), 1);
-            assert_eq!(io.human.calls[0].capacity, 4);
-            assert_eq!(drain_transport.pending_input_bytes(), 4);
-            assert_eq!(drain_transport.human_generation(), 4);
-            assert!(io.pty.bytes.is_empty());
-            assert!(io.pty.offered.len() <= 8);
-            io.pty.write_error = None;
-            assert_eq!(
-                h.drain_with(&mut drain_transport, &mut io).unwrap(),
-                InputDrain::Quiescent
-            );
-            assert_eq!(drain_transport.drained().map(|(human, _)| human), Some(8));
-            assert_eq!(io.pty.bytes, b"abcdefgh");
-            assert_eq!(drain_transport.pending_input_bytes(), 0);
-        });
-    }
-
-    #[test]
-    fn drain_display_and_prefetched_child_pressure_require_real_later_drain() {
-        with_harness(|h| {
-            h.control();
-            let mut drain_transport = h.transport(16, 32, 4);
-            let mut human = Reader::data(Site::Human, &h.trace, b"manual", 6);
-            let mut pty = DrainPty::new(&h.trace);
-            pty.reader = Reader::data(Site::Child, &h.trace, b"abcdefgh", 8);
-            let mut output = DrainOutput::new(&h.trace);
-            output.write_error = Some(ErrorKind::WouldBlock);
-            let result = h.drain(
-                &mut drain_transport,
-                &mut human,
-                &mut pty,
-                &mut output,
-                h.until,
-            );
-            assert_pending(result, &mut drain_transport);
-            assert_eq!(pty.reader.calls.len(), 1);
-            assert_eq!(drain_transport.pending_display_bytes(), 4);
-            assert_eq!(pty.bytes, b"manual");
-            output.write_error = None;
-            assert!(matches!(
-                h.drain(
-                    &mut drain_transport,
-                    &mut human,
-                    &mut pty,
-                    &mut output,
-                    h.until
-                )
-                .unwrap(),
-                InputDrain::Quiescent
-            ));
-            assert_eq!(output.bytes, b"abcdefgh");
-        });
-        with_harness(|h| {
-            h.control();
-            let mut drain_transport = h.transport(16, 32, 32);
-            let mut human = Reader::new(Site::Human, &h.trace, []);
-            let mut pty = DrainPty::new(&h.trace);
-            pty.reader.steps = [
-                Read::Data(b"first".to_vec()),
-                Read::Interrupted,
-                Read::Data(b"rest".to_vec()),
-            ]
-            .into();
-            let mut output = DrainOutput::new(&h.trace);
-            assert_eq!(drain_transport.prefetch_child_bytes(&mut pty).unwrap(), 5);
-            let result = h.drain(
-                &mut drain_transport,
-                &mut human,
-                &mut pty,
-                &mut output,
-                h.until,
-            );
-            assert_pending(result, &mut drain_transport);
-            assert_eq!(drain_transport.snapshot().screen_seq, 5);
-            assert_eq!(output.bytes, b"first");
-            let calls = h.trace.borrow();
-            let observed = calls.iter().position(|s| *s == Site::Observe).unwrap();
-            let second_read = calls
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| **s == Site::Child)
-                .nth(1)
-                .unwrap()
-                .0;
-            assert!(observed < second_read);
-            drop(calls);
-            assert!(matches!(
-                h.drain(
-                    &mut drain_transport,
-                    &mut human,
-                    &mut pty,
-                    &mut output,
-                    h.until
-                )
-                .unwrap(),
-                InputDrain::Quiescent
-            ));
-            assert_eq!(output.bytes, b"firstrest");
-            assert_eq!(drain_transport.snapshot().screen_seq, 9);
-        });
-    }
-
-    #[test]
-    fn drain_actual_controller_gap_health_prevents_quiet_proof() {
-        with_harness(|h| {
-            h.control();
-            h.controller
-                .observer_failed(ObservationFailure::Parser, &h.clock)
-                .unwrap();
-            let expected = h.controller.health(&h.writer);
-            assert!(expected.degraded);
-            assert!(expected.gap_count > 0);
-            let mut drain_transport = h.transport(32, 32, 32);
-            let mut io = Endpoints::new(&h.trace, Reader::new(Site::Human, &h.trace, []));
-            let result = h.drain_with(&mut drain_transport, &mut io);
-            assert_pending(result, &mut drain_transport);
-            assert_eq!(h.observations.health_reads.get(), 1);
-            assert_eq!(
-                serde_json::to_value(h.observations.last_health.borrow().as_ref().unwrap())
-                    .unwrap(),
-                serde_json::to_value(expected).unwrap()
-            );
-        });
-    }
-
-    #[test]
-    fn drain_real_pending_writer_commit_blocks_health_until_release_and_persistence() {
-        with_harness(|h| {
-            h.hooks.pause(WriterBoundary::Persist);
-            h.writer.submit(transition(&h.fixture, 1)).unwrap();
-            h.hooks.wait(WriterBoundary::Persist, 1);
-            assert_eq!(h.writer.status().pending_count, 1);
-            let mut drain_transport = h.transport(32, 32, 32);
-            let mut io = Endpoints::new(&h.trace, Reader::new(Site::Human, &h.trace, []));
-            let result = h.drain_with(&mut drain_transport, &mut io);
-            assert_pending(result, &mut drain_transport);
-            assert_eq!(
-                h.observations
-                    .last_health
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .pending_count,
-                1
-            );
-            drop(h.release.take());
-            crate::runtime::writer::test_support::yield_until(|| {
-                h.writer.status().pending_count == 0
-            });
-            assert_eq!(committed(&h.fixture), 1);
-            h.seal(&mut drain_transport);
-            assert!(drain_transport.take_input_drain().is_some());
-        });
-    }
-
-    #[test]
-    fn drain_tick_and_drain_keep_actual_human_counts_before_later_errors() {
-        for quiesce in [false, true] {
-            for failure in ["pty", "child", "display", "flush", "observer", "zero"] {
-                with_harness(|h| {
-                    let mut drain_transport = h.transport(32, 32, 32);
-                    h.seal(&mut drain_transport);
-                    let mut io = Endpoints::new(
-                        &h.trace,
-                        Reader::data(Site::Human, &h.trace, "世x".as_bytes(), 4),
-                    );
-                    io.pty.reader = Reader::data(Site::Child, &h.trace, b"output", 6);
-                    let expected = match failure {
-                        "pty" => {
-                            io.pty.write_error = Some(ErrorKind::BrokenPipe);
-                            "fixture PTY write failure"
-                        }
-                        "child" => {
-                            io.pty.reader.steps = [Read::Error(ErrorKind::BrokenPipe)].into();
-                            "fixture read failure"
-                        }
-                        "display" => {
-                            io.output.write_error = Some(ErrorKind::BrokenPipe);
-                            "fixture display write failure"
-                        }
-                        "flush" => {
-                            io.output.flush_error = Some(ErrorKind::BrokenPipe);
-                            "fixture flush failure"
-                        }
-                        "observer" => {
-                            h.clock.set_elapsed(Duration::from_millis(1));
-                            h.controller
-                                .observer(&h.writer, &h.clock)
-                                .observe(&drain_transport.snapshot())
-                                .unwrap();
-                            h.clock.set_elapsed(Duration::from_millis(0));
-                            "observation clock regressed"
-                        }
-                        "zero" => {
-                            io.pty.max_write = 0;
-                            "terminal write made no progress"
-                        }
-                        _ => unreachable!("fixed failure matrix"),
-                    };
-                    let result = if quiesce {
-                        h.drain_with(&mut drain_transport, &mut io).map(|_| ())
-                    } else {
-                        h.tick_with(&mut drain_transport, &mut io).map(|_| ())
-                    };
-                    assert!(
-                        result.unwrap_err().message().contains(expected),
-                        "{failure}"
-                    );
-                    assert_eq!(io.human.bytes, "世x".as_bytes());
-                    assert_eq!(drain_transport.human_generation(), 4);
-                    assert!(drain_transport.take_input_drain().is_none());
-                });
-            }
-        }
-    }
-
-    #[test]
-    fn drain_mutating_entrypoints_invalidate_before_success_or_later_failure() {
-        for operation in [
-            "tick",
-            "tick-error",
-            "resize",
-            "resize-invalid",
-            "resize-error",
-            "prefetch",
-            "prefetch-data",
-            "flush",
-            "flush-error",
-            "discard",
-            "drain-interrupted",
-            "drain-error",
-            "drain-expired",
-        ] {
-            with_harness(|h| {
-                let mut drain_transport = h.transport(32, 32, 32);
-                h.seal(&mut drain_transport);
-                let mut io = Endpoints::new(&h.trace, Reader::new(Site::Human, &h.trace, []));
-                match operation {
-                    "tick" => {
-                        h.tick_with(&mut drain_transport, &mut io).unwrap();
-                    }
-                    "tick-error" => {
-                        io.human.steps.push_back(Read::Error(ErrorKind::BrokenPipe));
-                        assert!(h.tick_with(&mut drain_transport, &mut io).is_err());
-                    }
-                    "resize" => {
-                        drain_transport
-                            .resize(&mut io.pty, TerminalSize { rows: 25, cols: 80 })
-                            .unwrap();
-                    }
-                    "resize-invalid" => {
-                        assert!(
-                            drain_transport
-                                .resize(&mut io.pty, TerminalSize { rows: 0, cols: 80 })
-                                .is_err()
-                        );
-                    }
-                    "resize-error" => {
-                        io.pty.resize_error = true;
-                        assert!(
-                            drain_transport
-                                .resize(&mut io.pty, TerminalSize { rows: 25, cols: 80 })
-                                .is_err()
-                        );
-                    }
-                    "prefetch" => {
-                        assert_eq!(
-                            drain_transport.prefetch_child_bytes(&mut io.pty).unwrap(),
-                            0
-                        );
-                    }
-                    "prefetch-data" => {
-                        io.pty.reader.steps.push_back(Read::Data(b"tail".to_vec()));
-                        assert_eq!(
-                            drain_transport.prefetch_child_bytes(&mut io.pty).unwrap(),
-                            4
-                        );
-                    }
-                    "flush" => {
-                        assert_eq!(drain_transport.flush_display(&mut io.output).unwrap(), 0);
-                    }
-                    "flush-error" => {
-                        io.output.flush_error = Some(ErrorKind::BrokenPipe);
-                        assert!(drain_transport.flush_display(&mut io.output).is_err());
-                    }
-                    "discard" => {
-                        assert_eq!(drain_transport.discard_display_tail(), 0);
-                    }
-                    "drain-interrupted" => {
-                        io.human.steps.push_back(Read::Interrupted);
-                        assert_pending(
-                            h.drain_with(&mut drain_transport, &mut io),
-                            &mut drain_transport,
-                        );
-                    }
-                    "drain-error" => {
-                        io.human.steps.push_back(Read::Error(ErrorKind::BrokenPipe));
-                        assert!(h.drain_with(&mut drain_transport, &mut io).is_err());
-                    }
-                    "drain-expired" => {
-                        assert_deadline(
-                            h.drain(
-                                &mut drain_transport,
-                                &mut io.human,
-                                &mut io.pty,
-                                &mut io.output,
-                                h.time().now(),
-                            ),
-                            &mut drain_transport,
-                        );
-                    }
-                    _ => unreachable!("fixed mutation matrix"),
-                }
-                assert!(drain_transport.take_input_drain().is_none(), "{operation}");
-            });
-        }
-    }
-
-    #[test]
-    fn drain_original_expiry_prevents_later_io_and_proof_while_retaining_completed_reads() {
-        with_harness(|h| {
-            let mut drain_transport = h.transport(32, 32, 32);
-            h.seal(&mut drain_transport);
-            h.reset_observations();
-            let mut io = Endpoints::new(&h.trace, Reader::new(Site::Human, &h.trace, []));
-            assert_deadline(
-                h.drain(
-                    &mut drain_transport,
-                    &mut io.human,
-                    &mut io.pty,
-                    &mut io.output,
-                    h.time().now(),
-                ),
-                &mut drain_transport,
-            );
-            assert!(h.trace.borrow().is_empty());
-            assert!(io.human.calls.is_empty() && io.pty.reader.calls.is_empty());
-            assert!(io.pty.offered.is_empty() && io.output.offered.is_empty());
-            assert_eq!(io.output.flushes, 0);
-        });
-        for fails in [false, true] {
-            with_harness(|h| {
-                let mut drain_transport = h.transport(32, 32, 32);
-                let human = Reader::new(
-                    Site::Human,
-                    &h.trace,
-                    [if fails {
-                        Read::Error(ErrorKind::BrokenPipe)
-                    } else {
-                        Read::Data(b"read".to_vec())
-                    }],
-                );
-                let mut io = Endpoints::new(&h.trace, human);
-                let until = h.time().now() + Duration::from_millis(100);
-                io.human.delay_until = Some(until);
-                let result = h.drain(
-                    &mut drain_transport,
-                    &mut io.human,
-                    &mut io.pty,
-                    &mut io.output,
-                    until,
-                );
-                let returned = h.time().now();
-                assert_eq!(io.human.calls.len(), 1);
-                let call = &io.human.calls[0];
-                assert!(call.entered < until);
-                assert!(call.returned >= until && returned >= call.returned);
-                if fails {
-                    assert!(
-                        result
-                            .unwrap_err()
-                            .message()
-                            .contains("fixture read failure")
-                    );
-                    assert_eq!(call.count, None);
-                    assert_eq!(drain_transport.human_generation(), 0);
-                    assert!(drain_transport.take_input_drain().is_none());
-                } else {
-                    assert_deadline(result, &mut drain_transport);
-                    assert_eq!(call.count, Some(4));
-                    assert_eq!(drain_transport.human_generation(), 4);
-                    assert_eq!(drain_transport.pending_input_bytes(), 4);
-                }
-                assert_eq!(*h.trace.borrow(), vec![Site::Human]);
-                assert!(io.pty.reader.calls.is_empty() && io.pty.offered.is_empty());
-                assert!(io.output.offered.is_empty());
-                assert_eq!(io.output.flushes, 0);
-                assert_eq!(h.observations.health_reads.get(), 0);
-            });
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    enum CallbackFault {
-        None,
-        Expire,
-        Fail,
-        ExpireAndFail,
-    }
-
-    struct CallbackRecord {
-        sequence: u64,
-        contents: String,
-        entered: Instant,
-        returned: Instant,
-    }
-
-    struct ControlledObservation<O> {
-        inner: O,
-        records: Rc<RefCell<Vec<CallbackRecord>>>,
-        fault: CallbackFault,
-        deadline: Instant,
-        trace: Trace,
-    }
-
-    impl<O: ScreenObserver> ScreenObserver for ControlledObservation<O> {
-        fn observe(&mut self, screen: &ScreenSnapshot) -> Result<()> {
-            let entered = self.trace.clock.now();
-            let actual = self.inner.observe(screen);
-            let targeted = self.records.borrow().len() == 1;
-            if targeted
-                && matches!(
-                    self.fault,
-                    CallbackFault::Expire | CallbackFault::ExpireAndFail
-                )
-            {
-                self.trace.block_past(self.deadline);
-            }
-            self.records.borrow_mut().push(CallbackRecord {
-                sequence: screen.screen_seq,
-                contents: screen.view().contents(),
-                entered,
-                returned: self.trace.clock.now(),
-            });
-            actual?;
-            if targeted
-                && matches!(
-                    self.fault,
-                    CallbackFault::Fail | CallbackFault::ExpireAndFail
-                )
-            {
-                Err(CafleetError::App("fixture observation stopped".into()))
-            } else {
-                Ok(())
-            }
-        }
-
-        fn parser_failure(&mut self) -> Result<()> {
-            self.inner.parser_failure()
-        }
-
-        fn input_health(&self) -> ObservationHealth {
-            self.inner.input_health()
-        }
-    }
-
-    fn assert_healthy(h: &Harness) {
-        let actual = h.controller.health(&h.writer);
-        assert!(!actual.degraded, "{actual:?}");
-        assert_eq!(actual.pending_count, 0);
-        assert_eq!(
-            actual.eligibility,
-            InputEligibility::Hold(GateReason::Unknown)
-        );
-    }
-
-    fn assert_incomplete_observation_stays_fenced(
-        h: &mut Harness,
-        drain_transport: &mut Transport,
-        endpoints: (&mut Reader, &mut DrainPty, &mut DrainOutput),
-        child_bytes: &[u8],
-        prefix_sequence: u64,
-    ) {
-        let (human, pty, output) = endpoints;
-        let generation = drain_transport.human_generation();
-        let callbacks = h.observations.screens.borrow().len();
-        assert_healthy(h);
-        let first = h.drain(drain_transport, human, pty, output, h.until);
-        let first_proof = drain_transport.take_input_drain().is_some();
-        assert_eq!(drain_transport.snapshot().screen_seq, prefix_sequence);
-        assert_eq!(h.observations.screens.borrow().len(), callbacks);
-        assert_eq!(output.bytes, child_bytes);
-        assert_eq!(drain_transport.pending_display_bytes(), 0);
-
-        human.steps.push_back(Read::Data(b"manual\r".to_vec()));
-        pty.reader.steps.push_back(Read::Data(b"live\r\n".to_vec()));
-        let progress = drain_transport
-            .tick(
-                human,
-                pty,
-                output,
-                &mut Measured {
-                    inner: h.controller.observer(&h.writer, &h.clock),
-                    trace: h.trace.clone(),
-                    facts: h.observations.clone(),
-                },
-            )
-            .unwrap();
-        assert_eq!(progress.human_bytes, 7);
-        assert_eq!(drain_transport.human_generation(), generation + 7);
-        assert_eq!(pty.bytes, b"typedmanual\r");
-        let mut displayed = child_bytes.to_vec();
-        displayed.extend_from_slice(b"live\r\n");
-        assert_eq!(output.bytes, displayed);
-        assert_eq!(drain_transport.snapshot().screen_seq, prefix_sequence + 6);
-        assert_healthy(h);
-        let after_tick = h.drain(drain_transport, human, pty, output, h.until);
-        let tick_proof = drain_transport.take_input_drain().is_some();
-
-        drain_transport
-            .resize(pty, TerminalSize { rows: 25, cols: 80 })
-            .unwrap();
-        assert_eq!(drain_transport.snapshot().screen_seq, prefix_sequence + 7);
-        assert_healthy(h);
-        let after_resize = h.drain(drain_transport, human, pty, output, h.until);
-        let resize_proof = drain_transport.take_input_drain().is_some();
-        let outcomes = [
-            (first, first_proof),
-            (after_tick, tick_proof),
-            (after_resize, resize_proof),
+    fn split_reply_and_pointer_reports_are_forwarded_before_classification() {
+        let cases = [
+            ("reply", b"\x1b[24;".as_slice(), b"80R".as_slice(), 0),
+            ("X10", b"\x1b[M\xff", b"\x80\x7f", 6),
         ];
-        assert!(
-            outcomes
-                .iter()
-                .all(|(result, proof)| matches!(result, Ok(InputDrain::Pending)) && !proof),
-            "an incomplete observation stays fenced for this Transport lifetime: {outcomes:?}"
-        );
-    }
-
-    const RESUMED_CHILD: &[u8] = b"live\r\n";
-
-    fn reference_screen(bytes: &[u8]) -> ScreenSnapshot {
-        let mut reference = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
-        reference.feed(bytes).unwrap();
-        reference.snapshot()
-    }
-
-    fn observes_before_first_child_read(trace: &[Site]) -> usize {
-        trace
-            .iter()
-            .take_while(|site| **site != Site::Child)
-            .filter(|site| **site == Site::Observe)
-            .count()
-    }
-
-    /// The next drain feeds the retained remainder of the interrupted chunk before any newly
-    /// read child output, so the screen holds every byte and the drain seals again.
-    fn assert_retained_remainder_is_observed_and_seals(
-        h: &mut Harness,
-        drain_transport: &mut Transport,
-        endpoints: (&mut Reader, &mut DrainPty, &mut DrainOutput),
-        child_bytes: &[u8],
-        remainder_screens: &[u64],
-    ) {
-        let (human, pty, output) = endpoints;
-        let generation = drain_transport.human_generation();
-        let callbacks = h.observations.screens.borrow().len();
-        let traced = h.trace.borrow().len();
-        assert_healthy(h);
-        pty.reader
-            .steps
-            .push_back(Read::Data(RESUMED_CHILD.to_vec()));
-        let resumed = h.drain(drain_transport, human, pty, output, h.until);
-        assert_eq!(resumed.unwrap(), InputDrain::Quiescent);
-        let mut all = child_bytes.to_vec();
-        all.extend_from_slice(RESUMED_CHILD);
-        let full = all.len() as u64;
-        assert_eq!(drain_transport.drained(), Some((generation, full)));
-        assert!(drain_transport.take_input_drain().is_some());
-        let mut expected = remainder_screens.to_vec();
-        expected.extend([full - 2, full - 1, full]);
-        assert_eq!(h.observations.screens.borrow()[callbacks..], expected[..]);
-        assert_eq!(
-            observes_before_first_child_read(&h.trace.borrow()[traced..]),
-            remainder_screens.len(),
-            "the retained remainder is observed before any newly read child output"
-        );
-        let reference = reference_screen(&all);
-        assert_eq!(drain_transport.snapshot().screen_seq, reference.screen_seq);
-        assert_eq!(
-            drain_transport.snapshot().view().contents(),
-            reference.view().contents()
-        );
-        assert_eq!(output.bytes, all);
-        assert_eq!(drain_transport.pending_display_bytes(), 0);
-
-        human.steps.push_back(Read::Data(b"manual\r".to_vec()));
-        pty.reader.steps.push_back(Read::Data(b"more\r\n".to_vec()));
-        drain_transport
-            .tick(
-                human,
-                pty,
-                output,
-                &mut Measured {
-                    inner: h.controller.observer(&h.writer, &h.clock),
-                    trace: h.trace.clone(),
-                    facts: h.observations.clone(),
-                },
-            )
-            .unwrap();
-        assert_eq!(drain_transport.human_generation(), generation + 7);
-        let after_tick = h.drain(drain_transport, human, pty, output, h.until);
-        assert_eq!(after_tick.unwrap(), InputDrain::Quiescent);
-        assert!(
-            drain_transport.take_input_drain().is_some(),
-            "a fed remainder leaves no fence behind"
-        );
-    }
-
-    #[test]
-    fn drain_incomplete_delayed_positive_child_read_feeds_the_retained_chunk_on_the_next_drain() {
-        with_harness(|h| {
-            let mut drain_transport = h.transport(64, 64, 64);
-            h.seal(&mut drain_transport);
-            h.reset_observations();
-            let child_bytes = b"unseen\r\nsuffix";
-            let mut io = Endpoints::new(&h.trace, Reader::data(Site::Human, &h.trace, b"typed", 5));
-            io.pty.reader = Reader::data(Site::Child, &h.trace, child_bytes, child_bytes.len());
-            let until = h.time().now() + Duration::from_millis(100);
-            io.pty.reader.delay_until = Some(until);
-            let result = h.drain(
-                &mut drain_transport,
-                &mut io.human,
-                &mut io.pty,
-                &mut io.output,
-                until,
-            );
-            assert_deadline(result, &mut drain_transport);
-            assert_eq!(io.human.bytes, b"typed");
-            assert_eq!(drain_transport.human_generation(), 5);
-            assert_eq!(io.pty.bytes, b"typed");
-            assert_eq!(io.pty.reader.calls.len(), 1);
-            let call = &io.pty.reader.calls[0];
-            assert!(call.entered < until && call.returned >= until);
-            assert_eq!(call.count, Some(child_bytes.len()));
-            assert_eq!(io.pty.reader.bytes, child_bytes);
-            assert_eq!(drain_transport.pending_display_bytes(), child_bytes.len());
-            assert_eq!(drain_transport.snapshot().screen_seq, 0);
-            assert_eq!(drain_transport.snapshot().view().contents(), "");
-            assert!(h.observations.screens.borrow().is_empty());
-            assert_eq!(
-                *h.trace.borrow(),
-                vec![Site::Human, Site::ManualWrite, Site::Child]
-            );
-            assert!(io.output.bytes.is_empty() && io.output.offered.is_empty());
-            assert_eq!(io.output.flushes, 0);
-            assert_eq!(h.observations.health_reads.get(), 0);
-            assert_retained_remainder_is_observed_and_seals(
-                h,
-                &mut drain_transport,
-                (&mut io.human, &mut io.pty, &mut io.output),
-                child_bytes,
-                &[6, 7, 8, 14],
-            );
-        });
-    }
-
-    const CONTROL_SEPARATED_CHILD: &[u8] = b"head\rTAIL\r\nsuffix";
-
-    fn callback_drain(
-        h: &mut Harness,
-        drain_transport: &mut Transport,
-        endpoints: (&mut Reader, &mut DrainPty, &mut DrainOutput),
-        fault: CallbackFault,
-        until: Instant,
-        records: &Rc<RefCell<Vec<CallbackRecord>>>,
-    ) -> Result<InputDrain> {
-        let (human, pty, output) = endpoints;
-        drain_transport.quiesce_for_input(
-            human,
-            pty,
-            output,
-            &mut ControlledObservation {
-                inner: Measured {
-                    inner: h.controller.observer(&h.writer, &h.clock),
-                    trace: h.trace.clone(),
-                    facts: h.observations.clone(),
-                },
-                records: records.clone(),
-                fault,
-                deadline: until,
-                trace: h.trace.clone(),
-            },
-            until,
-        )
-    }
-
-    #[test]
-    fn drain_incomplete_complete_control_observes_every_fragment_and_can_seal() {
-        with_harness(|h| {
-            let mut drain_transport = h.transport(64, 64, 64);
-            let mut io = Endpoints::new(&h.trace, Reader::data(Site::Human, &h.trace, b"typed", 5));
-            io.pty.reader = Reader::data(
-                Site::Child,
-                &h.trace,
-                CONTROL_SEPARATED_CHILD,
-                CONTROL_SEPARATED_CHILD.len(),
-            );
-            let records = Rc::default();
-            let until = h.until;
-            let result = callback_drain(
-                h,
-                &mut drain_transport,
-                (&mut io.human, &mut io.pty, &mut io.output),
-                CallbackFault::None,
-                until,
-                &records,
-            );
-            assert_eq!(result.unwrap(), InputDrain::Quiescent);
-            assert_eq!(drain_transport.drained(), Some((5, 17)));
-            assert_eq!(io.output.bytes, CONTROL_SEPARATED_CHILD);
-            assert_eq!(drain_transport.pending_display_bytes(), 0);
-            assert_eq!(drain_transport.snapshot().view().contents(), "TAIL\nsuffix");
-            assert_eq!(drain_transport.snapshot().screen_seq, 17);
-            assert_eq!(*h.observations.screens.borrow(), vec![4, 5, 9, 10, 11, 17]);
-            let observed = records.borrow();
-            assert_eq!(
-                observed.iter().map(|r| r.sequence).collect::<Vec<_>>(),
-                vec![4, 5, 9, 10, 11, 17]
-            );
-            assert_eq!(observed[0].contents, "head");
-            assert_eq!(observed[1].contents, "head");
-            assert_eq!(observed.last().unwrap().contents, "TAIL\nsuffix");
-            assert!(
-                observed
-                    .iter()
-                    .all(|r| r.entered <= r.returned && r.returned < h.until)
-            );
-            assert_healthy(h);
-            assert!(drain_transport.take_input_drain().is_some());
-        });
-    }
-
-    fn incomplete_callback_case(fault: CallbackFault) {
-        with_harness(|h| {
-            h.control();
-            let mut drain_transport = h.transport(64, 64, 64);
-            h.seal(&mut drain_transport);
-            h.reset_observations();
-            let mut human = Reader::data(Site::Human, &h.trace, b"typed", 5);
-            let mut pty = DrainPty::new(&h.trace);
-            pty.reader = Reader::data(
-                Site::Child,
-                &h.trace,
-                CONTROL_SEPARATED_CHILD,
-                CONTROL_SEPARATED_CHILD.len(),
-            );
-            let mut output = DrainOutput::new(&h.trace);
-            let until = h.time().now() + Duration::from_millis(100);
-            let records = Rc::default();
-            let result = callback_drain(
-                h,
-                &mut drain_transport,
-                (&mut human, &mut pty, &mut output),
-                fault,
-                until,
-                &records,
-            );
-            if matches!(fault, CallbackFault::Expire) {
-                assert_deadline(result, &mut drain_transport);
-            } else {
-                assert_eq!(
-                    format!("{:?}", result.unwrap_err()),
-                    "App(\"fixture observation stopped\")"
-                );
-                assert!(drain_transport.take_input_drain().is_none());
-            }
-            assert_eq!(drain_transport.human_generation(), 5);
-            assert_eq!(pty.bytes, b"typed");
-            assert_eq!(pty.reader.calls.len(), 1);
-            assert_eq!(pty.reader.calls[0].count, Some(17));
-            assert_eq!(pty.reader.bytes, CONTROL_SEPARATED_CHILD);
-            assert_eq!(drain_transport.pending_display_bytes(), 17);
-            assert!(output.bytes.is_empty() && output.offered.is_empty());
-            assert_eq!(output.flushes, 0);
-            assert_eq!(h.observations.health_reads.get(), 0);
-            assert_eq!(drain_transport.snapshot().screen_seq, 5);
-            assert_eq!(drain_transport.snapshot().view().contents(), "head");
-            assert_eq!(drain_transport.snapshot().cursor, Some((0, 0)));
-            assert_eq!(*h.observations.screens.borrow(), vec![4, 5]);
-            assert_eq!(
-                *h.trace.borrow(),
-                vec![
-                    Site::Human,
-                    Site::ManualWrite,
-                    Site::Child,
-                    Site::Observe,
-                    Site::Observe
-                ]
-            );
-            let observed = records.borrow();
-            assert_eq!(observed.len(), 2);
-            assert_eq!(
-                observed.iter().map(|r| r.sequence).collect::<Vec<_>>(),
-                vec![4, 5]
-            );
-            assert!(
-                observed
-                    .iter()
-                    .all(|r| r.contents == "head" && r.entered < until)
-            );
-            assert!(observed[0].returned <= observed[1].entered);
-            if matches!(fault, CallbackFault::Expire | CallbackFault::ExpireAndFail) {
-                assert!(observed[1].returned >= until);
-            } else {
-                assert!(observed[1].returned < until);
-            }
-            drop(observed);
-            assert_retained_remainder_is_observed_and_seals(
-                h,
-                &mut drain_transport,
-                (&mut human, &mut pty, &mut output),
-                CONTROL_SEPARATED_CHILD,
-                &[9, 10, 11, 17],
-            );
-        });
-    }
-
-    #[test]
-    fn drain_incomplete_mid_observer_expiry_feeds_the_retained_remainder_on_the_next_drain() {
-        incomplete_callback_case(CallbackFault::Expire);
-    }
-
-    #[test]
-    fn drain_incomplete_mid_observer_error_before_expiry_keeps_primary_and_feeds_the_remainder() {
-        incomplete_callback_case(CallbackFault::Fail);
-    }
-
-    #[test]
-    fn drain_incomplete_mid_observer_error_after_expiry_keeps_primary_and_feeds_the_remainder() {
-        incomplete_callback_case(CallbackFault::ExpireAndFail);
-    }
-
-    #[test]
-    fn drain_incomplete_remainder_feeds_on_the_next_tick_before_new_child_output() {
-        with_harness(|h| {
-            h.control();
-            let mut drain_transport = h.transport(64, 64, 64);
-            h.seal(&mut drain_transport);
-            h.reset_observations();
-            let mut io = Endpoints::new(&h.trace, Reader::new(Site::Human, &h.trace, []));
-            io.pty.reader = Reader::data(
-                Site::Child,
-                &h.trace,
-                CONTROL_SEPARATED_CHILD,
-                CONTROL_SEPARATED_CHILD.len(),
-            );
-            let until = h.time().now() + Duration::from_millis(100);
-            let records = Rc::default();
-            let result = callback_drain(
-                h,
-                &mut drain_transport,
-                (&mut io.human, &mut io.pty, &mut io.output),
-                CallbackFault::Expire,
-                until,
-                &records,
-            );
-            assert_deadline(result, &mut drain_transport);
-            assert_eq!(drain_transport.snapshot().screen_seq, 5);
-            let traced = h.trace.borrow().len();
-            io.pty
-                .reader
-                .steps
-                .push_back(Read::Data(RESUMED_CHILD.to_vec()));
-            drain_transport
-                .tick(
-                    &mut io.human,
-                    &mut io.pty,
-                    &mut io.output,
-                    &mut Measured {
-                        inner: h.controller.observer(&h.writer, &h.clock),
-                        trace: h.trace.clone(),
-                        facts: h.observations.clone(),
-                    },
-                )
-                .unwrap();
-            assert_eq!(
-                *h.observations.screens.borrow(),
-                vec![4, 5, 9, 10, 11, 17, 21, 22, 23]
-            );
-            assert_eq!(
-                observes_before_first_child_read(&h.trace.borrow()[traced..]),
-                4,
-                "the tick feeds the retained remainder before its own child read"
-            );
-            let mut all = CONTROL_SEPARATED_CHILD.to_vec();
-            all.extend_from_slice(RESUMED_CHILD);
-            let reference = reference_screen(&all);
-            assert_eq!(drain_transport.snapshot().screen_seq, reference.screen_seq);
-            assert_eq!(
-                drain_transport.snapshot().view().contents(),
-                reference.view().contents()
-            );
-            assert_eq!(io.output.bytes, all);
-            let result = h.drain_with(&mut drain_transport, &mut io);
-            assert_eq!(result.unwrap(), InputDrain::Quiescent);
-            assert_eq!(drain_transport.drained(), Some((0, all.len() as u64)));
-            assert!(drain_transport.take_input_drain().is_some());
-        });
-    }
-
-    #[test]
-    fn drain_incomplete_fatal_observer_error_feeds_the_retained_remainder_on_the_next_drain() {
-        with_harness(|h| {
-            h.control();
-            let mut drain_transport = h.transport(64, 64, 64);
-            let mut human = Reader::data(Site::Human, &h.trace, b"typed", 5);
-            let mut pty = DrainPty::new(&h.trace);
-            pty.reader = Reader::data(Site::Child, &h.trace, CONTROL_SEPARATED_CHILD, 17);
-            let mut output = DrainOutput::new(&h.trace);
-            let records = Rc::new(RefCell::new(Vec::new()));
-            let result = drain_transport.tick(
-                &mut human,
-                &mut pty,
-                &mut output,
-                &mut ControlledObservation {
-                    inner: Measured {
-                        inner: h.controller.observer(&h.writer, &h.clock),
-                        trace: h.trace.clone(),
-                        facts: h.observations.clone(),
-                    },
-                    records: records.clone(),
-                    fault: CallbackFault::Fail,
-                    deadline: h.until,
-                    trace: h.trace.clone(),
-                },
-            );
-            assert_eq!(drain_transport.human_generation(), 5);
-            assert_eq!(pty.bytes, b"typed");
-            assert_eq!(pty.reader.bytes, CONTROL_SEPARATED_CHILD);
-            assert_eq!(pty.reader.calls.len(), 1);
-            assert_eq!(pty.reader.calls[0].count, Some(17));
-            assert!(drain_transport.take_input_drain().is_none());
-            let source = match result {
-                Err(source) => source,
-                Ok(_) => panic!("ordered observation returns its actual error"),
-            };
-            assert_eq!(
-                format!("{source:?}"),
-                "App(\"fixture observation stopped\")"
-            );
-            assert_eq!(*h.observations.screens.borrow(), vec![4, 5]);
-            assert_eq!(records.borrow().len(), 2);
-            assert_eq!(drain_transport.snapshot().view().contents(), "head");
-            assert!(output.bytes.is_empty() && output.offered.is_empty());
-            assert_eq!(
-                drain_transport.pending_display_bytes(),
-                17,
-                "a completed child read remains queued after a failed observation"
-            );
-            assert_eq!(drain_transport.snapshot().screen_seq, 5);
-            assert_retained_remainder_is_observed_and_seals(
-                h,
-                &mut drain_transport,
-                (&mut human, &mut pty, &mut output),
-                CONTROL_SEPARATED_CHILD,
-                &[9, 10, 11, 17],
-            );
-        });
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    enum Refusal {
-        /// What the deadline guard returns when the deadline passed before the callback: the
-        /// inner observer never sees the screen.
-        Expire,
-        Fail,
-    }
-
-    /// Refuses the `refuse_at`-th observer callback without passing its screen on, then
-    /// forwards every later callback.
-    struct RefusingObservation<O> {
-        inner: O,
-        calls: usize,
-        refuse_at: Option<usize>,
-        refusal: Refusal,
-        deadline: Instant,
-        trace: Trace,
-    }
-
-    impl<O: ScreenObserver> ScreenObserver for RefusingObservation<O> {
-        fn observe(&mut self, screen: &ScreenSnapshot) -> Result<()> {
-            let call = self.calls;
-            self.calls += 1;
-            if self.refuse_at == Some(call) {
-                return match self.refusal {
-                    Refusal::Expire => {
-                        self.trace.block_past(self.deadline);
-                        Err(CafleetError::DeadlineExceeded)
-                    }
-                    Refusal::Fail => Err(CafleetError::App("fixture observation refused".into())),
-                };
-            }
-            self.inner.observe(screen)
-        }
-
-        fn parser_failure(&mut self) -> Result<()> {
-            self.inner.parser_failure()
-        }
-
-        fn input_health(&self) -> ObservationHealth {
-            self.inner.input_health()
-        }
-    }
-
-    /// Two observed steps, `head` then the carriage return, so the second callback is the
-    /// chunk's final step.
-    const TWO_STEP_CHILD: &[u8] = b"head\r";
-
-    fn refused_drain(
-        h: &mut Harness,
-        drain_transport: &mut Transport,
-        io: &mut Endpoints,
-        refuse_at: Option<usize>,
-        refusal: Refusal,
-        until: Instant,
-    ) -> Result<InputDrain> {
-        drain_transport.quiesce_for_input(
-            &mut io.human,
-            &mut io.pty,
-            &mut io.output,
-            &mut RefusingObservation {
-                inner: Measured {
-                    inner: h.controller.observer(&h.writer, &h.clock),
-                    trace: h.trace.clone(),
-                    facts: h.observations.clone(),
-                },
-                calls: 0,
-                refuse_at,
-                refusal,
-                deadline: until,
-                trace: h.trace.clone(),
-            },
-            until,
-        )
-    }
-
-    fn final_step_fault_case(refusal: Refusal) {
-        with_harness(|h| {
-            h.control();
-            let mut drain_transport = h.transport(64, 64, 64);
-            h.seal(&mut drain_transport);
-            h.reset_observations();
-            let mut io = Endpoints::new(&h.trace, Reader::new(Site::Human, &h.trace, []));
-            io.pty.reader =
-                Reader::data(Site::Child, &h.trace, TWO_STEP_CHILD, TWO_STEP_CHILD.len());
-            let until = h.time().now() + Duration::from_millis(100);
-            let result = refused_drain(h, &mut drain_transport, &mut io, Some(1), refusal, until);
-            match refusal {
-                Refusal::Expire => assert_deadline(result, &mut drain_transport),
-                Refusal::Fail => {
-                    assert_eq!(
-                        format!("{:?}", result.unwrap_err()),
-                        "App(\"fixture observation refused\")"
-                    );
-                    assert!(drain_transport.take_input_drain().is_none());
-                }
-            }
-            assert_eq!(
-                drain_transport.snapshot().screen_seq,
-                5,
-                "the final step reached the screen"
-            );
-            assert_eq!(
-                *h.observations.screens.borrow(),
-                vec![4],
-                "no observer callback succeeded for the final snapshot"
-            );
-
-            let refused_again = refused_drain(
-                h,
-                &mut drain_transport,
-                &mut io,
-                Some(0),
-                Refusal::Fail,
-                h.until,
-            );
-            assert!(
-                !matches!(refused_again, Ok(InputDrain::Quiescent)),
-                "{refusal:?}: observation stays incomplete while the final snapshot is unobserved: {refused_again:?}"
-            );
-            assert!(drain_transport.take_input_drain().is_none());
-            assert_eq!(*h.observations.screens.borrow(), vec![4]);
-
-            assert_healthy(h);
-            let resumed = refused_drain(h, &mut drain_transport, &mut io, None, refusal, h.until);
-            assert_eq!(resumed.unwrap(), InputDrain::Quiescent, "{refusal:?}");
-            assert_eq!(
-                *h.observations.screens.borrow(),
-                vec![4, 5],
-                "{refusal:?}: the drain observes the final snapshot before it seals"
-            );
-            assert!(drain_transport.take_input_drain().is_some());
-        });
-    }
-
-    #[test]
-    fn drain_incomplete_final_step_deadline_guard_expiry_reobserves_the_snapshot_before_sealing() {
-        final_step_fault_case(Refusal::Expire);
-    }
-
-    #[test]
-    fn drain_incomplete_final_step_observer_error_reobserves_the_snapshot_before_sealing() {
-        final_step_fault_case(Refusal::Fail);
-    }
-
-    #[test]
-    fn drain_incomplete_complete_observation_then_display_error_preserves_eligibility() {
-        for quiesce in [false, true] {
-            for discard in [false, true] {
-                with_harness(|h| {
-                    let mut drain_transport = h.transport(64, 64, 64);
-                    let mut io =
-                        Endpoints::new(&h.trace, Reader::data(Site::Human, &h.trace, b"typed", 5));
-                    io.pty.reader =
-                        Reader::data(Site::Child, &h.trace, CONTROL_SEPARATED_CHILD, 17);
-                    io.output.write_error = Some(ErrorKind::BrokenPipe);
-                    let result = if quiesce {
-                        h.drain_with(&mut drain_transport, &mut io).map(|_| ())
-                    } else {
-                        drain_transport
-                            .tick(
-                                &mut io.human,
-                                &mut io.pty,
-                                &mut io.output,
-                                &mut Measured {
-                                    inner: h.controller.observer(&h.writer, &h.clock),
-                                    trace: h.trace.clone(),
-                                    facts: h.observations.clone(),
-                                },
-                            )
-                            .map(|_| ())
-                    };
-                    assert!(
-                        result
-                            .unwrap_err()
-                            .message()
-                            .contains("fixture display write failure")
-                    );
-                    assert_eq!(drain_transport.human_generation(), 5);
-                    assert_eq!(drain_transport.snapshot().screen_seq, 17);
-                    assert_eq!(drain_transport.snapshot().view().contents(), "TAIL\nsuffix");
-                    assert_eq!(*h.observations.screens.borrow(), vec![4, 5, 9, 10, 11, 17]);
-                    assert_eq!(drain_transport.pending_display_bytes(), 17);
-                    assert!(io.output.bytes.is_empty());
-                    assert!(drain_transport.take_input_drain().is_none());
-                    io.output.write_error = None;
-                    if discard {
-                        assert_eq!(drain_transport.discard_display_tail(), 17);
-                    }
-                    assert_healthy(h);
-                    let result = h.drain_with(&mut drain_transport, &mut io);
-                    assert_eq!(result.unwrap(), InputDrain::Quiescent);
-                    assert_eq!(drain_transport.drained(), Some((5, 17)));
-                    assert_eq!(drain_transport.pending_display_bytes(), 0);
-                    assert_eq!(
-                        io.output.bytes,
-                        if discard {
-                            b"".as_slice()
-                        } else {
-                            CONTROL_SEPARATED_CHILD
-                        }
-                    );
-                    assert!(drain_transport.take_input_drain().is_some());
-                });
-            }
+        for (name, prefix, suffix, pointers) in cases {
+            let mut link = Link::new();
+            link.human.chunks.push_back(prefix.to_vec());
+            link.pending();
+            assert_eq!(link.pty.written, prefix, "{name}");
+            assert_eq!(link.transport.pointer_generation(), 0, "{name}");
+            assert_eq!(link.transport.human_generation(), 0, "{name}");
+            link.human.chunks.push_back(suffix.to_vec());
+            let proof = link.proof();
+            assert_eq!(link.pty.written, [prefix, suffix].concat(), "{name}");
+            assert_eq!(proof.pointer_generation, pointers, "{name}");
+            assert_eq!(proof.human_generation(), 0, "{name}");
         }
     }
 
     #[test]
-    fn drain_incomplete_prefetch_consumption_control_observes_once_and_can_seal() {
-        with_harness(|h| {
-            let mut drain_transport = h.transport(64, 64, 64);
-            let mut io = Endpoints::new(&h.trace, Reader::data(Site::Human, &h.trace, b"typed", 5));
-            io.pty.reader = Reader::data(Site::Child, &h.trace, CONTROL_SEPARATED_CHILD, 17);
-            assert_eq!(
-                drain_transport.prefetch_child_bytes(&mut io.pty).unwrap(),
-                17
-            );
-            assert_eq!(drain_transport.snapshot().screen_seq, 0);
-            assert!(h.observations.screens.borrow().is_empty());
-            let result = h.drain_with(&mut drain_transport, &mut io);
-            assert_eq!(result.unwrap(), InputDrain::Quiescent);
-            assert_eq!(drain_transport.drained(), Some((5, 17)));
-            assert_eq!(*h.observations.screens.borrow(), vec![4, 5, 9, 10, 11, 17]);
-            assert_eq!(io.output.bytes, CONTROL_SEPARATED_CHILD);
-            assert_eq!(drain_transport.pending_display_bytes(), 0);
-            assert!(drain_transport.take_input_drain().is_some());
-        });
-    }
-
-    #[test]
-    fn drain_incomplete_discarding_unobserved_prefetch_keeps_lifetime_fence() {
-        with_harness(|h| {
-            h.control();
-            let mut drain_transport = h.transport(64, 64, 64);
-            let mut io = Endpoints::new(&h.trace, Reader::data(Site::Human, &h.trace, b"typed", 5));
-            let progress = h.tick_with(&mut drain_transport, &mut io).unwrap();
-            assert_eq!(progress.human_bytes, 5);
-            assert_eq!(drain_transport.pending_display_bytes(), 0);
-            h.reset_observations();
-            io.pty
-                .reader
-                .steps
-                .push_back(Read::Data(CONTROL_SEPARATED_CHILD.to_vec()));
-            assert_eq!(
-                drain_transport.prefetch_child_bytes(&mut io.pty).unwrap(),
-                17
-            );
-            assert_eq!(io.pty.reader.calls.last().unwrap().count, Some(17));
-            assert_eq!(io.pty.reader.bytes, CONTROL_SEPARATED_CHILD);
-            assert_eq!(drain_transport.discard_display_tail(), 17);
-            assert_eq!(drain_transport.pending_display_bytes(), 0);
-            assert_eq!(drain_transport.snapshot().screen_seq, 0);
-            assert!(h.observations.screens.borrow().is_empty());
-            assert!(io.output.bytes.is_empty());
-            assert_incomplete_observation_stays_fenced(
-                h,
-                &mut drain_transport,
-                (&mut io.human, &mut io.pty, &mut io.output),
-                b"",
-                0,
-            );
-        });
-    }
-
-    #[test]
-    fn drain_complete_terminal_reply_seals_a_proof_without_manual_generation() {
-        with_harness(|h| {
-            let reply = b"\x1b[I\x1b]11;rgb:0000/0000/0000\x07\x1b[24;80R";
-            let mut drain_transport = h.transport(64, 64, 64);
-            let mut io = Endpoints::new(&h.trace, Reader::data(Site::Human, &h.trace, reply, 64));
-            let result = h.drain_with(&mut drain_transport, &mut io);
-            assert_eq!(result.unwrap(), InputDrain::Quiescent);
-            assert_eq!(
-                drain_transport.drained(),
-                Some((0, drain_transport.snapshot().screen_seq))
-            );
-            assert_eq!(io.pty.bytes, reply, "the reply is forwarded unchanged");
-            assert!(drain_transport.take_input_drain().is_some());
-        });
-    }
-
-    #[test]
-    fn drain_completed_reply_prefix_seals_a_proof_with_unchanged_generation() {
-        with_harness(|h| {
-            let mut drain_transport = h.transport(64, 64, 64);
-            let mut io = Endpoints::new(
-                &h.trace,
-                Reader::data(Site::Human, &h.trace, b"\x1b[24;", 64),
-            );
-            let result = h.drain_with(&mut drain_transport, &mut io);
-            assert_pending(result, &mut drain_transport);
-            assert_eq!(
-                drain_transport.drain_blocker(),
-                Some("terminal reply pending")
-            );
-            assert_eq!(
-                io.pty.bytes, b"\x1b[24;",
-                "the prefix is forwarded, not held"
-            );
-            assert_eq!(drain_transport.pending_input_bytes(), 0);
-            assert_eq!(drain_transport.human_generation(), 0);
-            io.human.steps.push_back(Read::Data(b"80R".to_vec()));
-            let result = h.drain_with(&mut drain_transport, &mut io);
-            assert_eq!(result.unwrap(), InputDrain::Quiescent);
-            assert_eq!(
-                drain_transport.drained(),
-                Some((0, drain_transport.snapshot().screen_seq))
-            );
-            assert_eq!(drain_transport.drain_blocker(), None);
-            assert_eq!(io.pty.bytes, b"\x1b[24;80R");
-            let proof = drain_transport
-                .take_input_drain()
-                .expect("quiet drain seals a proof");
-            assert_eq!(proof.human_generation(), 0);
-            drain_transport
-                .validate_observation_drain(&proof, h.until)
-                .unwrap();
-        });
-    }
-
-    #[test]
-    fn drain_proof_binds_the_snapshot_sequence_after_fragmented_output_and_resize() {
-        use crate::runtime::transport::test_support::SNAPSHOT_COUNT;
-
-        with_harness(|h| {
-            let mut transport = h.transport(64, 64, 64);
-            let mut io = Endpoints::new(&h.trace, Reader::new(Site::Human, &h.trace, []));
-            let mut old_proof = None;
-            let bytes = "界".as_bytes();
-            for (stage, sequence) in [
-                ("initial", 0),
-                ("partial UTF-8", 1),
-                ("completed UTF-8", 3),
-                ("resized", 4),
-            ] {
-                match stage {
-                    "initial" => {}
-                    "partial UTF-8" | "completed UTF-8" => {
-                        let fragment = if sequence == 1 {
-                            &bytes[..1]
-                        } else {
-                            &bytes[1..]
-                        };
-                        io.pty.reader.steps.push_back(Read::Data(fragment.to_vec()));
-                        h.tick_with(&mut transport, &mut io).unwrap();
-                    }
-                    "resized" => transport
-                        .resize(&mut io.pty, TerminalSize { rows: 25, cols: 90 })
-                        .unwrap(),
-                    _ => unreachable!("fixed sequence stages"),
-                }
-                if let Some(proof) = old_proof.take() {
-                    SNAPSHOT_COUNT.set(0);
-                    assert_eq!(
-                        transport
-                            .validate_observation_drain(&proof, h.until)
-                            .unwrap_err()
-                            .message(),
-                        "input drain binding changed",
-                        "{stage}"
-                    );
-                    assert_eq!(SNAPSHOT_COUNT.get(), 0, "{stage}: stale proof");
-                }
-                let snapshot = transport.snapshot();
-                assert_eq!(snapshot.screen_seq, sequence, "{stage}");
-                SNAPSHOT_COUNT.set(0);
-                assert_eq!(transport.screen_seq(), snapshot.screen_seq, "{stage}");
-                assert_eq!(SNAPSHOT_COUNT.get(), 0, "{stage}: screen sequence");
-                assert_eq!(
-                    h.drain_with(&mut transport, &mut io).unwrap(),
-                    InputDrain::Quiescent,
-                    "{stage}"
-                );
-                assert_eq!(SNAPSHOT_COUNT.get(), 0, "{stage}: quiet drain");
-                let proof = transport
-                    .take_input_drain()
-                    .expect("quiet drain seals a proof");
-                assert_eq!(proof.output_seq(), snapshot.screen_seq, "{stage}");
-                transport
-                    .validate_observation_drain(&proof, h.until)
-                    .unwrap();
-                assert_eq!(SNAPSHOT_COUNT.get(), 0, "{stage}: current proof");
-                old_proof = Some(proof);
-            }
-        });
-    }
-
-    #[test]
-    fn drain_proof_taken_before_a_reply_prefix_fails_validation_while_it_is_pending() {
-        with_harness(|h| {
-            let mut drain_transport = h.transport(64, 64, 64);
-            h.seal(&mut drain_transport);
-            let proof = drain_transport
-                .take_input_drain()
-                .expect("quiet drain seals a proof");
-            drain_transport
-                .validate_observation_drain(&proof, h.until)
-                .unwrap();
-            let mut io = Endpoints::new(&h.trace, Reader::data(Site::Human, &h.trace, b"\x1b", 64));
-            h.tick_with(&mut drain_transport, &mut io).unwrap();
-            assert_eq!(drain_transport.human_generation(), 0);
-            assert!(
-                drain_transport
-                    .validate_observation_drain(&proof, h.until)
-                    .is_err()
-            );
-            let result = h.drain_with(&mut drain_transport, &mut io);
-            assert_pending(result, &mut drain_transport);
-            assert_eq!(
-                drain_transport.drain_blocker(),
-                Some("terminal reply pending")
-            );
-            assert!(
-                drain_transport
-                    .validate_observation_drain(&proof, h.until)
-                    .is_err()
-            );
-        });
-    }
-
-    #[test]
-    fn drain_expired_lone_escape_resolves_as_manual_on_the_next_drain() {
-        with_harness(|h| {
-            let mut drain_transport = h.transport(64, 64, 64);
-            let mut io = Endpoints::new(&h.trace, Reader::data(Site::Human, &h.trace, b"\x1b", 64));
-            let result = h.drain_with(&mut drain_transport, &mut io);
-            assert_pending(result, &mut drain_transport);
-            assert_eq!(
-                drain_transport.drain_blocker(),
-                Some("terminal reply pending")
-            );
-            assert_eq!(drain_transport.human_generation(), 0);
-            h.time().advance(REPLY_PREFIX_BOUND);
-            let result = h.drain_with(&mut drain_transport, &mut io);
-            assert_eq!(result.unwrap(), InputDrain::Quiescent);
-            assert_eq!(
-                drain_transport.drained(),
-                Some((1, drain_transport.snapshot().screen_seq))
-            );
-            assert_eq!(io.pty.bytes, b"\x1b");
-            let proof = drain_transport
-                .take_input_drain()
-                .expect("quiet drain seals a proof");
-            assert_eq!(proof.human_generation(), 1);
-        });
-    }
-
-    use std::time::Instant;
-
-    const POINTER_REPORTS: &[&[u8]] = &[
-        b"\x1b[<0;10;20M",
-        b"\x1b[<0;10;20m",
-        b"\x1b[<35;120;40M",
-        b"\x1b[<64;5;5M",
-        b"\x1b[<65;5;5M",
-        b"\x1b[M !!",
-        b"\x1b[M\xff\x80\x7f",
-    ];
-
-    mod pointer {
-        use crate::runtime::transport::tests::*;
-
-        #[test]
-        fn pointer_drain_forwards_reports_and_seals_both_generations() {
-            with_harness(|h| {
-                for report in POINTER_REPORTS {
-                    let mut transport = h.transport(64, 64, 64);
-                    let mut io =
-                        Endpoints::new(&h.trace, Reader::data(Site::Human, &h.trace, report, 64));
-                    assert_eq!(
-                        h.drain_with(&mut transport, &mut io).unwrap(),
-                        InputDrain::Quiescent
-                    );
-                    assert_eq!(io.pty.bytes, *report);
-                    assert_eq!(io.human.bytes, *report);
-                    assert_eq!(transport.human_generation(), 0);
-                    assert_eq!(transport.pointer_generation(), report.len() as u64);
-                    let proof = transport
-                        .take_input_drain()
-                        .expect("a complete pointer report drains");
-                    assert_eq!(proof.human_generation(), 0);
-                    assert_eq!(proof.pointer_generation, report.len() as u64);
-                    transport.validate_ordinary(&proof, h.until).unwrap();
-                    transport.validate_permission(&proof, h.until).unwrap();
-                }
-            });
-        }
-
-        #[test]
-        fn pointer_drain_split_x10_waits_for_the_complete_report_before_counting() {
-            with_harness(|h| {
-                let report = b"\x1b[M\xff\x80\x7f";
-                for split in 1..report.len() {
-                    let mut transport = h.transport(64, 64, 64);
-                    let mut io = Endpoints::new(
-                        &h.trace,
-                        Reader::data(Site::Human, &h.trace, &report[..split], 64),
-                    );
-                    let pending = h.drain_with(&mut transport, &mut io);
-                    assert_pending(pending, &mut transport);
-                    assert_eq!(transport.human_generation(), 0);
-                    assert_eq!(transport.pointer_generation(), 0);
-                    assert_eq!(io.pty.bytes, report[..split]);
-                    io.human
-                        .steps
-                        .push_back(Read::Data(report[split..].to_vec()));
-                    assert_eq!(
-                        h.drain_with(&mut transport, &mut io).unwrap(),
-                        InputDrain::Quiescent
-                    );
-                    assert_eq!(transport.human_generation(), 0);
-                    assert_eq!(transport.pointer_generation(), report.len() as u64);
-                    assert_eq!(io.pty.bytes, report);
-                }
-            });
-        }
-
-        #[test]
-        fn pointer_drain_expired_x10_prefix_counts_manual_bytes_once() {
-            with_harness(|h| {
-                let prefix = b"\x1b[M !";
-                let mut transport = h.transport(64, 64, 64);
-                let mut io =
-                    Endpoints::new(&h.trace, Reader::data(Site::Human, &h.trace, prefix, 64));
-                let pending = h.drain_with(&mut transport, &mut io);
-                assert_pending(pending, &mut transport);
-                assert_eq!(transport.human_generation(), 0);
-                assert_eq!(transport.pointer_generation(), 0);
-                h.time().advance(REPLY_PREFIX_BOUND);
-                assert_eq!(
-                    h.drain_with(&mut transport, &mut io).unwrap(),
-                    InputDrain::Quiescent
-                );
-                assert_eq!(transport.human_generation(), prefix.len() as u64);
-                assert_eq!(transport.pointer_generation(), 0);
-                io.human.steps.push_back(Read::Data(b"!".to_vec()));
-                assert_eq!(
-                    h.drain_with(&mut transport, &mut io).unwrap(),
-                    InputDrain::Quiescent
-                );
-                assert_eq!(transport.human_generation(), (prefix.len() + 1) as u64);
-                assert_eq!(transport.pointer_generation(), 0);
-                assert_eq!(io.pty.bytes, b"\x1b[M !!");
-            });
-        }
-
-        #[test]
-        fn pointer_drain_ordinary_proof_ignores_only_a_stale_pointer_generation() {
-            with_harness(|h| {
-                let report = b"\x1b[<0;10;20M";
-                let mut transport = h.transport(64, 64, 64);
-                let mut io =
-                    Endpoints::new(&h.trace, Reader::data(Site::Human, &h.trace, report, 64));
-                assert_eq!(
-                    h.drain_with(&mut transport, &mut io).unwrap(),
-                    InputDrain::Quiescent
-                );
-                let mut proof = transport
-                    .take_input_drain()
-                    .expect("the actual drain sealed a proof");
-                assert_eq!(proof.pointer_generation, report.len() as u64);
-                proof.pointer_generation = 0;
-                transport.validate_ordinary(&proof, h.until).unwrap();
-                assert!(transport.validate_permission(&proof, h.until).is_err());
-            });
-        }
-
-        #[test]
-        fn pointer_drain_both_proofs_reject_a_stale_keyboard_generation() {
-            with_harness(|h| {
-                let mut transport = h.transport(64, 64, 64);
-                let mut io =
-                    Endpoints::new(&h.trace, Reader::data(Site::Human, &h.trace, b"x", 64));
-                assert_eq!(
-                    h.drain_with(&mut transport, &mut io).unwrap(),
-                    InputDrain::Quiescent
-                );
-                let mut proof = transport
-                    .take_input_drain()
-                    .expect("the actual drain sealed a proof");
-                assert_eq!(proof.human_generation(), 1);
-                transport.validate_ordinary(&proof, h.until).unwrap();
-                transport.validate_permission(&proof, h.until).unwrap();
-                proof.human_generation = 0;
-                assert!(transport.validate_ordinary(&proof, h.until).is_err());
-                assert!(transport.validate_permission(&proof, h.until).is_err());
-            });
-        }
-
-        #[test]
-        fn pointer_drain_both_proofs_retain_the_turn_binding() {
-            with_harness(|h| {
-                let mut transport = h.transport(64, 64, 64);
-                h.seal(&mut transport);
-                let old = transport
-                    .take_input_drain()
-                    .expect("the initial drain sealed a proof");
-                transport.validate_ordinary(&old, h.until).unwrap();
-                transport.validate_permission(&old, h.until).unwrap();
-                let mut io = Endpoints::new(
-                    &h.trace,
-                    Reader::data(Site::Human, &h.trace, b"\x1b[M !!", 64),
-                );
-                assert_eq!(
-                    h.drain_with(&mut transport, &mut io).unwrap(),
-                    InputDrain::Quiescent
-                );
-                assert_eq!(transport.human_generation(), old.human_generation());
-                assert!(transport.validate_ordinary(&old, h.until).is_err());
-                assert!(transport.validate_permission(&old, h.until).is_err());
-                let fresh = transport
-                    .take_input_drain()
-                    .expect("the new turn sealed a fresh proof");
-                transport.validate_ordinary(&fresh, h.until).unwrap();
-                transport.validate_permission(&fresh, h.until).unwrap();
-            });
-        }
-
-        #[test]
-        fn pointer_drain_both_proofs_retain_the_deadline_check() {
-            with_harness(|h| {
-                let mut transport = h.transport(64, 64, 64);
-                h.seal(&mut transport);
-                let proof = transport
-                    .take_input_drain()
-                    .expect("the actual drain sealed a proof");
-                let expired = h.time().now();
-                assert!(transport.validate_ordinary(&proof, expired).is_err());
-                assert!(transport.validate_permission(&proof, expired).is_err());
-            });
-        }
-
-        #[test]
-        fn pointer_transport_pacing_counts_all_outer_bytes() {
-            let mut transport = transport();
-            let report = b"\x1b[M !!";
-            let bytes = report.repeat(8);
-            let mut human = FakeInput::new(&bytes, bytes.len());
-            let mut pty = FakePty::new(b"", 1);
-            for (read, consumed, pointer) in [(32, 32, 30), (16, 48, 48)] {
-                let progress = one_tick(&mut transport, &mut human, &mut pty);
-                assert_eq!(progress.human_bytes, read);
-                assert_eq!(human.consumed.len(), consumed);
-                assert_eq!(pty.written, bytes[..consumed]);
-                assert_eq!(transport.human_generation(), 0);
-                assert_eq!(transport.pointer_generation(), pointer);
-            }
-            assert_eq!(unread(&human), 0);
-        }
-    }
-
-    use std::collections::VecDeque;
-
-    use crate::error::CafleetError;
-
-    fn transport() -> Transport {
-        transport_with_clock(crate::runtime::test_support::virtual_clock())
-    }
-
-    fn transport_with_clock(clock: Arc<TestClock>) -> Transport {
-        Transport::new(
-            TerminalSize { rows: 24, cols: 80 },
-            TransportLimits {
-                input_bytes: 32,
-                display_bytes: 64,
-                bytes_per_tick: 16,
-            },
-            clock,
-        )
-        .unwrap()
-    }
-
-    fn service_transport() -> Transport {
-        service_transport_with_clock(crate::runtime::test_support::virtual_clock())
-    }
-
-    fn service_transport_with_clock(clock: Arc<TestClock>) -> Transport {
-        Transport::new(
-            TerminalSize { rows: 24, cols: 80 },
-            TransportLimits {
-                input_bytes: 65536,
-                display_bytes: 65536,
-                bytes_per_tick: 16384,
-            },
-            clock,
-        )
-        .unwrap()
-    }
-
-    fn patterned(len: usize, salt: usize) -> Vec<u8> {
-        (0..len)
-            .map(|index| u8::try_from((index + salt) % 251).unwrap())
-            .collect()
-    }
-
-    fn reads(sizes: &[usize]) -> (FakeInput, Vec<u8>) {
-        let mut all = Vec::new();
-        let mut chunks = VecDeque::new();
-        for (salt, &size) in sizes.iter().enumerate() {
-            let chunk = patterned(size, salt * 7);
-            all.extend_from_slice(&chunk);
-            chunks.push_back(chunk);
-        }
-        (
-            FakeInput {
-                chunks,
-                ..FakeInput::default()
-            },
-            all,
-        )
-    }
-
-    fn unread(input: &FakeInput) -> usize {
-        input.chunks.iter().map(Vec::len).sum()
-    }
-
-    fn one_tick(
-        transport: &mut Transport,
-        human: &mut FakeInput,
-        pty: &mut FakePty,
-    ) -> TransportProgress {
-        transport
-            .tick(
-                human,
-                pty,
-                &mut FakeDisplay::default(),
-                &mut Observer::default(),
-            )
-            .unwrap()
-    }
-
-    #[test]
-    fn runner_transport_one_tick_drains_a_split_outer_reply_and_writes_it_in_one_offer() {
-        let mut transport = service_transport();
-        let (mut human, reply) = reads(&[4096, 3600]);
-        let mut pty = FakePty::new(b"", 1);
-        let generation = transport.human_generation();
-        let progress = one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(
-            unread(&human),
-            0,
-            "the tick reads until the outer input would block"
-        );
-        assert_eq!(
-            pty.written, reply,
-            "all 7696 bytes reach the child in order"
-        );
-        assert_eq!(
-            pty.offers.iter().map(Vec::len).collect::<Vec<_>>(),
-            [7696],
-            "the whole queue is offered in one write"
-        );
-        assert_eq!(transport.pending_input_bytes(), 0);
-        assert_eq!(progress.human_bytes, 7696);
-        assert_eq!(progress.forwarded_bytes, 7696);
-        assert!(!progress.outer_eof);
-        assert_eq!(transport.human_generation(), generation + 7696);
-    }
-
-    #[test]
-    fn runner_transport_outer_reads_stop_at_the_full_input_queue_and_resume_next_tick() {
-        let mut transport = service_transport();
-        let (mut human, payload) = reads(&[16384, 16384, 16384, 16384, 16384]);
-        let mut pty = FakePty::new(b"", 1);
-        let first = one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(first.human_bytes, 65536);
-        assert_eq!(transport.human_generation(), 65536);
-        assert_eq!(
-            unread(&human),
-            16384,
-            "reads stop once the queue holds 65536 bytes"
-        );
-        assert_eq!(pty.written, payload[..65536]);
-        let second = one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(
-            second.human_bytes, 16384,
-            "the remaining reply is read on the next tick"
-        );
-        assert_eq!(unread(&human), 0);
-        assert_eq!(pty.written, payload);
-        assert_eq!(transport.human_generation(), 81920);
-    }
-
-    #[test]
-    fn runner_transport_blocked_master_keeps_the_full_queue_and_reads_nothing_more() {
-        let mut transport = service_transport();
-        let (mut human, payload) = reads(&[16384, 16384, 16384, 16384, 16384]);
-        let mut pty = FakePty::new(b"", 1);
-        pty.blocked = true;
-        one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(transport.pending_input_bytes(), 65536);
-        assert_eq!(unread(&human), 16384);
-        let held = one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(held.human_bytes, 0, "a full queue admits no further read");
-        assert_eq!(
-            held.forwarded_bytes, 0,
-            "the blocked master accepted none of the queued input"
-        );
-        assert_eq!(transport.pending_input_bytes(), 65536);
-        assert_eq!(unread(&human), 16384);
-        pty.blocked = false;
-        for _ in 0..3 {
-            one_tick(&mut transport, &mut human, &mut pty);
-        }
-        assert_eq!(pty.written, payload);
-        assert_eq!(transport.human_generation(), 81920);
-    }
-
-    #[test]
-    fn runner_transport_forwards_data_read_before_outer_eof_and_reports_eof() {
-        let mut transport = service_transport();
-        let (mut human, reply) = reads(&[4096, 12]);
-        human.eof = true;
-        let mut pty = FakePty::new(b"", 1);
-        let progress = one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(pty.written, reply);
-        assert!(progress.outer_eof);
-        assert_eq!(progress.human_bytes, 4108);
-        assert_eq!(transport.human_generation(), 4108);
-    }
-
-    #[test]
-    fn runner_transport_partial_master_write_keeps_the_remainder_queued_in_order() {
-        let mut transport = service_transport();
-        let (mut human, reply) = reads(&[4096, 3600]);
-        let mut pty = FakePty::new(b"", 1);
-        pty.max_write = 5000;
-        one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(pty.written, reply[..5000]);
-        assert_eq!(transport.pending_input_bytes(), 2696);
-        let later = patterned(10, 99);
-        human.chunks.push_back(later.clone());
-        one_tick(&mut transport, &mut human, &mut pty);
-        let mut expected = reply.clone();
-        expected.extend_from_slice(&later);
-        assert_eq!(pty.written, expected, "queued bytes precede later reads");
-        assert_eq!(
-            pty.offers.iter().map(Vec::len).collect::<Vec<_>>(),
-            [7696, 2706]
-        );
-        assert_eq!(transport.pending_input_bytes(), 0);
-    }
-
-    #[test]
-    fn runner_transport_passes_escape_sequences_unframed() {
-        let clock = crate::runtime::test_support::virtual_clock();
-        let mut transport = service_transport_with_clock(clock.clone());
-        let reply =
-            b"\x1b]4;0;rgb:0000/0000/0000\x1b\\\x1b]11;rgb:afaf/d7d7/8787\x07\x1b[".to_vec();
-        let mut human = FakeInput {
-            chunks: VecDeque::from([reply.clone()]),
-            ..FakeInput::default()
-        };
-        let mut pty = FakePty::new(b"", 1);
-        one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(
-            pty.written, reply,
-            "an unterminated sequence is forwarded, not held"
-        );
-        assert_eq!(transport.pending_input_bytes(), 0);
-        assert_eq!(
-            transport.human_generation(),
-            0,
-            "complete OSC replies and a pending prefix are not yet manual"
-        );
-        clock.advance(REPLY_PREFIX_BOUND);
-        let progress = one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(progress.human_bytes, 0);
-        assert_eq!(pty.written, reply, "classification never synthesizes bytes");
-        assert_eq!(
-            transport.human_generation(),
-            2,
-            "the trailing ESC [ counts as manual once its bound passes"
-        );
-    }
-
-    #[test]
-    fn runner_transport_preserves_fragmented_child_and_human_bytes_through_partial_writes() {
-        let child = "\u{1b}[2J許可 ✓\r\n\u{1b}]0;title\u{7}".as_bytes();
-        let human = "\u{1b}[200~literal 世界\u{1b}[201~\r\u{3}".as_bytes();
-        let mut transport = transport();
-        let mut pty = FakePty::new(child, 1);
-        pty.max_write = 1;
-        let mut human_input = FakeInput::new(human, 2);
-        let mut display = FakeDisplay {
-            max_write: Some(1),
-            ..Default::default()
-        };
-        let mut observer = Observer::default();
-        for _ in 0..1024 {
-            transport
-                .tick(&mut human_input, &mut pty, &mut display, &mut observer)
-                .unwrap();
-        }
-        assert_eq!(pty.written, human);
-        assert_eq!(display.bytes, child);
-        assert_eq!(transport.pending_input_bytes(), 0);
-        assert_eq!(transport.pending_display_bytes(), 0);
-    }
-
-    #[test]
-    fn runner_transport_observes_reconstructed_output_before_displaying_it() {
-        let ordering = Rc::new(RefCell::new(Vec::new()));
-        let mut transport = transport();
-        let mut pty = FakePty::new(b"request", 7);
-        let mut human = FakeInput::new(b"", 1);
-        let mut display = FakeDisplay {
-            ordering: Some(ordering.clone()),
-            ..Default::default()
-        };
-        let mut observer = Observer {
-            ordering: Some(ordering.clone()),
-            ..Default::default()
-        };
-        for _ in 0..10 {
-            transport
-                .tick(&mut human, &mut pty, &mut display, &mut observer)
-                .unwrap();
-        }
-        let calls = ordering.borrow();
-        let observe = calls.iter().position(|call| *call == "observe").unwrap();
-        let displayed = calls.iter().position(|call| *call == "display").unwrap();
-        assert!(observe < displayed);
-        assert!(
-            observer
-                .screens
-                .iter()
-                .any(|(_, screen)| screen.contains("request"))
-        );
-    }
-
-    #[test]
-    fn runner_transport_full_display_queue_bounds_memory_while_human_input_continues() {
-        let payload = vec![b'x'; 4096];
-        let mut transport = transport();
-        let mut pty = FakePty::new(&payload, 16);
-        let mut human = FakeInput::new(b"human native answer\r", 1);
-        let mut display = FakeDisplay {
-            blocked: true,
-            ..Default::default()
-        };
-        let mut observer = Observer::default();
-        for _ in 0..128 {
-            transport
-                .tick(&mut human, &mut pty, &mut display, &mut observer)
-                .unwrap();
-            assert!(transport.pending_display_bytes() <= 64);
-            assert!(transport.pending_input_bytes() <= 32);
-        }
-        assert_eq!(pty.written, b"human native answer\r");
-        assert!(!pty.output.chunks.is_empty());
-        display.blocked = false;
-        for _ in 0..1024 {
-            transport
-                .tick(&mut human, &mut pty, &mut display, &mut observer)
-                .unwrap();
-        }
-        assert_eq!(display.bytes, payload);
-    }
-
-    #[test]
-    fn runner_transport_bounded_input_backpressure_preserves_all_pending_human_bytes() {
-        let payload = vec![b'a'; 512];
-        let mut transport = transport();
-        let mut pty = FakePty::new(b"", 1);
-        pty.blocked = true;
-        let mut human = FakeInput::new(&payload, 16);
-        let mut display = FakeDisplay::default();
-        let mut observer = Observer::default();
-        for _ in 0..64 {
-            transport
-                .tick(&mut human, &mut pty, &mut display, &mut observer)
-                .unwrap();
-            assert!(transport.pending_input_bytes() <= 32);
-        }
-        assert!(!human.chunks.is_empty());
-        pty.blocked = false;
-        pty.max_write = 1;
-        for _ in 0..2048 {
-            transport
-                .tick(&mut human, &mut pty, &mut display, &mut observer)
-                .unwrap();
-        }
-        assert_eq!(pty.written, payload);
-    }
-
-    #[test]
-    fn runner_transport_forwards_one_outer_terminal_query_answer_without_parser_duplicates() {
-        let mut transport = transport();
-        let mut pty = FakePty::new(b"\x1b[6n", 1);
-        let mut human = FakeInput::new(b"\x1b[1;1R", 1);
-        let mut display = FakeDisplay::default();
-        let mut observer = Observer::default();
-        for _ in 0..64 {
-            transport
-                .tick(&mut human, &mut pty, &mut display, &mut observer)
-                .unwrap();
-        }
-        assert_eq!(pty.written, b"\x1b[1;1R");
-        assert_eq!(display.bytes, b"\x1b[6n");
-        assert_eq!(
-            transport.human_generation(),
-            0,
-            "a cursor-position report is not manual input"
-        );
-    }
-
-    #[test]
-    fn runner_transport_forwards_a_terminal_reply_burst_unchanged_without_manual_generation() {
-        let mut transport = service_transport();
-        let burst = b"\x1b[I\x1b]11;rgb:0000/0000/0000\x07\x1b[24;80R\x1b]10;rgb:ffff/ffff/ffff\x1b\\\x1b[O"
-            .to_vec();
-        let mut human = FakeInput::new(&burst, 5);
-        let mut pty = FakePty::new(b"", 1);
-        let progress = one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(
-            pty.written, burst,
-            "replies are forwarded byte-for-byte in order"
-        );
-        assert_eq!(
-            progress.human_bytes,
-            burst.len(),
-            "pacing counts bytes read"
-        );
-        assert_eq!(transport.pending_input_bytes(), 0);
-        assert_eq!(transport.human_generation(), 0);
-    }
-
-    #[test]
-    fn runner_transport_reply_split_across_ticks_stays_out_of_manual_generation() {
-        let mut transport = service_transport();
-        let mut human = FakeInput::new(b"\x1b[24", 16);
-        let mut pty = FakePty::new(b"", 1);
-        one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(pty.written, b"\x1b[24", "the prefix is forwarded, not held");
-        assert_eq!(transport.human_generation(), 0);
-        human.chunks.push_back(b";80R".to_vec());
-        one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(pty.written, b"\x1b[24;80R");
-        assert_eq!(transport.human_generation(), 0);
-    }
-
-    #[test]
-    fn runner_transport_counts_only_manual_bytes_around_a_reply() {
-        let mut transport = service_transport();
-        let input = b"ab\x1b[Icd".to_vec();
-        let mut human = FakeInput::new(&input, 16);
-        let mut pty = FakePty::new(b"", 1);
-        let progress = one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(pty.written, input);
-        assert_eq!(progress.human_bytes, input.len());
-        assert_eq!(transport.human_generation(), 4);
-    }
-
-    #[test]
-    fn runner_transport_outer_eof_counts_a_pending_reply_prefix_as_manual() {
-        let mut transport = service_transport();
-        let mut human = FakeInput::new(b"ab\x1b[", 16);
-        human.eof = true;
-        let mut pty = FakePty::new(b"", 1);
-        let progress = one_tick(&mut transport, &mut human, &mut pty);
-        assert!(progress.outer_eof);
-        assert_eq!(pty.written, b"ab\x1b[");
-        assert_eq!(
-            transport.human_generation(),
-            4,
-            "outer EOF resolves the pending prefix as manual before EOF is reported"
-        );
-    }
-
-    #[test]
-    fn runner_transport_resize_reaches_the_pty_and_screen_together() {
-        let mut transport = transport();
-        let mut pty = FakePty::new(b"", 1);
-        transport
-            .resize(
-                &mut pty,
-                TerminalSize {
-                    rows: 40,
-                    cols: 100,
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            pty.sizes,
-            [TerminalSize {
-                rows: 40,
-                cols: 100
-            }]
-        );
-        assert_eq!(
-            (transport.snapshot().rows, transport.snapshot().cols),
-            (40, 100)
-        );
-    }
-
-    #[test]
-    fn runner_transport_reports_outer_and_child_eof_as_distinct_observations() {
-        for outer in [false, true] {
-            let mut transport = transport();
-            let mut pty = FakePty::new(b"", 1);
-            pty.output.eof = !outer;
-            let mut human = FakeInput::new(b"", 1);
-            human.eof = outer;
-            let progress = transport
-                .tick(
-                    &mut human,
-                    &mut pty,
-                    &mut FakeDisplay::default(),
-                    &mut Observer::default(),
-                )
-                .unwrap();
-            assert_eq!(progress.outer_eof, outer);
-            assert_eq!(progress.child_eof, !outer);
-        }
-    }
-
-    #[test]
-    fn runner_transport_broken_display_fails_and_tail_discard_counts_only_pending_bytes() {
-        let mut transport = transport();
-        let mut pty = FakePty::new(b"undelivered tail", 16);
-        let mut human = FakeInput::new(b"", 1);
-        let mut display = FakeDisplay {
-            blocked: true,
-            ..Default::default()
-        };
-        let mut observer = Observer::default();
-        for _ in 0..4 {
-            transport
-                .tick(&mut human, &mut pty, &mut display, &mut observer)
-                .unwrap();
-        }
-        let pending = transport.pending_display_bytes();
-        assert!(pending > 0);
-        assert_eq!(transport.discard_display_tail(), pending);
-        assert_eq!(transport.discard_display_tail(), 0);
-        pty.output = FakeInput::new(b"broken", 6);
-        display.blocked = false;
-        display.broken = true;
+    fn mixed_burst_is_offered_once_and_only_permission_binds_pointer_activity() {
+        let mut link = Link::new();
+        let bytes = b"x\x1b[24;80R\x1b[M\xff\x80\x7fy";
+        link.human = FakeInput::new(bytes, 3);
+        let progress = link.tick().unwrap();
+        assert_eq!(progress.human_bytes, bytes.len());
+        assert_eq!(progress.forwarded_bytes, bytes.len());
+        assert_eq!(link.pty.offers, [bytes.to_vec()]);
+        assert_eq!(link.pty.written, bytes);
+        let mut proof = link.proof();
+        assert_eq!(proof.human_generation(), 2);
+        assert_eq!(proof.pointer_generation, 6);
+        let transport = &link.transport;
         assert!(
             transport
-                .tick(&mut human, &mut pty, &mut display, &mut observer)
+                .validate_permission(&proof, link.clock.now())
                 .is_err()
         );
+        proof.pointer_generation = 0;
+        transport.validate_ordinary(&proof, link.until).unwrap();
+        assert!(transport.validate_permission(&proof, link.until).is_err());
+        proof.pointer_generation = 6;
+        proof.human_generation = 0;
+        assert!(transport.validate_ordinary(&proof, link.until).is_err());
+        assert!(transport.validate_permission(&proof, link.until).is_err());
     }
 
     #[test]
-    fn runner_transport_requires_positive_finite_limits() {
-        for field in ["input", "display", "tick"] {
-            let mut limits = TransportLimits {
-                input_bytes: 32,
-                display_bytes: 64,
-                bytes_per_tick: 16,
-            };
-            match field {
-                "input" => limits.input_bytes = 0,
-                "display" => limits.display_bytes = 0,
-                "tick" => limits.bytes_per_tick = 0,
-                _ => unreachable!(),
-            }
-            assert!(
-                Transport::new(
-                    TerminalSize { rows: 24, cols: 80 },
-                    limits,
-                    Arc::new(TestClock::starting_at(Instant::now()))
-                )
-                .is_err(),
-                "{field}"
-            );
+    fn outer_eof_counts_the_forwarded_prefix_as_manual_and_prevents_proof() {
+        let mut link = Link::new();
+        link.human = FakeInput::new(b"ab\x1b[", 2);
+        link.human.eof = true;
+        let progress = link.tick().unwrap();
+        assert!(progress.outer_eof && !progress.child_eof);
+        assert_eq!(link.pty.written, b"ab\x1b[");
+        assert_eq!(link.transport.human_generation(), 4);
+        link.pending();
+    }
+
+    #[test]
+    fn drain_needs_a_quiet_round_within_both_byte_budgets() {
+        let cases = [("rounds", 1, 8), ("bytes", 32, 32)];
+        for (name, width, limit) in cases {
+            let mut link = Link::new();
+            link.human = FakeInput::new(&vec![b'h'; limit + 1], width);
+            link.pty.output = FakeInput::new(&vec![b'c'; limit + 1], width);
+            link.pending();
+            assert_eq!(link.pty.written, vec![b'h'; limit], "{name}");
+            assert_eq!(link.display.bytes, vec![b'c'; limit], "{name}");
+            assert_eq!(link.proof().output_seq(), limit as u64 + 1, "{name}");
+            assert_eq!(link.pty.written, vec![b'h'; limit + 1], "{name}");
         }
+    }
+
+    #[test]
+    fn bounded_queues_resume_in_order_through_partial_writes_before_child_eof() {
+        let mut link = Link::new();
+        link.transport.limits.input_bytes = 4;
+        link.transport.limits.display_bytes = 4;
+        let keys = "a界b".as_bytes();
+        let child = "界ab".as_bytes();
+        link.human = FakeInput::new(keys, 2);
+        link.pty.output = FakeInput::new(child, 2);
+        link.pty.blocked = true;
+        link.display.blocked = true;
+        link.pending();
+        assert_eq!(link.human.consumed, keys[..4]);
+        assert_eq!(link.pty.output.consumed, child[..4]);
+        assert_eq!(link.transport.pending_display_bytes(), 4);
+        assert_eq!(link.transport.pending_input_bytes(), 4);
+        link.pty.blocked = false;
+        link.pty.max_write = 1;
+        link.pending();
+        assert_eq!(link.pty.written, keys);
+        link.display.blocked = false;
+        link.display.max_write = Some(1);
+        assert_eq!(link.proof().output_seq(), 5);
+        while link.transport.pending_display_bytes() > 0 {
+            assert_eq!(link.transport.flush_display(&mut link.display).unwrap(), 1);
+        }
+        assert_eq!(link.display.bytes, child);
+        link.pty.output.eof = true;
+        let progress = link.tick().unwrap();
+        assert!(progress.child_eof && !progress.outer_eof);
+        link.pending();
+    }
+
+    #[test]
+    fn expiry_preserves_completed_reads_and_stops_later_io_until_a_fresh_drain() {
+        let mut link = Link::new();
+        link.human = FakeInput::new(b"key", 3);
+        link.pty.output = FakeInput::new(b"oldnew", 3);
+        let clock = link.clock.clone();
+        link.human.after_read = Some(Box::new(move || clock.advance(Duration::from_secs(1))));
+        assert!(matches!(link.drain(), Err(CafleetError::DeadlineExceeded)));
+        assert!(link.transport.take_input_drain().is_none());
+        assert_eq!(link.transport.human_generation(), 3);
+        assert!(link.pty.written.is_empty());
+        assert!(link.pty.output.consumed.is_empty());
+
+        link.until += Duration::from_secs(1);
+        let clock = link.clock.clone();
+        link.pty.output.after_read = Some(Box::new(move || clock.advance(Duration::from_secs(1))));
+        assert!(matches!(link.drain(), Err(CafleetError::DeadlineExceeded)));
+        assert!(link.transport.take_input_drain().is_none());
+        assert_eq!(link.pty.written, b"key");
+        assert_eq!(link.pty.output.consumed, b"old");
+        assert!(link.observer.screens.is_empty());
+        assert!(link.display.bytes.is_empty());
+        link.until += Duration::from_secs(1);
+        assert_eq!(link.proof().output_seq(), 6);
+        assert_eq!(
+            link.observer.screens,
+            [(3, "old".into()), (6, "oldnew".into())]
+        );
+        assert_eq!(link.display.bytes, b"oldnew");
+    }
+
+    #[test]
+    fn interrupted_observation_resumes_the_suffix_or_final_snapshot_before_display() {
+        let cases = [("suffix", "a\rb", "b"), ("snapshot", "a", "a")];
+        for (name, bytes, resumed) in cases {
+            let mut link = Link::new();
+            link.pty.output.chunks.push_back(bytes.as_bytes().to_vec());
+            link.observer.fail = true;
+            assert!(link.drain().is_err(), "{name}");
+            assert!(!link.transport.observation_complete(), "{name}");
+            assert!(link.transport.take_input_drain().is_none(), "{name}");
+            assert!(link.display.bytes.is_empty(), "{name}");
+            link.observer.fail = false;
+            link.observer.screens.clear();
+            link.pty.output.chunks.push_back(b"!".to_vec());
+            link.tick().unwrap();
+            let last = bytes.len() as u64;
+            let screens = &link.observer.screens;
+            assert_eq!(
+                screens[screens.len() - 2],
+                (last, resumed.to_owned()),
+                "{name}"
+            );
+            assert_eq!(screens.last().unwrap().1, format!("{resumed}!"), "{name}");
+            assert_eq!(link.proof().output_seq(), last + 1, "{name}");
+            assert_eq!(link.display.bytes, format!("{bytes}!").as_bytes(), "{name}");
+        }
+    }
+
+    #[test]
+    fn sequence_exhaustion_fences_the_entire_read_and_future_proofs() {
+        let mut link = Link::new();
+        link.transport.terminal.sequence = u64::MAX - 2;
+        link.pty.output = FakeInput::new(b"a\rb", 3);
+        assert!(
+            matches!(link.tick(), Err(e) if e.message().contains("terminal sequence exhausted"))
+        );
+        assert!(link.observer.parser_failed);
+        link.pty.output.chunks.push_back(b"x".to_vec());
+        link.pending();
+        assert!(link.observer.screens.is_empty());
+        assert_eq!(link.transport.screen_seq(), u64::MAX - 2);
+        assert_eq!(link.display.bytes, b"a\rbx");
+        link.pending();
+    }
+
+    #[test]
+    fn discarding_unobserved_prefetch_permanently_fences_proofs() {
+        let mut link = Link::new();
+        link.pty.output = FakeInput::new(b"lostnext", 4);
+        assert_eq!(
+            link.transport.prefetch_child_bytes(&mut link.pty).unwrap(),
+            4
+        );
+        assert_eq!(link.transport.discard_display_tail(), 4);
+        link.pending();
+        assert_eq!(link.display.bytes, b"next");
+        assert_eq!(link.transport.screen_seq(), 4);
+        link.pending();
+    }
+
+    #[test]
+    fn only_persisted_healthy_observations_allow_a_fresh_proof() {
+        use crate::runtime::observation::test_support::controller::fixture_clock;
+        use crate::runtime::writer::test_support::*;
+
+        let mut link = Link::new();
+        let fixture = WriterFixture::new();
+        let mut controller = ObservationController::new(&fixture.fixture.run, None).unwrap();
+        let clock = fixture_clock();
+        let hooks = Arc::new(Hooks::default());
+        let mut writer = start(&fixture, hooks.clone());
+        let release = Release(hooks.clone());
+        hooks.pause(WriterBoundary::Persist);
+        writer.submit(transition(&fixture, 1)).unwrap();
+        hooks.wait(WriterBoundary::Persist, 1);
+        let drain = |link: &mut Link, controller: &mut ObservationController| {
+            link.transport
+                .quiesce_for_input(
+                    &mut link.human,
+                    &mut link.pty,
+                    &mut link.display,
+                    &mut controller.observer(&writer, &clock),
+                    link.until,
+                )
+                .unwrap()
+        };
+        assert_eq!(writer.status().pending_count, 1);
+        assert_eq!(drain(&mut link, &mut controller), InputDrain::Pending);
+        assert!(link.transport.take_input_drain().is_none());
+        drop(release);
+        yield_until(|| writer.status().pending_count == 0);
+        assert_eq!(committed(&fixture), 1);
+        assert_eq!(drain(&mut link, &mut controller), InputDrain::Quiescent);
+        let proof = link.transport.take_input_drain().unwrap();
+        link.transport
+            .validate_ordinary(&proof, link.until)
+            .unwrap();
+        assert!(
+            link.transport
+                .validate_input_drain(&proof, link.until)
+                .is_err()
+        );
+        controller
+            .observer_failed(ObservationFailure::Parser, &clock)
+            .unwrap();
+        assert!(controller.health(&writer).degraded);
+        assert_eq!(drain(&mut link, &mut controller), InputDrain::Pending);
+        assert!(link.transport.take_input_drain().is_none());
+        assert_eq!(writer.finish(deadline()), (0, 0));
+        assert!(writer.joined());
     }
 
     /// The normative terminal conformance vectors of `SPEC.md` §9.2 are this test's inputs and
@@ -5469,45 +2173,44 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    thread_local! {
-        pub(crate) static SNAPSHOT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
     use std::collections::VecDeque;
     use std::io;
     use std::io::ErrorKind;
     use std::rc::Rc;
 
-    use crate::error::CafleetError;
     use crate::runtime::transport::*;
     #[derive(Default)]
     pub(crate) struct Observer {
         pub(crate) screens: Vec<(u64, String)>,
         pub(crate) fail: bool,
-        pub(crate) ordering: Option<Rc<RefCell<Vec<&'static str>>>>,
+        pub(crate) parser_failed: bool,
     }
 
     impl ScreenObserver for Observer {
-        fn input_health(&self) -> crate::runtime::observation::ObservationHealth {
-            unreachable!("the transport fixture observer is never asked to quiesce input")
+        fn input_health(&self) -> ObservationHealth {
+            ObservationHealth {
+                visibility: Visibility::NotVisible,
+                eligibility: InputEligibility::ComposerEmpty,
+                pending_count: 0,
+                gap_count: 0,
+                degraded: false,
+                diagnostic: None,
+                writer_diagnostic: None,
+                gap_open_since: None,
+                geometry: None,
+            }
         }
-        fn parser_failure(&mut self) -> std::result::Result<(), CafleetError> {
+
+        fn parser_failure(&mut self) -> Result<()> {
+            self.parser_failed = true;
             Ok(())
         }
-        fn observe(&mut self, screen: &ScreenSnapshot) -> std::result::Result<(), CafleetError> {
-            if let Some(ordering) = &self.ordering {
-                ordering.borrow_mut().push("observe");
-            }
+
+        fn observe(&mut self, screen: &ScreenSnapshot) -> Result<()> {
             self.screens
                 .push((screen.screen_seq, screen.view().contents()));
-            if self.fail {
-                Err(CafleetError::App(
-                    "fixture observation queue unavailable".into(),
-                ))
-            } else {
-                Ok(())
-            }
+            ensure(!self.fail, "fixture observation queue unavailable")
         }
     }
 
@@ -5517,6 +2220,7 @@ pub(crate) mod test_support {
     pub(crate) struct FakeInput {
         pub(crate) chunks: VecDeque<Vec<u8>>,
         pub(crate) eof: bool,
+        pub(crate) after_read: Option<Box<dyn FnOnce()>>,
         pub(crate) consumed: Vec<u8>,
         pub(crate) interruptions: usize,
         pub(crate) read_gate: Option<Rc<Cell<bool>>>,
@@ -5555,50 +2259,35 @@ pub(crate) mod test_support {
                 self.chunks.push_front(chunk);
             }
             self.consumed.extend_from_slice(&target[..count]);
+            if let Some(after) = self.after_read.take() {
+                after();
+            }
             Ok(count)
         }
     }
 
     /// A PTY whose child side reads from `output` and whose master side records every offer.
-    /// `failure` refuses every write, `fault` only the next one.
+    #[derive(Default)]
     pub(crate) struct FakePty {
         pub(crate) output: FakeInput,
         pub(crate) reads: usize,
         pub(crate) written: Vec<u8>,
         pub(crate) offers: Vec<Vec<u8>>,
-        pub(crate) write_steps: VecDeque<io::Result<usize>>,
-        pub(crate) scripted_offer_reads: Vec<usize>,
-        pub(crate) writable_waits: Vec<(Instant, usize)>,
         pub(crate) redraw_after_write: Option<(usize, Vec<u8>)>,
         pub(crate) after_next_write: Option<Box<dyn FnOnce()>>,
         pub(crate) blocked: bool,
         pub(crate) failure: Option<ErrorKind>,
-        pub(crate) fault: Option<ErrorKind>,
+        pub(crate) fail_resize: bool,
         pub(crate) max_write: usize,
-        pub(crate) zero_after: Option<usize>,
         pub(crate) sizes: Vec<TerminalSize>,
-        pub(crate) closed: bool,
     }
 
     impl FakePty {
         pub(crate) fn new(output: &[u8], width: usize) -> Self {
             Self {
                 output: FakeInput::new(output, width),
-                reads: 0,
-                written: Vec::new(),
-                offers: Vec::new(),
-                write_steps: VecDeque::new(),
-                scripted_offer_reads: Vec::new(),
-                writable_waits: Vec::new(),
-                redraw_after_write: None,
-                after_next_write: None,
-                blocked: false,
-                failure: None,
-                fault: None,
                 max_write: usize::MAX,
-                zero_after: None,
-                sizes: Vec::new(),
-                closed: false,
+                ..Self::default()
             }
         }
     }
@@ -5611,13 +2300,8 @@ pub(crate) mod test_support {
     }
 
     impl PtyIo for FakePty {
-        fn wait_writable(&mut self, deadline: Instant) -> io::Result<()> {
-            self.writable_waits.push((deadline, self.reads));
-            if self.blocked
-                || self
-                    .zero_after
-                    .is_some_and(|offset| self.written.len() >= offset)
-            {
+        fn wait_writable(&mut self, _: Instant) -> io::Result<()> {
+            if self.blocked {
                 Err(ErrorKind::TimedOut.into())
             } else {
                 Ok(())
@@ -5630,20 +2314,8 @@ pub(crate) mod test_support {
                 return Err(ErrorKind::WouldBlock.into());
             }
             self.offers.push(bytes.to_vec());
-            if let Some(result) = self.write_steps.pop_front() {
-                self.scripted_offer_reads.push(self.reads);
-                let count = result?;
-                self.written.extend_from_slice(&bytes[..count]);
-                return Ok(count);
-            }
-            if let Some(kind) = self.fault.take().or(self.failure) {
+            if let Some(kind) = self.failure {
                 return Err(io::Error::new(kind, "fixture PTY write failure"));
-            }
-            if self
-                .zero_after
-                .is_some_and(|offset| self.written.len() >= offset)
-            {
-                return Ok(0);
             }
             let count = bytes.len().min(self.max_write);
             self.written.extend_from_slice(&bytes[..count]);
@@ -5666,25 +2338,23 @@ pub(crate) mod test_support {
             Ok(count)
         }
 
-        fn resize(&mut self, size: TerminalSize) -> std::result::Result<(), CafleetError> {
+        fn resize(&mut self, size: TerminalSize) -> Result<()> {
+            ensure(!self.fail_resize, "fixture PTY resize failure")?;
             self.sizes.push(size);
             Ok(())
         }
 
-        fn close(&mut self) -> std::result::Result<(), CafleetError> {
-            self.closed = true;
+        fn close(&mut self) -> Result<()> {
             Ok(())
         }
     }
 
-    /// A display that records accepted bytes; `ordering` logs each write as `display`.
     #[derive(Default)]
     pub(crate) struct FakeDisplay {
         pub(crate) bytes: Vec<u8>,
         pub(crate) blocked: bool,
         pub(crate) broken: bool,
         pub(crate) max_write: Option<usize>,
-        pub(crate) ordering: Option<Rc<RefCell<Vec<&'static str>>>>,
     }
 
     impl Display for FakeDisplay {
@@ -5694,9 +2364,6 @@ pub(crate) mod test_support {
             }
             if self.blocked {
                 return Err(ErrorKind::WouldBlock.into());
-            }
-            if let Some(ordering) = &self.ordering {
-                ordering.borrow_mut().push("display");
             }
             let count = bytes.len().min(self.max_write.unwrap_or(bytes.len()));
             self.bytes.extend_from_slice(&bytes[..count]);
