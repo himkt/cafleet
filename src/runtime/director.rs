@@ -553,7 +553,18 @@ impl Director {
         } else if (draft_due || (inbox_due && !occupied && self.binding_available))
             && let Some(binding) = self.binding.clone().or_else(|| self.last_binding.clone())
         {
-            self.drive(io, conn, &binding, now)?;
+            let inspection = self.drive(io, conn, &binding, now);
+            self.marker.track(&io.transport);
+            if let Err(cause) = inspection {
+                if !cause.transient_storage() {
+                    return Err(cause);
+                }
+                self.marker.reset_quiet();
+                self.reason = match cause {
+                    CafleetError::DeadlineExceeded => "draining",
+                    _ => "storage_unavailable",
+                };
+            }
         }
         if retry_accounting && !io.terminate.load(Ordering::Acquire) {
             if let Some(cause) = accounting_owner_loss {
@@ -564,7 +575,10 @@ impl Director {
                     .message_id;
                 self.delivery.binding_changed(&mut self.marker);
                 self.record_delivery_diagnostic(id, cause.message().as_ref());
-            } else if let Some(binding) = &self.binding {
+            } else {
+                let binding = self.binding.as_ref().expect(
+                    "pending Director accounting requires a binding or recorded owner loss",
+                );
                 let owner = PreviewOwner::Director(self.session.clone(), binding.clone());
                 let diagnostic = self.delivery.retry(
                     &mut self.marker,

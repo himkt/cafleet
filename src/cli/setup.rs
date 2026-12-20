@@ -333,7 +333,7 @@ fn gather(inputs: &DoctorInputs<'_>) -> Report {
             }
         }
         for director in directors {
-            checks.extend(director.checks(now, inputs.settings));
+            checks.extend(director.checks(Timestamp::now, inputs.settings));
         }
         checks.extend(agents);
         Report { checks }
@@ -565,12 +565,15 @@ impl DirectorHealth {
         })
     }
 
-    fn delivery(&self, now: Timestamp) -> Option<DirectorReading> {
-        match director_status::probe(&self.identity, &crate::time::SystemClock) {
+    fn delivery(&self, wall_now: impl FnOnce() -> Timestamp) -> (Option<DirectorReading>, bool) {
+        let live = director_status::probe(&self.identity, &crate::time::SystemClock);
+        let fresh = self.fresh(wall_now());
+        let reading = match live {
             Ok(delivery) => Some(DirectorReading::validated(delivery, Source::Live)),
-            Err(_) if self.fresh(now) => self.sample.clone(),
+            Err(_) if fresh => self.sample.clone(),
             Err(_) => None,
-        }
+        };
+        (reading, fresh)
     }
 
     fn read(
@@ -640,7 +643,8 @@ pub(super) fn director_message_delivery(
     if !matches!(session.live(), Ok(true)) {
         return Ok(None);
     }
-    Ok(session.delivery(Timestamp::now()).and_then(|reading| {
+    let (reading, _) = session.delivery(Timestamp::now);
+    Ok(reading.and_then(|reading| {
         reading.message.map(|message| {
             Delivery::new(
                 message,
@@ -653,7 +657,7 @@ pub(super) fn director_message_delivery(
 }
 
 impl DirectorPane {
-    fn checks(self, now: Timestamp, settings: &Settings) -> Vec<Check> {
+    fn checks(self, wall_now: impl FnOnce() -> Timestamp, settings: &Settings) -> Vec<Check> {
         let id = self.director_member_id;
         let name = format!("fleet.{}.director", self.fleet_id);
         let delivery = |status, detail: String| {
@@ -691,8 +695,8 @@ impl DirectorPane {
             }
             Ok(true) => {}
         }
-        let fresh = session.fresh(now);
-        let (status, detail) = match session.delivery(now) {
+        let (reading, fresh) = session.delivery(wall_now);
+        let (status, detail) = match reading {
             Some(reading) => reading.check_detail(
                 settings,
                 &session.identity.database_identity,
@@ -1227,7 +1231,7 @@ mod tests {
                 .unwrap()
                 .pop()
                 .unwrap()
-                .checks(at, &settings)
+                .checks(|| at, &settings)
         };
         let rows = inventory(now);
         let delivery = &rows[0];
@@ -1674,6 +1678,7 @@ esac"#,
             test_support::with_status_endpoint,
         };
         use nix::poll::{PollFd, PollFlags, poll};
+        use std::io::Read;
         use std::os::fd::AsFd;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1749,43 +1754,50 @@ esac"#,
         };
         let identity = launch.session.status_identity(&binding).unwrap();
         with_status_endpoint(identity.clone(), delivery, || {
-                let checks = rows(path, 0);
-                for (suffix, detail) in [
-                    (
-                        "delivery",
-                        format!(
-                            "ready reason=ready last_uncertain={prior} at=2026-01-01T00:00:00Z source=live"
-                        ),
+            let checks = rows(path, 0);
+            for (suffix, detail) in [
+                (
+                    "delivery",
+                    format!(
+                        "ready reason=ready last_uncertain={prior} at=2026-01-01T00:00:00Z source=live"
                     ),
-                    ("geometry", "rows=30 columns=100".to_owned()),
-                ] {
-                    let expected = serde_json::json!({
-                        "name":format!("{name}.{suffix}"),
-                        "status":"ok",
-                        "detail":format!("director={director} {detail}")
-                    });
-                    assert!(checks.contains(&expected), "{suffix}: {checks:?}");
-                }
+                ),
+                ("geometry", "rows=30 columns=100".to_owned()),
+            ] {
+                let expected = serde_json::json!({
+                    "name":format!("{name}.{suffix}"),
+                    "status":"ok",
+                    "detail":format!("director={director} {detail}")
+                });
+                assert!(checks.contains(&expected), "{suffix}: {checks:?}");
+            }
         });
 
         let listener = SilentServer::start(&socket_path(&identity).unwrap()).0;
         let pane = director_panes(&conn).unwrap().pop().unwrap();
         let sample = pane.session.as_ref().unwrap().observed_at.unwrap();
-        let cutoff = sample.checked_add(jiff::SignedDuration::from_secs(5)).unwrap();
-        let expired = cutoff.checked_add(jiff::SignedDuration::from_nanos(1)).unwrap();
-        let accepted = AtomicBool::new(false);
+        let cutoff = sample
+            .checked_add(jiff::SignedDuration::from_secs(5))
+            .unwrap();
+        let expired = cutoff
+            .checked_add(jiff::SignedDuration::from_nanos(1))
+            .unwrap();
+        let probe_received = AtomicBool::new(false);
         let settings = Settings::for_database(path);
         let checks = std::thread::scope(|scope| {
             scope.spawn(|| {
                 let mut ready = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
                 assert_eq!(poll(&mut ready, 1000_u16).unwrap(), 1);
-                let (peer, _) = listener.accept().unwrap();
-                accepted.store(true, Ordering::Release);
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.set_nonblocking(false).unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                peer.read_exact(&mut [0; 4]).unwrap();
+                probe_received.store(true, Ordering::Release);
                 drop(peer);
             });
             pane.checks(
                 || {
-                    if accepted.load(Ordering::Acquire) {
+                    if probe_received.load(Ordering::Acquire) {
                         expired
                     } else {
                         cutoff
@@ -1795,9 +1807,17 @@ esac"#,
             )
         });
         assert_eq!(checks[0].status, CheckStatus::Warn);
-        assert!(checks[0].detail.contains("missing or stale sample"), "{checks:?}");
+        assert_eq!(
+            checks[0].detail,
+            format!(
+                "director={director} missing or stale sample; check that cafleet launch is responsive and rerun doctor"
+            )
+        );
         assert_eq!(checks[1].status, CheckStatus::Info);
-        assert!(checks[1].detail.contains("geometry=unavailable"), "{checks:?}");
+        assert!(
+            checks[1].detail.contains("geometry=unavailable"),
+            "{checks:?}"
+        );
     }
 
     #[test]

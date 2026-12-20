@@ -3841,7 +3841,14 @@ mod tests {
             let health = fixture.control("health");
             crate::broker::runtime::test_support::assert_key_order(
                 &health,
-                &["identity", "runner", "child", "output_seq", "observation", "message_delivery"],
+                &[
+                    "identity",
+                    "runner",
+                    "child",
+                    "output_seq",
+                    "observation",
+                    "message_delivery",
+                ],
             );
             assert!(health["child"].is_null(), "{health}");
             assert!(health["observation"].is_null(), "{health}");

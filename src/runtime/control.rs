@@ -1293,7 +1293,6 @@ pub(crate) struct HealthSnapshot {
     pub(crate) runner: ProcessIdentity,
     pub(crate) child: Option<ProcessIdentity>,
     pub(crate) output_seq: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) observation: Option<ObservationHealth>,
     pub(crate) message_delivery: Option<MessageDelivery>,
 }
