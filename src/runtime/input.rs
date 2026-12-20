@@ -26,7 +26,9 @@ use crate::db::bounded_by_inherited;
 use crate::db::with_database_budget;
 use crate::error::CafleetError;
 use crate::pane_lock::PaneLock;
-use crate::runtime::preview::{Continuation, Delivery, MessagePty, Preview};
+use crate::runtime::preview::{
+    Continuation, Delivery, DeliveryController, MessageDelivery, MessagePty, Preview,
+};
 use crate::runtime::*;
 use crate::time::Deadline;
 use cafleet_terminal::input::{PASTE_END, PASTE_START};
@@ -194,7 +196,8 @@ pub(crate) struct InputCoordinator {
     answered_interactions: BTreeSet<i64>,
     pending: Option<PendingInput>,
 
-    marker: super::marker::Marker,
+    marker: super::marker::SubmissionController,
+    delivery: DeliveryController,
 
     current_request: Option<(CurrentRequest, String)>,
     input_fenced: bool,
@@ -2125,7 +2128,7 @@ impl InputCoordinator {
                     ))));
                 }
                 Some(OrdinaryBlocker::Interaction) => Err(interaction_cause(&status).as_str()),
-                None if self.marker.blocks_explicit()
+                None if self.message_blocks_explicit()
                     || self.pending.is_some()
                     || !self.queue.is_empty()
                     || self.finalization.is_some()
@@ -2331,8 +2334,29 @@ impl InputCoordinator {
         self.marker.message_id()
     }
 
-    pub(super) fn occupied_message_part(&self) -> Option<(i64, usize)> {
-        self.marker.occupied_part()
+    pub(super) fn preview_due(&mut self, now: Instant, inbox_enabled: bool) -> (bool, bool) {
+        let inbox = inbox_enabled && self.delivery.due(now);
+        (inbox, self.marker.due(now))
+    }
+
+    pub(super) fn message_occupied(&self) -> bool {
+        self.marker.busy()
+    }
+
+    pub(crate) fn message_delivery(&self) -> Option<MessageDelivery> {
+        self.delivery.message_delivery()
+    }
+
+    fn message_blocks_explicit(&self) -> bool {
+        self.marker.busy() || self.delivery.has_owner()
+    }
+
+    #[cfg(test)]
+    pub(super) fn preview_wakes(&self, now: Instant, inbox_enabled: bool) -> [Option<Instant>; 2] {
+        [
+            inbox_enabled.then(|| self.delivery.wake(now)),
+            self.marker.wake(now),
+        ]
     }
 
     pub(super) fn track_message_eligibility(
@@ -2349,7 +2373,7 @@ impl InputCoordinator {
             || !Self::preview_observation_eligible(observation)
         {
             self.marker.reset_quiet();
-            self.marker.planning = None;
+            self.delivery.clear_planning();
         }
     }
 
@@ -2363,19 +2387,20 @@ impl InputCoordinator {
             && (self.marker.busy() || allow_stage && self.can_stage_message());
         if !observe {
             self.marker.reset_quiet();
-            self.marker.planning = None;
+            self.delivery.clear_planning();
         }
         observe
     }
 
     fn can_enter_message(&self) -> bool {
-        self.pending.is_none() && self.finalization.is_none() && !self.input_fenced
+        self.pending.is_none()
+            && self.finalization.is_none()
+            && !self.input_fenced
+            && !self.delivery.fenced()
     }
 
     fn can_stage_message(&self) -> bool {
-        self.can_enter_message()
-            && !self.marker.fenced()
-            && (self.marker.owner.is_some() || self.queue.is_empty())
+        self.can_enter_message() && (self.delivery.has_owner() || self.queue.is_empty())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2398,7 +2423,7 @@ impl InputCoordinator {
         self.marker.track(transport);
         if halted() || !Self::preview_observation_eligible(observation) {
             self.marker.reset_quiet();
-            self.marker.planning = None;
+            self.delivery.clear_planning();
             return Ok(());
         }
         let preview = Preview::inspect(
@@ -2420,7 +2445,6 @@ impl InputCoordinator {
         let result = Delivery {
             recipient: self.run.member_id,
             pane: Some((&self.database_url, &self.placement)),
-            marker: &mut self.marker,
             plan: &plan,
             framing: if transport.bracketed_paste() {
                 plan.literal_framing()
@@ -2433,6 +2457,8 @@ impl InputCoordinator {
             resize_pending: &resize_pending,
         }
         .drive(
+            &mut self.delivery,
+            &mut self.marker,
             conn,
             MessagePty {
                 transport,
@@ -2986,7 +3012,7 @@ impl InputCoordinator {
         observation: &ObservationController,
         deadline: Instant,
     ) -> Result<()> {
-        if self.input_fenced || self.marker.blocks_explicit() {
+        if self.input_fenced || self.message_blocks_explicit() {
             return Ok(());
         }
         let Some(head) = self.queue.front() else {
@@ -5547,7 +5573,8 @@ impl InputCoordinator {
             answered_interactions: BTreeSet::new(),
             pending: None,
 
-            marker: super::marker::Marker::new(),
+            marker: super::marker::SubmissionController::new(),
+            delivery: DeliveryController::default(),
 
             run,
             backend,

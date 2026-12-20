@@ -8,7 +8,7 @@ use crate::coding_agent::terminal::LiteralFraming;
 use crate::error::CafleetError;
 
 use super::super::marker::{Activity, close_paste};
-use super::super::transport::{InputDrain, PreviewReadiness};
+use super::super::transport::{DrainedInput, InputDrain, PreviewReadiness};
 use super::super::{ByteInput, ProgrammaticWrite, PtyIo, Result, Transport, error, io_error};
 use super::{Continuation, MessagePty, Preview, preview_transaction};
 use crate::time::Clock;
@@ -129,30 +129,36 @@ impl<'a> LiteralAttempt<'a> {
         &mut self,
         conn: &mut Connection,
         io: &mut MessagePty<'_, I, P>,
-        observation_gaps: u64,
+        proof: DrainedInput,
         reservation: &PreviewReservation,
         deadline: Instant,
         valid: &mut impl FnMut(&Connection) -> Result<bool>,
         blocked: impl Fn() -> bool,
         refresh: &mut impl FnMut(&mut MessagePty<'_, I, P>, Instant, u64) -> Result<Continuation>,
     ) -> Result<LiteralResult> {
+        let observation_gaps = proof.observation_gap_count();
+        let mut first_proof = Some(proof);
         loop {
             if blocked() || io.clock.now() >= deadline {
                 return Ok(LiteralResult::Deferred);
             }
-            let fresh = refresh(io, deadline, self.verified_chat)?;
-            if !matches!(fresh.drain, InputDrain::Quiescent) || blocked() {
-                return Ok(LiteralResult::Deferred);
-            }
-            let Some(proof) = io.transport.take_input_drain() else {
-                return Ok(LiteralResult::Deferred);
+            let proof = if let Some(proof) = first_proof.take() {
+                proof
+            } else {
+                let fresh = refresh(io, deadline, self.verified_chat)?;
+                if !matches!(fresh.drain, InputDrain::Quiescent)
+                    || blocked()
+                    || fresh.preview.as_ref().is_some_and(|preview| !self.matches_editor(preview))
+                {
+                    return Ok(LiteralResult::Deferred);
+                }
+                let Some(proof) = io.transport.take_input_drain() else {
+                    return Ok(LiteralResult::Deferred);
+                };
+                proof
             };
             if proof.observation_gap_count() != observation_gaps
                 || !self.transport_matches(io.transport)
-                || fresh
-                    .preview
-                    .as_ref()
-                    .is_some_and(|preview| !self.matches_editor(preview))
             {
                 return Ok(LiteralResult::Deferred);
             }

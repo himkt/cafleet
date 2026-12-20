@@ -1232,7 +1232,8 @@ pub(crate) trait InputTurnIo {
 /// immediate attempt, deferred retries and message delivery.
 pub(crate) struct InputTurns {
     pending: Option<PendingAttempt>,
-    preview_schedule: super::preview::PreviewSchedule,
+    #[cfg(test)]
+    inbox_disabled: bool,
     deferred_retry: DeferredRetry,
     queue_housekeeping_at: Option<Instant>,
 }
@@ -1241,7 +1242,8 @@ impl InputTurns {
     pub(crate) fn new() -> Self {
         Self {
             pending: None,
-            preview_schedule: super::preview::PreviewSchedule::default(),
+            #[cfg(test)]
+            inbox_disabled: false,
             deferred_retry: DeferredRetry::default(),
             queue_housekeeping_at: None,
         }
@@ -1267,12 +1269,15 @@ impl InputTurns {
     ) -> Result<InputTurnOutcome> {
         self.housekeep_queue(coordinator, conn, io)?;
         coordinator.track_message_eligibility(io.controller(), io.terminate_requested());
-        let staged = coordinator.occupied_message_part();
-        let due = self
-            .preview_schedule
-            .due(io.clock().now(), staged.is_some());
-        let allow_stage = due.inbox || due.draft;
-        if (due.draft || (due.inbox && staged.is_none())) && coordinator.message_pane(allow_stage) {
+        let now = io.clock().now();
+        #[cfg(not(test))]
+        let inbox_enabled = true;
+        #[cfg(test)]
+        let inbox_enabled = !self.inbox_disabled;
+        let (inbox_due, draft_due) = coordinator.preview_due(now, inbox_enabled);
+        if (draft_due || (inbox_due && !coordinator.message_occupied()))
+            && coordinator.message_pane(true)
+        {
             let deadline = io.clock().now() + Duration::from_millis(200);
             match io.quiesce(coordinator, deadline) {
                 Ok(_) => {
@@ -1282,11 +1287,7 @@ impl InputTurns {
                     if let Some(deadlines) = io.observe_exit(coordinator, conn)? {
                         return Ok(InputTurnOutcome::Shutdown(deadlines));
                     }
-                    let result = io.advance_message(coordinator, conn, allow_stage, deadline);
-                    if coordinator.occupied_message_part() != staged {
-                        self.preview_schedule.released();
-                    }
-                    result?;
+                    io.advance_message(coordinator, conn, true, deadline)?;
                 }
                 Err(failure) if failure.source.transient_storage() => {
                     coordinator.reset_message_quiet();
@@ -1439,7 +1440,7 @@ impl InputTurns {
     /// sweep.
     pub(crate) fn without_sweep() -> Self {
         Self {
-            preview_schedule: super::preview::PreviewSchedule::without_inbox(),
+            inbox_disabled: true,
             ..Self::new()
         }
     }
@@ -1449,8 +1450,8 @@ impl InputTurns {
         self.pending.is_none()
     }
 
-    pub(crate) fn wakes(&self, now: Instant) -> [Option<Instant>; 3] {
-        let [inbox, draft] = self.preview_schedule.wakes(now);
+    fn wakes(&self, coordinator: &InputCoordinator, now: Instant) -> [Option<Instant>; 3] {
+        let [inbox, draft] = coordinator.preview_wakes(now, !self.inbox_disabled);
         [inbox, draft, self.queue_housekeeping_at]
     }
 }
@@ -3599,7 +3600,7 @@ pub(crate) mod test_support {
                 let now = self.clock.now();
                 let wake = self
                     .turns
-                    .wakes(now)
+                    .wakes(&self.coordinator, now)
                     .into_iter()
                     .chain([self.controller.status().next_deadline])
                     .flatten()

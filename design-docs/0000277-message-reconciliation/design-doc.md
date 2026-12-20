@@ -1,7 +1,7 @@
 # Reconcile message delivery and submission independently
 
 **Status**: In Progress
-**Progress**: 1/9 tasks complete
+**Progress**: 3/9 tasks complete
 **Last Updated**: 2026-12-20
 
 ## Overview
@@ -116,8 +116,8 @@ Service status sockets in the existing serialized relay loop after transport and
 
 ### Step 2: Split the controllers
 
-- [ ] Extract queue planning and durable delivery state from `Marker` and put editor state and Enter logic under `SubmissionController`. Define the typed write, accounting and release handoffs. Preserve existing guarded writes, paste recovery and the injected clock. <!-- completed: -->
-- [ ] Drive both controllers from `director.rs` and the member path through `service.rs` and `input.rs`. Preserve role-specific ownership and arbitration, isolated scheduling, same-turn release/admission and input tracking between inspections. <!-- completed: -->
+- [x] Extract queue planning and durable delivery state from `Marker` and put editor state and Enter logic under `SubmissionController`. Define the typed write, accounting and release handoffs. Preserve existing guarded writes, paste recovery and the injected clock. <!-- completed: 2026-12-20T18:22 -->
+- [x] Drive both controllers from `director.rs` and the member path through `service.rs` and `input.rs`. Preserve role-specific ownership and arbitration, isolated scheduling, same-turn release/admission and input tracking between inspections. <!-- completed: 2026-12-20T18:22 -->
 
 ### Step 3: Reconcile complete writes
 

@@ -1,6 +1,6 @@
 use super::director_session::{Binding, Sample, Session, launch_ancestry};
-use super::marker::Marker;
-use super::preview::{Continuation, Delivery, MessagePty, Preview, PreviewSchedule};
+use super::marker::SubmissionController;
+use super::preview::{Continuation, Delivery, DeliveryController, MessagePty, Preview};
 use super::service::SignalGuards;
 use super::*;
 use crate::coding_agent::detector::ComposerSource;
@@ -402,8 +402,8 @@ struct Director {
     detector: Detector,
     binding: Option<Binding>,
     binding_available: bool,
-    marker: Marker,
-    preview_schedule: PreviewSchedule,
+    marker: SubmissionController,
+    delivery: DeliveryController,
     next_sample: Instant,
     reason: &'static str,
     last_error: Option<i64>,
@@ -426,8 +426,8 @@ impl Director {
             detector: Detector::new(agent, Some(version)),
             binding: None,
             binding_available: false,
-            marker: Marker::new(),
-            preview_schedule: PreviewSchedule::default(),
+            marker: SubmissionController::new(),
+            delivery: DeliveryController::default(),
             next_sample: now,
             reason: "unbound",
             last_error: None,
@@ -455,31 +455,41 @@ impl Director {
         if io.terminate.load(Ordering::Acquire) {
             self.marker.reset_quiet();
         }
-        let staged = self.marker.occupied_part();
-        let due = self.preview_schedule.due(now, staged.is_some());
-        if due.inbox {
+        let occupied = self.marker.busy();
+        let inbox_due = self.delivery.due(now);
+        let draft_due = self.marker.due(now);
+        if inbox_due {
             self.binding_available = false;
-            let tx = conn.transaction()?;
-            let binding = self.session.binding(&tx)?;
-            tx.commit()?;
-            self.binding_available = true;
-            if binding != self.binding {
-                self.binding = binding;
-                self.marker.lose_owner();
-                self.last_error = None;
+            let refresh = (|| {
+                let tx = conn.transaction()?;
+                let binding = self.session.binding(&tx)?;
+                tx.commit()?;
+                Ok::<_, CafleetError>(binding)
+            })();
+            match refresh {
+                Ok(binding) => {
+                    self.binding_available = true;
+                    if binding != self.binding {
+                        self.binding = binding;
+                        self.delivery.lose_owner();
+                        self.marker.cancel();
+                        self.last_error = None;
+                    }
+                }
+                Err(cause) if cause.transient_storage() => {
+                    self.reason = "storage_unavailable";
+                    self.marker.reset_quiet();
+                }
+                Err(cause) => return Err(cause),
             }
         }
-        let Some(binding) = self.binding.clone().filter(|_| self.binding_available) else {
+        let Some(binding) = self.binding.clone() else {
             return Ok(());
         };
-        if due.draft || (due.inbox && staged.is_none()) {
-            let result = self.drive(io, conn, &binding, now, due.inbox || due.draft);
-            if self.marker.occupied_part() != staged {
-                self.preview_schedule.released();
-            }
-            result?;
+        if draft_due || (inbox_due && !occupied && self.binding_available) {
+            self.drive(io, conn, &binding, now)?;
         }
-        if now >= self.next_sample {
+        if self.binding_available && now >= self.next_sample {
             self.next_sample = now + SAMPLE;
             let screen = io.transport.snapshot();
             let state = match self.reason {
@@ -521,7 +531,6 @@ impl Director {
         conn: &mut Connection,
         binding: &Binding,
         now: Instant,
-        allow_stage: bool,
     ) -> Result<()> {
         let deadline = now + Duration::from_millis(200);
         io.drain(deadline)?;
@@ -545,15 +554,16 @@ impl Director {
         let report = Delivery {
             recipient: binding.director_id,
             pane: Some((&self.settings.database_url, &binding.placement)),
-            marker: &mut self.marker,
             plan: &plan,
             framing: self.pty_capability.literal_framing(),
-            allow_enter: true,
-            allow_stage,
+            allow_enter: self.binding_available && !self.delivery.fenced(),
+            allow_stage: self.binding_available,
             deadline,
             resize_pending: &|| resize.load(Ordering::Acquire),
         }
         .drive(
+            &mut self.delivery,
+            &mut self.marker,
             conn,
             MessagePty {
                 transport: &mut io.transport,
@@ -580,11 +590,13 @@ impl Director {
             },
         );
         if binding_lost {
-            self.marker.lose_owner();
+            self.delivery.lose_owner();
+            self.marker.cancel();
             self.binding_available = false;
         }
         let report = report?;
         self.reason = match report.reason {
+            _ if !self.binding_available => "storage_unavailable",
             "ready" | "composer_busy" if self.marker.busy() => "waiting_for_clear",
             "planning" => "ready",
             reason => reason,
