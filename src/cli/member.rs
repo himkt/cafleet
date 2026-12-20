@@ -1970,6 +1970,110 @@ esac"#;
     }
 
     #[test]
+    fn member_show_reports_live_delivery_alongside_healthy_observation() {
+        use crate::runtime::control::test_support::with_health_reply;
+        use crate::runtime::test_support::Fixture as RunnerFixture;
+
+        for state in ["accounting_pending", "fenced"] {
+            let mut fixture = RunnerFixture::new();
+            let member = fixture.run.member_id;
+            let message = broker::send_message(
+                &mut fixture.conn, fixture.run.director_member_id, member, "private notification body",
+            ).unwrap().message_id;
+            let url = settings(&fixture.conn).database_url;
+            let lookup = format!("cafleet message show {message} --json --database-url {url}");
+            let recovery = match state {
+                "accounting_pending" => format!(
+                    "Restore write access to the original database and rerun this check. The same PTY owner retries recording automatically. Inspect {lookup} and the pane before submitting the draft or arranging a resend."
+                ),
+                "fenced" => format!(
+                    "Inspect {lookup} and the pane or transcript. End or recover the affected runner or Director session through CAFleet to retire its reservation, then check later queued messages before arranging a resend."
+                ),
+                _ => unreachable!(),
+            };
+            let reply = json!({"state":state,"message_id":message});
+            with_health_reply(&mut fixture, reply, |fixture| {
+                let member = member.to_string();
+                let show = ["member", "show", &member];
+                let (text, _) = cli(&fixture.conn, &show, 0);
+                let line = format!("Message delivery: state={state} message={message} source=live. {recovery}");
+                assert!(text.lines().any(|actual| actual == line), "{state}: {text}");
+                assert!(!text.contains("private notification body"), "{state}: {text}");
+                let (json, _) = cli(&fixture.conn, &[show.as_slice(), &["--json"]].concat(), 0);
+                let value: Value = serde_json::from_str(&json).unwrap();
+                assert_eq!(value["runtime"]["observation"]["degraded"], false, "{state}");
+                assert_eq!(
+                    value.as_object().unwrap().keys().rev().take(2).map(String::as_str)
+                        .collect::<Vec<_>>(),
+                    ["message_delivery", "runtime"],
+                    "{state}"
+                );
+                let expected = json!({
+                    "state":state, "message_id":message, "source":"live", "recovery":recovery
+                });
+                assert_eq!(value["message_delivery"].to_string(), expected.to_string(), "{state}");
+                assert!(!json.contains("private notification body"), "{state}: {json}");
+            });
+        }
+    }
+
+    #[test]
+    fn director_show_prefers_live_recovery_and_uses_only_a_fresh_sample_on_failure() {
+        use crate::runtime::TerminalSize;
+        use crate::runtime::director_session::{Sample, test_support::Launch};
+        use crate::runtime::director_status::{
+            DirectorDelivery, DirectorDeliveryState, test_support::with_status_endpoint,
+        };
+
+        let dir = crate::runtime::test_support::short_tempdir();
+        let mut conn = initialized_file_conn(&dir);
+        let launch = Launch::new(&conn);
+        let binding = launch.bind(&mut conn);
+        let director = binding.director_id;
+        let message = broker::send_message(&mut conn, director, director, "private")
+            .unwrap().message_id;
+        let publish = || launch.session.publish_sample(&conn, &binding, Sample {
+            size: TerminalSize { rows: 30, cols: 100 },
+            minimum: None,
+            state: "held",
+            reason: "accounting_pending",
+            message_id: Some(message),
+            uncertain_message_id: None,
+        }).unwrap();
+        let member = director.to_string();
+        let show_json = || {
+            let (output, _) = cli(&conn, &["member", "show", &member, "--json"], 0);
+            let value: Value = serde_json::from_str(&output).unwrap();
+            let keys = value.as_object().unwrap();
+            assert_eq!(keys.get("runtime"), Some(&Value::Null), "{output}");
+            assert!(keys.contains_key("message_delivery"), "{output}");
+            value
+        };
+
+        publish();
+        let sampled = show_json();
+        assert_eq!(sampled["message_delivery"]["state"], "accounting_pending");
+        assert_eq!(sampled["message_delivery"]["message_id"], message);
+        assert_eq!(sampled["message_delivery"]["source"], "sampled");
+        let delivery = DirectorDelivery {
+            delivery_state: DirectorDeliveryState::Ready,
+            reason: "ready".into(),
+            message_id: None,
+        };
+        publish();
+        with_status_endpoint(launch.session.status_identity(&binding).unwrap(), delivery, || {
+            assert_eq!(show_json()["message_delivery"], Value::Null);
+            let (text, _) = cli(&conn, &["member", "show", &member], 0);
+            assert!(!text.contains("Message delivery:"), "{text}");
+        });
+
+        conn.execute("UPDATE director_sessions SET observed_at='2026-01-01T00:00:00Z'", []).unwrap();
+        assert_eq!(show_json()["message_delivery"], Value::Null);
+        let (text, _) = cli(&conn, &["member", "show", &member], 0);
+        assert!(!text.contains("Message delivery:"), "{text}");
+    }
+
+    #[test]
     fn member_show_reports_diagnostics_read_failure_before_probing_in_both_modes() {
         let mut fixture = Fixture::new();
         fixture.activate();

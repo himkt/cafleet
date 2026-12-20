@@ -538,6 +538,7 @@ mod tests {
         let expected = crate::db::incompatible_format(fixture.path.to_str().unwrap());
         for line in [
             "fleet list",
+            "member show 1 --json",
             "member press 1 --from-member-id 1 Enter",
             "permission inspect 1 --event-id 1 --from-member-id 1",
         ] {

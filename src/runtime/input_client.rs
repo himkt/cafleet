@@ -1216,6 +1216,7 @@ pub(crate) mod test_support {
                 child: Some(process),
                 output_seq: 1,
                 observation: None,
+                message_delivery: None,
             })
         }
 

@@ -1426,6 +1426,103 @@ esac"#,
     }
 
     #[test]
+    fn doctor_warns_for_live_member_delivery_while_observation_is_healthy() {
+        use crate::runtime::control::test_support::with_health_reply;
+        use crate::runtime::test_support::Fixture as RunnerFixture;
+        use serde_json::json;
+
+        let mut fixture = RunnerFixture::new();
+        let member = fixture.run.member_id;
+        let id = crate::broker::send_message(
+            &mut fixture.conn, fixture.run.director_member_id, member, "private notification body",
+        ).unwrap().message_id;
+        with_health_reply(&mut fixture, json!({"state":"fenced","message_id":id}), |fixture| {
+            let path = Path::new(fixture.conn.path().unwrap());
+            let url = Settings::for_database(path).database_url;
+            let name = format!("member.{member}.delivery");
+            let detail = format!(
+                "reason=fenced message={id} source=live. Inspect cafleet message show {id} --json --database-url {url} and the pane or transcript. End or recover the affected runner or Director session through CAFleet to retire its reservation, then check later queued messages before arranging a resend."
+            );
+            let checks = rows(path, 0);
+            assert!(checks.contains(&json!({
+                "name":format!("member.{member}.runtime"),
+                "status":"ok",
+                "detail":format!("run={} observation=composer_empty", fixture.run.run_id)
+            })), "{checks:?}");
+            assert!(checks.contains(&json!({"name":name,"status":"warn","detail":detail})), "{checks:?}");
+            let text = doctor_process(path, Mode::Text, 0, None);
+            assert!(text.lines().any(|line| line == format!("warn {name}: {detail}")), "{text}");
+            assert!(!text.contains("private notification body"), "{text}");
+        });
+    }
+
+    #[test]
+    fn doctor_uses_the_live_director_reason_and_independent_sample_geometry() {
+        use crate::runtime::TerminalSize;
+        use crate::runtime::director_session::{Sample, test_support::Launch};
+        use crate::runtime::director_status::{
+            DirectorDelivery, DirectorDeliveryState, test_support::with_status_endpoint,
+        };
+
+        let dir = crate::runtime::test_support::short_tempdir();
+        let mut conn = db::test_support::initialized_file_conn(&dir);
+        let launch = Launch::new(&conn);
+        let binding = launch.bind(&mut conn);
+        let director = binding.director_id;
+        let id = crate::broker::send_message(&mut conn, director, director, "private")
+            .unwrap().message_id;
+        let path = Path::new(conn.path().unwrap());
+        let name = format!("fleet.{}.director", binding.fleet_id);
+        let url = Settings::for_database(path).database_url;
+        let lookup = format!("cafleet message show {id} --json --database-url {url}");
+        let cases = [
+            ("held", "accounting_pending", format!(
+                "Restore write access to the original database and rerun this check. The same PTY owner retries recording automatically. Inspect {lookup} and the pane before submitting the draft or arranging a resend."
+            )),
+            ("unavailable", "fenced", format!(
+                "Inspect {lookup} and the pane or transcript. End or recover the affected runner or Director session through CAFleet to retire its reservation, then check later queued messages before arranging a resend."
+            )),
+        ];
+        for (state, reason, recovery) in cases {
+            launch.session.publish_sample(&conn, &binding, Sample {
+                size: TerminalSize { rows:30, cols:100 },
+                minimum: Some(TerminalSize { rows:10, cols:80 }),
+                state,
+                reason,
+                message_id: Some(id),
+                uncertain_message_id: None,
+            }).unwrap();
+            let checks = rows(path, 0);
+            let expected = serde_json::json!({
+                "name":format!("{name}.delivery"),
+                "status":"warn",
+                "detail":format!("director={director} reason={reason} message={id} source=sampled. {recovery}")
+            });
+            assert!(checks.contains(&expected), "{reason}: {checks:?}");
+        }
+
+        let delivery = DirectorDelivery {
+            delivery_state: DirectorDeliveryState::Ready,
+            reason: "ready".into(),
+            message_id: None,
+        };
+        with_status_endpoint(launch.session.status_identity(&binding).unwrap(), delivery, || {
+            let checks = rows(path, 0);
+            for (suffix, detail) in [
+                ("delivery", "ready reason=ready source=live"),
+                ("geometry", "rows=30 columns=100"),
+            ] {
+                let expected = serde_json::json!({
+                    "name":format!("{name}.{suffix}"),
+                    "status":"ok",
+                    "detail":format!("director={director} {detail}")
+                });
+                assert!(checks.contains(&expected), "{suffix}: {checks:?}");
+            }
+        });
+    }
+
+    #[test]
     fn doctor_reports_the_live_runner_observation() {
         crate::runtime::service::test_support::input_service::with_input_service(|service, _| {
             let fixture = &service.fixture;
