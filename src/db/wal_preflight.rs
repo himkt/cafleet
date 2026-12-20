@@ -178,7 +178,7 @@ fn read_schema(
                 if matches!(mode, WalRead::SharedIndex)
                     && (error.code == rusqlite::ErrorCode::CannotOpen
                         || matches!(
-                            error.extended_code,
+                            error.extended_code.get(),
                             ffi::SQLITE_READONLY_CANTINIT
                                 | ffi::SQLITE_READONLY_CANTLOCK
                                 | ffi::SQLITE_READONLY_RECOVERY
