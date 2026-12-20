@@ -6221,7 +6221,11 @@ mod tests {
                     key: "exec:verify",
                     literal: "echo test259",
                 });
-                until(&mut r, |r| r.coordinator.verification_deadline().is_some());
+                until(&mut r, |r| armed(r) && !r.child.written.is_empty());
+                assert_eq!(r.child.written, b"! echo test259");
+                let submitted_at = r.clock.now();
+                r.turn_before_idle_sleep().unwrap();
+                assert_eq!(r.clock.now(), submitted_at);
                 assert_eq!(r.child.written, PROGRAM);
                 assert!(r.replies.is_empty());
                 r
@@ -6258,7 +6262,8 @@ mod tests {
             #[test]
             fn retained_drafts_interrupt_bare_clear_confirmation_until_the_original_cutoff() {
                 let mut r = submitted_exec();
-                let cutoff = verification(&r).until;
+                let cutoff = r.clock.now() + Duration::from_secs(2);
+                assert_eq!(verification(&r).until, cutoff);
                 let cases = [
                     ("! echo test259", 17, CompareOutcome::Complete),
                     ("! echo test259\r\n  ", 3, CompareOutcome::TrailingNewline),
@@ -6287,6 +6292,9 @@ mod tests {
                 r.clock.advance(Duration::from_millis(25));
                 assert_eq!(bare(&mut r), first + Duration::from_millis(50));
                 r.clock.advance(cutoff.duration_since(r.clock.now()));
+                r.turn_before_idle_sleep().unwrap();
+                assert_eq!(r.clock.now(), cutoff);
+                assert_eq!(r.replies.len(), 1);
                 uncertain(
                     &mut r,
                     StopCause::SubmitUnconfirmed,

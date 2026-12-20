@@ -155,13 +155,13 @@ For an authorized PR targeting `main`, require the Linux and macOS matrix in `.g
 
 ## Implementation results
 
-The formatted Rust suite at `eeba9db9` uses **26,690 lines**, 1,310 below the ceiling. The net saving is **59,038 lines (68.9%)**. The two trees now contain 73,782 lines, down 59,166. The additional 128 lines removed outside the measured modules receive no credit toward the ceiling.
+The formatted Rust suite after review uses **26,698 lines**, 1,302 below the ceiling. The net saving is **59,030 lines (68.9%)**. The two trees now contain 73,790 lines, down 59,158. The additional 128 lines removed outside the measured modules receive no credit toward the ceiling.
 
 | Tree | Files | Physical lines | `tests` | `test_support` | `native_capture` | Other | `#[test]` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `src/` | 61 | 71,514 | 19,048 | 7,035 | 5,971 | 39,460 | 509 |
+| `src/` | 61 | 71,522 | 19,056 | 7,035 | 5,971 | 39,460 | 509 |
 | `crates/` | 6 | 2,268 | 607 | 0 | 0 | 1,661 | 16 |
-| Total | 67 | 73,782 | 19,655 | 7,035 | 5,971 | 41,121 | 525 |
+| Total | 67 | 73,790 | 19,663 | 7,035 | 5,971 | 41,121 | 525 |
 
 The appendix assigns all 1,493 measured declarations. All 154 Keep names remain, including the two Linux-only process checks. The 371 Rebuild anchors supply the obligations for the replacement groups below. The 968 Retire cases have no standalone successor. The 357 other declarations include consolidated cases, split controls, the lock-holder child and a check for failed delivery accounting. The measured count falls by 982 to 511. The 14 capture declarations and enclosing module match the baseline byte for byte.
 
@@ -169,7 +169,7 @@ The appendix assigns all 1,493 measured declarations. All 154 Keep names remain,
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Service, transport and writer | 2514 | 2558 | 5072 | 6531 | 21 | 39 | 60 |
 | Other runtime and lifecycle | 2891 | 684 | 3575 | 7156 | 42 | 31 | 73 |
-| Input | 2233 | 95 | 2328 | 6837 | 9 | 49 | 58 |
+| Input | 2241 | 95 | 2336 | 6829 | 9 | 49 | 58 |
 | Backend and screen evidence | 910 | 2103 | 3013 | 5506 | 8 | 23 | 31 |
 | Detector | 1772 | 280 | 2052 | 5973 | 22 | 25 | 47 |
 | Delivery and clients | 1940 | 276 | 2216 | 5399 | 11 | 21 | 32 |
@@ -180,7 +180,7 @@ The appendix assigns all 1,493 measured declarations. All 154 Keep names remain,
 | Broker runtime | 861 | 348 | 1209 | 3019 | 7 | 19 | 26 |
 | Observation | 665 | 12 | 677 | 2258 | 2 | 16 | 18 |
 | Terminal library | 607 | 0 | 607 | 1479 | 6 | 10 | 16 |
-| Total | 19655 | 7035 | 26690 | 59038 | 154 | 357 | 511 |
+| Total | 19663 | 7035 | 26698 | 59030 | 154 | 357 | 511 |
 
 ### Where the checks landed
 
@@ -198,9 +198,26 @@ The baseline tests at fleet 1561 and runtime CLI 338 passed together and in the 
 
 - `fleet_deletion_requests_shutdown_only_for_a_live_nonterminal_owner` includes the exited run with incomplete cleanup. `Case::release` drops its owned lock and verifies bounded reacquisition. Recovery precedes close without shutdown, preserves exit 143, completes cleanup and deregisters the member.
 - `live_receipt_cli_reconciles_exec_and_prints_committed_evidence` checks JSON, storage and the barrier. `live_receipt_client_binds_query_and_commit_ack_before_one_real_retirement` acquires the released pane lock, keeps it held and checks idempotent repeat, conflicting disposition, immutable evidence and absence of further exchanges.
-- The initial replacement suite exposed four test defects involving cursor positioning, rendered error context and two draft redraws. Corrected the fixtures and assertions. Focused checks passed, including a final 134 passes and one ignored child. `mise //:test -- -- --list` reported 507 root, 16 library and three doctests. Both `mise //:test` and `mise //:test -- -- --test-threads=4` passed 497 root, 16 library and three doctests. Ten root entries are ignored by default, including six dedicated subprocess entries and four capture entries. Two Linux-only declarations explain the difference from the static count.
+- The initial replacement suite exposed four test defects involving cursor positioning, rendered error context and two draft redraws. Corrected the fixtures and assertions. Focused checks passed, including an initial 134 passes and one ignored child. `mise //:test -- -- --list` reported 507 root, 16 library and three doctests. Both `mise //:test` and `mise //:test -- -- --test-threads=4` passed 497 root, 16 library and three doctests. Ten root entries are ignored by default, including six dedicated subprocess entries and four capture entries. Two Linux-only declarations explain the difference from the static count.
 - `mise //:format`, `mise //:lint`, `mise //:typecheck`, `mise //docs:build` and `git diff --check` passed. Both tracked-file `wc -l` totals reconcile. Outside the counted blocks, removed test-only helpers and instrumentation in broker (19 lines, including the enum helper), geometry (4), terminal (28), layout (7), artifacts (18), input (20), runtime exports (2), preview (4), service (10) and transport (15), plus a separator in fleet (1). The stored enum calls expand to the same production definitions. No dependency, production behavior, normative fixture or release workflow changed.
 - The Linux-only process checks and the pull request matrix for lint, test and typecheck on `ubuntu-latest` and `macos-15` await CI. Build isolation, live registration and native release acceptance remain separate release evidence.
+
+### Filtered verification and sequence
+
+Before the parallel edit, the original `mise //:test -- -- runner_recovery_deletion_of_an_exited_runner_with_incomplete_cleanup_recovers_without_contacting_it live_receipt_cli_reconciles_real_exec_history_and_preserves_repeat_evidence` passed both selected tests. The following baseline selection passed nine root tests covering preview fitting, both release schedulers, screen and vector replay, question continuity, slot selection and recovery.
+
+```sh
+mise //:test -- -- resumes_fitting_after_the_deadline native_queue_hint_only every_recorded_entry_point every_terminal_conformance_vector one_question_episode_across slot_selection_keeps_geometry result_replay_recovers_one_receipt admits_on_release_and_preserves_the_regular_inbox_deadline
+```
+
+The parallel edits overlapped. The initial filtered runs omitted library tests and individual cuts were not each preceded by a separate filtered run. The full baseline four-thread run did include all library tests. To verify comparable selections retrospectively, extract the tracked build inputs from `4dd7f7b9` into a fresh directory and pass its Cargo manifest for the first run. Use the working manifest for the second run. Both use the same filters.
+
+```sh
+mise //:test -- --manifest-path /path/to/baseline/Cargo.toml -- attached::tests:: input::tests:: pty::tests:: screen::tests:: session::tests:: assets::tests:: cli::fleet::tests:: cli::member::tests:: cli::runtime::tests:: broker::runtime::tests:: db::tests:: multiplexer::layout::tests:: coding_agent::detector::tests::native_conformance:: coding_agent::terminal::tests:: runtime::observation::tests:: runtime::preview::tests:: runtime::recovery::tests:: runtime::writer::tests:: every_terminal_conformance_vector admits_on_release_and_preserves_the_regular_inbox_deadline --test-threads=4
+mise //:test -- -- attached::tests:: input::tests:: pty::tests:: screen::tests:: session::tests:: assets::tests:: cli::fleet::tests:: cli::member::tests:: cli::runtime::tests:: broker::runtime::tests:: db::tests:: multiplexer::layout::tests:: coding_agent::detector::tests::native_conformance:: coding_agent::terminal::tests:: runtime::observation::tests:: runtime::preview::tests:: runtime::recovery::tests:: runtime::writer::tests:: every_terminal_conformance_vector admits_on_release_and_preserves_the_regular_inbox_deadline --test-threads=4
+```
+
+The baseline selected 543 root tests (540 passed, three ignored) and all 42 library tests (42 passed). The replacement selected 199 root tests (198 passed, one ignored) and all 16 library tests (16 passed). The library selection covers attached terminals, input, PTYs, screens and sessions. The root selection includes both submission controls. Capture the instant immediately before the submit key, require the clock to remain fixed during that write and check the independent two-second expiry. At the cutoff a single turn must produce exactly one reply before any polling helper runs. The final full runs additionally cover the remaining modules and doctests.
 
 ## Appendix: Baseline test disposition
 
