@@ -1191,7 +1191,9 @@ fn opencode_extension_check(name: String, base: &Path) -> Check {
 mod tests {
     use super::*;
     use crate::broker::runtime::test_support::{Fixture, assert_key_order};
-    use crate::cli::test_support::{isolated_cli_with, parse_cli, run_test_child};
+    use crate::cli::test_support::{
+        expected_recovery, isolated_cli_with, parse_cli, run_test_child,
+    };
     use crate::coding_agent::test_support::executable_stub;
     use crate::db::test_support::PriorVersionWal;
     use crate::runtime::test_support::FixtureProcessTable;
@@ -1641,9 +1643,9 @@ esac"#,
                 let path = Path::new(fixture.conn.path().unwrap());
                 let url = Settings::for_database(path).database_url;
                 let name = format!("member.{member}.delivery");
-                let detail = format!(
-                    "reason=fenced message={id} source=live. Inspect cafleet message show {id} --json --database-url {url} and the pane or transcript. End or recover the affected runner or Director session through CAFleet to retire its reservation, then check later queued messages before arranging a resend."
-                );
+                let lookup = format!("cafleet message show {id} --json --database-url {url}");
+                let recovery = expected_recovery("fenced", &lookup);
+                let detail = format!("reason=fenced message={id} source=live. {recovery}");
                 let checks = rows(path, 0);
                 assert!(
                     checks.contains(&json!({
@@ -1698,23 +1700,7 @@ esac"#,
         let name = format!("fleet.{}.director", binding.fleet_id);
         let url = Settings::for_database(path).database_url;
         let lookup = format!("cafleet message show {id} --json --database-url {url}");
-        let cases = [
-            (
-                "held",
-                "accounting_pending",
-                format!(
-                    "Restore write access to the original database and rerun this check. The same PTY owner retries recording automatically. Inspect {lookup} and the pane before submitting the draft or arranging a resend."
-                ),
-            ),
-            (
-                "unavailable",
-                "fenced",
-                format!(
-                    "Inspect {lookup} and the pane or transcript. End or recover the affected runner or Director session through CAFleet to retire its reservation, then check later queued messages before arranging a resend."
-                ),
-            ),
-        ];
-        for (state, reason, recovery) in cases {
+        for (state, reason) in [("held", "accounting_pending"), ("unavailable", "fenced")] {
             launch
                 .session
                 .publish_sample(
@@ -1734,6 +1720,7 @@ esac"#,
                 )
                 .unwrap();
             let checks = rows(path, 0);
+            let recovery = expected_recovery(reason, &lookup);
             let expected = serde_json::json!({
                 "name":format!("{name}.delivery"),
                 "status":"warn",

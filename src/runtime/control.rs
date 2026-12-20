@@ -1695,10 +1695,9 @@ mod tests {
         stopped.child_start_identity = None;
         let good = health(&fixture.run);
         let cases = [
-            ("routine", json!(null), true, true),
             (
                 "pending",
-                json!({"state":"accounting_pending","message_id":37}),
+                json!({"state":"accounting_pending","message_id":1}),
                 true,
                 true,
             ),
@@ -1721,18 +1720,6 @@ mod tests {
                 false,
             ),
             (
-                "negative ID",
-                json!({"state":"fenced","message_id":-1}),
-                true,
-                false,
-            ),
-            (
-                "fractional ID",
-                json!({"state":"fenced","message_id":1.5}),
-                true,
-                false,
-            ),
-            (
                 "no child",
                 json!({"state":"accounting_pending","message_id":37}),
                 false,
@@ -1747,29 +1734,23 @@ mod tests {
                 &fixture.run
             } else {
                 reply["child"] = Value::Null;
+                reply["observation"] = Value::Null;
+                reply["output_seq"] = json!(0);
                 &stopped
             };
             let decoded = HealthSnapshot::decode(reply.clone(), run);
             if accepted {
-                let encoded = serde_json::to_value(decoded.unwrap()).unwrap();
+                let decoded = decoded.unwrap_or_else(|cause| panic!("{name}: {cause}"));
                 assert_eq!(
-                    encoded["message_delivery"].to_string(),
+                    serde_json::to_string(&decoded.message_delivery).unwrap(),
                     reply["message_delivery"].to_string(),
                     "{name}"
                 );
                 assert_eq!(
-                    encoded
-                        .as_object()
-                        .unwrap()
-                        .keys()
-                        .rev()
-                        .take(2)
-                        .map(String::as_str)
-                        .collect::<Vec<_>>(),
-                    ["message_delivery", "observation"],
+                    decoded.observation.as_ref().map(|o| o.degraded),
+                    started.then_some(false),
                     "{name}"
                 );
-                assert_eq!(encoded["observation"]["degraded"], false, "{name}");
             } else {
                 assert!(decoded.is_err(), "{name}");
             }

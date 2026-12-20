@@ -400,6 +400,18 @@ pub(crate) mod test_support {
     use std::process::{Command as Process, Output, Stdio};
     use std::time::{Duration, Instant};
 
+    pub(super) fn expected_recovery(state: &str, lookup: &str) -> String {
+        match state {
+            "accounting_pending" => format!(
+                "Restore write access to the original database and rerun this check. The same PTY owner retries recording automatically. Inspect {lookup} and the pane before submitting the draft or arranging a resend."
+            ),
+            "fenced" => format!(
+                "Inspect {lookup} and the pane or transcript. End or recover the affected runner or Director session through CAFleet to retire its reservation, then check later queued messages before arranging a resend."
+            ),
+            _ => panic!("unknown delivery state {state}"),
+        }
+    }
+
     pub(crate) fn run_cli(args: &[&str]) -> crate::error::Result<()> {
         super::run_args(
             std::iter::once("cafleet")

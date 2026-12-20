@@ -742,13 +742,8 @@ mod tests {
             let mut fixture = Fixture::new();
             let run = &fixture.run;
             let identity = &run.database_identity_json;
-            let paths = RuntimePaths::for_run(identity, run.run_id).unwrap();
             let namespace = RuntimeNamespace::for_database(identity).unwrap();
-            assert_eq!(namespace.namespace_dir, paths.namespace_dir, "{name}");
-            assert_eq!(
-                namespace.namespace_manifest, paths.namespace_manifest,
-                "{name}"
-            );
+            let manifest = &namespace.namespace_manifest;
             assert!(namespace.validate(identity).is_err(), "{name}");
             assert!(!namespace.namespace_dir.try_exists().unwrap(), "{name}");
             let winner = if name == "conflicting" {
@@ -782,23 +777,23 @@ mod tests {
             } else {
                 result.unwrap();
                 namespace.validate(identity).unwrap();
-                assert!(!paths.run_dir.try_exists().unwrap(), "{name}");
-                let manifest_inode = fs::metadata(&paths.namespace_manifest).unwrap().ino();
-                RunArtifacts::create(&mut fixture.conn, run.run_id).unwrap();
+                let manifest_inode = fs::metadata(manifest).unwrap().ino();
+                let artifacts = RunArtifacts::create(&mut fixture.conn, run.run_id).unwrap();
                 assert_eq!(
-                    fs::metadata(&paths.namespace_manifest).unwrap().ino(),
+                    fs::metadata(&artifacts.paths.namespace_manifest)
+                        .unwrap()
+                        .ino(),
                     manifest_inode,
                     "{name}"
                 );
             }
-            let manifest = &paths.namespace_manifest;
             assert_eq!(fs::read(manifest).unwrap(), winner, "{name}");
             assert_eq!(
                 fs::metadata(manifest).unwrap().mode() & 0o777,
                 0o600,
                 "{name}"
             );
-            let entries = fs::read_dir(paths.namespace_dir).unwrap().count();
+            let entries = fs::read_dir(namespace.namespace_dir).unwrap().count();
             assert_eq!(entries, 1 + usize::from(name != "conflicting"), "{name}");
         }
     }

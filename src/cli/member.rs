@@ -1299,7 +1299,7 @@ mod tests {
     use crate::broker::runtime::test_support::Fixture;
     use crate::cli::Command;
     use crate::cli::member::*;
-    use crate::cli::test_support::{isolated_cli_with, parse_cli};
+    use crate::cli::test_support::{expected_recovery, isolated_cli_with, parse_cli};
     use crate::db::test_support::{initialized_file_conn, table_snapshot};
     use crate::multiplexer::{CommandRunner, RunError, TmuxMultiplexer};
     use crate::pane_lock::{LayoutLock, PaneLock};
@@ -2023,15 +2023,7 @@ esac"#;
             .message_id;
             let url = settings(&fixture.conn).database_url;
             let lookup = format!("cafleet message show {message} --json --database-url {url}");
-            let recovery = match state {
-                "accounting_pending" => format!(
-                    "Restore write access to the original database and rerun this check. The same PTY owner retries recording automatically. Inspect {lookup} and the pane before submitting the draft or arranging a resend."
-                ),
-                "fenced" => format!(
-                    "Inspect {lookup} and the pane or transcript. End or recover the affected runner or Director session through CAFleet to retire its reservation, then check later queued messages before arranging a resend."
-                ),
-                _ => unreachable!(),
-            };
+            let recovery = expected_recovery(state, &lookup);
             let reply = json!({"state":state,"message_id":message});
             with_health_reply(&mut fixture, reply, |fixture| {
                 let member = member.to_string();
