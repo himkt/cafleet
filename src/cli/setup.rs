@@ -30,6 +30,7 @@ use clap::Args;
 use jiff::Timestamp;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -118,6 +119,15 @@ impl CheckStatus {
             Self::Error => "error",
         }
     }
+
+    fn terminal_label(self) -> (&'static str, u8) {
+        match self {
+            Self::Ok => ("OK", 32),
+            Self::Info => ("INFO", 36),
+            Self::Warn => ("WARN", 33),
+            Self::Error => ("ERROR", 31),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -189,20 +199,33 @@ struct DoctorInputs<'a> {
 }
 
 struct Report {
+    environment: Vec<Check>,
+    sessions: Vec<Check>,
+    backends: Vec<BackendReport>,
+}
+
+struct BackendReport {
+    agent: CodingAgent,
     checks: Vec<Check>,
 }
 
 impl Report {
-    fn has_errors(&self) -> bool {
-        self.checks
+    fn checks(&self) -> impl Iterator<Item = &Check> {
+        self.environment
             .iter()
+            .chain(&self.sessions)
+            .chain(self.backends.iter().flat_map(|backend| &backend.checks))
+    }
+
+    fn has_errors(&self) -> bool {
+        self.checks()
             .any(|check| check.status == CheckStatus::Error)
     }
 }
 
-#[derive(Clone, Copy)]
-enum Mode {
-    Text,
+enum Presentation {
+    Flat,
+    Terminal { color: bool },
     Json,
 }
 
@@ -220,13 +243,26 @@ fn doctor_with(
         settings,
         probe: &SystemProbe,
     });
-    let mode = if args.json { Mode::Json } else { Mode::Text };
-    crate::cli::write_output(&render(&report, mode))?;
+    let presentation = if args.json {
+        Presentation::Json
+    } else if cafleet_terminal::attached::is_terminal(&std::io::stdout()) {
+        Presentation::Terminal {
+            color: terminal_color(),
+        }
+    } else {
+        Presentation::Flat
+    };
+    crate::cli::write_output(&render(&report, presentation))?;
     if report.has_errors() {
         Err(CafleetError::App("doctor found errors".into()))
     } else {
         Ok(())
     }
+}
+
+fn terminal_color() -> bool {
+    std::env::var("TERM").is_ok_and(|term| !term.is_empty() && term != "dumb")
+        && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
 }
 
 /// The `fleet create` verification without `--pane`, as doctor reports it.
@@ -290,9 +326,9 @@ fn read_caller_pane(
 fn gather(inputs: &DoctorInputs<'_>) -> Report {
     let backends = resolve_backends(inputs.probe);
     std::thread::scope(|scope| {
-        let mut checks = multiplexer_rows((inputs.caller)());
+        let mut environment = multiplexer_rows((inputs.caller)());
         let (database_check, runs, directors) = database(inputs.settings);
-        checks.push(database_check);
+        environment.push(database_check);
         let probes: Vec<_> = runs
             .into_iter()
             .map(|run| {
@@ -302,7 +338,8 @@ fn gather(inputs: &DoctorInputs<'_>) -> Report {
                 })
             })
             .collect();
-        let agents = agent_checks(&backends);
+        let backends = agent_checks(&backends);
+        let mut sessions = Vec::new();
         let now = Timestamp::now();
         let database_url = inputs
             .settings
@@ -310,14 +347,14 @@ fn gather(inputs: &DoctorInputs<'_>) -> Report {
             .then_some(inputs.settings.database_url.as_str());
         for probe in probes {
             let (run, probe) = probe.join().expect("a member probe thread completes");
-            checks.push(member_runtime_check(
+            sessions.push(member_runtime_check(
                 run.member_id,
                 &run,
                 &probe,
                 now,
                 database_url,
             ));
-            checks.push(member_geometry_check(run.member_id, &run, &probe));
+            sessions.push(member_geometry_check(run.member_id, &run, &probe));
             if let Some(message) = probe.message_delivery() {
                 let delivery = Delivery::new(
                     message,
@@ -325,7 +362,7 @@ fn gather(inputs: &DoctorInputs<'_>) -> Report {
                     inputs.settings,
                     &run.database_identity_json,
                 );
-                checks.push(Check::new(
+                sessions.push(Check::new(
                     format!("member.{}.delivery", run.member_id),
                     CheckStatus::Warn,
                     delivery.detail("reason"),
@@ -333,19 +370,23 @@ fn gather(inputs: &DoctorInputs<'_>) -> Report {
             }
         }
         for director in directors {
-            checks.extend(director.checks(Timestamp::now, inputs.settings));
+            sessions.extend(director.checks(Timestamp::now, inputs.settings));
         }
-        checks.extend(agents);
-        Report { checks }
+        Report {
+            environment,
+            sessions,
+            backends,
+        }
     })
 }
 
-fn render(report: &Report, mode: Mode) -> String {
-    match mode {
-        Mode::Json => serde_json::to_string(&report.checks).expect("doctor checks serialize"),
-        Mode::Text => report
-            .checks
-            .iter()
+fn render(report: &Report, presentation: Presentation) -> String {
+    match presentation {
+        Presentation::Json => serde_json::to_string(&report.checks().collect::<Vec<_>>())
+            .expect("doctor checks serialize"),
+        Presentation::Terminal { color } => render_terminal(report, color),
+        Presentation::Flat => report
+            .checks()
             .map(|check| {
                 format!(
                     "{} {}: {}",
@@ -356,6 +397,44 @@ fn render(report: &Report, mode: Mode) -> String {
             })
             .collect::<Vec<_>>()
             .join("\n"),
+    }
+}
+
+fn render_terminal(report: &Report, color: bool) -> String {
+    let mut output = String::from("Environment");
+    append_terminal_checks(&mut output, &report.environment, "  ", color);
+    if !report.sessions.is_empty() {
+        output.push_str("\n\nSessions");
+        append_terminal_checks(&mut output, &report.sessions, "  ", color);
+    }
+    output.push_str("\n\nBackends");
+    let mut separator = "\n";
+    for backend in &report.backends {
+        write!(output, "{separator}  {}", backend.agent.name()).expect("write to String");
+        append_terminal_checks(&mut output, &backend.checks, "    ", color);
+        separator = "\n\n";
+    }
+    output
+}
+
+fn append_terminal_checks(output: &mut String, checks: &[Check], indent: &str, color: bool) {
+    for check in checks {
+        let (label, sgr) = check.status.terminal_label();
+        let padding = 5 - label.len();
+        write!(output, "\n{indent}").expect("write to String");
+        if color {
+            write!(output, "\x1b[{sgr}m{label}\x1b[0m").expect("write to String");
+        } else {
+            output.push_str(label);
+        }
+        write!(
+            output,
+            "{:padding$}  {}: {}",
+            "",
+            check.name,
+            escape(&check.detail)
+        )
+        .expect("write to String");
     }
 }
 
@@ -1022,15 +1101,20 @@ fn installation_check(
     }
 }
 
-fn agent_checks(backends: &[Backend]) -> Vec<Check> {
+fn agent_checks(backends: &[Backend]) -> Vec<BackendReport> {
     std::thread::scope(|scope| {
         let probes: Vec<_> = backends
             .iter()
-            .map(|backend| scope.spawn(move || backend_checks(backend)))
+            .map(|backend| {
+                scope.spawn(move || BackendReport {
+                    agent: backend.agent,
+                    checks: backend_checks(backend),
+                })
+            })
             .collect();
         probes
             .into_iter()
-            .flat_map(|probe| probe.join().expect("backend checks complete"))
+            .map(|probe| probe.join().expect("backend checks complete"))
             .collect()
     })
 }
@@ -1403,7 +1487,13 @@ mod tests {
         std::process::exit(0);
     }
 
-    fn doctor_process(path: &Path, mode: Mode, code: i32, claude: Option<&str>) -> String {
+    #[derive(Clone, Copy)]
+    enum DoctorFormat {
+        Text,
+        Json,
+    }
+
+    fn doctor_command(path: &Path, format: DoctorFormat, claude: Option<&str>) -> Command {
         let home = path.parent().unwrap();
         let bin = home.join("bin");
         fs::create_dir_all(&bin).unwrap();
@@ -1425,26 +1515,105 @@ esac"#,
             .env("PATH", bin)
             .env("TMUX", "cafleet-test,1,0")
             .env("TMUX_PANE", "%1");
-        if matches!(mode, Mode::Json) {
+        if matches!(format, DoctorFormat::Json) {
             command.env("CAFLEET_TEST_DOCTOR_JSON", "1");
         }
         if let Some(config) = claude {
             command.env("CLAUDE_CONFIG_DIR", config);
         }
-        let child = run_test_child(&mut command, test_path!(doctor_child));
-        assert_eq!(child.status.code(), Some(code), "{child:?}");
+        command
+    }
+
+    fn doctor_output(child: std::process::Output, code: i32, case: &str) -> String {
+        assert_eq!(child.status.code(), Some(code), "{case}: {child:?}");
         let error = if code == 0 {
             ""
         } else {
             "Error: doctor found errors\n"
         };
-        assert_eq!(String::from_utf8(child.stderr).unwrap(), error);
+        assert_eq!(String::from_utf8(child.stderr).unwrap(), error, "{case}");
         let stdout = String::from_utf8(child.stdout).unwrap();
         stdout
             .split_once(&format!("{MARKER}\n"))
             .unwrap()
             .1
             .to_owned()
+    }
+
+    fn doctor_process(
+        path: &Path,
+        format: DoctorFormat,
+        code: i32,
+        claude: Option<&str>,
+    ) -> String {
+        let child = run_test_child(
+            &mut doctor_command(path, format, claude),
+            test_path!(doctor_child),
+        );
+        doctor_output(child, code, "redirected stdout")
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "the doctor fixture attaches only stdout and captures its exact terminal bytes"
+    )]
+    fn doctor_terminal(command: &mut Command, code: i32, case: &str) -> String {
+        use crate::runtime::system::test_support::TestChild;
+        use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+        use nix::sys::termios::{OutputFlags, SetArg, tcgetattr, tcsetattr};
+        use std::io::{ErrorKind, Read, Seek};
+        use std::process::{Output, Stdio};
+
+        let pair = nix::pty::openpty(None, None).unwrap();
+        for fd in [&pair.master, &pair.slave] {
+            fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).unwrap();
+        }
+        let mut attributes = tcgetattr(&pair.slave).unwrap();
+        attributes.output_flags.remove(OutputFlags::OPOST);
+        tcsetattr(&pair.slave, SetArg::TCSANOW, &attributes).unwrap();
+        fcntl(&pair.master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
+        let mut master = fs::File::from(pair.master);
+        let mut stderr = tempfile::tempfile().unwrap();
+        command
+            .args([
+                "--exact",
+                test_path!(doctor_child),
+                "--ignored",
+                "--nocapture",
+            ])
+            .args(["--test-threads=1", "--quiet"])
+            .stdin(Stdio::null())
+            .stdout(fs::File::from(pair.slave))
+            .stderr(stderr.try_clone().unwrap());
+        let mut child = TestChild::new(command.spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut stdout = Vec::new();
+        let status = loop {
+            let status = child.try_wait().unwrap();
+            // The command retains the slave so draining the master ends at WouldBlock on Unix.
+            match master.read_to_end(&mut stdout) {
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                result => panic!("{case}: PTY read ended unexpectedly: {result:?}"),
+            }
+            if let Some(status) = status {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "{case}: doctor child timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        stderr.rewind().unwrap();
+        let mut errors = Vec::new();
+        stderr.read_to_end(&mut errors).unwrap();
+        doctor_output(
+            Output {
+                status,
+                stdout,
+                stderr: errors,
+            },
+            code,
+            case,
+        )
     }
 
     fn installed(home: &Path) -> PathBuf {
@@ -1469,7 +1638,62 @@ esac"#,
     }
 
     fn rows(path: &Path, code: i32) -> Vec<Value> {
-        serde_json::from_str(&doctor_process(path, Mode::Json, code, None)).unwrap()
+        serde_json::from_str(&doctor_process(path, DoctorFormat::Json, code, None)).unwrap()
+    }
+
+    fn expected_terminal_report(checks: &[Value], color: bool) -> String {
+        use std::fmt::Write;
+
+        let mut report = String::from("Environment\n");
+        let append = |report: &mut String, row: &Value, indent: &str| {
+            let (label, padding, sgr) = match row["status"].as_str().unwrap() {
+                "ok" => ("OK", "   ", 32),
+                "info" => ("INFO", " ", 36),
+                "warn" => ("WARN", " ", 33),
+                "error" => ("ERROR", "", 31),
+                status => panic!("unexpected doctor status {status}"),
+            };
+            report.push_str(indent);
+            if color {
+                write!(report, "\x1b[{sgr}m{label}\x1b[0m").unwrap();
+            } else {
+                report.push_str(label);
+            }
+            let name = row["name"].as_str().unwrap();
+            let detail = row["detail"]
+                .as_str()
+                .unwrap()
+                .replace('\n', "\\n")
+                .replace('\r', "\\r");
+            writeln!(report, "{padding}  {name}: {detail}").unwrap();
+        };
+        for row in &checks[..3] {
+            append(&mut report, row, "  ");
+        }
+        let sessions = checks[3..].iter().take_while(|row| {
+            let name = row["name"].as_str().unwrap();
+            name.starts_with("member.") || name.starts_with("fleet.")
+        });
+        if sessions.clone().next().is_some() {
+            report.push_str("\nSessions\n");
+            for row in sessions {
+                append(&mut report, row, "  ");
+            }
+        }
+        report.push_str("\nBackends");
+        for agent in CodingAgent::all() {
+            writeln!(report, "\n  {}", agent.name()).unwrap();
+            for row in checks.iter().filter(|row| {
+                row["name"]
+                    .as_str()
+                    .unwrap()
+                    .split_once('.')
+                    .is_some_and(|(prefix, _)| prefix == agent.name())
+            }) {
+                append(&mut report, row, "    ");
+            }
+        }
+        report
     }
 
     #[test]
@@ -1499,8 +1723,13 @@ esac"#,
             ("warning", None, 0),
             ("bad config", Some("rel\nat\rive"), 1),
         ] {
-            let json = doctor_process(&path, Mode::Json, code, config);
+            let json = doctor_process(&path, DoctorFormat::Json, code, config);
             let checks: Vec<Value> = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                json,
+                format!("{}\n", serde_json::to_string(&checks).unwrap()),
+                "{case}"
+            );
             let order = checks
                 .iter()
                 .filter_map(|row| row["name"].as_str().unwrap().strip_suffix(".configuration"));
@@ -1520,7 +1749,7 @@ esac"#,
                     .replace('\r', "\\r");
                 expected.push_str(&format!("{status} {name}: {detail}\n"));
             }
-            let text = doctor_process(&path, Mode::Text, code, config);
+            let text = doctor_process(&path, DoctorFormat::Text, code, config);
             assert_eq!(text, expected, "{case}");
             assert!(text.starts_with("ok multiplexer: tmux server=cafleet-test\nok multiplexer.caller_pane: TMUX_PANE=%1 session=main window=@1\nok database: "), "{case}");
             assert!(
@@ -1534,6 +1763,12 @@ esac"#,
             } else {
                 assert_eq!(checks.iter().filter(|row| row["status"] != "ok").count(), 1);
             }
+            let terminal = doctor_terminal(
+                &mut doctor_command(&path, DoctorFormat::Text, config),
+                code,
+                case,
+            );
+            assert_eq!(terminal, expected_terminal_report(&checks, false), "{case}");
         }
     }
 
@@ -1550,7 +1785,7 @@ esac"#,
         fs::write(&skill, "changed").unwrap();
         fs::remove_file(&preset).unwrap();
         fs::write(&plugin, "changed").unwrap();
-        let text = doctor_process(&path, Mode::Text, 1, None);
+        let text = doctor_process(&path, DoctorFormat::Text, 1, None);
         let assert_fix = |text: &str, name: &str, target: &Path, cause: &str| {
             let prefix = format!("error opencode.{name}: {}: ", target.display());
             let row = text.lines().find(|row| row.starts_with(&prefix)).unwrap();
@@ -1566,16 +1801,23 @@ esac"#,
         assert_fix(&text, "extension", &plugin, changed);
         fs::write(&plugin, original).unwrap();
         fs::write(&record, skill.to_str().unwrap()).unwrap();
-        let text = doctor_process(&path, Mode::Text, 1, None);
+        let text = doctor_process(&path, DoctorFormat::Text, 1, None);
         assert_fix(&text, "extension", &record, "not an executable file");
     }
 
     #[test]
-    fn failed_probe_follows_database_and_precedes_unavailable_geometry() {
+    fn doctor_terminal_preserves_session_guidance_and_applies_color_policy() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
         let mut fixture = Fixture::new();
         fixture.activate();
         let path = Path::new(fixture.conn.path().unwrap());
-        let checks = rows(path, 1);
+        let bin = path.parent().unwrap().join("bin");
+        fs::create_dir(&bin).unwrap();
+        executable_stub(&bin, "claude", "echo 99.99.99");
+        let json = doctor_process(path, DoctorFormat::Json, 1, None);
+        let checks: Vec<Value> = serde_json::from_str(&json).unwrap();
         let member = fixture.member;
         assert_eq!(checks[2]["name"], "database");
         assert_eq!(checks[2]["status"], "ok");
@@ -1593,6 +1835,51 @@ esac"#,
                 .unwrap()
                 .contains("geometry=unavailable")
         );
+        assert!(checks.iter().any(|row| row["status"] == "warn"));
+
+        let terminal_json = doctor_terminal(
+            doctor_command(path, DoctorFormat::Json, None).env("TERM", "xterm"),
+            1,
+            "JSON with color-capable terminal stdout",
+        );
+        assert_eq!(terminal_json, json);
+
+        let invalid = OsStr::from_bytes(b"\xff");
+        for (case, term, no_color, color) in [
+            ("color", OsStr::new("xterm"), None, true),
+            (
+                "empty NO_COLOR",
+                OsStr::new("xterm"),
+                Some(OsStr::new("")),
+                true,
+            ),
+            (
+                "NO_COLOR opt-out",
+                OsStr::new("xterm"),
+                Some(OsStr::new("1")),
+                false,
+            ),
+            (
+                "invalid NO_COLOR",
+                OsStr::new("xterm"),
+                Some(invalid),
+                false,
+            ),
+            ("dumb TERM", OsStr::new("dumb"), None, false),
+            ("empty TERM", OsStr::new(""), None, false),
+            ("invalid TERM", invalid, None, false),
+        ] {
+            let mut command = doctor_command(path, DoctorFormat::Text, None);
+            command.env("TERM", term);
+            if let Some(no_color) = no_color {
+                command.env("NO_COLOR", no_color);
+            }
+            assert_eq!(
+                doctor_terminal(&mut command, 1, case),
+                expected_terminal_report(&checks, color),
+                "{case}"
+            );
+        }
     }
 
     #[test]
@@ -1659,7 +1946,7 @@ esac"#,
                     checks.contains(&json!({"name":name,"status":"warn","detail":detail})),
                     "{checks:?}"
                 );
-                let text = doctor_process(path, Mode::Text, 0, None);
+                let text = doctor_process(path, DoctorFormat::Text, 0, None);
                 assert!(
                     text.lines()
                         .any(|line| line == format!("warn {name}: {detail}")),

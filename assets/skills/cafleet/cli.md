@@ -380,7 +380,9 @@ A wrong-kind answer is a zero-byte `rejected` response (exit 1): `choice answers
 
 Setup installs Codex `<codex home>/rules/cafleet.rules`, allowing the individual broker verb prefixes; the OpenCode `cafleet` and `cafleet-ask` presets (shell rules for member `message send` and `message show`, `"cafleet": "deny"` tool permission) and plugin `<preset base>/plugins/cafleet.ts` with its `cafleet.executable` record. The plugin runs the CAFleet executable named in that record. Setup runs no backend command. Claude prints a skills line, Codex adds a preset line, and OpenCode prints preset and extension lines.
 
-`cafleet doctor [--json]` runs every check, printing `<status> <name>: <detail>` rows or a JSON array of `name,status,detail` objects. Statuses are `ok`, `info`, `warn` and `error`; any `error` makes doctor exit 1 with `Error: doctor found errors` after printing.
+`cafleet doctor [--json]` runs every check. On a terminal, the report groups rows under `Environment`, `Sessions` (when present) and `Backends`, with a subheading for each backend in registry order. Each row includes an aligned `OK`, `INFO`, `WARN` or `ERROR` label, the full check name, escaped detail and any inline recovery guidance. Only the label gets color, when `TERM` is nonempty valid UTF-8 other than `dumb` and `NO_COLOR` is unset or empty.
+
+For scripts, `--json` always prints a compact array in check order with keys `name`, `status` and `detail` in that order and the original detail string. Without `--json`, redirected or piped stdout prints one flat `<status> <name>: <detail>` row per check in the same order, escaping LF and CR in the detail. Both formats use lowercase statuses. In every format, any `error` makes doctor print `Error: doctor found errors` to stderr and exit 1 after reporting. Other statuses exit 0.
 
 Read `<agent>.version` after the executable check. A warning shows the unsupported version or the probe failure and lists the exact versions available for Director delivery. An absent optional executable gives `info`. Member detection remains independent of the Director version check.
 

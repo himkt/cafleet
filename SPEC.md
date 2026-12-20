@@ -203,7 +203,7 @@ Director delivery can insert a message into a verified chat draft. Automatic Ent
 | `member exec` | Submission or queue receipt | § `member exec` defines both formats |
 | `member press` | Key acknowledgment | § `member press` defines both formats |
 | `member capture` | Exact selected content | `{member_id, pane_id, lines, content, captured_at, content_sha256}` |
-| `doctor` | One `STATUS NAME: DETAIL` row per check | Array of check objects |
+| `doctor` | Grouped report on a terminal, flat `<status> <name>: <detail>` rows otherwise (§ Environment Diagnosis) | Compact array of check objects ordered `name, status, detail` |
 
 ##### Member list output
 
@@ -507,13 +507,21 @@ On success the text output is `Deleted fleet ID. Deregistered N members.` follow
 
 A full-environment diagnosis that reports **every** check, with no early abort when the multiplexer is unavailable. `doctor` is exempt from the schema-version guard (§6.3 Schema-version guard), so a missing or incompatible database is reported, not fatal. Its optional flag is `--json` (§6.3 JSON output (`--json`)).
 
-Text output prints one `<status> <name>: <detail>` row per check in check order (§ Check rows). Escape the detail according to §6.4 CLI diagnostic encoding. `--json` prints a compact array of objects in the same order, each ordered `name, status, detail` and using the unmodified detail as its string value.
+Gather the checks once and use the same results in every format. With `--json`, print a compact array in check order (§ Check rows). Each object has keys `name, status, detail` in that order and uses the original detail string. Without `--json`, use `cafleet_terminal::attached::is_terminal` on stdout to select the terminal report. Nonterminal stdout prints one flat `<status> <name>: <detail>` row per check in check order. Both text formats escape the detail according to §6.4 CLI diagnostic encoding.
 
-Statuses are `ok`, `info`, `warn` and `error`. After reporting, doctor exits 1 for any `error` check (§ Error Messages) and 0 otherwise, `warn` included.
+JSON and flat text use the status values `ok`, `info`, `warn` and `error`. In every format, write the report with a final newline and follow the stdout error and broken-pipe handling in §6.4 CLI diagnostic encoding. After a successful write or broken pipe, exit 1 and print `Error: doctor found errors` to stderr if any check has status `error`. Otherwise exit 0, including for `warn`.
+
+##### Terminal report
+
+Print the sections `Environment`, `Sessions` and `Backends` at the left margin, with a blank line between sections and rows in check order. `Environment` contains the multiplexer, caller pane and database rows. `Sessions` contains the ordinary member and fleet Director rows and appears only when there are session rows. `Backends` contains one subheading per coding backend, named and ordered by the registry. Indent backend subheadings with two ASCII spaces and separate backend blocks with a blank line.
+
+Indent environment and session rows with two ASCII spaces and backend rows with four. Print the uppercase status label `OK`, `INFO`, `WARN` or `ERROR`, right-pad it with ASCII spaces to five characters, then print two spaces and `<name>: <detail>`. Preserve the full check name, escaped detail and any inline recovery guidance, and let the terminal wrap long rows.
+
+Color the status label when `TERM` is nonempty valid UTF-8 other than `dumb` and `NO_COLOR` is unset or empty. A nonempty `NO_COLOR` opts out regardless of its encoding. Apply SGR foreground codes 32 for `OK`, 36 for `INFO`, 33 for `WARN` and 31 for `ERROR`. Reset with SGR 0 immediately after the label, before its padding. The plain-text layout uses the same spacing.
 
 ##### Check rows
 
-Each check has a stable `name`, a `status` and a one-line `detail`. Checks run in table order; the rows from `<agent>.configuration` through `<agent>.skills` repeat for each backend in registry order, each backend emitting only its own preset and extension rows.
+Each check has a stable `name`, a `status` and a `detail`. Report checks in table order. Repeat the rows from `<agent>.configuration` through `<agent>.skills` for each backend in registry order, emitting only that backend's preset and extension rows.
 
 | Check name | `ok` | `info` | `warn` | `error` |
 |---|---|---|---|---|
