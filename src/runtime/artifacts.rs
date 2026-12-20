@@ -696,11 +696,17 @@ mod tests {
         for name in cases {
             let mut fixture = Fixture::new();
             let run = &fixture.run;
-            let paths = RuntimePaths::for_run(&run.database_identity_json, run.run_id).unwrap();
+            let identity = &run.database_identity_json;
+            let paths = RuntimePaths::for_run(identity, run.run_id).unwrap();
+            let namespace = RuntimeNamespace::for_database(identity).unwrap();
+            assert_eq!(namespace.namespace_dir, paths.namespace_dir, "{name}");
+            assert_eq!(namespace.namespace_manifest, paths.namespace_manifest, "{name}");
+            assert!(namespace.validate(identity).is_err(), "{name}");
+            assert!(!namespace.namespace_dir.try_exists().unwrap(), "{name}");
             let winner = if name == "conflicting" {
                 br#"{"instance_id":"other database"}"#.to_vec()
             } else {
-                canonical_json(&run.database_identity_json).into_bytes()
+                canonical_json(identity).into_bytes()
             };
             let competing = winner.clone();
             BEFORE_MANIFEST_PUBLICATION.with_borrow_mut(|hook| {
@@ -712,7 +718,7 @@ mod tests {
                     Ok(())
                 }));
             });
-            let result = RunArtifacts::create(&mut fixture.conn, run.run_id);
+            let result = namespace.initialize(identity);
             if name == "conflicting" {
                 let error = result.err().expect(name);
                 assert_eq!(
@@ -720,8 +726,19 @@ mod tests {
                     "runtime namespace identity collision",
                     "{name}"
                 );
+                assert!(namespace.validate(identity).is_err(), "{name}");
+                assert!(RunArtifacts::create(&mut fixture.conn, run.run_id).is_err(), "{name}");
             } else {
                 result.unwrap();
+                namespace.validate(identity).unwrap();
+                assert!(!paths.run_dir.try_exists().unwrap(), "{name}");
+                let manifest_inode = fs::metadata(&paths.namespace_manifest).unwrap().ino();
+                RunArtifacts::create(&mut fixture.conn, run.run_id).unwrap();
+                assert_eq!(
+                    fs::metadata(&paths.namespace_manifest).unwrap().ino(),
+                    manifest_inode,
+                    "{name}"
+                );
             }
             let manifest = &paths.namespace_manifest;
             assert_eq!(fs::read(manifest).unwrap(), winner, "{name}");

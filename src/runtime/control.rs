@@ -1331,6 +1331,7 @@ pub(crate) mod test_support {
     use rusqlite::params;
     use serde_json::json;
     use std::path::Path;
+    use std::time::Duration;
 
     use nix::sys::socket::AddressFamily;
     use nix::sys::socket::Backlog;
@@ -1453,6 +1454,59 @@ pub(crate) mod test_support {
         pub(crate) fn start(path: &Path) -> Self {
             Self(bound_socket(path, 0o600, true))
         }
+    }
+
+    pub(super) fn health(run: &RunRecord) -> Value {
+        json!({
+            "identity": ControlIdentity::from_run(run),
+            "runner": {"pid":run.runner_pid.unwrap(), "start_identity":run.runner_start_identity},
+            "child": {"pid":run.child_pid.unwrap(), "start_identity":run.child_start_identity},
+            "output_seq":17, "observation":{
+                "visibility":"not_visible", "eligibility":{"state":"composer_empty"},
+                "pending_count":0, "gap_count":0, "degraded":false
+            },
+            "message_delivery":null
+        })
+    }
+
+    pub(crate) fn with_health_reply<T>(
+        fixture: &mut Fixture,
+        delivery: Value,
+        check: impl FnOnce(&Fixture) -> T,
+    ) -> T {
+        let (artifacts, _lock) = activate(fixture);
+        let listener = SilentServer::start(&artifacts.paths.control_socket).0;
+        let mut snapshot = health(&fixture.run);
+        snapshot["message_delivery"] = delivery;
+        let reply = encode_reply(Ok(snapshot)).unwrap();
+        let expected = serde_json::to_value(LifecycleRequest::health(&fixture.run)).unwrap();
+        std::thread::scope(|scope| {
+            let (stop, stopped) = std::sync::mpsc::channel::<()>();
+            scope.spawn(move || {
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    stopped.recv_timeout(Duration::from_millis(1))
+                {
+                    let (mut peer, _) = match listener.accept() {
+                        Ok(connection) => connection,
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => continue,
+                        Err(error) => panic!("health fixture could not accept: {error}"),
+                    };
+                    peer.set_nonblocking(false).unwrap();
+                    peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                    let mut header = [0; 4];
+                    peer.read_exact(&mut header).unwrap();
+                    let length = u32::from_be_bytes(header) as usize;
+                    assert!((1..=1024).contains(&length));
+                    let mut body = vec![0; length];
+                    peer.read_exact(&mut body).unwrap();
+                    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+                    peer.write_all(&reply).unwrap();
+                }
+            });
+            let result = check(fixture);
+            drop(stop);
+            result
+        })
     }
 
     /// A tested, visible permission inspection with every identity field set.
@@ -1603,16 +1657,53 @@ mod tests {
         assert_eq!(std::fs::read(fixture.conn.path().unwrap()).unwrap(), before);
     }
 
-    fn health(run: &RunRecord) -> Value {
-        json!({
-            "identity": ControlIdentity::from_run(run),
-            "runner": {"pid":run.runner_pid.unwrap(), "start_identity":run.runner_start_identity},
-            "child": {"pid":run.child_pid.unwrap(), "start_identity":run.child_start_identity},
-            "output_seq":17, "observation":{
-                "visibility":"not_visible", "eligibility":{"state":"composer_empty"},
-                "pending_count":0, "gap_count":0, "degraded":false
+    #[test]
+    fn health_decode_keeps_delivery_independent_of_observation_and_requires_a_started_child() {
+        let mut fixture = Fixture::new();
+        let (_artifacts, _lock) = activate(&mut fixture);
+        let mut stopped = fixture.run.clone();
+        stopped.child_pid = None;
+        stopped.child_start_identity = None;
+        let good = health(&fixture.run);
+        let cases = [
+            ("routine", json!(null), true, true),
+            ("pending", json!({"state":"accounting_pending","message_id":37}), true, true),
+            ("fenced", json!({"state":"fenced","message_id":37}), true, true),
+            ("unknown state", json!({"state":"ready","message_id":37}), true, false),
+            ("zero ID", json!({"state":"fenced","message_id":0}), true, false),
+            ("negative ID", json!({"state":"fenced","message_id":-1}), true, false),
+            ("fractional ID", json!({"state":"fenced","message_id":1.5}), true, false),
+            ("no child", json!({"state":"accounting_pending","message_id":37}), false, false),
+            ("routine before child start", json!(null), false, true),
+        ];
+        for (name, delivery, started, accepted) in cases {
+            let mut reply = good.clone();
+            reply["message_delivery"] = delivery;
+            let run = if started {
+                &fixture.run
+            } else {
+                reply["child"] = Value::Null;
+                &stopped
+            };
+            let decoded = HealthSnapshot::decode(reply.clone(), run);
+            if accepted {
+                let encoded = serde_json::to_value(decoded.unwrap()).unwrap();
+                assert_eq!(
+                    encoded["message_delivery"].to_string(),
+                    reply["message_delivery"].to_string(),
+                    "{name}"
+                );
+                assert_eq!(
+                    encoded.as_object().unwrap().keys().rev().take(2).map(String::as_str)
+                        .collect::<Vec<_>>(),
+                    ["message_delivery", "observation"],
+                    "{name}"
+                );
+                assert_eq!(encoded["observation"]["degraded"], false, "{name}");
+            } else {
+                assert!(decoded.is_err(), "{name}");
             }
-        })
+        }
     }
 
     #[test]
