@@ -1,7 +1,7 @@
 # Group Doctor Output for Terminal Readers
 
 **Status**: In Progress
-**Progress**: 3/4 tasks complete
+**Progress**: 4/4 tasks complete
 **Last Updated**: 2026-12-20
 
 ## Overview
@@ -97,4 +97,4 @@ Gather the full report once using the existing read-only checks, discovery order
 
 ### Step 4: Document the output contract
 
-- [ ] Update the doctor entry in the CLI output table and the Environment Diagnosis section of `SPEC.md`, plus the doctor description in `assets/skills/cafleet/cli.md`. Describe terminal grouping, automatic color, and the stable outputs for scripts. Run `mise //docs:build`. <!-- completed: -->
+- [x] Update the doctor entry in the CLI output table and the Environment Diagnosis section of `SPEC.md`, plus the doctor description in `assets/skills/cafleet/cli.md`. Describe terminal grouping, automatic color, and the stable outputs for scripts. Run `mise //docs:build`. <!-- completed: 2026-12-20T20:52 -->
