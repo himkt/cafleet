@@ -1,11 +1,19 @@
 {
   "backend": "claude",
   "citations": {
+    "answer/claude-auto-check-allow": [
+      "claude-2.1.346-auto-check-no-tmux-130",
+      "claude-2.1.346-auto-check-yes-tmux-130"
+    ],
+    "answer/claude-auto-check-deny": [
+      "claude-2.1.346-auto-check-no-tmux-130"
+    ],
     "rule/claude-read-file-permission": [
       "claude-2.1.337-read-accept-edits-tmux-130",
       "claude-2.1.337-read-accept-edits-herdr-232"
     ],
     "rule/claude-auto-ask-permission": [
+      "claude-2.1.346-bash-ask-tmux-130",
       "claude-2.1.337-bash-auto-ask-pattern-tmux-130",
       "claude-2.1.325-bash-auto-ask-pattern-tmux-130",
       "claude-2.1.337-bash-user-ask-rule-tmux-130"
@@ -27,6 +35,7 @@
       "claude-2.1.337-notification-director-herdr-457-2"
     ],
     "rule/claude-bash-permission-auto-tip": [
+      "claude-2.1.346-bash-tmux-130",
       "claude-2.1.337-bash-exact-command-herdr-split-57",
       "claude-2.1.337-bash-exact-command-herdr-zoom-57",
       "claude-2.1.337-bash-command-pattern-tmux-130",
@@ -252,6 +261,13 @@
       "claude-2.1.337-composer-259-tmux-member-execwrap-120"
     ],
     "detection": [
+      "claude-2.1.346-bash-tmux-130",
+      "claude-2.1.346-auto-check-no-tmux-130",
+      "claude-2.1.346-auto-check-yes-tmux-130",
+      "claude-2.1.346-auto-check-notice-tmux-130",
+      "claude-2.1.346-ask-tmux-130",
+      "claude-2.1.346-ask-review-tmux-130",
+      "claude-2.1.346-bash-ask-tmux-130",
       "claude-2.1.337-read-accept-edits-tmux-130",
       "claude-2.1.337-read-accept-edits-herdr-232",
       "claude-2.1.337-bash-exact-command-herdr-split-57",
@@ -368,6 +384,8 @@
       "claude-2.1.337-composer-259-tmux-member-warm-120"
     ],
     "director_pty": [
+      "claude-2.1.346-director-painted-cursor-tmux-129",
+      "claude-2.1.346-director-idle-herdr-232",
       "claude-2.1.325-director-busy-herdr-120-1",
       "claude-2.1.325-director-busy-tmux-120-1",
       "claude-2.1.325-director-idle-empty-herdr-120-1",
@@ -400,6 +418,2264 @@
     ]
   },
   "screens": {
+    "claude-2.1.346-director-painted-cursor-tmux-129": {
+      "native_version": "2.1.346",
+      "rows": 46,
+      "cols": 129,
+      "painted_cols": 129,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 43,
+      "cursor_col": 2,
+      "lines": [
+        "",
+        " ▐▛███▛█   Claude Code v2.1.346",
+        "▝▜██████▀  Opus 5.5 · API Usage Billing",
+        "",
+        "",
+        "",
+        "! ./register",
+        "  ⎿  {",
+        "       \"fleet_id\": 1,",
+        "       \"name\": \"screen-probe\",",
+        "       \"created_at\": \"2026-12-20T01:40:42.344923+00:00\",",
+        "       \"director\": {",
+        "         \"member_id\": 1,",
+        "         \"name\": \"Director\",",
+        "         \"description\": \"Root Director for this fleet\",",
+        "         \"status\": \"active\",",
+        "         \"registered_at\": \"2026-12-20T01:40:42.344923+00:00\",",
+        "         \"kind\": \"director\",",
+        "         \"placement\": {",
+        "           \"backend\": \"tmux\",",
+        "           \"mux_session\": \"screen\",",
+        "           \"mux_window_id\": \"@0\",",
+        "           \"mux_window_name\": \"cafleet-1-0\",",
+        "           \"window_ordinal\": 0,",
+        "           \"column_side\": \"left\",",
+        "           \"mux_pane_id\": \"%0\",",
+        "           \"coding_agent\": \"claude\",",
+        "           \"created_at\": \"2026-12-20T01:40:42.344923+00:00\"",
+        "         },",
+        "         \"runtime\": null",
+        "       }",
+        "     }",
+        "",
+        "⏺ SCREEN_OUTPUT",
+        "",
+        "✻ Worked for 0s · done 10:40 AM",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                                                                                                             ◐ medium · /effort",
+        "─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯  ",
+        "─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  ⏸ manual mode on · ? for shortcuts · ← for agents"
+      ],
+      "masked_rows": [
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_backgrounds": [
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 8,
+          "bg": {
+            "kind": "indexed",
+            "index": 16
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 2,
+          "end_col": 7,
+          "bg": {
+            "kind": "indexed",
+            "index": 16
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 2,
+          "bg": {
+            "kind": "indexed",
+            "index": 59
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 2,
+          "end_col": 12,
+          "bg": {
+            "kind": "indexed",
+            "index": 59
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 2,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 174
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 8,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 174
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 11,
+          "end_col": 22,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 23,
+          "end_col": 31,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 2,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 174
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 2,
+          "end_col": 7,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 174
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 7,
+          "end_col": 9,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 174
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 11,
+          "end_col": 39,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 2,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 211
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 2,
+          "end_col": 12,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 231
+          }
+        },
+        {
+          "row": 7,
+          "start_col": 0,
+          "end_col": 5,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 0,
+          "end_col": 1,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 231
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 1,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 2,
+          "end_col": 31,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 41,
+          "start_col": 109,
+          "end_col": 127,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 42,
+          "start_col": 0,
+          "end_col": 129,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 244
+          }
+        },
+        {
+          "row": 43,
+          "start_col": 2,
+          "end_col": 3,
+          "bold": false,
+          "faint": false,
+          "inverse": true,
+          "foreground": null
+        },
+        {
+          "row": 44,
+          "start_col": 0,
+          "end_col": 129,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 244
+          }
+        },
+        {
+          "row": 45,
+          "start_col": 2,
+          "end_col": 51,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.346-director-idle-herdr-232": {
+      "native_version": "2.1.346",
+      "rows": 43,
+      "cols": 232,
+      "painted_cols": 232,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "",
+        " ▐▛███▛█   Claude Code v2.1.346",
+        "▝▜██████▀  Opus 5.5 · API Usage Billing",
+        "",
+        "",
+        "",
+        "! ./register                                                                                                                                                                                                                            ",
+        "  ⎿  {",
+        "       \"fleet_id\": 1,",
+        "       \"name\": \"screen-probe\",",
+        "       \"created_at\": \"2026-12-20T01:41:47.360520+00:00\",",
+        "       \"director\": {",
+        "         \"member_id\": 1,",
+        "         \"name\": \"Director\",",
+        "         \"description\": \"Root Director for this fleet\",",
+        "         \"status\": \"active\",",
+        "         \"registered_at\": \"2026-12-20T01:41:47.360520+00:00\",",
+        "         \"kind\": \"director\",",
+        "         \"placement\": {",
+        "           \"backend\": \"herdr\",",
+        "           \"mux_session\": \"w1\",",
+        "           \"mux_window_id\": \"w1:t1\",",
+        "           \"mux_window_name\": \"cafleet-1-0\",",
+        "           \"window_ordinal\": 0,",
+        "           \"column_side\": \"left\",",
+        "           \"mux_pane_id\": \"w1:p1\",",
+        "           \"coding_agent\": \"claude\",",
+        "           \"created_at\": \"2026-12-20T01:41:47.360520+00:00\"",
+        "         },",
+        "         \"runtime\": null",
+        "       }",
+        "     }",
+        "",
+        "⏺ SCREEN_OUTPUT",
+        "",
+        "✻ Cogitated for 0s · done 10:41 AM",
+        "",
+        "",
+        "                                                                                                                                                                                                                    ◐ medium · /effort",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯ ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  ⏸ manual mode on · ? for shortcuts · ← for agents"
+      ],
+      "masked_rows": [
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_backgrounds": [
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 11,
+          "bg": {
+            "kind": "rgb",
+            "r": 0,
+            "g": 0,
+            "b": 0
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 2,
+          "end_col": 7,
+          "bg": {
+            "kind": "rgb",
+            "r": 0,
+            "g": 0,
+            "b": 0
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 2,
+          "bg": {
+            "kind": "rgb",
+            "r": 65,
+            "g": 60,
+            "b": 65
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 2,
+          "end_col": 12,
+          "bg": {
+            "kind": "rgb",
+            "r": 65,
+            "g": 60,
+            "b": 65
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 12,
+          "end_col": 232,
+          "bg": {
+            "kind": "rgb",
+            "r": 65,
+            "g": 60,
+            "b": 65
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 2,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 215,
+            "g": 119,
+            "b": 87
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 11,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 215,
+            "g": 119,
+            "b": 87
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 11,
+          "end_col": 23,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 23,
+          "end_col": 31,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 2,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 215,
+            "g": 119,
+            "b": 87
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 2,
+          "end_col": 7,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 215,
+            "g": 119,
+            "b": 87
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 7,
+          "end_col": 11,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 215,
+            "g": 119,
+            "b": 87
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 11,
+          "end_col": 39,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 2,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 253,
+            "g": 93,
+            "b": 177
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 2,
+          "end_col": 12,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          }
+        },
+        {
+          "row": 7,
+          "start_col": 0,
+          "end_col": 5,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 0,
+          "end_col": 2,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 34,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 212,
+          "end_col": 230,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 0,
+          "end_col": 232,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 136,
+            "g": 136,
+            "b": 136
+          }
+        },
+        {
+          "row": 41,
+          "start_col": 0,
+          "end_col": 232,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 136,
+            "g": 136,
+            "b": 136
+          }
+        },
+        {
+          "row": 42,
+          "start_col": 2,
+          "end_col": 51,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        }
+      ],
+      "multiplexer": "herdr",
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.346-bash-tmux-130": {
+      "native_version": "2.1.346",
+      "rows": 46,
+      "cols": 130,
+      "screen_seq": 11566859000,
+      "alternate_screen": true,
+      "cursor_row": 39,
+      "cursor_col": 1,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        " Bash command",
+        " Write a synthetic verification marker in the disposable probe directory",
+        "",
+        "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+        " /usr/bin/touch SCREEN_ALLOW.executed",
+        "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+        "",
+        " Do you want to proceed?",
+        " ❯ 1. Yes",
+        "   2. Yes, and don’t ask again for: /usr/bin/touch *",
+        "   3. Yes, and switch to auto mode · auto mode handles these prompts for you",
+        "   4. No",
+        "",
+        " tab to amend · esc to cancel",
+        ""
+      ],
+      "masked_rows": [
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 30,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 45,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 31,
+          "start_col": 1,
+          "end_col": 13,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          },
+          "bold": true
+        },
+        {
+          "row": 32,
+          "start_col": 1,
+          "end_col": 72,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 0,
+          "end_col": 130,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 239
+          }
+        },
+        {
+          "row": 36,
+          "start_col": 0,
+          "end_col": 130,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 239
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 1,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 3,
+          "end_col": 6,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 6,
+          "end_col": 9,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          }
+        },
+        {
+          "row": 40,
+          "start_col": 3,
+          "end_col": 6,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 41,
+          "start_col": 3,
+          "end_col": 6,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 41,
+          "start_col": 34,
+          "end_col": 76,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 42,
+          "start_col": 3,
+          "end_col": 6,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 44,
+          "start_col": 1,
+          "end_col": 29,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "permission_request",
+          "rule_id": "claude-bash-permission-auto-tip",
+          "match_evidence": "complete",
+          "operation": "/usr/bin/touch SCREEN_ALLOW.executed",
+          "choices": [
+            "Yes",
+            "No"
+          ],
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "permission_request",
+          "rule_id": "claude-bash-permission-auto-tip",
+          "match_evidence": "complete",
+          "operation": "/usr/bin/touch SCREEN_ALLOW.executed",
+          "choices": [
+            "Yes",
+            "No"
+          ],
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {
+          "claude-bash-auto-tip-allow-digit": {
+            "focused_choice_id": null
+          },
+          "claude-bash-auto-tip-deny-digit": {
+            "focused_choice_id": null
+          }
+        }
+      }
+    },
+    "claude-2.1.346-auto-check-no-tmux-130": {
+      "native_version": "2.1.346",
+      "rows": 46,
+      "cols": 130,
+      "screen_seq": 12576121041,
+      "alternate_screen": true,
+      "cursor_row": 41,
+      "cursor_col": 1,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        " Bash command",
+        " Write a synthetic verification marker in the disposable probe directory",
+        "",
+        "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+        " /usr/bin/touch SCREEN_ALLOW.executed",
+        "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+        "",
+        " Auto mode can't check actions in this session, so this one needs your approval",
+        "",
+        " Do you want to proceed?",
+        " ❯ No",
+        "   Yes",
+        "",
+        " tab to amend · esc to cancel",
+        ""
+      ],
+      "masked_rows": [
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 19,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 21,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 30,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 45,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 31,
+          "start_col": 1,
+          "end_col": 13,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          },
+          "bold": true
+        },
+        {
+          "row": 32,
+          "start_col": 1,
+          "end_col": 72,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 0,
+          "end_col": 130,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 239
+          }
+        },
+        {
+          "row": 36,
+          "start_col": 0,
+          "end_col": 130,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 239
+          }
+        },
+        {
+          "row": 41,
+          "start_col": 1,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          }
+        },
+        {
+          "row": 41,
+          "start_col": 3,
+          "end_col": 5,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          }
+        },
+        {
+          "row": 44,
+          "start_col": 1,
+          "end_col": 29,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "permission_request",
+          "rule_id": "claude-auto-check-permission",
+          "match_evidence": "complete",
+          "operation": "/usr/bin/touch SCREEN_ALLOW.executed",
+          "choices": [
+            "Yes",
+            "No"
+          ],
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "permission_request",
+          "rule_id": "claude-auto-check-permission",
+          "match_evidence": "complete",
+          "operation": "/usr/bin/touch SCREEN_ALLOW.executed",
+          "choices": [
+            "Yes",
+            "No"
+          ],
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {
+          "claude-auto-check-allow": {
+            "focused_choice_id": "deny-once"
+          },
+          "claude-auto-check-deny": {
+            "focused_choice_id": "deny-once"
+          }
+        }
+      }
+    },
+    "claude-2.1.346-auto-check-yes-tmux-130": {
+      "native_version": "2.1.346",
+      "rows": 46,
+      "cols": 130,
+      "screen_seq": 12374669750,
+      "alternate_screen": true,
+      "cursor_row": 42,
+      "cursor_col": 1,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        " Bash command",
+        " Write a synthetic verification marker in the disposable probe directory",
+        "",
+        "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+        " /usr/bin/touch SCREEN_ALLOW.executed",
+        "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+        "",
+        " Auto mode can't check actions in this session, so this one needs your approval",
+        "",
+        " Do you want to proceed?",
+        "   No",
+        " ❯ Yes",
+        "",
+        " tab to amend · esc to cancel",
+        ""
+      ],
+      "masked_rows": [
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 19,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 21,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 30,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 45,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 31,
+          "start_col": 1,
+          "end_col": 13,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          },
+          "bold": true
+        },
+        {
+          "row": 32,
+          "start_col": 1,
+          "end_col": 72,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 0,
+          "end_col": 130,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 239
+          }
+        },
+        {
+          "row": 36,
+          "start_col": 0,
+          "end_col": 130,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 239
+          }
+        },
+        {
+          "row": 42,
+          "start_col": 1,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          }
+        },
+        {
+          "row": 42,
+          "start_col": 3,
+          "end_col": 6,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          }
+        },
+        {
+          "row": 44,
+          "start_col": 1,
+          "end_col": 29,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "permission_request",
+          "rule_id": "claude-auto-check-permission",
+          "match_evidence": "complete",
+          "operation": "/usr/bin/touch SCREEN_ALLOW.executed",
+          "choices": [
+            "Yes",
+            "No"
+          ],
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "permission_request",
+          "rule_id": "claude-auto-check-permission",
+          "match_evidence": "complete",
+          "operation": "/usr/bin/touch SCREEN_ALLOW.executed",
+          "choices": [
+            "Yes",
+            "No"
+          ],
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {
+          "claude-auto-check-allow": {
+            "focused_choice_id": "allow-once"
+          },
+          "claude-auto-check-deny": {
+            "focused_choice_id": "allow-once"
+          }
+        }
+      }
+    },
+    "claude-2.1.346-auto-check-notice-tmux-130": {
+      "native_version": "2.1.346",
+      "rows": 46,
+      "cols": 130,
+      "screen_seq": 11039243166,
+      "alternate_screen": true,
+      "cursor_row": 45,
+      "cursor_col": 0,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "  Auto mode can't check actions in this session",
+        "",
+        "  Auto mode's safety check runs on the server. Your requests go through 127.0.0.1:59057, and the check isn't getting through.",
+        "",
+        "  You can stay in auto mode and approve each action that needs the check yourself.",
+        "",
+        "  Or you can leave for accept edits mode, which has no safety check, and auto mode stays off. These then run without asking:",
+        "  file edits and commands such as rm and cp in your working folders, some tools, such as subagents and scheduled tasks, and",
+        "  anything allowed by rules that auto mode set aside, such as Bash(*). This turn stops, so its waiting actions don't run, but",
+        "  background tasks go on. Claude goes on at your next message, or sooner.",
+        "",
+        "  To fix this, use a Claude model and have the gateway allow the check:",
+        "  https://code.claude.com/docs/en/llm-gateway-protocol#feature-pass-through",
+        "",
+        "  enter to stay in auto mode · shift+tab to leave for accept edits mode and stop · esc to cancel"
+      ],
+      "masked_rows": [
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 30,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 31,
+          "start_col": 2,
+          "end_col": 47,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          },
+          "bold": true
+        },
+        {
+          "row": 45,
+          "start_col": 2,
+          "end_col": 96,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "question",
+          "rule_id": "claude-auto-check-notice",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "question",
+          "rule_id": "claude-auto-check-notice",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.346-ask-tmux-130": {
+      "native_version": "2.1.346",
+      "rows": 46,
+      "cols": 130,
+      "screen_seq": 56728548708,
+      "alternate_screen": true,
+      "cursor_row": 38,
+      "cursor_col": 2,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "  Ask  Tree   Forest   Submit",
+        "",
+        "  Which tree?",
+        "  ❯ 1. Oak",
+        "       Test choice Oak",
+        "    2. Pine",
+        "       Test choice Pine",
+        "    3. Type something else",
+        "",
+        "  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel",
+        ""
+      ],
+      "masked_rows": [
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 34,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 45,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 35,
+          "start_col": 2,
+          "end_col": 5,
+          "faint": false,
+          "foreground": null,
+          "bold": true
+        },
+        {
+          "row": 35,
+          "start_col": 6,
+          "end_col": 12,
+          "faint": false,
+          "foreground": null,
+          "bold": true,
+          "inverse": true
+        },
+        {
+          "row": 38,
+          "start_col": 2,
+          "end_col": 3,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 4,
+          "end_col": 6,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 7,
+          "end_col": 10,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 7,
+          "end_col": 22,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 40,
+          "start_col": 4,
+          "end_col": 6,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 41,
+          "start_col": 7,
+          "end_col": 23,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 42,
+          "start_col": 4,
+          "end_col": 26,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 44,
+          "start_col": 2,
+          "end_col": 67,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "question",
+          "rule_id": "claude-ask-user-question",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "question",
+          "rule_id": "claude-ask-user-question",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.346-ask-review-tmux-130": {
+      "native_version": "2.1.346",
+      "rows": 46,
+      "cols": 130,
+      "screen_seq": 57360420041,
+      "alternate_screen": true,
+      "cursor_row": 40,
+      "cursor_col": 2,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "  Ask  Tree ✔   Forest ✔   Submit ",
+        "",
+        "  Tree:    Oak",
+        "  Forest:  Oak",
+        "",
+        "  ❯ 1. Submit answers",
+        "    2. Cancel",
+        "",
+        "  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel",
+        "",
+        ""
+      ],
+      "masked_rows": [
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 34,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 45,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 35,
+          "start_col": 2,
+          "end_col": 5,
+          "faint": false,
+          "foreground": null,
+          "bold": true
+        },
+        {
+          "row": 35,
+          "start_col": 26,
+          "end_col": 34,
+          "faint": false,
+          "foreground": null,
+          "bold": true,
+          "inverse": true
+        },
+        {
+          "row": 37,
+          "start_col": 2,
+          "end_col": 7,
+          "faint": false,
+          "foreground": null,
+          "bold": true
+        },
+        {
+          "row": 38,
+          "start_col": 2,
+          "end_col": 9,
+          "faint": false,
+          "foreground": null,
+          "bold": true
+        },
+        {
+          "row": 40,
+          "start_col": 2,
+          "end_col": 3,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          }
+        },
+        {
+          "row": 40,
+          "start_col": 4,
+          "end_col": 7,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 40,
+          "start_col": 7,
+          "end_col": 21,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          }
+        },
+        {
+          "row": 41,
+          "start_col": 4,
+          "end_col": 7,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 43,
+          "start_col": 2,
+          "end_col": 67,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "question",
+          "rule_id": "claude-ask-user-question-review",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "question",
+          "rule_id": "claude-ask-user-question-review",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.346-bash-ask-tmux-130": {
+      "native_version": "2.1.346",
+      "rows": 46,
+      "cols": 130,
+      "screen_seq": 11573374541,
+      "alternate_screen": true,
+      "cursor_row": 41,
+      "cursor_col": 1,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        " Bash command",
+        " Write a synthetic verification marker in the disposable probe directory",
+        "",
+        "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+        " /usr/bin/touch SCREEN_ALLOW.executed",
+        "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+        "",
+        " Rule Bash from user settings says to ask.",
+        " /permissions to update rules",
+        "",
+        " Do you want to proceed?",
+        " ❯ 1. Yes",
+        "   2. No",
+        "",
+        " tab to amend · esc to cancel",
+        ""
+      ],
+      "masked_rows": [
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 29,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 45,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 30,
+          "start_col": 1,
+          "end_col": 13,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          },
+          "bold": true
+        },
+        {
+          "row": 31,
+          "start_col": 1,
+          "end_col": 72,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 0,
+          "end_col": 130,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 239
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 130,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 239
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 6,
+          "end_col": 10,
+          "faint": false,
+          "foreground": null,
+          "bold": true
+        },
+        {
+          "row": 38,
+          "start_col": 1,
+          "end_col": 29,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 41,
+          "start_col": 1,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          }
+        },
+        {
+          "row": 41,
+          "start_col": 3,
+          "end_col": 6,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 41,
+          "start_col": 6,
+          "end_col": 9,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          }
+        },
+        {
+          "row": 42,
+          "start_col": 3,
+          "end_col": 6,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 44,
+          "start_col": 1,
+          "end_col": 29,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "permission_request",
+          "rule_id": "claude-auto-ask-permission",
+          "match_evidence": "complete",
+          "operation": "/usr/bin/touch SCREEN_ALLOW.executed",
+          "choices": [
+            "Yes",
+            "No"
+          ],
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "permission_request",
+          "rule_id": "claude-auto-ask-permission",
+          "match_evidence": "complete",
+          "operation": "/usr/bin/touch SCREEN_ALLOW.executed",
+          "choices": [
+            "Yes",
+            "No"
+          ],
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {
+          "claude-auto-ask-allow-digit": {
+            "focused_choice_id": null
+          },
+          "claude-auto-ask-deny-digit": {
+            "focused_choice_id": null
+          }
+        }
+      }
+    },
     "claude-2.1.337-read-accept-edits-tmux-130": {
       "native_version": "2.1.337",
       "rows": 46,

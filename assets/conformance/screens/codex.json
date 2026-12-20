@@ -2,6 +2,8 @@
   "backend": "codex",
   "citations": {
     "rule/codex-exec-approval": [
+      "codex-0.177.3-exec-approval-tmux-130",
+      "codex-0.177.3-exec-approval-herdr-232",
       "codex-0.177.3-exec-approval-wrapped-resized-tmux-90"
     ],
     "notification/member": [
@@ -45,12 +47,16 @@
       "codex-0.172.0-director-paste-4000-herdr-120-1"
     ],
     "answer/codex-exec-allow-y": [
+      "codex-0.177.3-exec-approval-tmux-130",
+      "codex-0.177.3-exec-approval-herdr-232",
       "codex-0.177.3-exec-approval-wrapped-resized-tmux-90",
       "codex-0.163.0-allow-pre-stage-1",
       "codex-0.166.0-allow-pre-stage-tmux-120-1",
       "codex-0.167.0-allow-pre-stage-tmux-120-1"
     ],
     "answer/codex-exec-deny-digit": [
+      "codex-0.177.3-exec-approval-tmux-130",
+      "codex-0.177.3-exec-approval-herdr-232",
       "codex-0.177.3-exec-approval-wrapped-resized-tmux-90",
       "codex-0.163.0-deny-pre-stage-1",
       "codex-0.166.0-deny-pre-stage-tmux-120-1",
@@ -190,6 +196,8 @@
       "codex-0.177.3-composer-259-herdr-member-execwrap-119"
     ],
     "detection": [
+      "codex-0.177.3-exec-approval-tmux-130",
+      "codex-0.177.3-exec-approval-herdr-232",
       "codex-0.177.3-exec-approval-wrapped-resized-tmux-90",
       "codex-0.163.0-on-request-permission-1",
       "codex-0.166.0-deny-pre-stage-tmux-120-1",
@@ -289,6 +297,790 @@
     ]
   },
   "screens": {
+    "codex-0.177.3-exec-approval-tmux-130": {
+      "native_version": "0.177.3",
+      "rows": 46,
+      "cols": 130,
+      "painted_cols": 130,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 45,
+      "cursor_col": 130,
+      "lines": [
+        "",
+        "  >_ OpenAI Codex (v0.177.3)",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "• SCREEN_OUTPUT",
+        "",
+        "  Worked for <1s • 10:41",
+        "",
+        "",
+        "› SCREEN_ALLOW",
+        "",
+        "",
+        "    ▸ Running /usr/bin/touch SCREEN_ALLOW.executed",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "  Would you like to run the following command?",
+        "",
+        "  Environment: local",
+        "",
+        "  Reason: Run the isolated permission verification marker",
+        "",
+        "  $ /usr/bin/touch SCREEN_ALLOW.executed",
+        "",
+        "",
+        "› 1. Yes, proceed (y)",
+        "  2. Yes, and don't ask again for commands that start with `/usr/bin/touch SCREEN_ALLOW.executed` (p)",
+        "  3. No, and tell Codex what to do differently (esc)",
+        "",
+        "  Press enter to confirm or esc to cancel"
+      ],
+      "masked_rows": [
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_backgrounds": [
+        {
+          "row": 13,
+          "start_col": 0,
+          "end_col": 2,
+          "bg": {
+            "kind": "rgb",
+            "r": 68,
+            "g": 68,
+            "b": 68
+          }
+        },
+        {
+          "row": 13,
+          "start_col": 2,
+          "end_col": 14,
+          "bg": {
+            "kind": "rgb",
+            "r": 68,
+            "g": 68,
+            "b": 68
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 5,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 99,
+            "g": 168,
+            "b": 248
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 5,
+          "end_col": 17,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 17,
+          "end_col": 28,
+          "bold": false,
+          "faint": true,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 8,
+          "start_col": 0,
+          "end_col": 2,
+          "bold": false,
+          "faint": true,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 10,
+          "start_col": 0,
+          "end_col": 24,
+          "bold": false,
+          "faint": true,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 13,
+          "start_col": 0,
+          "end_col": 2,
+          "bold": true,
+          "faint": true,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 238,
+            "g": 238,
+            "b": 238
+          }
+        },
+        {
+          "row": 13,
+          "start_col": 2,
+          "end_col": 14,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 238,
+            "g": 238,
+            "b": 238
+          }
+        },
+        {
+          "row": 16,
+          "start_col": 0,
+          "end_col": 50,
+          "bold": false,
+          "faint": true,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 32,
+          "start_col": 2,
+          "end_col": 46,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 34,
+          "start_col": 15,
+          "end_col": 20,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 38,
+          "start_col": 4,
+          "end_col": 18,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 137,
+            "g": 180,
+            "b": 250
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 18,
+          "end_col": 40,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 205,
+            "g": 214,
+            "b": 244
+          }
+        },
+        {
+          "row": 41,
+          "start_col": 0,
+          "end_col": 21,
+          "bold": true,
+          "faint": false,
+          "inverse": true,
+          "foreground": null
+        },
+        {
+          "row": 42,
+          "start_col": 99,
+          "end_col": 100,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 43,
+          "start_col": 48,
+          "end_col": 51,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 45,
+          "start_col": 2,
+          "end_col": 8,
+          "bold": false,
+          "faint": true,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 45,
+          "start_col": 8,
+          "end_col": 13,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 45,
+          "start_col": 13,
+          "end_col": 28,
+          "bold": false,
+          "faint": true,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 45,
+          "start_col": 28,
+          "end_col": 31,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 45,
+          "start_col": 31,
+          "end_col": 41,
+          "bold": false,
+          "faint": true,
+          "inverse": false,
+          "foreground": null
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "permission_request",
+          "rule_id": "codex-exec-approval",
+          "match_evidence": "complete",
+          "operation": "/usr/bin/touch SCREEN_ALLOW.executed",
+          "choices": [
+            "Yes, proceed",
+            "No, and tell Codex what to do differently"
+          ],
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "permission_request",
+          "rule_id": "codex-exec-approval",
+          "match_evidence": "complete",
+          "operation": "/usr/bin/touch SCREEN_ALLOW.executed",
+          "choices": [
+            "Yes, proceed",
+            "No, and tell Codex what to do differently"
+          ],
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {
+          "codex-exec-allow-y": {
+            "focused_choice_id": null
+          },
+          "codex-exec-deny-digit": {
+            "focused_choice_id": null
+          }
+        }
+      }
+    },
+    "codex-0.177.3-exec-approval-herdr-232": {
+      "native_version": "0.177.3",
+      "rows": 43,
+      "cols": 232,
+      "painted_cols": 232,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        " ",
+        "  >_ OpenAI Codex (v0.177.3)",
+        "",
+        " ",
+        "                                                                                                                                                                                                                                        ",
+        "",
+        "                                                                                                                                                                                                                                        ",
+        " ",
+        "• SCREEN_OUTPUT",
+        " ",
+        "  Worked for <1s • 10:42                                                                                                                                                                                                                ",
+        " ",
+        "                                                                                                                                                                                                                                        ",
+        "› SCREEN_ALLOW                                                                                                                                                                                                                          ",
+        "                                                                                                                                                                                                                                        ",
+        " ",
+        "    ▸ Running /usr/bin/touch SCREEN_ALLOW.executed                                                                                                                                                                                      ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        "  Would you like to run the following command?",
+        " ",
+        "  Environment: local",
+        " ",
+        "  Reason: Run the isolated permission verification marker",
+        " ",
+        "  $ /usr/bin/touch SCREEN_ALLOW.executed",
+        " ",
+        " ",
+        "› 1. Yes, proceed (y)                                                                                                                                                                                                                   ",
+        "  2. Yes, and don't ask again for commands that start with `/usr/bin/touch SCREEN_ALLOW.executed` (p)",
+        "  3. No, and tell Codex what to do differently (esc)",
+        " ",
+        "  Press enter to confirm or esc to cancel                                                                                                                                                                                               "
+      ],
+      "masked_rows": [
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_backgrounds": [
+        {
+          "row": 4,
+          "start_col": 0,
+          "end_col": 232,
+          "bg": {
+            "kind": "rgb",
+            "r": 68,
+            "g": 68,
+            "b": 68
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 232,
+          "bg": {
+            "kind": "rgb",
+            "r": 68,
+            "g": 68,
+            "b": 68
+          }
+        },
+        {
+          "row": 12,
+          "start_col": 0,
+          "end_col": 232,
+          "bg": {
+            "kind": "rgb",
+            "r": 68,
+            "g": 68,
+            "b": 68
+          }
+        },
+        {
+          "row": 13,
+          "start_col": 0,
+          "end_col": 2,
+          "bg": {
+            "kind": "rgb",
+            "r": 68,
+            "g": 68,
+            "b": 68
+          }
+        },
+        {
+          "row": 13,
+          "start_col": 2,
+          "end_col": 232,
+          "bg": {
+            "kind": "rgb",
+            "r": 68,
+            "g": 68,
+            "b": 68
+          }
+        },
+        {
+          "row": 14,
+          "start_col": 0,
+          "end_col": 232,
+          "bg": {
+            "kind": "rgb",
+            "r": 68,
+            "g": 68,
+            "b": 68
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 5,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 99,
+            "g": 168,
+            "b": 248
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 5,
+          "end_col": 17,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 17,
+          "end_col": 28,
+          "bold": false,
+          "faint": true,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 4,
+          "start_col": 0,
+          "end_col": 232,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 238,
+            "g": 238,
+            "b": 238
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 232,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 238,
+            "g": 238,
+            "b": 238
+          }
+        },
+        {
+          "row": 8,
+          "start_col": 0,
+          "end_col": 2,
+          "bold": false,
+          "faint": true,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 10,
+          "start_col": 0,
+          "end_col": 232,
+          "bold": false,
+          "faint": true,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 12,
+          "start_col": 0,
+          "end_col": 232,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 238,
+            "g": 238,
+            "b": 238
+          }
+        },
+        {
+          "row": 13,
+          "start_col": 0,
+          "end_col": 2,
+          "bold": true,
+          "faint": true,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 238,
+            "g": 238,
+            "b": 238
+          }
+        },
+        {
+          "row": 13,
+          "start_col": 2,
+          "end_col": 232,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 238,
+            "g": 238,
+            "b": 238
+          }
+        },
+        {
+          "row": 14,
+          "start_col": 0,
+          "end_col": 232,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 238,
+            "g": 238,
+            "b": 238
+          }
+        },
+        {
+          "row": 16,
+          "start_col": 0,
+          "end_col": 232,
+          "bold": false,
+          "faint": true,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 29,
+          "start_col": 2,
+          "end_col": 46,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 31,
+          "start_col": 15,
+          "end_col": 20,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 35,
+          "start_col": 4,
+          "end_col": 18,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 137,
+            "g": 180,
+            "b": 250
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 18,
+          "end_col": 40,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 205,
+            "g": 214,
+            "b": 244
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 0,
+          "end_col": 232,
+          "bold": true,
+          "faint": false,
+          "inverse": true,
+          "foreground": null
+        },
+        {
+          "row": 39,
+          "start_col": 99,
+          "end_col": 100,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 40,
+          "start_col": 48,
+          "end_col": 51,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 42,
+          "start_col": 2,
+          "end_col": 8,
+          "bold": false,
+          "faint": true,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 42,
+          "start_col": 8,
+          "end_col": 13,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 42,
+          "start_col": 13,
+          "end_col": 28,
+          "bold": false,
+          "faint": true,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 42,
+          "start_col": 28,
+          "end_col": 31,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 42,
+          "start_col": 31,
+          "end_col": 232,
+          "bold": false,
+          "faint": true,
+          "inverse": false,
+          "foreground": null
+        }
+      ],
+      "multiplexer": "herdr",
+      "expected_observation": {
+        "observe": {
+          "kind": "permission_request",
+          "rule_id": "codex-exec-approval",
+          "match_evidence": "complete",
+          "operation": "/usr/bin/touch SCREEN_ALLOW.executed",
+          "choices": [
+            "Yes, proceed",
+            "No, and tell Codex what to do differently"
+          ],
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "permission_request",
+          "rule_id": "codex-exec-approval",
+          "match_evidence": "complete",
+          "operation": "/usr/bin/touch SCREEN_ALLOW.executed",
+          "choices": [
+            "Yes, proceed",
+            "No, and tell Codex what to do differently"
+          ],
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "1. Yes, proceed (y)",
+                {
+                  "break": true
+                },
+                "2. Yes, and don't ask again for commands that start with `/usr/bin/touch SCREEN_ALLOW.executed` (p)",
+                {
+                  "break": true
+                },
+                "3. No, and tell Codex what to do differently (esc)"
+              ]
+            }
+          ]
+        },
+        "answers": {
+          "codex-exec-allow-y": {
+            "focused_choice_id": null
+          },
+          "codex-exec-deny-digit": {
+            "focused_choice_id": null
+          }
+        }
+      }
+    },
     "codex-0.177.3-exec-approval-wrapped-resized-tmux-90": {
       "native_version": "0.177.3",
       "rows": 46,

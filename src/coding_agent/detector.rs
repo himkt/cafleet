@@ -2849,6 +2849,14 @@ mod tests {
 
         fn expected_answer(answer: &str) -> (&'static str, &'static [ExpectedStage], bool) {
             let (choice, stages): (&str, &[ExpectedStage]) = match answer {
+                "claude-auto-check-allow" => (
+                    "allow-once",
+                    &[
+                        (b"\x0e", Some("deny-once"), None),
+                        (b"\x0d", Some("allow-once"), None),
+                    ],
+                ),
+                "claude-auto-check-deny" => ("deny-once", &[(b"\x0d", Some("deny-once"), None)]),
                 "claude-bash-allow-digit"
                 | "claude-auto-ask-allow-digit"
                 | "claude-bash-auto-tip-allow-digit"
@@ -3863,6 +3871,38 @@ mod tests {
         }
 
         #[test]
+        fn codex_wrapped_title_requires_matching_shell_prompt_and_label() {
+            let detector = Detector::new(CodingAgent::Codex, Some("0.177.3"));
+            let mut rows = vec![String::new(); 40];
+            rows[34] = "─".repeat(120);
+            rows[36] = "─".repeat(120);
+            rows[37] = concat!(
+                "  \x1b[38;2;246;226;183mGPT-6-Luna default fast\x1b[39m · ",
+                "\x1b[38;2;171;223;167m/private/tmp/probe/work\x1b[39m · ",
+                "\x1b[38;5;111mSynthetic startup prompt\x1b[39m"
+            )
+            .into();
+            for (prompt, title, label, expected) in [
+                ("!", 111, 75, true),
+                ("!", 110, 75, false),
+                ("!", 111, 76, false),
+                ("›", 111, 75, false),
+            ] {
+                rows[35] = format!("\x1b[1;38;5;75m{prompt}\x1b[0m /usr/bin/touch SCREEN_EXEC");
+                rows[38] = format!("  \x1b[38;5;{title}mLocal…\x1b[39m");
+                rows[39] = format!("{:109}\x1b[38;5;{label}mShell mode\x1b[39m", "");
+                let screen = replay(&rows, 40, 0, Some((35, 28)), Some(true));
+                let inspection = detector.inspect_member_admission(&screen).unwrap();
+                assert_eq!(
+                    inspection.editor.is_some(),
+                    expected,
+                    "{prompt} {title} {label}"
+                );
+                assert!(inspection.notification().is_none());
+            }
+        }
+
+        #[test]
         fn codex_wrapped_startup_title_keeps_verified_chat_available() {
             use super::super::{ComposerContext, ComposerPhase, ComposerSource};
             use crate::coding_agent::terminal::ComposerOperation;
@@ -4791,8 +4831,19 @@ mod tests {
                     false,
                 ),
                 (
+                    "compact cost after a herdr resize",
+                    61,
+                    gutter,
+                    secondary,
+                    white,
+                    "2 (0%)",
+                    "$0.00",
+                    secondary,
+                    true,
+                ),
+                (
                     "compact cost at an unmeasured width",
-                    59,
+                    62,
                     gutter,
                     secondary,
                     white,
@@ -5547,6 +5598,106 @@ mod tests {
         .unwrap();
         terminal.feed(bytes.as_bytes()).unwrap();
         terminal.snapshot()
+    }
+
+    #[test]
+    fn claude_wrapped_auto_tip_requires_the_complete_continuation() {
+        let detector = Detector::new(CodingAgent::Claude, Some("2.1.346"));
+        for (continuation, valid) in [
+            ("      prompts for you", true),
+            ("      prompts for", false),
+            ("      these prompts for you", false),
+        ] {
+            let screen = replay_fixture_value(
+                bundled_fixture_value("claude-2.1.346-bash-tmux-130"),
+                |rows| {
+                    rows[41] =
+                        "   3. Yes, and switch to auto mode · auto mode handles these".into();
+                    rows[42] = continuation.into();
+                    rows[43] = "   4. No".into();
+                },
+                true,
+                None,
+            );
+            let observed = detector.observe(&screen).unwrap();
+            assert_eq!(
+                observed.rule_id == "claude-bash-permission-auto-tip",
+                valid,
+                "{continuation}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_directory_approval_matches_complete_footers_only() {
+        let detector = Detector::new(CodingAgent::Claude, Some("2.1.346"));
+        let cases = [
+            (
+                " tab to amend · ctrl+x r to report unwanted prompt · esc to cancel",
+                true,
+            ),
+            (" tab to amend · esc to cancel", true),
+            (" Esc to cancel · Tab to amend", true),
+            (" tab to amend · ctrl+x r to report unwanted prompt", false),
+            (" tab to amend · esc to cancel · extra", false),
+        ];
+        for (footer, valid) in cases {
+            let screen = replay_fixture_value(
+                bundled_fixture_value("claude-2.1.346-bash-tmux-130"),
+                |rows| {
+                    rows[35] = " touch /tmp/cafleet-permission-test".into();
+                    rows[40] =
+                        "   2. Yes, and always allow access to /tmp from this project".into();
+                    rows[44] = footer.into();
+                },
+                true,
+                None,
+            );
+            let observed = detector.observe(&screen).unwrap();
+            assert_eq!(
+                observed.rule_id == "claude-bash-permission-auto-tip",
+                valid,
+                "{footer}"
+            );
+            if valid {
+                assert_eq!(
+                    observed.raw_evidence["operation"], "touch /tmp/cafleet-permission-test",
+                    "{footer}"
+                );
+                assert_eq!(
+                    observed.raw_evidence["choices"],
+                    json!(["Yes", "No"]),
+                    "{footer}"
+                );
+            } else {
+                assert_eq!(observed.kind, ObservationKind::Unknown, "{footer}");
+            }
+        }
+    }
+
+    #[test]
+    fn claude_auto_check_requires_the_exact_explanation_and_unambiguous_choices() {
+        let detector = Detector::new(CodingAgent::Claude, None);
+        let cases = [
+            (38, " This command requires approval"),
+            (41, "   No"),
+            (42, " ❯ Yes"),
+            (42, "   Yes, always"),
+            (43, "   Always allow"),
+        ];
+        for (row, replacement) in cases {
+            let screen = replay_fixture_value(
+                bundled_fixture_value("claude-2.1.346-auto-check-no-tmux-130"),
+                |rows| rows[row] = replacement.into(),
+                true,
+                None,
+            );
+            assert_eq!(
+                detector.observe(&screen).unwrap().kind,
+                ObservationKind::Unknown,
+                "{replacement}"
+            );
+        }
     }
 
     #[test]

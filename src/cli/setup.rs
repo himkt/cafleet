@@ -29,6 +29,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
+use std::time::Instant;
 
 #[derive(Args)]
 pub(crate) struct SetupArgs {
@@ -802,7 +803,7 @@ struct BackendPaths {
 struct Backend {
     agent: CodingAgent,
     paths: Result<BackendPaths, CafleetError>,
-    executable: bool,
+    executable: Option<PathBuf>,
 }
 
 fn resolve_backends(probe: &dyn SpawnProbe) -> Vec<Backend> {
@@ -818,7 +819,7 @@ fn resolve_backends(probe: &dyn SpawnProbe) -> Vec<Backend> {
             Backend {
                 agent,
                 paths,
-                executable: probe.resolve_binary(agent.name()).is_some(),
+                executable: probe.resolve_binary(agent.name()),
             }
         })
         .collect()
@@ -836,56 +837,97 @@ fn installation_check(
 }
 
 fn agent_checks(backends: &[Backend]) -> Vec<Check> {
+    std::thread::scope(|scope| {
+        let probes: Vec<_> = backends
+            .iter()
+            .map(|backend| scope.spawn(move || backend_checks(backend)))
+            .collect();
+        probes
+            .into_iter()
+            .flat_map(|probe| probe.join().expect("backend checks complete"))
+            .collect()
+    })
+}
+
+fn version_check(agent: CodingAgent, executable: Option<&Path>) -> Check {
+    let name = format!("{}.version", agent.name());
+    let Some(path) = executable else {
+        return Check::new(name, CheckStatus::Info, "unavailable: executable is absent");
+    };
+    let versions = agent.director_versions();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let detail = match agent.probe_native_version(path, deadline) {
+        Ok(version) if agent.director_pty(&version).is_some() => {
+            return Check::new(
+                name,
+                CheckStatus::Ok,
+                format!("{version} supports Director PTY delivery"),
+            );
+        }
+        Ok(version) => format!(
+            "{version} is unsupported for Director PTY delivery (supported: {})",
+            versions.join(", ")
+        ),
+        Err(error) => format!(
+            "{error} (supported Director versions: {})",
+            versions.join(", ")
+        ),
+    };
+    Check::new(name, CheckStatus::Warn, detail)
+}
+
+fn backend_checks(backend: &Backend) -> Vec<Check> {
     let mut checks = Vec::new();
-    for backend in backends {
-        let agent = backend.agent;
-        let name = agent.name();
-        let (status, detail) = match &backend.paths {
-            Ok(paths) => (CheckStatus::Ok, paths.base.display().to_string()),
-            Err(cause) => (CheckStatus::Error, cause.to_string()),
-        };
-        checks.push(Check::new(format!("{name}.configuration"), status, detail));
-        let (status, detail) = if backend.executable {
-            (CheckStatus::Ok, format!("{name} is on PATH"))
-        } else {
-            (
-                CheckStatus::Info,
-                format!("{name} is optional and absent from PATH"),
-            )
-        };
-        checks.push(Check::new(format!("{name}.executable"), status, detail));
-        let paths = match &backend.paths {
-            Err(cause) => Err(format!("unavailable: configuration failed: {cause}")),
-            Ok(_) if !backend.executable => Err("unavailable: executable is absent".to_owned()),
-            Ok(paths) => Ok(paths),
-        };
-        if agent == CodingAgent::Opencode {
-            let default_mode = agent
-                .resolve_policy(None)
-                .expect("registered backend has a valid default policy")
-                .resolved_mode();
-            for mode in agent.policy_choices() {
-                let row = if *mode == default_mode {
-                    format!("{name}.preset")
-                } else {
-                    format!("{name}.preset.{mode}")
-                };
-                checks.push(installation_check(row, &paths, |row, paths| {
-                    preset_check(row, agent, mode, &paths.base)
-                }));
-            }
-            checks.push(installation_check(
-                format!("{name}.extension"),
-                &paths,
-                |row, paths| opencode_extension_check(row, &paths.base),
-            ));
+    let agent = backend.agent;
+    let name = agent.name();
+    let (status, detail) = match &backend.paths {
+        Ok(paths) => (CheckStatus::Ok, paths.base.display().to_string()),
+        Err(cause) => (CheckStatus::Error, cause.to_string()),
+    };
+    checks.push(Check::new(format!("{name}.configuration"), status, detail));
+    let (status, detail) = if backend.executable.is_some() {
+        (CheckStatus::Ok, format!("{name} is on PATH"))
+    } else {
+        (
+            CheckStatus::Info,
+            format!("{name} is optional and absent from PATH"),
+        )
+    };
+    checks.push(Check::new(format!("{name}.executable"), status, detail));
+    checks.push(version_check(agent, backend.executable.as_deref()));
+    let paths = match &backend.paths {
+        Err(cause) => Err(format!("unavailable: configuration failed: {cause}")),
+        Ok(_) if backend.executable.is_none() => {
+            Err("unavailable: executable is absent".to_owned())
+        }
+        Ok(paths) => Ok(paths),
+    };
+    if agent == CodingAgent::Opencode {
+        let default_mode = agent
+            .resolve_policy(None)
+            .expect("registered backend has a valid default policy")
+            .resolved_mode();
+        for mode in agent.policy_choices() {
+            let row = if *mode == default_mode {
+                format!("{name}.preset")
+            } else {
+                format!("{name}.preset.{mode}")
+            };
+            checks.push(installation_check(row, &paths, |row, paths| {
+                preset_check(row, agent, mode, &paths.base)
+            }));
         }
         checks.push(installation_check(
-            format!("{name}.skills"),
+            format!("{name}.extension"),
             &paths,
-            |row, paths| skills_check(row, &paths.skills),
+            |row, paths| opencode_extension_check(row, &paths.base),
         ));
     }
+    checks.push(installation_check(
+        format!("{name}.skills"),
+        &paths,
+        |row, paths| skills_check(row, &paths.skills),
+    ));
     checks
 }
 
@@ -2024,7 +2066,7 @@ mod tests {
                 .collect::<Vec<_>>();
             let position = names
                 .iter()
-                .position(|name| *name == "opencode.executable")
+                .position(|name| *name == "opencode.version")
                 .unwrap();
             assert_eq!(
                 names[position + 1..position + 5],
@@ -2310,6 +2352,14 @@ mod tests {
             }
 
             fn executable(&mut self, name: &'static str) {
+                let bin = self.path("bin");
+                std::fs::create_dir_all(&bin).unwrap();
+                let agent = crate::coding_agent::coding_agent(name).unwrap();
+                crate::coding_agent::test_support::executable_stub(
+                    &bin,
+                    name,
+                    &format!("echo {}", agent.director_versions()[0]),
+                );
                 self.executables.push(name);
             }
 
@@ -2547,7 +2597,10 @@ mod tests {
             let stubs = scenario
                 .executables
                 .into_iter()
-                .map(|name| (name, "exit 0".to_owned()))
+                .map(|name| {
+                    let agent = crate::coding_agent::coding_agent(name).unwrap();
+                    (name, format!("echo {}", agent.director_versions()[0]))
+                })
                 .collect();
             (scenario.home, scenario.database, stubs)
         }
@@ -2555,6 +2608,47 @@ mod tests {
         fn check_lines(stdout: &str) -> Vec<String> {
             let payload: Value = serde_json::from_str(stdout.trim_end()).unwrap();
             status_lines(payload.as_array().unwrap(), "name")
+        }
+
+        #[test]
+        fn doctor_reports_director_compatibility_without_failing_on_a_version_warning() {
+            let (home, database, mut stubs) = healthy_home();
+            let cases = [
+                (
+                    "echo '2.1.346 (Claude Code)'",
+                    "ok claude.version: 2.1.346 supports Director PTY delivery",
+                ),
+                (
+                    "echo '2.1.347'",
+                    "warn claude.version: 2.1.347 is unsupported for Director PTY delivery (supported: 2.1.337, 2.1.346)",
+                ),
+                (
+                    "echo 'unknown'",
+                    "warn claude.version: claude --version printed no version token (supported Director versions: 2.1.337, 2.1.346)",
+                ),
+            ];
+            for (body, expected) in cases {
+                let (_, script) = stubs
+                    .iter_mut()
+                    .find(|(name, _)| *name == "claude")
+                    .unwrap();
+                *script = format!("test \"$1\" = --version || exit 2\n{body}");
+                let result = doctor_process(
+                    home.path(),
+                    &database,
+                    &stubs,
+                    &["doctor", "--json"],
+                    None,
+                    ChildPane::Own,
+                );
+                assert_eq!(result.code, Some(0), "{body}: {}", result.stderr);
+                let rows = check_lines(&result.stdout);
+                assert_eq!(named_row(&rows, "claude.version"), expected, "{body}");
+                assert!(
+                    named_row(&rows, "claude.skills").starts_with("ok "),
+                    "{body}"
+                );
+            }
         }
 
         #[test]
@@ -2720,6 +2814,10 @@ mod tests {
             assert_eq!(
                 named_row(&lines, "claude.executable"),
                 "info claude.executable: claude is optional and absent from PATH"
+            );
+            assert_eq!(
+                named_row(&lines, "claude.version"),
+                "info claude.version: unavailable: executable is absent"
             );
             assert!(!database.exists(), "doctor creates no database");
         }

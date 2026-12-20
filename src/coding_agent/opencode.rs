@@ -199,7 +199,7 @@ impl DirectorRows<'_> {
     ) -> bool {
         const SEPARATOR: &str = " · ";
         const MAX_COLUMNS_WITHOUT_COST: u16 = 57;
-        const MAX_COLUMNS_WITH_COST: u16 = 58;
+        const MAX_COLUMNS_WITH_COST: u16 = 61;
         static USAGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"\A[0-9]+(?:\.[0-9]+)?[KMB]? \([0-9]+%\)\z")
                 .expect("valid OpenCode usage format")
@@ -524,7 +524,7 @@ pub(super) fn director_pty() -> &'static DirectorPty {
     static PTY: LazyLock<DirectorPty> = LazyLock::new(|| {
         DirectorPty::native(
             DirectorComposerLocator::OpencodeMini,
-            "2.4.5",
+            &["2.4.5", "2.5.1"],
             "opencode-idle-composer",
             "opencode-suggestion-composer",
             "opencode-composer-text",

@@ -81,7 +81,7 @@ Sources: [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pr
 
 | Role | Eligible | Basis |
 |---|---|---|
-| Director | `yes` | `goal` `native` (2.1.296); `PTY delivery` 2.1.337 via `cafleet launch` |
+| Director | `yes` | `goal` `native` (2.1.296); `PTY delivery` 2.1.337 and 2.1.346 via `cafleet launch` |
 | Member | `yes` | Omitted `auto` automatic review with native approval detection and request-bound answers |
 
 ## codex
@@ -333,5 +333,5 @@ For a missing tool or an `ok: false` naming `cafleet setup`, run `cafleet doctor
 
 | Role | Eligible | Basis |
 |---|---|---|
-| Director | `yes` | `goal` `extension` through the `cafleet` plugin under `opencode mini --standalone` (2.2.0 minimum); `PTY delivery` 2.4.5 via `cafleet launch` |
+| Director | `yes` | `goal` `extension` through the `cafleet` plugin under `opencode mini --standalone` (2.2.0 minimum); `PTY delivery` 2.4.5 and 2.5.1 via `cafleet launch` |
 | Member | `yes` | Omitted `cafleet-ask` with native approval detection and request-bound answers. Runner acceptance on herdr only |
