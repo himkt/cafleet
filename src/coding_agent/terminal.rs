@@ -3573,6 +3573,121 @@ mod tests {
             .find(|plan| plan.capability().key() == key)
     }
 
+    mod claude_bash_auto_tip {
+        use super::*;
+
+        #[test]
+        fn command_pattern_form_admits_only_the_two_single_request_digits() {
+            let detector = Detector::new(CodingAgent::Claude, Some("2.1.337"));
+            for (name, cols, wrapped) in [("wide", 120, false), ("wrapped", 57, true)] {
+                let mut terminal = TerminalState::new(TerminalSize { rows: 24, cols }).unwrap();
+                terminal
+                    .feed(&claude_bash_auto_tip_frame(&claude_bash_auto_tip_rows(
+                        wrapped,
+                    )))
+                    .unwrap();
+                let screen = terminal.snapshot();
+                let observed = detector.observe(&screen).unwrap();
+                assert_eq!(observed.rule_id, CLAUDE_BASH_AUTO_TIP_RULE, "{name}");
+                assert_eq!(observed.match_evidence, MatchEvidence::Complete, "{name}");
+                assert_eq!(
+                    observed.kind,
+                    ObservationKind::Interaction(InteractionClass::PermissionRequest),
+                    "{name}"
+                );
+                assert_eq!(
+                    observed.raw_evidence["operation"], CLAUDE_BASH_AUTO_TIP_OPERATION,
+                    "{name}"
+                );
+                assert_eq!(
+                    observed.raw_evidence["choices"],
+                    json!(["Yes", "No"]),
+                    "{name}"
+                );
+                let region = observed
+                    .matched_region
+                    .as_ref()
+                    .expect("complete Bash region");
+                assert_eq!(
+                    (region.top, region.bottom),
+                    (4, if wrapped { 17 } else { 16 }),
+                    "{name}"
+                );
+                let plans = detector.answer_plans(&observed.rule_id);
+                assert_eq!(plans.len(), 2, "{name}");
+                for (decision, digit, label) in [
+                    (PermissionDecision::Allow, b"1", "Yes"),
+                    (PermissionDecision::Deny, b"4", "No"),
+                ] {
+                    let case = format!("{name} {decision:?}");
+                    let plan = plans
+                        .iter()
+                        .find(|plan| plan.capability().key() == &AnswerKey::Decision(decision))
+                        .unwrap_or_else(|| panic!("{case}: missing decision"));
+                    assert_eq!(plan.choice_scope(), ChoiceScope::SingleRequest, "{case}");
+                    assert_eq!(plan.stages().len(), 1, "{case}");
+                    assert_eq!(plan.stages()[0].bytes(), digit, "{case}");
+                    assert!(plan.stages()[0].gate().is_none(), "{case}");
+                    let answer = detector
+                        .match_answer(&screen, plan)
+                        .unwrap()
+                        .unwrap_or_else(|| panic!("{case}: expected a bound answer"));
+                    assert_eq!(answer.choice_label(), label, "{case}");
+                    assert_eq!(answer.focused_choice_id(), None, "{case}");
+                }
+            }
+        }
+
+        #[test]
+        fn incomplete_and_quoted_command_forms_admit_no_answer() {
+            let detector = Detector::new(CodingAgent::Claude, Some("2.1.337"));
+            type ChangeRows = fn(&mut [String]);
+            let cases: [(&str, ChangeRows); 8] = [
+                ("missing operation", |rows| rows[2].clear()),
+                ("missing question", |rows| rows[5].clear()),
+                ("missing focus", |rows| rows[6] = "   1. Yes".to_owned()),
+                ("missing persistent choice", |rows| rows[7].clear()),
+                ("clipped wrapped tip", |rows| rows[9].clear()),
+                ("reordered choices", |rows| rows.swap(6, 7)),
+                ("missing footer", |rows| rows[12].clear()),
+                ("quoted form", |rows| {
+                    rows.iter_mut().for_each(|row| row.insert_str(0, "> "))
+                }),
+            ];
+            for (name, change) in cases {
+                let mut rows = claude_bash_auto_tip_rows(true);
+                change(&mut rows);
+                let screen = screen_of(&claude_bash_auto_tip_frame(&rows));
+                let observed = detector.observe(&screen).unwrap();
+                assert!(
+                    observed.kind
+                        != ObservationKind::Interaction(InteractionClass::PermissionRequest)
+                        || observed.match_evidence != MatchEvidence::Complete,
+                    "{name}"
+                );
+                for plan in detector.answer_plans(CLAUDE_BASH_AUTO_TIP_RULE) {
+                    assert!(
+                        detector.match_answer(&screen, &plan).unwrap().is_none(),
+                        "{name}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn command_pattern_form_with_cursor_outside_its_region_admits_no_answer() {
+            let detector = Detector::new(CodingAgent::Claude, Some("2.1.337"));
+            let screen = replay_as_captured(
+                "claude-2.1.337-bash-command-pattern-tmux-130",
+                |_| {},
+                Some((0, 0)),
+            );
+            for plan in detector.answer_plans(CLAUDE_BASH_AUTO_TIP_RULE) {
+                assert!(detector.match_answer(&screen, &plan).unwrap().is_none());
+            }
+        }
+    }
+
     #[test]
     fn director_delivery_requires_an_exact_verified_native_version() {
         let cases = [

@@ -9536,6 +9536,218 @@ mod tests {
         }
 
         #[test]
+        fn claude_bash_auto_tip_persists_and_reopens_behind_a_reserved_director_message() {
+            use crate::broker::messaging::{get_message, oldest_queued_message, send_message};
+            use crate::broker::{MessageStatus, PreviewReservation};
+            use crate::coding_agent::detector::test_support::{
+                CLAUDE_BASH_AUTO_TIP_RULE, bundled_screen, fixture_size, native_fixture_bytes,
+            };
+            use crate::runtime::control::PermissionInspectInput;
+            use crate::runtime::input::inspection_association;
+
+            let mut fixture = WriterFixture::new();
+            fixture.fixture.conn.execute(
+                "UPDATE member_runs SET backend='claude',native_version='2.1.337',resolved_mode='default',
+                 permission_argv_json='[]',coverage='tested',runner_pid=owner_pid,runner_start_identity=owner_start_identity
+                 WHERE run_id=?1",
+                [fixture.fixture.run.run_id],
+            ).unwrap();
+            fixture.fixture.run =
+                storage::get_run(&fixture.fixture.conn, fixture.fixture.run.run_id).unwrap();
+            let director = fixture.fixture.run.director_member_id;
+            let member = fixture.fixture.run.member_id;
+            let head = send_message(
+                &mut fixture.fixture.conn,
+                member,
+                director,
+                &"x".repeat(600),
+            )
+            .unwrap();
+            let mut reservation = PreviewReservation {
+                recipient: director,
+                message_id: head.message_id,
+                total: 2,
+                written: 0,
+            };
+            let tx = fixture
+                .fixture
+                .conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            reservation.reserve(&tx, NOW).unwrap();
+            reservation.complete(&tx, NOW).unwrap();
+            tx.commit().unwrap();
+            reservation.written = 1;
+
+            let mut writer = start(&fixture, Arc::new(Hooks::default()));
+            let clock = fixture_clock();
+            let (mut controller, _child, mut terminal) =
+                started_controller(&mut fixture, &writer, &clock, None);
+            let fixture_id = "claude-2.1.337-bash-command-pattern-tmux-130";
+            let size = fixture_size(fixture_id);
+            terminal.resize(size).unwrap();
+            let opening = native_fixture_bytes(&bundled_screen(fixture_id));
+            terminal
+                .feed_observed(&opening, &mut controller.observer(&writer, &clock))
+                .unwrap();
+            assert_eq!(
+                controller.status().eligibility,
+                InputEligibility::Hold(GateReason::Candidate)
+            );
+            assert!(controller.current_request().is_none());
+            clock.set_elapsed(Duration::from_millis(99));
+            controller
+                .poll(&terminal.snapshot(), &writer, &clock)
+                .unwrap();
+            assert!(controller.active_episode_seq().is_none());
+            assert_eq!(committed(&fixture), 0);
+            let screen_seq = terminal.snapshot().screen_seq;
+            clock.set_elapsed(Duration::from_millis(100));
+            controller
+                .poll(&terminal.snapshot(), &writer, &clock)
+                .unwrap();
+            let request = controller
+                .current_request()
+                .expect("stable live permission request");
+            assert_eq!(request.request_rule_id, CLAUDE_BASH_AUTO_TIP_RULE);
+            assert_eq!(request.output_seq, screen_seq);
+            assert_eq!(request.answer_matches.len(), 2);
+            let generation = request.request_generation;
+
+            yield_until(|| committed(&fixture) == 1);
+            let opened = event_at(&fixture, 1);
+            let interaction = opened
+                .interaction
+                .as_ref()
+                .expect("opening persists its interaction");
+            assert_eq!(
+                interaction.classification,
+                InteractionClass::PermissionRequest
+            );
+            assert_eq!(interaction.episode_seq, 1);
+            let event = &opened.event;
+            assert_eq!(event.kind, RuntimeEventKind::InteractionOpened);
+            assert_eq!(event.interaction_id, Some(interaction.interaction_id));
+            assert_eq!(event.notification_state, NotificationState::Inbox);
+            let action = &event.payload_json["director_action"];
+            assert_eq!(action["kind"], "review_permission_request");
+            assert_eq!(
+                action["inspect_argv"][3],
+                interaction.interaction_id.to_string()
+            );
+            assert_eq!(action["inspect_argv"][5], event.event_id.to_string());
+            assert_eq!(action["inspect_argv"][7], director.to_string());
+            let inspect = PermissionInspectInput {
+                interaction_id: interaction.interaction_id,
+                event_id: event.event_id,
+                director_member_id: director,
+            };
+            let stored =
+                inspection_association(&fixture.fixture.conn, &fixture.fixture.run, &inspect)
+                    .unwrap();
+            assert_eq!(stored.event, *event);
+            let notice = get_message(
+                &fixture.fixture.conn,
+                event.message_id.expect("inbox message"),
+            )
+            .unwrap();
+            assert_eq!(
+                (notice.from_member_id, notice.to_member_id),
+                (member, director)
+            );
+            assert_eq!(notice.status, MessageStatus::Queued);
+            assert!(!notice.text.contains("/usr/bin/touch"));
+            assert_eq!(
+                oldest_queued_message(&fixture.fixture.conn, director).unwrap(),
+                Some(head)
+            );
+
+            terminal
+                .resize(TerminalSize {
+                    rows: size.rows + 1,
+                    cols: size.cols + 1,
+                })
+                .unwrap();
+            terminal
+                .feed_observed(&opening, &mut controller.observer(&writer, &clock))
+                .unwrap();
+            clock.set_elapsed(Duration::from_millis(200));
+            controller
+                .poll(&terminal.snapshot(), &writer, &clock)
+                .unwrap();
+            assert_eq!(controller.active_episode_seq(), Some(1));
+            assert_eq!(committed(&fixture), 1);
+
+            let tx = fixture
+                .fixture
+                .conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            reservation.complete(&tx, NOW).unwrap();
+            tx.commit().unwrap();
+            assert_eq!(
+                oldest_queued_message(&fixture.fixture.conn, director).unwrap(),
+                Some(notice)
+            );
+
+            let idle = "claude-2.1.337-composer-259-tmux-member-warm-120";
+            terminal.resize(fixture_size(idle)).unwrap();
+            terminal
+                .feed_observed(
+                    &native_fixture_bytes(&bundled_screen(idle)),
+                    &mut controller.observer(&writer, &clock),
+                )
+                .unwrap();
+            assert!(controller.current_request().is_none());
+            clock.set_elapsed(Duration::from_millis(449));
+            controller
+                .poll(&terminal.snapshot(), &writer, &clock)
+                .unwrap();
+            assert_eq!(controller.active_episode_seq(), Some(1));
+            clock.set_elapsed(Duration::from_millis(450));
+            controller
+                .poll(&terminal.snapshot(), &writer, &clock)
+                .unwrap();
+            assert_eq!(controller.active_episode_seq(), None);
+            assert_eq!(
+                controller.status().eligibility,
+                InputEligibility::ComposerEmpty
+            );
+            yield_until(|| committed(&fixture) == 2);
+            let closed = event_at(&fixture, 2).event;
+            assert_eq!(closed.kind, RuntimeEventKind::InteractionClosed);
+            assert_eq!(closed.interaction_id, event.interaction_id);
+            assert!(
+                inspection_association(&fixture.fixture.conn, &fixture.fixture.run, &inspect)
+                    .is_err()
+            );
+
+            terminal.resize(size).unwrap();
+            terminal
+                .feed_observed(&opening, &mut controller.observer(&writer, &clock))
+                .unwrap();
+            clock.set_elapsed(Duration::from_millis(550));
+            controller
+                .poll(&terminal.snapshot(), &writer, &clock)
+                .unwrap();
+            let repeat = controller
+                .current_request()
+                .expect("same command opens a new request");
+            assert_eq!(repeat.episode_seq, 2);
+            assert!(repeat.request_generation > generation);
+            yield_until(|| committed(&fixture) == 3);
+            assert_ne!(
+                event_at(&fixture, 3).event.interaction_id,
+                event.interaction_id
+            );
+            assert!(
+                inspection_association(&fixture.fixture.conn, &fixture.fixture.run, &inspect)
+                    .is_err()
+            );
+            writer.finish(deadline());
+        }
+
+        #[test]
         fn controller_quiet_poll_opens_one_episode_with_the_unchanged_parser_sequence() {
             let mut fixture = WriterFixture::new();
             configure(&mut fixture);

@@ -1990,6 +1990,10 @@ mod tests {
     }
 
     impl PtyIo for DrainPty {
+        fn wait_writable(&mut self, _: Instant) -> io::Result<()> {
+            Ok(())
+        }
+
         fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             assert!(!bytes.is_empty());
             self.reader.trace.borrow_mut().push(Site::ManualWrite);
@@ -2425,6 +2429,63 @@ mod tests {
                 );
                 assert_eq!(pty.bytes, b"\r", "{site:?}");
             }
+        });
+    }
+
+    #[test]
+    fn a_preview_write_consumes_one_proof_after_partial_or_zero_progress() {
+        with_harness(|h| {
+            let mut transport = h.transport(64, 64, 64);
+            let mut human = FakeInput::default();
+            let mut pty = FakePty::new(b"", 64);
+            pty.write_steps.extend([
+                Ok(1),
+                Err(ErrorKind::WouldBlock.into()),
+                Err(ErrorKind::Interrupted.into()),
+                Ok(0),
+                Ok(2),
+            ]);
+            let literal = "界".as_bytes();
+            for (name, bytes) in [
+                ("partial scalar", literal),
+                ("would block", &literal[1..]),
+                ("interrupted", &literal[1..]),
+                ("zero byte result", &literal[1..]),
+                ("final continuation", &literal[1..]),
+            ] {
+                h.seal(&mut transport);
+                let proof = transport.take_input_drain().unwrap();
+                assert_eq!(
+                    transport
+                        .preview_ready(&proof, &mut human, &mut pty, h.until)
+                        .unwrap(),
+                    PreviewReadiness::Ready,
+                    "{name}"
+                );
+                let before = pty.offers.len();
+                let result = transport
+                    .write_preview(&proof, &mut pty, bytes, h.until)
+                    .unwrap();
+                match name {
+                    "partial scalar" => assert!(
+                        matches!(result, ProgrammaticWrite::Partial { bytes: 1 }),
+                        "{name}"
+                    ),
+                    "final continuation" => assert!(
+                        matches!(result, ProgrammaticWrite::Complete { bytes: 2 }),
+                        "{name}"
+                    ),
+                    _ => assert!(matches!(result, ProgrammaticWrite::Pending), "{name}"),
+                }
+                assert!(
+                    transport
+                        .write_preview(&proof, &mut pty, bytes, h.until)
+                        .is_err(),
+                    "{name}"
+                );
+                assert_eq!(pty.offers.len(), before + 1, "{name}");
+            }
+            assert_eq!(pty.written, literal);
         });
     }
 
@@ -5422,6 +5483,10 @@ pub(crate) mod test_support {
         pub(crate) reads: usize,
         pub(crate) written: Vec<u8>,
         pub(crate) offers: Vec<Vec<u8>>,
+        pub(crate) write_steps: VecDeque<io::Result<usize>>,
+        pub(crate) scripted_offer_reads: Vec<usize>,
+        pub(crate) writable_waits: Vec<(Instant, usize)>,
+        pub(crate) redraw_after_write: Option<(usize, Vec<u8>)>,
         pub(crate) blocked: bool,
         pub(crate) failure: Option<ErrorKind>,
         pub(crate) fault: Option<ErrorKind>,
@@ -5438,6 +5503,10 @@ pub(crate) mod test_support {
                 reads: 0,
                 written: Vec::new(),
                 offers: Vec::new(),
+                write_steps: VecDeque::new(),
+                scripted_offer_reads: Vec::new(),
+                writable_waits: Vec::new(),
+                redraw_after_write: None,
                 blocked: false,
                 failure: None,
                 fault: None,
@@ -5457,12 +5526,31 @@ pub(crate) mod test_support {
     }
 
     impl PtyIo for FakePty {
+        fn wait_writable(&mut self, deadline: Instant) -> io::Result<()> {
+            self.writable_waits.push((deadline, self.reads));
+            if self.blocked
+                || self
+                    .zero_after
+                    .is_some_and(|offset| self.written.len() >= offset)
+            {
+                Err(ErrorKind::TimedOut.into())
+            } else {
+                Ok(())
+            }
+        }
+
         fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             assert!(!bytes.is_empty());
             if self.blocked {
                 return Err(ErrorKind::WouldBlock.into());
             }
             self.offers.push(bytes.to_vec());
+            if let Some(result) = self.write_steps.pop_front() {
+                self.scripted_offer_reads.push(self.reads);
+                let count = result?;
+                self.written.extend_from_slice(&bytes[..count]);
+                return Ok(count);
+            }
             if let Some(kind) = self.fault.take().or(self.failure) {
                 return Err(io::Error::new(kind, "fixture PTY write failure"));
             }
@@ -5474,6 +5562,17 @@ pub(crate) mod test_support {
             }
             let count = bytes.len().min(self.max_write);
             self.written.extend_from_slice(&bytes[..count]);
+            if self
+                .redraw_after_write
+                .as_ref()
+                .is_some_and(|(offset, _)| *offset == self.written.len())
+            {
+                let (_, redraw) = self
+                    .redraw_after_write
+                    .take()
+                    .expect("a queued redraw at the accepted boundary");
+                self.output.chunks.push_back(redraw);
+            }
             Ok(count)
         }
 

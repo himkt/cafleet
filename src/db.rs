@@ -1382,6 +1382,84 @@ mod tests {
         );
     }
 
+    mod preview_reservation {
+        use crate::broker::fleets::test_support::create_fleet_fixture;
+        use crate::broker::members::test_support::register;
+        use crate::broker::send_message;
+        use crate::db::test_support::initialized_memory_conn;
+        use rusqlite::params;
+
+        #[test]
+        fn preview_reservation_schema_enforces_consistent_counters_and_timestamp() {
+            let mut conn = initialized_memory_conn();
+            let (_, director) = create_fleet_fixture(&mut conn, "reservation-schema");
+            let head = send_message(&mut conn, director, director, "head").unwrap();
+            let read = || {
+                conn.query_row(
+                    "SELECT preview_total,preview_written,preview_reserved_at FROM messages WHERE message_id=?1",
+                    [head.message_id],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<String>>(2)?)),
+                )
+                .unwrap()
+            };
+            assert_eq!(read(), (0, 0, None));
+            let stamp = Some(head.created_at.as_str());
+            for (case, total, written, reserved_at) in [
+                ("missing total", None, Some(0), None),
+                ("missing progress", Some(0), None, None),
+                ("negative total", Some(-1), Some(0), stamp),
+                ("negative progress", Some(2), Some(-1), stamp),
+                ("progress exceeds total", Some(2), Some(3), stamp),
+                ("missing timestamp", Some(2), Some(0), None),
+                ("unexpected timestamp", Some(0), Some(0), stamp),
+            ] {
+                let error = conn.execute(
+                    "UPDATE messages SET preview_total=?2,preview_written=?3,preview_reserved_at=?4 WHERE message_id=?1",
+                    params![head.message_id, total, written, reserved_at],
+                )
+                .unwrap_err();
+                assert_eq!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::ConstraintViolation),
+                    "{case}"
+                );
+                assert_eq!(read(), (0, 0, None), "{case}");
+            }
+        }
+
+        #[test]
+        fn preview_reservation_schema_allows_one_queued_reservation_per_recipient() {
+            let mut conn = initialized_memory_conn();
+            let (fleet, director) = create_fleet_fixture(&mut conn, "reservation-uniqueness");
+            let worker = register(&mut conn, fleet, "worker", Some("%2"));
+            let first = send_message(&mut conn, director, director, "first").unwrap();
+            let second = send_message(&mut conn, director, director, "second").unwrap();
+            let separate = send_message(&mut conn, director, worker, "separate").unwrap();
+            let reserve = |id| {
+                conn.execute(
+                    "UPDATE messages SET preview_total=2,preview_reserved_at=created_at WHERE message_id=?1",
+                    [id],
+                )
+            };
+            assert_eq!(reserve(first.message_id).unwrap(), 1);
+            assert_eq!(reserve(separate.message_id).unwrap(), 1);
+            let error = reserve(second.message_id).unwrap_err();
+            assert_eq!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::ConstraintViolation)
+            );
+            assert_eq!(
+                conn.execute(
+                    "UPDATE messages SET preview_total=0,preview_reserved_at=NULL WHERE message_id=?1",
+                    [first.message_id],
+                )
+                .unwrap(),
+                1
+            );
+            assert_eq!(reserve(second.message_id).unwrap(), 1);
+        }
+    }
+
     mod runtime_tests {
         use rusqlite::Connection;
         use rusqlite::params;

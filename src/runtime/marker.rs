@@ -708,6 +708,27 @@ mod tests {
     }
 
     #[test]
+    fn a_possible_partial_write_stays_disarmed_until_manual_submit_and_fresh_empty_chat() {
+        let mut editor = Editor::new();
+        editor.io.set_preview_submit(b"\r");
+        editor
+            .marker
+            .hold_possible_write(42, 2, &editor.io, LiteralFraming::Plain);
+        editor.paint();
+        assert!(!editor.observe(Some(LITERAL), 600_001));
+        editor.paint();
+        assert!(!editor.observe(Some(""), 600_001));
+        assert!(editor.marker.busy());
+
+        editor.manual_enter();
+        assert!(!editor.observe(Some(""), 600_001));
+        assert!(editor.marker.busy());
+        editor.paint();
+        assert!(!editor.observe(Some(""), 0));
+        assert!(!editor.marker.busy());
+    }
+
+    #[test]
     fn resize_requires_a_fresh_verified_editor_before_enter_and_release() {
         let mut editor = Editor::new();
         editor.stage();

@@ -461,6 +461,28 @@ impl Delivery<'_> {
 pub(crate) mod test_support {
     use std::cell::Cell;
 
+    pub(crate) fn multipart_payload<'a>(
+        literal: &'a str,
+        message: &crate::broker::MessageRecord,
+    ) -> (&'a str, usize, usize) {
+        let envelope = format!(
+            "[cafleet #{} from #{}] resume your work if something was running | part: ",
+            message.message_id, message.from_member_id,
+        );
+        let (payload, number) = literal
+            .strip_prefix(&envelope)
+            .and_then(|text| text.strip_suffix(']'))
+            .and_then(|text| text.rsplit_once(" ["))
+            .expect("the notification carries a numbered payload");
+        let (index, total) = number.split_once('/').expect("the suffix has index/total");
+        let index: usize = index.parse().expect("a decimal index");
+        let total: usize = total.parse().expect("a decimal total");
+        assert_eq!(number, format!("{index}/{total}"));
+        assert!(total >= 2 && (1..=total).contains(&index));
+        assert!(!payload.is_empty());
+        (payload, index, total)
+    }
+
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub(crate) struct Counts {
         pub(crate) inspections: usize,
@@ -1192,7 +1214,7 @@ mod tests {
     }
 
     #[test]
-    fn opencode_selects_fetch_before_a_body_would_fill_the_editor_window() {
+    fn opencode_partitions_a_sub_512_scalar_body_when_the_draft_fills_the_window() {
         let size = TerminalSize { rows: 40, cols: 80 };
         let draft = "human draft ".repeat(4) + "end";
         let frame = opencode_editor_frame(size.cols, &[&draft]);
@@ -1201,7 +1223,7 @@ mod tests {
             ("Director", ComposerSource::Director(director_pty)),
             ("member", ComposerSource::Member),
         ] {
-            for (name, words, uses_fetch) in [("five rows", 42, false), ("six rows", 57, true)] {
+            for (name, words, multipart) in [("five rows", 42, false), ("six rows", 57, true)] {
                 let mut replay = Replay::new(
                     CodingAgent::Opencode,
                     "2.4.5",
@@ -1216,24 +1238,31 @@ mod tests {
                     " [cafleet #{} from #{}] resume your work if something was running",
                     queued.message_id, queued.from_member_id
                 );
-                let expected = if uses_fetch {
-                    format!(
-                        "{head} | fetch: cafleet message show {} --json",
-                        queued.message_id
-                    )
+                let literal = std::str::from_utf8(&replay.pty.written).unwrap();
+                if multipart {
+                    let literal = literal
+                        .strip_prefix(' ')
+                        .expect("the draft needs a separator");
+                    let (payload, index, total) = test_support::multipart_payload(literal, &queued);
+                    assert_eq!((index, total), (1, 2), "{role}: {name}: {reason}");
+                    assert!(body.starts_with(payload), "{role}: {name}");
+                    assert!(literal.chars().count() < 512, "{role}: {name}");
                 } else {
-                    format!("{head} | body: {}", body.trim_end())
-                };
-                assert_eq!(
-                    replay.pty.written,
-                    expected.as_bytes(),
-                    "{role}: {name}: {reason}"
-                );
+                    assert_eq!(
+                        literal,
+                        format!("{head} | body: {}", body.trim_end()),
+                        "{role}: {name}: {reason}"
+                    );
+                }
                 assert_eq!(
                     broker::get_message(&replay.conn, queued.message_id)
                         .unwrap()
                         .status,
-                    MessageStatus::Sent,
+                    if multipart {
+                        MessageStatus::Queued
+                    } else {
+                        MessageStatus::Sent
+                    },
                     "{role}: {name}"
                 );
             }
@@ -1241,44 +1270,187 @@ mod tests {
     }
 
     #[test]
-    fn combined_geometry_uses_fetch_when_only_the_shorter_insert_fits() {
-        let size = TerminalSize { rows: 14, cols: 80 };
-        let body = "body ".repeat(87);
-        let draft = "synthetic draft ".repeat(4) + "end";
-        for (name, editor, uses_fetch) in [
-            ("empty composer", "", false),
-            ("nonempty composer", draft.as_str(), true),
-        ] {
+    fn multipart_round_trip_keeps_boundary_spaces_and_replans_for_a_two_digit_total() {
+        let size = TerminalSize {
+            rows: 20,
+            cols: 560,
+        };
+        let mut replay = Replay::new(
+            CodingAgent::Codex,
+            "0.177.3",
+            ComposerSource::Member,
+            size,
+            LiteralFraming::Plain,
+        );
+        let beginning = "a ".repeat(1980);
+        let body = format!("{beginning}日本語\r\n🦀\x1b [4/8]  ");
+        let folded = format!("{beginning}日本語⏎🦀\\x1b [4/8]␠␠");
+        let message = replay.queue(&body);
+        let empty = codex_composer_frame(size, "");
+        let mut reassembled = String::new();
+        let mut cut_a_space = false;
+        for index in 1..=10 {
+            let start = replay.pty.written.len();
+            replay.step(50, &empty, false);
+            for _ in 0..20 {
+                if replay.pty.written.len() > start {
+                    break;
+                }
+                replay.step(250, b"", false);
+            }
+            let literal = std::str::from_utf8(&replay.pty.written[start..])
+                .unwrap()
+                .to_owned();
+            let (payload, actual_index, total) =
+                test_support::multipart_payload(&literal, &message);
+            assert_eq!((actual_index, total), (index, 10));
+            if index < total {
+                assert_eq!(literal.chars().count(), 512, "part {index}");
+                cut_a_space |= payload.ends_with(' ') || payload.starts_with(' ');
+            }
+            reassembled.push_str(payload);
+            let stored = broker::get_message(&replay.conn, message.message_id).unwrap();
+            assert_eq!(stored.text, body, "part {index}");
+            assert_eq!(
+                stored.status,
+                if index == total {
+                    MessageStatus::Sent
+                } else {
+                    MessageStatus::Queued
+                },
+                "part {index}"
+            );
+
+            let literal_end = replay.pty.written.len();
+            replay.step(50, &codex_composer_frame(size, &literal), false);
+            assert_eq!(
+                &replay.pty.written[literal_end..],
+                replay.plan.submit(),
+                "part {index}"
+            );
+        }
+        assert!(cut_a_space);
+        assert_eq!(reassembled, folded);
+    }
+
+    #[test]
+    fn a_partial_paste_resumes_after_a_matching_editor_and_closes_after_a_conflict() {
+        let size = TerminalSize {
+            rows: 20,
+            cols: 120,
+        };
+        for (name, contradictory) in [("matching prefix", false), ("conflicting draft", true)] {
             let mut replay = Replay::new(
                 CodingAgent::Codex,
                 "0.177.3",
                 ComposerSource::Member,
                 size,
-                LiteralFraming::Plain,
+                LiteralFraming::BracketedPaste,
             );
-            let queued = replay.queue(&body);
-            let (_, reason) = replay.step(0, &codex_composer_frame(size, editor), false);
-            let head = format!(
-                "[cafleet #{} from #{}] resume your work if something was running",
-                queued.message_id, queued.from_member_id
+            let message = replay.queue("hello");
+            let literal = format!(
+                "{} resume your work if something was running | body: hello",
+                notification_header(message.message_id, message.from_member_id)
             );
-            let expected = if uses_fetch {
-                format!(
-                    " {head} | fetch: cafleet message show {} --json",
-                    queued.message_id
-                )
+            let prefix = &literal[..40];
+            let redraw = if contradictory {
+                "conflicting draft"
             } else {
-                format!("{head} | body: {}␠", body.trim_end())
+                prefix
             };
-            assert_eq!(replay.pty.written, expected.as_bytes(), "{name}: {reason}");
-            assert!(replay.marker.busy(), "{name}");
-            assert_eq!(
-                broker::get_message(&replay.conn, queued.message_id)
-                    .unwrap()
-                    .status,
-                MessageStatus::Sent,
-                "{name}"
-            );
+            let offset = b"\x1b[200~".len() + prefix.len();
+            replay.pty.max_write = offset;
+            replay.pty.redraw_after_write = Some((offset, codex_composer_frame(size, redraw)));
+            let mut empty = codex_composer_frame(size, "");
+            empty.extend_from_slice(b"\x1b[?2004h");
+            replay.step(0, &empty, false);
+            let recorded = broker::get_message(&replay.conn, message.message_id).unwrap();
+            assert_eq!(recorded.text, message.text, "{name}");
+            if contradictory {
+                let expected = format!("\x1b[200~{prefix}\x1b[201~");
+                assert_eq!(recorded.status, MessageStatus::Uncertain, "{name}");
+                assert_eq!(replay.pty.written, expected.as_bytes(), "{name}");
+                replay.step(600_001, &codex_composer_frame(size, &literal), false);
+                assert_eq!(replay.pty.written, expected.as_bytes(), "{name}");
+            } else {
+                let staged = format!("\x1b[200~{literal}\x1b[201~");
+                assert_eq!(recorded.status, MessageStatus::Sent, "{name}");
+                assert_eq!(replay.pty.written, staged.as_bytes(), "{name}");
+                replay.step(50, &codex_composer_frame(size, &literal), false);
+                assert_eq!(
+                    replay.pty.written,
+                    format!("{staged}\r").as_bytes(),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_limit_counts_draft_separators_and_preserves_body_numbering() {
+        let size = TerminalSize {
+            rows: 20,
+            cols: 560,
+        };
+        for (role, source) in [
+            (
+                "Director",
+                ComposerSource::Director(measured_director_pty(CodingAgent::Codex)),
+            ),
+            ("Member", ComposerSource::Member),
+        ] {
+            for (name, editor, scalars, multipart) in [
+                ("exact limit", "", 512, false),
+                ("over limit", "", 513, true),
+                ("separator fits", "draft", 511, false),
+                ("separator exceeds limit", "draft", 512, true),
+            ] {
+                let mut replay = Replay::new(
+                    CodingAgent::Codex,
+                    "0.177.3",
+                    source,
+                    size,
+                    LiteralFraming::Plain,
+                );
+                let suffix = " [1/2]";
+                let template =
+                    "[cafleet #1 from #1] resume your work if something was running | body: ";
+                let body = "x".repeat(scalars - template.len() - suffix.len()) + suffix;
+                let queued = replay.queue(&body);
+                let prefix = format!(
+                    "{} resume your work if something was running | body: ",
+                    notification_header(queued.message_id, queued.from_member_id)
+                );
+                assert_eq!(prefix.len(), template.len(), "{role}: {name}");
+                replay.step(0, &codex_composer_frame(size, editor), false);
+                let inserted = std::str::from_utf8(&replay.pty.written).unwrap();
+                assert_eq!(inserted.chars().count(), 512, "{role}: {name}");
+                let literal = if editor.is_empty() {
+                    inserted
+                } else {
+                    inserted
+                        .strip_prefix(' ')
+                        .expect("the draft needs a separator")
+                };
+                if multipart {
+                    let (payload, index, total) = test_support::multipart_payload(literal, &queued);
+                    assert_eq!((index, total), (1, 2), "{role}: {name}");
+                    assert!(body.starts_with(payload), "{role}: {name}");
+                } else {
+                    assert_eq!(literal, format!("{prefix}{body}"), "{role}: {name}");
+                }
+                assert_eq!(
+                    broker::get_message(&replay.conn, queued.message_id)
+                        .unwrap()
+                        .status,
+                    if multipart {
+                        MessageStatus::Queued
+                    } else {
+                        MessageStatus::Sent
+                    },
+                    "{role}: {name}"
+                );
+            }
         }
     }
 
@@ -1381,15 +1553,37 @@ mod tests {
     }
 
     #[test]
-    fn folded_message_bodies_enforce_the_limit_on_rendered_bytes() {
-        for (name, input, input_bytes) in [("ASCII", "a", 1), ("control escapes", "\x1b", 4)] {
-            let exact = input.repeat(ComposerPlan::MAX_PAYLOAD_BYTES / input_bytes);
-            assert_eq!(
-                fold_body(&exact).unwrap().len(),
-                ComposerPlan::MAX_PAYLOAD_BYTES,
-                "{name}"
-            );
-            assert!(fold_body(&format!("{exact}{input}")).is_none(), "{name}");
+    fn a_body_over_the_frame_byte_limit_starts_a_multipart_delivery() {
+        let size = TerminalSize {
+            rows: 20,
+            cols: 560,
+        };
+        let mut replay = Replay::new(
+            CodingAgent::Codex,
+            "0.177.3",
+            ComposerSource::Member,
+            size,
+            LiteralFraming::Plain,
+        );
+        let body = "chunk ".repeat(ComposerPlan::MAX_PAYLOAD_BYTES / "chunk ".len()) + "last chunk";
+        assert!(body.len() > ComposerPlan::MAX_PAYLOAD_BYTES);
+        let message = replay.queue(&body);
+        replay.step(0, &codex_composer_frame(size, ""), false);
+        for _ in 0..256 {
+            if !replay.pty.written.is_empty() {
+                break;
+            }
+            replay.step(250, b"", false);
         }
+        let literal = std::str::from_utf8(&replay.pty.written).unwrap();
+        let (payload, index, total) = test_support::multipart_payload(literal, &message);
+        assert_eq!(index, 1);
+        assert!(total >= 129);
+        assert!(body.starts_with(payload));
+        assert_eq!(literal.chars().count(), 512);
+        assert_eq!(
+            broker::get_message(&replay.conn, message.message_id).unwrap(),
+            message
+        );
     }
 }

@@ -156,6 +156,282 @@ mod tests {
         crate::db::connect(&format!("sqlite:///{}", conn.path().unwrap())).unwrap()
     }
 
+    mod preview_reservation {
+        use super::*;
+        use crate::broker::PreviewReservation;
+        use crate::broker::retire_preview;
+        use rusqlite::TransactionBehavior::Immediate;
+
+        const RESERVED_AT: &str = "2026-12-19T12:00:00+00:00";
+        const WROTE_AT: &str = "2026-12-19T12:00:01+00:00";
+
+        fn counters(conn: &Connection, id: i64) -> (i64, i64, Option<String>) {
+            conn.query_row(
+                "SELECT preview_total,preview_written,preview_reserved_at FROM messages WHERE message_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+        }
+
+        fn enqueue(conn: &mut Connection) -> (broker::MessageRecord, PreviewReservation) {
+            let (_, recipient) = create_fleet_fixture(conn, "preview-reservation");
+            let message = send_message(conn, recipient, recipient, "multipart body").unwrap();
+            let reservation = PreviewReservation {
+                recipient,
+                message_id: message.message_id,
+                total: 2,
+                written: 0,
+            };
+            (message, reservation)
+        }
+
+        #[test]
+        fn preview_reservation_pins_the_head_until_the_final_literal() {
+            let mut conn = initialized_memory_conn();
+            let (message, mut reservation) = enqueue(&mut conn);
+            let recipient = reservation.recipient;
+            let tx = conn.transaction_with_behavior(Immediate).unwrap();
+            reservation.reserve(&tx, RESERVED_AT).unwrap();
+            tx.commit().unwrap();
+
+            let follow_up = send_message(&mut conn, recipient, recipient, "backdated").unwrap();
+            conn.execute(
+                "UPDATE messages SET created_at='2000-01-01T00:00:00+00:00' WHERE message_id=?1",
+                [follow_up.message_id],
+            )
+            .unwrap();
+            assert_eq!(
+                queued_head_id(&conn, recipient).unwrap(),
+                Some(message.message_id)
+            );
+            assert_eq!(
+                oldest_queued_message(&conn, recipient).unwrap(),
+                Some(message.clone())
+            );
+            let tx = conn.transaction_with_behavior(Immediate).unwrap();
+            reservation.validate(&tx).unwrap();
+            reservation.complete(&tx, WROTE_AT).unwrap();
+            tx.commit().unwrap();
+
+            assert_eq!(get_message(&conn, message.message_id).unwrap(), message);
+            assert_eq!(
+                counters(&conn, message.message_id),
+                (2, 1, Some(RESERVED_AT.into()))
+            );
+            assert_eq!(
+                queued_head_id(&conn, recipient).unwrap(),
+                Some(message.message_id)
+            );
+
+            reservation.written = 1;
+            let tx = conn.transaction_with_behavior(Immediate).unwrap();
+            reservation.validate(&tx).unwrap();
+            reservation.complete(&tx, WROTE_AT).unwrap();
+            tx.commit().unwrap();
+            let settled = get_message(&conn, message.message_id).unwrap();
+            assert_eq!(settled.status, MessageStatus::Sent);
+            assert_eq!(settled.status_timestamp, WROTE_AT);
+            assert_eq!(counters(&conn, message.message_id), (0, 0, None));
+            assert_eq!(
+                queued_head_id(&conn, recipient).unwrap(),
+                Some(follow_up.message_id)
+            );
+        }
+
+        #[test]
+        fn preview_reservation_release_restores_queue_order_and_preserves_timestamps() {
+            let mut conn = initialized_memory_conn();
+            let (message, mut reservation) = enqueue(&mut conn);
+            let follow_up = send_message(
+                &mut conn,
+                reservation.recipient,
+                reservation.recipient,
+                "backdated",
+            )
+            .unwrap();
+            let tx = conn.transaction_with_behavior(Immediate).unwrap();
+            reservation.reserve(&tx, RESERVED_AT).unwrap();
+            tx.execute(
+                "UPDATE messages SET created_at='2000-01-01T00:00:00+00:00' WHERE message_id=?1",
+                [follow_up.message_id],
+            )
+            .unwrap();
+            reservation.release(&tx).unwrap();
+            assert_eq!(get_message(&tx, message.message_id).unwrap(), message);
+            assert_eq!(counters(&tx, message.message_id), (0, 0, None));
+            assert!(reservation.reserve(&tx, RESERVED_AT).is_err());
+            reservation.message_id = follow_up.message_id;
+            reservation.reserve(&tx, RESERVED_AT).unwrap();
+            tx.commit().unwrap();
+        }
+
+        #[test]
+        fn preview_reservation_cas_refuses_wrong_recipient_total_progress_and_head() {
+            let mut conn = initialized_memory_conn();
+            let (message, mut reservation) = enqueue(&mut conn);
+            let fleet = sender_fleet(&conn, reservation.recipient).unwrap();
+            let other = register(&mut conn, fleet, "other", Some("%2"));
+            let follow_up = send_message(
+                &mut conn,
+                reservation.recipient,
+                reservation.recipient,
+                "next",
+            )
+            .unwrap();
+            let tx = conn.transaction_with_behavior(Immediate).unwrap();
+            reservation.reserve(&tx, RESERVED_AT).unwrap();
+            assert!(reservation.reserve(&tx, RESERVED_AT).is_err());
+            reservation.complete(&tx, WROTE_AT).unwrap();
+            for (name, recipient, message_id, total, written) in [
+                ("wrong recipient", other, message.message_id, 2, 1),
+                (
+                    "wrong total",
+                    reservation.recipient,
+                    message.message_id,
+                    3,
+                    1,
+                ),
+                (
+                    "stale progress",
+                    reservation.recipient,
+                    message.message_id,
+                    2,
+                    0,
+                ),
+                (
+                    "different head",
+                    reservation.recipient,
+                    follow_up.message_id,
+                    2,
+                    0,
+                ),
+            ] {
+                let stale = PreviewReservation {
+                    recipient,
+                    message_id,
+                    total,
+                    written,
+                };
+                assert!(stale.validate(&tx).is_err(), "{name}");
+                assert!(stale.complete(&tx, WROTE_AT).is_err(), "{name}");
+                assert!(stale.uncertain(&tx, WROTE_AT).is_err(), "{name}");
+                assert_eq!(
+                    get_message(&tx, message.message_id).unwrap(),
+                    message,
+                    "{name}"
+                );
+                assert_eq!(
+                    counters(&tx, message.message_id),
+                    (2, 1, Some(RESERVED_AT.into())),
+                    "{name}"
+                );
+            }
+            assert!(reservation.release(&tx).is_err());
+            reservation.written = 1;
+            reservation.uncertain(&tx, WROTE_AT).unwrap();
+            assert!(reservation.validate(&tx).is_err());
+            assert!(reservation.complete(&tx, WROTE_AT).is_err());
+            assert_eq!(counters(&tx, message.message_id), (0, 0, None));
+            let settled = get_message(&tx, message.message_id).unwrap();
+            assert_eq!(settled.status, MessageStatus::Uncertain);
+            assert_eq!(settled.status_timestamp, WROTE_AT);
+            tx.commit().unwrap();
+        }
+
+        #[test]
+        fn preview_reservation_restart_retires_only_unsettled_attempts() {
+            for (case, completed) in [
+                ("before result", 0),
+                ("between parts", 1),
+                ("after final commit", 2),
+            ] {
+                let dir = TempDir::new().unwrap();
+                let mut conn = initialized_file_conn(&dir);
+                let (message, mut reservation) = enqueue(&mut conn);
+                let follow_up = send_message(
+                    &mut conn,
+                    reservation.recipient,
+                    reservation.recipient,
+                    "next",
+                )
+                .unwrap();
+                let tx = conn.transaction_with_behavior(Immediate).unwrap();
+                reservation.reserve(&tx, RESERVED_AT).unwrap();
+                tx.commit().unwrap();
+                for _ in 0..completed {
+                    let tx = conn.transaction_with_behavior(Immediate).unwrap();
+                    reservation.complete(&tx, WROTE_AT).unwrap();
+                    tx.commit().unwrap();
+                    reservation.written += 1;
+                }
+                let path = conn.path().unwrap().to_owned();
+                drop(conn);
+                let mut conn = crate::db::connect(&format!("sqlite:///{path}")).unwrap();
+                let tx = conn.transaction_with_behavior(Immediate).unwrap();
+                let (retired, status, stamp) = if completed == 2 {
+                    (None, MessageStatus::Sent, WROTE_AT)
+                } else {
+                    (
+                        Some(message.message_id),
+                        MessageStatus::Uncertain,
+                        RESERVED_AT,
+                    )
+                };
+                assert_eq!(
+                    retire_preview(&tx, reservation.recipient).unwrap(),
+                    retired,
+                    "{case}"
+                );
+                assert_eq!(
+                    retire_preview(&tx, reservation.recipient).unwrap(),
+                    None,
+                    "{case}"
+                );
+                tx.commit().unwrap();
+                let settled = get_message(&conn, message.message_id).unwrap();
+                assert_eq!(settled.status, status, "{case}");
+                assert_eq!(settled.status_timestamp, stamp, "{case}");
+                assert_eq!(counters(&conn, message.message_id), (0, 0, None), "{case}");
+                assert_eq!(
+                    oldest_queued_message(&conn, reservation.recipient).unwrap(),
+                    Some(follow_up),
+                    "{case}"
+                );
+            }
+        }
+
+        #[test]
+        fn preview_reservation_failed_result_commit_leaves_the_precommitted_boundary() {
+            let mut conn = initialized_memory_conn();
+            let (message, mut reservation) = enqueue(&mut conn);
+            let tx = conn.transaction_with_behavior(Immediate).unwrap();
+            reservation.reserve(&tx, RESERVED_AT).unwrap();
+            tx.commit().unwrap();
+            for (case, written) in [("intermediate", 0), ("final", 1)] {
+                reservation.written = written;
+                conn.commit_hook(Some(|| true)).unwrap();
+                let tx = conn.transaction_with_behavior(Immediate).unwrap();
+                reservation.complete(&tx, WROTE_AT).unwrap();
+                assert!(tx.commit().is_err(), "{case}");
+                conn.commit_hook(None::<fn() -> bool>).unwrap();
+                assert_eq!(
+                    get_message(&conn, message.message_id).unwrap(),
+                    message,
+                    "{case}"
+                );
+                assert_eq!(
+                    counters(&conn, message.message_id),
+                    (2, written, Some(RESERVED_AT.into())),
+                    "{case}"
+                );
+                let tx = conn.transaction_with_behavior(Immediate).unwrap();
+                reservation.complete(&tx, WROTE_AT).unwrap();
+                tx.commit().unwrap();
+            }
+        }
+    }
+
     #[test]
     fn send_and_show_preserve_the_complete_body_and_queued_state() {
         let mut conn = initialized_memory_conn();

@@ -705,6 +705,96 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
+    #[test]
+    fn preview_reservation_recovery_retires_the_head_after_exclusive_takeover() {
+        use crate::broker;
+
+        for (name, missing_runtime, completed_first_part) in [
+            ("ordinary takeover before result", false, false),
+            ("ordinary takeover between parts", false, true),
+            ("missing runtime before result", true, false),
+            ("missing runtime between parts", true, true),
+        ] {
+            let mut case = Case::new();
+            let before = case.fixture.run.clone();
+            let conn = &mut case.fixture.conn;
+            let head =
+                broker::send_message(conn, before.director_member_id, before.member_id, "head")
+                    .unwrap();
+            let follow_up = broker::send_message(
+                conn,
+                before.director_member_id,
+                before.member_id,
+                "follow-up",
+            )
+            .unwrap();
+            let reservation = broker::PreviewReservation {
+                recipient: before.member_id,
+                message_id: head.message_id,
+                total: 2,
+                written: 0,
+            };
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            reservation.reserve(&tx, NOW).unwrap();
+            tx.commit().unwrap();
+            if completed_first_part {
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .unwrap();
+                reservation.complete(&tx, &head.created_at).unwrap();
+                tx.commit().unwrap();
+            }
+
+            let mut host = new_host();
+            let report = recover_member_with_host(
+                conn,
+                &case.settings,
+                before.member_id,
+                host.deadline,
+                &mut host,
+            )
+            .unwrap();
+            assert!(
+                matches!(report.outcome, RecoveryOutcome::LiveOrUnreachable),
+                "{name}"
+            );
+            assert_eq!(
+                storage::get_run(conn, before.run_id).unwrap().owner(),
+                before.owner(),
+                "{name}"
+            );
+            assert_eq!(
+                broker::get_message(conn, head.message_id).unwrap(),
+                head,
+                "{name}"
+            );
+
+            case.release();
+            if missing_runtime {
+                std::fs::remove_file(&case.artifacts.paths.owner_lock).unwrap();
+            }
+            let report = case.recover(&mut new_host()).unwrap();
+            assert!(
+                matches!(report.outcome, RecoveryOutcome::Recovered),
+                "{name}"
+            );
+            let conn = &case.fixture.conn;
+            let current = storage::get_run(conn, before.run_id).unwrap();
+            assert_eq!(current.owner_kind, OwnerKind::Reconciler, "{name}");
+            assert_eq!(current.owner_epoch, before.owner_epoch + 1, "{name}");
+            let settled = broker::get_message(conn, head.message_id).unwrap();
+            assert_eq!(settled.status, broker::MessageStatus::Uncertain, "{name}");
+            assert_eq!(settled.status_timestamp, NOW, "{name}");
+            assert_eq!(
+                broker::oldest_queued_message(conn, before.member_id).unwrap(),
+                Some(follow_up),
+                "{name}"
+            );
+        }
+    }
+
     mod unpublished_history {
         use crate::runtime::recovery::test_support::descriptor::identity as metadata;
         use crate::runtime::recovery::test_support::relationships::retained_history;

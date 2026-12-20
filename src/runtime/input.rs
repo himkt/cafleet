@@ -5696,6 +5696,44 @@ pub(super) fn receive_input_expiration(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_disarmed_partial_message_releases_queued_input_after_manual_submit() {
+        use crate::broker::MessageStatus::Uncertain;
+        use crate::runtime::service::test_support::scenario::{Paint, Runner, Step};
+        use std::time::Duration;
+
+        const BODY: &str = "partially typed notification";
+        const PROMPT: &str = "explicit prompt after clearance";
+        let mut runner = Runner::message_runner(Paint::Empty);
+        runner.child.write_limit = Some(20);
+        runner.child.write_stop_after = Some(20);
+        runner.step(Step::Message(BODY));
+        runner.run_for(Duration::from_secs(1));
+        let literal = runner.message_line(BODY);
+        let prefix = &literal.as_bytes()[..20];
+        assert_eq!(runner.child.written, prefix);
+        assert_eq!(runner.message_status(BODY), Uncertain);
+
+        runner.child.write_limit = None;
+        runner.child.write_stop_after = None;
+        runner.step(Step::Prompt {
+            key: "prompt:after-disarmed-message",
+            literal: PROMPT,
+        });
+        runner.repaint(Paint::Empty);
+        runner.run_for(Duration::from_secs(2));
+        assert_eq!(runner.child.written, prefix);
+
+        runner.set_paint(Paint::Whole);
+        runner.step(Step::Type(b"\r"));
+        runner.run_for(Duration::from_secs(3));
+        assert_eq!(
+            runner.child.written,
+            [prefix, b"\r", PROMPT.as_bytes(), b"\r"].concat()
+        );
+        assert_eq!(runner.message_status(BODY), Uncertain);
+    }
+
+    #[test]
     fn staged_bracketed_message_submits_on_the_first_inspection_after_paste_mode_returns() {
         use crate::broker::MessageStatus::Sent;
         use crate::coding_agent::terminal::LiteralFraming;
@@ -10832,6 +10870,10 @@ mod tests {
                 }
             }
             impl PtyIo for Pty {
+                fn wait_writable(&mut self, _: Instant) -> io::Result<()> {
+                    Ok(())
+                }
+
                 fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
                     assert!(!bytes.is_empty());
                     self.offers.push(bytes.to_vec());

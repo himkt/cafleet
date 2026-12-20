@@ -1791,6 +1791,38 @@ pub(crate) mod test_support {
         state.snapshot()
     }
 
+    pub(crate) const CLAUDE_BASH_AUTO_TIP_RULE: &str = "claude-bash-permission-auto-tip";
+    pub(crate) const CLAUDE_BASH_AUTO_TIP_OPERATION: &str = "/usr/bin/touch  disposable.marker";
+
+    pub(crate) fn claude_bash_auto_tip_rows(wrapped: bool) -> Vec<String> {
+        let mut rows = vec![
+            " Bash command".to_owned(),
+            "╌".repeat(50),
+            format!(" {CLAUDE_BASH_AUTO_TIP_OPERATION}"),
+            "╌".repeat(50),
+            String::new(),
+            " Do you want to proceed?".to_owned(),
+            " ❯ 1. Yes".to_owned(),
+            "   2. Yes, and don’t ask again for: /usr/bin/touch *".to_owned(),
+        ];
+        let tip = "   3. Yes, and switch to auto mode · auto mode handles";
+        if wrapped {
+            rows.extend([tip.to_owned(), "      these prompts for you".to_owned()]);
+        } else {
+            rows.push(format!("{tip} these prompts for you"));
+        }
+        rows.extend([
+            "   4. No".to_owned(),
+            String::new(),
+            " Esc to cancel · Tab to amend".to_owned(),
+        ]);
+        rows
+    }
+
+    pub(crate) fn claude_bash_auto_tip_frame(rows: &[String]) -> Vec<u8> {
+        format!("\x1b[2J\x1b[5;1H{}\x1b[11;2H", rows.join("\r\n")).into_bytes()
+    }
+
     pub(crate) fn fixture_lines(id: &str) -> Vec<String> {
         bundled_fixture_value(id)["lines"]
             .as_array()

@@ -601,6 +601,60 @@ mod tests {
     }
 
     #[test]
+    fn preview_reservation_director_remove_retires_the_head_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = initialized_file_conn(&dir);
+        let launch = Launch::new(&conn);
+        let bound = launch.bind(&mut conn);
+        let director = bound.director_id;
+        let head = broker::send_message(&mut conn, director, director, "head").unwrap();
+        let follow_up = broker::send_message(&mut conn, director, director, "follow-up").unwrap();
+        let reserved_at = broker::MessageRecord::FIXTURE_STAMP;
+        let reservation = broker::PreviewReservation {
+            recipient: director,
+            message_id: head.message_id,
+            total: 2,
+            written: 0,
+        };
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        reservation.reserve(&tx, reserved_at).unwrap();
+        tx.commit().unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_session_remove BEFORE DELETE ON director_sessions
+             BEGIN SELECT RAISE(ABORT, 'injected session removal failure'); END;",
+        )
+        .unwrap();
+        assert!(launch.session.remove(&conn).is_err());
+        assert_eq!(launch.session.binding(&conn).unwrap(), Some(bound));
+        assert_eq!(broker::get_message(&conn, head.message_id).unwrap(), head);
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        reservation.validate(&tx).unwrap();
+        tx.rollback().unwrap();
+        conn.execute_batch("DROP TRIGGER reject_session_remove")
+            .unwrap();
+
+        launch.stop_native();
+        launch.session.remove(&conn).unwrap();
+        let sessions: i64 = conn
+            .query_row("SELECT count(*) FROM director_sessions", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(sessions, 0);
+        let settled = broker::get_message(&conn, head.message_id).unwrap();
+        assert_eq!(settled.status, broker::MessageStatus::Uncertain);
+        assert_eq!(settled.status_timestamp, reserved_at);
+        assert_eq!(
+            broker::oldest_queued_message(&conn, director).unwrap(),
+            Some(follow_up)
+        );
+    }
+
+    #[test]
     fn competing_registration_rechecks_the_binding_under_the_writer_lock() {
         let dir = tempfile::tempdir().unwrap();
         let mut conn = initialized_file_conn(&dir);

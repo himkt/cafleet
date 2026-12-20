@@ -253,6 +253,60 @@ mod tests {
     }
 
     #[test]
+    fn preview_reservation_fleet_deletion_retires_the_dead_director_binding() {
+        use crate::db::test_support::initialized_file_conn;
+        use crate::runtime::director_session::test_support::Launch;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = initialized_file_conn(&dir);
+        let launch = Launch::new(&conn);
+        let bound = launch.bind(&mut conn);
+        let director = bound.director_id;
+        let head = broker::send_message(&mut conn, director, director, "head").unwrap();
+        let follow_up = broker::send_message(&mut conn, director, director, "follow-up").unwrap();
+        let reserved_at = broker::MessageRecord::FIXTURE_STAMP;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        broker::PreviewReservation {
+            recipient: director,
+            message_id: head.message_id,
+            total: 2,
+            written: 0,
+        }
+        .reserve(&tx, reserved_at)
+        .unwrap();
+        tx.commit().unwrap();
+        launch.stop_native();
+        let changed = conn.execute(
+            "UPDATE director_sessions SET runner_pid=native_pid,runner_started_at=native_started_at WHERE fleet_id=?1",
+            [bound.fleet_id],
+        )
+        .unwrap();
+        assert_eq!(changed, 1);
+
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        delete_fleet_rows(&tx, bound.fleet_id).unwrap();
+        tx.commit().unwrap();
+
+        let binding: Option<i64> = conn
+            .query_row("SELECT fleet_id FROM director_sessions", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(binding, None);
+        let settled = broker::get_message(&conn, head.message_id).unwrap();
+        assert_eq!(settled.status, broker::MessageStatus::Uncertain);
+        assert_eq!(settled.status_timestamp, reserved_at);
+        assert_eq!(
+            broker::get_message(&conn, follow_up.message_id).unwrap(),
+            follow_up
+        );
+    }
+
+    #[test]
     fn registration_is_atomic_at_every_stage_and_preserves_identity() {
         for trigger in [
             "BEFORE INSERT ON fleets",
