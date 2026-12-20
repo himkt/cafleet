@@ -27,7 +27,7 @@ use crate::db::with_database_budget;
 use crate::error::CafleetError;
 use crate::pane_lock::PaneLock;
 use crate::runtime::preview::{
-    Continuation, Delivery, DeliveryController, MessageDelivery, MessagePty, Preview,
+    Continuation, Delivery, DeliveryController, MessageDelivery, MessagePty, Preview, PreviewOwner,
 };
 use crate::runtime::*;
 use crate::time::Deadline;
@@ -2336,7 +2336,11 @@ impl InputCoordinator {
 
     pub(super) fn preview_due(&mut self, now: Instant, inbox_enabled: bool) -> (bool, bool) {
         let inbox = inbox_enabled && self.delivery.due(now);
-        (inbox, self.marker.due(now))
+        let draft = self.marker.due(now);
+        if draft {
+            self.marker.release_saved_clearance();
+        }
+        (inbox, draft)
     }
 
     pub(super) fn message_occupied(&self) -> bool {
@@ -2345,6 +2349,42 @@ impl InputCoordinator {
 
     pub(crate) fn message_delivery(&self) -> Option<MessageDelivery> {
         self.delivery.message_delivery()
+    }
+
+    fn preview_owner(&self) -> PreviewOwner {
+        PreviewOwner::Member(stable_run_identity(&self.run), self.placement.clone())
+    }
+
+    pub(super) fn message_accounting_pending(&self) -> bool {
+        self.delivery.pending()
+    }
+
+    pub(super) fn retry_message_accounting(&mut self, conn: &mut Connection) {
+        let owner = self.preview_owner();
+        if let Some((id, diagnostic)) =
+            self.delivery
+                .retry(&mut self.marker, conn, &owner, &self.database_url, self.services.clock.as_ref(), |tx| {
+                    Self::validate_run_binding(tx, &self.run, &self.placement, &self.lock)?;
+                    Ok(true)
+                })
+        {
+            self.record_diagnostic(
+                storage::RunnerDiagnosticSource::PreviewSweep,
+                &format!("message {id}: {diagnostic}"),
+            );
+        }
+    }
+
+    pub(super) fn preview_retirement(
+        &self,
+        conn: &Connection,
+    ) -> Result<Option<&crate::broker::PreviewAttempt>> {
+        let attempt = self.delivery.retirement_for(&self.preview_owner());
+        if attempt.is_some() {
+            self.validate_receipt_owner(conn)?;
+            self.validate_preview_teardown(conn)?;
+        }
+        Ok(attempt)
     }
 
     fn message_blocks_explicit(&self) -> bool {
@@ -2442,8 +2482,10 @@ impl InputCoordinator {
         let before_pointer = transport.pointer_generation();
         let allow_enter = self.can_enter_message();
         let allow_stage = allow_stage && self.can_stage_message() && !explicit_literal_blocks;
+        let owner = self.preview_owner();
         let result = Delivery {
             recipient: self.run.member_id,
+            owner: &owner,
             pane: Some((&self.database_url, &self.placement)),
             plan: &plan,
             framing: if transport.bracketed_paste() {

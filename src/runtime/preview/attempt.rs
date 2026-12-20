@@ -1,22 +1,26 @@
 use std::io::ErrorKind;
 use std::time::Instant;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, DropBehavior};
 
 use crate::broker::PreviewReservation;
 use crate::coding_agent::terminal::LiteralFraming;
 use crate::error::CafleetError;
 
-use super::super::marker::{Activity, close_paste};
+use super::super::marker::{Activity, WriteEvidence, close_paste};
 use super::super::transport::{DrainedInput, InputDrain, PreviewReadiness};
 use super::super::{ByteInput, ProgrammaticWrite, PtyIo, Result, Transport, error, io_error};
+use super::accounting::{self, Accounting};
 use super::{Continuation, MessagePty, Preview, preview_transaction};
 use crate::time::Clock;
 
 pub(super) enum LiteralResult {
-    Committed,
+    Complete {
+        evidence: WriteEvidence,
+        completed_at: String,
+        accounting: Accounting,
+    },
     Deferred,
-    RecordingFailed(CafleetError),
 }
 
 enum WriteStep {
@@ -31,6 +35,7 @@ pub(super) struct LiteralAttempt<'a> {
     insertion: String,
     initial: &'a Preview,
     activity: Activity,
+    framing: LiteralFraming,
     paste_mode: bool,
     echoed: usize,
     pub(super) offset: usize,
@@ -58,6 +63,7 @@ impl<'a> LiteralAttempt<'a> {
             insertion,
             initial,
             activity: Activity::read(transport),
+            framing,
             paste_mode: transport.bracketed_paste(),
             echoed: 0,
             offset: 0,
@@ -131,6 +137,8 @@ impl<'a> LiteralAttempt<'a> {
         io: &mut MessagePty<'_, I, P>,
         proof: DrainedInput,
         reservation: &PreviewReservation,
+        reserved_at: &str,
+        sender: i64,
         deadline: Instant,
         valid: &mut impl FnMut(&Connection) -> Result<bool>,
         blocked: impl Fn() -> bool,
@@ -148,7 +156,10 @@ impl<'a> LiteralAttempt<'a> {
                 let fresh = refresh(io, deadline, self.verified_chat)?;
                 if !matches!(fresh.drain, InputDrain::Quiescent)
                     || blocked()
-                    || fresh.preview.as_ref().is_some_and(|preview| !self.matches_editor(preview))
+                    || fresh
+                        .preview
+                        .as_ref()
+                        .is_some_and(|preview| !self.matches_editor(preview))
                 {
                     return Ok(LiteralResult::Deferred);
                 }
@@ -162,8 +173,8 @@ impl<'a> LiteralAttempt<'a> {
             {
                 return Ok(LiteralResult::Deferred);
             }
-            let step = preview_transaction(conn, deadline, valid, |tx| {
-                reservation.validate(&tx)?;
+            let step = preview_transaction(conn, deadline, valid, |mut tx| {
+                reservation.validate(&tx, reserved_at)?;
                 if blocked() {
                     return Ok(WriteStep::Stop(LiteralResult::Deferred));
                 }
@@ -179,9 +190,7 @@ impl<'a> LiteralAttempt<'a> {
                     }
                     _ => return Ok(WriteStep::Stop(LiteralResult::Deferred)),
                 }
-                if self.offset == 0 {
-                    self.stamp = Some(io.clock.wall_stamp());
-                }
+                self.stamp.get_or_insert_with(|| io.clock.wall_stamp());
                 let write = io.transport.write_preview(
                     &proof,
                     io.pty,
@@ -192,12 +201,23 @@ impl<'a> LiteralAttempt<'a> {
                     Ok(ProgrammaticWrite::Complete { bytes }) => {
                         assert_eq!(bytes, self.frame.len() - self.offset);
                         self.offset += bytes;
-                        let recorded = reservation
-                            .complete(&tx, &io.clock.wall_stamp())
-                            .and_then(|()| tx.commit().map_err(Into::into));
-                        Ok(WriteStep::Stop(match recorded {
-                            Ok(()) => LiteralResult::Committed,
-                            Err(cause) => LiteralResult::RecordingFailed(cause),
+                        let completed_at = io.clock.wall_stamp();
+                        let evidence = WriteEvidence::capture(
+                            reservation.message_id,
+                            usize::try_from(reservation.written)
+                                .expect("written count fits the part index"),
+                            sender,
+                            self.framing,
+                            io.transport,
+                            Some(self.verified_chat),
+                        );
+                        let accounting =
+                            accounting::record(&tx, reservation, reserved_at, &completed_at);
+                        tx.set_drop_behavior(DropBehavior::Ignore);
+                        Ok(WriteStep::Stop(LiteralResult::Complete {
+                            evidence,
+                            completed_at,
+                            accounting,
                         }))
                     }
                     Ok(ProgrammaticWrite::Partial { bytes }) => {

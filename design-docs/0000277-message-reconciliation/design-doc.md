@@ -1,7 +1,7 @@
 # Reconcile message delivery and submission independently
 
 **Status**: In Progress
-**Progress**: 3/9 tasks complete
+**Progress**: 4/9 tasks complete
 **Last Updated**: 2026-12-20
 
 ## Overview
@@ -121,7 +121,7 @@ Service status sockets in the existing serialized relay loop after transport and
 
 ### Step 3: Reconcile complete writes
 
-- [ ] Capture original write evidence and implement the accounting-only retry and permanent fence. Match the original owner and reservation on every attempt, retain editor clearance across either resolution and pass matching live attempt evidence into uncertainty retirement. <!-- completed: -->
+- [x] Capture original write evidence and implement the accounting-only retry and permanent fence. Match the original owner and reservation on every attempt, retain editor clearance across either resolution and pass matching live attempt evidence into uncertainty retirement. <!-- completed: 2026-12-20T18:30 -->
 
 ### Step 4: Expose delivery state
 

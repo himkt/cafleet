@@ -2,9 +2,9 @@ use super::preview::{Delivery, DeliveryReport, MessagePty, Preview, preview_tran
 use super::transport::{DrainedInput, PreviewReadiness};
 use super::{ByteInput, ProgrammaticWrite};
 use super::{PtyIo, Result, ScreenSnapshot, Transport, ensure, error, io_error, nap_until};
-use crate::error::CafleetError;
 use crate::coding_agent::detector::NotificationText;
 use crate::coding_agent::terminal::LiteralFraming;
+use crate::error::CafleetError;
 use cafleet_terminal::input::{PASTE_END, PASTE_START};
 use rusqlite::Connection;
 use std::sync::Arc;
@@ -73,6 +73,17 @@ pub(super) enum SubmissionOutcome {
     Enter(DeliveryReport),
 }
 
+pub(super) enum WrittenPart {
+    Committed,
+    AwaitingAccounting,
+    Disarmed,
+}
+
+pub(super) enum AccountingResolution {
+    Committed,
+    Fenced,
+}
+
 pub(super) struct WriteEvidence {
     pub(super) message_id: i64,
     pub(super) part_index: usize,
@@ -110,6 +121,9 @@ struct Staged {
     sender_id: i64,
     framing: LiteralFraming,
     phase: SlotPhase,
+    awaiting_accounting: bool,
+    qualified_clearance: bool,
+    original_submit: u64,
     chat_proof: Option<Arc<()>>,
     payload_boundary: u64,
     verified_submit: u64,
@@ -188,7 +202,10 @@ impl SubmissionController {
             self.next_inspection = None;
             return false;
         };
-        if self.next_inspection.is_some_and(|(previous, at)| part == previous && now < at) {
+        if self
+            .next_inspection
+            .is_some_and(|(previous, at)| part == previous && now < at)
+        {
             return false;
         }
         self.next_inspection = Some((part, now + Duration::from_millis(50)));
@@ -198,7 +215,11 @@ impl SubmissionController {
     #[cfg(test)]
     pub(super) fn wake(&self, now: Instant) -> Option<Instant> {
         let part = self.occupied_part()?;
-        Some(self.next_inspection.filter(|(previous, _)| *previous == part).map_or(now, |(_, at)| at))
+        Some(
+            self.next_inspection
+                .filter(|(previous, _)| *previous == part)
+                .map_or(now, |(_, at)| at),
+        )
     }
 
     pub(super) fn requires_paste(&self) -> bool {
@@ -217,15 +238,15 @@ impl SubmissionController {
     ) {
         self.occupy(
             WriteEvidence::capture(
-            message_id,
-            0,
-            sender_id,
-            framing,
-            transport,
-            Some(transport.screen_seq()),
+                message_id,
+                0,
+                sender_id,
+                framing,
+                transport,
+                Some(transport.screen_seq()),
             ),
             transport,
-            true,
+            WrittenPart::Committed,
         );
     }
 
@@ -239,16 +260,9 @@ impl SubmissionController {
         verified_chat: Option<u64>,
     ) {
         self.occupy(
-            WriteEvidence::capture(
-            message_id,
-            0,
-            sender_id,
-            framing,
+            WriteEvidence::capture(message_id, 0, sender_id, framing, transport, verified_chat),
             transport,
-            verified_chat,
-            ),
-            transport,
-            false,
+            WrittenPart::Disarmed,
         );
     }
 
@@ -256,7 +270,7 @@ impl SubmissionController {
         &mut self,
         evidence: WriteEvidence,
         transport: &Transport,
-        accounted: bool,
+        state: WrittenPart,
     ) {
         assert!(!self.busy(), "message would overlap an occupied editor");
         let chat_proof = evidence.verified_chat.map(|sequence| {
@@ -269,11 +283,16 @@ impl SubmissionController {
             part_index: evidence.part_index,
             sender_id: evidence.sender_id,
             framing: evidence.framing,
-            phase: if accounted {
+            phase: if matches!(state, WrittenPart::Committed) {
                 SlotPhase::AwaitingEnter
             } else {
-                SlotPhase::AwaitingClearance { submit_boundary: None }
+                SlotPhase::AwaitingClearance {
+                    submit_boundary: None,
+                }
             },
+            awaiting_accounting: matches!(state, WrittenPart::AwaitingAccounting),
+            qualified_clearance: false,
+            original_submit: evidence.activity.submit,
             chat_proof,
             payload_boundary: evidence.payload_boundary,
             verified_submit: evidence.activity.submit,
@@ -282,6 +301,36 @@ impl SubmissionController {
             quiet: None,
             attempts: 0,
         });
+    }
+
+    pub(super) fn resolve_accounting(
+        &mut self,
+        part: (i64, usize),
+        resolution: AccountingResolution,
+    ) {
+        assert_eq!(self.occupied_part(), Some(part));
+        let draft = self
+            .staged
+            .as_mut()
+            .expect("accounting requires an occupied part");
+        assert!(draft.awaiting_accounting);
+        draft.awaiting_accounting = false;
+        if matches!(resolution, AccountingResolution::Committed)
+            && draft.activity.submit == draft.original_submit
+        {
+            draft.phase = SlotPhase::AwaitingEnter;
+        }
+    }
+
+    pub(super) fn release_saved_clearance(&mut self) {
+        if self
+            .staged
+            .as_ref()
+            .is_some_and(|draft| draft.qualified_clearance && !draft.awaiting_accounting)
+        {
+            self.staged = None;
+            self.next_inspection = None;
+        }
     }
 
     pub(super) fn cancel(&mut self) {
@@ -316,11 +365,14 @@ impl SubmissionController {
         if draft.activity != activity {
             draft.quiet = None;
             if draft.activity.submit != activity.submit {
-                draft.disarm();
+                draft.phase = SlotPhase::AwaitingClearance {
+                    submit_boundary: None,
+                };
             }
             draft.activity = activity;
         }
         if let Some((submit, boundary)) = transport.verified_manual_submit()
+            && submit == activity.submit
             && submit > draft.verified_submit
         {
             draft.verified_submit = submit;
@@ -388,7 +440,11 @@ impl SubmissionController {
                 return true;
             }
             Some(Candidate::Empty) => {
-                self.staged = None;
+                if draft.awaiting_accounting {
+                    draft.qualified_clearance = true;
+                } else {
+                    self.staged = None;
+                }
                 return false;
             }
             Some(Candidate::OtherText) => {}
@@ -448,7 +504,8 @@ impl SubmissionController {
         let report = preview_transaction(conn, turn.deadline, valid, |tx| {
             if blocked()
                 || !matches!(
-                    io.transport.preview_ready(proof, io.outer, io.pty, turn.deadline)?,
+                    io.transport
+                        .preview_ready(proof, io.outer, io.pty, turn.deadline)?,
                     PreviewReadiness::Ready
                 )
                 || blocked()
@@ -456,18 +513,26 @@ impl SubmissionController {
                 self.reset_quiet();
                 return Ok(DeliveryReport::held("draining"));
             }
-            let write = io.transport.write_preview(proof, io.pty, turn.plan.submit(), turn.deadline);
+            let write =
+                io.transport
+                    .write_preview(proof, io.pty, turn.plan.submit(), turn.deadline);
             if matches!(write, Err(CafleetError::DeadlineExceeded)) {
                 return Ok(DeliveryReport::held("draining"));
             }
-            self.attempt(io.transport, matches!(write, Ok(ProgrammaticWrite::Pending)));
+            self.attempt(
+                io.transport,
+                matches!(write, Ok(ProgrammaticWrite::Pending)),
+            );
             drop(tx);
             let mut report = DeliveryReport::held("ready");
             let diagnostic = match write {
                 Ok(ProgrammaticWrite::Partial { bytes }) => {
                     Some(format!("short message Enter write after {bytes} bytes"))
                 }
-                Err(cause) => Some(format!("uncertain message Enter write: {}", cause.message())),
+                Err(cause) => Some(format!(
+                    "uncertain message Enter write: {}",
+                    cause.message()
+                )),
                 _ => None,
             };
             if let Some(diagnostic) = diagnostic {

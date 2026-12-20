@@ -1,7 +1,10 @@
 use super::director_session::{Binding, Sample, Session, launch_ancestry};
 use super::director_status::{DirectorDelivery, DirectorDeliveryState, StatusEndpoint};
 use super::marker::SubmissionController;
-use super::preview::{Continuation, Delivery, DeliveryController, MessageDeliveryState, MessagePty, Preview};
+use super::preview::{
+    Continuation, Delivery, DeliveryController, MessageDeliveryState, MessagePty, Preview,
+    PreviewOwner, preview_database,
+};
 use super::service::SignalGuards;
 use super::*;
 use crate::coding_agent::detector::ComposerSource;
@@ -131,7 +134,8 @@ impl Relay {
         });
         if let Some((mut director, conn)) = delivery {
             drop(director.status.take());
-            if let Err(cause) = director.session.remove(&conn) {
+            let evidence = director.delivery.director_retirement(&director.session);
+            if let Err(cause) = director.session.remove_with_preview(&conn, evidence) {
                 eprintln!("Director session cleanup failed: {cause}");
             }
         }
@@ -396,12 +400,13 @@ impl<T: RelayTerminal, P: PtyIo> Relay<T, P> {
 }
 
 struct Director {
-    session: Session,
+    session: Rc<Session>,
     settings: Settings,
     agent: CodingAgent,
     pty_capability: &'static DirectorPty,
     detector: Detector,
     binding: Option<Binding>,
+    last_binding: Option<Binding>,
     binding_available: bool,
     status: Option<StatusEndpoint>,
     marker: SubmissionController,
@@ -421,12 +426,13 @@ impl Director {
         now: Instant,
     ) -> Self {
         Self {
-            session,
+            session: Rc::new(session),
             settings,
             agent,
             pty_capability,
             detector: Detector::new(agent, Some(version)),
             binding: None,
+            last_binding: None,
             binding_available: false,
             status: None,
             marker: SubmissionController::new(),
@@ -489,57 +495,101 @@ impl Director {
         let occupied = self.marker.busy();
         let inbox_due = self.delivery.due(now);
         let draft_due = self.marker.due(now);
+        if draft_due {
+            self.marker.release_saved_clearance();
+        }
+        let retry_accounting = inbox_due && self.delivery.pending();
+        let mut accounting_owner_loss = None;
         if inbox_due {
             self.binding_available = false;
-            let refresh = (|| {
+            let deadline = Deadline::until(io.clock.now() + Duration::from_millis(200));
+            let refresh = preview_database(conn, deadline, |conn| {
                 let tx = conn.transaction()?;
                 let binding = self.session.binding(&tx)?;
                 tx.commit()?;
-                Ok::<_, CafleetError>(binding)
-            })();
+                Ok(binding)
+            });
             match refresh {
                 Ok(binding) => {
                     self.binding_available = true;
                     if binding != self.binding {
                         self.status = None;
+                        if binding.is_some() {
+                            self.last_binding.clone_from(&binding);
+                        }
                         self.binding = binding;
-                        self.delivery.lose_owner();
-                        self.marker.cancel();
+                        if retry_accounting {
+                            accounting_owner_loss = Some(error("Director binding changed before message accounting"));
+                        } else {
+                            self.delivery.binding_changed(&mut self.marker);
+                        }
                         self.last_error = None;
                         self.reason = "composer_busy";
                     }
                     if self.status.is_none()
                         && let Some(binding) = &self.binding
                     {
-                        self.status = StatusEndpoint::bind(self.session.status_identity(binding)?).ok();
+                        self.status =
+                            StatusEndpoint::bind(self.session.status_identity(binding)?).ok();
                     }
                 }
                 Err(cause) if cause.transient_storage() => {
                     self.reason = "storage_unavailable";
-                    self.marker.reset_quiet();
+                }
+                Err(cause) if retry_accounting || self.delivery.fenced() => {
+                    self.status = None;
+                    self.binding = None;
+                    self.reason = "storage_unavailable";
+                    accounting_owner_loss = Some(cause);
                 }
                 Err(cause) => return Err(cause),
             }
         }
-        let Some(binding) = self.binding.clone() else {
-            return Ok(());
-        };
         if io.observer.failed {
             if self.binding_available {
                 self.reason = "composer_busy";
             }
-        } else if draft_due || (inbox_due && !occupied && self.binding_available) {
+        } else if (draft_due || (inbox_due && !occupied && self.binding_available))
+            && let Some(binding) = self.binding.clone().or_else(|| self.last_binding.clone())
+        {
             self.drive(io, conn, &binding, now)?;
         }
-        if self.binding_available && now >= self.next_sample {
+        if retry_accounting && !io.terminate.load(Ordering::Acquire) {
+            if let Some(cause) = accounting_owner_loss {
+                let id = self.delivery.message_delivery()
+                    .expect("accounting owner loss requires pending message evidence")
+                    .message_id;
+                self.delivery.binding_changed(&mut self.marker);
+                self.record_delivery_diagnostic(id, cause.message().as_ref());
+            } else if let Some(binding) = &self.binding {
+                let owner = PreviewOwner::Director(self.session.clone(), binding.clone());
+                let diagnostic = self.delivery.retry(
+                    &mut self.marker,
+                    conn,
+                    &owner,
+                    &self.settings.database_url,
+                    io.clock.as_ref(),
+                    |tx| Ok(self.session.binding(tx)?.as_ref() == Some(binding)),
+                );
+                if let Some((id, diagnostic)) = diagnostic {
+                    self.record_delivery_diagnostic(id, &diagnostic);
+                } else if !self.delivery.pending() && self.binding_available {
+                    self.reason = "waiting_for_clear";
+                }
+            }
+        }
+        if self.binding_available
+            && now >= self.next_sample
+            && let Some(binding) = &self.binding
+        {
             self.next_sample = now + SAMPLE;
             let screen = io.transport.snapshot();
             let (state, reason, message_id) = self.delivery_sample();
-            if self
-                .session
-                .publish_sample(
+            let deadline = Deadline::until(io.clock.now() + Duration::from_millis(200));
+            if preview_database(conn, deadline, |conn| {
+                self.session.publish_sample(
                     conn,
-                    &binding,
+                    binding,
                     Sample {
                         size: TerminalSize {
                             rows: screen.rows,
@@ -555,7 +605,8 @@ impl Director {
                         uncertain_message_id: self.last_error,
                     },
                 )
-                .is_ok()
+            })
+            .is_ok()
             {
                 self.last_error = None;
             }
@@ -589,13 +640,16 @@ impl Director {
         let (mut input, mut output) = io.terminal.endpoints()?;
         let observer = &mut io.observer;
         let source = ComposerSource::Director(self.pty_capability);
+        let owner = PreviewOwner::Director(session.clone(), binding.clone());
+        let can_write = self.binding.as_ref() == Some(binding);
         let report = Delivery {
             recipient: binding.director_id,
+            owner: &owner,
             pane: Some((&self.settings.database_url, &binding.placement)),
             plan: &plan,
             framing: self.pty_capability.literal_framing(),
-            allow_enter: self.binding_available && !self.delivery.fenced(),
-            allow_stage: self.binding_available,
+            allow_enter: can_write && !self.delivery.fenced(),
+            allow_stage: can_write,
             deadline,
             resize_pending: &|| resize.load(Ordering::Acquire),
         }
@@ -629,8 +683,7 @@ impl Director {
         );
         if binding_lost {
             self.status = None;
-            self.delivery.lose_owner();
-            self.marker.cancel();
+            self.delivery.binding_changed(&mut self.marker);
             self.binding_available = false;
         }
         let report = report?;
@@ -641,10 +694,14 @@ impl Director {
             reason => reason,
         };
         if let Some((id, diagnostic)) = report.diagnostic {
-            eprintln!("Director message {id}: {diagnostic}");
-            self.last_error = Some(id);
+            self.record_delivery_diagnostic(id, &diagnostic);
         }
         Ok(())
+    }
+
+    fn record_delivery_diagnostic(&mut self, id: i64, diagnostic: &str) {
+        eprintln!("Director message {id}: {diagnostic}");
+        self.last_error = Some(id);
     }
 }
 
