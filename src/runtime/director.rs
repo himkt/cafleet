@@ -1,6 +1,7 @@
 use super::director_session::{Binding, Sample, Session, launch_ancestry};
+use super::director_status::{DirectorDelivery, DirectorDeliveryState, StatusEndpoint};
 use super::marker::SubmissionController;
-use super::preview::{Continuation, Delivery, DeliveryController, MessagePty, Preview};
+use super::preview::{Continuation, Delivery, DeliveryController, MessageDeliveryState, MessagePty, Preview};
 use super::service::SignalGuards;
 use super::*;
 use crate::coding_agent::detector::ComposerSource;
@@ -122,17 +123,17 @@ impl Relay {
                     eprintln!("PTY request failed: {cause}");
                 }
             }
-            if !io.observer.failed
-                && let Some((director, conn)) = &mut delivery
-            {
+            if let Some((director, conn)) = &mut delivery {
                 director.advance(io, conn, now)?;
+                director.service_status(io.clock.now());
             }
             Ok(())
         });
-        if let Some((director, conn)) = delivery
-            && let Err(cause) = director.session.remove(&conn)
-        {
-            eprintln!("Director session cleanup failed: {cause}");
+        if let Some((mut director, conn)) = delivery {
+            drop(director.status.take());
+            if let Err(cause) = director.session.remove(&conn) {
+                eprintln!("Director session cleanup failed: {cause}");
+            }
         }
         result
     }
@@ -402,6 +403,7 @@ struct Director {
     detector: Detector,
     binding: Option<Binding>,
     binding_available: bool,
+    status: Option<StatusEndpoint>,
     marker: SubmissionController,
     delivery: DeliveryController,
     next_sample: Instant,
@@ -426,6 +428,7 @@ impl Director {
             detector: Detector::new(agent, Some(version)),
             binding: None,
             binding_available: false,
+            status: None,
             marker: SubmissionController::new(),
             delivery: DeliveryController::default(),
             next_sample: now,
@@ -443,6 +446,34 @@ impl Director {
             self.marker.reset_quiet();
         }
         Ok(())
+    }
+
+    fn delivery_sample(&self) -> (DirectorDeliveryState, &'static str, Option<i64>) {
+        use DirectorDeliveryState::{Held, Ready, Unavailable};
+        if let Some(delivery) = self.delivery.message_delivery() {
+            let state = match delivery.state {
+                MessageDeliveryState::AccountingPending => Held,
+                MessageDeliveryState::Fenced => Unavailable,
+            };
+            return (state, delivery.state.as_str(), Some(delivery.message_id));
+        }
+        let state = match self.reason {
+            "ready" => Ready,
+            "storage_unavailable" => Unavailable,
+            _ => Held,
+        };
+        (state, self.reason, self.marker.message_id())
+    }
+
+    fn service_status(&mut self, now: Instant) {
+        let (delivery_state, reason, message_id) = self.delivery_sample();
+        if let Some(status) = &mut self.status {
+            status.service_with(now, || DirectorDelivery {
+                delivery_state,
+                reason: reason.into(),
+                message_id,
+            });
+        }
     }
 
     fn turn(
@@ -470,10 +501,17 @@ impl Director {
                 Ok(binding) => {
                     self.binding_available = true;
                     if binding != self.binding {
+                        self.status = None;
                         self.binding = binding;
                         self.delivery.lose_owner();
                         self.marker.cancel();
                         self.last_error = None;
+                        self.reason = "composer_busy";
+                    }
+                    if self.status.is_none()
+                        && let Some(binding) = &self.binding
+                    {
+                        self.status = StatusEndpoint::bind(self.session.status_identity(binding)?).ok();
                     }
                 }
                 Err(cause) if cause.transient_storage() => {
@@ -486,17 +524,17 @@ impl Director {
         let Some(binding) = self.binding.clone() else {
             return Ok(());
         };
-        if draft_due || (inbox_due && !occupied && self.binding_available) {
+        if io.observer.failed {
+            if self.binding_available {
+                self.reason = "composer_busy";
+            }
+        } else if draft_due || (inbox_due && !occupied && self.binding_available) {
             self.drive(io, conn, &binding, now)?;
         }
         if self.binding_available && now >= self.next_sample {
             self.next_sample = now + SAMPLE;
             let screen = io.transport.snapshot();
-            let state = match self.reason {
-                "ready" => "ready",
-                "storage_unavailable" => "unavailable",
-                _ => "held",
-            };
+            let (state, reason, message_id) = self.delivery_sample();
             if self
                 .session
                 .publish_sample(
@@ -511,9 +549,9 @@ impl Director {
                             .agent
                             .composer_minimum()
                             .map(|(rows, cols)| TerminalSize { rows, cols }),
-                        state,
-                        reason: self.reason,
-                        message_id: self.marker.message_id(),
+                        state: state.as_str(),
+                        reason,
+                        message_id,
                         uncertain_message_id: self.last_error,
                     },
                 )
@@ -590,6 +628,7 @@ impl Director {
             },
         );
         if binding_lost {
+            self.status = None;
             self.delivery.lose_owner();
             self.marker.cancel();
             self.binding_available = false;

@@ -11,6 +11,7 @@ use crate::broker::stored_enum;
 use crate::coding_agent::terminal::AnswerKey;
 use crate::coding_agent::terminal::ChoiceScope;
 use crate::coding_agent::terminal::valid_choice_id;
+use crate::runtime::preview::MessageDelivery;
 use crate::runtime::*;
 use serde::Deserializer;
 use serde::de::DeserializeOwned;
@@ -51,10 +52,11 @@ pub(crate) fn encode_control_frame(frame: &Value) -> Result<Vec<u8>> {
 }
 
 fn frame_control_body(body: &[u8]) -> Result<Vec<u8>> {
-    ensure(
-        body.len() <= MAX_CONTROL_FRAME,
-        "control frame exceeds size limit",
-    )?;
+    frame_body(body, MAX_CONTROL_FRAME)
+}
+
+pub(super) fn frame_body(body: &[u8], max_length: usize) -> Result<Vec<u8>> {
+    ensure(body.len() <= max_length, "control frame exceeds size limit")?;
     let mut bytes = u32::try_from(body.len())
         .map_err(io_error)?
         .to_be_bytes()
@@ -83,6 +85,7 @@ impl AdmittedControlFrame {
 }
 
 pub(crate) struct ControlDecoder {
+    max_length: usize,
     header: [u8; 4],
     header_len: usize,
     body: Vec<u8>,
@@ -92,7 +95,12 @@ pub(crate) struct ControlDecoder {
 
 impl ControlDecoder {
     pub(crate) fn new() -> Self {
+        Self::with_limit(MAX_CONTROL_FRAME)
+    }
+
+    pub(super) fn with_limit(max_length: usize) -> Self {
         Self {
+            max_length,
             header: [0; 4],
             header_len: 0,
             body: Vec::new(),
@@ -122,7 +130,7 @@ impl ControlDecoder {
                 }
                 let length = usize::try_from(u32::from_be_bytes(self.header)).map_err(io_error)?;
                 ensure(
-                    length <= MAX_CONTROL_FRAME,
+                    length <= self.max_length,
                     "control frame exceeds size limit",
                 )?;
                 self.expected = Some(length);
@@ -494,7 +502,7 @@ impl<'de> Deserialize<'de> for UniqueValue {
     }
 }
 
-fn decode_strict_json(body: &[u8]) -> Result<Value> {
+pub(super) fn decode_strict_json(body: &[u8]) -> Result<Value> {
     serde_json::from_slice::<UniqueValue>(body)
         .map(|value| value.0)
         .map_err(|_| error("malformed or duplicate control JSON fields"))
@@ -1100,6 +1108,17 @@ impl ControlClient {
         Self::connect_in_phase(path, deadline, EndpointPhase::Starting, clock)
     }
 
+    pub(super) fn connect_with_limit(
+        path: &Path,
+        deadline: Instant,
+        clock: &dyn crate::time::Clock,
+        max_length: usize,
+    ) -> Result<Self> {
+        let mut client = Self::connect(path, deadline, clock)?;
+        client.decoder = ControlDecoder::with_limit(max_length);
+        Ok(client)
+    }
+
     fn connect_in_phase(
         path: &Path,
         deadline: Instant,
@@ -1193,7 +1212,7 @@ impl ControlClient {
         check_deadline(clock.now(), deadline)?;
         Ok(reply)
     }
-    fn exchange_bytes(
+    pub(super) fn exchange_bytes(
         &mut self,
         bytes: &[u8],
         deadline: Instant,
@@ -1276,6 +1295,7 @@ pub(crate) struct HealthSnapshot {
     pub(crate) output_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) observation: Option<ObservationHealth>,
+    pub(crate) message_delivery: Option<MessageDelivery>,
 }
 impl HealthSnapshot {
     pub(crate) fn decode(value: Value, run: &RunRecord) -> Result<Self> {
@@ -1287,6 +1307,10 @@ impl HealthSnapshot {
         self.identity.validate(run)?;
         if let Some(observation) = &self.observation {
             observation.validate()?;
+        }
+        if let Some(delivery) = self.message_delivery {
+            ensure(delivery.message_id > 0, "health delivery message ID must be positive")?;
+            ensure(self.child.is_some(), "health delivery requires a started child")?;
         }
         ensure(
             run.runner_pid == Some(self.runner.pid)

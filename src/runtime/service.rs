@@ -1075,6 +1075,7 @@ impl RunnerLoop<'_> {
             child,
             output_seq: self.native.transport.screen_seq(),
             observation,
+            message_delivery: self.coordinator.as_ref().and_then(InputCoordinator::message_delivery),
         };
         serde_json::to_value(health).map_err(io_error)
     }

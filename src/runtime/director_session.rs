@@ -1,4 +1,5 @@
 use super::io_error;
+use super::director_status::StatusIdentity;
 use super::{ProcessIdentity, ProcessTable, TerminalSize, ensure, ensure_same_database, error};
 use crate::broker::{self, Placement};
 use crate::coding_agent::CodingAgent;
@@ -146,6 +147,20 @@ impl Session {
             return Ok(None);
         };
         Ok(Some(self.resolve_binding(conn, fleet_id)?))
+    }
+
+    pub(crate) fn status_identity(&self, binding: &Binding) -> Result<StatusIdentity> {
+        let native = self.native.get().ok_or_else(|| error("missing native Director"))?;
+        Ok(StatusIdentity {
+            database_identity: self.database.clone(),
+            session_id: self.id.clone(),
+            runner_pid: self.runner.pid,
+            runner_start_identity: self.runner.start_identity.clone(),
+            native_pid: native.pid,
+            native_start_identity: native.start_identity.clone(),
+            fleet_id: binding.fleet_id,
+            director_id: binding.director_id,
+        })
     }
 
     fn resolve_binding(&self, conn: &Connection, fleet_id: i64) -> Result<Binding> {
@@ -607,7 +622,7 @@ mod tests {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .unwrap();
-        reservation.validate(&tx).unwrap();
+        reservation.validate(&tx, reserved_at).unwrap();
         tx.rollback().unwrap();
         conn.execute_batch("DROP TRIGGER reject_session_remove")
             .unwrap();
