@@ -115,7 +115,7 @@ Preserve the validation boundary and explicit cause. Missing member/message, ina
 | Command | Purpose | Subject | JSON |
 |---|---|---|---|
 | `setup` | Initialize the version's database and install assets | — | no |
-| `launch -- COMMAND [ARG...]` | Run a command in an interactive PTY | `COMMAND` | no |
+| `launch -- COMMAND [ARG...]` | Run a command in an interactive PTY inside tmux or herdr | `COMMAND` | no |
 | `doctor` | Diagnose multiplexer, database and agent assets | — | yes |
 | `fleet create` | Register the calling Director atomically | — | yes |
 | `fleet list` / `fleet show` | Read fleet registry | `FLEET_ID` for show | yes |
@@ -376,7 +376,9 @@ Recheck the live, unbound session (§ Director launch discovery) inside the regi
 
 `cafleet launch [--database-url URL] -- COMMAND [ARG...]` requires an explicit `--` and a nonempty command token. The command and every argument must be UTF-8. A syntax or encoding error exits 2. Treat every token after the separator as literal child argv, including empty arguments, spaces, leading dashes, an additional `--` and shell metacharacters. The child interprets its arguments. Use an explicit shell command when shell interpretation is wanted.
 
-Require terminal stdin and stdout, or fail with `cafleet launch requires interactive stdin and stdout`. Resolve a bare command through `PATH`, resolving relative entries against the working directory and treating an empty entry as that directory. Choose the first regular file the caller can execute. If no candidate can run and a candidate was denied access, report the permission denial. Resolve a token containing `/` as an absolute path or relative to the working directory and check that the caller can execute that regular file. Require the executable path to be UTF-8 and use it as argv[0]. Terminal and resolution failures exit 1.
+Require terminal stdin and stdout, or fail with `cafleet launch requires interactive stdin and stdout`. Detect a single multiplexer from the environment (§6.5 Backend selection). A terminal or detection failure exits 1 before executable resolution, PTY setup or child spawn. Verify the live pane during Director attachment.
+
+Resolve a bare command through `PATH`, resolving relative entries against the working directory and treating an empty entry as that directory. Choose the first regular file the caller can execute. If no candidate can run and a candidate was denied access, report the permission denial. Resolve a token containing `/` as an absolute path or relative to the working directory and check that the caller can execute that regular file. Require the executable path to be UTF-8 and use it as argv[0]. Resolution failures exit 1.
 
 Prepare the PTY and relay, install signal handlers and enter raw mode. Read the current outer terminal size before spawn and apply any change to both the PTY and the relay's terminal state. Spawn the resolved command with the original argument vector, inherited environment and current working directory. A spawn failure exits 1 with its cause.
 
@@ -1096,7 +1098,7 @@ Use tmux windows or herdr tabs for placement. Invoke the selected program direct
 
 #### Backend selection
 
-During `fleet create`, the relay reads its multiplexer environment. `doctor` reads the caller's environment. Apply §6.3 Caller pane verification, including the shared-server check before selection. Treat an empty variable as absent. `fleet create` uses the backend and server recorded by the verified launch (§6.3 `fleet create`).
+`launch` applies the table below at startup using only the caller's environment. During `fleet create`, the relay reads its multiplexer environment again. `doctor` reads the caller's environment. For registration and `doctor`, apply §6.3 Caller pane verification, including the shared-server check before selection. Treat an empty variable as absent. `fleet create` uses the backend and server recorded by the verified launch (§6.3 `fleet create`).
 
 | `HERDR_ENV` | `TMUX` | Result |
 |---|---|---|

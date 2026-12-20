@@ -8,7 +8,7 @@ For command authority and procedures, see [Member](SKILL.md#member) and the [Dir
 |---|---|---|---|
 | `setup` | Initialize the version's database and install assets | — | no |
 | `doctor` | Diagnose multiplexer, database and agent assets | — | yes |
-| `launch` | Run a command in an interactive PTY | `COMMAND` after `--` | no |
+| `launch` | Run a command in an interactive PTY inside tmux or herdr | `COMMAND` after `--` | no |
 | `fleet create` | Register the calling Director atomically | — | yes |
 | `fleet list` / `fleet show` | Read fleet registry | `FLEET_ID` for show | yes |
 | `fleet delete` | End a fleet's ordinary members, then deregister the fleet | `FLEET_ID` | yes |
@@ -81,7 +81,7 @@ Use recorded broker invocations with a trailing `--database-url URL` to match th
 
 ## Launch
 
-Run `cafleet launch [--database-url URL] -- COMMAND [ARG...]` with terminal stdin and stdout. The command and arguments must be UTF-8. CAFleet resolves a bare command through `PATH` and a token containing `/` as an executable path. The command receives the supplied arguments literally, including a second `--` and empty tokens. Missing syntax or invalid UTF-8 arguments exit 2. An unusable terminal or unresolved executable exits 1. The relay returns the child's status, 128 plus its terminating signal, or 1 if it stops before observing an exit.
+Run `cafleet launch [--database-url URL] -- COMMAND [ARG...]` from a tmux or herdr pane with terminal stdin and stdout. Exactly one of `TMUX` and `HERDR_ENV` must be nonempty. The command and arguments must be UTF-8. CAFleet resolves a bare command through `PATH` and a token containing `/` as an executable path. The command receives the supplied arguments literally, including a second `--` and empty tokens. Missing syntax or invalid UTF-8 arguments exit 2. An unusable terminal, failed multiplexer detection or unresolved executable exits 1 before the command starts. The relay returns the child's status, 128 plus its terminating signal, or 1 if it stops before observing an exit.
 
 Launch opens a PTY and forwards input, output and resizes. The database selector applies when you request registration.
 
