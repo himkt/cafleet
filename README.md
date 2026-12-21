@@ -17,7 +17,7 @@
 
 ---
 
-https://github.com/user-attachments/assets/06e8251e-54a8-41bf-b7be-0d752f605b6e
+https://github.com/user-attachments/assets/b4f4cfe9-e60d-4b6f-8dc5-e7fcaa5b8025
 
 CAFleet multiplexes independent coding-agent sessions in tmux or herdr and coordinates them through durable messages: collaborative coding across multiple coding-agent backends, with full code transparency. Use its CLI and skills to delegate research, implementation and review, then collect durable replies while your session continues the task.
 
