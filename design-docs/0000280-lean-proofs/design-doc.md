@@ -1,7 +1,7 @@
 # Lean proofs for pane admission and delivery safety
 
 **Status**: Approved
-**Progress**: 4/5 tasks complete
+**Progress**: 5/5 tasks complete
 **Last Updated**: 2026-12-23
 
 ## Overview
@@ -13,7 +13,7 @@ Use Lean 4 to check CAFleet's placement arithmetic and the rules that authorize 
 - [x] The admission theorem covers every positive candidate count and every nonnegative height and slot size.
 - [x] Across arbitrary finite delivery histories, a reservation pins the recipient's head and each message part has at most one attempt that could have written bytes.
 - [x] Across arbitrary finite prompt and exec histories, a consumed operation key cannot start another write, including after reconciliation, cache retirement or owner loss.
-- [ ] Local and CI runs of `mise //:proof` check every proof and fail on compiler errors, missing required results or axiom dependencies outside the allowlist. Reviewers can trace each premise to a named contract and a Rust check.
+- [x] Local and CI runs of `mise //:proof` check every proof and fail on compiler errors, missing required results or axiom dependencies outside the allowlist. Reviewers can trace each premise to a named contract and a Rust check.
 
 ---
 
@@ -103,4 +103,4 @@ For each model change, compare the transition guards and observables with the ow
 
 ### Step 3: Make proofs reproducible
 
-- [ ] Document `mise //:proof` and the scope of verification in `docs/docs/contributing.md` and `.claude/rules/commands.md`. Add the axiom verifier and the task in `mise.toml`, then run the task in the check matrix in `.github/workflows/ci.yml`. Verify the successful run and all three failure cases, inspect axiom reports and run `mise //docs:build`. <!-- completed: -->
+- [x] Document `mise //:proof` and the scope of verification in `docs/docs/contributing.md` and `.claude/rules/commands.md`. Add the axiom verifier and the task in `mise.toml`, then run the task in the check matrix in `.github/workflows/ci.yml`. Verify the successful run and all three failure cases, inspect axiom reports and run `mise //docs:build`. <!-- completed: 2026-12-23T23:28 -->

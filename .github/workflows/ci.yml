@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        task: [lint, test, typecheck]
+        task: [lint, test, typecheck, proof]
         runner: [ubuntu-latest, macos-15]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -21,6 +21,7 @@ jobs:
         with:
           experimental: true
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.task != 'proof'
         with:
           path: |
             ~/.cargo/registry

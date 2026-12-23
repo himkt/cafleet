@@ -10,6 +10,7 @@ Develop changes through reviewed designs and the bundled CAFleet workflows, runn
 | `crates/cafleet-terminal/` | Portable VT screen model and terminal input classifier. The `pty` feature adds Unix PTYs, attached terminals, and synchronous sessions on Linux and macOS. |
 | `assets/` | The binary embeds installed skills and references in `assets/skills/`, permission presets in `assets/presets/`, Director goal tools in `assets/extensions/` and leaves native recordings in `assets/conformance/screens/` for conformance tests. |
 | `docs/` | Independent operator documentation and its Node/pnpm site tooling |
+| `proofs/` | Lean models of pane admission and automatic delivery, with a verifier for required theorems |
 | `design-docs/` | Numbered design documents and local evidence |
 
 ## Rust boundaries
@@ -39,6 +40,22 @@ cafleet setup
 ```
 
 Run `mise //:test`, `mise //:lint`, and `mise //:typecheck` to validate Rust changes. These tasks run workspace tests and formatting checks, enforce terminal dependency and API boundaries, and check the portable library in a separate Cargo invocation. CI runs the same tasks on Linux and macOS. CI sets `CARGO_PROFILE_TEST_OPT_LEVEL=1` for tests. Local tests use opt-level 0 for faster incremental rebuilds. Run `mise //:coverage` for CAFleet line coverage and reinstall the binary to use Rust changes. The [command rule](https://github.com/himkt/cafleet/blob/main/.claude/rules/commands.md) explains argument forwarding and task discovery.
+
+### Proofs and runtime evidence
+
+Run `mise //:proof` locally and in CI on Linux and macOS. The task compiles each `proofs/*.lean` file independently with warnings treated as errors. It imports the fresh modules from a temporary directory and checks every required theorem in `proofs/check/Verify.lean`. Review the `#print axioms` output when adding a result. The verifier rejects missing theorems and transitive dependencies outside `propext`, `Classical.choice` and `Quot.sound`.
+
+The proofs cover the arithmetic and every finite history admitted by the models. Review the transitions against [SPEC §9.1 Safety proofs](https://github.com/himkt/cafleet/blob/main/SPEC.md#safety-proofs) and run the corresponding Rust tests with `mise //:test` whenever a guard or observation changes.
+
+| Model and contract | What to verify in Rust |
+|---|---|
+| `Layout.lean` · §6.5 | In `src/multiplexer/layout.rs`, check that `admits` uses a nonnegative height, a positive representable count after insertion and the largest slot including chrome. The short overflow window test covers the first member of an empty overflow column separately. |
+| `Messaging.lean` · §6.2 Messaging | Check `QUEUED_HEAD` in `src/broker/messaging.rs` against reservation priority, clock rollback, release and timestamp ties. |
+| `Messaging.lean` · §6.9 Message accounting | Compare `PendingAccounting::retry` in `src/runtime/preview/accounting.rs` with the rollback and retry scenarios in `src/runtime/service.rs`. Check exclusive takeover in `src/runtime/recovery.rs` even at zero recorded progress. |
+| `Input.lean` · §6.9 Durable input receipts and settlement | Check `reserve_pending` in `src/runtime/input.rs` for the distinction between a confirmed insert and a receipt reread. Check the pane lock and runner synchronization in `src/runtime/input_client.rs` and the conditional settlement in `src/broker/runtime/inputs.rs`. |
+| `Input.lean` · §6.9 Runner-owned deferred delivery | Compare `advance_zero_transition` and `finalize_zero_bytes` in `src/runtime/input.rs` with the tests for retained handoffs, expiry, suffix writes and reconciliation after possible progress. |
+
+The models assume atomic transactions, correct ownership checks and exclusive writers. A retry from the beginning requires evidence of zero cumulative bytes under that exclusion. A short write followed by its remaining suffix counts as one attempt. Use Rust tests to check these assumptions against SQLite state and child bytes. Literal delivery alone establishes neither native execution nor eventual progress.
 
 ### Installing the skills from your checkout
 

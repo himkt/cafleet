@@ -29,6 +29,19 @@ description = "Install the CLI and the working-tree skills"
 run = "RUST_TEST_THREADS=${RUST_TEST_THREADS:-$(cpus=$(if [ \"$(uname)\" = Darwin ]; then sysctl -n hw.logicalcpu; else nproc; fi); echo $(( cpus < 32 ? cpus : 32 )))} cargo test --workspace"
 description = "Run inline unit tests (positional args forward to the cargo test harness)"
 
+[tasks.proof]
+description = "Check Lean proofs and the axioms of required theorems"
+run = '''
+set -eu
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+for file in proofs/*.lean; do
+  module=${file##*/}
+  lean -DwarningAsError=true -R proofs -o "$out/${module%.lean}.olean" "$file"
+done
+LEAN_PATH="$out" lean -DwarningAsError=true proofs/check/Verify.lean
+'''
+
 [tasks.coverage]
 run = "cargo llvm-cov --bin cafleet --summary-only"
 description = "Report line coverage of the inline unit tests"
