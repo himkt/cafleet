@@ -25,14 +25,13 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 fn director_pty(agent: CodingAgent, version: &str) -> Result<&'static DirectorPty> {
-    agent
-        .director_pty(version)
-        .ok_or_else(|| {
-            error(format!(
-                "Director delivery unavailable for {} {version}; select a frontend and version covered by the installed CAFleet release",
-                agent.name()
-            ))
-        })
+    agent.director_pty(version).ok_or_else(|| {
+        error(format!(
+            "Director delivery unavailable for {} {version}. Use version {} or later",
+            agent.name(),
+            agent.director_minimum_version()
+        ))
+    })
 }
 
 fn verify_registration_editor(
@@ -738,7 +737,7 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    const VERSION: &str = "0.177.3";
+    const VERSION: &str = "0.177.4";
     const TMUX: &str = "/tmp/cafleet-launch-test.sock,1,0";
 
     #[test]

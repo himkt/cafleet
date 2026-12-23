@@ -10,6 +10,7 @@ Develop changes through reviewed designs and the bundled CAFleet workflows, runn
 | `crates/cafleet-terminal/` | Portable VT screen model and terminal input classifier. The `pty` feature adds Unix PTYs, attached terminals, and synchronous sessions on Linux and macOS. |
 | `assets/` | The binary embeds installed skills and references in `assets/skills/`, permission presets in `assets/presets/`, Director goal tools in `assets/extensions/` and leaves native recordings in `assets/conformance/screens/` for conformance tests. |
 | `docs/` | Independent operator documentation and its Node/pnpm site tooling |
+| `proofs/` | Lean models of pane admission and automatic delivery, with a verifier for required theorems |
 | `design-docs/` | Numbered design documents and local evidence |
 
 ## Rust boundaries
@@ -39,6 +40,22 @@ cafleet setup
 ```
 
 Run `mise //:test`, `mise //:lint`, and `mise //:typecheck` to validate Rust changes. These tasks run workspace tests and formatting checks, enforce terminal dependency and API boundaries, and check the portable library in a separate Cargo invocation. CI runs the same tasks on Linux and macOS. CI sets `CARGO_PROFILE_TEST_OPT_LEVEL=1` for tests. Local tests use opt-level 0 for faster incremental rebuilds. Run `mise //:coverage` for CAFleet line coverage and reinstall the binary to use Rust changes. The [command rule](https://github.com/himkt/cafleet/blob/main/.claude/rules/commands.md) explains argument forwarding and task discovery.
+
+### Proofs and runtime evidence
+
+Run `mise //:proof` locally and in CI on Linux and macOS. The task compiles each `proofs/*.lean` file independently with warnings treated as errors. It imports the fresh modules from a temporary directory and checks every required theorem in `proofs/check/Verify.lean`. Review the `#print axioms` output when adding a result. The verifier rejects missing theorems and transitive dependencies outside `propext`, `Classical.choice` and `Quot.sound`.
+
+The proofs cover the arithmetic and every finite history admitted by the models. Review the transitions against [SPEC §9.1 Safety proofs](https://github.com/himkt/cafleet/blob/main/SPEC.md#safety-proofs) and run the corresponding Rust tests with `mise //:test` whenever a guard or observation changes.
+
+| Model and contract | What to verify in Rust |
+|---|---|
+| `Layout.lean` · §6.5 | In `src/multiplexer/layout.rs`, check that `admits` uses a nonnegative height, a positive representable count after insertion and the largest slot including chrome. The short overflow window test covers the first member of an empty overflow column separately. |
+| `Messaging.lean` · §6.2 Messaging | Check `QUEUED_HEAD` in `src/broker/messaging.rs` against reservation priority, clock rollback, release and timestamp ties. |
+| `Messaging.lean` · §6.9 Message accounting | Compare `PendingAccounting::retry` in `src/runtime/preview/accounting.rs` with the rollback and retry scenarios in `src/runtime/service.rs`. Check exclusive takeover in `src/runtime/recovery.rs` even at zero recorded progress. |
+| `Input.lean` · §6.9 Durable input receipts and settlement | Check `reserve_pending` in `src/runtime/input.rs` for the distinction between a confirmed insert and a receipt reread. Check the pane lock and runner synchronization in `src/runtime/input_client.rs` and the conditional settlement in `src/broker/runtime/inputs.rs`. |
+| `Input.lean` · §6.9 Runner-owned deferred delivery | Compare `advance_zero_transition` and `finalize_zero_bytes` in `src/runtime/input.rs` with the tests for retained handoffs, expiry, suffix writes and reconciliation after possible progress. |
+
+The models assume atomic transactions, correct ownership checks and exclusive writers. A retry from the beginning requires evidence of zero cumulative bytes under that exclusion. A short write followed by its remaining suffix counts as one attempt. Use Rust tests to check these assumptions against SQLite state and child bytes. Literal delivery alone establishes neither native execution nor eventual progress.
 
 ### Installing the skills from your checkout
 
@@ -92,9 +109,9 @@ Open a candidate design with a `## Role evaluation` section. Record the findings
 | Director | `verdict` | — | `yes` or `no` | Outcome of both requirements and any unmet requirement. |
 | Member | `verdict` | — | `yes` or `no` | Runner lifecycle, default policy, approval-form coverage and layout limits, with installed version and check date. |
 
-Apply [SPEC Role requirements](https://github.com/himkt/cafleet/blob/main/SPEC.md#role-requirements). For native host capabilities, use official documentation and the installed `--help` and `--version` output. For the Director PTY requirement, collect native PTY fixtures for the declared frontend and exact version and run the [Director delivery probe](#run-a-cafleet-director-delivery-probe). For Member evaluation, exercise each approval form the default mode can render and its request-bound allow and deny plans. Record geometry limits, including clipping and wrapping. Use the table below when claiming optional coverage.
+Apply [SPEC Role requirements](https://github.com/himkt/cafleet/blob/main/SPEC.md#role-requirements). For native host capabilities, use official documentation and the installed `--help` and `--version` output. For the Director PTY requirement, collect native PTY fixtures for the declared frontend at the proposed minimum version and run the [Director delivery probe](#run-a-cafleet-director-delivery-probe). For Member evaluation, exercise each approval form the default mode can render and its request-bound allow and deny plans. Record geometry limits, including clipping and wrapping. Use the table below when claiming optional coverage.
 
-Record `yes` when every applicable requirement is established. Record `no` with the observed failure or the requirement still to establish. Ship each role marked `yes`. In [SPEC Role eligibility](https://github.com/himkt/cafleet/blob/main/SPEC.md#role-eligibility), publish the current verdicts and goal mechanism. Declare the preview frontend and exact version in the shipped `director_pty` capability. Update the backend's Role eligibility rows and runtime bindings in `assets/skills/cafleet/coding-agents.md`. Keep evaluation records in the candidate design.
+Record `yes` when every applicable requirement is established. Record `no` with the observed failure or the requirement still to establish. Ship each role marked `yes`. In [SPEC Role eligibility](https://github.com/himkt/cafleet/blob/main/SPEC.md#role-eligibility), publish the current verdicts and goal mechanism. Declare the preview frontend and minimum version in the shipped `director_pty` capability. Update the backend's Role eligibility rows and runtime bindings in `assets/skills/cafleet/coding-agents.md`. Keep evaluation records in the candidate design.
 
 | Capability | Required native evidence |
 |---|---|
@@ -106,7 +123,7 @@ Every claimed detector/composer/answer capability requires CAFleet-owned positiv
 
 ### Run a CAFleet Director delivery probe
 
-Install the candidate build through `mise //:install`. Run the probe on tmux and herdr against the frontend and exact version listed in the candidate's PTY delivery requirements. Use [SPEC PTY delivery requirement](https://github.com/himkt/cafleet/blob/main/SPEC.md#pty-delivery-requirement) for selection and [Recipient PTY delivery](https://github.com/himkt/cafleet/blob/main/SPEC.md#recipient-pty-delivery) for expected outcomes.
+Install the candidate build through `mise //:install`. Run the probe on tmux and herdr against the frontend at the minimum version listed in the candidate's PTY delivery requirements. Use [SPEC PTY delivery requirement](https://github.com/himkt/cafleet/blob/main/SPEC.md#pty-delivery-requirement) for selection and [Recipient PTY delivery](https://github.com/himkt/cafleet/blob/main/SPEC.md#recipient-pty-delivery) for expected outcomes.
 
 1. Create a fresh short absolute directory, such as one from `mktemp -d`, so the member runtime socket path fits. Run `cafleet setup --database-url <probe-url>` with a SQLite URL for a new database in that directory. Use the same URL on every CAFleet command in the probe.
 2. In the multiplexer under test, start the candidate with `cafleet launch --database-url <probe-url> -- COMMAND [ARG...]` using the [interactive frontend for the backend](concepts/director.md#launch-and-register). Have the agent run `cafleet fleet create --name <name> --coding-agent <backend> --database-url <probe-url>`. Record the returned fleet and Director IDs, confirm the wrapper can bind only once, and verify live Director delivery status before creating a member.

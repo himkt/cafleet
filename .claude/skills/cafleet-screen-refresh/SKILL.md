@@ -53,8 +53,8 @@ response to it. Provider behavior and model quality are outside the measurement.
    follow-up. Inspect split and zoomed panes and repeat narrow, wrapped, resized
    and obscured cases where relevant. Distinguish live, replay-only, unavailable
    and unsupported cases. Preserve gaps explicitly when a form cannot be induced.
-5. With a requested fix, update SPEC and affected documentation first. Keep
-   Director admission restricted to individually verified versions. Preserve
+5. With a requested fix, update SPEC and affected documentation first. Check
+   the minimum Director version and live editor independently. Preserve
    earlier layouts. Add reviewed native screens with independent expected
    observations, styles, geometry and masks under the owning backend, cite the
    applicable subjects, and put adversarial variants in inline Rust tests.

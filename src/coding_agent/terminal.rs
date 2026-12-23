@@ -1316,7 +1316,7 @@ impl ComposerText {
 #[derive(Clone)]
 pub(crate) struct DirectorPty {
     composer_locator: DirectorComposerLocator,
-    native_versions: &'static [&'static str],
+    pub(super) minimum_version: semver::Version,
     #[cfg(test)]
     rule_ids: Vec<String>,
     literal_framing: LiteralFraming,
@@ -1334,23 +1334,16 @@ pub(crate) enum DirectorComposerLocator {
 impl DirectorPty {
     pub(super) fn native(
         composer_locator: DirectorComposerLocator,
-        versions: &'static [&'static str],
+        minimum_version: semver::Version,
         _idle_rule: &str,
         _suggestion_rule: &str,
         _text_rule: &str,
         literal_framing: LiteralFraming,
         plain_limit: Option<PlainLiteralLimit>,
     ) -> Self {
-        assert!(
-            !versions.is_empty()
-                && versions
-                    .iter()
-                    .all(|version| crate::coding_agent::NativeVersion::parse(version).is_some()),
-            "Director delivery requires canonical native versions"
-        );
         Self {
             composer_locator,
-            native_versions: versions,
+            minimum_version,
             #[cfg(test)]
             rule_ids: [_idle_rule, _suggestion_rule, _text_rule]
                 .map(str::to_owned)
@@ -1358,10 +1351,6 @@ impl DirectorPty {
             literal_framing,
             plain_limit,
         }
-    }
-
-    pub(super) fn native_versions(&self) -> &'static [&'static str] {
-        self.native_versions
     }
 
     pub(crate) fn composer_locator(&self) -> DirectorComposerLocator {
@@ -3314,30 +3303,24 @@ mod tests {
     }
 
     #[test]
-    fn director_delivery_requires_an_exact_verified_native_version() {
+    fn director_delivery_uses_semver_precedence_and_the_frontends_minimum() {
         use CodingAgent::{Claude, Codex, Opencode};
         use DirectorComposerLocator::{ClaudeFrame, CodexEditor, OpencodeMini};
         use LiteralFraming::{BracketedPaste, Plain};
 
-        for (backend, versions, locator, framing, limit) in [
+        for (backend, minimum, later, locator, framing, limit) in [
+            (Claude, "2.1.337", "2.1.348", ClaudeFrame, Plain, Some(456)),
             (
-                Claude,
-                &["2.1.337", "2.1.346"][..],
-                ClaudeFrame,
-                Plain,
-                Some(456),
+                Codex,
+                "0.177.3",
+                "0.177.10",
+                CodexEditor,
+                BracketedPaste,
+                None,
             ),
-            (Codex, &["0.177.3"], CodexEditor, BracketedPaste, None),
-            (
-                Opencode,
-                &["2.4.5", "2.5.1"],
-                OpencodeMini,
-                Plain,
-                Some(380),
-            ),
+            (Opencode, "2.4.5", "2.5.0", OpencodeMini, Plain, Some(380)),
         ] {
-            assert_eq!(backend.director_versions(), versions, "{backend:?}");
-            for version in versions {
+            for version in [minimum, later] {
                 let pty = backend.director_pty(version).unwrap();
                 assert_eq!(pty.composer_locator(), locator, "{version}");
                 assert_eq!(pty.literal_framing(), framing, "{version}");
@@ -3345,12 +3328,18 @@ mod tests {
                 let allowed = |n| pty.plain_literal_allowed(&"é".repeat(n));
                 assert!(allowed(max), "{version}");
                 assert_eq!(allowed(max + 1), limit.is_none(), "{version}");
-                for suffix in ["-beta.1", "+build.1"] {
-                    let candidate = format!("{version}{suffix}");
-                    assert!(backend.director_pty(&candidate).is_none(), "{candidate}");
-                }
             }
+            assert!(backend.director_pty(&format!("{minimum}-rc.1")).is_none());
+            assert!(
+                backend
+                    .director_pty(&format!("{minimum}+build.1"))
+                    .is_some()
+            );
         }
+        for version in ["0.176.99", "0.177.2", "0.178", "invalid"] {
+            assert!(Codex.director_pty(version).is_none(), "{version}");
+        }
+        assert!(Codex.director_pty("1.0.0-beta.1").is_some());
     }
 
     #[test]

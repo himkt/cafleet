@@ -10,7 +10,7 @@ Model data is refreshed at least every 30 days (last refreshed: 2026-12-13). Pri
 
 A role is eligible (`yes`) only when evidence establishes every requirement; otherwise `no`, naming each unmet one. A Director needs:
 
-- **PTY delivery**. The installed release identifies supported native frontends and exact versions for automatic previews. [Launch the agent](cli.md#launch) and run `fleet create` from inside its interactive session.
+- **PTY delivery**. The installed release identifies supported native frontends and minimum versions for automatic previews. [Launch the agent](cli.md#launch) and run `fleet create` from inside its interactive session.
 - **Goal**: native goal lifecycle controls, or a CAFleet extension verified live for lifecycle, persistence and continuation.
 
 Follow [Director wake](director.md#director-wake) when delivery is held or unavailable.
@@ -81,7 +81,7 @@ Sources: [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pr
 
 | Role | Eligible | Basis |
 |---|---|---|
-| Director | `yes` | `goal` `native` (2.1.296); `PTY delivery` 2.1.337 and 2.1.346 via `cafleet launch` |
+| Director | `yes` | `goal` `native` (2.1.296); `PTY delivery` 2.1.337 or later via `cafleet launch` |
 | Member | `yes` | Omitted `auto` automatic review with native approval detection and request-bound answers |
 
 ## codex
@@ -139,7 +139,7 @@ Sources: [OpenAI pricing](https://developers.openai.com/api/docs/pricing.md) and
 
 | Role | Eligible | Basis |
 |---|---|---|
-| Director | `yes` | `goal` `native` (0.162.1); `PTY delivery` 0.177.3 via `cafleet launch` |
+| Director | `yes` | `goal` `native` (0.162.1); `PTY delivery` 0.177.3 or later via `cafleet launch` |
 | Member | `yes` | Omitted `--approve-for-me` automatic review with native approval detection and request-bound answers |
 
 ## opencode
@@ -321,7 +321,7 @@ Sources: [OpenCode Go models endpoint](https://opencode.ai/inference/go/v1/model
 
 #### OpenCode Director launch and goal
 
-1. Launch the Director with `cafleet launch -- opencode mini --standalone` from the project directory. Use the bundled Director frontend and exact version with the default agent.
+1. Launch the Director with `cafleet launch -- opencode mini --standalone` from the project directory. Use the default agent and a frontend that meets the Director minimum version.
 2. The operator manages the goal with `/cafleet-goal <objective>` and its `pause`, `resume`, `clear` and `status` subcommands; `cafleet_goal_status` also reports it.
 3. Report each step toward an active goal with `cafleet_goal_progress`; finish with `cafleet_goal_complete`.
 
@@ -333,5 +333,5 @@ For a missing tool or an `ok: false` naming `cafleet setup`, run `cafleet doctor
 
 | Role | Eligible | Basis |
 |---|---|---|
-| Director | `yes` | `goal` `extension` through the `cafleet` plugin under `opencode mini --standalone` (2.2.0 minimum); `PTY delivery` 2.4.5 and 2.5.1 via `cafleet launch` |
+| Director | `yes` | `goal` `extension` through the `cafleet` plugin under `opencode mini --standalone` (2.2.0 minimum); `PTY delivery` 2.4.5 or later via `cafleet launch` |
 | Member | `yes` | Omitted `cafleet-ask` with native approval detection and request-bound answers. Runner acceptance on herdr only |

@@ -908,7 +908,7 @@ pub(super) fn director_pty() -> &'static DirectorPty {
     static PTY: LazyLock<DirectorPty> = LazyLock::new(|| {
         DirectorPty::native(
             DirectorComposerLocator::ClaudeFrame,
-            &["2.1.337", "2.1.346"],
+            semver::Version::new(2, 1, 337),
             "claude-idle-composer",
             "claude-suggestion-composer",
             "claude-composer-text",

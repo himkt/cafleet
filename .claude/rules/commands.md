@@ -8,6 +8,8 @@ Use the pinned build and installation tasks to embed skills, presets and extensi
 
 Run `mise //:typecheck` to check the workspace and the portable terminal library in separate Cargo invocations. Use `cafleet-terminal` for VT parsing, input classification, PTYs, and attached terminals. Keep independent terminal fixture operations inline with the CAFleet tests that exercise them and scope terminal lint exceptions to those operations. `mise //:lint` checks the dependency and source boundaries.
 
+Run `mise //:proof` after changing the Lean models or the contracts they cover. Keep each `proofs/*.lean` file independent, use imports bundled with the pinned Lean distribution and register public results in `proofs/check/Verify.lean`. Check the corresponding Rust behavior as described in [Proofs and runtime evidence](../../docs/docs/contributing.md#proofs-and-runtime-evidence).
+
 ## Bash tool
 
 Run one command per shell invocation, pass literal IDs and use a file writer for output. Work within the assigned role's scope and the executing backend's host rules. The Director owns lifecycle and Git operations.
