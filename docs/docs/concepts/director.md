@@ -16,7 +16,7 @@ Launch checks `TMUX` and `HERDR_ENV` before starting the command. Exactly one mu
 | `codex --no-daemon` | Codex with session-local tools. You can append native arguments, for example `resume --last`. |
 | `opencode mini --standalone` | OpenCode with a private server for CAFleet's goal plugin. You can append native arguments. |
 
-For example, run `cafleet launch -- claude --resume`, select a conversation and ask Claude to run `cafleet fleet create --name example --coding-agent claude`. Registration checks the running agent, supported version, interactive chat, database and pane. The conversation stays open if a check fails.
+For example, run `cafleet launch -- claude --resume`, select a conversation and ask Claude to run `cafleet fleet create --name example --coding-agent claude`. Registration checks the running agent, minimum version, interactive chat, database and pane. The conversation stays open if a check fails.
 
 For a separate database, run these commands in your shell.
 

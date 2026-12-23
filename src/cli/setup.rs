@@ -1124,7 +1124,7 @@ fn version_check(agent: CodingAgent, executable: Option<&Path>) -> Check {
     let Some(path) = executable else {
         return Check::new(name, CheckStatus::Info, "unavailable: executable is absent");
     };
-    let versions = agent.director_versions();
+    let minimum = agent.director_minimum_version();
     let deadline = Instant::now() + Duration::from_secs(2);
     let detail = match agent.probe_native_version(path, deadline) {
         Ok(version) if agent.director_pty(&version).is_some() => {
@@ -1134,14 +1134,8 @@ fn version_check(agent: CodingAgent, executable: Option<&Path>) -> Check {
                 format!("{version} supports Director PTY delivery"),
             );
         }
-        Ok(version) => format!(
-            "{version} is unsupported for Director PTY delivery (supported: {})",
-            versions.join(", ")
-        ),
-        Err(error) => format!(
-            "{error} (supported Director versions: {})",
-            versions.join(", ")
-        ),
+        Ok(version) => format!("{version} is below the Director PTY minimum of {minimum}"),
+        Err(error) => format!("{error} (minimum Director version: {minimum})"),
     };
     Check::new(name, CheckStatus::Warn, detail)
 }
@@ -1623,10 +1617,10 @@ esac"#,
         let bin = home.join("bin");
         fs::create_dir(&bin).unwrap();
         for agent in CodingAgent::all() {
-            let version = if *agent == CodingAgent::Claude {
-                "99.99.99"
-            } else {
-                agent.director_versions()[0]
+            let version = match agent {
+                CodingAgent::Claude => "2.1.336",
+                CodingAgent::Codex => "0.177.4",
+                CodingAgent::Opencode => "2.4.5",
             };
             executable_stub(
                 &bin,
@@ -1753,9 +1747,12 @@ esac"#,
             assert_eq!(text, expected, "{case}");
             assert!(text.starts_with("ok multiplexer: tmux server=cafleet-test\nok multiplexer.caller_pane: TMUX_PANE=%1 session=main window=@1\nok database: "), "{case}");
             assert!(
-                text.contains("warn claude.version: 99.99.99 is unsupported"),
+                text.contains(
+                    "warn claude.version: 2.1.336 is below the Director PTY minimum of 2.1.337"
+                ),
                 "{case}"
             );
+            assert!(text.contains("ok codex.version: 0.177.4 supports Director PTY delivery"));
             assert!(text.contains("ok opencode.extension:"), "{case}");
             if config.is_some() {
                 assert!(text.contains(r"error claude.configuration: CLAUDE_CONFIG_DIR must be an absolute path (got 'rel\nat\rive')"));
@@ -1815,7 +1812,7 @@ esac"#,
         let path = Path::new(fixture.conn.path().unwrap());
         let bin = path.parent().unwrap().join("bin");
         fs::create_dir(&bin).unwrap();
-        executable_stub(&bin, "claude", "echo 99.99.99");
+        executable_stub(&bin, "claude", "echo 2.1.336");
         let json = doctor_process(path, DoctorFormat::Json, 1, None);
         let checks: Vec<Value> = serde_json::from_str(&json).unwrap();
         let member = fixture.member;

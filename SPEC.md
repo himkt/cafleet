@@ -535,12 +535,12 @@ Each check has a stable `name`, a `status` and a `detail`. Report checks in tabl
 | `fleet.<fleet_id>.director.geometry` | § Director session checks | § Director session checks | § Director session checks | — |
 | `<agent>.configuration` | The resolved config path (§ Config-dir resolution) | — | — | The config-path validation error, or `HOME is not set` |
 | `<agent>.executable` | `<binary> is on PATH` | `<binary> is optional and absent from PATH` | — | — |
-| `<agent>.version` | `<version> supports Director PTY delivery` | `unavailable: executable is absent` | `<version> is unsupported for Director PTY delivery (supported: <versions>)` or `<probe error> (supported Director versions: <versions>)` | — |
+| `<agent>.version` | `<version> supports Director PTY delivery` | `unavailable: executable is absent` | `<version> is below the Director PTY minimum of <minimum>` or `<probe error> (minimum Director version: <minimum>)` | — |
 | `opencode.preset[.<mode>]` | § OpenCode preset checks | § OpenCode preset checks | — | § OpenCode preset checks |
 | `opencode.extension` | § Extension checks | § Extension checks | — | § Extension checks |
 | `<agent>.skills` | The skills dir, when every embedded skill file equals its installed copy | `unavailable: configuration failed: <cause>`; `unavailable: executable is absent` | `skills not installed at <skills dir>; run 'cafleet setup --coding-agent <agent>'` | `<path>: <cause or "differs from the embedded copy">; run 'cafleet setup --coding-agent <agent>'` |
 
-For each resolved backend executable, run the §6.9 native version probe once with a two-second deadline. Compare the result to the exact versions in §6.7 PTY delivery requirement and render them in table order separated by `, `. This check evaluates Director version eligibility independently of live editor verification and Member detection.
+For each resolved backend executable, run the §6.9 native version probe once with a two-second deadline. Apply the minimum version comparison in §6.7 PTY delivery requirement. This check evaluates Director version eligibility independently of live editor verification and Member detection.
 
 The multiplexer rows follow the environment discovery procedure (§ Caller pane verification), and `<VAR>` is the verified pane variable:
 
@@ -1516,13 +1516,13 @@ A backend's eligibility describes supported roles. Per-run coverage follows the 
 
 ##### PTY delivery requirement
 
-Register the running session through §6.3 `fleet create`. Verify the live PTY child's executable identity against the resolved backend executable and probe that executable's native version. Require an exact match of the parsed native version and the frontend's live editor behavior. Apply §6.9 Director PTY capability before binding delivery and §6.9 Recipient PTY delivery to decide when the bound wrapper can type. A bound Director can receive outstanding messages after the last ordinary member exits. Launch is independent of these registration checks.
+Register the running session through §6.3 `fleet create`. Verify the live PTY child's executable identity against the resolved backend executable and probe that executable's native version. Require the parsed native version to meet or exceed the frontend's minimum by SemVer precedence. Compare major, minor and patch numerically, apply prerelease ordering and ignore build metadata. Verify the live editor independently. Apply §6.9 Director PTY capability before binding delivery and §6.9 Recipient PTY delivery to decide when the bound wrapper can type. A bound Director can receive outstanding messages after the last ordinary member exits. Launch is independent of these registration checks.
 
-| Backend | Supported Director frontend | Exact native version |
+| Backend | Supported Director frontend | Minimum native version |
 |---|---|---|
-| `claude` | Claude Code, `claude` (`claude`) | `2.1.337`, `2.1.346` |
+| `claude` | Claude Code, `claude` (`claude`) | `2.1.337` |
 | `codex` | Codex, `codex --no-daemon` (`codex_no_daemon`) | `0.177.3` |
-| `opencode` | OpenCode, `opencode mini --standalone` (`opencode_mini_standalone`) | `2.4.5`, `2.5.1` |
+| `opencode` | OpenCode, `opencode mini --standalone` (`opencode_mini_standalone`) | `2.4.5` |
 
 ##### Goal requirement
 
@@ -1536,7 +1536,7 @@ Use native goal lifecycle controls when available. An extension qualifies when i
 | `codex` | yes | Native thread goal and lifecycle tools | yes |
 | `opencode` | yes | CAFleet goal extension in `opencode mini --standalone`, requiring OpenCode 2.2.0 or later | yes |
 
-Select the Director preview frontend and exact version under § PTY delivery requirement. Claude background work can defer native goal evaluation. Codex goal accounting can be subject to a native token budget.
+Use a Director preview frontend that meets the minimum version under § PTY delivery requirement. Claude background work can defer native goal evaluation. Codex goal accounting can be subject to a native token budget.
 
 #### Shared-server signatures
 
@@ -1745,7 +1745,7 @@ A probe that fails a rule above, cannot start, times out or prints non-UTF-8 out
 
 Select member behavior by backend alone and retain native version as evidence. The runner uses the same detection coverage at launch, observation initialization and recovery, including after a failed probe. Record `coverage=tested` when the backend defines detection, and `coverage=unknown` otherwise. Historical reads preserve recorded coverage. Recovery reports a recorded `tested` coverage whose backend currently lacks detection.
 
-Detection, editor verification, submission and answers are independent capabilities. An unfamiliar screen can yield `unknown` or `unknown_interaction`. An answer requires a fresh matching request and the gates below. Manual operation remains available, and an operation with no submission plan uses § Delivery method and interaction priority. Director delivery additionally requires the exact frontend version and live editor verification specified by §6.7 PTY delivery requirement. Required behavior definitions are invariants.
+Detection, editor verification, submission and answers are independent capabilities. An unfamiliar screen can yield `unknown` or `unknown_interaction`. An answer requires a fresh matching request and the gates below. Manual operation remains available, and an operation with no submission plan uses § Delivery method and interaction priority. Director delivery additionally requires the minimum frontend version and live editor verification specified by §6.7 PTY delivery requirement. Required behavior definitions are invariants.
 
 The tables give raw observation tests. Apply § Whole-editor inspection for native layout and mode validation and § Detection algorithm for unique matches and conflicts. Regions and candidate matchers consume logical lines unless marked **region**. Read each region bound as opening pattern → closing pattern. The markers **opening boundary** and **closing boundary** in the matcher column refer to that row's region patterns. Every listed matcher is required. In patterns, expand `⟨S⟩` to the Unicode White_Space class `[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]`, `⟨N⟩` to its negation, and `⟨NBSP⟩` to `\x{a0}`. Capture `operation` as the request operation and `label` as the associated choice text. Only composer observations carry verified noninteraction, subject to the whole-editor guards.
 
@@ -2106,7 +2106,7 @@ Use the measured geometry and applicable scroll evidence on either multiplexer.
 
 ###### Director PTY capability
 
-Apply §6.7 PTY delivery requirement for frontend and exact version selection. Verify the live editor against the corresponding layout below before registering. During delivery use the layout's evidence, the Director framing and limit below, and the backend's prompt submit key. A null plain limit uses the inline preview limit.
+Apply §6.7 PTY delivery requirement for frontend selection and the minimum version. Verify the live editor against the corresponding layout below before registering. During delivery use the layout's evidence, the Director framing and limit below, and the backend's prompt submit key. A null plain limit uses the inline preview limit.
 
 | Locator | Frontend | Native editor evidence |
 |---|---|---|

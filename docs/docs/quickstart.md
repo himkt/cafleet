@@ -78,7 +78,7 @@ reviewer selection and conditional sandbox grants.
 
 ### OpenCode
 
-Start OpenCode with `cafleet launch -- opencode mini --standalone` and its default agent. Use the [verified Director version](concepts/director.md#launch-and-register).
+Start OpenCode with `cafleet launch -- opencode mini --standalone` and its default agent. Check the [minimum Director version](concepts/coding-agents.md#director-requirements).
 [OpenCode configuration](concepts/coding-agents.md#opencode-configuration) covers
 member permissions and the installed plugin.
 

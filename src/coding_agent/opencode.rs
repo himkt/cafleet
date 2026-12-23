@@ -524,7 +524,7 @@ pub(super) fn director_pty() -> &'static DirectorPty {
     static PTY: LazyLock<DirectorPty> = LazyLock::new(|| {
         DirectorPty::native(
             DirectorComposerLocator::OpencodeMini,
-            &["2.4.5", "2.5.1"],
+            semver::Version::new(2, 4, 5),
             "opencode-idle-composer",
             "opencode-suggestion-composer",
             "opencode-composer-text",

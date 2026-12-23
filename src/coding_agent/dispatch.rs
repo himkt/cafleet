@@ -27,13 +27,18 @@ impl CodingAgent {
         })
     }
 
-    pub(crate) fn director_versions(self) -> &'static [&'static str] {
-        self.native_director_pty().native_versions()
+    pub(crate) fn director_minimum_version(self) -> &'static semver::Version {
+        &self.native_director_pty().minimum_version
     }
 
     pub(crate) fn director_pty(self, version: &str) -> Option<&'static DirectorPty> {
         let pty = self.native_director_pty();
-        pty.native_versions().contains(&version).then_some(pty)
+        let version = super::NativeVersion::parse(version)?;
+        version
+            .0
+            .cmp_precedence(&pty.minimum_version)
+            .is_ge()
+            .then_some(pty)
     }
 
     pub(super) fn native_director_pty(self) -> &'static DirectorPty {
