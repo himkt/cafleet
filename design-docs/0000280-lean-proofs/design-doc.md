@@ -1,7 +1,7 @@
 # Lean proofs for pane admission and delivery safety
 
 **Status**: Approved
-**Progress**: 1/5 tasks complete
+**Progress**: 4/5 tasks complete
 **Last Updated**: 2026-12-23
 
 ## Overview
@@ -11,8 +11,8 @@ Use Lean 4 to check CAFleet's placement arithmetic and the rules that authorize 
 ## Success Criteria
 
 - [x] The admission theorem covers every positive candidate count and every nonnegative height and slot size.
-- [ ] Across arbitrary finite delivery histories, a reservation pins the recipient's head and each message part has at most one attempt that could have written bytes.
-- [ ] Across arbitrary finite prompt and exec histories, a consumed operation key cannot start another write, including after reconciliation, cache retirement or owner loss.
+- [x] Across arbitrary finite delivery histories, a reservation pins the recipient's head and each message part has at most one attempt that could have written bytes.
+- [x] Across arbitrary finite prompt and exec histories, a consumed operation key cannot start another write, including after reconciliation, cache retirement or owner loss.
 - [ ] Local and CI runs of `mise //:proof` check every proof and fail on compiler errors, missing required results or axiom dependencies outside the allowlist. Reviewers can trace each premise to a named contract and a Rust check.
 
 ---
@@ -97,9 +97,9 @@ For each model change, compare the transition guards and observables with the ow
 
 ### Step 2: Prove protocol safety
 
-- [ ] Implement the recipient model and prove ordering, progress and per-part safety. Exhibit a committed intermediate part followed by contention on the final part and retirement after a crash. <!-- completed: -->
-- [ ] Implement the input model, prove the key and settlement properties and check the reachable examples. <!-- completed: -->
-- [ ] Review each model against the Rust evidence above and run the corresponding `mise //:test` filters. Resolve any discrepancy against the specification before claiming coverage. <!-- completed: -->
+- [x] Implement the recipient model and prove ordering, progress and per-part safety. Exhibit a committed intermediate part followed by contention on the final part and retirement after a crash. <!-- completed: 2026-12-23T23:27 -->
+- [x] Implement the input model, prove the key and settlement properties and check the reachable examples. <!-- completed: 2026-12-23T23:27 -->
+- [x] Review each model against the Rust evidence above and run the corresponding `mise //:test` filters. Resolve any discrepancy against the specification before claiming coverage. <!-- completed: 2026-12-23T23:27 -->
 
 ### Step 3: Make proofs reproducible
 

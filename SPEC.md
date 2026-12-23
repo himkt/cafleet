@@ -3611,6 +3611,18 @@ Exercise permanent recording failure, verified ownership or reservation mismatch
 
 **Delivery diagnostics.** Verify both CLI formats for both roles, including healthy observation during accounting contention or a fence, original non-default database arguments in recovery text, and root `runtime: null`. On a fresh database probe the Director before any member exists, then create a member in the same validated namespace. Verify live routine recovery over a fresh pending sample, fresh versus stale sample selection after probe failure, and live status during contention on the default macOS database path layout. Exercise concurrent clients, a stalled client across an occupied deadline, identity mismatch and unchanged attachment. Verify the schema boundary under a distinct CAFleet release version: guarded commands reject the populated prior-release database, doctor reports its incompatibility, setup directs the operator to an empty path while preserving the prior file's schema, rows and release identity, and a newly initialized database accepts both exceptional reasons.
 
+#### Safety proofs
+
+Check the following properties of the contract models. Pair each proof with the corresponding function or runtime evidence above to verify that the implementation satisfies its premises.
+
+| Contract | Property |
+|---|---|
+| §6.5 Fleet window layout | For a positive post-insertion count, the capped division test agrees with fitting that many copies of the largest slot in the available height. Check the empty overflow column exception separately. |
+| §6.2 Messaging and §6.9 Message accounting | A reservation is unique per recipient, has valid progress and pins the head across insertions. Each message part has at most one potentially effective literal attempt. |
+| §6.9 Durable input receipts and settlement, Runner-owned deferred delivery | Each run and operation key has at most one potentially effective attempt. Every continuation of a settled history preserves the disposition and grants no further write authority for that key. |
+
+Check every finite history from the initial state, including crashes between a write and its accounting. Treat transactions as atomic and consider both durable outcomes of an ambiguous commit. Assume verified ownership and writer exclusion. Count attempts from the events, treating a suffix as part of the original attempt and excluding a proven zero-byte attempt only under writer exclusion. These bounds concern automatic writes. Progress and native execution are outside their scope.
+
 ### 9.2 Terminal conformance vectors
 
 Read the `vt-vector` fenced blocks in document order. Each is a single JSON object with the fields below. For each vector create a fresh model (§6.9 Terminal emulation), run its steps in order, compare any intermediate observations and assert each present final `expect` field. Reject unknown keys at the vector, step, expectation and cell-assertion levels.
