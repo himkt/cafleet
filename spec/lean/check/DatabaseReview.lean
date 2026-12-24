@@ -59,8 +59,8 @@ private def invoke (args : List String) (input : Cli.HostEvidence) : Cli.Transit
   Cli.runBytes ((["--database-url", dbUrl] ++ args).map String.toUTF8) input
 
 private def failWithoutOutput (label diagnostic : String) (result : Cli.Transition) : IO Unit :=
-  expectExact label (result.exitCode, result.missingEvidence, result.stdout.data, result.stderr.data)
-    (1, none, #[], ("Error: " ++ diagnostic ++ "\n").toUTF8.data)
+  expectExact label (result.exitCode, result.missingEvidence, result.stdout.data, String.fromUTF8? result.stderr)
+    (1, none, #[], some ("Error: " ++ diagnostic ++ "\n"))
 
 private def requests (result : Cli.Transition) : List (String × List String) :=
   result.effects.filterMap fun
@@ -82,10 +82,80 @@ private def checkLiveOpenFailure : IO Unit := do
 
 #eval checkLiveOpenFailure
 
+private def checkRawMessageRead : IO Unit := do
+  let read (createdAt : Storage.Value) : Cli.DatabaseEvidence := { currentDatabase with
+    messageReads := [(7, .ok (some [.integer 7, .integer 2, .integer 3, createdAt,
+      .text "queued", .text stamp.stamp, .text "test"]))] }
+  for format in [[], ["--json"]] do
+    let command := ["message", "show", "7"] ++ format
+    let corrupt := invoke command (host (read (.textBytes ⟨#[0x80]⟩)))
+    failWithoutOutput "message show: invalid raw UTF-8 fails at the public field"
+      "invalid stored value for messages.created_at: not valid UTF-8" corrupt
+    expectExact "message show: database opens before the raw row decode"
+      ((requests corrupt).map Prod.fst |>.filter (fun name => name == "open database" || name == "read message"))
+      ["open database", "read message"]
+    let valid := invoke command (host (read (.text stamp.stamp)))
+    expectExact "message show: raw public columns ignore preview counters"
+      (valid.exitCode, valid.missingEvidence, valid.stderr.data, valid.stdout.isEmpty) (0, none, #[], false)
+
+#eval checkRawMessageRead
+
+private def checkWalSnapshot : IO Unit := do
+  let database := { currentDatabase with snapshot := some {
+    walBefore := some "w0", walAfterImmutable := some "w0", sharedIndex := true, sharedRead := .ok none
+    copies := [{ mainBefore := "m0", mainAfter := "m0", walBefore := some "w0", walAfter := some "w1" },
+      { elapsedMs := 10, mainBefore := "m0", mainAfter := "m0", walBefore := some "w1", walAfter := some "w1"
+        schema := some foreignFile }] } }
+  let result := invoke ["message", "show", "7"] (host database)
+  failWithoutOutput "message show: the committed WAL snapshot determines compatibility"
+    "database format is incompatible at '/r3/cafleet.db'; choose an empty database path and run 'cafleet setup'." result
+  expectExact "message show: retry the changed private copy before using the stable WAL snapshot"
+    ((requests result).map Prod.fst |>.filter (fun name =>
+      ["copy private database snapshot", "retry private database snapshot", "open database", "read message"].contains name))
+    ["copy private database snapshot", "retry private database snapshot", "copy private database snapshot"]
+  expectExact "message show: incompatible preflight records no commit" (commits result) []
+
+#eval checkWalSnapshot
+
 private def setupArgs (agent : String) : List String := ["setup", "--coding-agent", agent]
 
+private def setupPhases (result : Cli.Transition) : List String :=
+  (requests result).map Prod.fst |>.filter (fun name => ["begin setup transaction", "initialize database schema",
+    "insert database version", "commit setup transaction", "roll back setup transaction"].contains name)
+
+private def checkSetupTransaction : IO Unit := do
+  let observed := { currentDatabase with preflight := emptyFile, opened := emptyFile }
+  let first := invoke (setupArgs "claude") (host { observed with initialization := some { locked := emptyFile } })
+  expectExact "setup: first caller creates schema only inside the immediate transaction"
+    (first.exitCode, first.missingEvidence, commits first, setupPhases first)
+    (0, none, ["setup schema"], ["begin setup transaction", "initialize database schema",
+      "insert database version", "commit setup transaction"])
+  let second := invoke (setupArgs "claude") (host { observed with initialization := some { locked := currentFile } })
+  expectExact "setup: second caller sees the first caller's commit under the lock"
+    (second.exitCode, second.missingEvidence, commits second,
+      (setupPhases second).filter (· != "roll back setup transaction"))
+    (0, none, [], ["begin setup transaction"])
+  expectExact "setup: serialized callers report different outcomes"
+    ((String.fromUTF8? first.stdout).any (·.startsWith "Initialized database at /r3/cafleet.db.\n"),
+      (String.fromUTF8? second.stdout).any (·.startsWith "Database already initialized at /r3/cafleet.db.\n"))
+    (true, true)
+  for (label, evidence, phases) in [
+      ("version insert", { locked := emptyFile, insertVersion := .error "disk full" } : Cli.DatabaseInitializationEvidence,
+        ["begin setup transaction", "initialize database schema", "insert database version", "roll back setup transaction"]),
+      ("commit", { locked := emptyFile, commit := .error "disk full" },
+        ["begin setup transaction", "initialize database schema", "insert database version", "commit setup transaction",
+          "roll back setup transaction"])] do
+    let failed := invoke (setupArgs "claude") (host { observed with initialization := some evidence })
+    failWithoutOutput s!"setup: {label} failure" "database initialization failed: disk full" failed
+    expectExact s!"setup: {label} failure rolls back without committing"
+      (setupPhases failed, commits failed) (phases, [])
+    expectExact s!"setup: {label} failure leaves installation untouched"
+      (failed.effects.any fun | .setup _ => true | _ => false) false
+
+#eval checkSetupTransaction
+
 private def setupInvocation (agent : Config.Backend) : Release.SetupInvocation :=
-  ⟨environment, some dbUrl, [agent], "/bin/cafleet"⟩
+  ⟨environment, some dbUrl, [agent], .ok "/bin/cafleet"⟩
 
 private def opencodePresetFiles (effects : List Release.SetupEffect) : List (String × String) :=
   effects.filterMap fun
@@ -112,3 +182,61 @@ private def checkOpencodeModes : IO Unit := do
     expectExact s!"CLI setup installs no preset from {label} modes" (opencodePresetFiles setupEffects) []
 
 #eval checkOpencodeModes
+
+private def changedTargets (effects : List Release.SetupEffect) (path : String) : List String :=
+  effects.filterMap fun
+    | .removeTarget name => if name == path then some "remove" else none
+    | .replace file => if file.path == path then some "replace" else none
+    | _ => none
+
+private def targetFile (targets : List Release.SetupTarget) (path : String) : Option (Array UInt8) := do
+  let entry ← targets.find? (·.path == path)
+  match entry.kind with
+  | .file bytes => some bytes.data
+  | _ => none
+
+private def checkSetupSymlink : IO Unit := do
+  let embedded ← requireSuccess "embed release assets" (Release.embed releaseInputs)
+  let path := "/review-home/.codex/rules/cafleet.rules"
+  let referent := "/operator/keep.rules"
+  let original := "operator-owned bytes".toUTF8
+  let targets : List Release.SetupTarget := [⟨path, .symlink referent⟩, ⟨referent, .file original⟩]
+  let setup := setupInvocation .codex
+  let successful := Release.setupPlan releaseInputs embedded setup false none targets
+  expectExact "setup: unlink the preset symlink before creating its replacement"
+    (successful.error, changedTargets successful.effects path, targetFile successful.targets path,
+      targetFile successful.targets referent)
+    (none, ["remove", "replace"], some "codex rules".toUTF8.data, some original.data)
+  let replacement : Release.SetupEffect := .replace ⟨path, "codex rules".toUTF8⟩
+  let some atWrite := (successful.effects.zipIdx.find? (fun pair => pair.1 == replacement)).map Prod.snd
+    | throw <| IO.userError "setup: successful install omitted the preset write"
+  let interrupted := Release.setupPlan releaseInputs embedded setup false
+    (some ⟨atWrite, replacement, "disk full"⟩) targets
+  expectExact "setup: completed unlink survives a later failed write"
+    (interrupted.error, changedTargets interrupted.effects path,
+      interrupted.targets.any (·.path == path), targetFile interrupted.targets referent)
+    (some s!"failed to install preset into {path}: disk full", ["remove"], false, some original.data)
+
+#eval checkSetupSymlink
+
+private def checkExecutableResolutionFailure : IO Unit := do
+  let record := "/review-home/.config/opencode/plugins/cafleet.executable"
+  let plugin := "/review-home/.config/opencode/plugins/cafleet.ts"
+  let targets : List Release.SetupTarget := [⟨record, .file "/old/bin/cafleet\n".toUTF8⟩]
+  let cause := "Permission denied (os error 13)"
+  let setupHost := host currentDatabase
+  let result := invoke (setupArgs "opencode") { setupHost with
+    common := { setupHost.common with executableResolutionError := some cause }
+    setup := { setupHost.setup with initialTargets := targets } }
+  expectExact "setup: running-executable resolution failure preserves the operation and OS cause"
+    (result.exitCode, result.missingEvidence, String.fromUTF8? result.stderr)
+    (1, none, some s!"Error: failed to install extension into {record}: cannot resolve the running cafleet: {cause}\n")
+  let effects := result.effects.filterMap fun | .setup effect => some effect | _ => none
+  let installed := effects.filterMap fun
+    | .replace file => if file.path == plugin then some file.bytes.data else none
+    | _ => none
+  expectExact "setup: plugin write completes before executable resolution" installed ["extension".toUTF8.data]
+  expectExact "setup: resolving the executable fails before removing the existing record"
+    (changedTargets effects record) []
+
+#eval checkExecutableResolutionFailure

@@ -1,0 +1,239 @@
+import Spec.Cli.Control
+import Spec.Cli
+
+open Cli
+
+private def expect [DecidableEq α] [Repr α] (label : String) (actual expected : α) : IO Unit := do
+  unless actual = expected do
+    throw <| IO.userError s!"{label}: expected {repr expected}, got {repr actual}"
+
+private def succeed (label : String) (result : Except String α) : IO α :=
+  match result with
+  | .ok value => pure value
+  | .error cause => throw <| IO.userError s!"{label}: {cause}"
+
+private def utf8 (bytes : ByteArray) : IO String :=
+  match String.fromUTF8? bytes with
+  | some value => pure value
+  | none => throw <| IO.userError "CLI result was not UTF-8"
+
+private def requests (result : Transition) : List (String × List String) :=
+  result.effects.filterMap fun
+    | .request name args => some (name, args)
+    | _ => none
+
+private def call (host : CommonHost) (evidence : Control.Evidence) (argv : List String) : IO Transition := do
+  let inv ← match Cli.parse argv with
+    | .ok inv => pure inv
+    | .error cause => throw <| IO.userError s!"CLI argv: {repr cause}"
+  return Cli.runExecution host do
+    Cli.requireDirector inv
+    Cli.Control.execute host evidence inv
+
+private def wallTime : Storage.WallTime := ⟨2026, 2, 3, 1, 2, 0, 0⟩
+
+private def owner : Lifecycle.Ownership :=
+  ⟨⟨"/cafleet.db", "0123456789abcdef0123456789abcdef", ⟨1, 2⟩⟩, 7, 2, .runner, ⟨5, "start"⟩,
+    ⟨1, 6⟩, ⟨1, 7⟩, "runner"⟩
+
+private def activeRun : Events.Run := ⟨owner, 2, 1, 1, "codex", some "0.177.3", .running, none, none⟩
+
+private def baseHost : CommonHost := {
+  release := ⟨"0.42.1", ByteArray.empty, .ok [], .ok [], .ok [], []⟩
+  wallTime
+  canonicalExecutable := "/bin/cafleet"
+  stdoutWrites := [.written]
+  rows := {
+    fleets := [{ id := 1, name := "review", createdAt := wallTime.stamp, director := some 1 }]
+    members := [⟨1, 1, "director", "root Director", wallTime.stamp, "active"⟩,
+      ⟨2, 1, "worker", "live target", wallTime.stamp, "active"⟩]
+    placements := [⟨1, "review", "/a", "tmux", "codex", wallTime.stamp, 0, "left",
+      some "@0", some "director", some "%0"⟩, ⟨2, "review", "/a", "tmux", "codex", wallTime.stamp, 1,
+      "left", some "@1", some "review", some "%1"⟩] }
+  runtime := [⟨activeRun, [], [], [], []⟩] }
+
+private def dispatch (reply : Control.Submission) (committed : Option Events.InputRow := none) :
+    IO Transition :=
+  let evidence : Control.DispatchEvidence := {
+    runId := 7
+    interactionId := none
+    observedLiteral := "echo fixture"
+    randomKey := .ok "fixed"
+    response := .ok reply
+    committed }
+  call baseHost { dispatch := [(2, evidence)] }
+    ["member", "prompt", "2", "echo fixture", "--from-member-id", "1", "--json"]
+
+private def checkDispatchReply : IO Unit := do
+  let digest ← succeed "prompt payload digest" (Control.inputDigest 7 "prompt" "echo fixture")
+  let row : Events.InputRow := ⟨⟨42, 7, .uncertain, none, some .profile, none, some .submitUnconfirmed⟩,
+    "prompt:7:fixed", "prompt", digest, wallTime.stamp, wallTime.stamp, none⟩
+  let valid : Control.Submission :=
+    ⟨.uncertain, .submitted, some "submit_unconfirmed", some 42, some ⟨.uncertain, some .profile, none⟩⟩
+  let confirmed ← dispatch valid (some row)
+  expect "uncertain dispatch commits its real correlated receipt"
+    (confirmed.exitCode, confirmed.missingEvidence, confirmed.runtime.flatMap (·.inputs))
+    (1, none, [row])
+  let diagnostic ← utf8 confirmed.stderr
+  expect "matching uncertain dispatch renders the submitted stop cause and input ID"
+    (diagnostic.contains "submit_unconfirmed", diagnostic.contains "input_id=42") (true, true)
+  let rowless : Control.Submission := ⟨.rejected, .zeroBytes, some "target_changed", none, none⟩
+  let rejected ← dispatch rowless
+  let diagnostic ← utf8 rejected.stderr
+  expect "rowless zero-byte refusal retains its diagnostic and no receipt"
+    (rejected.exitCode, rejected.missingEvidence, diagnostic.contains "target_changed",
+      rejected.runtime.flatMap (·.inputs)) (1, none, true, [])
+  let held : Control.Submission :=
+    ⟨.held, .zeroBytes, some "composer_busy", none, some ⟨.held, none, some "composer_busy"⟩⟩
+  let heldResult ← dispatch held
+  let heldDiagnostic ← utf8 heldResult.stderr
+  expect "rowless zero-byte hold retains its diagnostic and no receipt"
+    (heldResult.exitCode, heldResult.missingEvidence, heldDiagnostic.contains "composer_busy",
+      heldResult.runtime.flatMap (·.inputs)) (1, none, true, [])
+
+private def checkInvalidDispatchReply : IO Unit := do
+  let digest ← succeed "prompt payload digest" (Control.inputDigest 7 "prompt" "echo fixture")
+  let row : Events.InputRow := ⟨⟨42, 7, .uncertain, none, some .profile, none, some .submitUnconfirmed⟩,
+    "prompt:7:fixed", "prompt", digest, wallTime.stamp, wallTime.stamp, none⟩
+  let valid : Control.Submission :=
+    ⟨.uncertain, .submitted, some "submit_unconfirmed", some 42, some ⟨.uncertain, some .profile, none⟩⟩
+  let cases := [
+    ("missing durable receipt", valid, none),
+    ("mismatched input ID", { valid with inputId := some 43 }, some row),
+    ("mismatched stop cause", { valid with reason := some "deadline_expired" }, some row),
+    ("mismatched method", { valid with delivery := some ⟨.uncertain, some .fallback, none⟩ }, some row),
+    ("submitted stop cause at a partial stage", { valid with stage := .partialWrite }, some row)]
+  let mismatches ← cases.mapM fun (label, reply, committed) => do
+    let result ← dispatch reply committed
+    let diagnostic ← utf8 result.stderr
+    pure (label, result.exitCode != 0 || result.missingEvidence.isSome,
+      result.stdout.isEmpty && !diagnostic.contains "delivery to member 2 is uncertain")
+  expect "dispatch validates every refusal before presenting it"
+    mismatches (cases.map fun (label, _, _) => (label, true, true))
+
+private def capture (server : Except String Multiplexer.Server) (lines : String := "1") : IO Transition :=
+  call baseHost { capture := [(2, ⟨server, .ok "first\n\x1b[31mlast\x1b[0m\n"⟩)] }
+    ["member", "capture", "2", "--lines", lines]
+
+private def checkCaptureServer : IO Unit := do
+  let matching ← capture (.ok ⟨.tmux, "/a"⟩)
+  let output ← utf8 matching.stdout
+  let argv := ["tmux", "-S", "/a", "capture-pane", "-p", "-e", "-t", "%1", "-S", "-1001"]
+  expect "capture reads the last clean line from the registered server"
+    (matching.exitCode, output, (requests matching).filter (·.1 == "capture pane"))
+    (0, "last", [("capture pane", argv)])
+  let unavailable ← capture (.error "recorded server unavailable") "0"
+  let diagnostic ← utf8 unavailable.stderr
+  expect "server resolution failure precedes invalid line count"
+    (unavailable.exitCode, diagnostic.contains "recorded server unavailable",
+      (requests unavailable).any (·.1 == "capture pane")) (1, true, false)
+  let mismatched ← capture (.ok ⟨.tmux, "/b"⟩)
+  expect "a resolver cannot redirect capture to another server"
+    (mismatched.exitCode != 0 || mismatched.missingEvidence.isSome, mismatched.stdout.isEmpty,
+      (requests mismatched).any (·.1 == "capture pane")) (true, true, false)
+
+private structure PermissionFixture where
+  host : CommonHost
+  event : Control.EventRead
+  metadata : Events.Evidence
+  association : Permission.Association
+  frame : Permission.Detection.Frame
+  token : String
+
+private def permissionFixture : IO PermissionFixture := do
+  let initial ← succeed "initialize Codex permission viewport" (Terminal.initial 12 120)
+  let approval := "\x1b[?1049h\x1b[2J\x1b[1;1H  Would you like to run the following command?\r\n" ++
+    "  Environment: local\r\n  Reason: Confirm the native permission form\r\n  $ true\r\n\r\n\r\n" ++
+    "› 1. Yes, proceed (y)\r\n  3. No, and tell Codex what to do differently (esc)\r\n" ++
+    "  Press enter to confirm or esc to cancel"
+  let snapshot := Terminal.snapshot (Terminal.feed initial approval.toUTF8).1
+  let screen := Detector.Screen.fromSnapshot snapshot 120 (some snapshot.cursor) (some snapshot.alternateScreen)
+  let (candidate, _) := Detector.observeFrame .codex .member {} 0 snapshot
+  let (episode, _) := Detector.observeFrame .codex .member candidate 100 snapshot
+  expect "raw Codex frame opens the permission episode"
+    (Detector.measuredInteraction episode) (some (1, "codex-exec-approval"))
+  let opening : Events.Evidence := ⟨"codex", some "0.177.3", "codex-exec-approval",
+    UInt64.ofNat snapshot.screenSeq, ""⟩
+  let preimage ← succeed "permission evidence preimage" (Events.evidencePreimage opening)
+  let digest ← succeed "permission evidence digest" (Digest.sha256 preimage.toUTF8)
+  let metadata := { opening with digest }
+  let context : Events.Context := ⟨owner, owner.database, .live, ⟨1, 1, 1, true, true, true⟩,
+    [], .ok "/cafleet.db", ⟨10, 11, 12⟩⟩
+  let (state, _, _) ← succeed "persist the real approval event and Director message"
+    (Events.persist ⟨activeRun, [], [], [], []⟩ context
+      ⟨7, 1, wallTime.stamp, metadata, .opened 1 .permissionRequest⟩)
+  let event : Control.EventRead := ⟨state, context, ⟨"attached", "full", none, some 11, [], none, none⟩⟩
+  let database ← succeed "permission database identity" (Lifecycle.databaseIdentityPreimage owner.database)
+  let association : Permission.Association :=
+    ⟨⟨database, 7, owner.nonce, 2, "codex"⟩, 2, 1, 1, 11, 1, 10, 12, "codex-exec-approval"⟩
+  let frame : Permission.Detection.Frame := ⟨screen, some association, episode, 0, 0, 0, 1, 2, "approval:1", none⟩
+  return ⟨{ baseHost with runtime := [state] }, event, metadata, association, frame,
+    String.ofList (List.replicate 64 'a')⟩
+
+private def permissionDrain (frame : Permission.Detection.Frame) : Permission.Drain :=
+  ⟨frame.instanceId, frame.turn, frame.human, frame.pointer, frame.screen.frame.screenSeq, true, true, true⟩
+
+private def permissionArgs (fixture : PermissionFixture) (respond : Bool) (json : Bool) : List String :=
+  ["permission", if respond then "respond" else "inspect", "11", "--event-id", "10", "--from-member-id", "1"] ++
+  (if respond then ["--expected-run-id", "7", "--expected-owner-epoch", "2", "--request-token", fixture.token,
+      "--decision", "allow"] else []) ++ (if json then ["--json"] else [])
+
+private def permissionStages (fixture : PermissionFixture) (firstAt : Nat) : List Permission.Detection.Action :=
+  let first := { fixture.frame with turn := 3 }
+  let second := { first with turn := 4 }
+  let seq := first.screen.frame.screenSeq
+  [.service first (permissionDrain first) firstAt,
+    .complete ⟨fixture.association, 0, 0, [121], seq⟩ (.positive 1),
+    .service second (permissionDrain second) 101,
+    .complete ⟨fixture.association, 1, 1, [13], seq⟩ (.positive 1)]
+
+private def permissionWrites (transition : Transition) : List (List String) :=
+  (requests transition).filterMap fun (name, argv) =>
+    if name == "write permission answer stage" then some argv else none
+
+private def permissionEvidence (fixture : PermissionFixture) (visibility : String) :
+    Control.PermissionEvidence :=
+  let issued := { fixture.frame with turn := 1 }
+  { interactionId := 11, event := fixture.event, frame := fixture.frame, drain := permissionDrain fixture.frame,
+    history := [.inspect issued (permissionDrain issued) 100 5100 (some fixture.token)],
+    now := 100, deadline := 5100, lock := .ok (), randomToken := some fixture.token, stages := [],
+    visibility, metadata := fixture.metadata }
+
+private def permission (fixture : PermissionFixture) (evidence : Control.PermissionEvidence) (respond json : Bool) :
+    IO Transition :=
+  call fixture.host { permission := [evidence] } (permissionArgs fixture respond json)
+
+private def checkPermissionVisibility : IO Unit := do
+  let fixture ← permissionFixture
+  let facts := permissionEvidence fixture "visible"
+  for json in [false, true] do
+    let live ← permission fixture facts false json
+    let text ← utf8 live.stdout
+    expect "tested inspection projects the visible live request and token"
+      (live.exitCode, live.missingEvidence, text.contains fixture.token,
+        text.contains (if json then "\"visibility\":\"visible\"" else "visibility=visible"))
+      (0, none, true, true)
+    let contradicted ← permission fixture { facts with visibility := "obscured" } false json
+    let text ← utf8 contradicted.stdout
+    expect "a stale visibility claim cannot obscure the live tested inspection"
+      (contradicted.exitCode, text.contains fixture.token,
+        text.contains (if json then "\"visibility\":\"visible\"" else "visibility=visible"))
+      (0, true, true)
+
+private def checkPermissionClock : IO Unit := do
+  let fixture ← permissionFixture
+  let facts := permissionEvidence fixture "visible"
+  let normal ← permission fixture { facts with stages := permissionStages fixture 100 } true true
+  expect "permission's fresh locked stages issue precisely y and Enter"
+    (normal.exitCode, normal.missingEvidence, permissionWrites normal) (0, none, [["0", "0", "121"], ["1", "1", "13"]])
+  let regressed ← permission fixture { facts with stages := permissionStages fixture 99 } true true
+  let stderr ← utf8 regressed.stderr
+  expect "permission service before admission time emits no stage"
+    (regressed.exitCode, permissionWrites regressed, stderr.contains "permission action time regressed")
+    (1, [], true)
+
+#eval checkDispatchReply
+#eval checkInvalidDispatchReply
+#eval checkCaptureServer
+#eval checkPermissionVisibility
+#eval checkPermissionClock
