@@ -6827,7 +6827,11 @@ mod tests {
 
         #[test]
         fn fallback_exec_requires_the_complete_attempt_budget_before_escape() {
-            for (milliseconds, admitted) in [(1750, true), (1749, false)] {
+            for (case, milliseconds, delay_ms, accepted) in [
+                ("exact budget throughout preflight", 1750, 0, true),
+                ("one millisecond short at admission", 1749, 0, false),
+                ("one millisecond lost before preflight", 1750, 1, false),
+            ] {
                 let mut r = configured(|composer| composer.exec = None);
                 let expires = r.clock.now() + Duration::from_millis(milliseconds);
                 r.submit_expiring_at(
@@ -6838,6 +6842,11 @@ mod tests {
                     }),
                     expires,
                 );
+                if delay_ms != 0 {
+                    assert!(r.replies.is_empty(), "{case}: admitted before the delay");
+                    assert!(r.child.written.is_empty(), "{case}: no service turn yet");
+                    r.clock.advance(Duration::from_millis(delay_ms));
+                }
                 for _ in 0..8 {
                     if !r.replies.is_empty() || !r.child.written.is_empty() {
                         break;
@@ -6846,36 +6855,30 @@ mod tests {
                 }
                 let result = reply(&mut r);
                 let stored = row(&r, result.input_id.unwrap());
-                if admitted {
-                    assert_eq!(
-                        result.status,
-                        SubmissionStatus::Accepted,
-                        "{milliseconds} ms"
-                    );
-                    assert_eq!(stored.state, InputState::Accepted, "{milliseconds} ms");
+                if accepted {
+                    assert_eq!(result.status, SubmissionStatus::Accepted, "{case}");
+                    assert_eq!(stored.state, InputState::Accepted, "{case}");
                     assert_eq!(
                         stored.delivery_method,
-                        Some(storage::DeliveryMethod::Fallback)
+                        Some(storage::DeliveryMethod::Fallback),
+                        "{case}"
                     );
-                    assert_eq!(r.child.written, b"\x1b! true\r", "{milliseconds} ms");
+                    assert_eq!(r.child.written, b"\x1b! true\r", "{case}");
                 } else {
                     assert!(
                         r.child.written.is_empty(),
-                        "{milliseconds} ms: {:?}",
+                        "{case}: {:?}",
                         r.child.written
                     );
-                    assert_eq!(result.status, SubmissionStatus::Queued, "{milliseconds} ms");
-                    assert_eq!(
-                        result.stage,
-                        SubmissionStage::ZeroBytes,
-                        "{milliseconds} ms"
-                    );
-                    assert_eq!(stored.state, InputState::Ready, "{milliseconds} ms");
+                    assert_eq!(result.status, SubmissionStatus::Queued, "{case}");
+                    assert_eq!(result.stage, SubmissionStage::ZeroBytes, "{case}");
+                    assert_eq!(stored.state, InputState::Ready, "{case}");
                     assert_eq!(
                         stored.defer_reason.as_deref(),
-                        Some("delivery_budget_exhausted")
+                        Some("delivery_budget_exhausted"),
+                        "{case}"
                     );
-                    assert_eq!(stored.delivery_method, None, "{milliseconds} ms");
+                    assert_eq!(stored.delivery_method, None, "{case}");
                 }
             }
         }
