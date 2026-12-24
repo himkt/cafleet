@@ -38,6 +38,9 @@ structure DispatchEvidence where
   randomKey : Except String String
   response : Except String Submission
   committed : Option Events.InputRow := none
+  signalMask : Multiplexer.Lock.SignalMask := ⟨0, []⟩
+  deferSignals : Except String Unit := .ok ()
+  deferredSignals : List Multiplexer.Lock.Signal := []
 
 private inductive WriteOutcome where
   | notStarted (cause : String)
@@ -220,25 +223,26 @@ def dispatchMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) 
   let key := s!"{action}:{observed.runId}:{random}"
   if observed.observedLiteral != literal then
     throw (Failure.missingEvidence "the exact wrapped input literal")
-  request "runner submit input" [toString observed.runId, key, action, literal]
-  if let some committed := observed.committed then
-    let digest ← appResult (inputDigest observed.runId action literal)
-    if committed.receipt.runId != observed.runId || committed.receipt.id == 0 ||
-        committed.operationKey != key || committed.kind != action || committed.payloadDigest != digest then
-      throw (Failure.missingEvidence "committed receipt identity and digest")
-    if let some previous := run.inputs.find? (fun row => row.operationKey == key) then
-      if previous.receipt.id != committed.receipt.id || previous.payloadDigest != digest then
-        throw (Failure.app "conflicting input operation key reuse")
-      let settled := ([.settledSubmitted, .settledNotSubmitted, .settledAbandoned] :
-        List Events.ReceiptState).contains previous.receipt.state
-      if settled && previous != committed then
-        throw (Failure.missingEvidence "stable settled receipt")
-    let _ ← appResult (Events.projectDelivery committed.receipt)
-    replaceInput observed.runId committed
-    record (.commit "runner input receipt")
-  let reply ← match observed.response with
-    | .ok reply => pure reply
-    | .error cause => throw (Failure.app cause
+  if observed.deferredSignals.contains .kill then
+    throw (Failure.missingEvidence "resumed wrapped input execution after SIGKILL")
+  let (reply, _) ← Cli.withTerminationSpan observed.signalMask observed.deferSignals observed.deferredSignals do
+    request "runner submit input" [toString observed.runId, key, action, literal]
+    if let some committed := observed.committed then
+      let digest ← appResult (inputDigest observed.runId action literal)
+      if committed.receipt.runId != observed.runId || committed.receipt.id == 0 ||
+          committed.operationKey != key || committed.kind != action || committed.payloadDigest != digest then
+        throw (Failure.missingEvidence "committed receipt identity and digest")
+      if let some previous := run.inputs.find? (fun row => row.operationKey == key) then
+        if previous.receipt.id != committed.receipt.id || previous.payloadDigest != digest then
+          throw (Failure.app "conflicting input operation key reuse")
+        let settled := ([.settledSubmitted, .settledNotSubmitted, .settledAbandoned] :
+          List Events.ReceiptState).contains previous.receipt.state
+        if settled && previous != committed then
+          throw (Failure.missingEvidence "stable settled receipt")
+      let _ ← appResult (Events.projectDelivery committed.receipt)
+      replaceInput observed.runId committed
+      record (.commit "runner input receipt")
+    liftExcept (observed.response.mapError fun cause => Failure.app cause
       (contextLine (some observed.runId) observed.interactionId none (some key)))
   if reply.status != .accepted && reply.status != .queued then
     let detail ← appResult (deliveryRefusal label id reply)
@@ -299,20 +303,6 @@ private def acquirePress (scope : Multiplexer.Lock.Scope) (path : Multiplexer.Lo
       acquirePress scope path id retry bound rest
     | _ => throw (Failure.app s!"member {id}'s pane input remained busy")
 
-private def signalText : Multiplexer.Lock.Signal → String
-  | .int => "SIGINT" | .term => "SIGTERM" | .hup => "SIGHUP" | .kill => "SIGKILL"
-
-private def leavePress (span : Multiplexer.Lock.SignalMask)
-    (signals : List Multiplexer.Lock.Signal) : Execution Unit := do
-  let mut mask := span
-  for signal in signals do
-    let (next, delivery) := Multiplexer.Lock.deliverSignal mask signal
-    mask := next
-    for delivered in delivery do request "deliver signal" [signalText delivered]
-  let (_, signals) ← appResult (Multiplexer.Lock.leaveSpan mask)
-  request "restore termination signal mask" []
-  for signal in signals do request "deliver signal" [signalText signal]
-
 private def pressCommand (operation : String) (now : Nat)
     (observations : List Multiplexer.HostObservation) (action : Multiplexer.Operation Unit) :
     Execution (Except Multiplexer.Error Unit × Nat) := do
@@ -344,9 +334,7 @@ def pressMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) : E
     let target ← pane m "press"
     if observed.deferredSignals.contains .kill then
       throw (Failure.missingEvidence "resumed press execution after SIGKILL")
-    request "defer termination signals" ["SIGINT", "SIGTERM", "SIGHUP"]
-    let span ← appResult (Multiplexer.Lock.enterSpan observed.signalMask observed.deferSignals)
-    let outcome : Except Failure WriteOutcome ← try
+    let (writing, _) ← Cli.withTerminationSpan observed.signalMask observed.deferSignals observed.deferredSignals do
       let scope := Multiplexer.Lock.Scope.pane m.placement.backend m.placement.session target.paneId
       let path ← appResult (Multiplexer.Lock.path scope observed.canonicalDatabase)
       let bound := Multiplexer.Lock.waitBound .explicitKey observed.now observed.deadline
@@ -376,22 +364,22 @@ def pressMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) : E
           | .ok () => .acknowledged
           | .error cause => if cause.started then .startedFailure cause.render
               else .notStarted cause.render))
-      catch failure => pure (.error failure)
+      catch failure =>
+        if Cli.terminated failure then throw failure
+        pure (.error failure)
       request "release pane input lock" [path.filename, toString descriptor]
       let release := observed.release.mapError (Multiplexer.Lock.releaseFailure path)
       match writing, release with
       | .error failure, .error cleanup =>
-        pure (.error {failure with diagnostics := failure.diagnostics ++ cleanup ++ "\n"})
-      | .error failure, .ok () => pure (.error failure)
-      | .ok outcome, .ok () => pure (.ok outcome)
-      | .ok (.notStarted cause), .error cleanup => pure (.ok (.notStarted (cause ++ "\n" ++ cleanup)))
-      | .ok (.startedFailure cause), .error cleanup => pure (.ok (.startedFailure (cause ++ "\n" ++ cleanup)))
-      | .ok .acknowledged, .error cleanup => pure (.ok (.startedFailure cleanup))
-    catch failure => pure (.error failure)
-    leavePress span observed.deferredSignals
-    let writing ← liftExcept outcome
+        throw {failure with diagnostics := failure.diagnostics ++ cleanup ++ "\n"}
+      | .error failure, .ok () => throw failure
+      | .ok outcome, .ok () => pure outcome
+      | .ok (.notStarted cause), .error cleanup => pure (.notStarted (cause ++ "\n" ++ cleanup))
+      | .ok (.startedFailure cause), .error cleanup => pure (.startedFailure (cause ++ "\n" ++ cleanup))
+      | .ok .acknowledged, .error cleanup => pure (.startedFailure cleanup)
     pure (target, writing)
   catch failure =>
+    if Cli.terminated failure then throw failure
     throw {failure with diagnostics := failure.diagnostics ++ pressDiagnostic id false}
   match writing with
   | .notStarted cause => throw (Failure.app cause (pressDiagnostic id false))

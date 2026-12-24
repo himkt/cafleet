@@ -37,6 +37,7 @@ structure QuietDraft where
   extent : Nat × Nat
   clipping : Bool × Bool
   activity : Nat × Nat
+  resizeSeq : Nat
   deriving DecidableEq, Repr
 
 structure EnterAuthority where
@@ -139,6 +140,8 @@ theorem emptyQueueSnapshot (recipient : Int) : Queue.Snapshot [] recipient := by
 structure State where
   scenario : Scenario
   terminal : Terminal.State
+  ptySize : Nat × Nat := (scenario.rows, scenario.cols)
+  resizeSeq : Nat := 0
   clock : Nat := 0
   deadlines : Deadlines := {}
   queued : List Storage.MessageRow := []
@@ -338,8 +341,9 @@ def entryAdmissible (state : State) (turn : Turn) : Bool :=
   active && state.clock ≤ turn.now && !(turn.paneLocked && turn.paneBusy) &&
     turn.drain.all (fun drain => state.clock ≤ drain.request.startedAt) &&
     turn.validReplySupply && directorOwnershipConsistent state turn && directorObservationsAdmissible state turn &&
-    turn.replies.all (fun reply => state.awaiting.contains (reply.id, reply.request) ||
-      (reply.id.invocation == invocation && first ≤ reply.id.occurrence))
+    (turn.replies.all (fun reply => state.awaiting.contains (reply.id, reply.request) ||
+      (reply.id.invocation == invocation && first ≤ reply.id.occurrence)) &&
+      turn.resize.all (fun (rows, cols) => 0 < rows && rows ≤ 65535 && 0 < cols && cols ≤ 65535))
 
 structure Exchange where
   state : State
@@ -367,18 +371,42 @@ def request (state : State) (turn : Turn) (operation : Request)
 theorem request_queued (state : State) (turn : Turn) (operation : Request) :
     (request state turn operation).state.queued = state.queued := rfl
 
+@[spec_entry] def observedResize (state : State) (report : Option (Nat × Nat)) :
+    Except String (Option (Terminal.State × (Nat × Nat))) := do
+  let some size := report | return none
+  if size == state.ptySize then return none
+  let terminal ← Terminal.resize state.terminal size.1 size.2
+  return some (terminal, size)
 
 def ingest (state : State) (turn : Turn) : State × List Effect :=
+  let resized := observedResize state turn.resize
+  let updated := resized.toOption.join
+  let initial := updated.map Prod.fst |>.getD state.terminal
+  let ptySize := updated.map Prod.snd |>.getD state.ptySize
+  let resizeSeq := updated.elim state.resizeSeq fun result => (Terminal.snapshot result.1).screenSeq
   let terminal := turn.ptyReads.foldl
-    (fun terminal bytes => Terminal.feedFinal terminal ⟨bytes.toArray⟩) state.terminal
+    (fun terminal bytes => Terminal.feedFinal terminal ⟨bytes.toArray⟩) initial
   let seq := (Terminal.snapshot terminal).screenSeq
   let (outer, _) := OuterInput.step state.outer turn.now .tick seq
   let outer := turn.outerReads.foldl
     (fun outer bytes => (OuterInput.step outer turn.now (.read bytes) seq).1) outer
   let childOutputWatermark := if turn.ptyReads.any (fun bytes => !bytes.isEmpty) then seq
     else state.childOutputWatermark
-  ({ state with clock := turn.now, terminal, outer, childOutputWatermark, drainProof := none },
-    turn.ptyReads.map .forwardedOutput)
+  let diagnostics := match resized with
+    | .error cause => [.diagnostic cause]
+    | .ok _ => []
+  ({ state with
+      clock := turn.now
+      terminal
+      ptySize
+      resizeSeq
+      outer
+      childOutputWatermark
+      drainProof := none },
+    diagnostics ++ turn.ptyReads.map .forwardedOutput)
+
+@[spec_entry] def resizeOutputCurrent (state : State) : Bool :=
+  state.resizeSeq == 0 || state.resizeSeq < state.childOutputWatermark
 
 def insertMessage (state : State) (turn : Turn) (row : Storage.MessageRow) :
     State × List Effect :=
@@ -499,7 +527,8 @@ def inspectOccupied (state : State) (due : Due) (editor : Editor.Inspection) : S
   | some occupied =>
     if !due.occupied then state
     else if occupied.savedClear && state.pending.isNone then { state with occupied := none, enter := none }
-    else if occupied.submittedAt.any (· < (Terminal.snapshot state.terminal).screenSeq) && editor.cleared then
+    else if occupied.submittedAt.any (· < state.childOutputWatermark) &&
+        resizeOutputCurrent state && editor.cleared then
       if state.pending.isSome then
         { state with occupied := some { occupied with savedClear := true } }
       else { state with occupied := none, enter := none }
@@ -541,7 +570,8 @@ theorem pending_accounting_due (state : State) (turn : Turn) (due : Due) (pendin
 def snapshot (state : State) : Terminal.Snapshot := Terminal.snapshot state.terminal
 
 def inspectEditor (state : State) : Editor.Inspection :=
-  Editor.inspect state.scenario.backend state.scenario.role (snapshot state)
+  let inspected := Editor.inspect state.scenario.backend state.scenario.role (snapshot state)
+  inspected.withCurrentOutput (resizeOutputCurrent state)
 
 def drainTransport (state : State) (turn : Turn) : State × List Effect := Id.run do
   let some input := turn.drain | return (state, [])
@@ -553,7 +583,8 @@ def drainTransport (state : State) (turn : Turn) : State × List Effect := Id.ru
   let transport := { transport with
     terminal := state.terminal
     outer := state.outer
-    childOutputSeq := state.childOutputWatermark }
+    childOutputSeq := state.childOutputWatermark
+    resizeSeq := state.resizeSeq }
   match Drain.run input.config transport input.request input.rounds with
   | .error reason => return (state, [.diagnostic reason])
   | .ok result =>
@@ -576,7 +607,7 @@ def drainTransport (state : State) (turn : Turn) : State × List Effect := Id.ru
 private def quiescentDrain (state : State) (turn : Turn) : Bool :=
   match state.drainState, state.drainProof, turn.drain with
   | some transport, some proof, some input =>
-    !turn.resizePending && turn.drainedAt.all (· == proof.outputSeq) &&
+    !turn.resizePending && resizeOutputCurrent state && turn.drainedAt.all (· == proof.outputSeq) &&
       turn.drainAcquiredAt.all (· == proof.acquiredAt) &&
       match Drain.validate input.config { transport with terminal := state.terminal, outer := state.outer }
           proof .verified turn.now input.request.deadline with
@@ -818,6 +849,11 @@ def startPart (state : State) (turn : Turn) (frozen : FrozenNotification)
     frame, insertion, 0, false, none⟩
   advanceNotification { state with notification := some active } turn active true
 
+def freshNotificationPlan (row : Storage.MessageRow) (turn : Turn) (editor : Editor.Inspection) :
+    Option NotificationPlan :=
+  if turn.planningPending then none
+  else planNotification row (fun text => (editor.notificationInsertion text).isSome) editor.projectedInsertion
+
 def startNotification (state : State) (turn : Turn) (editor : Editor.Inspection) :
     State × List Effect := Id.run do
   if !state.owns turn || !state.directorBound || !turn.paneLocked || !requestDrainReady state turn then return (state, [])
@@ -831,8 +867,7 @@ def startNotification (state : State) (turn : Turn) (editor : Editor.Inspection)
   let some id := Messaging.select state.scenario.recipient state.queued | return (state, [])
   let some row := state.queued.find? (fun row => row.id == id && row.recipient == state.scenario.recipient) |
     return (state, [.diagnostic "selected preview head is absent from its snapshot"])
-  let some plan := planNotification row (fun text => (editor.notificationInsertion text).isSome)
-    editor.projectedInsertion | return (state, [])
+  let some plan := freshNotificationPlan row turn editor | return (state, [])
   let some insertion := (plan.literal 0).bind editor.notificationInsertion | return (state, [])
   let reservation : Queue.Reservation := ⟨row.recipient, row.id, plan.parts.length, 0, turn.wallStamp⟩
   match committed : Queue.reserve state.queued reservation with
@@ -895,7 +930,7 @@ private def quietEvidence (state : State) (editor : Editor.Inspection) : Option 
     (Terminal.rowText frame row, Terminal.rowWrapped frame row)
   return ⟨rows, frame.cursor, (frame.rows, frame.cols), frame.alternateScreen,
     (native.top, native.bottom), (native.clipped, native.scrolled),
-    (state.outer.humanGeneration, state.outer.pointerGeneration)⟩
+    (state.outer.humanGeneration, state.outer.pointerGeneration), state.resizeSeq⟩
 
 def resolveEnter (state : State) (turn : Turn) (id : RequestId) (write : WriteRequest)
     (result : WriteResult) : State :=
@@ -921,11 +956,14 @@ def serviceEnter (state : State) (turn : Turn) (due : Due) (editor : Editor.Insp
     return ({ state with enter := none }, [], false)
   if !state.owns turn || !state.directorBound then
     return ({ state with enter := some { authority with quiet := none } }, [], false)
-  let current := editor.frame.screenSeq > authority.literalBoundary && editor.verifiedChat &&
+  let current := state.childOutputWatermark > authority.literalBoundary && resizeOutputCurrent state &&
+    editor.verifiedChat &&
     (!authority.bracketed || editor.frame.bracketedPaste) &&
     !OuterInput.manualPending state.outer editor.frame.screenSeq &&
     state.outer.manualOutputBoundary.all (· < editor.frame.screenSeq)
-  if !current then return ({ state with enter := some { authority with quiet := none } }, [], false)
+  if !current || turn.resizePending then
+    let quiet := if turn.resizePending then authority.quiet else none
+    return ({ state with enter := some { authority with quiet } }, [], false)
   match editor.header authority.part.message authority.sender with
   | .indeterminate =>
     return ({ state with enter := some { authority with quiet := none } }, [], false)
@@ -1092,6 +1130,8 @@ def reopen (state : State) (turn : Turn) : State × List Effect := Id.run do
     let next := { old with
       scenario
       terminal := fresh.terminal
+      ptySize := fresh.ptySize
+      resizeSeq := fresh.resizeSeq
       status := .running
       fenced := false
       occupied := none
@@ -1183,7 +1223,7 @@ def serviceOrdinary (state : State) (turn : Turn) (editor : Editor.Inspection)
         drainProof := if usedDrain then none else state.drainProof
         ordinaryBarrier }, effects)
 
-private def ordinaryOwns (state : State) : Bool :=
+def ordinaryOwns (state : State) : Bool :=
   state.housekeeping.fenced || !state.input.fifo.isEmpty ||
     state.input.entries.any InputService.Entry.active ||
     Housekeeping.dispatchBlocked state.input state.scenario.owner
@@ -1213,9 +1253,8 @@ private def statusFacts (state : State) (turn : Turn) (drainedAtDecision : Bool)
     | some frozen => (frozen.plan.literal frozen.reservation.written.toNat).any fun literal =>
         (editor.notificationInsertion literal).isSome
     | none =>
-      (Messaging.sqlHead state.scenario.recipient state.queued).all fun row =>
-        (planNotification row (fun literal => (editor.notificationInsertion literal).isSome)
-          editor.projectedInsertion).isSome
+      turn.planningPending || (Messaging.sqlHead state.scenario.recipient state.queued).all fun row =>
+        (freshNotificationPlan row turn editor).isSome
   { pending := state.pending.map (·.reservation.id)
     fenced := if state.fenced then affected else none
     storageAvailable := state.directorRelay.all (·.status.verified)
@@ -1315,6 +1354,10 @@ def drainInbox (state : State) (turn : Turn) : State × List Effect :=
 def beginInboxStatus (state : State) (turn : Turn) : State × List Effect :=
   if state.transportStopped then (state, []) else beginDirectorStatus state turn
 
+@[spec_entry] def ordinaryBarrierCleared (state : State) (editor : Editor.Inspection) : Bool :=
+  editor.cleared && state.ordinaryBarrier.any (· < state.childOutputWatermark) &&
+    resizeOutputCurrent state
+
 def prepareInbox (state : State) (turn : Turn) : PreparedInbox :=
   let closed := serviceClosing state turn
   let human := if closed.1.status == .running && !closed.1.transportStopped then
@@ -1327,7 +1370,7 @@ def prepareInbox (state : State) (turn : Turn) : PreparedInbox :=
   let beforeInspection := state.occupied
   let editor := inspectEditor state
   let state := inspectOccupied state due editor
-  let state := if editor.cleared && state.ordinaryBarrier.any (· < editor.frame.screenSeq) then
+  let state := if ordinaryBarrierCleared state editor then
     { state with ordinaryBarrier := none } else state
   ⟨state, closed.2 ++ human.2 ++ drainedOutput.2 ++ status.2, due, editor,
     beforeInspection.isSome && state.occupied.isNone, requestDrainReady state turn⟩
@@ -1394,6 +1437,12 @@ private theorem filter_output (reads : List (List UInt8)) :
   induction reads with
   | nil => rfl
   | cons data reads ih => exact ih
+
+private theorem ingest_accounting_free (state : State) (turn : Turn) :
+    (ingest state turn).2.filter isZeroWaitAccounting = [] := by
+  unfold ingest
+  simp only [List.filter_append, filter_output, List.append_nil]
+  split <;> rfl
 
 private theorem filter_diagnostics (diagnostics : List String) :
     (diagnostics.map Effect.diagnostic).filter isZeroWaitAccounting = [] := by
@@ -1511,7 +1560,7 @@ private theorem transport_accounting_free (state : State) (turn : Turn)
   · apply append_accounting_free
     · apply append_accounting_free
       · exact append_accounting_free (opening_accounting_free _ _) (housekeeping_accounting_free _ _)
-      · exact filter_output _
+      · exact ingest_accounting_free _ _
     · apply List.foldlRecOn (motive := fun acc : State × List Effect =>
         acc.2.filter isZeroWaitAccounting = [])
       · rfl
@@ -1818,6 +1867,7 @@ theorem pendingAccounting_start (role : Role) : Reachable [] [] (pendingAccounti
 end Witness
 
 attribute [spec_entry] State Observation create entryAdmissible correlatedResponses admissible Admissible request
+  freshNotificationPlan
   MessageMicrostep State.messagePhase canReopen accountingRequest accountingRequest_completed applyAccounting
   beginDirectorStatus finishDirectorStatus finishPrepared ordinaryRequestTurn serviceHousekeeping
   deliveryCapability unavailable_profile_capability

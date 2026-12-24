@@ -475,7 +475,7 @@ theorem ordinary_fields (state : State) (turn : Turn) (editor : Editor.Inspectio
     (schedule surfaced.deadlines (surfaced.occupied.map (fun row : Occupied => row.part)) turn.now turn.service).1 editor
   have middle : SameReservationFields state scheduled := ⟨reached.pending, reached.active, reached.frozen⟩
   have settled : SameReservationFields state inspected := middle.trans (occupied_fields _ _ _)
-  change SameReservationFields state (if editor.cleared && inspected.ordinaryBarrier.any (· < editor.frame.screenSeq)
+  change SameReservationFields state (if ordinaryBarrierCleared inspected editor
     then { inspected with ordinaryBarrier := none } else inspected)
   split <;> exact ⟨settled.pending, settled.active, settled.frozen⟩
 

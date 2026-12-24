@@ -3,6 +3,7 @@ import Spec.Formatting
 import Spec.Broker
 import Spec.Release
 import Spec.Events
+import Spec.Multiplexer.Lock
 
 namespace Cli
 
@@ -130,6 +131,41 @@ def brokerFailure (error : Broker.Error) : Failure :=
 def appResult (result : Except String α) : Execution α :=
   liftExcept (result.mapError fun cause => Failure.app cause)
 
+private def signalName : Multiplexer.Lock.Signal → String
+  | .int => "SIGINT" | .term => "SIGTERM" | .hup => "SIGHUP" | .kill => "SIGKILL"
+
+def signalExit (signal : Multiplexer.Lock.Signal) : Failure :=
+  ⟨match signal with | .int => 130 | .term => 143 | .hup => 129 | .kill => 137, "", none⟩
+
+def terminated (failure : Failure) : Bool :=
+  [129, 130, 137, 143].contains failure.exitCode
+
+def beginTerminationSpan (mask : Multiplexer.Lock.SignalMask) (setup : Except String Unit) :
+    Execution Multiplexer.Lock.SignalMask := do
+  request "defer termination signals" ["SIGINT", "SIGTERM", "SIGHUP"]
+  appResult (Multiplexer.Lock.enterSpan mask setup)
+
+def restoreTermination (span : Multiplexer.Lock.SignalMask)
+    (signals : List Multiplexer.Lock.Signal) : Execution Multiplexer.Lock.SignalMask := do
+  if signals.contains .kill then
+    throw (Failure.missingEvidence "SIGKILL requires a specific interruption point")
+  let pending := signals.foldl (fun current signal => (Multiplexer.Lock.deliverSignal current signal).1) span
+  let (restored, delivered) ← appResult (Multiplexer.Lock.leaveSpan pending)
+  request "restore termination signal mask" []
+  for signal in delivered do request "deliver deferred signal" [signalName signal]
+  if let some first := delivered.head? then throw (signalExit first)
+  return restored
+
+def withTerminationSpan (mask : Multiplexer.Lock.SignalMask) (setup : Except String Unit)
+    (signals : List Multiplexer.Lock.Signal) (action : Execution α) :
+    Execution (α × Multiplexer.Lock.SignalMask) := do
+  let span ← beginTerminationSpan mask setup
+  let result ← try action catch failure =>
+    unless terminated failure do
+      let _ ← restoreTermination span signals
+    throw failure
+  return (result, ← restoreTermination span signals)
+
 def storageResult (result : Except Storage.Error α) : Execution α :=
   liftExcept (result.mapError storageFailure)
 
@@ -184,6 +220,7 @@ def runExecution (host : CommonHost) (action : Execution Nat) : Transition :=
   match result with
   | .ok exitCode => { state with exitCode }
   | .error failure =>
+    if terminated failure then { state with exitCode := failure.exitCode } else
     match failure.absentEvidence with
     | some detail => { state with missingEvidence := some detail }
     | none =>
@@ -192,6 +229,6 @@ def runExecution (host : CommonHost) (action : Execution Nat) : Transition :=
                    stderr := state.stderr ++ bytes, exitCode := failure.exitCode }
 
 attribute [spec_entry] emit runExecution Transition.completeEvidence storageFailure readBody resolveBody
-  resolveExec validInputLine
+  resolveExec validInputLine withTerminationSpan restoreTermination
 
 end Cli

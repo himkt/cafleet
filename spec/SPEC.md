@@ -8,6 +8,8 @@ CAFleet coordinates coding agents in tmux or herdr. A fleet has a Director and i
 
 ### 1.1 Conformance
 
+- Recover the runner trace from a checked planning trace — [`Conformance.planning_runner`](lean/Spec/Conformance.lean)
+
 An execution has a scenario, an initial world, a sequence of turns and an observation. The runner path includes the history inherited at invocation. The CLI path includes arguments, streams, environment and release inputs. Session traces follow extension callbacks and agent notifications in order.
 
 - Operation ownership, host requirements and observable fields — [`Conformance.operationMatches`](lean/Spec/Conformance.lean)
@@ -264,7 +266,7 @@ Follow a command from parsing through its broker, multiplexer and runtime operat
 
 ##### `fleet delete`
 
-- Fleet teardown and deregistration — [`Cli.Fleet.delete`](lean/Spec/Cli/Fleet.lean)
+- Fleet teardown, deregistration and signal handling during cleanup — [`Cli.Fleet.delete`](lean/Spec/Cli/Fleet.lean)
 
 #### `cafleet doctor` — Environment Diagnosis
 
@@ -302,7 +304,7 @@ Follow a command from parsing through its broker, multiplexer and runtime operat
 
 #### `cafleet member` — Member Lifecycle + Pane Interaction
 
-- Create, delete, show and list command execution — [`Cli.Member.execute`](lean/Spec/Cli/Member.lean)
+- Member lifecycle, signal deferral and roster commands — [`Cli.Member.execute`](lean/Spec/Cli/Member.lean)
 
 ##### `member create`
 
@@ -317,7 +319,7 @@ The [member creation path](#cafleet-member--member-lifecycle--pane-interaction) 
 
 ##### `member prompt`
 
-- Ordinary prompt and native exec dispatch — [`Cli.Control.dispatchMember`](lean/Spec/Cli/Control.lean)
+- Wrapped prompt and native exec dispatch with signal deferral through the runner reply — [`Cli.Control.dispatchMember`](lean/Spec/Cli/Control.lean)
 - Refusal text and effect boundary — [`Cli.Control.deliveryRefusal`](lean/Spec/Cli/Control.lean)
 - Effect-independent input identity — [`Cli.Control.inputDigest`](lean/Spec/Cli/Control.lean)
 
@@ -441,6 +443,9 @@ The [ordinary input dispatch](#member-prompt) covers both prompts and native exe
 - Deletion deadline — [`Multiplexer.Lock.deletionDeadline`](lean/Spec/Multiplexer/Lock.lean)
 
 #### Termination during pane input
+
+- Defer termination through completion or compensation — [`Cli.withTerminationSpan`](lean/Spec/Cli/Execution.lean)
+- Restore the prior mask and deliver pending signals at the outermost exit — [`Cli.restoreTermination`](lean/Spec/Cli/Execution.lean)
 
 - Enter span — [`Multiplexer.Lock.enterSpan`](lean/Spec/Multiplexer/Lock.lean)
 - Deliver signal — [`Multiplexer.Lock.deliverSignal`](lean/Spec/Multiplexer/Lock.lean)
@@ -1217,6 +1222,14 @@ The [submission plans](#measured-submission-plans-and-settle-intervals) and [mes
 
 ###### Notification submission and release
 
+- Block editor authorization until child output follows a resize — [`Runner.inspectEditor_resize_stale`](lean/Spec/Runner/Resize.lean)
+
+- Preserve the same input transition for duplicate size reports — [`Runner.ingest_resize_duplicate`](lean/Spec/Runner/Resize.lean)
+- Advance the screen sequence on an applied resize — [`Runner.terminalResize_advances`](lean/Spec/Runner/Resize.lean)
+- Keep child output distinct from a PTY size change — [`Runner.ingest_resize_boundary`](lean/Spec/Runner/Resize.lean)
+- Wait after a size change with stale output — [`Runner.resizeOutputCurrent_waits`](lean/Spec/Runner/Resize.lean)
+- Resume after observing fresh child output — [`Runner.resizeOutputCurrent_after_child`](lean/Spec/Runner/Resize.lean)
+
 - Constrain every successor of an accepted prefix or release trace — [`Runner.Multipart.accepted_successor`](lean/Spec/Runner/Multipart.lean)
 - Empty output before verified manual submission — [`Runner.Multipart.beforeSubmit`](lean/Spec/Runner/Multipart.lean)
 - Check before-submit trace and construct its acceptance proof — [`Runner.Multipart.verifyBeforeSubmit`](lean/Spec/Runner/Multipart.lean)
@@ -1627,6 +1640,31 @@ The [obligation checker](lean/check/Verify.lean) pairs theorem names with indepe
 - Literal reply preserves message lineage — [`Runner.resolveNotificationWrite_lineage`](lean/Spec/Runner/Message/LineageResolve.lean)
 
 ##### Notification service
+
+- Bounded notification planning and actual runner effects — [`Runner.Planning.evaluate`](lean/Spec/Runner/Planning.lean)
+- Replay of planning yields, holds and admission — [`Runner.Planning.replay`](lean/Spec/Runner/Planning.lean)
+- Raw planning observations — [`Runner.Planning.Trace`](lean/Spec/Runner/Planning.lean)
+- Runner history behind planning observations — [`Runner.Planning.Trace.runner_trace`](lean/Spec/Runner/Planning.lean)
+- Runner observation check for a planning trace — [`Runner.Planning.Trace.runner_check`](lean/Spec/Runner/Planning.lean)
+
+- Apply size reports only when the PTY dimensions change — [`Runner.observedResize`](lean/Spec/Runner.lean)
+- Require new child output after resize — [`Runner.resizeOutputCurrent`](lean/Spec/Runner.lean)
+- Release an ordinary barrier after confirmed editor clearance — [`Runner.ordinaryBarrierCleared`](lean/Spec/Runner.lean)
+- Pinned member placement or Director session binding — [`Runner.WriteBoundary.Binding`](lean/Spec/Runner/WriteBoundary.lean)
+- Editor, keyboard, pointer, submission and resize generations — [`Runner.WriteBoundary.Activity`](lean/Spec/Runner/WriteBoundary.lean)
+- Saved registration, transport activity, framing and attempt deadline — [`Runner.WriteBoundary.Anchor`](lean/Spec/Runner/WriteBoundary.lean)
+- SQLite transaction begin mode — [`Runner.WriteBoundary.TransactionMode`](lean/Spec/Runner/WriteBoundary.lean)
+- Ownership, registration, reservation rows and blockers inside the transaction — [`Runner.WriteBoundary.Transaction`](lean/Spec/Runner/WriteBoundary.lean)
+- Timed final keyboard and child reads bound to the drain — [`Runner.WriteBoundary.Readiness`](lean/Spec/Runner/WriteBoundary.lean)
+- Raw observations for one attempted syscall — [`Runner.WriteBoundary.Evidence`](lean/Spec/Runner/WriteBoundary.lean)
+- Failed notification write conditions — [`Runner.WriteBoundary.Failure`](lean/Spec/Runner/WriteBoundary.lean)
+- Exact reserved head, pinned bytes and current editor for a literal — [`Runner.WriteBoundary.validateLiteral`](lean/Spec/Runner/WriteBoundary.lean)
+- Transaction and readiness checks for a notification literal or automatic Enter — [`Runner.WriteBoundary.validate`](lean/Spec/Runner/WriteBoundary.lean)
+- Consume the drain at the authorized syscall boundary — [`Runner.WriteBoundary.consume`](lean/Spec/Runner/WriteBoundary.lean)
+- A successful boundary consumes its drain proof — [`Runner.WriteBoundary.consume_clears_drain`](lean/Spec/Runner/WriteBoundary.lean)
+- A second use of the same drain fails — [`Runner.WriteBoundary.consume_once`](lean/Spec/Runner/WriteBoundary.lean)
+
+- Defer a fresh reservation while planning yields — [`Runner.freshNotificationPlan`](lean/Spec/Runner.lean)
 
 - Validated literal reply matches completion and stop transitions — [`Runner.resolveNotificationWrite_validated_advance`](lean/Spec/Runner/Message/Active.lean)
 - Recorded request authority supplies the literal transition — [`Runner.resolveNotificationWrite_authorized_advance`](lean/Spec/Runner/Message/Active.lean)

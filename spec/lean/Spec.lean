@@ -8,4 +8,5 @@ import Spec.Runner.Message.History
 import Spec.Runner.Message.IssueProjection
 import Spec.Runner.Message.Reserve
 import Spec.Runner.Multipart
+import Spec.Runner.Resize
 import Spec.Runner.Submission

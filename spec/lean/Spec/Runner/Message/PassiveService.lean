@@ -84,7 +84,7 @@ theorem prepareInbox_passive (safe : Passive recipient state) :
   let inspected := inspectOccupied scheduled scheduleResult.1 editor
   have scheduledSafe : Passive recipient scheduled := statusSafe
   have inspectedSafe : Passive recipient inspected := inspectOccupied_passive scheduledSafe
-  change Passive recipient (if editor.cleared && inspected.ordinaryBarrier.any (· < editor.frame.screenSeq)
+  change Passive recipient (if ordinaryBarrierCleared inspected editor
     then { inspected with ordinaryBarrier := none } else inspected)
   split <;> exact inspectedSafe
 

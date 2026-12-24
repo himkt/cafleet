@@ -207,7 +207,7 @@ theorem prepareInbox_advance (projection : MessageProjection) (state : State) (t
   have viewed := inspectOccupied_advance projection scheduled scheduleResult.1 editor
   have finished : projection.Advance inspected (prepareInbox state turn).state := by
     unfold prepareInbox
-    change projection.Advance inspected (if editor.cleared && inspected.ordinaryBarrier.any (· < editor.frame.screenSeq)
+    change projection.Advance inspected (if ordinaryBarrierCleared inspected editor
       then { inspected with ordinaryBarrier := none } else inspected)
     split <;> exact .frame projection rfl rfl rfl rfl rfl
   exact closing.trans (human.trans ((drainInbox_advance projection forwarded turn).trans

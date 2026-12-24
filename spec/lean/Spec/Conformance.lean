@@ -6,6 +6,8 @@ import Spec.Drain
 import Spec.Extension
 import Spec.Runner
 import Spec.Runner.Delivery
+import Spec.Runner.Planning
+import Spec.Runner.WriteBoundary
 import Spec.Runtime
 
 namespace Conformance
@@ -67,6 +69,9 @@ inductive Scenario where
   | operation (contract : Operation)
   | cli (argv : List ByteArray)
   | runner (invocation : Runner.Scenario)
+  | planning (invocation : Runner.Scenario)
+  | writeBoundary (due : Runner.Due) (id : Runner.RequestId) (write : Runner.WriteRequest)
+      (anchor : Runner.WriteBoundary.Anchor)
   | runtime (invocation : Runtime.Scenario)
   | directorStatus (platform : Lifecycle.HostPlatform) (uid : Nat)
   | drain (config : Drain.Config) (request : Drain.Request)
@@ -91,6 +96,7 @@ def World.Reachable (state : Runner.State) : Prop :=
 inductive Turn where
   | delivery (input : Runner.Delivery.Turn)
   | runner (input : Runner.Turn)
+  | writeBoundary (turn : Runner.Turn) (evidence : Runner.WriteBoundary.Evidence)
   | runtime (input : Runtime.Turn)
   | directorStatus (input : DirectorStatus.Turn)
   | drain (round : Drain.Round)
@@ -103,6 +109,8 @@ inductive Observation where
   | operation (role : Release.Role) (fields : List Release.ObservedField)
   | cli (result : Cli.Transition)
   | runner (result : Runner.Observation)
+  | planning (actual : Runner.Observation) (steps : List Runner.Planning.StepView)
+  | writeBoundary (result : Except Runner.WriteBoundary.Failure Runner.State)
   | runtime (result : Runtime.Observation)
   | directorStatus (effects : List DirectorStatus.Effect) (final : DirectorStatus.State)
   | drain (result : Drain.Result)
@@ -146,6 +154,12 @@ def Accepts : Scenario → World → List Turn → Observation → Prop
   | .runner invocation, .runner start, turns, .runner observed =>
       ∃ supplied, turns = supplied.map Turn.runner ∧
         Runner.Accepts invocation start supplied observed
+  | .planning invocation, .runner start, turns, .planning actual steps =>
+      start.scenario = invocation ∧ World.Reachable start ∧
+        ∃ raw, turns = raw.map Turn.runner ∧ Runner.Planning.Trace start raw actual steps
+  | .writeBoundary due id write anchor, .runner state, [.writeBoundary turn evidence],
+      .writeBoundary result =>
+      Runner.WriteBoundary.consume state turn due id write anchor evidence = result
   | .runtime invocation, .runtime start, turns, .runtime observed =>
       ∃ supplied, turns = supplied.map Turn.runtime ∧
         Runtime.Accepts invocation start supplied observed
@@ -159,6 +173,13 @@ def Accepts : Scenario → World → List Turn → Observation → Prop
   | .agent, .agent start, turns, .agent calls =>
       agentTrace start turns = some calls
   | _, _, _, _ => False
+
+theorem planning_runner {invocation : Runner.Scenario} {start : Runner.State}
+    {turns : List Turn} {actual : Runner.Observation} {steps : List Runner.Planning.StepView}
+    (accepted : Accepts (.planning invocation) (.runner start) turns (.planning actual steps)) :
+    Accepts (.runner invocation) (.runner start) turns (.runner actual) := by
+  obtain ⟨same, prior, raw, mapped, trace⟩ := accepted
+  exact ⟨raw, mapped, prior, trace.runner_check same⟩
 
 theorem runner_iff (invocation : Runner.Scenario) (start : Runner.State)
     (turns : List Runner.Turn) (observed : Runner.Observation) :
@@ -220,7 +241,7 @@ theorem runner_rejects_changed_effects {invocation : Runner.Scenario} {start : R
   exact changed (congrArg Prod.snd (Except.ok.inj (second.symm.trans first)))
 
 attribute [spec_entry] Accepts deliveryTrace operationMatches World.Reachable extensionTrace agentTrace runner_iff runner_check_iff
-  runner_history runner_rejects_changed_effects
+  runner_history runner_rejects_changed_effects planning_runner
 
 #print axioms runner_iff
 #print axioms runner_check_iff

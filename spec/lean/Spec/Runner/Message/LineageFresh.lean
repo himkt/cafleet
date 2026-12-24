@@ -746,7 +746,7 @@ theorem MessageFresh.prepareInbox (fresh : MessageFresh state) :
   let inspected := inspectOccupied prepared scheduled.1 editor
   have inspectedFresh : MessageFresh inspected :=
     inspectFresh (startedFresh.same rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _))
-  change MessageFresh (if editor.cleared && inspected.ordinaryBarrier.any (· < editor.frame.screenSeq)
+  change MessageFresh (if ordinaryBarrierCleared inspected editor
     then {inspected with ordinaryBarrier := none} else inspected)
   split <;> exact inspectedFresh.same rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
 

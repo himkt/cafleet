@@ -161,6 +161,10 @@ structure ShowEvidence where
   directorSample : Option DeliverySample := none
   originalDatabase : Option String := none
 
+inductive CreateInterruption where
+  | spanStarted | registered | spawned | published | started
+  deriving BEq
+
 structure CreateEvidence where
   tentativeDatabase : String
   lockWaitMs : Nat
@@ -192,6 +196,9 @@ structure CreateEvidence where
   restore : Storage.Pane → Except String Unit
   remove : String → Except String Unit
   rollback : Except String Unit
+  signalMask : Multiplexer.Lock.SignalMask := ⟨0, []⟩
+  deferredSignals : List Multiplexer.Lock.Signal := []
+  killAt : Option CreateInterruption := none
 
 structure LockAttempt where
   timeMs : Nat
@@ -213,10 +220,27 @@ structure DeleteEvidence where
   finalize : Except String Unit
   restore : Except String Unit
 
+inductive DeleteInterruption where
+  | spanStarted | paneClosed | deregistered
+  deriving BEq
+
+structure DeletionSignalObservation where
+  attempt : Nat
+  maskSetup : Option (Except String Unit) := none
+  deferredSignals : List Multiplexer.Lock.Signal := []
+
+structure DeleteTermination where
+  signalMask : Multiplexer.Lock.SignalMask := ⟨0, []⟩
+  deferTermination : Except String Unit := .ok ()
+  deferredSignals : List Multiplexer.Lock.Signal := []
+  observations : List DeletionSignalObservation := []
+  killAt : Option DeleteInterruption := none
+
 structure Evidence where
   create : Option CreateEvidence := none
   delete : Int → Option DeleteEvidence := fun _ => none
   showMember : Int → Option ShowEvidence := fun _ => none
+  deleteTermination : Int → DeleteTermination := fun _ => {}
 
 private def need (value : Option α) (detail : String) : Execution α :=
   match value with
@@ -367,6 +391,11 @@ private def stepResult (operation : String) (args : List String)
   request operation args
   appResult result
 
+private def checkInterruption [BEq α] (observed : Option α) (phase : α) : Execution Unit := do
+  if observed == some phase then
+    request "deliver signal" ["SIGKILL"]
+    throw (signalExit .kill)
+
 private def cleanup (operation : String) (args : List String) (result : Except String Unit) :
     Execution (List String) := do
   request operation args
@@ -440,6 +469,7 @@ private def launch (host : CommonHost) (observed : CreateEvidence) (member : Sto
         | some (.closeFailed pane detail) => [s!"cleanup failed for pane {pane}: {detail}"]
         | none | some .closed => []
       compensate observed id (some descriptor) none none notes (Failure.app cause.message)
+  checkInterruption observed.killAt .spawned
   request "await prepared" [descriptor, nonce, "10000"]
   let owner ← match observed.prepared with
     | .ok owner => pure owner
@@ -450,13 +480,17 @@ private def launch (host : CommonHost) (observed : CreateEvidence) (member : Sto
       observed.published
     let next ← brokerResult (Broker.publishPlacement (← currentRows) id created)
     persist next "publish placement"
+    checkInterruption observed.killAt .published
     let (elapsed, identity) ← stepResult "start and await started" [owner, nonce, "10000"] observed.started
     if elapsed >= 10000 || identity != owner then throw (Failure.app "runner did not start under the prepared identity")
-  catch failure => compensate observed id (some descriptor) (some created) (some owner) [] failure
+  catch failure =>
+    if terminated failure then throw failure
+    compensate observed id (some descriptor) (some created) (some owner) [] failure
   let rows ← currentRows
   let runs := rows.runs.map fun run => if run.member == id then
     {run with owner, payload := run.payload ++ [.text "started"]} else run
   persist {rows with runs} "mark member started"
+  checkInterruption observed.killAt .started
   let _ ← stepResult "remove launch descriptor" [descriptor] (observed.remove descriptor)
   return (created, ← appResult observed.runtime)
 
@@ -483,8 +517,8 @@ private def create (host : CommonHost) (evidence : Evidence) (inv : Invocation) 
     observed.layoutLock
   unless locked && observed.lockWaitMs < 60000 do
     throw (Failure.app s!"fleet {fleetId} pane layout remained busy for 60 seconds; member was not created.")
-  try
-    let _ ← stepResult "defer termination" [] observed.deferTermination
+  let action : Execution Unit := do
+    checkInterruption observed.killAt .spanStarted
     let director ← brokerResult (Broker.directorPlacement (← currentRows) fleet)
     let _ ← stepResult "resolve placement multiplexer" [director.backend, director.server] observed.muxExecutable
     let (config, executable) ← appResult (Backend.available backend policy.resolved
@@ -522,6 +556,7 @@ private def create (host : CommonHost) (evidence : Evidence) (inv : Invocation) 
     let _ ← stepResult "register pending member and run" [toString fleetId, slot.windowName] observed.registered
     let (rows, member) ← brokerResult (Broker.registerMember (← currentRows) fleetId registration)
     persist rows "register pending member and run"
+    checkInterruption observed.killAt .registered
     let (_, run) ← launch host observed member backend executable canonical nonce server slot
       size config.override prompt mode model effort
     let memberRecord ← active (← currentRows) member.id
@@ -531,11 +566,13 @@ private def create (host : CommonHost) (evidence : Evidence) (inv : Invocation) 
         ("registered_at", .str member.registeredAt), ("placement", placement pane),
         ("runtime", .obj (runtimeFields run))]))
     else emit host (.text (s!"{member.id} {member.name} backend={pane.agent} pane={paneLabel pane} window={window pane}\n" ++ runtimeLine run))
-    request "release fleet layout lock" [toString fleetId]
-    return 0
+  try
+    let _ ← withTerminationSpan observed.signalMask observed.deferTermination observed.deferredSignals action
   catch failure =>
-    request "release fleet layout lock" [toString fleetId]
+    unless terminated failure do request "release fleet layout lock" [toString fleetId]
     throw failure
+  request "release fleet layout lock" [toString fleetId]
+  return 0
 
 private def deleteOutput (host : CommonHost) (id : Int) (status : String) (json : Bool) : Execution Nat := do
   emit host (if json then .json (.obj [("member_id", number id), ("pane_status", .str status)])
@@ -550,19 +587,8 @@ private def deregister (id : Int) : Execution Unit := do
 private def requireStable (success : Bool) (stage : String) : Execution Unit := do
   unless success do throw (Failure.app ("member placement or runtime ownership changed " ++ stage))
 
-private def lockPane (id : Int) (pane : Storage.Pane) (attempts : List LockAttempt) : Execution Unit := do
-  let mut next := 0
-  for attempt in attempts do
-    if attempt.timeMs >= 5000 then break
-    unless attempt.timeMs >= next do throw (Failure.missingEvidence "pane lock retry timing")
-    let acquired ← stepResult "try pane input lock" [pane.paneId, toString attempt.timeMs, "5000"] attempt.acquired
-    if acquired && attempt.sameIdentity then return ()
-    if acquired then request "release pane input lock" [pane.paneId]
-    next := attempt.timeMs + 50
-  throw (Failure.app s!"member {id}'s pane input remained busy for 5 seconds; member was not deleted.")
-
 private def closeMember (member : Broker.MemberRecord) (pane : Storage.Pane)
-    (observed : DeleteEvidence) : Execution Unit := do
+    (observed : DeleteEvidence) (killAt : Option DeleteInterruption) : Execution Unit := do
   let id := member.member.id
   request "revalidate member before cleanup" [toString id]
   requireStable observed.beforeCleanup "before cleanup"
@@ -580,41 +606,83 @@ private def closeMember (member : Broker.MemberRecord) (pane : Storage.Pane)
   requireStable observed.beforeClose "before pane close"
   let _ ← stepResult "close member pane" [pane.windowId, pane.paneId]
     (observed.close.mapError fun cause => s!"pane {pane.paneId} could not be closed: {cause}. Verify with 'cafleet doctor'.")
+  checkInterruption killAt .paneClosed
   request "finalize member deletion" [toString id, "at least 1000ms"]
   requireStable observed.afterClose "after pane close"
   let _ ← appResult (observed.finalize.mapError fun cause => s!"pane {pane.paneId} was closed, but deregister failed: {cause}")
   deregister id
+  checkInterruption killAt .deregistered
   request "restore recorded window" [pane.windowId]
   if let .error cause := observed.restore then
     emitStderr s!"Member {id} was deregistered; optional layout restoration failed: {cause}\n".toUTF8
 
+private def rejectDirector (member : Broker.MemberRecord) : Execution Unit := do
+  if member.kind == .director then
+    throw (Failure.app "cannot deregister the root Director; use 'cafleet fleet delete' instead")
+
+private def closeWithLayout (member : Broker.MemberRecord) (pane : Storage.Pane)
+    (observed : DeleteEvidence) (killAt : Option DeleteInterruption) : Execution Unit := do
+  request "resolve placement multiplexer" [member.placement.backend, member.placement.server]
+  let fleet := member.member.fleet
+  let wait ← stepResult "acquire fleet layout lock" [toString fleet, "60000"] observed.layoutLock
+  unless wait < 60000 do
+    throw (Failure.app s!"fleet {fleet} pane layout remained busy for 60 seconds; member was not deleted.")
+  try closeMember member pane observed killAt catch failure =>
+    unless terminated failure do request "release fleet layout lock" [toString fleet]
+    throw failure
+  request "release fleet layout lock" [toString fleet]
+
+private def deletionSpan (termination : DeleteTermination) (index : Nat) (stable : Bool) :
+    Except String Unit × List Multiplexer.Lock.Signal :=
+  let observed := termination.observations.find? (·.attempt == index)
+  ((observed.bind (·.maskSetup)).getD termination.deferTermination,
+    (observed.map (·.deferredSignals)).getD [] ++ if stable then termination.deferredSignals else [])
+
+private def deleteConcrete (member : Broker.MemberRecord) (pane : Storage.Pane) (observed : DeleteEvidence)
+    (termination : DeleteTermination) : Execution Unit := do
+  let id := member.member.id
+  let mut next := 0
+  let mut mask := termination.signalMask
+  for (attempt, index) in observed.paneLocks.zipIdx do
+    if attempt.timeMs >= 5000 then break
+    unless attempt.timeMs >= next do throw (Failure.missingEvidence "pane lock retry timing")
+    let acquired ← stepResult "try pane input lock" [pane.paneId, toString attempt.timeMs, "5000"] attempt.acquired
+    if acquired then
+      let (setup, signals) := deletionSpan termination index attempt.sameIdentity
+      let (done, restored) ← try
+        withTerminationSpan mask setup signals do
+          checkInterruption termination.killAt .spanStarted
+          request "revalidate locked member" [toString id]
+          unless attempt.sameIdentity do return false
+          rejectDirector member
+          closeWithLayout member pane observed termination.killAt
+          return true
+        catch failure =>
+          unless terminated failure do request "release pane input lock" [pane.paneId]
+          throw failure
+      mask := restored
+      request "release pane input lock" [pane.paneId]
+      if done then return ()
+    next := if acquired then attempt.timeMs else attempt.timeMs + 50
+  throw (Failure.app s!"member {id}'s pane input remained busy for 5 seconds; member was not deleted.")
+
 private def delete (host : CommonHost) (evidence : Evidence) (inv : Invocation) : Execution Nat := do
   let id ← inv.requiredInteger "<MEMBER_ID>"
   let member ← active (← currentRows) id
+  let termination := evidence.deleteTermination id
   match member.placement.pane with
   | none =>
-    request "revalidate pending member" [toString id]
-    deregister id
+    let (setup, signals) := deletionSpan termination 0 true
+    let _ ← withTerminationSpan termination.signalMask setup signals do
+      checkInterruption termination.killAt .spanStarted
+      request "revalidate pending member" [toString id]
+      rejectDirector member
+      deregister id
+      checkInterruption termination.killAt .deregistered
     deleteOutput host id "(pending — no pane)" (inv.flag "--json")
   | some pane =>
     let observed ← need (evidence.delete id) s!"member deletion {id}"
-    lockPane id pane observed.paneLocks
-    try
-      if member.kind == .director then
-        throw (Failure.app "cannot deregister the root Director; use 'cafleet fleet delete' instead")
-      request "resolve placement multiplexer" [member.placement.backend, member.placement.server]
-      let fleet := member.member.fleet
-      let wait ← stepResult "acquire fleet layout lock" [toString fleet, "60000"] observed.layoutLock
-      unless wait < 60000 do
-        throw (Failure.app s!"fleet {fleet} pane layout remained busy for 60 seconds; member was not deleted.")
-      try closeMember member pane observed catch failure =>
-        request "release fleet layout lock" [toString fleet]
-        throw failure
-      request "release fleet layout lock" [toString fleet]
-    catch failure =>
-      request "release pane input lock" [pane.paneId]
-      throw failure
-    request "release pane input lock" [pane.paneId]
+    deleteConcrete member pane observed termination
     deleteOutput host id (pane.paneId ++ " (killed)") (inv.flag "--json")
 
 def execute (host : CommonHost) (evidence : Evidence) (inv : Invocation) : Execution Nat :=

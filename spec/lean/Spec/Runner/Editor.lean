@@ -61,6 +61,9 @@ def inspect (backend : Backend) (role : Runner.Role) (snapshot : Terminal.Snapsh
       (occupancy, bareClear)
   ⟨backend, role, snapshot, screen, editor, blocked, queued, occupancy, structuralBare⟩
 
+def Inspection.withCurrentOutput (inspection : Inspection) (current : Bool) : Inspection :=
+  { inspection with blocked := inspection.blocked || !current }
+
 def Inspection.verifiedChat (inspection : Inspection) : Bool :=
   !inspection.blocked && inspection.editor.any fun editor =>
     complete editor && editor.modePrefix.isNone &&

@@ -237,6 +237,8 @@ structure Turn where
   drainAcquiredAt : Option Nat := none
   drain : Option DrainInput := none
   resizePending : Bool := false
+  resize : Option (Nat × Nat) := none
+  planningPending : Bool := false
   reopen : Option Scenario := none
   submissions : List Submission := []
   nativeCapability : Option NativeCapability := none

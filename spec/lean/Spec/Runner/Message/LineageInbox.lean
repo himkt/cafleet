@@ -167,7 +167,7 @@ private theorem inspectOccupied_lineage (safe : MessageLineage state) (due : Due
     refine beginStatus.reframe ?_
     exact .same rfl rfl rfl rfl rfl rfl rfl (fun _ installed => installed) rfl rfl rfl (Nat.le_refl _) rfl
   have viewed : MessageLineage inspected := inspectOccupied_lineage readyLineage scheduled.1 editor
-  change MessageLineage (if editor.cleared && inspected.ordinaryBarrier.any (· < editor.frame.screenSeq)
+  change MessageLineage (if ordinaryBarrierCleared inspected editor
     then {inspected with ordinaryBarrier := none} else inspected)
   split
   · exact viewed.reframe (.same rfl rfl rfl rfl rfl rfl rfl (fun _ installed => installed)
@@ -253,7 +253,7 @@ private theorem prepareInbox_afterClosing (state : State) (turn : Turn) :
   have viewed : InboxFrame ready inspected := by
     unfold inspected inspectOccupied
     repeat' first | exact ⟨rfl, rfl, rfl⟩ | split
-  change InboxFrame closed (if editor.cleared && inspected.ordinaryBarrier.any (· < editor.frame.screenSeq)
+  change InboxFrame closed (if ordinaryBarrierCleared inspected editor
     then {inspected with ordinaryBarrier := none} else inspected)
   have result := settled.trans viewed
   split <;> exact ⟨result.queued, result.fenced, result.status⟩

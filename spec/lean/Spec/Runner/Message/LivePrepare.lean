@@ -96,8 +96,7 @@ private theorem prepareInbox_notification (state : State) (turn : Turn) (live : 
       ((beginInboxStatus_notificationFrame drained turn).trans
         (timedFrame.trans (inspectOccupied_notificationFrame timed scheduled.1 editor)))
   have tail : InboxNotificationFrame forwarded (prepareInbox state turn).state := by
-    change InboxNotificationFrame forwarded (if editor.cleared &&
-      inspected.ordinaryBarrier.any (· < editor.frame.screenSeq) then
+    change InboxNotificationFrame forwarded (if ordinaryBarrierCleared inspected editor then
         { inspected with ordinaryBarrier := none } else inspected)
     split <;> exact ⟨inspectedFrame.notification, inspectedFrame.status, inspectedFrame.fenced,
       inspectedFrame.closing, inspectedFrame.stopped, inspectedFrame.awaiting⟩

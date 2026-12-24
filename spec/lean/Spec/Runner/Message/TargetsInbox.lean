@@ -136,7 +136,7 @@ theorem prepareInboxLocal (safe : At key state) : At key (prepareInbox state tur
   let editor := inspectEditor scheduled
   let inspected := inspectOccupied scheduled deadlines.1 editor
   have fourth : At key inspected := inspectedLocal ready
-  change At key (if editor.cleared && inspected.ordinaryBarrier.any (· < editor.frame.screenSeq)
+  change At key (if ordinaryBarrierCleared inspected editor
     then {inspected with ordinaryBarrier := none} else inspected)
   split <;> exact fourth
 

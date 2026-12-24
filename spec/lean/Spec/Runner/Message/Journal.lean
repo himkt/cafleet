@@ -67,7 +67,7 @@ theorem prepareInbox_local (safe : LocalJournal key state) :
   let inspected := inspectOccupied scheduled scheduleResult.1 editor
   have scheduledSafe : LocalJournal key scheduled := statusSafe
   have inspectedSafe : LocalJournal key inspected := inspectOccupied_local scheduledSafe
-  change LocalJournal key (if editor.cleared && inspected.ordinaryBarrier.any (· < editor.frame.screenSeq)
+  change LocalJournal key (if ordinaryBarrierCleared inspected editor
     then { inspected with ordinaryBarrier := none } else inspected)
   split <;> exact inspectedSafe
 

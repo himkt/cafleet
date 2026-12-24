@@ -339,6 +339,8 @@ theorem reopen_advance (projection : MessageProjection) (state : State) (turn : 
         let next := { retired with
           scenario
           terminal := fresh.terminal
+          ptySize := fresh.ptySize
+          resizeSeq := fresh.resizeSeq
           status := .running
           fenced := false
           occupied := none

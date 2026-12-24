@@ -271,10 +271,10 @@ theorem prepareInboxNonordinary (safe : Nonordinary state) :
     · exact beginDirectorNonordinary third
   let deadlines := (schedule status.1.deadlines (status.1.occupied.map (·.part)) turn.now turn.service)
   let scheduled := {status.1 with deadlines := deadlines.2}
-  let editor := Editor.inspect scheduled.scenario.backend scheduled.scenario.role (Terminal.snapshot scheduled.terminal)
+  let editor := inspectEditor scheduled
   let inspected := inspectOccupied scheduled deadlines.1 editor
   have fourth : Nonordinary inspected := inspectedNonordinary ⟨ready.awaiting, ready.closing, ready.notification⟩
-  change Nonordinary (if editor.cleared && inspected.ordinaryBarrier.any (· < editor.frame.screenSeq)
+  change Nonordinary (if ordinaryBarrierCleared inspected editor
     then {inspected with ordinaryBarrier := none} else inspected)
   split <;> exact ⟨fourth.awaiting, fourth.closing, fourth.notification⟩
 

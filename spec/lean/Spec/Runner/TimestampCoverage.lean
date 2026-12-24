@@ -639,7 +639,7 @@ private theorem preparedCovered (state : State) (turn : Turn)
     repeat' first | rfl | split
   have settled : ScopedCoverage scope timestamps inspected.queued :=
     (closingCovered state turn previous).agree (inspectedRows.trans (surface.trans (drain.trans forward)))
-  change ScopedCoverage scope timestamps (if editor.cleared && inspected.ordinaryBarrier.any (· < editor.frame.screenSeq)
+  change ScopedCoverage scope timestamps (if ordinaryBarrierCleared inspected editor
     then { inspected with ordinaryBarrier := none } else inspected).queued
   split <;> exact settled
 

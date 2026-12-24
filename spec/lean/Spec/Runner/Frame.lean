@@ -427,8 +427,7 @@ private theorem prepareInbox_stable (state : State) (turn : Turn) :
   let status := beginInboxStatus drained.1 turn
   let deadlines := schedule status.1.deadlines (status.1.occupied.map (·.part)) turn.now turn.service
   let scheduled := { status.1 with deadlines := deadlines.2 }
-  let editor := Editor.inspect scheduled.scenario.backend scheduled.scenario.role
-    (Terminal.snapshot scheduled.terminal)
+  let editor := inspectEditor scheduled
   let inspected := inspectOccupied scheduled deadlines.1 editor
   have throughStatus : Stable state status.1 :=
     (((serviceClosing_stable state turn).trans throughForward).trans
@@ -436,7 +435,7 @@ private theorem prepareInbox_stable (state : State) (turn : Turn) :
   have throughInspection : Stable state inspected :=
     (throughStatus.reframe (after := scheduled) rfl rfl rfl).trans (inspectOccupied_stable _ _ _)
   change Stable state
-    (if editor.cleared && inspected.ordinaryBarrier.any (· < editor.frame.screenSeq) then
+    (if ordinaryBarrierCleared inspected editor then
       { inspected with ordinaryBarrier := none } else inspected)
   split <;> exact throughInspection.reframe rfl rfl rfl
 

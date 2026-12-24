@@ -338,7 +338,7 @@ private theorem prepareInboxSlots (safe : Slots state) : Slots (prepareInbox sta
   let editor := inspectEditor timed
   let inspected := inspectOccupied timed scheduled.1 editor
   have viewed : Slots inspected := inspectSlots fourth
-  change Slots (if editor.cleared && inspected.ordinaryBarrier.any (· < editor.frame.screenSeq)
+  change Slots (if ordinaryBarrierCleared inspected editor
     then {inspected with ordinaryBarrier := none} else inspected)
   split <;> exact viewed
 

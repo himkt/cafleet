@@ -398,7 +398,7 @@ private theorem prepareFrontier (safe : Frontier state) : Frontier (prepareInbox
   let editor := inspectEditor prepared
   let inspected := inspectOccupied prepared scheduled.1 editor
   have inspectedSafe : Frontier inspected := inspectFrontier (begun.same rfl rfl rfl (Nat.le_refl _))
-  change Frontier (if editor.cleared && inspected.ordinaryBarrier.any (· < editor.frame.screenSeq)
+  change Frontier (if ordinaryBarrierCleared inspected editor
     then { inspected with ordinaryBarrier := none } else inspected)
   split <;> exact inspectedSafe.same rfl rfl rfl (Nat.le_refl _)
 

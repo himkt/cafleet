@@ -154,14 +154,13 @@ theorem prepareInbox_ordinary (state : State) (turn : Turn) (safe : Nonordinary 
     rw [statusWrites, drainedClean.1, forwarded.1, closing.1]
   let due := (schedule status.1.deadlines (status.1.occupied.map (·.part)) turn.now turn.service)
   let scheduled := { status.1 with deadlines := due.2 }
-  let editor := Editor.inspect scheduled.scenario.backend scheduled.scenario.role
-    (Terminal.snapshot scheduled.terminal)
+  let editor := inspectEditor scheduled
   let inspected := inspectOccupied scheduled due.1 editor
   have inspectedWrites : inspected.writes = status.1.writes := by
     unfold inspected inspectOccupied
     repeat' first | rfl | split
   constructor
-  · change ordinaryWrites (if editor.cleared && inspected.ordinaryBarrier.any (· < editor.frame.screenSeq) then
+  · change ordinaryWrites (if ordinaryBarrierCleared inspected editor then
       { inspected with ordinaryBarrier := none } else inspected).writes = ordinaryWrites state.writes
     split <;> exact (congrArg ordinaryWrites inspectedWrites).trans headWrites
   · change ordinaryRequests (closed.2 ++ human.2 ++ drained.2 ++ status.2) = []
@@ -286,6 +285,8 @@ private theorem stopNotification_ordinary (state : State) (turn : Turn)
     apply journalStable
     repeat' first | rfl | split
   · repeat' first | rfl | split
+
+set_option maxHeartbeats 400000 in
 private theorem resolveNotificationWrite_ordinary (state : State) (turn : Turn)
     (active : Notification) (id : RequestId) (write : WriteRequest) (result : WriteResult)
     (target : NonordinaryTarget write.target) :
@@ -414,7 +415,10 @@ theorem prepareTransport_ordinary (state : State) (turn : Turn) (safe : Nonordin
       (opened.2 ++ handled.2 ++ entered.2 ++ insertedPair.2 ++ resumedPair.2) = []
     have openRequests : ordinaryRequests opened.2 = [] := openProof.2
     have houseRequests : ordinaryRequests handled.2 = [] := houseProof.2
-    have enteredRequests : ordinaryRequests entered.2 = [] := ordinary_forwarded turn.ptyReads
+    have enteredRequests : ordinaryRequests entered.2 = [] := by
+      unfold entered ingest
+      simp only [ordinaryRequests_append, ordinary_forwarded, List.append_nil]
+      split <;> rfl
     have insertRequests : ordinaryRequests insertedPair.2 = [] := inserted.2.2
     have resumeRequests : ordinaryRequests resumedPair.2 = [] := resumed.2.2
     simp only [ordinaryRequests_append, openRequests, houseRequests, enteredRequests,
