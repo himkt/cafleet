@@ -2,7 +2,7 @@
 
 **Status**: In Progress
 **Progress**: 9/9 tasks complete
-**Last Updated**: 2026-12-24
+**Last Updated**: 2026-12-25
 
 ## Overview
 
@@ -1009,3 +1009,18 @@ The Rust checks for §9.1 in the runtime verified at `9ee8d07f` use the followin
 At `46f6304e`, `LEAN_NUM_THREADS=4 mise //:proof` passed in a fresh temporary tree. All 305 Lake jobs, import checks, theorem and guide checks, review drivers and replay of 88 vectors and 792 screens passed. The captured source, check and guide files matched the checkout and the input hashes were unchanged across the run. A separate compiled audit matched all 1,367 guide entries with their defining modules and checked their transitive axiom dependencies. The independent documentation scan resolved 1,393 local links and 71 inbound links. `mise //docs:build` passed.
 
 Each of six isolated decision mutations failed at its intended check. Omitting the due accounting request removed only occurrence (1, 4) at 250 ms for each role, with the same committed reply and durable state. In the independent verifier audit the control and all five modified trees built. Verification accepted the control and rejected the wrong module, omitted entry, changed theorem type, missing runner theorem and forbidden indirect axiom individually. The Rust sources, release build and setup inputs remain identical to the verified runtime at `9ee8d07f`. The Mise changes add proof drivers.
+
+### Review of retained operations, shutdown and clock order
+
+| Pinned lines | Public path | Distinguishing observation |
+| --- | --- | --- |
+| 711–719, 726 | `Cli.Member.delete` → locked registry lookup → `ControlExchange.checkShutdown` | `MemberReview.lean` checks that a missing status or a terminal status contradicting the selected running member stops cleanup. A concrete recorded run requires recovery before closing its pane. A live nonterminal owner also requires a checked shutdown reply within the deletion budget. A pending placement still deregisters without a shutdown request. |
+| 715, 2863–2870 | `Conformance.Accepts` → `ControlExchange.run` → `ControlFrame.decodeShutdownOutcome` | `AuthorityReview.lean` and `MemberReview.lean` keep the prepared owner, null native exit and empty diagnostics fixed. A complete reply permits recovery. An incomplete reply remains a valid wire observation and stops deletion before recovery or pane close. The service also checks the cleanup commit and native exit when a child was started. |
+| 1746, 2285, 2935 | `ControlExchange.run` → checked runner service | A recorded Claude run cannot authorize the Codex turn that produced a queued receipt. `AuthorityReview.lean` also changes the requested member and checks the owner binding. |
+| 2839, 2857, 2901 | `ControlExchange.run` and `Cli.Control.dispatchMember` | Repeat a queued submission with a changed literal. The wire exchange returns the exact conflict error with the receipt and FIFO intact and no new PTY write. `ControlReview.lean` checks the CLI conflict's durable ID and operation key before any new submission. |
+| 2859–2861 | `ControlFrame.admitConversation` and `ControlExchange.run` | With the encoded expiration unchanged, moving sender capture past the first byte or the reply invalidates the exchange. Independent cases reverse the shared monotonic samples and move the server's first or final receive ahead of its corresponding client write. |
+| 2905, 2933, 3172–3180 | `Cli.Control.dispatchMember` → retained submission lookup | `ControlReview.lean` repeats an uncertain receipt. A forged queued or accepted result cannot replace it. Replaying the actual durable outcome requires no submit or commit. A ready receipt without a deferral still receives live revalidation. |
+
+At `809db7f4` the changed contracts and tests use the same Rust sources as the preceding release checks. The Rust filters `external_input_`, `fleet_deletion_requests_shutdown_only_for_a_live_nonterminal_owner` and `expired_and_stalled_exchanges_keep_the_original_deadline` passed through `mise //:test`. These checks cover retained outcomes, live revalidation, shutdown selection and the original exchange deadline. `mise //docs:build` passed.
+
+The clean `LEAN_NUM_THREADS=4 mise //:proof` run for `809db7f4` passed 305 Lake jobs, all check drivers and the complete replay of 88 terminal vectors and 792 recordings. Input hashes matched before and after the run. Independent audits matched 1,372 entries to their defining modules and checked their transitive axioms. All 1,398 guide links and 71 inbound links resolved. In the isolated mutation runs each control passed. The six behavioral changes and five verifier changes produced their expected diagnostics. The omitted request in each role was occurrence (1, 4) at 250 ms.
