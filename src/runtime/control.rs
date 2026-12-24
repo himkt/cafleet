@@ -1496,7 +1496,7 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(super) fn health(run: &RunRecord) -> Value {
+    pub(crate) fn health(run: &RunRecord) -> Value {
         json!({
             "identity": ControlIdentity::from_run(run),
             "runner": {"pid":run.runner_pid.unwrap(), "start_identity":run.runner_start_identity},
@@ -1508,6 +1508,18 @@ pub(crate) mod test_support {
             },
             "message_delivery":null
         })
+    }
+
+    pub(crate) fn read_fixture_request(peer: &mut UnixStream) -> Value {
+        peer.set_nonblocking(false).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut header = [0; 4];
+        peer.read_exact(&mut header).unwrap();
+        let length = u32::from_be_bytes(header) as usize;
+        assert!((1..=1024).contains(&length));
+        let mut body = vec![0; length];
+        peer.read_exact(&mut body).unwrap();
+        serde_json::from_slice(&body).unwrap()
     }
 
     pub(crate) fn with_health_reply<T>(
@@ -1532,15 +1544,7 @@ pub(crate) mod test_support {
                         Err(error) if error.kind() == ErrorKind::WouldBlock => continue,
                         Err(error) => panic!("health fixture could not accept: {error}"),
                     };
-                    peer.set_nonblocking(false).unwrap();
-                    peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-                    let mut header = [0; 4];
-                    peer.read_exact(&mut header).unwrap();
-                    let length = u32::from_be_bytes(header) as usize;
-                    assert!((1..=1024).contains(&length));
-                    let mut body = vec![0; length];
-                    peer.read_exact(&mut body).unwrap();
-                    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+                    assert_eq!(read_fixture_request(&mut peer), expected);
                     peer.write_all(&reply).unwrap();
                 }
             });
