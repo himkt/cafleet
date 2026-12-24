@@ -86,6 +86,7 @@ private def invokeDispatch (host : CommonHost) (literal : String)
     IO Transition :=
   let evidence : Control.DispatchEvidence := {
     runId := 7
+    selectedDatabase := owner.database
     interactionId := none
     observedLiteral := literal
     randomKey := .ok "fixed"
@@ -263,6 +264,7 @@ private def checkTerminalNewKey : IO Unit := do
   let (live, original, _) ← retainedDispatch
   let facts : Control.DispatchEvidence := {
     runId := 7
+    selectedDatabase := owner.database
     interactionId := none
     observedLiteral := "echo fixture"
     randomKey := .ok "new"
