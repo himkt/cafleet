@@ -380,6 +380,63 @@ private def checkRawRunnerBackend : IO Unit := do
   rejectExchange "recorded Claude backend cannot authorize a Codex service"
     { controlRun with backend := "claude" } service wire
 
+private def checkRawShutdownExchange : IO Unit := do
+  let prepared := { controlRun with status := .prepared }
+  let request := "{\"protocol_version\":1,\"kind\":\"shutdown\",\"identity\":" ++ controlIdentity ++ "}"
+  let reply := r#"{"protocol_version":1,"result":{"native_exit":null,"cleanup_state":"complete","diagnostics":[]}}"#
+  let wire : ControlFrame.Conversation :=
+    ⟨frameBytes request.toUTF8, frameBytes reply.toUTF8, 10, 1, 1, 4, none, none⟩
+  let evidence : ControlExchange.Shutdown :=
+    ⟨3, controlOwner, none, ⟨none, .complete, []⟩, .ok ()⟩
+  let completed ← succeed "prepared owner with no child confirms complete shutdown"
+    (ControlExchange.checkShutdown prepared evidence (framedExchange wire))
+  let .complete := completed.cleanupState
+    | throw <| IO.userError "confirmed cleanup must decode as complete"
+  expect "no-child cleanup reports null native status and no diagnostics"
+    (completed.nativeExit.isNone, completed.diagnostics) (true, [])
+  let incomplete : ControlExchange.Shutdown :=
+    { evidence with outcome := ⟨none, .incomplete, []⟩ }
+  let unfinished := { wire with reply := frameBytes (reply.replace "\"complete\"" "\"incomplete\"").toUTF8 }
+  let received ← succeed "an incomplete reply with no diagnostics is a valid observation"
+    (ControlExchange.checkShutdown prepared incomplete (framedExchange unfinished))
+  let .incomplete := received.cleanupState
+    | throw <| IO.userError "empty diagnostics cannot establish complete cleanup"
+  expect "incomplete observation has no diagnostics and no native exit"
+    (received.diagnostics, received.nativeExit.isNone) ([], true)
+  rejectExchange "complete reply cannot substitute for an incomplete cleanup" prepared (.shutdown incomplete) wire
+  rejectExchange "complete cleanup claim requires a committed cleanup" prepared
+    (.shutdown { evidence with cleanupCommit := .error "cleanup unconfirmed" }) wire
+  rejectExchange "a started child cannot complete shutdown with a null native exit" controlRun
+    (.shutdown { evidence with child := some ⟨6, "child-start"⟩ }) wire
+
+private def checkRawPermissionExchange : IO Unit := do
+  let request := ("{\"protocol_version\":1,\"kind\":\"permission_respond\",\"identity\":" ++ controlIdentity ++
+    r#","expires_at_mono_ns":6000000000,"interaction_id":3,"event_id":27,"director_member_id":1,"expected_run_id":9,"expected_owner_epoch":4,"request_token":"TOKEN","decision":"allow"}"#).replace "TOKEN" controlNonce
+  let reply := r#"{"protocol_version":1,"result":{"kind":"permission_response","response":{"status":"accepted","member_id":2,"run_id":9,"owner_epoch":4,"interaction_id":3,"event_id":27,"decision":"allow","choice":null,"stage":"submitted","output_seq":1,"reason":null}}}"#
+  let wire := timedInputWire request reply
+  let database ← succeed "canonical permission owner database"
+    (Lifecycle.databaseIdentityPreimage controlOwner.database)
+  let owner : Permission.Owner := ⟨database, 9, controlNonce, 4, "codex"⟩
+  let association : Permission.Association := ⟨owner, 2, 1, 1, 3, 1, 27, 42, "shell"⟩
+  let plan : Permission.Plan := ⟨"tested-allow", "codex", "shell", .allow, "once", false, [⟨[13], none⟩]⟩
+  let prompt : Permission.Request := ⟨.request, "shell", "shell command", ["once"], "request", some "once", [plan]⟩
+  let live : Permission.Observation := ⟨some association, .request prompt, none, 1, 0, 0, 0, 1, 1, 1⟩
+  let drain : Permission.Drain := ⟨1, 1, 0, 0, 1, true, true, true⟩
+  let prior : List Permission.Action := [.inspect live drain 0 5001 (some controlNonce)]
+  let response : Permission.Response := ⟨owner, 1, 3, 27, controlNonce, .allow⟩
+  let write : Permission.WriteRequest := ⟨association, 0, 0, [13], 1⟩
+  let turns : List Permission.Action := [.respond response live 1 5001, .service live drain 2,
+    .complete write (.positive 1)]
+  let service : ControlExchange.Service := .permission association prior turns
+  let _ ← succeed "raw permission response follows the inspected token and accepted native byte"
+    (ControlExchange.run controlRun service (framedExchange wire))
+  let oldToken := "\"request_token\":\"" ++ controlNonce ++ "\""
+  let otherToken := "\"request_token\":\"" ++ String.ofList (List.replicate 64 'b') ++ "\""
+  rejectExchange "raw permission token cannot replace the inspected token" controlRun service
+    { wire with request := frameBytes (request.replace oldToken otherToken).toUTF8 }
+  rejectExchange "permission response cannot inherit a token without a prior inspection" controlRun
+    (.permission association [] turns) wire
+
 #eval checkRawSubmissionExchange
 #eval checkRawPermissionExchange
 #eval checkConflictingSubmission
@@ -389,3 +446,4 @@ private def checkRawRunnerBackend : IO Unit := do
 #eval checkServerBeforeClientWrite false
 #eval checkServerBeforeClientWrite true
 #eval checkRawRunnerBackend
+#eval checkRawShutdownExchange
