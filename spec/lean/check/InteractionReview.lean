@@ -342,8 +342,7 @@ private def checkReadySuspension (interaction : Bool) : IO Unit := do
   expect "begin selects the original receipt" (begun.planning.runner.input.receipts.head?.map (·.identity))
     (some head.identity)
 
-private def profilePrefix (body : String) (bracketed : Bool) (count : Nat) :
-    IO (Checked.State × Turn × InputService.Entry × WriteRequest) := do
+private def profileReservation (body : String) (bracketed : Bool) : IO (Checked.State × Turn × Turn) := do
   let fixture := VerifiedSubmit.scenarioCase .prompt .accepted
   let proposal ← item fixture.turns 0
   let submission ← item proposal.submissions 0
@@ -358,6 +357,17 @@ private def profilePrefix (body : String) (bracketed : Bool) (count : Nat) :
     submissions := [{ submission with literal := body }]
     replies := [{ response with request := .receipt (.insert { identity with digest } .immediate metadata) }] }
   let literal ← item fixture.turns 1
+  let (reserved, effects) ← run "commit the immediate profile reservation" (Checked.start fixture.start [])
+    [(propose, [])]
+  expect "immediate reservation precedes the first PTY request" (requestedWrites effects) []
+  expect "immediate reservation binds the selected profile and exact literal"
+    reserved.planning.runner.input.receipts
+    [⟨⟨fixture.scenario.owner.database, identity.run, identity.key⟩, { identity with digest }, .inProgress, metadata⟩]
+  return (reserved, proposal, literal)
+
+private def profilePrefix (body : String) (bracketed : Bool) (count : Nat) :
+    IO (Checked.State × Turn × InputService.Entry × WriteRequest) := do
+  let (reserved, _, literal) ← profileReservation body bracketed
   let reply ← item literal.replies 0
   let .ptyWrite original := reply.request
     | throw <| IO.userError "expected a profile literal fixture"
@@ -365,8 +375,7 @@ private def profilePrefix (body : String) (bracketed : Bool) (count : Nat) :
   let write := { original with bytes }
   let writeTurn := { served literal literal.now with
     replies := [⟨reply.id, .ptyWrite write, .write (.accepted count)⟩] }
-  let (written, effects) ← run "write a positive profile prefix" (Checked.start fixture.start [])
-    (rawTurns [propose, writeTurn])
+  let (written, effects) ← run "write a positive profile prefix" reserved [(writeTurn, [])]
   expect "profile attempted the exact pinned literal" (requestedWrites effects) [(reply.id, write)]
   let observed ← item written.planning.runner.writes 0
   expect "profile retains the actual positive syscall count" observed.result (.accepted count)
@@ -410,6 +419,37 @@ private def checkProfileWaitsForDrain : IO Unit := do
   let _ ← recordStop "the original cutoff records the complete-prefix cause" stopped entry
     (served literal 4751) .deadlineExpired
 
+private def checkLostBracketedPasteBeforeFirstWrite : IO Unit := do
+  let body := String.ofList (List.replicate 1025 'a')
+  let (reserved, template, _) ← profileReservation body true
+  let state := reserved.planning.runner
+  let entry ← item state.input.entries 0
+  expect "oversized input has an immediate in-progress receipt under bracketed paste"
+    ((Terminal.snapshot state.terminal).bracketedPaste, entry.current.row, state.input.fifo)
+    (true, .inProgress, [])
+  let write : WriteRequest := ⟨.ordinary entry.key entry.identity.inputId, .literal, 0, 0,
+    ("\x1b[200~" ++ body ++ "\x1b[201~").toUTF8.data.toList⟩
+  let stillEnabled := { served template 1 with
+    replies := [⟨state.nextId, .ptyWrite write, .write .noIO⟩] }
+  let (_, effects) ← run "the same oversized input can be written with bracketed paste" reserved [(stillEnabled, [])]
+  expect "enabled bracketed paste permits exactly the framed payload" (requestedWrites effects) [(state.nextId, write)]
+  let modeReset := "\x1b[?2004l".toUTF8.data.toList
+  let (stopped, effects) ← run "plaintext limit after losing bracketed-paste mode" reserved
+    [(served template 1 [modeReset], [])]
+  expect "mode loss emits only the child terminal sequence" effects [.forwardedOutput modeReset]
+  let current := stopped.planning.runner
+  expect "mode loss leaves native bytes untouched" current.writes []
+  let ready := Request.receipt (.record entry.identity .ready {})
+  let record := { served template 2 with replies := [⟨current.nextId, ready, .storage .committed⟩] }
+  let (recorded, effects) ← run "record the original reservation as ready and unwritten" stopped [(record, [])]
+  expect "plaintext rejection records ready without selected method or deferral"
+    effects [.request current.nextId ready, .inputResult entry.key .ready (some "plain_limit_exceeded") {}]
+  let final := recorded.planning.runner
+  expect "plaintext rejection preserves a ready receipt without entering the FIFO"
+    (final.input.receipts, final.input.fifo, final.writes)
+    ([⟨entry.key, entry.identity, .ready, {}⟩], [], [])
+  checkReceiptStage "plaintext rejection preserves the original zero-byte stage" recorded template 3 .zeroBytes
+
 #eval checkOrdinaryInteractionGate
 #eval checkNotificationInteractionGate
 #eval checkProfileInteraction
@@ -423,3 +463,4 @@ private def checkProfileWaitsForDrain : IO Unit := do
 #eval checkProfileCutoff "split paste opener" "echo test259" true 1 false .shortWrite
 #eval checkProfileCutoff "complete prefix in open paste" "echo test259" true 8 true .deadlineExpired
 #eval checkProfileWaitsForDrain
+#eval checkLostBracketedPasteBeforeFirstWrite
