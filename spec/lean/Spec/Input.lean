@@ -5,6 +5,7 @@ namespace Input
 
 inductive Kind where
   | prompt | exec
+  deriving DecidableEq, Repr
 
 -- One immutable identity indexes the whole trace, including the prospective
 -- allocation before insertion. Different (run, key) pairs have separate traces.
@@ -17,19 +18,24 @@ structure Identity where
   createdAt : Int
   target : Nat
   epoch : Nat
+  deriving DecidableEq, Repr
 
 inductive Disposition where
   | submitted | notSubmitted | abandonedUncertain
+  deriving DecidableEq, Repr
 
 inductive Row where
   | absent | ready | inProgress | accepted | uncertain
   | settled (result : Disposition)
+  deriving DecidableEq, Repr
 
 inductive Path where
   | immediate | deferred
+  deriving DecidableEq, Repr
 
 inductive Source where
   | ready | inProgress
+  deriving DecidableEq, Repr
 
 def Source.row : Source → Row
   | .ready => .ready
@@ -37,6 +43,7 @@ def Source.row : Source → Row
 
 inductive Change where
   | beginAttempt | restore | settle (fromRow : Source)
+  deriving DecidableEq, Repr
 
 def Change.source : Change → Row
   | .beginAttempt => .ready
@@ -98,7 +105,8 @@ inductive Event where
   | immediateInsert | enqueue | lostInsert (path : Path) (committed : Bool)
   | existing (request : Identity) (result : Row) | conflict (request : Identity)
   | retain (change : Change) | commit (change : Change)
-  | rollback (change : Change) | lostAck (change : Change) | unavailable | fence (observed : Row)
+  | rollback (change : Change) | lostAck (change : Change) | lostSource (change : Change)
+  | unavailable | fence (observed : Row)
   | confirmBegin | confirmRestore | publish | expire | suspend
   | zeroWrite | firstBytes (bytes : Nat) | unknownWrite | suffix (bytes : Nat)
   | stopImmediate | interrupt | bookkeepingFailed | accepted | uncertain
@@ -177,6 +185,9 @@ inductive Step (i : Identity) : State → Event → State → Prop where
   | lostAck {g : Check} {d : Nat} {c : Change} (proof : g.zero i) (due : c.due g d) :
       Step i (owned i c.source (.pending c d)) (.lostAck c)
         (owned i c.destination (.pending c d))
+  | lostSource {g : Check} {d : Nat} {c : Change} (proof : g.zero i) (due : c.due g d) :
+      Step i (owned i c.source (.pending c d)) (.lostSource c)
+        (owned i c.source (.pending c d))
   | unavailable {r : Row} {d : Nat} {c : Change} :
       Step i (owned i r (.pending c d)) .unavailable (owned i r (.pending c d))
   | fence {r : Row} {g : Check} {d : Nat} {c : Change} (observed : Row)
@@ -375,6 +386,33 @@ theorem lostBeginAtExpiry (i : Identity) :
   refine .cons (.lostAck (c := .settle .inProgress) (zero i 5) trivial) ?_
   exact .cons (.publish (g := observation i 6) rfl) .nil
 
+def beginLostSource : List Event :=
+  [.enqueue, .retain .beginAttempt, .lostSource .beginAttempt, .unavailable]
+
+private theorem afterBeginLostSource (i : Identity) {rest : List Event}
+    (tail : Trace i (owned i .ready (.pending .beginAttempt 5)) rest t) :
+    Trace i (initial i) (beginLostSource ++ rest) t := by
+  refine .cons (.enqueue (g := observation i 0) rfl) ?_
+  refine .cons (.beginAttempt rfl (writable i 0 (by decide))) ?_
+  refine .cons (.lostSource (c := .beginAttempt) (zero i 1) ?_) (.cons .unavailable tail)
+  exact ⟨show 1 < 5 by decide, rfl⟩
+
+theorem lostSourceBeforeExpiry (i : Identity) :
+    Trace i (initial i) (beginLostSource ++ [.commit .beginAttempt, .confirmBegin, .firstBytes 1])
+      (owned i .inProgress (.writing 5 1)) := by
+  apply afterBeginLostSource
+  refine .cons (.commit (c := .beginAttempt) (zero i 2) ⟨show 2 < 5 by decide, rfl⟩) ?_
+  refine .cons (.confirmBegin (writable i 3 (by decide))) ?_
+  exact .cons (.firstBytes (writable i 4 (by decide)) (by decide)) .nil
+
+theorem lostSourceAtExpiry (i : Identity) :
+    Trace i (initial i) (beginLostSource ++ [.expire, .commit (.settle .ready), .publish])
+      (owned i (.settled .notSubmitted) .cached) := by
+  apply afterBeginLostSource
+  refine .cons (.expire (src := .ready) (zero i 5) (Nat.le_refl 5) (.inl rfl) (.inl rfl)) ?_
+  refine .cons (.commit (c := .settle .ready) (zero i 5) trivial) ?_
+  exact .cons (.publish (g := observation i 6) rfl) .nil
+
 theorem zeroByteRetry (i : Identity) :
     let events : List Event :=
       [.enqueue, .retain .beginAttempt, .commit .beginAttempt, .confirmBegin, .zeroWrite,
@@ -414,13 +452,16 @@ theorem interruptedWrite (i : Identity) :
   · exact .cons .crash (.cons (.existing rfl (by intro h; cases h)) .nil)
 
 attribute [spec_entry] Trace atMostOneAttempt settledContinuation lostImmediateAck
-  lostBeginBeforeExpiry lostBeginAtExpiry zeroByteRetry interruptedWrite
+  lostBeginBeforeExpiry lostBeginAtExpiry lostSourceBeforeExpiry lostSourceAtExpiry
+  zeroByteRetry interruptedWrite
 
 #print axioms atMostOneAttempt
 #print axioms settledContinuation
 #print axioms lostImmediateAck
 #print axioms lostBeginBeforeExpiry
 #print axioms lostBeginAtExpiry
+#print axioms lostSourceBeforeExpiry
+#print axioms lostSourceAtExpiry
 #print axioms zeroByteRetry
 #print axioms interruptedWrite
 
