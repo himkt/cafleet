@@ -52,24 +52,33 @@ private def baseHost : CommonHost := {
       "left", some "@1", some "review", some "%1"⟩] }
   runtime := [⟨activeRun, [], [], [], []⟩] }
 
-private def dispatch (reply : Control.Submission) (committed : Option Events.InputRow := none) :
+private def invokeDispatch (host : CommonHost) (literal : String)
+    (response : Except String Control.Submission) (committed : Option Events.InputRow) :
     IO Transition :=
   let evidence : Control.DispatchEvidence := {
     runId := 7
     interactionId := none
-    observedLiteral := "echo fixture"
+    observedLiteral := literal
     randomKey := .ok "fixed"
-    response := .ok reply
+    response
     committed }
-  call baseHost { dispatch := [(2, evidence)] }
-    ["member", "prompt", "2", "echo fixture", "--from-member-id", "1", "--json"]
+  call host { dispatch := [(2, evidence)] }
+    ["member", "prompt", "2", literal, "--from-member-id", "1", "--json"]
 
-private def checkDispatchReply : IO Unit := do
+private def dispatch (reply : Control.Submission) (committed : Option Events.InputRow := none) :
+    IO Transition :=
+  invokeDispatch baseHost "echo fixture" (.ok reply) committed
+
+private def uncertainDispatch : IO (Events.InputRow × Control.Submission) := do
   let digest ← succeed "prompt payload digest" (Control.inputDigest 7 "prompt" "echo fixture")
   let row : Events.InputRow := ⟨⟨42, 7, .uncertain, none, some .profile, none, some .submitUnconfirmed⟩,
     "prompt:7:fixed", "prompt", digest, wallTime.stamp, wallTime.stamp, none⟩
   let valid : Control.Submission :=
     ⟨.uncertain, .submitted, some "submit_unconfirmed", some 42, some ⟨.uncertain, some .profile, none⟩⟩
+  return (row, valid)
+
+private def checkDispatchReply : IO Unit := do
+  let (row, valid) ← uncertainDispatch
   let confirmed ← dispatch valid (some row)
   expect "uncertain dispatch commits its real correlated receipt"
     (confirmed.exitCode, confirmed.missingEvidence, confirmed.runtime.flatMap (·.inputs))
@@ -92,11 +101,7 @@ private def checkDispatchReply : IO Unit := do
       heldResult.runtime.flatMap (·.inputs)) (1, none, true, [])
 
 private def checkInvalidDispatchReply : IO Unit := do
-  let digest ← succeed "prompt payload digest" (Control.inputDigest 7 "prompt" "echo fixture")
-  let row : Events.InputRow := ⟨⟨42, 7, .uncertain, none, some .profile, none, some .submitUnconfirmed⟩,
-    "prompt:7:fixed", "prompt", digest, wallTime.stamp, wallTime.stamp, none⟩
-  let valid : Control.Submission :=
-    ⟨.uncertain, .submitted, some "submit_unconfirmed", some 42, some ⟨.uncertain, some .profile, none⟩⟩
+  let (row, valid) ← uncertainDispatch
   let cases := [
     ("missing durable receipt", valid, none),
     ("mismatched input ID", { valid with inputId := some 43 }, some row),
@@ -110,6 +115,78 @@ private def checkInvalidDispatchReply : IO Unit := do
       result.stdout.isEmpty && !diagnostic.contains "delivery to member 2 is uncertain")
   expect "dispatch validates every refusal before presenting it"
     mismatches (cases.map fun (label, _, _) => (label, true, true))
+
+private def retainedDispatch : IO (CommonHost × Events.InputRow × Control.Submission) := do
+  let (row, reply) ← uncertainDispatch
+  let recorded ← dispatch reply (some row)
+  expect "retained dispatch fixture commits the original uncertain receipt"
+    (recorded.exitCode, recorded.missingEvidence, recorded.runtime.flatMap (·.inputs)) (1, none, [row])
+  return ({ baseHost with runtime := recorded.runtime }, row, reply)
+
+private def committedReceipt (result : Transition) : Bool :=
+  result.effects.any fun
+    | .commit "runner input receipt" => true
+    | _ => false
+
+private def submittedToRunner (result : Transition) : Bool :=
+  (requests result).any (·.1 == "runner submit input")
+
+private def checkRetainedDispatchIsStable : IO Unit := do
+  let (host, original, _) ← retainedDispatch
+  let queued : Events.InputRow := { original with receipt :=
+    ⟨42, 7, .ready, some (wallTime.stamp, "composer_busy"), none, none, none⟩ }
+  let accepted : Events.InputRow := { original with receipt :=
+    ⟨42, 7, .accepted, none, some .profile, none, none⟩ }
+  let queueReply : Control.Submission :=
+    ⟨.queued, .zeroBytes, some "composer_busy", some 42, some ⟨.queued, none, some "composer_busy"⟩⟩
+  let acceptReply : Control.Submission :=
+    ⟨.accepted, .submitted, none, some 42, some ⟨.submitted, some .profile, none⟩⟩
+  let outcomes ← [("queued", queued, queueReply), ("accepted", accepted, acceptReply)].mapM fun (label, row, reply) => do
+    let result ← invokeDispatch host "echo fixture" (.ok reply) (some row)
+    pure (label, result.missingEvidence.isSome, result.stdout.isEmpty && !committedReceipt result,
+      (result.runtime.flatMap (·.inputs)) == [original])
+  expect "same-key replies cannot replace an uncertain receipt"
+    outcomes [("queued", true, true, true), ("accepted", true, true, true)]
+
+private def checkRetainedDispatchReplay : IO Unit := do
+  let (host, original, reply) ← retainedDispatch
+  let result ← invokeDispatch host "echo fixture" (.ok reply) none
+  let text ← utf8 result.stderr
+  expect "genuine same-key replay presents the retained result"
+    (result.exitCode, result.missingEvidence, text.contains "submit_unconfirmed",
+      text.contains "input_id=42")
+    (1, none, true, true)
+  expect "genuine replay has no submit or receipt commit"
+    (submittedToRunner result, committedReceipt result) (false, false)
+  expect "genuine replay leaves the exact receipt in place" (result.runtime.flatMap (·.inputs)) [original]
+
+private def checkRetainedDispatchConflict : IO Unit := do
+  let (host, original, _) ← retainedDispatch
+  let result ← invokeDispatch host "echo changed" (.error "conflicting input operation key reuse") none
+  let text ← utf8 result.stderr
+  expect "changed payload on a bound key reports a complete conflict without submitting"
+    (result.exitCode, result.missingEvidence, text.contains "conflicting input operation key reuse",
+      result.stdout.isEmpty) (1, none, true, true)
+  expect "conflict has no submit or receipt commit"
+    (submittedToRunner result, committedReceipt result) (false, false)
+  expect "conflict identifies the original durable receipt"
+    (text.contains "run_id=7", text.contains "input_id=42", text.contains "operation_key=\"prompt:7:fixed\"")
+    (true, true, true)
+  expect "conflicting payload preserves the exact receipt" (result.runtime.flatMap (·.inputs)) [original]
+
+private def checkReadyDispatchUsesLiveReply : IO Unit := do
+  let (original, _) ← uncertainDispatch
+  let ready : Events.InputRow := { original with receipt := ⟨42, 7, .ready, none, none, none, none⟩ }
+  let host := { baseHost with runtime := [⟨activeRun, [], [], [], [ready]⟩] }
+  let reply : Control.Submission :=
+    ⟨.held, .zeroBytes, some "zero_bytes_ready", some 42, some ⟨.held, none, some "zero_bytes_ready"⟩⟩
+  let result ← invokeDispatch host "echo fixture" (.ok reply) none
+  let text ← utf8 result.stderr
+  expect "an unwritten ready receipt revalidates the live held response"
+    (result.exitCode, result.missingEvidence, text.contains "zero_bytes_ready", submittedToRunner result)
+    (1, none, true, true)
+  expect "live revalidation preserves the original zero-byte row"
+    (committedReceipt result, result.runtime.flatMap (·.inputs)) (false, [ready])
 
 private def capture (server : Except String Multiplexer.Server) (lines : String := "1") : IO Transition :=
   call baseHost { capture := [(2, ⟨server, .ok "first\n\x1b[31mlast\x1b[0m\n"⟩)] }
@@ -299,6 +376,10 @@ private def checkPermissionLock : IO Unit := do
 
 #eval checkDispatchReply
 #eval checkInvalidDispatchReply
+#eval checkRetainedDispatchIsStable
+#eval checkRetainedDispatchReplay
+#eval checkRetainedDispatchConflict
+#eval checkReadyDispatchUsesLiveReply
 #eval checkCaptureServer
 #eval checkPermissionVisibility
 #eval checkPermissionClock

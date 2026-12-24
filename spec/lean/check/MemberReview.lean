@@ -256,20 +256,27 @@ private def checkCreateModeIntent : IO Unit := do
     [some "approve-for-me", some "0.177.3", some "approve-for-me", some "explicit",
       some "[\"--approve-for-me\"]"]
 
-private def delete (retryMs : Nat) (pending : Bool := false) (layoutWait : Nat := 0)
-    (times : Cli.Member.DeleteTimes := {}) : Cli.Transition :=
+private def runDelete (observed : Cli.Member.DeleteEvidence) : Cli.Transition :=
+  let selected := host recordedFleet { delete := fun _ => some observed }
+  run ["delete", "2"] { selected with
+    common := { selected.common with runtime := runEvents (runtime "running") } }
+
+private def deleteEvidence (retryMs : Nat) (pending : Bool := false) (layoutWait : Nat := 0)
+    (times : Cli.Member.DeleteTimes := {}) : Cli.Member.DeleteEvidence :=
   let pendingPlacement : Storage.PlacementRow :=
     { workerPlacement with windowId := none, windowName := none, paneId := none }
   let pendingRows :=
     { recordedFleet with placements := [directorPlacement, pendingPlacement] }
   let rows := if pending then [(0, pendingRows), (1, pendingRows)] else [(1, recordedFleet)]
-  let evidence : Cli.Member.DeleteEvidence :=
-    { paneLocks := [⟨0, .ok true, false⟩, ⟨retryMs, .ok true, true⟩]
-      recheckedRows := rows, times
-      layoutLock := .ok layoutWait, beforeCleanup := true, runStatus := some "running", liveOwner := true
-      shutdown := .ok [], beforeRecovery := true, recovery := .ok true, beforeClose := true
-      close := .ok (), afterClose := true, finalize := .ok (), restore := .ok () }
-  run ["delete", "2"] (host recordedFleet { delete := fun _ => some evidence })
+  { paneLocks := [⟨0, .ok true, false⟩, ⟨retryMs, .ok true, true⟩]
+    recheckedRows := rows, times
+    layoutLock := .ok layoutWait, beforeCleanup := true, runStatus := some "running", liveOwner := true
+    shutdown := .ok [], beforeRecovery := true, recovery := .ok true, beforeClose := true
+    close := .ok (), afterClose := true, finalize := .ok (), restore := .ok () }
+
+private def delete (retryMs : Nat) (pending : Bool := false) (layoutWait : Nat := 0)
+    (times : Cli.Member.DeleteTimes := {}) : Cli.Transition :=
+  runDelete (deleteEvidence retryMs pending layoutWait times)
 
 private def checkDeleteBackoff : IO Unit := do
   let timely := delete 50
@@ -301,6 +308,48 @@ private def checkDeleteBackoff : IO Unit := do
     (!(requests expired).any (fun request => request.1 == "recover member runtime"))
   expect "delete: expired recovery does not deregister" (commits expired) []
 
+private def checkDeleteRejected (label : String) (result : Cli.Transition)
+    (shutdownRequested : Bool) : IO Unit := do
+  let operations := (requests result).map Prod.fst
+  expect s!"{label}: no pane close ({repr operations})" (operations.contains "close member pane") false
+  expect s!"{label}: no cleanup recovery" (operations.contains "recover member runtime") false
+  expect s!"{label}: no deregistration" (commits result) []
+  expect s!"{label}: shutdown request" (operations.contains "shutdown member runtime") shutdownRequested
+  expect s!"{label}: stdout" (stdout result) ""
+  complete label result 1
+
+private def checkDeleteMissingStatus : IO Unit :=
+  checkDeleteRejected "delete: status absent for recorded running member"
+    (runDelete { deleteEvidence 50 with runStatus := none, recovery := .ok false }) false
+
+private def checkDeleteContradictoryStatus : IO Unit :=
+  checkDeleteRejected "delete: terminal status contradicts selected running member"
+    (runDelete { deleteEvidence 50 with runStatus := some "exited" }) false
+
+private def shutdownFrame (cleanupState : String) : Wire.Value :=
+  .obj [("protocol_version", .num ⟨1, 0⟩), ("result", .obj [
+    ("native_exit", .null), ("cleanup_state", .str cleanupState), ("diagnostics", .arr [])])]
+
+private def shutdownDiagnostics (cleanupState : String) : IO (List String) := do
+  let encoded := do
+    let database ← Lifecycle.databaseIdentityPreimage databaseIdentity
+    let request : ControlFrame.Request := ⟨"shutdown", ⟨database, 1, 2, 1, 7, 2, nonce⟩, none, []⟩
+    ControlFrame.decodeReply request (← ControlFrame.encodeFrame (shutdownFrame cleanupState))
+  let .ok (.result (.obj fields)) := encoded
+    | throw <| IO.userError s!"{cleanupState}: expected a valid shutdown reply, got {repr encoded}"
+  match fields.lookup "diagnostics" with
+  | some (.arr []) => pure []
+  | _ => throw <| IO.userError s!"{cleanupState}: expected empty shutdown diagnostics"
+
+private def checkDeleteIncompleteShutdown : IO Unit := do
+  let completed ← shutdownDiagnostics "complete"
+  let result := runDelete { deleteEvidence 50 with shutdown := .ok completed }
+  complete "delete: explicit complete shutdown with no native exit" result 0
+  expect "delete: complete shutdown deregisters" (commits result) ["deregister member"]
+  let incomplete ← shutdownDiagnostics "incomplete"
+  checkDeleteRejected "delete: explicit incomplete shutdown with empty diagnostics"
+    (runDelete { deleteEvidence 50 with shutdown := .ok incomplete }) true
+
 private def checkTmuxRightColumnArgv : IO Unit :=
   expect "tmux: empty right-column spawn argv"
     (Multiplexer.tmuxCreateArgs ⟨.tmux, "/tmp/tmux.sock"⟩
@@ -313,6 +362,9 @@ private def checkTmuxRightColumnArgv : IO Unit :=
     ("show suffixes", checkShowSuffix), ("show Director delivery", checkDirectorDelivery),
     ("creation deadline", checkCreateDeadline),
     ("creation mode intent", checkCreateModeIntent), ("deletion retry", checkDeleteBackoff),
+    ("deletion missing run status", checkDeleteMissingStatus),
+    ("deletion contradictory run status", checkDeleteContradictoryStatus),
+    ("deletion incomplete shutdown", checkDeleteIncompleteShutdown),
     ("tmux right-column argv", checkTmuxRightColumnArgv)]
   let mut errors := []
   for (name, check) in cases do
