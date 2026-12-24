@@ -85,17 +85,20 @@ private def memberIdentity : Cli.Doctor.MemberIdentity :=
 private def runner : Lifecycle.ProcessIdentity := ⟨5, "runner"⟩
 private def child : Lifecycle.ProcessIdentity := ⟨6, "child"⟩
 
+private def runnerOwner : Lifecycle.Ownership :=
+  ⟨databaseIdentity, 7, 2, .runner, runner, ⟨1, 3⟩, ⟨1, 4⟩, nonce⟩
+
+private def memberRun (status : Lifecycle.RunStatus) : Events.Run :=
+  ⟨runnerOwner, 2, 1, 1, "codex", some "0.177.3", status, none, none⟩
+
 private def input (id runId : Nat) (state : Events.ReceiptState)
     (deferred : Option (String × String) := none) : Events.InputRow :=
   ⟨⟨id, runId, state, deferred, if state == .ready then none else some .profile, none, none⟩,
     s!"prompt:{id}", "prompt", nonce, time.stamp, time.stamp, none⟩
 
 private def runEvents (view : Cli.Member.RuntimeView) : List Events.State :=
-  let owner : Lifecycle.Ownership := ⟨databaseIdentity, 7, 2, .runner, runner, ⟨1, 3⟩, ⟨1, 4⟩, nonce⟩
-  let run : Events.Run :=
-    ⟨owner, 2, 1, 1, "codex", some "0.177.3",
-      if view.status == "exited" then .exited else .running, none, none⟩
-  let other := { run with owner := { owner with runId := 8 }, memberId := 3 }
+  let run := memberRun (if view.status == "exited" then .exited else .running)
+  let other := { run with owner := { runnerOwner with runId := 8 }, memberId := 3 }
   [⟨other, [], [], [], [input 1 8 .accepted]⟩,
     ⟨run, [], [], [], [input 9 7 .uncertain, input 3 7 .accepted,
       input 6 7 .ready, input 5 7 .ready (some (time.stamp, "interaction_open")),
@@ -256,10 +259,39 @@ private def checkCreateModeIntent : IO Unit := do
     [some "approve-for-me", some "0.177.3", some "approve-for-me", some "explicit",
       some "[\"--approve-for-me\"]"]
 
-private def runDelete (observed : Cli.Member.DeleteEvidence) : Cli.Transition :=
+private def shutdownFrame (cleanupState : String) : Wire.Value :=
+  .obj [("protocol_version", .num ⟨1, 0⟩), ("result", .obj [
+    ("native_exit", .null), ("cleanup_state", .str cleanupState), ("diagnostics", .arr [])])]
+
+private def shutdownEvidence (cleanup : ControlFrame.CleanupState) (startedMs deadlineMs : Nat) :
+    Except String (ControlExchange.Shutdown × ControlExchange.Exchange) := do
+  let identity ← Wire.parseOrdered
+    (r#"{"database_identity_json":{"canonical_path":"/cafleet.db","instance_id":"0123456789abcdef0123456789abcdef","device":1,"inode":2},"fleet_id":1,"member_id":2,"director_member_id":1,"run_id":7,"owner_epoch":2,"launch_nonce":"TOKEN"}"#.replace "TOKEN" nonce)
+  let request ← ControlFrame.encodeFrame (.obj [
+    ("protocol_version", .num ⟨1, 0⟩), ("kind", .str "shutdown"), ("identity", identity)])
+  let label := match cleanup with | .complete => "complete" | .incomplete => "incomplete"
+  let reply ← ControlFrame.encodeFrame (shutdownFrame label)
+  let startedAt := startedMs * 1000000
+  let repliedAt := startedAt + 1
+  let wire : ControlFrame.Conversation :=
+    ⟨request, reply, deadlineMs * 1000000, startedAt, startedAt, repliedAt, none, none⟩
+  let outcome : ControlFrame.ShutdownOutcome := ⟨none, cleanup, []⟩
+  let shutdown : ControlExchange.Shutdown :=
+    { atNs := startedAt, owner := runnerOwner, child := none, outcome, cleanupCommit := .ok () }
+  let exchange : ControlExchange.Exchange :=
+    { conversation := wire
+      client := [⟨startedAt, .connect .connected⟩, ⟨startedAt, .write (.accepted request.size)⟩,
+        ⟨repliedAt, .read (.bytes reply)⟩]
+      server := [.poll startedAt (.bytes request) .wouldBlock, .queueReply reply (.accepted reply.size)] }
+  return (shutdown, exchange)
+
+private def runDelete (observed : Cli.Member.DeleteEvidence)
+    (status : Lifecycle.RunStatus := .prepared) : Cli.Transition :=
   let selected := host recordedFleet { delete := fun _ => some observed }
+  let selectedRun := memberRun status
+  let unrelated := { selectedRun with owner := { runnerOwner with runId := 8 }, memberId := 3 }
   run ["delete", "2"] { selected with
-    common := { selected.common with runtime := runEvents (runtime "running") } }
+    common := { selected.common with runtime := [⟨unrelated, [], [], [], []⟩, ⟨selectedRun, [], [], [], []⟩] } }
 
 private def deleteEvidence (retryMs : Nat) (pending : Bool := false) (layoutWait : Nat := 0)
     (times : Cli.Member.DeleteTimes := {}) : Cli.Member.DeleteEvidence :=
@@ -270,8 +302,9 @@ private def deleteEvidence (retryMs : Nat) (pending : Bool := false) (layoutWait
   let rows := if pending then [(0, pendingRows), (1, pendingRows)] else [(1, recordedFleet)]
   { paneLocks := [⟨0, .ok true, false⟩, ⟨retryMs, .ok true, true⟩]
     recheckedRows := rows, times
-    layoutLock := .ok layoutWait, beforeCleanup := true, runStatus := some "running", liveOwner := true
-    shutdown := .ok [], beforeRecovery := true, recovery := .ok true, beforeClose := true
+    layoutLock := .ok layoutWait, beforeCleanup := true, runStatus := some .prepared, liveOwner := true
+    shutdown := shutdownEvidence .complete (retryMs + layoutWait) (5000 + layoutWait)
+    beforeRecovery := true, recovery := .ok true, beforeClose := true
     close := .ok (), afterClose := true, finalize := .ok (), restore := .ok () }
 
 private def delete (retryMs : Nat) (pending : Bool := false) (layoutWait : Nat := 0)
@@ -320,35 +353,20 @@ private def checkDeleteRejected (label : String) (result : Cli.Transition)
 
 private def checkDeleteMissingStatus : IO Unit :=
   checkDeleteRejected "delete: status absent for recorded running member"
-    (runDelete { deleteEvidence 50 with runStatus := none, recovery := .ok false }) false
+    (runDelete { deleteEvidence 50 with runStatus := none, recovery := .ok false } .running) false
 
 private def checkDeleteContradictoryStatus : IO Unit :=
   checkDeleteRejected "delete: terminal status contradicts selected running member"
-    (runDelete { deleteEvidence 50 with runStatus := some "exited" }) false
-
-private def shutdownFrame (cleanupState : String) : Wire.Value :=
-  .obj [("protocol_version", .num ⟨1, 0⟩), ("result", .obj [
-    ("native_exit", .null), ("cleanup_state", .str cleanupState), ("diagnostics", .arr [])])]
-
-private def shutdownDiagnostics (cleanupState : String) : IO (List String) := do
-  let encoded := do
-    let database ← Lifecycle.databaseIdentityPreimage databaseIdentity
-    let request : ControlFrame.Request := ⟨"shutdown", ⟨database, 1, 2, 1, 7, 2, nonce⟩, none, []⟩
-    ControlFrame.decodeReply request (← ControlFrame.encodeFrame (shutdownFrame cleanupState))
-  let .ok (.result (.obj fields)) := encoded
-    | throw <| IO.userError s!"{cleanupState}: expected a valid shutdown reply, got {repr encoded}"
-  match fields.lookup "diagnostics" with
-  | some (.arr []) => pure []
-  | _ => throw <| IO.userError s!"{cleanupState}: expected empty shutdown diagnostics"
+    (runDelete { deleteEvidence 50 with runStatus := some .exited } .running) false
 
 private def checkDeleteIncompleteShutdown : IO Unit := do
-  let completed ← shutdownDiagnostics "complete"
-  let result := runDelete { deleteEvidence 50 with shutdown := .ok completed }
+  let result := runDelete (deleteEvidence 50)
   complete "delete: explicit complete shutdown with no native exit" result 0
   expect "delete: complete shutdown deregisters" (commits result) ["deregister member"]
-  let incomplete ← shutdownDiagnostics "incomplete"
-  checkDeleteRejected "delete: explicit incomplete shutdown with empty diagnostics"
-    (runDelete { deleteEvidence 50 with shutdown := .ok incomplete }) true
+  let incomplete := runDelete { deleteEvidence 50 with shutdown := shutdownEvidence .incomplete 50 5000 }
+  checkDeleteRejected "delete: explicit incomplete shutdown with empty diagnostics" incomplete true
+  require s!"delete: decoded shutdown result must report incomplete cleanup: {stderr incomplete}"
+    (contains (stderr incomplete) "member 2 child cleanup remains unconfirmed:")
 
 private def checkTmuxRightColumnArgv : IO Unit :=
   expect "tmux: empty right-column spawn argv"
