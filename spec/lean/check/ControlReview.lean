@@ -32,11 +32,17 @@ private def call (host : CommonHost) (evidence : Control.Evidence) (argv : List 
 
 private def wallTime : Storage.WallTime := ⟨2026, 2, 3, 1, 2, 0, 0⟩
 
+private def generation : String := String.ofList (List.replicate 64 'a')
+
 private def owner : Lifecycle.Ownership :=
   ⟨⟨"/cafleet.db", "0123456789abcdef0123456789abcdef", ⟨1, 2⟩⟩, 7, 2, .runner, ⟨5, "start"⟩,
-    ⟨1, 6⟩, ⟨1, 7⟩, "runner"⟩
+    ⟨1, 6⟩, ⟨1, 7⟩, generation⟩
 
 private def activeRun : Events.Run := ⟨owner, 2, 1, 1, "codex", some "0.177.3", .running, none, none⟩
+
+private def selectedFile : Storage.FileObservation :=
+  .existing ⟨.readable, .ok 1128351299, .ok [⟨.table, "cafleet_database"⟩],
+    .ok (some (.text "0.42.1"))⟩
 
 private def baseHost : CommonHost := {
   release := ⟨"0.42.1", ByteArray.empty, .ok [], .ok [], .ok [], []⟩
@@ -49,8 +55,31 @@ private def baseHost : CommonHost := {
       ⟨2, 1, "worker", "live target", wallTime.stamp, "active"⟩]
     placements := [⟨1, "review", "/a", "tmux", "codex", wallTime.stamp, 0, "left",
       some "@0", some "director", some "%0"⟩, ⟨2, "review", "/a", "tmux", "codex", wallTime.stamp, 1,
-      "left", some "@1", some "review", some "%1"⟩] }
+      "left", some "@1", some "review", some "%1"⟩]
+    runs := [⟨2, generation, "runner", [.text "registered", .text "/cafleet.db", .text "started"]⟩] }
   runtime := [⟨activeRun, [], [], [], []⟩] }
+
+private def callDispatch (host : CommonHost) (literal : String) (evidence : Control.DispatchEvidence) :
+    Transition :=
+  let common := { host with
+    environment := [("HOME", "/home/test".toUTF8)]
+    database := [{
+      path := "/cafleet.db"
+      preflight := selectedFile
+      opened := selectedFile
+      initialized := selectedFile }] }
+  let context : Cli.HostEvidence := {
+    common
+    setup := {}
+    messages := {}
+    control := { dispatch := [(2, evidence)] }
+    fleet := {}
+    member := {}
+    doctor := {
+      mux := ⟨[], .complete, .ok "", .ok (), .ok none, .ok false, .ok none⟩
+      databaseIdentity := .error "no doctor command was supplied" } }
+  Cli.runBytes (["--database-url", "sqlite:////cafleet.db", "member", "prompt", "2", literal,
+    "--from-member-id", "1", "--json"].map String.toUTF8) context
 
 private def invokeDispatch (host : CommonHost) (literal : String)
     (response : Except String Control.Submission) (committed : Option Events.InputRow) :
@@ -62,8 +91,7 @@ private def invokeDispatch (host : CommonHost) (literal : String)
     randomKey := .ok "fixed"
     response
     committed }
-  call host { dispatch := [(2, evidence)] }
-    ["member", "prompt", "2", literal, "--from-member-id", "1", "--json"]
+  pure (callDispatch host literal evidence)
 
 private def dispatch (reply : Control.Submission) (committed : Option Events.InputRow := none) :
     IO Transition :=
@@ -187,6 +215,145 @@ private def checkReadyDispatchUsesLiveReply : IO Unit := do
     (1, none, true, true)
   expect "live revalidation preserves the original zero-byte row"
     (committedReceipt result, result.runtime.flatMap (·.inputs)) (false, [ready])
+
+private def terminatedRun (host : CommonHost) : CommonHost :=
+  { host with runtime := host.runtime.map fun state =>
+    { state with run := { state.run with status := .exited, endedAt := some wallTime.stamp, exitCode := some 0 } } }
+
+private def checkTerminalHistoricalDispatch : IO Unit := do
+  let (live, original, _) ← retainedDispatch
+  let host := terminatedRun live
+  let result ← invokeDispatch host "echo fixture" (.error "unexpected runner exchange") none
+  let text ← utf8 result.stderr
+  expect "a terminal run still reports its historical uncertain outcome"
+    (result.exitCode, result.missingEvidence, text.contains "submit_unconfirmed", text.contains "input_id=42")
+    (1, none, true, true)
+  expect "historical uncertainty leaves the terminal run unchanged"
+    (submittedToRunner result, committedReceipt result, result.runtime.flatMap (·.inputs))
+    (false, false, [original])
+
+private def checkTerminalAcceptedDispatch : IO Unit := do
+  let (original, _) ← uncertainDispatch
+  let accepted := { original with
+    receipt := { original.receipt with state := .settledSubmitted, stopCause := none }
+    evidenceRef := some "submitted" }
+  let host := terminatedRun { baseHost with runtime := [⟨activeRun, [], [], [], [accepted]⟩] }
+  let result ← invokeDispatch host "echo fixture" (.error "unexpected runner exchange") none
+  let text ← utf8 result.stdout
+  expect "a terminal run still presents the historical accepted delivery"
+    (result.exitCode, result.missingEvidence, text.contains "\"input_id\":42", text.contains "\"status\":\"submitted\"")
+    (0, none, true, true)
+  expect "historical success sends no runner request or receipt commit"
+    (submittedToRunner result, committedReceipt result, result.runtime.flatMap (·.inputs))
+    (false, false, [accepted])
+
+private def checkTerminalChangedLiteral : IO Unit := do
+  let (live, original, _) ← retainedDispatch
+  let result ← invokeDispatch (terminatedRun live) "echo changed" (.error "unexpected runner exchange") none
+  let text ← utf8 result.stderr
+  expect "a terminal run still checks a bound key's literal before the live guard"
+    (result.exitCode, result.missingEvidence, text.contains "conflicting input operation key reuse",
+      text.contains "input_id=42")
+    (1, none, true, true)
+  expect "terminal conflict preserves the receipt and suppresses any write"
+    (submittedToRunner result, committedReceipt result, result.runtime.flatMap (·.inputs))
+    (false, false, [original])
+
+private def checkTerminalNewKey : IO Unit := do
+  let (live, original, _) ← retainedDispatch
+  let facts : Control.DispatchEvidence := {
+    runId := 7
+    interactionId := none
+    observedLiteral := "echo fixture"
+    randomKey := .ok "new"
+    response := .error "unexpected runner exchange" }
+  let result := callDispatch (terminatedRun live) "echo fixture" facts
+  let text ← utf8 result.stderr
+  expect "a terminal run refuses new input without sending anything to the runner"
+    (result.exitCode, result.missingEvidence, result.stdout.isEmpty, submittedToRunner result)
+    (1, none, true, false)
+  expect "new input reaches the live run identity refusal" (text.contains "submission run identity changed") true
+  expect "the live guard refers to the new key and has no durable input ID"
+    (text.contains "run_id=7", text.contains "operation_key=\"prompt:7:new\"", text.contains "input_id=")
+    (true, true, false)
+  expect "refusing a new key preserves the unrelated historical receipt"
+    (committedReceipt result, result.runtime.flatMap (·.inputs)) (false, [original])
+
+private def checkTerminalUnwrittenReady : IO Unit := do
+  let (original, _) ← uncertainDispatch
+  let ready : Events.InputRow := { original with receipt := ⟨42, 7, .ready, none, none, none, none⟩ }
+  let host := terminatedRun { baseHost with runtime := [⟨activeRun, [], [], [], [ready]⟩] }
+  let result ← invokeDispatch host "echo fixture" (.error "unexpected runner exchange") none
+  let text ← utf8 result.stderr
+  expect "a terminal unwritten ready receipt requires a live runner and retains its identity context"
+    (result.exitCode, result.missingEvidence, text.contains "submission run identity changed",
+      text.contains "input_id=42")
+    (1, none, true, true)
+  expect "the live guard leaves the unwritten ready row intact"
+    (submittedToRunner result, committedReceipt result, result.runtime.flatMap (·.inputs))
+    (false, false, [ready])
+
+private def checkDegradedDispatch : IO Unit := do
+  let (original, _) ← uncertainDispatch
+  let run := { activeRun with status := .degraded }
+  let fresh := { baseHost with runtime := [⟨run, [], [], [], []⟩] }
+  let accepted := { original with receipt := { original.receipt with state := .accepted, stopCause := none } }
+  let reply : Control.Submission :=
+    ⟨.accepted, .submitted, none, some 42, some ⟨.submitted, some .profile, none⟩⟩
+  let cached := { baseHost with runtime := [⟨run, [], [], [], [accepted]⟩] }
+  let existing ← invokeDispatch cached "echo fixture" (.error "unexpected runner exchange") none
+  expect "degraded history survives without a runner exchange"
+    (existing.exitCode, submittedToRunner existing, committedReceipt existing, existing.runtime.flatMap (·.inputs))
+    (0, false, false, [accepted])
+  let newResult ← invokeDispatch fresh "echo fixture" (.ok reply) (some accepted)
+  let diagnostic ← utf8 newResult.stderr
+  expect "a degraded run cannot submit or commit a fresh receipt"
+    (newResult.exitCode, newResult.missingEvidence, submittedToRunner newResult, committedReceipt newResult)
+    (1, none, false, false)
+  expect "degraded new submission identifies the failed live guard"
+    (diagnostic.contains "submission run identity changed", diagnostic.contains "run_id=7",
+      diagnostic.contains "operation_key=\"prompt:7:fixed\"", newResult.runtime.flatMap (·.inputs))
+    (true, true, true, [])
+
+private def checkDispatchRunBinding : IO Unit := do
+  let (original, _) ← uncertainDispatch
+  let accepted := { original with
+    receipt := { original.receipt with state := .settledSubmitted, stopCause := none }
+    evidenceRef := some "submitted" }
+  let state : Events.State := ⟨activeRun, [], [], [], [accepted]⟩
+  let good := { baseHost with runtime := [state] }
+  let withOwner := fun (changed : Lifecycle.Ownership) =>
+    { good with runtime := [{ state with run := { activeRun with owner := changed } }] }
+  let otherGeneration := String.ofList (List.replicate 64 'b')
+  let changedRegistration := { good with rows := { good.rows with runs :=
+    [⟨2, otherGeneration, "runner", [.text "registered", .text "/cafleet.db", .text "started"]⟩] } }
+  let otherPath := { good with rows := { good.rows with runs :=
+    [⟨2, generation, "runner", [.text "registered", .text "/elsewhere.db", .text "started"]⟩] } }
+  let newer := { state with run := { activeRun with owner := { owner with runId := 8 } }, inputs := [] }
+  let wrongDirector := { good with runtime := [{ state with run := { activeRun with directorId := 3 } }] }
+  let databaseError := "invalid stored value for member_runs.database_identity_json: selected database identity mismatch"
+  let ownershipError := "invalid stored value for member_runs.ownership: member/fleet/Director mismatch"
+  let cases := [
+    ("foreign path", withOwner { owner with database := { owner.database with canonicalPath := "/elsewhere.db" } }, databaseError),
+    ("foreign database instance", withOwner { owner with database := { owner.database with
+      instanceId := "fedcba9876543210fedcba9876543210" } }, databaseError),
+    ("registry database path", otherPath, databaseError),
+    ("foreign launch nonce", withOwner { owner with nonce := otherGeneration }, "submission run identity changed"),
+    ("stale registered generation", changedRegistration, "submission run identity changed"),
+    ("stale selected run", { good with runtime := [state, newer] }, "submission run identity changed"),
+    ("foreign historical Director", wrongDirector, ownershipError)]
+  let valid ← invokeDispatch good "echo fixture" (.error "unexpected runner exchange") none
+  expect "matching database, latest run and generation permit historical output"
+    (valid.exitCode, valid.missingEvidence, submittedToRunner valid) (0, none, false)
+  let outcomes ← cases.mapM fun (label, host, cause) => do
+    let result ← invokeDispatch host "echo fixture" (.error "unexpected runner exchange") none
+    let text ← utf8 result.stderr
+    pure (label, result.exitCode == 1 && result.missingEvidence.isNone && text.contains cause,
+      text.contains "run_id=7" && text.contains "operation_key=\"prompt:7:fixed\"" && !text.contains "input_id=",
+      result.stdout.isEmpty && !submittedToRunner result && !committedReceipt result &&
+        (result.runtime.flatMap (·.inputs)) == [accepted])
+  expect "historical dispatch binds its database and registered run before lookup"
+    outcomes (cases.map fun (label, _, _) => (label, true, true, true))
 
 private def capture (server : Except String Multiplexer.Server) (lines : String := "1") : IO Transition :=
   call baseHost { capture := [(2, ⟨server, .ok "first\n\x1b[31mlast\x1b[0m\n"⟩)] }
@@ -380,6 +547,13 @@ private def checkPermissionLock : IO Unit := do
 #eval checkRetainedDispatchReplay
 #eval checkRetainedDispatchConflict
 #eval checkReadyDispatchUsesLiveReply
+#eval checkTerminalHistoricalDispatch
+#eval checkTerminalAcceptedDispatch
+#eval checkTerminalChangedLiteral
+#eval checkTerminalNewKey
+#eval checkTerminalUnwrittenReady
+#eval checkDegradedDispatch
+#eval checkDispatchRunBinding
 #eval checkCaptureServer
 #eval checkPermissionVisibility
 #eval checkPermissionClock

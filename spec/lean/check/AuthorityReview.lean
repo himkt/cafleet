@@ -273,6 +273,8 @@ private def checkRawReceiptExchange : IO Unit := do
   let service : ControlExchange.Service := .runner scenario [] [] [(turn, [])]
   let accepted ← succeed "raw receipt query replays the matching missing result"
     (ControlExchange.run controlRun service (framedExchange wire))
+  let _ ← succeed "degraded runner can replay the same receipt query"
+    (ControlExchange.run { controlRun with status := .degraded } service (framedExchange wire))
   expect "receiver deadline caps the exact runtime query budget" accepted.receiverDeadline 5001000000
   let duplicate := reply.replace "\"input_id\":null" "\"input_id\":null,\"input_id\":null"
   rejectExchange "duplicate nested receipt field" controlRun service { wire with reply := frameBytes duplicate.toUTF8 }
