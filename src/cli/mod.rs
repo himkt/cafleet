@@ -585,6 +585,52 @@ mod tests {
     }
 
     #[test]
+    fn missing_member_show_id_is_named_on_the_first_stderr_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings::for_database(&dir.path().join("absent.db"));
+        let (output, _) = isolated_cli_with(&settings, &["member", "show"], &[], &[]);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let stderr = std::str::from_utf8(&output.stderr).unwrap();
+        let first_line = stderr.lines().next().expect("a parse error writes stderr");
+        assert!(
+            first_line.starts_with("error: ") && first_line.contains("<MEMBER_ID>"),
+            "{stderr}"
+        );
+    }
+
+    #[test]
+    fn database_url_uses_the_deepest_level_and_rejects_same_level_repeats() {
+        for (line, expected) in [
+            ("cafleet --database-url root fleet list", "root"),
+            (
+                "cafleet --database-url root fleet --database-url group list",
+                "group",
+            ),
+            (
+                "cafleet --database-url root fleet --database-url group list --database-url leaf",
+                "leaf",
+            ),
+        ] {
+            let parsed = CliArgs::try_parse_from(words(line)).unwrap();
+            assert_eq!(parsed.database_url.as_deref(), Some(expected), "{line}");
+        }
+        for line in [
+            "--database-url a --database-url b fleet list --database-url leaf",
+            "--database-url root fleet --database-url a --database-url b list",
+            "--database-url root fleet list --database-url a --database-url b",
+        ] {
+            let error = usage_error(&words(line));
+            assert_eq!(error.exit_code(), 2, "{line}");
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{line}");
+            assert!(
+                error.to_string().contains("--database-url"),
+                "{line}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn launch_preserves_literals_after_the_separator() {
         let args = [
             "cafleet",
