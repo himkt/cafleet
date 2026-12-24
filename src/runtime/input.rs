@@ -6781,6 +6781,49 @@ mod tests {
         }
 
         #[test]
+        fn a_structural_menu_preserves_the_cause_of_a_retained_interaction() {
+            const MENU: &[u8] = b"\x1b[2J\x1b[22;1H\x1b[1mSelect Model and Effort\x1b[0m";
+
+            for (name, retained, visibility, cause) in [
+                (
+                    "structural menu alone",
+                    false,
+                    Visibility::NotVisible,
+                    StopCause::ComposerUnreadable,
+                ),
+                (
+                    "menu obscures an opened interaction",
+                    true,
+                    Visibility::Obscured,
+                    StopCause::InteractionOpen,
+                ),
+            ] {
+                let mut r = after_literal();
+                until(&mut r, armed);
+                if retained {
+                    form(&mut r, true);
+                }
+                r.child.draw(MENU.to_vec());
+                drain(&mut r);
+                let inspection = r.controller.composer_inspection().unwrap();
+                assert_eq!(inspection.guard, ComposerGuard::Menu, "{name}");
+                assert_eq!(
+                    inspection.observation.kind,
+                    crate::coding_agent::ObservationKind::Unknown,
+                    "{name}"
+                );
+                assert_eq!(
+                    r.controller.active_episode_seq().is_some(),
+                    retained,
+                    "{name}"
+                );
+                assert_eq!(r.controller.status().visibility, visibility, "{name}");
+                uncertain(&mut r, cause, SubmissionStage::Partial);
+                assert_eq!(r.child.written, TEXT.as_bytes(), "{name}");
+            }
+        }
+
+        #[test]
         fn fallback_exec_holds_the_pane_across_both_settles_then_releases_it() {
             let mut r = configured(|composer| composer.exec = None);
             let url = r.coordinator.database_url.clone();
