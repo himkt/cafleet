@@ -35,8 +35,22 @@ impl vt100::Callbacks for Callbacks {
     }
 }
 
+#[derive(Default)]
+struct InsertCells(bool);
+
+impl vte::Perform for InsertCells {
+    fn csi_dispatch(&mut self, _: &vte::Params, intermediates: &[u8], _: bool, action: char) {
+        self.0 = intermediates.is_empty() && action == '@';
+    }
+
+    fn terminated(&self) -> bool {
+        self.0
+    }
+}
+
 pub struct ScreenModel {
     parser: vt100::Parser<Callbacks>,
+    sequences: vte::Parser,
 }
 
 impl ScreenModel {
@@ -51,6 +65,7 @@ impl ScreenModel {
         let (rows, cols) = grid_size(size)?;
         Ok(Self {
             parser: vt100::Parser::new_with_callbacks(rows, cols, 0, Callbacks(Box::new(handler))),
+            sequences: vte::Parser::new(),
         })
     }
 
@@ -63,9 +78,31 @@ impl ScreenModel {
             .take_while(|&&byte| matches!(byte, 0x80..=0xbf))
             .count();
         for byte in &bytes[..continuation_bytes] {
-            self.parser.process(std::slice::from_ref(byte));
+            self.process(std::slice::from_ref(byte));
         }
-        self.parser.process(&bytes[continuation_bytes..]);
+        self.process(&bytes[continuation_bytes..]);
+    }
+
+    fn process(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let mut insert = InsertCells::default();
+            let consumed = self.sequences.advance_until_terminated(&mut insert, bytes);
+            let (chunk, rest) = bytes.split_at(consumed);
+            self.parser.process(chunk);
+            bytes = rest;
+            if insert.0 {
+                let screen = self.view();
+                let (row, col) = screen.cursor_position();
+                if screen
+                    .cell(row, col)
+                    .is_some_and(|cell| cell.is_wide_continuation())
+                {
+                    // vt100 marks the first inserted blank as a continuation. Deleting
+                    // and reinserting it clears the cut pair and restores the suffix.
+                    self.parser.process(b"\x1b[P\x1b[@");
+                }
+            }
+        }
     }
 
     pub fn feed_observed<B>(
