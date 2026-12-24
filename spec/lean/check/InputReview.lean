@@ -387,6 +387,120 @@ private def quietTurn (state : State) (now : Nat) (stamp : String) : Turn :=
 private def respond (state : State) (turn : Turn) (request : Request) (response : Response) : Turn :=
   { turn with replies := [⟨⟨state.requestChannel, state.occurrence⟩, request, response⟩] }
 
+private def queueSweep (state : State) (stamp : String) (active : Bool)
+    (committed : Except Housekeeping.ReadFailure Unit := .ok ()) : Housekeeping.Evidence :=
+  let placement : Storage.Placement :=
+    ⟨state.scenario.recipient, "$1", "server", "tmux", "codex", stamp, 0, .right,
+      some ⟨"@2", "cafleet-1-0", "%2"⟩⟩
+  let target : Housekeeping.Target :=
+    ⟨state.scenario.owner, true, "runner-fingerprint", some "0.177.3", some 1, true, some placement, .ok ()⟩
+  let observed := if active then target else { target with memberFleet := none, placement := none }
+  let receipts := state.input.receipts.filterMap fun receipt =>
+    if state.input.fifo.contains receipt.key then some (receipt.identity.inputId, .ok receipt) else none
+  ⟨target, .ok [], .ok ⟨receipts, observed, committed⟩, false, false, false⟩
+
+private def confirmUnwrittenCancellation (label : String) (before : State) (turn : Turn)
+    (head : Receipt) (source : Input.Source) (reason : String) : IO Unit := do
+  let metadata := { head.metadata with method := none, reason := some reason, stopCause := none }
+  let terminal := Input.Row.settled .notSubmitted
+  let canceled := { head with row := terminal, metadata }
+  let retained := before.input.receipts.map fun receipt => if receipt.key == head.key then canceled else receipt
+  let settle := Request.receipt (.deferred head.identity (.settle source) metadata 1000)
+  let (stored, effects) ← evaluate label before (respond before turn settle (.storage .committed))
+  expect s!"{label}: durable settlement keeps the head until it is confirmed"
+    (stored.input.receipts, stored.input.fifo, requests effects, publications effects)
+    (retained, before.input.fifo, [settle], [])
+  let read := Request.receipt (.read head.identity 1000)
+  let next := quietTurn stored (turn.now + 1) turn.wallStamp
+  let (confirmed, effects) ← evaluate s!"{label}: exact terminal reread" stored
+    (respond stored next read (.receipt (some (head.identity, terminal)) metadata))
+  expect s!"{label}: publish the exact notSubmitted result and release only the canceled head"
+    (confirmed.input.receipts, confirmed.input.fifo, requests effects, publications effects)
+    (retained, before.input.fifo.filter (· != head.key), [read],
+      [.inputResult head.key terminal (some reason) metadata])
+
+private def checkQueuedPlainLimit : IO Unit := do
+  let fixture := Runner.VerifiedSubmit.scenarioCase .prompt .accepted
+  let opening ← fixtureItem fixture.turns 0
+  let frame ← fixtureItem opening.ptyReads 0
+  let stamp := opening.wallStamp
+  let original ← fixtureItem opening.submissions 0
+  let oversized := { original with literal := String.ofList (List.replicate 1025 'a') }
+  let target : OperationKey := ⟨fixture.scenario.owner.database, fixture.scenario.owner.runId, oversized.operationKey⟩
+  let digest ← succeed "oversized prompt has an exact durable identity"
+    (payloadDigest target.run oversized.kind oversized.literal)
+  let identity : Input.Identity :=
+    ⟨target.run, target.key, 1, .prompt, digest, 0, 2, fixture.scenario.owner.epoch⟩
+  let metadata : ReceiptMetadata := { deferred := some (stamp, "composer_geometry_unavailable") }
+  let first := { quietTurn fixture.start 0 stamp with submissions := [oversized] }
+  let (queued, effects) ← evaluate "queue an oversized prompt before an editor is available" fixture.start
+    (respond fixture.start first (.receipt (.insert identity .deferred metadata)) (.storage .committed))
+  expect "oversized prompt is initially durable and ready without a native write"
+    (queued.input.receipts, queued.input.fifo, writes effects)
+    ([⟨target, identity, .ready, metadata⟩], [target], [])
+  let followerTurn ← fixtureItem commonQueue.turns 1
+  let followerReply ← fixtureItem followerTurn.replies 0
+  let next := { quietTurn queued 1 stamp with submissions := followerTurn.submissions }
+  let (both, effects) ← evaluate "queue a follower before opening the editor" queued
+    (respond queued next followerReply.request followerReply.response)
+  expect "follower is queued without writing" (rows both, writes effects) ([.ready, .ready], [])
+  let opened := observedFrame both (quietTurn both 2 stamp) 2 (frame ++ "\x1b[?2004l".toUTF8.data.toList)
+  let (staged, effects) ← evaluate "show a clear composer without safe paste framing" both opened
+  expect "visible plain composer has no bracketed paste and preparation emits no write"
+    ((Terminal.snapshot staged.terminal).bracketedPaste, requests effects) (false, [])
+  let receipt ← fixtureItem both.input.receipts 0
+  confirmUnwrittenCancellation "queued plain_limit_exceeded" staged (quietTurn staged 3 stamp)
+    receipt .ready "plain_limit_exceeded"
+
+private def checkLostReadySweepCancellation : IO Unit := do
+  let first ← fixtureItem commonQueue.turns 0
+  let (pending, _) ← evaluate "committed deferred insertion loses its reply" initial
+    (withResponse first (.storage (.lostReply true)))
+  let receipt ← fixtureItem pending.input.receipts 0
+  let entry ← fixtureItem pending.input.entries 0
+  expect "lost committed insertion leaves the ready FIFO head awaiting confirmation"
+    (receipt.row, pending.input.fifo, entry.awaitingRead) (.ready, [receipt.key], true)
+  let stamp := first.wallStamp
+  let invalid := { quietTurn pending 1000 stamp with housekeeping := some (queueSweep pending stamp false) }
+  confirmUnwrittenCancellation "committed inactive-target sweep of a lost ready handoff"
+    pending invalid receipt .ready "target_inactive"
+
+private def checkDeferredFirstTarget (inactive : Bool) : IO Unit := do
+  let branch := recoveredBegin true
+  let armed ← prefixState "deferred first-write target" branch 6
+  let receipt ← fixtureItem armed.input.receipts 0
+  let template ← fixtureItem branch.turns 6
+  let first ← fixtureItem template.replies 0
+  let .ptyWrite write := first.request
+    | throw <| IO.userError "deferred target fixture requires the first literal write"
+  let stamp := template.wallStamp
+  if inactive then
+    let turn := { quietTurn armed 6 stamp with housekeeping := some (queueSweep armed stamp false) }
+    let (staged, effects) ← evaluate "inactive target before the deferred first byte" armed turn
+    expect "inactive target stages cancellation without writing or publishing"
+      (staged.input.receipts, staged.input.fifo, requests effects, publications effects)
+      (armed.input.receipts, armed.input.fifo, [], [])
+    confirmUnwrittenCancellation "cancel an unwritten deferred head with inactive target"
+      staged (quietTurn staged 7 stamp) receipt .inProgress "target_inactive"
+  else
+    let (held, effects) ← evaluate "deferred first byte lacks a fresh target check" armed (quietTurn armed 6 stamp)
+    expect "missing fresh target preserves the ready-to-write receipt and emits no request"
+      (held.input.receipts, held.input.fifo, requests effects) (armed.input.receipts, armed.input.fifo, [])
+    let checked := { quietTurn held 7 stamp with housekeeping := some (queueSweep held stamp true) }
+    let (zero, effects) ← evaluate "fresh target permits a known zero-byte first write" held
+      (respond held checked first.request (.write (.accepted 0)))
+    expect "the checked zero-byte write keeps the same receipt and FIFO"
+      (zero.input.receipts, zero.input.fifo, writes effects) (held.input.receipts, held.input.fifo, [write.bytes])
+    let unavailable := { quietTurn zero 8 stamp with
+      housekeeping := some (queueSweep zero stamp true (.error .deadline)) }
+    let (waiting, effects) ← evaluate "deferred first-byte retry lacks a committed check" zero unavailable
+    expect "uncommitted retry check preserves the unwritten receipt without a native request"
+      (waiting.input.receipts, waiting.input.fifo, requests effects) (zero.input.receipts, zero.input.fifo, [])
+    let retry := { quietTurn waiting 9 stamp with housekeeping := some (queueSweep waiting stamp true) }
+    let (_, effects) ← evaluate "a fresh committed check allows the deferred retry" waiting
+      (respond waiting retry first.request (.write (.accepted write.bytes.length)))
+    expect "newly checked retry writes exactly the original literal" (requests effects) [first.request]
+
 private def queryResult (label : String) (state : State) (receipt : Receipt) (now : Nat)
     (metadata : ReceiptMetadata) : IO ReceiptControlResult := do
   let control := ReceiptControl.query receipt.key receipt.identity (now + 5000)
@@ -695,8 +809,9 @@ private def checkRunnerReconciliation : IO Unit := do
       (.receipt (some (follower, .inProgress)) selected))
   let literal := "\x1b[200~bravo\x1b[201~".toUTF8.data.toList
   let write : WriteRequest := ⟨.ordinary followerKey follower.inputId, .literal, begun.occurrence, 0, literal⟩
+  let turn := { quietTurn confirmed 609 stamp with housekeeping := some (queueSweep confirmed stamp true) }
   let (resumed, effects) ← evaluate "write the follower after reconciliation and retirement" confirmed
-    (respond confirmed (quietTurn confirmed 609 stamp) (.ptyWrite write) (.write (.accepted literal.length)))
+    (respond confirmed turn (.ptyWrite write) (.write (.accepted literal.length)))
   expect "only the unblocked follower writes" (writes effects) [literal]
   expect "follower service preserves the settled head" (resumed.input.receipts.head?.map (·.row)) (some settlement)
 
@@ -898,3 +1013,7 @@ private def checkMeasuredInteraction : IO Unit := do
 #eval checkSupersedingBeginReread false
 #eval checkSupersedingBeginReread true
 #eval checkRestoredBudget
+#eval checkQueuedPlainLimit
+#eval checkLostReadySweepCancellation
+#eval checkDeferredFirstTarget false
+#eval checkDeferredFirstTarget true

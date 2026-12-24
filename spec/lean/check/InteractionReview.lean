@@ -44,6 +44,19 @@ private def recordStop (label : String) (stopped : Checked.State) (entry : Input
     [⟨entry.key, entry.identity, .uncertain, metadata⟩]
   return recorded
 
+private def checkReceiptStage (label : String) (start : Checked.State) (template : Turn) (now : Nat)
+    (stage : Events.Stage) : IO Unit := do
+  let state := start.planning.runner
+  let receipt ← item state.input.receipts 0
+  let read := Request.receipt (.read receipt.identity 1000)
+  let query := { served template now with
+    receiptControl := some (.query receipt.key receipt.identity (now + 1000))
+    replies := [⟨state.nextId, read, .receipt (some (receipt.identity, receipt.row)) receipt.metadata⟩] }
+  let (_, report) ← run label start [(query, [])]
+  expect label report
+    [.request state.nextId read, .receiptControlResult receipt.key (.present receipt stage
+      (state.input.entries.head?.bind (·.outputSequence)))]
+
 private def checkFallbackLiteralCutoff : IO Unit := do
   let fixture := DeferredWitness.fallbackExec
   let initial := Checked.start DeferredWitness.initial []
@@ -62,16 +75,7 @@ private def checkFallbackLiteralCutoff : IO Unit := do
   let (stopped, denied) ← run "fallback cutoff at 4751 ms" staged [(served literalTurn 4751, [])]
   expect "fallback sends no literal at the cutoff" (requestedWrites denied) []
   let final ← recordStop "fallback durable deadline stop" stopped entry (served literalTurn 4752) .deadlineExpired
-  let state := final.planning.runner
-  let receipt ← item state.input.receipts 0
-  let read := Request.receipt (.read receipt.identity 1000)
-  let query := { served literalTurn 4753 with
-    receiptControl := some (.query receipt.key receipt.identity 5753)
-    replies := [⟨state.nextId, read, .receipt (some (receipt.identity, .uncertain)) receipt.metadata⟩] }
-  let (_, report) ← run "read the stopped fallback receipt" final [(query, [])]
-  expect "fallback retains the Escape-only event stage" report
-    [.request state.nextId read, .receiptControlResult receipt.key (.present receipt .partialWrite
-      (state.input.entries.head?.bind (·.outputSequence)))]
+  checkReceiptStage "fallback retains the Escape-only event stage" final literalTurn 4753 .partialWrite
 
 private def approvalScreen (bracketed : Bool) (draft : String := "") : List UInt8 :=
   let border := String.ofList (List.replicate 120 '─')
@@ -282,9 +286,140 @@ private def checkNotificationInteractionGate : IO Unit := do
   expect "verified close permits the exact reservation and literal" effects
     [.request ⟨1, 0⟩ reserve, .request id (.ptyWrite write)]
 
+private def checkReadySuspension (interaction : Bool) : IO Unit := do
+  let fixture := DeferredWitness.atDeadline
+  let initial := Checked.start DeferredWitness.initial []
+  let (timed, _) ← run "queue the head and start its retry budget without a drain" initial
+    (rawTurns (fixture.turns.take 3))
+  let before := timed.planning.runner
+  let head ← item before.input.entries 0
+  expect "the original ready head has a five-second budget"
+    (head.deferredAttemptStarted, head.deadline) (true, 5002)
+  expect "the original head still owns the queued payload"
+    (head.current.row, head.payload.literal, match head.current.live with | .queued => true | _ => false)
+    (.ready, "alpha", true)
+  let verified := VerifiedSubmit.scenarioCase .prompt .accepted
+  let clear ← item verified.turns 0
+  let draft ← item verified.turns 3
+  let obstruction := if interaction then [approvalScreen false] else draft.ptyReads
+  let blocked := { served clear 3 obstruction with resize := some (40, 120), owner := .verified before.scenario.owner }
+  let heldTurn := fun now => served blocked now
+  let label := if interaction then "measured interaction" else "busy composer"
+  let (held, emitted) ← run s!"{label} holds the timed ready head through its old deadline" timed
+    (rawTurns [blocked, heldTurn 103, heldTurn 5003])
+  let after := held.planning.runner
+  let retained ← item after.input.entries 0
+  let inputEffects := fun (effects : List Effect) => effects.filter fun
+    | .housekeeping _ | .forwardedOutput _ => false
+    | _ => true
+  expect s!"{label}: no input request, publication or PTY write" (inputEffects emitted) []
+  expect s!"{label}: hold preserves both receipts and FIFO order"
+    (after.input.receipts, after.input.fifo) (before.input.receipts, before.input.fifo)
+  expect s!"{label}: elapsed waiting preserves the exact queued payload and releases the attempt"
+    (retained.current.row, retained.payload, retained.deferredAttemptStarted,
+      match retained.current.live with | .queued => true | _ => false)
+    (.ready, head.payload, false, true)
+  if interaction then
+    expect "the approval is still visible after the old deadline"
+      (Detector.measuredInteraction after.interactionEpisodes) (some (1, "codex-exec-approval"))
+  let cleaned := served blocked 5100 clear.ptyReads
+  let readyAt := if interaction then 5350 else 5100
+  let resumeTurns := if interaction then [cleaned, heldTurn readyAt] else [cleaned]
+  let (ready, effects) ← run s!"{label}: eligibility starts a fresh attempt" held (rawTurns resumeTurns)
+  expect "resumed head still sends nothing before durable begin" (inputEffects effects) []
+  let entered ← item ready.planning.runner.input.entries 0
+  expect "resumed head gets the full five-second budget"
+    (entered.identity, entered.deadline, entered.current.row,
+      match entered.current.live with | .pending .beginAttempt deadline => some deadline | _ => none)
+    (head.identity, readyAt + 5000, .ready, some (readyAt + 5000))
+  let beginId := ready.planning.runner.nextId
+  let metadata := { head.metadata with method := some .profile }
+  let begin := Request.receipt (.deferred head.identity .beginAttempt metadata)
+  let beginTurn := { heldTurn (readyAt + 1) with replies := [⟨beginId, begin, .storage .committed⟩] }
+  let (begun, effects) ← run "resume the exact queued head in storage" ready [(beginTurn, [])]
+  expect "fresh attempt commits only the head's begin" (inputEffects effects) [.request beginId begin]
+  expect "begin preserves the follower and keeps the head first" begun.planning.runner.input.fifo before.input.fifo
+  expect "begin selects the original receipt" (begun.planning.runner.input.receipts.head?.map (·.identity))
+    (some head.identity)
+
+private def profilePrefix (body : String) (bracketed : Bool) (count : Nat) :
+    IO (Checked.State × Turn × InputService.Entry × WriteRequest) := do
+  let fixture := VerifiedSubmit.scenarioCase .prompt .accepted
+  let proposal ← item fixture.turns 0
+  let submission ← item proposal.submissions 0
+  let response ← item proposal.replies 0
+  let .receipt (.insert identity .immediate metadata) := response.request
+    | throw <| IO.userError "expected an immediate profile fixture"
+  let digest ← match payloadDigest identity.run .prompt body with
+    | .ok result => pure result
+    | .error cause => throw <| IO.userError cause
+  let reads := proposal.ptyReads ++ if bracketed then ["\x1b[?2004h".toUTF8.data.toList] else []
+  let propose := { served proposal 0 reads with
+    submissions := [{ submission with literal := body }]
+    replies := [{ response with request := .receipt (.insert { identity with digest } .immediate metadata) }] }
+  let literal ← item fixture.turns 1
+  let reply ← item literal.replies 0
+  let .ptyWrite original := reply.request
+    | throw <| IO.userError "expected a profile literal fixture"
+  let bytes := (if bracketed then "\x1b[200~" ++ body ++ "\x1b[201~" else body).toUTF8.data.toList
+  let write := { original with bytes }
+  let writeTurn := { served literal literal.now with
+    replies := [⟨reply.id, .ptyWrite write, .write (.accepted count)⟩] }
+  let (written, effects) ← run "write a positive profile prefix" (Checked.start fixture.start [])
+    (rawTurns [propose, writeTurn])
+  expect "profile attempted the exact pinned literal" (requestedWrites effects) [(reply.id, write)]
+  let observed ← item written.planning.runner.writes 0
+  expect "profile retains the actual positive syscall count" observed.result (.accepted count)
+  let entry ← item written.planning.runner.input.entries 0
+  expect "profile literal deadline" entry.deadline 5000
+  return (written, literal, entry, write)
+
+private def checkProfileCutoff (label body : String) (bracketed : Bool) (count : Nat)
+    (cleanup : Bool) (cause : Events.StopCause) : IO Unit := do
+  let (written, literal, entry, write) ← profilePrefix body bracketed count
+  let (stopped, effects) ← run s!"{label}: literal cutoff at 4750 ms" written [(served literal 4750, [])]
+  expect s!"{label}: no literal or submit at cutoff" effects []
+  let (stopped, now) ← if cleanup then do
+    let closer : WriteRequest := ⟨write.target, .closePaste, write.attempt, 0, [27, 91, 50, 48, 49, 126]⟩
+    let id := stopped.planning.runner.nextId
+    let turn := { served literal 4751 with replies := [⟨id, .ptyWrite closer, .write (.accepted 6)⟩] }
+    let (closed, effects) ← run s!"{label}: close the already opened paste" stopped [(turn, [])]
+    expect s!"{label}: cleanup writes only the exact closer" (requestedWrites effects) [(id, closer)]
+    pure (closed, 4752)
+  else pure (stopped, 4751)
+  let recorded ← recordStop s!"{label}: durable cutoff cause" stopped entry (served literal now) cause
+  checkReceiptStage s!"{label}: cutoff retains the partial-write stage" recorded literal (now + 1) .partialWrite
+
+private def checkProfileWaitsForDrain : IO Unit := do
+  let (written, literal, entry, write) ← profilePrefix "echo test259" false 1
+  let delayed : Turn := { now := 4748, owner := literal.owner, wallStamp := literal.wallStamp, paneLocked := true }
+  let (waiting, effects) ← run "a pending drain leaves the profile prefix pinned" written [(delayed, [])]
+  expect "pending drain emits neither suffix nor bookkeeping" effects []
+  let retained ← item waiting.planning.runner.input.entries 0
+  expect "pending drain retains the exact pinned prefix and original deadline"
+    (retained.literal.map (fun active => (active.literal.bytes, active.offset)), retained.deadline)
+    (some (write.bytes, 1), entry.deadline)
+  let suffix := { write with offset := 1, bytes := "cho test259".toUTF8.data.toList }
+  let id := waiting.planning.runner.nextId
+  let retry := { served literal 4749 with replies := [⟨id, .ptyWrite suffix, .write .noIO⟩] }
+  let (retried, effects) ← run "fresh drain before the original cutoff resumes the suffix" waiting [(retry, [])]
+  expect "resumed profile issues the exact remaining suffix" (requestedWrites effects) [(id, suffix)]
+  let (stopped, effects) ← run "the original profile cutoff still applies after waiting" retried
+    [(served literal 4750, [])]
+  expect "waiting does not allow a suffix at cutoff" effects []
+  let _ ← recordStop "the original cutoff records the complete-prefix cause" stopped entry
+    (served literal 4751) .deadlineExpired
+
 #eval checkOrdinaryInteractionGate
 #eval checkNotificationInteractionGate
 #eval checkProfileInteraction
 #eval checkInterruptedProfilePaste
 #eval checkPostSubmitInteraction
 #eval checkFallbackLiteralCutoff
+#eval checkReadySuspension true
+#eval checkReadySuspension false
+#eval checkProfileCutoff "complete ASCII prefix" "echo test259" false 1 false .deadlineExpired
+#eval checkProfileCutoff "split UTF-8 scalar" "écho test259" false 1 false .shortWrite
+#eval checkProfileCutoff "split paste opener" "echo test259" true 1 false .shortWrite
+#eval checkProfileCutoff "complete prefix in open paste" "echo test259" true 8 true .deadlineExpired
+#eval checkProfileWaitsForDrain
