@@ -1300,13 +1300,22 @@ pub(crate) struct HealthSnapshot {
 }
 impl HealthSnapshot {
     pub(crate) fn decode(value: Value, run: &RunRecord) -> Result<Self> {
-        let result: Self = serde_json::from_value(value).map_err(io_error)?;
+        let result = Self::deserialize(&value).map_err(io_error)?;
+        ensure(
+            serde_json::to_vec(&result).map_err(io_error)?
+                == serde_json::to_vec(&value).map_err(io_error)?,
+            "health reply requires its ordered fields",
+        )?;
         result.validate(run)?;
         Ok(result)
     }
     fn validate(&self, run: &RunRecord) -> Result<()> {
         self.identity.validate(run)?;
         if let Some(observation) = &self.observation {
+            ensure(
+                self.child.is_some(),
+                "health observation requires a started child",
+            )?;
             observation.validate()?;
         }
         if let Some(delivery) = self.message_delivery {

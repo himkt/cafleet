@@ -857,7 +857,7 @@ pub(crate) fn show_runtime(
     diagnostics: &[RunnerDiagnosticEntry],
 ) -> Value {
     let (observation, error) = match probe {
-        ObservationProbe::Answered(Some(health), _) => (observation_json(health), Value::Null),
+        ObservationProbe::Answered(Some(health), _) => (json!(health), Value::Null),
         ObservationProbe::Failed(message) => (Value::Null, json!(message)),
         ObservationProbe::Skipped | ObservationProbe::Answered(None, _) => {
             (Value::Null, Value::Null)
@@ -876,14 +876,6 @@ pub(crate) fn show_runtime(
     runtime
 }
 
-fn observation_json(health: &ObservationHealth) -> Value {
-    json!({"visibility":health.visibility.as_str(),"eligibility":health.eligibility.rendering(),
-        "degraded":health.degraded,"diagnostic":health.diagnostic,
-        "writer_diagnostic":health.writer_diagnostic,"pending_count":health.pending_count,
-        "gap_count":health.gap_count,"gap_open_since":health.gap_open_since,
-        "geometry":health.geometry})
-}
-
 fn diagnostic_json(entry: &RunnerDiagnosticEntry) -> Value {
     json!({"source":entry.source.as_str(),"message":entry.message,"first_at":entry.first_at,
         "last_at":entry.last_at,"count":entry.count})
@@ -896,7 +888,7 @@ pub(crate) fn observation_suffix(probe: &ObservationProbe) -> String {
         ObservationProbe::Answered(None, _) => " observation=pending".to_owned(),
         ObservationProbe::Answered(Some(health), _) => format!(
             " observation={}{}{}",
-            health.eligibility.rendering(),
+            String::from(health.eligibility),
             if health.degraded { " degraded" } else { "" },
             health
                 .geometry

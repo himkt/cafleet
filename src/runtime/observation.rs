@@ -7082,45 +7082,38 @@ stored_enum!(Visibility, "observation.visibility", {
     NotVisible => "not_visible",
     Unknown => "unknown",
 });
+stored_enum!(GateReason, "observation.eligibility", {
+    Candidate => "candidate",
+    Interaction => "interaction",
+    Unknown => "unknown",
+    Geometry => "geometry",
+    ObserverUnavailable => "observer_unavailable",
+    Gap => "gap",
+});
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum GateReason {
-    Candidate,
-    Interaction,
-    Unknown,
-    /// No rule matches a pane below the backend's measured minimum.
-    Geometry,
-    ObserverUnavailable,
-    Gap,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    tag = "state",
-    content = "reason",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
+#[serde(try_from = "String", into = "String")]
 pub(crate) enum InputEligibility {
     ComposerEmpty,
     Hold(GateReason),
 }
-impl GateReason {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Candidate => "candidate",
-            Self::Interaction => "interaction",
-            Self::Unknown => "unknown",
-            Self::Geometry => "geometry",
-            Self::ObserverUnavailable => "observer_unavailable",
-            Self::Gap => "gap",
+impl TryFrom<String> for InputEligibility {
+    type Error = CafleetError;
+
+    fn try_from(value: String) -> Result<Self> {
+        if value == "composer_empty" {
+            return Ok(Self::ComposerEmpty);
         }
+        let reason = value
+            .strip_prefix("hold:")
+            .ok_or_else(|| error("invalid observation eligibility"))?;
+        Ok(Self::Hold(GateReason::try_from(reason)?))
     }
 }
-impl InputEligibility {
-    pub(crate) fn rendering(self) -> String {
-        match self {
-            Self::ComposerEmpty => "composer_empty".to_owned(),
-            Self::Hold(reason) => format!("hold:{}", reason.as_str()),
+impl From<InputEligibility> for String {
+    fn from(eligibility: InputEligibility) -> Self {
+        match eligibility {
+            InputEligibility::ComposerEmpty => "composer_empty".to_owned(),
+            InputEligibility::Hold(reason) => format!("hold:{}", reason.as_str()),
         }
     }
 }
@@ -7475,11 +7468,11 @@ pub(crate) fn materialize(draft: &TransitionDraft, sequence: i64) -> Result<Obse
 pub(crate) struct ObservationHealth {
     pub(crate) visibility: Visibility,
     pub(crate) eligibility: InputEligibility,
-    pub(crate) pending_count: u64,
-    pub(crate) gap_count: u64,
     pub(crate) degraded: bool,
     pub(crate) diagnostic: Option<String>,
     pub(crate) writer_diagnostic: Option<String>,
+    pub(crate) pending_count: u64,
+    pub(crate) gap_count: u64,
     pub(crate) gap_open_since: Option<String>,
     pub(crate) geometry: Option<PaneGeometry>,
 }
