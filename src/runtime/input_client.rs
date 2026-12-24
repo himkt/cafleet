@@ -504,7 +504,10 @@ pub(crate) fn submit_wrapped_input_under_pane_lock_with_host(
         held.validate_binding(&settings.database_url, expected_placement)?;
         deadline.remaining_at(clock.now())?;
         held.release()?;
-        let reply = host.exchange(expected_run, &request, deadline.instant())?;
+        let reply = {
+            let _span = crate::time::DeferTermination::begin()?;
+            host.exchange(expected_run, &request, deadline.instant())?
+        };
         let InputControlReply::Submission(reply) = reply else {
             return Err(error("ordinary submission requires a submission reply"));
         };
