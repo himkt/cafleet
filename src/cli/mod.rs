@@ -5,6 +5,7 @@ use crate::output::format_json;
 use crate::runtime::system::read_stdin;
 use clap::Parser;
 use clap::Subcommand;
+use clap::error::{ContextKind, ContextValue, ErrorKind};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::ffi::OsString;
@@ -86,7 +87,7 @@ pub(crate) fn is_launch_argv(argv: &[String]) -> crate::error::Result<bool> {
 }
 
 fn run_args(args: impl IntoIterator<Item = OsString>) -> Result<(), CafleetError> {
-    let args = CliArgs::parse_from(args);
+    let args = CliArgs::try_parse_from(args).unwrap_or_else(|error| exit_parse_error(error));
     match args.command {
         Command::Launch { native } => {
             let code = crate::runtime::director::run(
@@ -98,6 +99,24 @@ fn run_args(args: impl IntoIterator<Item = OsString>) -> Result<(), CafleetError
         }
         command => dispatch(&Settings::new(args.database_url)?, command),
     }
+}
+
+fn exit_parse_error(error: clap::Error) -> ! {
+    if error.kind() == ErrorKind::MissingRequiredArgument
+        && let Some(ContextValue::Strings(arguments)) = error.get(ContextKind::InvalidArg)
+        && arguments
+            .iter()
+            .any(|argument| argument.starts_with('<') && !argument.contains('|'))
+    {
+        let missing = arguments.join(", ");
+        let mut message = format!("the following required arguments were not provided: {missing}");
+        if let Some(ContextValue::StyledStr(usage)) = error.get(ContextKind::Usage) {
+            message.push_str(&format!("\n\n{usage}"));
+        }
+        message.push_str("\n\nFor more information, try '--help'.\n");
+        clap::Error::raw(error.kind(), message).exit();
+    }
+    error.exit()
 }
 
 /// A Director-only command: its name, the query from its subject to the subject's fleet, the
