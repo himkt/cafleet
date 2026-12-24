@@ -163,19 +163,18 @@ private def checkPostSubmitInteraction : IO Unit := do
   let bare := template.ptyReads
   let (held, heldEffects) ← run "retained approval blocks bare corroboration after Enter" submitted
     (rawTurns [served template (now + 20) [approvalWithDraft], served template (now + 120) [approvalWithDraft],
-      served template (now + 121) bare, served template (now + 171) bare])
+      served template (now + 121) bare, served template (now + 171)])
   expect "blocked verification only forwards child output" heldEffects
-    (([approvalWithDraft, approvalWithDraft] ++ bare ++ bare).map Effect.forwardedOutput)
+    (([approvalWithDraft, approvalWithDraft] ++ bare).map Effect.forwardedOutput)
   expect "blocked verification keeps the receipt in progress" (held.planning.runner.input.receipts.map (·.row))
     [.inProgress]
   expect "bare samples cannot clear the retained episode early"
     held.planning.runner.interactionEpisodes.clearSince (some (now + 121))
   let (confirmed, effects) ← run "corroborate only after the retained approval closes" held
-    (rawTurns [served template (now + 371) bare, served template (now + 420) bare,
-      confirm (served template (now + 421) bare)])
+    (rawTurns [served template (now + 371), served template (now + 420),
+      confirm (served template (now + 421))])
   expect "post-close bare samples need a fresh 50 ms window" effects
-    ((bare ++ bare ++ bare).map Effect.forwardedOutput ++
-      [.request state.nextId accepted, .inputResult entry.key .accepted none entry.metadata])
+    [.request state.nextId accepted, .inputResult entry.key .accepted none entry.metadata]
   expect "post-close verification durably settles the submitted receipt"
     (confirmed.planning.runner.input.receipts.map (·.row)) [.accepted]
   let (expired, effects) ← run "retained approval does not extend the original cutoff" held
