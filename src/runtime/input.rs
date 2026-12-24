@@ -6824,6 +6824,61 @@ mod tests {
             );
         }
 
+        #[test]
+        fn fallback_exec_requires_the_complete_attempt_budget_before_escape() {
+            for (milliseconds, admitted) in [(1750, true), (1749, false)] {
+                let mut r = configured(|composer| composer.exec = None);
+                let expires = r.clock.now() + Duration::from_millis(milliseconds);
+                r.submit_expiring_at(
+                    InputControlOperation::SubmitExec(SubmitInput {
+                        operation_key: "exec:fallback-budget".into(),
+                        input_kind: InputKind::Exec,
+                        literal: "true".into(),
+                    }),
+                    expires,
+                );
+                for _ in 0..8 {
+                    if !r.replies.is_empty() || !r.child.written.is_empty() {
+                        break;
+                    }
+                    r.turn_before_idle_sleep().unwrap();
+                }
+                let result = reply(&mut r);
+                let stored = row(&r, result.input_id.unwrap());
+                if admitted {
+                    assert_eq!(
+                        result.status,
+                        SubmissionStatus::Accepted,
+                        "{milliseconds} ms"
+                    );
+                    assert_eq!(stored.state, InputState::Accepted, "{milliseconds} ms");
+                    assert_eq!(
+                        stored.delivery_method,
+                        Some(storage::DeliveryMethod::Fallback)
+                    );
+                    assert_eq!(r.child.written, b"\x1b! true\r", "{milliseconds} ms");
+                } else {
+                    assert!(
+                        r.child.written.is_empty(),
+                        "{milliseconds} ms: {:?}",
+                        r.child.written
+                    );
+                    assert_eq!(result.status, SubmissionStatus::Queued, "{milliseconds} ms");
+                    assert_eq!(
+                        result.stage,
+                        SubmissionStage::ZeroBytes,
+                        "{milliseconds} ms"
+                    );
+                    assert_eq!(stored.state, InputState::Ready, "{milliseconds} ms");
+                    assert_eq!(
+                        stored.defer_reason.as_deref(),
+                        Some("delivery_budget_exhausted")
+                    );
+                    assert_eq!(stored.delivery_method, None, "{milliseconds} ms");
+                }
+            }
+        }
+
         mod queue {
             use super::*;
 

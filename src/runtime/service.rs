@@ -3642,6 +3642,14 @@ pub(crate) mod test_support {
             pub(crate) fn submit(&mut self, operation: InputControlOperation) {
                 self.catch_up_to_real_time();
                 let expires = self.clock.now() + Duration::from_secs(30);
+                self.submit_expiring_at(operation, expires);
+            }
+
+            pub(in crate::runtime) fn submit_expiring_at(
+                &mut self,
+                operation: InputControlOperation,
+                expires: Instant,
+            ) {
                 let request = InputControlRequest {
                     identity: ControlIdentity::from_run(&self.fixture.run),
                     expires_at_mono_ns: InputExpiration::capture(expires, self.clock.as_ref())
