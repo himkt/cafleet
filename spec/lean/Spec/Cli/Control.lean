@@ -34,6 +34,7 @@ structure Submission where
 
 structure DispatchEvidence where
   runId : Nat
+  selectedDatabase : Lifecycle.DatabaseIdentity
   interactionId : Option Nat
   observedLiteral : String
   randomKey : Except String String
@@ -284,6 +285,28 @@ private def historicalSubmission (receipt : Events.Receipt) : Except String (Opt
   let delivery ← Events.projectDelivery receipt
   return some ⟨status, stage, reason, some receipt.id, some delivery⟩
 
+private def selectDispatchRun (rows : Storage.Rows) (runtime : List Events.State)
+    (member : Broker.MemberRecord) (observed : DispatchEvidence) (key : String) : Execution Events.State := do
+  let context := contextLine (some observed.runId) none none (some key)
+  let changed := Failure.app "submission run identity changed" context
+  let memberRuns := runtime.filter (fun state => state.run.memberId == member.member.id.toNat)
+  let [selected] := memberRuns.filter (fun state => state.run.owner.runId == observed.runId)
+    | throw changed
+  if observed.runId == 0 || memberRuns.any (fun state => state.run.owner.runId > observed.runId) then
+    throw changed
+  let some intent := rows.runs.reverse.find? (·.member == member.member.id) | throw changed
+  if selected.run.owner.nonce != intent.generation then throw changed
+  let databaseMismatch := Failure.app
+    (Events.invalid "member_runs.database_identity_json" "selected database identity mismatch") context
+  if selected.run.owner.database != observed.selectedDatabase then throw databaseMismatch
+  if let .text "registered" :: fields := intent.payload then
+    let .text path :: _ := fields | throw (Failure.missingEvidence "registered member run database")
+    if path != observed.selectedDatabase.canonicalPath then throw databaseMismatch
+  let some fleet := rows.fleets.find? (·.id == member.member.fleet) | throw changed
+  unless Int.ofNat selected.run.fleetId == fleet.id && fleet.director == some (Int.ofNat selected.run.directorId) do
+    throw (Failure.app (Events.invalid "member_runs.ownership" "member/fleet/Director mismatch") context)
+  return selected
+
 def dispatchMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) (exec : Bool) :
     Execution Nat := do
   let id ← inv.requiredInteger "<MEMBER_ID>"
@@ -299,14 +322,9 @@ def dispatchMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) 
     "cannot exec in the Director's own pane" else "cannot prompt the Director's own pane"))
   let target ← pane m action
   let observed ← lookup evidence.dispatch id action
-  let runtime := (← get).runtime
-  let some run := runtime.find? (fun state =>
-    state.run.memberId == id.toNat && state.run.owner.runId == observed.runId)
-    | throw (Failure.app "new input requires an active running member")
-  if run.run.status != .running && run.run.status != .degraded then
-    throw (Failure.app "new input requires an active running member")
   let random ← appResult (observed.randomKey.mapError ("cannot generate input operation key: " ++ ·))
   let key := s!"{action}:{observed.runId}:{random}"
+  let run ← selectDispatchRun rows (← get).runtime m observed key
   let previous := run.inputs.find? (fun row => row.operationKey == key)
   let history ← match previous with
     | none => pure none
@@ -323,6 +341,9 @@ def dispatchMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) 
   let reply ← match history with
     | some reply => pure reply
     | none => do
+      if run.run.status != .running || run.run.owner.kind != .runner || run.run.owner.epoch == 0 then
+        throw (Failure.app "submission run identity changed"
+          (contextLine (some observed.runId) none (previous.map (·.receipt.id)) (some key)))
       if observed.observedLiteral != literal then
         throw (Failure.missingEvidence "the exact wrapped input literal")
       if observed.deferredSignals.contains .kill then

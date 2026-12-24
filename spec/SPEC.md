@@ -330,7 +330,7 @@ The [member creation path](#cafleet-member--member-lifecycle--pane-interaction) 
 
 ##### `member prompt`
 
-- Wrapped prompt and exec, retained operation lookup, signal deferral and reply validation — [`Cli.Control.dispatchMember`](lean/Spec/Cli/Control.lean)
+- Wrapped prompt and exec, run identity, retained outcomes, live eligibility and signal deferral — [`Cli.Control.dispatchMember`](lean/Spec/Cli/Control.lean)
 - Refusal text and effect boundary — [`Cli.Control.deliveryRefusal`](lean/Spec/Cli/Control.lean)
 - Effect-independent input identity — [`Cli.Control.inputDigest`](lean/Spec/Cli/Control.lean)
 
@@ -998,7 +998,7 @@ The runner connects a child PTY, its outer terminal and durable state. Screen sn
 - Confirm the shutdown reply against the selected run and cleanup result — [`ControlExchange.checkShutdown`](lean/Spec/ControlExchange.lean)
 - Evidence for the requested operation — [`ControlExchange.Service`](lean/Spec/ControlExchange.lean)
 - Receiver deadline and decoded reply — [`ControlExchange.Result`](lean/Spec/ControlExchange.lean)
-- Correlate socket timing, recorded backend, operation identity and service outcome — [`ControlExchange.run`](lean/Spec/ControlExchange.lean)
+- Correlate partial socket transfers, service timing, recorded backend, operation identity and reply — [`ControlExchange.run`](lean/Spec/ControlExchange.lean)
 
 ##### Bounded input draining
 
