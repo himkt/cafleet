@@ -207,6 +207,11 @@ private def requireZeroByteShutdown (entry : InputService.Entry) : Except String
   unless entry.group.isNone && entry.metadata.deferred.isSome && entry.metadata.stopCause.isNone do
     throw "shutdown cancellation requires deferred zero-byte provenance"
 
+def confirmShutdownReady (entry : InputService.Entry) (owner : Lifecycle.Ownership)
+    (observed : Receipt) : Except String Unit := do
+  requireZeroByteShutdown entry
+  checkShutdownReceipt entry owner observed .ready entry.metadata
+
 private def stageShutdownPending {source : Input.Source} {change : Input.Change} {deadline : Nat}
     (entry : InputService.Entry) (now : Nat)
     (current : entry.current = Input.owned entry.identity source.row (.pending change deadline))
@@ -469,7 +474,8 @@ private def serviceWith (state : State) (input : InputService.State) (now : Nat)
         match found : input.entry selected.key with
         | none => return keep { requested with failure := some "selected queue entry disappeared" }
         | some entry =>
-          if same : entry.key = selected.key then
+          if entry.awaitingRead then return keep requested
+          else if same : entry.key = selected.key then
             match planned : cancelEntry entry observed.expected.owner now reason with
             | .error cause => return keep { requested with failure := some cause }
             | .ok plan =>

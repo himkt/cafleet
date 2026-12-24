@@ -1277,7 +1277,9 @@ The [submission plans](#measured-submission-plans-and-settle-intervals) and [mes
 
 ###### Message accounting
 
-- Terminal drain and writer exclusion for a new request — [`Runner.requestDrainReady`](lean/Spec/Runner.lean)
+- Terminal drain and exclusion of pending human writes — [`Runner.transportDrainReady`](lean/Spec/Runner.lean)
+- Candidate and open interaction state until verified closure — [`Runner.State.retainedInteraction`](lean/Spec/Runner.lean)
+- Require a clear interaction and a fresh drain for notification writes — [`Runner.requestDrainReady`](lean/Spec/Runner.lean)
 - Exclusion of an outstanding manual write at a verified drain — [`Runner.drained_no_human`](lean/Spec/Runner.lean)
 - Inbox preparation preserves notification liveness — [`Runner.prepareInbox_notificationLive`](lean/Spec/Runner/Message/LivePrepare.lean)
 - Inbox preparation preserves notification writer isolation — [`Runner.prepareInbox_notificationIsolated`](lean/Spec/Runner/Message/LivePrepare.lean)

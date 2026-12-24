@@ -154,7 +154,7 @@ inductive Step (i : Identity) : State → Event → State → Prop where
         (owned i (if committed then match path with
           | .immediate => .inProgress
           | .deferred => .ready
-        else .absent) .empty)
+        else .absent) (if committed && path == .deferred then .queued else .empty))
   | existing {s : State} {request : Identity} (same : request = i) (present : s.row ≠ .absent) :
       Step i s (.existing request s.row) s
   | conflict {s : State} {request : Identity} (mismatch : request ≠ i) (present : s.row ≠ .absent) :
@@ -170,7 +170,7 @@ inductive Step (i : Identity) : State → Event → State → Prop where
       Step i (owned i .inProgress (.armed .immediate d)) .requeueImmediate (owned i .ready .queued)
   | lostRequeue {g : Check} {d : Nat} (proof : g.zero i) (committed : Bool) :
       Step i (owned i .inProgress (.armed .immediate d)) (.lostRequeue committed)
-        (owned i (if committed then .ready else .inProgress) .empty)
+        (owned i (if committed then .ready else .inProgress) (if committed then .queued else .empty))
   | cancelQueued {g : Check} (proof : g.zero i) :
       Step i (owned i .ready .queued) (.retain (.settle .ready))
         (owned i .ready (.pending (.settle .ready) g.now))
@@ -318,6 +318,10 @@ private theorem permitStep (step : Step i s e t)
     (safe : s.row = .settled a → s.live.permit = false) :
     t.row = .settled a → t.live.permit = false := by
   cases step <;> simp_all [owned, Live.permit]
+  case lostInsert _ _ path committed =>
+    cases committed <;> cases path <;> simp
+  case lostRequeue _ _ _ committed =>
+    cases committed <;> simp
 
 private theorem permitTrace (trace : Trace i s es t)
     (safe : s.row = .settled a → s.live.permit = false) :

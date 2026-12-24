@@ -112,8 +112,10 @@ def Entry.finalizing (entry : Entry) : Bool :=
 def State.bookkeepingPending (state : State) : Bool :=
   state.entries.any fun entry => entry.finalizing || entry.recordRead.isSome
 
-private def State.unresolved (state : State) : Bool :=
-  state.entries.any fun entry => entry.current.row == .inProgress || entry.current.row == .uncertain
+private def State.unresolved (state : State) (owner : Lifecycle.Ownership) : Bool :=
+  state.entries.any fun entry =>
+    entry.key.database == owner.database && entry.key.run == owner.runId &&
+      (entry.current.row == .inProgress || entry.current.row == .uncertain)
 
 def State.entry (state : State) (key : OperationKey) : Option Entry :=
   state.entries.find? (fun entry => entry.key == key)
@@ -139,6 +141,7 @@ structure Context where
   observerReady : Bool := true
   activeEpisode : Option Nat := none
   measuredInteraction : Option (Nat × String) := none
+  retainedInteraction : Delivery.Interaction := .clear
   fatalDrain : Option String := none
   deliveryCapability : Input.Kind → Delivery.Capability :=
     fun kind => Delivery.productionCapability scenario.backend none kind
@@ -153,11 +156,21 @@ private def Context.drain (context : Context) (turn : Turn) : Bool :=
   context.synchronized && !context.manualPending && turn.paneLocked &&
     turn.drainedAt == some context.snapshot.screenSeq
 
+private def Context.screen (context : Context) : Detector.Screen :=
+  let frame := context.snapshot
+  Detector.Screen.fromSnapshot frame frame.cols (some frame.cursor) (some frame.alternateScreen)
+
+private def Context.structuralMenu (context : Context) : Bool :=
+  Detector.nativeMenu context.scenario.backend context.screen
+
 private def Context.interaction (context : Context) : Delivery.Interaction :=
-  let editor := Editor.inspect context.scenario.backend .member context.snapshot
-  if Detector.nativeMenu context.scenario.backend editor.screen then .openForm
-  else if editor.blocked then .candidate
+  if context.retainedInteraction != .clear then context.retainedInteraction
+  else if !(Detector.interactionMatches context.scenario.backend context.screen).isEmpty then .candidate
   else .clear
+
+private def Context.deliveryInteraction (context : Context) : Delivery.Interaction :=
+  let interaction := context.interaction
+  if interaction == .clear && context.structuralMenu then .openForm else interaction
 
 @[spec_entry] def verifyMeasuredInteraction (context : Context) (payload : Submission)
     (verification : Verification) (submittedEpisode : Option Nat) (acquiredAt now : Nat) : Bool := Id.run do
@@ -180,23 +193,27 @@ private def Context.interaction (context : Context) : Delivery.Interaction :=
 private def Context.selection (context : Context) (turn : Turn) (payload : Submission)
     (deadline : Nat) (earlier : Bool) : Except String Delivery.Selection :=
   Delivery.select (context.deliveryCapability payload.kind)
-    ⟨context.scenario.backend, context.snapshot, context.interaction, context.observerReady,
+    ⟨context.scenario.backend, context.snapshot, context.deliveryInteraction, context.observerReady,
       earlier || context.notificationOccupied, deadline - turn.now⟩ payload.kind payload.literal
 
 private def Context.stageObservation (context : Context) (turn : Turn) : Delivery.StageObservation :=
   ⟨turn.now, context.owns turn, turn.paneLocked,
-    context.drain turn && !context.notificationOccupied, context.observerReady, context.interaction⟩
+    context.drain turn && !context.notificationOccupied, context.observerReady, context.deliveryInteraction⟩
 
 private def Context.composerEligible (context : Context) (payload : Submission) : Bool :=
-  if (context.deliveryCapability payload.kind).plan.isNone then context.interaction == .clear
-  else context.editorEligible payload.kind && context.editorFits payload
-
-private def Context.eligible (context : Context) (turn : Turn) (payload : Submission) : Bool :=
-  context.owns turn && !context.notificationOccupied && context.drain turn &&
-    context.composerEligible payload
+  context.deliveryInteraction == .clear &&
+    ((context.deliveryCapability payload.kind).plan.isNone ||
+      (context.editorEligible payload.kind && context.editorFits payload))
 
 private def Context.check (context : Context) (turn : Turn) (state : State) (entry : Entry)
     (zero : Bool) : Input.Check :=
+  let clear := context.deliveryInteraction == .clear
+  let composerReady := match entry.pendingProgram with
+    | some program => clear && (program.method == .fallback ||
+        (context.editorEligible entry.payload.kind && context.editorFits entry.payload))
+    | none => if entry.profile.isSome then
+        clear && context.editorEligible entry.payload.kind && context.editorFits entry.payload
+      else context.composerEligible entry.payload
   { observed := entry.identity
     now := turn.now
     exclusive := context.owns turn &&
@@ -205,11 +222,9 @@ private def Context.check (context : Context) (turn : Turn) (state : State) (ent
       entry.identity.epoch == context.scenario.owner.epoch
     zeroBytes := zero
     fifoHead := state.fifo.head? == some entry.key
-    unsuspended := !context.manualPending
-    eligible := if entry.profile.isSome then
-      context.owns turn && !context.notificationOccupied && context.drain turn &&
-        context.editorEligible entry.payload.kind && context.editorFits entry.payload
-      else context.eligible turn entry.payload
+    unsuspended := if zero then clear && (!context.observerReady || composerReady) else !context.manualPending
+    eligible := context.owns turn && !context.notificationOccupied && context.drain turn && composerReady &&
+      (!zero || context.observerReady)
     paneLocked := turn.paneLocked
     synchronized := context.synchronized }
 
@@ -502,7 +517,8 @@ private def intake (state : State) (context : Context) (turn : Turn)
       key, identity, payload, deadline
       current := Input.initial identity, history := [], reachable := .nil, groupExact := rfl }
     let check := context.check turn state entry true
-    let selection ← context.selection turn payload deadline (!state.fifo.isEmpty || state.unresolved)
+    let selection ← context.selection turn payload deadline
+      (!state.fifo.isEmpty || state.unresolved context.scenario.owner)
     let commit (fresh : Entry) (sameKey : fresh.key = key) (sameIdentity : fresh.identity = identity)
         (empty : fresh.group = none) (effects : List (Emission state))
         (quiet : NoEffectiveWrites (effects.filterMap Emission.toWriteRecord)) (fifo := state.fifo) :
@@ -544,15 +560,16 @@ private def intake (state : State) (context : Context) (turn : Turn)
         return commit entry rfl rfl rfl [effect, inputResult entry] rfl (state.fifo ++ [key])
     | .lostReply true =>
         let inserted := entry.advance (.lostInsert (g := check) rfl .deferred true)
-        let entry := { inserted with metadata }
-        return commit entry rfl rfl rfl [effect, inputResult entry (some "receipt insertion reply lost")] rfl
+        let entry := { inserted with metadata, awaitingRead := true }
+        return commit entry rfl rfl rfl [effect, inputResult entry (some "receipt insertion reply lost")]
+          rfl (state.fifo ++ [key])
     | _ => return .same state [effect, hold key "ordinary input insertion did not commit"]
 
 private def begin (state : State) (context : Context) (turn : Turn) (entry : Entry)
     (stored : entry ∈ state.entries)
     (source : entry.current = Input.owned entry.identity .ready .queued) :
     ChangeSet state := Id.run do
-  if state.unresolved then return .same state
+  if state.unresolved context.scenario.owner then return .same state
   if !entry.deferredAttemptStarted &&
       (context.notificationOccupied || context.manualPending ||
        !context.composerEligible entry.payload) then
@@ -611,6 +628,21 @@ private def fenceBookkeeping (state : State) (entry : Entry) (stored : entry ∈
   .replace state entry stored (edit.update halted rfl rfl rfl rfl)
     [ .receipt exchanged.id exchanged.request, .diagnostic s!"input {entry.identity.inputId}: {reason}" ]
 
+private def confirmReadyHandoff (state : State) (context : Context) (turn : Turn) (entry : Entry)
+    (stored : entry ∈ state.entries)
+    (source : entry.current = Input.owned entry.identity .ready .queued) : ChangeSet state := Id.run do
+  let exchanged := exchange context turn (.read entry.identity)
+  let effect := Emission.receipt exchanged.id exchanged.request
+  let halt := fenceBookkeeping state entry stored (by rw [source]; rfl)
+  match exchanged.response with
+  | .receipt (some (identity, row)) metadata =>
+    if identity != entry.identity || row != .ready || metadata != entry.metadata then
+      return halt .conflicting exchanged "queued receipt conflicts with its expected row, identity or metadata"
+    let next := { entry with awaitingRead := false }
+    return .replace state entry stored ((EntryChange.same entry).update next rfl rfl rfl rfl) [effect]
+  | .receipt none _ => return halt .missing exchanged "queued receipt is missing"
+  | _ => return .same state [effect]
+
 private def deferredChange (state : State) (context : Context) (turn : Turn) (entry : Entry)
     (stored : entry ∈ state.entries)
     (change : Input.Change) (deadline : Nat)
@@ -654,6 +686,13 @@ private def deferredChange (state : State) (context : Context) (turn : Turn) (en
       return fenceBookkeeping state entry stored (by rw [source]; rfl) .permanent exchanged
         "deferred receipt transaction failed permanently"
   return .same state
+
+private def Entry.resetDeferredAttempt (entry : Entry) : Entry :=
+  { entry with
+    deadline := 0
+    deferredAttemptStarted := false
+    pendingProgram := none
+    awaitingRead := false }
 
 private def deferredRecovery (state : State) (context : Context) (turn : Turn) (entry : Entry)
     (stored : entry ∈ state.entries)
@@ -708,6 +747,25 @@ private def deferredRecovery (state : State) (context : Context) (turn : Turn) (
         · exact Or.inl (by rw [h]; rfl)
       let edit := advance _ _ temporary rfl
       return save (edit.update (terminalZeroByte edit.next "storage_unavailable") rfl rfl rfl rfl) rfl
+  if suspended : check.zero entry.identity ∧ check.now < deadline ∧ check.unsuspended = false then
+    if beginning : change = .beginAttempt then
+      if ready : row = .ready then
+        let transition : Input.Step entry.identity
+            (Input.owned entry.identity row (.pending change deadline)) .suspend
+            (Input.owned entry.identity .ready .queued) := by
+          rw [ready, beginning]
+          exact .suspendQueued suspended.1 suspended.2.1 suspended.2.2
+        let edit := advance _ _ transition rfl
+        return save (edit.update edit.next.resetDeferredAttempt rfl rfl rfl rfl) rfl
+      if running : row = .inProgress then
+        let transition : Input.Step entry.identity
+            (Input.owned entry.identity row (.pending change deadline)) .suspend
+            (Input.owned entry.identity .inProgress (.pending .restore deadline)) := by
+          rw [running, beginning]
+          exact .suspendBegin suspended.1 suspended.2.1 suspended.2.2
+        let edit := advance _ _ transition rfl
+        let updated := { edit.next with awaitingRead := false, pendingProgram := none }
+        return save (edit.update updated rfl rfl rfl rfl) rfl
   if original : row = change.source then
     return save ((EntryChange.same entry).update { entry with awaitingRead := false } rfl rfl rfl rfl) rfl
   match selected : change with
@@ -733,7 +791,7 @@ private def deferredRecovery (state : State) (context : Context) (turn : Turn) (
           rw [branch]
           exact .confirmRestore guard.1 guard.2
         let edit := advance _ _ (by rw [selected]; exact transition) rfl
-        return save (edit.update { edit.next with awaitingRead := false } rfl rfl rfl rfl) rfl
+        return save (edit.update edit.next.resetDeferredAttempt rfl rfl rfl rfl) rfl
   | .settle prior =>
     if branch : row = .settled .notSubmitted then
       let transition : Input.Step entry.identity
@@ -752,8 +810,9 @@ private def serviceDeferred (state : State) (context : Context) (turn : Turn) (e
     (source : entry.current = Input.owned entry.identity row (.pending change deadline)) :
     Except String (ChangeSet state) := do
   if entry.finalizationRetryAt.any (turn.now < ·) then return .same state
+  let suspendedBegin := change == .beginAttempt && !(context.check turn state entry true).unsuspended
   if original : row = change.source ∧ entry.awaitingRead = false ∧
-      (turn.now < deadline ∨ settling change = true) then
+      (turn.now < deadline ∨ settling change = true) ∧ suspendedBegin = false then
     return ← deferredChange state context turn entry stored change deadline (by simpa [original.1] using source)
   deferredRecovery state context turn entry stored row change deadline source
 
@@ -806,9 +865,11 @@ private def pauseFallbackFirst (state : State) (context : Context) (turn : Turn)
             literal := none
             profile := none
             delivery := none
-            pendingProgram := none }
+            pendingProgram := none
+            awaitingRead := committed }
           return .replace state entry stored (edit.update next rfl rfl rfl rfl) [effect,
             inputResult next (some "receipt requeue reply lost")]
+            (if committed then entry.key :: state.fifo else state.fifo)
         | _ => return .same state [effect]
       let edit := EntryChange.step entry (source.symm ▸ Input.Step.stopImmediate (d := deadline) zero)
       let next := { edit.next with
@@ -895,7 +956,7 @@ private def writeFirst (state : State) (context : Context) (turn : Turn) (entry 
   if context.observerReady && context.synchronized && turn.now < deadline then
     let verified := (entry.profile.map (·.verified)).getD (context.verifiedComposer entry.payload.kind)
     let minimum := Detector.minimumAttemptMs context.scenario.backend true verified
-    let reason := context.interaction.reason.orElse fun _ =>
+    let reason := context.deliveryInteraction.reason.orElse fun _ =>
       if !context.editorEligible entry.payload.kind then some "composer_busy"
       else if deadline - turn.now < minimum then some "delivery_budget_exhausted"
       else none
@@ -1189,7 +1250,9 @@ private def serviceFallbackWriting (state : State) (context : Context) (turn : T
           if let some reason := advanced.next.stopped then
             let stopped := writerInterrupted edit.next deadline (offset + count) reason rfl
             return written (edit.trans stopped) rfl
-          let next := { edit.next with delivery := some advanced.next }
+          let next := { edit.next with
+            delivery := some advanced.next
+            submitted := edit.next.submitted || request.stage == .submit }
           return written (edit.update next rfl rfl rfl rfl) rfl
         throw "fallback suffix has no bytes"
       | .noEffect =>
@@ -1199,6 +1262,16 @@ private def serviceFallbackWriting (state : State) (context : Context) (turn : T
       | .unknownSuffix => return written (writerInterrupted entry deadline offset "write_failed" source) rfl
       | _ => throw "fallback suffix does not belong to the armed attempt"
     return .same state
+
+private def completeProfilePrefix (context : Context) (kind : Input.Kind) (active : ActiveWrite) : Bool :=
+  let operation := if kind == .exec then Detector.Operation.exec else .prompt
+  let prefixBytes := (Detector.submissionPlan context.scenario.backend .member operation).operationPrefix.utf8ByteSize
+  let written := ByteArray.mk (active.literal.bytes.take active.offset).toArray
+  (String.fromUTF8? written).isSome &&
+    (!active.literal.bracketed || active.offset ≤ prefixBytes ||
+      (prefixBytes + pasteOpen.length ≤ active.offset &&
+        active.offset ≤ active.literal.bytes.length - pasteClose.length) ||
+      active.offset == active.literal.bytes.length)
 
 private def serviceWriting (state : State) (context : Context) (turn : Turn) (entry : Entry)
     (stored : entry ∈ state.entries)
@@ -1242,14 +1315,26 @@ private def serviceWriting (state : State) (context : Context) (turn : Turn) (en
         return keep { entry with verification := some { verification with firstBare := none } } rfl rfl rfl rfl rfl
       let outcome := if verifyMeasuredInteraction context entry.payload verification entry.submittedEpisode acquiredAt turn.now then
         .accepted
+        else if context.interaction != .clear then .wait { verification with firstBare := none }
         else verifySubmit verification acquiredAt turn.now context.snapshot.screenSeq (context.comparison entry.payload)
       match outcome with
       | .wait next => return keep { entry with verification := some next } rfl rfl rfl rfl rfl
       | .submitUnconfirmed => return stop "submit_unconfirmed"
       | .accepted => pure ()
     return recordSubmit state context turn entry stored deadline offset source
-  let literalDone := active.offset == active.literal.bytes.length
   let verified := (entry.profile.map (·.verified)).getD (context.verifiedComposer entry.payload.kind)
+  let interruption := context.interaction.reason.orElse fun _ =>
+    if context.structuralMenu then
+      some "composer_unreadable"
+    else none
+  if let some blocked := interruption then
+    let reason := if completeProfilePrefix context entry.payload.kind active then blocked else "short_write"
+    match closeInterrupted active turn.now false with
+    | .ok (some closing) =>
+      return keep { entry with closing := some closing, finishReason := some reason } rfl rfl rfl rfl rfl
+    | .ok none => return stop reason
+    | .error _ => return stop "write_failed"
+  let literalDone := active.offset == active.literal.bytes.length
   let submitBytes := (entry.profile.bind (fun profile => profile.stages[1]?)).map (·.bytes)
   let submitBytes := submitBytes.getD (context.submitBytes entry.payload.kind)
   let canContinue := context.drain turn && !context.notificationOccupied &&
@@ -1420,21 +1505,64 @@ private def rejectedControl (state : State) (key : OperationKey) (exchanged : Re
     (cause : String) : ChangeSet state :=
   .same state [.receipt exchanged.id exchanged.request, .controlResult key (.rejected cause), .diagnostic cause]
 
+private def validateDurableReceipt (receipt : Receipt) : Except String Unit := do
+  let some durable := receipt.eventReceipt
+    | throw (Events.invalid "member_input_operations.state" "an absent input has no durable receipt")
+  let mayHaveStopped := match durable.state with
+    | .uncertain | .settledSubmitted | .settledNotSubmitted | .settledAbandoned => true
+    | _ => false
+  Events.require (durable.stopCause.isNone || mayHaveStopped) "member_input_operations.stop_cause"
+    "a stop cause requires an uncertain or settled input"
+  if let some reason := durable.reason then
+    Events.require (reason.toList.any (· != ' ')) "member_input_operations.delivery_reason"
+      "a recorded delivery reason must contain a non-space character"
+  let _ ← Events.projectDelivery durable
+  pure ()
+
+private def Entry.validateReadMetadata (entry : Entry) (receipt : Receipt) : Except String Unit := do
+  let prior := entry.metadata
+  let observed := receipt.metadata
+  let priorRow := entry.current.row
+  if let .settled _ := priorRow then
+    Events.require (priorRow == receipt.row) "member_input_operations.state"
+      "retained settlement changed"
+  let knownZero := priorRow == .ready || (match entry.current.live with
+    | .stopped .zero => true
+    | _ => false)
+  let requeued := priorRow == .inProgress && knownZero && receipt.row == .ready
+  let cancelled := knownZero && prior.deferred.isSome && receipt.row == .settled .notSubmitted &&
+    observed.method.isNone && observed.reason.isSome
+  Events.require (prior.deferred == observed.deferred || (requeued && prior.deferred.isNone))
+    "member_input_operations.defer_reason" "retained deferral timestamp and reason changed"
+  let choseMethod := priorRow == .ready && receipt.row == .inProgress
+  Events.require ((prior.method == observed.method && prior.reason == observed.reason) ||
+    requeued || cancelled || choseMethod) "member_input_operations.delivery_method"
+    "retained delivery method or reason changed"
+  let recordedStop := priorRow == .inProgress && prior.stopCause.isNone && receipt.row == .uncertain
+  Events.require (prior.stopCause == observed.stopCause || recordedStop)
+    "member_input_operations.stop_cause" "retained stop cause changed"
+
 private def receiptQuery (state : State) (context : Context) (turn : Turn) (key : OperationKey)
     (identity : Input.Identity) (deadline : Nat) : Except String (ChangeSet state) := do
   validateControlTarget context turn key identity deadline
   let exchanged := exchange context turn (.read identity (deadline - turn.now))
   let sent : Emission state := .receipt exchanged.id exchanged.request
-  let cached := (state.entry key).filter Entry.cachePresent
+  let retained := (state.entry key).filter (·.current.row != .absent)
+  let cached := retained.filter Entry.cachePresent
   match exchanged.response with
   | .receipt none _ =>
-    if cached.isSome then
+    if retained.isSome then
       return rejectedControl state key exchanged "retained input receipt has no durable row"
     return .same state [sent, .controlResult key .missing]
   | .receipt (some (actual, row)) metadata =>
-    if row == .absent || actual != identity || cached.any (fun entry => entry.identity != actual) then
+    if actual != identity || retained.any (fun entry => entry.identity != actual) then
       return rejectedControl state key exchanged "receipt query identity changed"
     let receipt : Receipt := ⟨key, actual, row, metadata⟩
+    if let .error cause := validateDurableReceipt receipt then
+      return rejectedControl state key exchanged cause
+    if let some entry := retained then
+      if let .error cause := entry.validateReadMetadata receipt then
+        return rejectedControl state key exchanged cause
     let stage := cached.elim (durableStage row) Entry.observedStage
     let sequence := cached.bind (·.outputSequence)
     return .same state [sent, .controlResult key (.present receipt stage sequence)]
@@ -1503,6 +1631,8 @@ private def receiptRetire (state : State) (context : Context) (turn : Turn) (key
     | return rejectedControl state key exchanged "settled receipt is unavailable for retirement"
   if actual != identity || row != .settled disposition then
     return rejectedControl state key exchanged "durable settlement changed before retirement"
+  if let .error cause := validateDurableReceipt ⟨key, actual, row, metadata⟩ then
+    return rejectedControl state key exchanged cause
   let effects := [sent, Emission.controlResult key (.retired identity)]
   if found : (state.entry key).isSome then
     let entry := (state.entry key).get found
@@ -1609,7 +1739,10 @@ private def serviceRaw (state : State) (context : Context) (turn : Turn) :
       match phase : entry.current with
       | ⟨.ready, .queued, some epoch⟩ =>
         if same : epoch = entry.identity.epoch then
-          return begin state context turn entry member (by simpa [Input.owned, same] using phase)
+          let source : entry.current = Input.owned entry.identity .ready .queued :=
+            by simpa [Input.owned, same] using phase
+          if entry.awaitingRead then return confirmReadyHandoff state context turn entry member source
+          return begin state context turn entry member source
       | ⟨row, .pending change deadline, some epoch⟩ =>
         if same : epoch = entry.identity.epoch then
           return ← serviceDeferred state context turn entry member row change deadline

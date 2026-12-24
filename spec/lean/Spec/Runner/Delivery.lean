@@ -169,17 +169,29 @@ inductive Decision where
 def Active.holdsPane (active : Active) : Bool :=
   active.written > 0 && active.stopped.isNone && active.cursor < active.program.stages.length
 
+private def Active.literalStop (active : Active) (stage : Stage) (reason : String) : Decision :=
+  let written := ByteArray.mk (stage.bytes.take active.stageOffset).toArray
+  if active.program.method == .fallback && stage.kind == .literal &&
+      (String.fromUTF8? written).isNone then
+    .stop "short_write"
+  else .stop reason
+
 def nextRequest (active : Active) (obs : StageObservation) : Decision := Id.run do
   if let some reason := active.stopped then return .stop reason
   let some stage := active.program.stages[active.cursor]? | return .complete
-  if active.deadline ≤ obs.now then return .stop "delivery_budget_exhausted"
+  if active.deadline ≤ obs.now then
+    return if active.written == 0 then .stop "delivery_budget_exhausted"
+      else active.literalStop stage "deadline_expired"
   if !obs.ownerVerified then return .stop "target_changed"
   if let some reason := obs.interaction.reason then
-    return if active.written == 0 then .requeue reason else .stop reason
+    return if active.written == 0 then .requeue reason else active.literalStop stage reason
   if !obs.observerReady then
     return if active.written == 0 then .wait else .stop "observer_unavailable"
   if active.written == 0 && active.deadline - obs.now < active.program.minimumAttemptMs then
     return .requeue "delivery_budget_exhausted"
+  if active.program.method == .fallback && stage.kind == .literal &&
+      decide (Detector.literalCutoff active.deadline ≤ obs.now) then
+    return active.literalStop stage "deadline_expired"
   if !obs.paneLocked then
     return if active.holdsPane then .stop "pane_input_busy" else .wait
   if !obs.drainVerified || obs.now < active.readyAt then return .wait

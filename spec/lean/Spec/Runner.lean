@@ -676,8 +676,17 @@ private def humanPending (entry : RequestId × Request) : Bool :=
   | .ptyWrite write => write.target == .human
   | _ => false
 
-@[spec_entry] def requestDrainReady (state : State) (turn : Turn) : Bool :=
+@[spec_entry] def transportDrainReady (state : State) (turn : Turn) : Bool :=
   !state.awaiting.any humanPending && quiescentDrain state turn
+
+@[spec_entry] def State.retainedInteraction (state : State) : Delivery.Interaction :=
+  if state.interactionEpisodes.candidate.isSome then .candidate
+  else match state.interactionEpisodes.active with
+  | some episode => if episode.visible then .openForm else .obscured
+  | none => .clear
+
+@[spec_entry] def requestDrainReady (state : State) (turn : Turn) : Bool :=
+  transportDrainReady state turn && state.retainedInteraction == .clear
 
 @[spec_entry] theorem drained_no_human (state : State) (turn : Turn) (ready : requestDrainReady state turn = true)
     (id : RequestId) (write : WriteRequest) (human : write.target = .human) :
@@ -685,7 +694,7 @@ private def humanPending (entry : RequestId × Request) : Bool :=
   intro waiting
   have present : state.awaiting.any humanPending = true :=
     List.any_eq_true.mpr ⟨_, waiting, by simp [humanPending, human]⟩
-  simp [requestDrainReady, present] at ready
+  simp [requestDrainReady, transportDrainReady, present] at ready
 
 def writeResult (response : Response) : Option WriteResult :=
   match response with
@@ -1251,6 +1260,16 @@ private def readShutdownSource (owner : Lifecycle.Ownership) (turn : Turn) (chan
             ((shutdownEntryKey found).symm ▸ found) edit false
         | .error cause => issued.fail cause
       | _ => issued.fail "ordinary shutdown requires a confirmed deferred receipt row"
+    | .queued =>
+      if !entry.awaitingRead then work else
+        let (issued, response) := shutdownReceipt turn channel work (.read entry.identity)
+        match response with
+        | .processLost => issued
+        | .receipt (some (identity, row)) metadata =>
+          match Housekeeping.confirmShutdownReady entry owner ⟨key, identity, row, metadata⟩ with
+          | .ok () => issued
+          | .error cause => issued.fail cause
+        | _ => issued.fail "ordinary shutdown requires a confirmed queued receipt row"
     | _ => work
 
 private def closeOrdinaryEntry (owner : Lifecycle.Ownership) (turn : Turn) (channel : Nat)
@@ -1483,6 +1502,7 @@ def ordinaryContext (state : State) (turn : Turn) (editor : Editor.Inspection)
     (notificationOwns : Bool) : InputService.Context :=
   let frame := snapshot state
   let capability := deliveryCapability state.scenario turn
+  let synchronized := transportDrainReady state turn
   let rendered (input : Submission) :=
     Editor.renderLiteral state.scenario.backend state.scenario.role input.kind input.literal
   {
@@ -1494,13 +1514,14 @@ def ordinaryContext (state : State) (turn : Turn) (editor : Editor.Inspection)
     deliveryCapability := capability
     activeEpisode := state.interactionEpisodes.active.map (·.sequence)
     measuredInteraction := Detector.measuredInteraction state.interactionEpisodes
+    retainedInteraction := state.retainedInteraction
     fatalDrain := state.fatalDrain
     observerReady := state.drainProof.all (fun proof => !proof.health.degraded) &&
       state.drainState.all (fun drain => !drain.parserFenced && drain.observationRemainder.isNone)
     notificationOccupied := notificationOwns
-    synchronized := requestDrainReady state turn
-    acquiredAt := if requestDrainReady state turn then state.drainProof.map (·.acquiredAt) else none
-    drainedChildOutput := requestDrainReady state turn && state.childOutputWatermark > 0 &&
+    synchronized
+    acquiredAt := if synchronized then state.drainProof.map (·.acquiredAt) else none
+    drainedChildOutput := synchronized && state.childOutputWatermark > 0 &&
       state.childOutputWatermark == frame.screenSeq
     manualPending := OuterInput.manualPending state.outer frame.screenSeq
     fenced := observedLost state turn || state.housekeeping.fenced
@@ -1614,7 +1635,7 @@ def beginDirectorStatus (state : State) (turn : Turn) : State × List Effect := 
   let some (relay, host) := directorHost state turn | return (state, [])
   if host.platform != relay.platform || host.uid != relay.uid then
     return (state, [.diagnostic "Director status host identity changed"])
-  let input := statusTurn state turn host state (requestDrainReady state turn)
+  let input := statusTurn state turn host state (transportDrainReady state turn)
   match DirectorStatus.beginTurn relay.platform relay.uid relay.status input with
   | .error cause => return ({ state with directorRelay := some { relay with status := { relay.status with verified := false } } },
       [.diagnostic cause])
@@ -1693,7 +1714,7 @@ def prepareInbox (state : State) (turn : Turn) : PreparedInbox :=
   let state := if ordinaryBarrierCleared state editor then
     { state with ordinaryBarrier := none } else state
   ⟨state, closed.2 ++ human.2 ++ drainedOutput.2 ++ status.2, due, editor,
-    beforeInspection.isSome && state.occupied.isNone, requestDrainReady state turn⟩
+    beforeInspection.isSome && state.occupied.isNone, transportDrainReady state turn⟩
 
 def serviceMandatory (prepared : PreparedInbox) (turn : Turn) (pending : Accounting) :
     State × List Effect :=
