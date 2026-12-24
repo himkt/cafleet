@@ -2847,7 +2847,12 @@ pub(crate) mod test_support {
         ) {
             assert!(fixture.child.try_wait().unwrap().is_none());
             let status = health(fixture);
-            assert_eq!(status["observation"]["eligibility"]["state"], "hold");
+            assert!(
+                status["observation"]["eligibility"]
+                    .as_str()
+                    .is_some_and(|eligibility| eligibility.starts_with("hold:")),
+                "{status}"
+            );
             assert!(status["observation"]["gap_count"].as_u64().unwrap() > 0);
             if let Some(diagnostic) = status["observation"]["diagnostic"].as_str() {
                 assert_eq!(diagnostic, expected_diagnostic);
@@ -4154,7 +4159,12 @@ mod tests {
                 let begin = Instant::now();
                 let status = health(&mut fixture);
                 assert!(begin.elapsed() < Duration::from_millis(500));
-                assert_eq!(status["observation"]["eligibility"]["state"], "hold");
+                assert!(
+                    status["observation"]["eligibility"]
+                        .as_str()
+                        .is_some_and(|eligibility| eligibility.starts_with("hold:")),
+                    "{status}"
+                );
                 assert!(status["observation"]["pending_count"].as_u64().unwrap() <= 130);
                 fixture.assert_manual_io();
                 let sequence = health(&mut fixture)["output_seq"].as_u64().unwrap();

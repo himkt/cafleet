@@ -1493,8 +1493,9 @@ pub(crate) mod test_support {
             "runner": {"pid":run.runner_pid.unwrap(), "start_identity":run.runner_start_identity},
             "child": {"pid":run.child_pid.unwrap(), "start_identity":run.child_start_identity},
             "output_seq":17, "observation":{
-                "visibility":"not_visible", "eligibility":{"state":"composer_empty"},
-                "pending_count":0, "gap_count":0, "degraded":false
+                "visibility":"not_visible", "eligibility":"composer_empty", "degraded":false,
+                "diagnostic":null, "writer_diagnostic":null,
+                "pending_count":0, "gap_count":0, "gap_open_since":null, "geometry":null
             },
             "message_delivery":null
         })
@@ -1767,27 +1768,41 @@ mod tests {
         let mut gap = health(run);
         let since = "2026-11-21T12:04:08.000000+00:00";
         gap["observation"] = json!({
-            "visibility":"unknown", "eligibility":{"state":"hold","reason":"gap"},
-            "pending_count":0, "gap_count":1, "degraded":true, "diagnostic":"sink_unavailable",
-            "writer_diagnostic":"database is locked", "gap_open_since":since
+            "visibility":"unknown", "eligibility":"hold:gap", "degraded":true,
+            "diagnostic":"sink_unavailable", "writer_diagnostic":"database is locked",
+            "pending_count":0, "gap_count":1, "gap_open_since":since, "geometry":null
         });
-        let snapshot = HealthSnapshot::decode(gap.clone(), run).unwrap();
+        let repeated = duplicate(&reply(gap.clone()), "/result/observation/eligibility");
+        let Err(error) = decode_reply::<Value>(repeated.as_bytes()) else {
+            panic!("accepted duplicate observation eligibility");
+        };
+        assert_eq!(
+            error.message(),
+            "malformed or duplicate control JSON fields"
+        );
+        for (field, replacement) in [
+            ("eligibility", json!({"state":"hold","reason":"gap"})),
+            ("eligibility", json!("hold:undefined")),
+            ("eligibility", json!("hold:unknown")),
+            ("eligibility", Value::Null),
+            ("screen", json!("private screen")),
+            ("diagnostic", json!("private exception")),
+            ("writer_diagnostic", json!("x".repeat(513))),
+        ] {
+            let mut bad = gap.clone();
+            bad["observation"][field] = replacement.clone();
+            let decoded = decode_reply(&bytes(&reply(bad)))
+                .and_then(|result| HealthSnapshot::decode(result, run));
+            assert!(decoded.is_err(), "{field}={replacement}");
+        }
+        let result = decode_reply(&bytes(&reply(gap.clone()))).unwrap();
+        let snapshot = HealthSnapshot::decode(result, run).unwrap();
         let observation = snapshot.observation.unwrap();
         assert_eq!(observation.gap_open_since.as_deref(), Some(since));
         assert_eq!(
             observation.writer_diagnostic.as_deref(),
             Some("database is locked")
         );
-        for (field, replacement) in [
-            ("screen", json!("private screen")),
-            ("diagnostic", json!("private exception")),
-            ("writer_diagnostic", json!("x".repeat(513))),
-            ("eligibility", json!({"state":"hold","reason":"unknown"})),
-        ] {
-            let mut bad = gap.clone();
-            bad["observation"][field] = replacement;
-            assert!(HealthSnapshot::decode(bad, run).is_err(), "{field}");
-        }
         gap["observation"]["degraded"] = json!(false);
         gap["observation"]["diagnostic"] = Value::Null;
         gap["observation"]["writer_diagnostic"] = Value::Null;

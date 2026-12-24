@@ -7813,8 +7813,45 @@ mod tests {
             let sequence = quiet(&mut fixture, "form-one");
             let after = health(&mut fixture);
             assert_eq!(after["output_seq"], sequence);
-            assert_eq!(after["observation"]["visibility"], "visible");
-            assert_eq!(after["observation"]["eligibility"]["state"], "hold");
+            assert_eq!(
+                after
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                [
+                    "identity",
+                    "runner",
+                    "child",
+                    "output_seq",
+                    "observation",
+                    "message_delivery"
+                ]
+            );
+            let observation = after["observation"].as_object().unwrap();
+            assert_eq!(
+                (
+                    observation.keys().map(String::as_str).collect::<Vec<_>>(),
+                    observation["eligibility"].as_str()
+                ),
+                (
+                    vec![
+                        "visibility",
+                        "eligibility",
+                        "degraded",
+                        "diagnostic",
+                        "writer_diagnostic",
+                        "pending_count",
+                        "gap_count",
+                        "gap_open_since",
+                        "geometry"
+                    ],
+                    Some("hold:interaction")
+                ),
+                "{after}"
+            );
+            assert_eq!(observation["visibility"], "visible");
             let run = fixture.fixture.run.run_id;
             fixture.finish();
             let db = &fixture.fixture.conn;
@@ -7879,6 +7916,7 @@ mod tests {
         assert_eq!(geometry.columns, runner.transport.snapshot().cols);
         geometry.below_minimum = !geometry.below_minimum;
         assert!(health.validate().is_err());
+        assert_eq!(value["eligibility"], "composer_empty");
     }
 
     #[test]
