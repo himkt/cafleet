@@ -185,10 +185,18 @@ private def checkDeleteBackoff : IO Unit := do
   require "delete: early retry does not enter cleanup"
     (!(requests early).any (fun request => request.1 == "shutdown member runtime"))
 
+private def checkTmuxRightColumnArgv : IO Unit :=
+  expect "tmux: empty right-column spawn argv"
+    (Multiplexer.tmuxCreateArgs ⟨.tmux, "/tmp/tmux.sock"⟩
+      (.column "@1" .right [] ["%1"]) "/" ["/bin/cafleet", "__member-run"])
+    (.ok ["tmux", "-S", "/tmp/tmux.sock", "split-window", "-h", "-f", "-l", "50%", "-d", "-t", "%1",
+      "-P", "-F", "#{pane_id}", "/bin/cafleet", "__member-run"])
+
 #eval show IO Unit from do
   let cases := [("show recorded run", checkShowRecordedRun), ("show health validation", checkShowMalformedHealth),
     ("show suffixes", checkShowSuffix), ("creation deadline", checkCreateDeadline),
-    ("creation mode intent", checkCreateModeIntent), ("deletion retry", checkDeleteBackoff)]
+    ("creation mode intent", checkCreateModeIntent), ("deletion retry", checkDeleteBackoff),
+    ("tmux right-column argv", checkTmuxRightColumnArgv)]
   let mut errors := []
   for (name, check) in cases do
     try

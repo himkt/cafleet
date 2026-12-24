@@ -47,6 +47,10 @@ mise exec github:leanprover/lean4@4.37.0 -- sh -eu -c '
   lake env lean -DwarningAsError=true check/InputReview.lean
   lake env lean -DwarningAsError=true check/InteractionReview.lean
   lake env lean -DwarningAsError=true check/RuntimeReview.lean
+  lake env lean -DwarningAsError=true check/MemberReview.lean
+  lake env lean -DwarningAsError=true check/ControlReview.lean
+  lake env lean -DwarningAsError=true check/DatabaseReview.lean
+  lake env lean -DwarningAsError=true check/AuthorityReview.lean
   lake env lean -DwarningAsError=true --run check/Replay.lean "$2" "$3"
 ' sh "$out/spec/lean" "$PWD/spec/terminal-vectors.json" "$PWD/assets/conformance/screens"
 '''

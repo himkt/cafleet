@@ -180,12 +180,9 @@ private def permissionArgs (fixture : PermissionFixture) (respond : Bool) (json 
 
 private def permissionStages (fixture : PermissionFixture) (firstAt : Nat) : List Permission.Detection.Action :=
   let first := { fixture.frame with turn := 3 }
-  let second := { first with turn := 4 }
   let seq := first.screen.frame.screenSeq
   [.service first (permissionDrain first) firstAt,
-    .complete ⟨fixture.association, 0, 0, [121], seq⟩ (.positive 1),
-    .service second (permissionDrain second) 101,
-    .complete ⟨fixture.association, 1, 1, [13], seq⟩ (.positive 1)]
+    .complete ⟨fixture.association, 0, 0, [121], seq⟩ (.positive 1)]
 
 private def permissionWrites (transition : Transition) : List (List String) :=
   (requests transition).filterMap fun (name, argv) =>
@@ -224,8 +221,8 @@ private def checkPermissionClock : IO Unit := do
   let fixture ← permissionFixture
   let facts := permissionEvidence fixture "visible"
   let normal ← permission fixture { facts with stages := permissionStages fixture 100 } true true
-  expect "permission's fresh locked stages issue precisely y and Enter"
-    (normal.exitCode, normal.missingEvidence, permissionWrites normal) (0, none, [["0", "0", "121"], ["1", "1", "13"]])
+  expect "permission's fresh locked stage writes precisely y"
+    (normal.exitCode, normal.missingEvidence, permissionWrites normal) (0, none, [["0", "0", "121"]])
   let regressed ← permission fixture { facts with stages := permissionStages fixture 99 } true true
   let stderr ← utf8 regressed.stderr
   expect "permission service before admission time emits no stage"

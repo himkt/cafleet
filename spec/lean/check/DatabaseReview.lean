@@ -79,6 +79,14 @@ private def checkLiveOpenFailure : IO Unit := do
     "failed to open database at '/r3/cafleet.db': busy" result
   expectExact "message show: no query after a failed live open"
     ((requests result).any (fun item => item.1 == "read message")) false
+  let pragma := invoke ["message", "show", "7"] (host { currentDatabase with
+    livePragmas := .error "denied" })
+  failWithoutOutput "message show: configure the opened connection before querying"
+    "failed to apply connection PRAGMAs: denied" pragma
+  expectExact "message show: distinguish preflight and live connection settings"
+    ((requests pragma).filter (fun entry => entry.1 == "configure database connection"))
+    [("configure database connection", [dbPath, "read-only", "foreign_keys=ON", "busy_timeout=5000"]),
+      ("configure database connection", [dbPath, "read-write", "foreign_keys=ON", "busy_timeout=5000"])]
 
 #eval checkLiveOpenFailure
 
@@ -109,10 +117,18 @@ private def checkWalSnapshot : IO Unit := do
   let result := invoke ["message", "show", "7"] (host database)
   failWithoutOutput "message show: the committed WAL snapshot determines compatibility"
     "database format is incompatible at '/r3/cafleet.db'; choose an empty database path and run 'cafleet setup'." result
-  expectExact "message show: retry the changed private copy before using the stable WAL snapshot"
-    ((requests result).map Prod.fst |>.filter (fun name =>
-      ["copy private database snapshot", "retry private database snapshot", "open database", "read message"].contains name))
-    ["copy private database snapshot", "retry private database snapshot", "copy private database snapshot"]
+  expectExact "message show: read-only source access and bounded private snapshot retry"
+    (requests result)
+    [("inspect database", [dbPath]), ("open database for read-only preflight", [dbPath]),
+      ("configure database connection", [dbPath, "read-only", "foreign_keys=ON", "busy_timeout=5000"]),
+      ("lock database main file shared", [dbPath, "5000"]),
+      ("read database through read-only WAL index", [dbPath, "readonly_shm=1", "no checkpoint on close"]),
+      ("create private database snapshot directory", ["0700"]),
+      ("copy private database snapshot", [dbPath, "main", "wal if present"]),
+      ("retry private database snapshot", [dbPath, "10"]),
+      ("copy private database snapshot", [dbPath, "main", "wal if present"]),
+      ("read private database snapshot", [dbPath, "read-only"]),
+      ("remove private database snapshot directory", [])]
   expectExact "message show: incompatible preflight records no commit" (commits result) []
 
 #eval checkWalSnapshot
@@ -120,37 +136,50 @@ private def checkWalSnapshot : IO Unit := do
 private def setupArgs (agent : String) : List String := ["setup", "--coding-agent", agent]
 
 private def setupPhases (result : Cli.Transition) : List String :=
-  (requests result).map Prod.fst |>.filter (fun name => ["begin setup transaction", "initialize database schema",
-    "insert database version", "commit setup transaction", "roll back setup transaction"].contains name)
+  (requests result).map Prod.fst |>.filter (fun name => ["begin setup transaction", "classify locked setup database",
+    "initialize database schema", "insert database version", "commit setup transaction", "roll back setup transaction"].contains name)
 
 private def checkSetupTransaction : IO Unit := do
   let observed := { currentDatabase with preflight := emptyFile, opened := emptyFile }
   let first := invoke (setupArgs "claude") (host { observed with initialization := some { locked := emptyFile } })
   expectExact "setup: first caller creates schema only inside the immediate transaction"
     (first.exitCode, first.missingEvidence, commits first, setupPhases first)
-    (0, none, ["setup schema"], ["begin setup transaction", "initialize database schema",
+    (0, none, ["setup schema"], ["begin setup transaction", "classify locked setup database", "initialize database schema",
       "insert database version", "commit setup transaction"])
-  let second := invoke (setupArgs "claude") (host { observed with initialization := some { locked := currentFile } })
+  let some (path, committed) := first.initializedDatabase
+    | throw <| IO.userError "setup: successful first commit omitted the durable database"
+  expectExact "setup: commit records the selected database path" path dbPath
+  match Storage.classify releaseInputs.version committed with
+  | .ok status => expectExact "setup: commit records a compatible schema" status .current
+  | .error cause => throw <| IO.userError s!"setup: committed schema could not be read: {repr cause}"
+  let second := invoke (setupArgs "claude") (host { observed with initialization := some { locked := committed } })
   expectExact "setup: second caller sees the first caller's commit under the lock"
-    (second.exitCode, second.missingEvidence, commits second,
-      (setupPhases second).filter (· != "roll back setup transaction"))
-    (0, none, [], ["begin setup transaction"])
+    (second.exitCode, second.missingEvidence, commits second, setupPhases second, second.initializedDatabase.isNone)
+    (0, none, [], ["begin setup transaction", "classify locked setup database", "roll back setup transaction"], true)
   expectExact "setup: serialized callers report different outcomes"
     ((String.fromUTF8? first.stdout).any (·.startsWith "Initialized database at /r3/cafleet.db.\n"),
       (String.fromUTF8? second.stdout).any (·.startsWith "Database already initialized at /r3/cafleet.db.\n"))
     (true, true)
   for (label, evidence, phases) in [
       ("version insert", { locked := emptyFile, insertVersion := .error "disk full" } : Cli.DatabaseInitializationEvidence,
-        ["begin setup transaction", "initialize database schema", "insert database version", "roll back setup transaction"]),
+        ["begin setup transaction", "classify locked setup database", "initialize database schema", "insert database version",
+          "roll back setup transaction"]),
       ("commit", { locked := emptyFile, commit := .error "disk full" },
-        ["begin setup transaction", "initialize database schema", "insert database version", "commit setup transaction",
-          "roll back setup transaction"])] do
+        ["begin setup transaction", "classify locked setup database", "initialize database schema", "insert database version",
+          "commit setup transaction", "roll back setup transaction"])] do
     let failed := invoke (setupArgs "claude") (host { observed with initialization := some evidence })
     failWithoutOutput s!"setup: {label} failure" "database initialization failed: disk full" failed
     expectExact s!"setup: {label} failure rolls back without committing"
-      (setupPhases failed, commits failed) (phases, [])
+      (setupPhases failed, commits failed, failed.initializedDatabase.isNone) (phases, [], true)
     expectExact s!"setup: {label} failure leaves installation untouched"
       (failed.effects.any fun | .setup _ => true | _ => false) false
+  let invalid := invoke (setupArgs "claude") (host { observed with initialized := foreignFile })
+  failWithoutOutput "setup: invalid installed schema fails before commit"
+    "database format is incompatible at '/r3/cafleet.db'; choose an empty database path and run 'cafleet setup'." invalid
+  expectExact "setup: incompatible revalidation preserves no durable schema write"
+    (setupPhases invalid, commits invalid, invalid.initializedDatabase.isNone)
+    (["begin setup transaction", "classify locked setup database", "initialize database schema", "insert database version",
+      "roll back setup transaction"], [], true)
 
 #eval checkSetupTransaction
 
@@ -238,5 +267,8 @@ private def checkExecutableResolutionFailure : IO Unit := do
   expectExact "setup: plugin write completes before executable resolution" installed ["extension".toUTF8.data]
   expectExact "setup: resolving the executable fails before removing the existing record"
     (changedTargets effects record) []
+  let final ← requireSuccess "replay completed setup effects" (Release.applySetupEffects targets effects)
+  expectExact "setup: existing executable record survives resolution failure"
+    (targetFile final record) (some "/old/bin/cafleet\n".toUTF8.data)
 
 #eval checkExecutableResolutionFailure
