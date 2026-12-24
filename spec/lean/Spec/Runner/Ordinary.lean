@@ -3,6 +3,32 @@ import Spec.Wire
 
 namespace Runner
 
+namespace Housekeeping
+
+@[spec_entry] def validateTarget (expected observed : Target) : Except ReadFailure (Option String) := do
+  unless observed.owner == expected.owner && observed.running &&
+      observed.owner.kind == .runner do
+    throw (.fatal "input coordinator no longer owns a running run")
+  if observed.runFingerprint != expected.runFingerprint ||
+      observed.nativeVersion != expected.nativeVersion then return some "target_changed"
+  if observed.memberFleet.isNone || observed.memberFleet != expected.memberFleet then
+    return some "target_inactive"
+  if !observed.ordinaryMember || observed.placement != expected.placement then
+    return some "target_changed"
+  observed.lockValid
+  return none
+
+@[spec_entry] def recheckTarget (owner : Lifecycle.Ownership) (evidence : Option Evidence) :
+    Except ReadFailure (Option String) := do
+  let some observed := evidence | throw .deadline
+  unless observed.expected.owner == owner do
+    throw (.fatal "input target check does not match the runner")
+  let sweep ← observed.sweep
+  sweep.committed
+  validateTarget observed.expected sweep.target
+
+end Housekeeping
+
 def inputKind : Input.Kind → String
   | .prompt => "prompt"
   | .exec => "exec"
@@ -13,6 +39,7 @@ def payloadDigest (run : Nat) (kind : Input.Kind) (literal : String) : Except St
 
 inductive Intake where
   | bound (receipt : Receipt) (same : Bool)
+  | capacity
   | new (identity : Input.Identity)
   deriving DecidableEq, Repr
 
@@ -24,7 +51,7 @@ def preflight (key : OperationKey) (submitting : Submission) (target epoch input
   if (receipts.filter (fun entry => match entry.row with
       | .settled _ => false
       | _ => true)).length ≥ 4096 then
-    throw "ordinary input receipt capacity exhausted"
+    return .capacity
   return .new ⟨key.run, key.key, inputId, submitting.kind, digest, createdAt, target, epoch⟩
 
 def initialReceipt (path : Input.Path) : Input.Row :=

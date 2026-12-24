@@ -12,6 +12,34 @@ inductive FileRead where
   | notRegular (cause : String)
   | unreadable (cause : String)
 
+structure DatabaseCopyEvidence where
+  elapsedMs : Nat := 0
+  mainBefore : String
+  mainAfter : String
+  walBefore : Option String
+  walAfter : Option String
+  copied : Except String Bool := .ok true
+  sourceMoved : Bool := false
+  schema : Option Storage.FileObservation := none
+
+structure DatabaseSnapshotEvidence where
+  walBefore : Option String
+  walAfterImmutable : Option String
+  sharedIndex : Bool := false
+  sharedRead : Except String (Option Storage.FileObservation) := .ok none
+  sourceMoved : Bool := false
+  lockElapsedMs : Nat := 0
+  lockShared : Except String Unit := .ok ()
+  privateDirectory : Except String Unit := .ok ()
+  copies : List DatabaseCopyEvidence := []
+
+structure DatabaseInitializationEvidence where
+  locked : Storage.FileObservation
+  beginImmediate : Except Storage.Error Unit := .ok ()
+  applySchema : Except String Unit := .ok ()
+  insertVersion : Except String Unit := .ok ()
+  commit : Except String Unit := .ok ()
+
 structure DatabaseEvidence where
   path : String
   preflight : Storage.FileObservation
@@ -19,6 +47,16 @@ structure DatabaseEvidence where
   initialized : Storage.FileObservation
   createParent : Except String Unit := .ok ()
   applySchema : Except String Unit := .ok ()
+  snapshot : Option DatabaseSnapshotEvidence := none
+  preflightInspect : Except String Unit := .ok ()
+  preflightOpen : Except String Unit := .ok ()
+  preflightPragmas : Except String Unit := .ok ()
+  preflightElapsedMs : Nat := 0
+  liveInspect : Except String Unit := .ok ()
+  livePragmas : Except String Unit := .ok ()
+  liveElapsedMs : Nat := 0
+  initialization : Option DatabaseInitializationEvidence := none
+  messageReads : List (Int × Except Storage.Error (Option (List Storage.Value))) := []
 
 structure CommonHost where
   release : Release.Inputs
@@ -34,6 +72,7 @@ structure CommonHost where
   wallTime : Storage.WallTime
   canonicalExecutable : String
   stdoutWrites : List Formatting.WriteResult := []
+  executableResolutionError : Option String := none
 
 inductive Effect where
   | request (operation : String) (arguments : List String)
@@ -52,6 +91,7 @@ structure Transition where
   exitCode : Nat := 0
   stdoutAttempts : Nat := 0
   missingEvidence : Option String := none
+  initializedDatabase : Option (String × Storage.FileObservation) := none
 
 def Transition.completeEvidence (transition : Transition) : Bool :=
   transition.missingEvidence.isNone
@@ -111,8 +151,8 @@ def Invocation.requiredInteger (inv : Invocation) (name : String) : Execution In
   | some value => pure value
   | none => throw (Failure.missingEvidence ("parsed " ++ name))
 
-def storageFailure (error : Storage.Error) : Failure :=
-  Failure.app (match error with
+def storageDetail (error : Storage.Error) : String :=
+  match error with
     | .sqlite cause => s!"database error: {cause}"
     | .wrongType field => s!"invalid stored value for {field}: unexpected SQLite value"
     | .invalidUtf8 field => s!"invalid stored value for {field}: not valid UTF-8"
@@ -120,7 +160,122 @@ def storageFailure (error : Storage.Error) : Failure :=
     | .arity projection => s!"invalid stored value for {projection}: unexpected column count"
     | .missingDatabase => "no cafleet database; run 'cafleet setup'"
     | .incompatible path =>
-      s!"database format is incompatible at '{path}'; choose an empty database path and run 'cafleet setup'.")
+      s!"database format is incompatible at '{path}'; choose an empty database path and run 'cafleet setup'."
+
+def storageFailure (error : Storage.Error) : Failure := Failure.app (storageDetail error)
+
+inductive DatabaseOpenMode where
+  | readOnly | readWrite | create
+
+private def DatabaseOpenMode.label : DatabaseOpenMode → String
+  | .readOnly => "read-only existing"
+  | .readWrite => "read-write existing"
+  | .create => "read-write create"
+
+private def databaseBudgetMs : Nat := Storage.busyTimeoutMs none
+
+private def databaseTimeout : String := "operation exceeded its deadline"
+
+def requireCurrentDatabase (path : String) : Storage.Classification → Except String Unit
+  | .current => .ok ()
+  | .absent | .empty => .error (storageDetail .missingDatabase)
+  | .incompatible => .error (storageDetail (.incompatible path))
+
+private def classifyDatabase (version : String) (schema : Storage.FileObservation) :
+    Except String Storage.Classification :=
+  (Storage.classify version schema).mapError storageDetail
+
+private def classifyWithin (path version : String) (elapsedMs : Nat)
+    (schema : Storage.FileObservation) : Execution (Except String Storage.Classification) := do
+  if elapsedMs ≥ databaseBudgetMs then return .error databaseTimeout
+  request "bound database wait" [path, toString (databaseBudgetMs - elapsedMs)]
+  let result := classifyDatabase version schema
+  request "restore database busy timeout" [path, toString databaseBudgetMs]
+  return result
+
+private def copyDatabaseSchema (path version : String) (sourceMoved : Bool) (earliestMs : Nat) :
+    List DatabaseCopyEvidence → Execution (Except String Storage.Classification)
+  | [] => throw (Failure.missingEvidence s!"private database snapshot attempt for {path}")
+  | attempt :: rest => do
+    if attempt.elapsedMs < earliestMs then
+      throw (Failure.missingEvidence s!"monotonic private database snapshot timing for {path}")
+    if attempt.elapsedMs ≥ databaseBudgetMs then return .error databaseTimeout
+    request "copy private database snapshot" [path, "main", "wal if present"]
+    match attempt.copied with
+    | .error cause => return .error s!"cannot inspect database at '{path}': {cause}"
+    | .ok copied =>
+      if sourceMoved || attempt.sourceMoved then
+        return .error s!"database changed while inspecting '{path}'"
+      if copied && attempt.mainBefore == attempt.mainAfter && attempt.walBefore == attempt.walAfter then
+        let some schema := attempt.schema |
+          throw (Failure.missingEvidence s!"private database snapshot schema for {path}")
+        request "read private database snapshot" [path, "read-only"]
+        classifyWithin path version attempt.elapsedMs schema
+      else
+        let waitMs := min 10 (databaseBudgetMs - attempt.elapsedMs)
+        request "retry private database snapshot" [path, toString waitMs]
+        let next := attempt.elapsedMs + waitMs
+        if next ≥ databaseBudgetMs then return .error databaseTimeout
+        copyDatabaseSchema path version sourceMoved next rest
+
+private def configureDatabase (path : String) (mode : DatabaseOpenMode)
+    (outcome : Except String Unit) : Execution (Except String Unit) := do
+  request "configure database connection" [path, mode.label, "foreign_keys=ON",
+    s!"busy_timeout={databaseBudgetMs}"]
+  return outcome.mapError fun cause => s!"failed to apply connection PRAGMAs: {cause}"
+
+@[spec_entry] def preflightDatabase (path version : String) (observed : DatabaseEvidence) :
+    Execution (Except String Storage.Classification) := do
+  if let .error cause := observed.preflightInspect then
+    return .error s!"cannot inspect database at '{path}': {cause}"
+  if let .absent := observed.preflight then return .ok .absent
+  request "open database for read-only preflight" [Storage.plainFilename path]
+  if let .error cause := observed.preflightOpen then
+    return .error s!"failed to open database at '{path}': {cause}"
+  if let .error cause ← configureDatabase path .readOnly observed.preflightPragmas then
+    return .error cause
+  let some snapshot := observed.snapshot |
+    classifyWithin path version observed.preflightElapsedMs observed.preflight
+  if snapshot.lockElapsedMs ≥ databaseBudgetMs then return .error databaseTimeout
+  request "lock database main file shared" [path, toString (databaseBudgetMs - snapshot.lockElapsedMs)]
+  if let .error cause := snapshot.lockShared then return .error cause
+  if snapshot.walBefore.isNone then
+    request "read immutable database main file" [path, "immutable=1", "no checkpoint on close"]
+    if snapshot.walAfterImmutable.isNone && !snapshot.sourceMoved then
+      return ← classifyWithin path version snapshot.lockElapsedMs observed.preflight
+  if snapshot.walAfterImmutable.isSome && snapshot.sharedIndex then
+    request "read database through read-only WAL index" [path, "readonly_shm=1", "no checkpoint on close"]
+    match snapshot.sharedRead with
+    | .error cause => return .error cause
+    | .ok (some schema) =>
+      if !snapshot.sourceMoved then return ← classifyWithin path version snapshot.lockElapsedMs schema
+    | .ok none => pure ()
+  request "create private database snapshot directory" ["0700"]
+  if let .error cause := snapshot.privateDirectory then
+    return .error s!"cannot inspect database at '{path}': {cause}"
+  try
+    copyDatabaseSchema path version snapshot.sourceMoved snapshot.lockElapsedMs snapshot.copies
+  finally
+    request "remove private database snapshot directory" []
+
+@[spec_entry] def classifyLiveDatabase (path version : String) (mode : DatabaseOpenMode)
+    (bounded : Bool) (observed : DatabaseEvidence) :
+    Execution (Except String Storage.Classification) := do
+  match mode with
+  | .create => pure ()
+  | .readOnly | .readWrite =>
+    if let .error cause := observed.liveInspect then
+      return .error s!"cannot inspect database at '{path}': {cause}"
+  match observed.opened with
+  | .absent => return .ok .absent
+  | .failure (.sqlite cause) => return .error s!"failed to open database at '{path}': {cause}"
+  | _ => pure ()
+  if let .error cause ← configureDatabase path mode observed.livePragmas then
+    return .error cause
+  if bounded then
+    classifyWithin path version observed.liveElapsedMs observed.opened
+  else
+    return classifyDatabase version observed.opened
 
 def brokerFailure (error : Broker.Error) : Failure :=
   match error with

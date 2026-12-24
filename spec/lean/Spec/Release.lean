@@ -1,4 +1,6 @@
+import Spec.Backend
 import Spec.Config
+import Spec.Formatting
 
 namespace Release
 
@@ -127,15 +129,33 @@ structure SetupFault where
   effect : SetupEffect
   cause : String
 
+inductive SetupTargetKind where
+  | directory
+  | file (bytes : ByteArray)
+  | symlink (target : String)
+  deriving BEq
+
+instance : Repr SetupTargetKind where
+  reprPrec kind _ := match kind with
+    | .directory => "directory"
+    | .file bytes => "file " ++ repr bytes.data
+    | .symlink target => "symlink " ++ repr target
+
+structure SetupTarget where
+  path : String
+  kind : SetupTargetKind
+  deriving BEq, Repr
+
 structure SetupResult where
   effects : List SetupEffect
   error : Option String
+  targets : List SetupTarget
 
 structure SetupInvocation where
   environment : Config.Environment
   explicitDatabase : Option String
   selected : List Config.Backend
-  canonicalExecutable : String
+  canonicalExecutable : Except String String
 
 private def skillsRoots (assets : List File) : List String :=
   assets.filterMap fun file =>
@@ -151,7 +171,103 @@ private def preset (embedded : Embedded) (source target : String) : Except Strin
 private def agentTag (agent : Config.Backend) (version kind target : String) : SetupEffect :=
   .stdout s!"{agent.name}: installed {kind} (v{version}) -> {target}\n"
 
-private abbrev Install := ExceptT String (StateM (Array SetupEffect))
+private def orderedTargets (targets : List SetupTarget) : List SetupTarget :=
+  targets.mergeSort (fun a b => a.path ≤ b.path)
+
+private structure DirectoryPath where
+  absolute : Bool
+  componentsRev : List String := []
+
+private def DirectoryPath.text (path : DirectoryPath) : String :=
+  (if path.absolute then "/" else "") ++ String.intercalate "/" path.componentsRev.reverse
+
+private def DirectoryPath.parent (path : DirectoryPath) : DirectoryPath :=
+  match path.componentsRev with
+  | [] | ".." :: _ => if path.absolute then path
+      else { path with componentsRev := ".." :: path.componentsRev }
+  | _ :: rest => { path with componentsRev := rest }
+
+private def pathComponents (path : String) : List String :=
+  (path.splitOn "/").filter (· != "")
+
+private def findTarget (targets : List SetupTarget) (path : String) : Option SetupTargetKind :=
+  (targets.find? (·.path == path)).map (·.kind)
+
+private def hasChildren (targets : List SetupTarget) (path : String) : Bool :=
+  targets.any (·.path.startsWith (path ++ "/"))
+
+private def resolveDirectories (links : Nat) (targets : List SetupTarget) (parent : DirectoryPath)
+    (components : List (String × Bool)) : Except String (Option (List SetupTarget × DirectoryPath)) :=
+  match components with
+  | [] => .ok (some (targets, parent))
+  | (name, create) :: rest =>
+    if name == "." then resolveDirectories links targets parent rest
+    else if name == ".." then resolveDirectories links targets parent.parent rest
+    else
+      let child := { parent with componentsRev := name :: parent.componentsRev }
+      let path := child.text
+      match findTarget targets path with
+      | some .directory => resolveDirectories links targets child rest
+      | some (.file _) => .error s!"{path} is not a directory"
+      | some (.symlink target) =>
+        match links with
+        | 0 => .error s!"too many symbolic links at {path}"
+        | links + 1 =>
+          if target.isEmpty then .error s!"symbolic link at {path} has an empty target"
+          else
+            let base := if target.startsWith "/" then ⟨true, []⟩ else parent
+            resolveDirectories links targets base ((pathComponents target).map (·, false) ++ rest)
+      | none =>
+        if create || hasChildren targets path then
+          resolveDirectories links (⟨path, .directory⟩ :: targets) child rest
+        else .ok none
+termination_by (links, components.length)
+
+private def resolveTarget (targets : List SetupTarget) (path : String) (create : Bool) :
+    Except String (Option (List SetupTarget × String)) := do
+  let name :: parent := (pathComponents path).reverse | throw "setup target has no final entry"
+  if name == "." || name == ".." then throw "invalid final setup target"
+  let directories ← resolveDirectories 40 targets ⟨path.startsWith "/", []⟩
+    (parent.reverse.map (·, create))
+  return directories.map fun (entries, directory) => (entries, Config.joinPath directory.text name)
+
+private def applySetupEffect (targets : List SetupTarget) (effect : SetupEffect) :
+    Except String (List SetupTarget) := do
+  match effect with
+  | .stdout _ => pure targets
+  | .createParents path =>
+    let some (entries, _) ← resolveTarget targets path true
+      | throw s!"parent directory for {path} is missing"
+    pure entries
+  | .removeSkill path | .removeTarget path =>
+    match ← resolveTarget targets path false with
+    | none => pure targets
+    | some (entries, resolved) =>
+      let recursive := match findTarget entries resolved with
+        | some .directory => true
+        | none => hasChildren entries resolved
+        | _ => false
+      pure (entries.filter fun entry => entry.path != resolved &&
+        !(recursive && entry.path.startsWith (resolved ++ "/")))
+  | .copySkill file | .replace file =>
+    let some (entries, resolved) ← resolveTarget targets file.path false
+      | throw s!"parent directory for {file.path} is missing"
+    match findTarget entries resolved with
+    | some .directory | some (.symlink _) => throw s!"setup target {file.path} was not removed"
+    | none =>
+      if hasChildren entries resolved then throw s!"setup target {file.path} was not removed"
+      pure (⟨resolved, .file file.bytes⟩ :: entries)
+    | some (.file _) => pure (⟨resolved, .file file.bytes⟩ :: entries.filter (·.path != resolved))
+
+def applySetupEffects (initialTargets : List SetupTarget) (effects : List SetupEffect) :
+    Except String (List SetupTarget) :=
+  (effects.foldlM applySetupEffect initialTargets).map orderedTargets
+
+private structure InstallState where
+  effects : Array SetupEffect := #[]
+  targets : List SetupTarget := []
+
+private abbrev Install := ExceptT String (StateM InstallState)
 
 private def liftResult : Except String α → Install α
   | .ok value => pure value
@@ -159,12 +275,13 @@ private def liftResult : Except String α → Install α
 
 private def perform (fault : Option SetupFault) (effect : SetupEffect) (errorPrefix : String) :
     Install Unit := do
-  let completed ← get
+  let completed ← (get : Install InstallState)
   if let some failure := fault then
-    if failure.index == (completed : Array SetupEffect).size then
+    if failure.index == completed.effects.size then
       if failure.effect == effect then throw (errorPrefix ++ failure.cause)
       else throw "setup failure does not match the requested effect"
-  modify (·.push effect)
+  let targets ← liftResult ((applySetupEffect completed.targets effect).mapError (errorPrefix ++ ·))
+  set ({ effects := completed.effects.push effect, targets } : InstallState)
 
 private def output (fault : Option SetupFault) (effect : SetupEffect) : Install Unit :=
   perform fault effect "failed to write output: "
@@ -176,8 +293,10 @@ private def replaceTarget (fault : Option SetupFault) (category : String) (file 
   perform fault (.removeTarget file.path) errorPrefix
   perform fault (.replace file) errorPrefix
 
+private def opencodeModes : List String := (Backend.choices .opencode).map Prod.fst
+
 private def installAgent (inputs : Inputs) (embedded : Embedded) (agent : Config.Backend)
-    (paths : Config.BackendPaths) (executable : String) (fault : Option SetupFault) :
+    (paths : Config.BackendPaths) (executable : Except String String) (fault : Option SetupFault) :
     Install Unit := do
   let roots := skillsRoots embedded.skills
   if roots.isEmpty then throw "embedded skills have no top-level manifests"
@@ -198,7 +317,7 @@ private def installAgent (inputs : Inputs) (embedded : Embedded) (agent : Config
     replaceTarget fault "preset" file
     output fault (agentTag agent inputs.version "preset" target)
   | .opencode =>
-    for mode in inputs.opencodeModes do
+    for mode in opencodeModes do
       let target := Config.joinPath paths.base s!"agents/{mode}.md"
       let file ← liftResult (preset embedded s!"opencode/{mode}.md" target)
       replaceTarget fault "preset" file
@@ -211,9 +330,11 @@ private def installAgent (inputs : Inputs) (embedded : Embedded) (agent : Config
     for file in extensions do
       replaceTarget fault "extension" file
     let record := Config.joinPath plugins "cafleet.executable"
-    if !executable.startsWith "/" then
-      throw s!"failed to install extension into {record}: cannot resolve the running cafleet"
     let failure := s!"failed to install extension into {record}: "
+    let executable ← liftResult (executable.mapError fun cause =>
+      failure ++ "cannot resolve the running cafleet: " ++ cause)
+    if !executable.startsWith "/" then
+      throw (failure ++ "cannot resolve the running cafleet: expected an absolute path")
     perform fault (.removeTarget record) failure
     perform fault (.replace ⟨record, (executable ++ "\n").toUTF8⟩) failure
     for file in extensions do
@@ -221,6 +342,9 @@ private def installAgent (inputs : Inputs) (embedded : Embedded) (agent : Config
 
 private def install (inputs : Inputs) (embedded : Embedded) (invocation : SetupInvocation)
     (initialized : Bool) (fault : Option SetupFault) : Install Unit := do
+  if (invocation.selected.isEmpty || invocation.selected.contains .opencode) &&
+      inputs.opencodeModes != opencodeModes then
+    throw "OpenCode preset modes differ from the launch policy registry"
   let settings ← liftResult (Config.selectDatabase invocation.environment inputs.version
     invocation.explicitDatabase)
   let database ← liftResult (Config.databasePath settings.databaseURL)
@@ -235,11 +359,12 @@ private def install (inputs : Inputs) (embedded : Embedded) (invocation : SetupI
   if fault.isSome then throw "setup failure has no matching requested effect"
 
 def setupPlan (inputs : Inputs) (embedded : Embedded) (invocation : SetupInvocation)
-    (initialized : Bool) (fault : Option SetupFault := none) : SetupResult :=
-  let (result, effects) := ((install inputs embedded invocation initialized fault).run).run #[]
-  ⟨effects.toList, match result with
-    | .ok _ => none
-    | .error cause => some cause⟩
+    (initialized : Bool) (fault : Option SetupFault := none)
+    (initialTargets : List SetupTarget := []) : SetupResult :=
+  let (result, state) := ((install inputs embedded invocation initialized fault).run).run
+    { targets := initialTargets }
+  ⟨state.effects.toList, (match result with | .ok _ => none | .error cause => some cause),
+    orderedTargets state.targets⟩
 
 private def replaceInTree (files : List File) (replacement : File) : List File :=
   replacement :: files.filter (fun file =>
@@ -269,20 +394,27 @@ structure SetupObservation where
   database : DatabaseSchema
   childCommands : List (List String)
   networkRequests : List String
+  initialized : Bool := true
+  fault : Option SetupFault := none
+  initialTargets : List SetupTarget := []
+  finalTargets : List SetupTarget := []
 
 def setupMatches (inputs : Inputs) (embedded : Embedded) (reference : DatabaseSchema)
     (observation : SetupObservation) : Bool :=
-  match setupPlan inputs embedded observation.invocation true with
-  | ⟨someEffects, none⟩ =>
-    let output := String.join (someEffects.filterMap fun
-      | .stdout text => some text
-      | _ => none)
-    observation.exitCode == 0 && observation.stderr.isEmpty &&
-      observation.childCommands.isEmpty && observation.networkRequests.isEmpty &&
-      observation.stdout == output.toUTF8 &&
-      observation.installedFiles == installedFiles someEffects &&
-      observation.database == reference
-  | ⟨_, some _⟩ => false
+  let plan := setupPlan inputs embedded observation.invocation observation.initialized
+    observation.fault observation.initialTargets
+  let output := String.join (plan.effects.filterMap fun
+    | .stdout text => some text
+    | _ => none)
+  let (exitCode, stderr) := match plan.error with
+    | none => (0, "")
+    | some cause => (1, Formatting.applicationError cause)
+  observation.exitCode == exitCode && observation.stderr == stderr.toUTF8 &&
+    observation.childCommands.isEmpty && observation.networkRequests.isEmpty &&
+    observation.stdout == output.toUTF8 &&
+    observation.installedFiles == installedFiles plan.effects &&
+    orderedTargets observation.finalTargets == plan.targets &&
+    observation.database == reference
 
 structure Publication where
   target : String
@@ -308,6 +440,8 @@ def check (inputs : Inputs) (targets : List String) (evidence : Evidence) : Exce
     throw "reference database differs from the release identity or version"
   unless evidence.fullSetup.invocation.selected.isEmpty &&
       evidence.strippedSetup.invocation.selected.isEmpty &&
+      evidence.fullSetup.initialized && evidence.strippedSetup.initialized &&
+      evidence.fullSetup.exitCode == 0 && evidence.strippedSetup.exitCode == 0 &&
       setupMatches inputs embedded evidence.referenceDatabase evidence.fullSetup &&
       setupMatches inputs embedded evidence.referenceDatabase evidence.strippedSetup do
     throw "setup output, installed assets, or schema differ from release inputs"
@@ -409,7 +543,7 @@ def observationMatches (identities : List (String × ByteArray)) (expected : Lis
     (expected.zip actual).all (fun (wanted, received) => fieldMatches identities wanted received)
 
 attribute [spec_entry] collectAssets embed versionLine archiveName packageMatches buildMatches
-  setupPlan installedFiles setupMatches Accepts hostSupports responsibilityOwner
+  setupPlan applySetupEffects installedFiles setupMatches Accepts hostSupports responsibilityOwner
   observationMatches
 
 end Release

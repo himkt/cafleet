@@ -281,6 +281,12 @@ def MessageRow.publicValues (row : MessageRow) : List Value :=
   [.integer row.id, .integer row.sender, .integer row.recipient, .text row.createdAt,
     .text row.status, .text row.statusTimestamp, .text row.text]
 
+@[spec_entry] def decodeMessageRead (requestedId : Int) (columns : List Value) : Except Error Message := do
+  let message ← decode .message columns
+  unless message.id == requestedId do
+    throw (.invalidValue "messages.message_id" s!"expected {requestedId}, received {message.id}")
+  return message
+
 def previewConstraint (row : MessageRow) : Bool :=
   decide (0 ≤ row.previewWritten ∧ row.previewWritten ≤ row.previewTotal) &&
     (decide (0 < row.previewTotal) == row.previewReservedAt.isSome) &&

@@ -1,6 +1,7 @@
 import Spec.Events
 import Spec.ControlFrame
 import Spec.Detector
+import Spec.Runtime.ControlSocket
 
 namespace Runtime
 

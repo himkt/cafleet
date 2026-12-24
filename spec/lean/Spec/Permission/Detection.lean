@@ -25,7 +25,17 @@ structure Track where
   private current : Screen := .absent
   private region : Option Region := none
   private fenced : Bool := false
+  private time : Option Nat := none
+  private visible : String := "unknown"
+  private classification : Option String := none
   choices : List (String × String × Bool) := []
+
+def Track.observation (track : Track) : Option Observation := track.previous
+
+def Track.lastActionAt (track : Track) : Option Nat := track.time
+
+def Track.inspectionDisplay (track : Track) : String × Option String :=
+  (track.visible, track.classification)
 
 private def stageOf (stage : Detector.Stage) : Stage :=
   ⟨stage.bytes, stage.gate.map fun
@@ -194,7 +204,18 @@ def derive (expected : Association) (track : Track) (frame : Frame) :
     ⟨association, screen, frame.blocker, generation, frame.human, frame.pointer, frame.gap,
       frame.instanceId, frame.turn, frame.screen.frame.screenSeq⟩
   let region := if current == track.current then track.region else region
-  return (⟨some observed, current, region, fenced, choices⟩, observed)
+  let raw := Detector.selectRaw frame.screen (Detector.interactionMatches backend frame.screen)
+  let classification := if bound then
+    match raw.kind with
+    | .permission => some "permission_request"
+    | .question => some "question"
+    | .unknownInteraction => some "unknown_interaction"
+    | _ => none
+    else none
+  let visible := if !bound then "unknown"
+    else if classification.isSome || (match screen with | .continuation _ => true | _ => false) then "visible"
+    else if frame.episode.active.isSome then "obscured" else "not_visible"
+  return ({ track with previous := some observed, current, region, fenced, choices, visible, classification }, observed)
 
 def validateObservation (expected : Association) (track : Track) (frame : Frame)
     (claimed : Observation) : Except String Track := do
@@ -240,6 +261,11 @@ private def validateCached (state : State) : Except String Unit := do
 def step (state : State) (track : Track) (action : Action) :
     Except String (State × Track × List Effect) := do
   validateCached state
+  let time := match action with
+    | .inspect _ _ now _ _ | .respond _ _ now _ | .service _ _ now => some now
+    | .observe _ | .complete _ _ => none
+  if time.any (fun now => track.time.any (· > now)) then
+    throw "permission action time regressed"
   let (track, action) ← match action with
     | .observe frame => do
       let (track, live) ← derive state.association track frame
@@ -255,7 +281,7 @@ def step (state : State) (track : Track) (action : Action) :
       pure (track, .service live drain now)
     | .complete request outcome => pure (track, .complete request outcome)
   let (state, effects) := Permission.step state action
-  return (state, track, effects)
+  return (state, { track with time := time.or track.time }, effects)
 
 def replay (expected : Association) (actions : List Action) :
     Except String (State × Track × List (List Effect)) := do

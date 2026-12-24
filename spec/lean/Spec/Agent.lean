@@ -126,6 +126,7 @@ structure Proposal where
   director : Director
   event : Nat
   canonical : String
+  deriving BEq
 
 structure VerifiedEvent where
   proposal : Proposal
@@ -135,6 +136,7 @@ structure VerifiedEvent where
   interaction : Option Nat
   stage : Option ActionKind
   inspectArgv : List String
+  deriving BEq
 
 structure RequestBinding where
   database : String
@@ -183,19 +185,6 @@ inductive Stage where
   | continuationVerified
   deriving BEq, Repr
 
-structure Pending where
-  proposal : Proposal
-  verified : Option VerifiedEvent := none
-  stage : Stage := .receipt
-  decision : Option (RequestBinding × String × Attribution × OperationEvidence) := none
-  assessedOperation : Option OperationObservation := none
-
-structure State where
-  assemblies : List Assembly := []
-  processed : List (String × Nat) := []
-  pending : List Pending := []
-  routes : List Route := []
-
 inductive Request where
   | messageShow (key : MessageKey) (argv : List String)
   | eventShow (key : MessageKey) (event : Nat) (argv : List String)
@@ -205,6 +194,24 @@ inductive Reply where
   | process (status : Int) (stdout stderr : String)
   | unavailable (cause : String)
   deriving BEq, Repr
+
+structure VerificationEvidence where
+  request : Request
+  reply : Reply
+
+structure Pending where
+  proposal : Proposal
+  verified : Option VerifiedEvent := none
+  stage : Stage := .receipt
+  decision : Option (RequestBinding × String × Attribution × OperationEvidence) := none
+  assessedOperation : Option OperationObservation := none
+  verification : Option VerificationEvidence := none
+
+structure State where
+  assemblies : List Assembly := []
+  processed : List (String × Nat) := []
+  pending : List Pending := []
+  routes : List Route := []
 
 inductive Progress where
   | decide (binding : RequestBinding) (choice : String) (attribution : Attribution)
@@ -278,14 +285,13 @@ private def databaseArgs (database : Database) : List String :=
   | some url => ["--database-url", url]
   | none => []
 
-private def stdout (host : HostEvidence) (request : Request) : Except String String :=
-  match host.reply request with
+private def replyStdout : Reply → Except String String
   | .process 0 output _ => pure output
   | .process status _ stderr => throw s!"broker exit {status}: {stderr}"
   | .unavailable cause => throw cause
 
 private def jsonReply (host : HostEvidence) (request : Request) : Except String Lean.Json :=
-  (stdout host request).bind Wire.parse
+  (replyStdout (host.reply request)).bind Wire.parse
 
 private def field (json : Lean.Json) (key : String) : Except String Lean.Json := json.getObjVal? key
 private def nat (json : Lean.Json) (key : String) : Except String Nat := (field json key).bind Lean.Json.getNat?
@@ -408,33 +414,60 @@ private def storePending (state : State) (pending : Pending) : State :=
   let others := state.pending.filter (fun entry => !sameAssembly entry.proposal.key pending.proposal.key)
   {state with pending := pending :: others}
 
+private def eventShowRequest (proposed : Proposal) : Request :=
+  .eventShow proposed.key proposed.event
+    (["cafleet", "event", "show", toString proposed.event, "--json"] ++ databaseArgs proposed.key.database)
+
+private def receivedProposal (state : State) (proposed : Proposal) : Bool :=
+  state.processed.contains (identity proposed.key) && proposed.key.id > 0 && proposed.key.sender > 0 &&
+    (proposal proposed.director proposed.key proposed.canonical == some proposed)
+
+private def Pending.validVerification (pending : Pending) : Bool :=
+  match pending.verified, pending.verification with
+  | some verified, some evidence =>
+    evidence.request == eventShowRequest pending.proposal &&
+      ((replyStdout evidence.reply).bind (reconcileEvent pending.proposal)).toOption == some (some verified)
+  | _, _ => false
+
+@[spec_entry] def State.inheritedAuthority (state : State) : Bool :=
+  state.pending.all fun pending => receivedProposal state pending.proposal &&
+    match pending.stage, pending.verified with
+    | .receipt, none | .episodeDisappeared, none =>
+      pending.verification.isNone && pending.decision.isNone && pending.assessedOperation.isNone
+    | .receipt, some _ => false
+    | _, _ => pending.validVerification
+
 private def verify (state : State) (key : MessageKey) (host : HostEvidence) : Transition :=
   match findPending state key with
   | none => unchanged state (.error "no pending Director action")
-  | some pending =>
+  | some pending => Id.run do
+    unless receivedProposal state pending.proposal do
+      return unchanged state (.error "no durable Director receipt for verification")
     let key := pending.proposal.key
-    let request := Request.eventShow key pending.proposal.event
-      (["cafleet", "event", "show", toString pending.proposal.event, "--json"] ++ databaseArgs key.database)
-    match (stdout host request).bind (reconcileEvent pending.proposal) with
-    | .error cause => ⟨state, [.request request], .error cause⟩
+    let request := eventShowRequest pending.proposal
+    let reply := host.reply request
+    match (replyStdout reply).bind (reconcileEvent pending.proposal) with
+    | .error cause => return ⟨state, [.request request], .error cause⟩
     | .ok none =>
       let next := {pending with
         verified := none
+        verification := none
         stage := .episodeDisappeared
         decision := none
         assessedOperation := none}
-      ⟨storePending state next, [.request request, .persisted key .episodeDisappeared], .historical⟩
+      return ⟨storePending state next, [.request request, .persisted key .episodeDisappeared], .historical⟩
     | .ok (some verified) =>
       let next := if [Stage.receipt, .verified, .decision].contains pending.stage then
         {pending with
           verified := some verified
+          verification := some ⟨request, reply⟩
           stage := .verified
           decision := none
           assessedOperation := none}
       else pending
       let effects := [.request request, .persisted key .verified] ++
         if next.stage == .verified && verified.stage.isSome then [.inspect key verified.inspectArgv] else []
-      ⟨storePending state next, if next.stage == .verified then effects else [.request request], .inspected⟩
+      return ⟨storePending state next, if next.stage == .verified then effects else [.request request], .inspected⟩
 
 private def tokenValid (token : String) : Bool :=
   token.length == 64 && token.toList.all (fun c => c.isDigit || ('a' <= c && c <= 'f'))
@@ -585,7 +618,10 @@ def receive (state : State) (input : Input) (host : HostEvidence) : Transition :
   | .verify key => verify state key host
   | .advance key progress =>
     let next := match findPending state key with
-      | some pending => progressPending pending progress host
+      | some pending =>
+        if receivedProposal state pending.proposal && pending.validVerification then
+          progressPending pending progress host
+        else .error "verify the durable event before acting"
       | none => .error "no pending Director action"
     match next with
     | .error cause => unchanged state (.error cause)

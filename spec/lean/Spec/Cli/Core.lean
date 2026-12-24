@@ -30,9 +30,11 @@ def openInvocation (host : CommonHost) (inv : Invocation) (selected : Config.Set
     let path ← appResult (Storage.databasePath selected.databaseURL)
     request "inspect database" [host.resolvePath path]
     let observed ← databaseEvidence host path
-    storageResult (Storage.requireCurrent path host.release.version observed.preflight)
+    let preflight ← appResult (← preflightDatabase path host.release.version observed)
+    appResult (requireCurrentDatabase path preflight)
     request "open database" [host.resolvePath (Storage.plainFilename path)]
-    storageResult (Storage.requireCurrent path host.release.version observed.opened)
+    let live ← appResult (← classifyLiveDatabase path host.release.version .readWrite true observed)
+    appResult (requireCurrentDatabase path live)
   catch failure =>
     throw { failure with diagnostics := failure.diagnostics ++ databaseContext inv }
 
@@ -94,6 +96,18 @@ structure MessageEvidence where
 private def messageRow (row : Storage.Message) : Formatting.Message :=
   ⟨row.id, row.sender, row.recipient, row.createdAt, row.status.asText, row.statusTimestamp, row.text⟩
 
+@[spec_entry] def readPublicMessage (host : CommonHost) (inv : Invocation)
+    (rows : Storage.Rows) (id : Int) : Execution Storage.Message := do
+  let selected ← appResult (Config.selectDatabase host.environment host.release.version inv.databaseUrl)
+  let path ← appResult (Storage.databasePath selected.databaseURL)
+  let database ← databaseEvidence host path
+  match database.messageReads.filter (fun entry => entry.1 == id) with
+  | [] => brokerResult (Broker.showMessage rows id)
+  | [(_, result)] =>
+    let some columns ← storageResult result | throw (Failure.app s!"Message {id} not found")
+    storageResult (Storage.decodeMessageRead id columns)
+  | _ => throw (Failure.missingEvidence s!"ambiguous database read for message {id}")
+
 def messageCommand (host : CommonHost) (evidence : MessageEvidence) (inv : Invocation) :
     Execution Nat := do
   let db := (← get).storage
@@ -102,7 +116,7 @@ def messageCommand (host : CommonHost) (evidence : MessageEvidence) (inv : Invoc
   | .messageShow =>
     let id ← inv.requiredInteger "<MESSAGE_ID>"
     request "read message" [toString id]
-    let row ← brokerResult (Broker.showMessage db id)
+    let row ← readPublicMessage host inv db id
     emit host (Formatting.message (messageRow row) json)
     return 0
   | .messageSend =>
@@ -138,6 +152,7 @@ def messageCommand (host : CommonHost) (evidence : MessageEvidence) (inv : Invoc
 
 structure SetupEvidence where
   fault : Option Release.SetupFault := none
+  initialTargets : List Release.SetupTarget := []
 
 private def setupBackend (value : String) : Execution Config.Backend :=
   match Backend.resolve value with
@@ -146,10 +161,43 @@ private def setupBackend (value : String) : Execution Config.Backend :=
   | some .opencode => pure .opencode
   | none => throw (Failure.missingEvidence "validated setup backend")
 
-private def checkSetupPreflight (path version : String) (file : Storage.FileObservation) :
-    Execution Unit := do
-  if (← storageResult (Storage.classify version file)) == .incompatible then
-    throw (storageFailure (.incompatible path))
+@[spec_entry] def initializeSetup (absolute path version : String) (observed : DatabaseEvidence) :
+    Execution Bool := do
+  let init := observed.initialization.getD
+    { locked := observed.opened, applySchema := observed.applySchema }
+  let phase := fun outcome => appResult (outcome.mapError fun cause : String =>
+    s!"database initialization failed: {cause}")
+  request "begin setup transaction" [absolute, "IMMEDIATE"]
+  match init.beginImmediate with
+  | .error (.incompatible _) => throw (storageFailure (.incompatible path))
+  | .error (.sqlite cause) => phase (.error cause)
+  | .error cause => throw (storageFailure cause)
+  | .ok () => pure ()
+  let applied ← try
+    request "classify locked setup database" [absolute]
+    match ← storageResult (Storage.classify version init.locked) with
+    | .current => pure false
+    | .absent => throw (storageFailure .missingDatabase)
+    | .incompatible => throw (storageFailure (.incompatible path))
+    | .empty => do
+      request "initialize database schema" [absolute]
+      phase init.applySchema
+      request "insert database version" [absolute, "1", version]
+      phase init.insertVersion
+      storageResult (Storage.requireCurrent path version observed.initialized)
+      request "commit setup transaction" [absolute]
+      phase init.commit
+      pure true
+    catch failure =>
+      request "roll back setup transaction" [absolute]
+      throw failure
+  if applied then
+    record (.commit "setup schema")
+    modify fun state => { state with initializedDatabase := some (absolute, observed.initialized) }
+  else
+    request "roll back setup transaction" [absolute]
+  request "revalidate database schema" [absolute]
+  return applied
 
 private def setupParent (path : String) : Option String := do
   let reversed := (path.splitOn "/").reverse.dropWhile (fun part => part.isEmpty || part == ".")
@@ -172,26 +220,24 @@ def setupCommand (host : CommonHost) (evidence : SetupEvidence) (inv : Invocatio
     request "create database directories" [host.resolvePath parent]
     appResult (observed.createParent.mapError fun cause => s!"cannot create {parent}: {cause}")
   request "inspect database" [absolute]
-  checkSetupPreflight path version observed.preflight
+  let preflight ← appResult (← preflightDatabase path version observed)
+  if preflight == .incompatible then throw (storageFailure (.incompatible path))
   request "open database for setup" [host.resolvePath (Storage.plainFilename path)]
-  let schemaStatus ← storageResult (Storage.classify version observed.opened)
+  let schemaStatus ← appResult (← classifyLiveDatabase path version .create false observed)
   let initialized ← match schemaStatus with
     | .current => pure false
-    | .empty => do
-      request "initialize database schema" [absolute]
-      appResult (observed.applySchema.mapError fun cause => "database initialization failed: " ++ cause)
-      record (.commit "setup schema")
-      request "revalidate database schema" [absolute]
-      storageResult (Storage.requireCurrent path version observed.initialized)
-      pure true
+    | .empty => initializeSetup absolute path version observed
     | .absent => throw (storageFailure .missingDatabase)
     | .incompatible => throw (storageFailure (.incompatible path))
   let embedded ← appResult (Release.embed host.release)
   let selected ← (inv.texts "--coding-agent").mapM setupBackend
   if let some ⟨_, .stdout _, _⟩ := evidence.fault then
     throw (Failure.missingEvidence "setup stdout outcome in CommonHost.stdoutWrites")
+  let executable := match host.executableResolutionError with
+    | none => .ok host.canonicalExecutable
+    | some cause => .error cause
   let plan := Release.setupPlan host.release embedded
-    ⟨host.environment, inv.databaseUrl, selected, host.canonicalExecutable⟩ initialized evidence.fault
+    ⟨host.environment, inv.databaseUrl, selected, executable⟩ initialized evidence.fault evidence.initialTargets
   for effect in plan.effects do
     match effect with
     | .stdout text => emitBytes host text.toUTF8

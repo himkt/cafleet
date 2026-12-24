@@ -114,6 +114,22 @@ structure ReconciliationEvidence where
   retire : Except String (Nat × Nat)
   afterRetire : Except String ReconciliationSnapshot
 
+structure PermissionSnapshot where
+  atMs : Nat
+  event : EventRead
+  placement : Storage.Placement
+  descriptor : Nat
+  descriptorIdentity : Multiplexer.Lock.FileIdentity
+  namedIdentity : Multiplexer.Lock.FileIdentity
+
+structure PermissionLockEvidence where
+  paneLocks : List (Nat × Multiplexer.Lock.Attempt)
+  acquiredIdentity : Multiplexer.Lock.FileIdentity
+  afterLock : Except String PermissionSnapshot
+  ownerSync : Except String (Nat × Lifecycle.Ownership)
+  beforeExchange : Except String PermissionSnapshot
+  afterExchange : Except String PermissionSnapshot
+
 structure PermissionEvidence where
   interactionId : Nat
   event : EventRead
@@ -122,10 +138,9 @@ structure PermissionEvidence where
   drain : Permission.Drain
   now : Nat
   deadline : Nat
-  lock : Except String Unit
+  lock : PermissionLockEvidence
   randomToken : Option String
   stages : List Permission.Detection.Action
-  visibility : String
   metadata : Events.Evidence
 
 structure MemberRunEvidence where
@@ -214,6 +229,49 @@ private def deliveryLines (d : Events.Delivery) (input : Option Nat) : String :=
     s!"\nThe member's runner will retry it after the blocking work ends; run cafleet input show {id} --json for its result.") else ""
   lines ++ inputLine ++ follow
 
+private def uncertainStageMatches (stage : Events.Stage) (cause : Option Events.StopCause) : Bool :=
+  if stage == .unknown then true else
+    match cause with
+    | some .submitUnconfirmed => stage == .submitted
+    | some .literalMismatch | some .composerClipped | some .composerUnreadable => stage == .partialWrite
+    | _ => stage == .partialWrite || stage == .submitted
+
+private def submissionMatchesReceipt (reply : Submission) (receipt : Events.Receipt) : Bool :=
+  match reply.status with
+  | .accepted =>
+    reply.stage == .submitted && reply.reason.isNone &&
+      (receipt.state == .accepted || receipt.state == .settledSubmitted)
+  | .queued =>
+    reply.stage == .zeroBytes && receipt.state == .ready &&
+      receipt.deferred.any (fun (_, reason) => reply.reason == some reason)
+  | .uncertain =>
+    ((receipt.state == .uncertain && receipt.stopCause.isSome) || receipt.state == .inProgress) &&
+      reply.reason == receipt.stopCause.map Events.StopCause.text &&
+      uncertainStageMatches reply.stage receipt.stopCause
+  | .held | .rejected =>
+    reply.stage == .zeroBytes &&
+      ([.ready, .settledNotSubmitted, .settledAbandoned] : List Events.ReceiptState).contains receipt.state
+
+private def validateSubmissionReply (reply : Submission) (durable : Option InputRow) :
+    Except String Unit := do
+  unless (reply.status == .queued) == reply.delivery.any (·.status == .queued) do
+    throw "queued submission and queued delivery must agree"
+  match reply.inputId, durable with
+  | some inputId, some row =>
+    unless inputId == row.receipt.id do throw "submission reply input identity mismatch"
+    let delivery ← Events.projectDelivery row.receipt
+    unless submissionMatchesReceipt reply row.receipt && reply.delivery == some delivery do
+      throw "submission reply contradicts durable state"
+  | none, none =>
+    let rowless := match reply.status, reply.delivery with
+      | .rejected, none => reply.reason.any (fun reason => !reason.trimAscii.isEmpty)
+      | .held, some delivery =>
+        delivery.status == .held && delivery.method.isNone && delivery.reason == reply.reason
+      | _, _ => false
+    unless reply.stage == .zeroBytes && rowless do
+      throw "submission outcome requires a durable input identity"
+  | _, _ => throw "submission reply has no matching durable input"
+
 def dispatchMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) (exec : Bool) :
     Execution Nat := do
   let id ← inv.requiredInteger "<MEMBER_ID>"
@@ -241,15 +299,20 @@ def dispatchMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) 
     throw (Failure.missingEvidence "the exact wrapped input literal")
   if observed.deferredSignals.contains .kill then
     throw (Failure.missingEvidence "resumed wrapped input execution after SIGKILL")
+  let previous := run.inputs.find? (fun row => row.operationKey == key)
+  let durable := observed.committed.or previous
   let (reply, _) ← Cli.withTerminationSpan observed.signalMask observed.deferSignals observed.deferredSignals do
     request "runner submit input" [toString observed.runId, key, action, literal]
-    if let some committed := observed.committed then
+    if let some row := durable then
       let digest ← appResult (inputDigest observed.runId action literal)
-      if committed.receipt.runId != observed.runId || committed.receipt.id == 0 ||
-          committed.operationKey != key || committed.kind != action || committed.payloadDigest != digest then
-        throw (Failure.missingEvidence "committed receipt identity and digest")
-      if let some previous := run.inputs.find? (fun row => row.operationKey == key) then
-        if previous.receipt.id != committed.receipt.id || previous.payloadDigest != digest then
+      if row.receipt.runId != observed.runId || row.receipt.id == 0 ||
+          row.operationKey != key || row.kind != action || row.payloadDigest != digest then
+        throw (Failure.missingEvidence "durable receipt identity and digest")
+    if let some committed := observed.committed then
+      if run.inputs.any (fun row => row.receipt.id == committed.receipt.id && row.operationKey != key) then
+        throw (Failure.missingEvidence "unique durable receipt identity")
+      if let some previous := previous then
+        if previous.receipt.id != committed.receipt.id || previous.payloadDigest != committed.payloadDigest then
           throw (Failure.app "conflicting input operation key reuse")
         let settled := ([.settledSubmitted, .settledNotSubmitted, .settledAbandoned] :
           List Events.ReceiptState).contains previous.receipt.state
@@ -260,18 +323,14 @@ def dispatchMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) 
       record (.commit "runner input receipt")
     liftExcept (observed.response.mapError fun cause => Failure.app cause
       (contextLine (some observed.runId) observed.interactionId none (some key)))
+  liftExcept ((validateSubmissionReply reply durable).mapError fun cause => Failure.app cause
+    (contextLine (some observed.runId) observed.interactionId (durable.map (·.receipt.id)) (some key)))
   if reply.status != .accepted && reply.status != .queued then
     let detail ← appResult (deliveryRefusal label id reply)
     throw (Failure.app detail (contextLine (some observed.runId) observed.interactionId
       reply.inputId (some key)))
   let some delivery := reply.delivery | throw (Failure.missingEvidence "runner delivery projection")
   let submitted := reply.status == .accepted
-  if delivery.status != (if submitted then .submitted else .queued) || reply.inputId.isNone then
-    throw (Failure.app "runner control: submission reply has inconsistent delivery metadata")
-  let some committed := observed.committed
-    | throw (Failure.missingEvidence "receipt for an accepted or queued submission")
-  if some committed.receipt.id != reply.inputId || (← appResult (Events.projectDelivery committed.receipt)) != delivery then
-    throw (Failure.missingEvidence "matching submission reply and durable receipt")
   if inv.flag "--json" then
     let body := [("member_id", number id), ("pane_id", .str target.paneId)] ++
       (if exec then [("coding_agent", .str m.placement.agent), ("command", .str literal),
@@ -328,6 +387,13 @@ private def pressCommand (operation : String) (now : Nat)
   for diagnostic in trace.diagnostics do emitStderr (diagnostic ++ "\n").toUTF8
   return (result, trace.now)
 
+private def verifyFleetServer (db : Storage.Rows) (fleet : Storage.Fleet)
+    (server : Multiplexer.Server) : Execution Unit := do
+  let director ← brokerResult (Broker.directorPlacement db fleet)
+  let kind ← appResult (Multiplexer.recorded director.backend)
+  unless server == ⟨kind, director.server⟩ do
+    throw (Failure.missingEvidence "multiplexer for the registered Director server")
+
 def pressMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) : Execution Nat := do
   let id ← inv.requiredInteger "<MEMBER_ID>"
   let keys ← liftExcept ((Multiplexer.parseKeys (inv.texts "<KEY>")).mapError Failure.usage)
@@ -342,10 +408,7 @@ def pressMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) : E
     request "resolve fleet multiplexer" [toString m.member.fleet]
     let server ← appResult observed.mux
     let fleet ← brokerResult (Broker.requireLiveFleet db m.member.fleet)
-    let director ← brokerResult (Broker.directorPlacement db fleet)
-    let kind ← appResult (Multiplexer.recorded director.backend)
-    unless server == ⟨kind, director.server⟩ do
-      throw (Failure.missingEvidence "multiplexer for the registered Director server")
+    verifyFleetServer db fleet server
     if m.kind == .director then throw (Failure.app "cannot press keys in the Director's own pane")
     let target ← pane m "press"
     if observed.deferredSignals.contains .kill then
@@ -412,11 +475,14 @@ def pressMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) : E
 
 def captureMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) : Execution Nat := do
   let id ← inv.requiredInteger "<MEMBER_ID>"
-  let m ← member (← get).storage id
+  let db := (← get).storage
+  let m ← member db id
   let target ← pane m "capture"
   let observed ← lookup evidence.capture id "capture"
   request "resolve fleet multiplexer" [toString m.member.fleet]
   let server ← appResult observed.mux
+  let fleet ← brokerResult (Broker.requireFleet db m.member.fleet)
+  verifyFleetServer db fleet server
   let lines := (inv.integer "--lines").getD 20
   let argv ← appResult ((Multiplexer.captureArgs server target.paneId lines).mapError ("capture failed: " ++ ·))
   request "capture pane" argv
@@ -472,19 +538,19 @@ def inputPresentation (row : InputRow) (json : Bool) : Except String Formatting.
 private def noLiveReceiptRunner : Failure :=
   Failure.app "receipt reconciliation requires the member's live runner; the input stays uncertain"
 
-private def receiptTarget (db : Storage.Rows) (run : Events.Run) :
+private def liveControlTarget (db : Storage.Rows) (run : Events.Run) (unavailable : Failure) :
     Execution (Storage.Placement × Storage.Pane) := do
   let some fleet := db.fleets.find? (·.id == Int.ofNat run.fleetId) |
-    throw noLiveReceiptRunner
+    throw unavailable
   if fleet.deletedAt.isSome || run.owner.kind != .runner ||
       (run.status != .running && run.status != .degraded) then
-    throw noLiveReceiptRunner
+    throw unavailable
   let member ← brokerResult (Broker.getMember db run.memberId run.fleetId)
-  let some member := member | throw noLiveReceiptRunner
-  let some pane := member.placement.pane | throw noLiveReceiptRunner
+  let some member := member | throw unavailable
+  let some pane := member.placement.pane | throw unavailable
   if member.kind != .member || fleet.director != some (Int.ofNat run.directorId) ||
       run.backend != member.placement.agent then
-    throw noLiveReceiptRunner
+    throw unavailable
   return (member.placement, pane)
 
 private def sameReceiptIdentity (left right : InputRow) : Bool :=
@@ -492,7 +558,7 @@ private def sameReceiptIdentity (left right : InputRow) : Bool :=
     left.operationKey == right.operationKey && left.kind == right.kind &&
     left.payloadDigest == right.payloadDigest && left.createdAt == right.createdAt
 
-private def sameReceiptRun (left right : Events.Run) : Bool :=
+private def sameControlRun (left right : Events.Run) : Bool :=
   left.owner == right.owner && left.memberId == right.memberId && left.fleetId == right.fleetId &&
     left.directorId == right.directorId && left.backend == right.backend &&
     left.nativeVersion == right.nativeVersion
@@ -501,47 +567,49 @@ private def receiptTime (previous atMs deadline : Nat) : Execution Unit := do
   if atMs < previous then throw (Failure.missingEvidence "receipt reconciliation monotonic observations")
   if atMs ≥ deadline then throw (Failure.app "operation exceeded its deadline")
 
-private def closeReceiptLock (path : Multiplexer.Lock.Path) (descriptor : Nat) : Execution Unit :=
-  request "release receipt pane input lock" [path.filename, toString descriptor]
+private def closeControlLock (label : String) (path : Multiplexer.Lock.Path) (descriptor : Nat) : Execution Unit :=
+  request s!"release {label} pane input lock" [path.filename, toString descriptor]
 
-private def acquireReceiptLock (scope : Multiplexer.Lock.Scope) (path : Multiplexer.Lock.Path)
+private def acquireControlLock (label : String) (busy : Failure) (failure : String → Failure)
+    (checkTime : Nat → Nat → Nat → Execution Unit)
+    (scope : Multiplexer.Lock.Scope) (path : Multiplexer.Lock.Path)
     (now deadline : Nat) (attempts : List (Nat × Multiplexer.Lock.Attempt)) :
     Execution (Nat × Nat) := do
   let mut next := now
   for ((atMs, attempt), index) in attempts.zipIdx do
-    receiptTime next atMs deadline
-    request "acquire receipt pane input lock" [path.filename, "0600", "exclusive", "nonblocking",
+    checkTime next atMs deadline
+    request s!"acquire {label} pane input lock" [path.filename, "0600", "exclusive", "nonblocking",
       toString deadline]
-    if let some descriptor ← appResult (Multiplexer.Lock.checkAttempt scope path attempt) then
+    if let some descriptor ← liftExcept ((Multiplexer.Lock.checkAttempt scope path attempt).mapError failure) then
       unless index + 1 == attempts.length do
-        closeReceiptLock path descriptor
-        throw (Failure.missingEvidence "receipt pane lock observations after acquisition")
+        closeControlLock label path descriptor
+        throw (Failure.missingEvidence s!"{label} pane lock observations after acquisition")
       return (atMs, descriptor)
     match Multiplexer.Lock.onBusy .wrappedClient atMs deadline with
     | .retryAt retry =>
-      if retry ≥ deadline then throw (Failure.app "receipt pane input remained busy")
-      request "wait for receipt pane input lock" [toString retry]
+      if retry ≥ deadline then throw busy
+      request s!"wait for {label} pane input lock" [toString retry]
       next := retry
-    | _ => throw (Failure.app "receipt pane input remained busy")
-  throw (Failure.missingEvidence "receipt pane input lock attempt")
+    | _ => throw busy
+  throw (Failure.missingEvidence s!"{label} pane input lock attempt")
 
 private structure ReceiptTarget where
   run : Events.Run
   placement : Storage.Placement
   row : InputRow
 
-private structure HeldReceiptLock where
+private structure HeldControlLock where
   path : Multiplexer.Lock.Path
   descriptor : Nat
   identity : Multiplexer.Lock.FileIdentity
   deadline : Nat
 
-private def validateReceiptSnapshot (target : ReceiptTarget) (held : HeldReceiptLock)
+private def validateReceiptSnapshot (target : ReceiptTarget) (held : HeldControlLock)
     (previous : Nat) (snapshot : ReconciliationSnapshot) : Execution Unit := do
   receiptTime previous snapshot.atMs held.deadline
   if snapshot.database != target.run.owner.database then
     throw (Failure.app "receipt connection and configured database differ")
-  if !sameReceiptRun snapshot.run target.run || snapshot.ownerLock != target.run.owner.lock ||
+  if !sameControlRun snapshot.run target.run || snapshot.ownerLock != target.run.owner.lock ||
       (snapshot.run.status != .running && snapshot.run.status != .degraded) then
     throw (Failure.app "receipt run identity changed")
   if snapshot.placement != target.placement then
@@ -553,13 +621,13 @@ private def validateReceiptSnapshot (target : ReceiptTarget) (held : HeldReceipt
   if !sameReceiptIdentity snapshot.row target.row then
     throw (Failure.app "receipt immutable input identity changed")
 
-private def verifyReceiptState (target : ReceiptTarget) (held : HeldReceiptLock)
+private def verifyReceiptState (target : ReceiptTarget) (held : HeldControlLock)
     (previous : Nat) (snapshot : ReconciliationSnapshot) : Execution Unit := do
   validateReceiptSnapshot target held previous snapshot
   if snapshot.row.receipt.state != target.row.receipt.state then
     throw (Failure.app "settlement CAS failed")
 
-private def reconcileLocked (target : ReceiptTarget) (held : HeldReceiptLock)
+private def reconcileLocked (target : ReceiptTarget) (held : HeldControlLock)
     (observed : ReconciliationEvidence) (first : ReconciliationSnapshot) (acquiredAt : Nat)
     (selected : Input.Disposition) (disposition reference stamp : String) : Execution InputRow := do
   let row := target.row
@@ -625,7 +693,7 @@ def reconcileInput (rows : Evidence) (row : InputRow) (disposition reference sta
   let state ← get
   let some run := state.runtime.find? (fun candidate => candidate.run.owner.runId == r.runId) |
     throw noLiveReceiptRunner
-  let (placement, pane) ← receiptTarget state.storage run.run
+  let (placement, pane) ← liveControlTarget state.storage run.run noLiveReceiptRunner
   let some (_, observed) := rows.reconcile.find? (fun pair => pair.1 == id)
     | throw (Failure.missingEvidence s!"input {id} owner synchronization")
   if observed.deadline > observed.now + 5000 then
@@ -633,14 +701,15 @@ def reconcileInput (rows : Evidence) (row : InputRow) (disposition reference sta
   receiptTime observed.now observed.now observed.deadline
   let scope := Multiplexer.Lock.Scope.pane placement.backend placement.session pane.paneId
   let path ← appResult (Multiplexer.Lock.path scope (.ok run.run.owner.database.canonicalPath))
-  let (acquiredAt, descriptor) ← acquireReceiptLock scope path observed.now observed.deadline observed.paneLocks
+  let (acquiredAt, descriptor) ← acquireControlLock "receipt" (Failure.app "receipt pane input remained busy")
+    Failure.app receiptTime scope path observed.now observed.deadline observed.paneLocks
   let updated ← try
     let first ← appResult observed.afterLock
-    let held : HeldReceiptLock := ⟨path, descriptor, first.descriptorIdentity, observed.deadline⟩
+    let held : HeldControlLock := ⟨path, descriptor, first.descriptorIdentity, observed.deadline⟩
     reconcileLocked ⟨run.run, placement, row⟩ held observed first acquiredAt selected disposition reference stamp
   catch failure =>
     if Cli.terminated failure then throw failure
-    closeReceiptLock path descriptor
+    closeControlLock "receipt" path descriptor
     let committed := (← get).runtime.any fun current =>
       current.run.owner.runId == r.runId && current.inputs.any fun input =>
         sameReceiptIdentity input row && input.receipt.state == settledState selected
@@ -648,7 +717,7 @@ def reconcileInput (rows : Evidence) (row : InputRow) (disposition reference sta
       let context := contextLine (some r.runId) none (some id) (some row.operationKey)
       throw {failure with diagnostics := failure.diagnostics ++ context}
     throw failure
-  closeReceiptLock path descriptor
+  closeControlLock "receipt" path descriptor
   return updated
 
 private def runStatus : Lifecycle.RunStatus → String
@@ -733,20 +802,32 @@ def permissionResponsePresentation (a : Permission.Association) (key : Permissio
     reason.elim "" (fun text => "\nReason: " ++ text))
 
 def permissionInspectionPresentation (observed : PermissionEvidence) (a : Permission.Association)
-    (live : Permission.Observation) (metadata : List (String × String × Bool))
+    (live : Permission.Observation) (track : Permission.Detection.Track)
     (inspection : Permission.Inspection) (json : Bool) : Except String Formatting.Result := do
+  let (visibility, classification) := track.inspectionDisplay
   let decisions := inspection.keys.filterMap (fun key => (permissionKey key).1)
   let ids := inspection.keys.filterMap (fun key => (permissionKey key).2)
   let choices ← ids.mapM fun id => do
-    let some (_, label, persistent) := metadata.find? (fun item => item.1 == id)
+    let some (_, label, persistent) := track.choices.find? (fun item => item.1 == id)
       | throw "missing choice label and scope"
     pure (Value.obj [("choice_id", .str id), ("label", .str label),
       ("scope", .str (if persistent then "persistent" else "single_request"))])
-  let c := match live.screen with
-    | .request req => some (if req.kind == .question then "question" else "permission_request")
-    | _ => none
+  let tested := inspection.token.isSome
+  if tested then
+    let permission := classification == some "permission_request" && !decisions.isEmpty && choices.isEmpty
+    let question := classification == some "question" && decisions.isEmpty && !choices.isEmpty
+    unless visibility == "visible" && (permission || question) &&
+        inspection.token.all Permission.tokenValid && inspection.reason.isNone do
+      throw "invalid tested control inspection"
+  else
+    unless inspection.keys.isEmpty && inspection.reason.any (fun text => !blank text) do
+      throw "invalid unknown control inspection"
+  unless inspection.rule.all (fun rule => !blank rule && rule.utf8ByteSize ≤ 256) do
+    throw "invalid control answer rule ID"
   let opening := observed.event.state.interactions.find? (fun interaction => interaction.id == a.interaction)
-  let missing := if opening.any (fun interaction => interaction.classification == .permissionRequest) then
+  let permission := classification == some "permission_request" ||
+    (classification.isNone && opening.any (fun interaction => interaction.classification == .permissionRequest))
+  let missing := if permission then
     ["operation", "arguments", "cwd", "environment", "targets", "effects", "choice_scope"] else []
   Events.validateEvidence a.owner.backend observed.metadata
   let ruleMatches := match live.screen with
@@ -760,24 +841,23 @@ def permissionInspectionPresentation (observed : PermissionEvidence) (a : Permis
     return .json (.obj [("request", .obj [("event_id", count a.event), ("message_id", count a.message),
       ("member_id", count a.member), ("fleet_id", count a.fleet), ("director_member_id", count a.director),
       ("run_id", count a.owner.run), ("owner_epoch", count a.owner.epoch), ("interaction_id", count a.interaction),
-      ("episode_seq", count a.episode), ("classification", nullable .str c), ("visibility", .str observed.visibility),
+      ("episode_seq", count a.episode), ("classification", nullable .str classification), ("visibility", .str visibility),
       ("backend", .str a.owner.backend), ("native_version", nullable .str observed.metadata.nativeVersion),
       ("answer_rule_id", nullable .str inspection.rule),
-      ("answer_capability", .str (if inspection.token.isSome then "tested" else "unknown")),
+      ("answer_capability", .str (if tested then "tested" else "unknown")),
       ("capability_reason", nullable .str inspection.reason), ("supported_decisions", .arr (decisions.map Value.str)),
       ("supported_choices", .arr choices), ("request_token", nullable .str inspection.token),
       ("output_seq", count live.outputSeq), ("evidence", evidenceValue observed.metadata),
       ("missing_evidence", .arr (missing.map Value.str))])])
   let answers := decisions ++ ids
   let rendered := if answers.isEmpty then "-" else String.intercalate "," answers
-  let text := s!"Permission: interaction={a.interaction} event={a.event} member={a.member} run={a.owner.run} epoch={a.owner.epoch} visibility={observed.visibility} answers={rendered}\nRequest: token={display inspection.token} output_seq={live.outputSeq} rule={display inspection.rule}"
+  let text := s!"Permission: interaction={a.interaction} event={a.event} member={a.member} run={a.owner.run} epoch={a.owner.epoch} visibility={visibility} answers={rendered}\nRequest: token={display inspection.token} output_seq={live.outputSeq} rule={display inspection.rule}"
   let capability := inspection.reason.elim "" ("\nCapability: " ++ ·)
   let absent := if missing.isEmpty then "" else "\nMissing evidence: " ++ String.intercalate "," missing
   return .text (text ++ capability ++ absent)
 
-private def verifyPermissionAssociation (observed : PermissionEvidence) (id event director : Nat) :
+private def verifyPermissionAssociation (read : EventRead) (id event director : Nat) (allowClosed : Bool := false) :
     Except String Permission.Association := do
-  let read := observed.event
   let run := read.state.run
   let some interaction := read.state.interactions.find? (fun i => i.id == id)
     | throw s!"Interaction {id} not found"
@@ -785,15 +865,16 @@ private def verifyPermissionAssociation (observed : PermissionEvidence) (id even
     | throw s!"Event {event} not found"
   let row ← Events.validateRead read.state read.context row
   let .inbox message := row.notification | throw "permission event has no Director inbox message"
-  let .opened episode _ := row.original.body | throw "permission event is not an interaction opening"
+  let .opened episode classification := row.original.body | throw "permission event is not an interaction opening"
   let database ← Lifecycle.databaseIdentityPreimage run.owner.database
   if (← Events.historicalArchive run read.context.history).isSome then
     throw "permission Director is inactive"
   if run.owner.kind != .runner || (run.status != .running && run.status != .degraded) then
     throw "permission member placement unavailable"
-  if row.interactionId != some id || interaction.closed.isSome || episode != interaction.episode ||
+  if row.interactionId != some id || (!allowClosed && interaction.closed.isSome) ||
+      (classification != .permissionRequest && classification != .question) || episode != interaction.episode ||
       interaction.runId != run.owner.runId || director != run.directorId ||
-      run.owner.database != read.context.selectedDatabase then
+      run.owner.database != read.context.selectedDatabase || run.owner != read.context.requestedOwner then
     throw "permission inspection association changed"
   let owner : Permission.Owner := ⟨database, run.owner.runId, run.owner.nonce, run.owner.epoch, run.backend⟩
   return ⟨owner, run.memberId, run.fleetId, director, id, episode, event, message, interaction.openingEvidence.ruleId⟩
@@ -809,35 +890,60 @@ private def replyEffect : Permission.Effect → Option (Status × Events.Stage �
   | .reply status stage seq reason => some (statusOfPermission status, permissionStage stage, seq, reason)
   | _ => none
 
-def permissionCommand (host : CommonHost) (evidence : Evidence) (inv : Invocation)
-    (respond : Bool) : Execution Nat := do
-  let id := (← inv.requiredInteger "<INTERACTION_ID>").toNat
-  let event := (← inv.requiredInteger "--event-id").toNat
-  let director := (← inv.requiredInteger "--from-member-id").toNat
-  let runId := if respond then (inv.integer "--expected-run-id").map Int.toNat else none
-  let failure := fun cause => Failure.app cause (contextLine runId (some id) none)
-  let runtime := (← get).runtime
-  let some state := runtime.find? (fun item => item.interactions.any (fun i => i.id == id))
-    | throw (failure s!"Interaction {id} not found")
-  let some observed := evidence.permission.find? (fun item =>
-    item.interactionId == id)
-    | throw (Failure.missingEvidence s!"live permission interaction {id}")
-  let observed := {observed with event := {observed.event with
-    state := state, context := {observed.event.context with receipts := state.inputs.map Events.InputRow.receipt}}}
-  request "acquire permission pane input lock" [toString id, toString event, toString director]
-  liftExcept (observed.lock.mapError failure)
-  let a ← liftExcept ((verifyPermissionAssociation observed id event director).mapError failure)
+private structure PermissionTarget where
+  run : Events.Run
+  placement : Storage.Placement
+  association : Permission.Association
+
+private def permissionTime (failure : String → Failure) (previous atMs deadline : Nat) : Execution Unit := do
+  if atMs < previous then throw (failure "permission action time regressed")
+  if atMs ≥ deadline then throw (failure "operation exceeded its deadline")
+
+private def validatePermissionSnapshot (target : PermissionTarget) (held : HeldControlLock)
+    (failure : String → Failure) (previous : Nat) (snapshot : PermissionSnapshot)
+    (allowClosed : Bool := false) : Execution Unit := do
+  permissionTime failure previous snapshot.atMs held.deadline
+  if snapshot.descriptor != held.descriptor || snapshot.descriptorIdentity != held.identity ||
+      !held.identity.regular || held.identity.symlink then
+    throw (failure "held pane lock binding mismatch")
+  liftExcept ((Multiplexer.Lock.checkBinding held.path held.path
+    (.ok snapshot.descriptorIdentity) (.ok snapshot.namedIdentity)).mapError failure)
+  if snapshot.placement != target.placement then
+    throw (failure "permission member placement changed")
+  if !sameControlRun snapshot.event.state.run target.run then
+    throw (failure "permission owner changed")
+  let a := target.association
+  let current ← liftExcept ((verifyPermissionAssociation snapshot.event a.interaction a.event a.director allowClosed).mapError failure)
+  unless current == a do throw (failure "permission inspection association changed")
+
+private def permissionExchange (observed : PermissionEvidence) (target : PermissionTarget)
+    (held : HeldControlLock) (acquiredAt : Nat) (inv : Invocation) (respond : Bool)
+    (failure : String → Failure) : Execution (Formatting.Result × Option Failure) := do
+  let a := target.association
+  let id := a.interaction
+  let event := a.event
+  let director := a.director
+  let first ← liftExcept (observed.lock.afterLock.mapError failure)
+  validatePermissionSnapshot target held failure acquiredAt first
+  request "synchronize permission owner" [toString a.owner.run, toString held.deadline]
+  let (synchronizedAt, owner) ← liftExcept (observed.lock.ownerSync.mapError failure)
+  permissionTime failure first.atMs synchronizedAt held.deadline
+  unless owner == target.run.owner do throw (failure "permission owner changed")
+  let ready ← liftExcept (observed.lock.beforeExchange.mapError failure)
+  validatePermissionSnapshot target held failure synchronizedAt ready
   let (initial, track, _) ← liftExcept ((Permission.Detection.replay a observed.history).mapError failure)
-  let (currentTrack, live) ← liftExcept ((Permission.Detection.derive a track observed.frame).mapError failure)
   let json := inv.flag "--json"
   if !respond then
     request "inspect permission request" [toString a.owner.run, toString id, toString event, toString director]
-    let (_, effects) := Permission.inspect initial live observed.drain
-      observed.now (min observed.deadline (observed.now + 5000)) observed.randomToken
+    let (_, current, effects) ← liftExcept ((Permission.Detection.step initial track
+      (.inspect observed.frame observed.drain ready.atMs held.deadline observed.randomToken)).mapError failure)
     match effects with
     | [.inspection inspection] =>
-      emit host (← appResult (permissionInspectionPresentation observed a live currentTrack.choices inspection json))
-      return 0
+      let last ← liftExcept (observed.lock.afterExchange.mapError failure)
+      validatePermissionSnapshot target held failure ready.atMs last
+      let some live := current.observation | throw (Failure.missingEvidence "permission inspection observation")
+      let result ← liftExcept ((permissionInspectionPresentation observed a live current inspection json).mapError failure)
+      return (result, none)
     | [.error cause] => throw (failure ("runner control: " ++ cause))
     | _ => throw (Failure.missingEvidence "permission inspection terminal result")
   let expectedRun := (← inv.requiredInteger "--expected-run-id").toNat
@@ -852,14 +958,14 @@ def permissionCommand (host : CommonHost) (evidence : Evidence) (inv : Invocatio
   request "respond to permission request"
     [toString id, toString event, toString director, toString expectedRun, toString expectedEpoch,
       token, selectedKey]
-  let (admitted, first) := Permission.respond initial ⟨owner, director, id, event, token, key⟩
-    live observed.now (min observed.deadline (observed.now + 5000))
+  let (admitted, current, first) ← liftExcept ((Permission.Detection.step initial track
+    (.respond ⟨owner, director, id, event, token, key⟩ observed.frame ready.atMs held.deadline)).mapError failure)
   if !observed.stages.all (fun step => match step with
       | .observe _ | .service .. | .complete .. => true
       | _ => false) then
     throw (Failure.missingEvidence "permission response stage observations")
   let mut permissionState := admitted
-  let mut detectorTrack := currentTrack
+  let mut detectorTrack := current
   let mut effects := first
   for action in observed.stages do
     if effects.any (fun effect => (replyEffect effect).isSome ||
@@ -870,20 +976,54 @@ def permissionCommand (host : CommonHost) (evidence : Evidence) (inv : Invocatio
     permissionState := next
     detectorTrack := advanced
     effects := effects ++ emitted
+    for effect in emitted do
+      if let .write write := effect then
+        request "write permission answer stage" [toString write.occurrence, toString write.index,
+          String.intercalate "," (write.bytes.map (fun byte => toString byte.toNat))]
   for effect in effects do
-    match effect with
-    | .write write =>
-      request "write permission answer stage" [toString write.occurrence, toString write.index,
-        String.intercalate "," (write.bytes.map (fun byte => toString byte.toNat))]
-    | .error cause => throw (failure ("runner control: " ++ cause))
-    | _ => pure ()
+    if let .error cause := effect then throw (failure ("runner control: " ++ cause))
   let [reply] := effects.filterMap replyEffect
     | throw (Failure.missingEvidence "one terminal permission response")
   let (status, stage, seq, reason) := reply
-  emit host (permissionResponsePresentation a key status stage seq reason json)
-  if status == .accepted then return 0
+  let last ← liftExcept (observed.lock.afterExchange.mapError failure)
+  validatePermissionSnapshot target held failure (detectorTrack.lastActionAt.getD ready.atMs) last true
+  let result := permissionResponsePresentation a key status stage seq reason json
+  if status == .accepted then return (result, none)
   let some reason := reason | throw (Failure.missingEvidence "permission response reason")
-  throw (Failure.app s!"permission response {status.text} for interaction {id}: {reason}")
+  return (result, some (Failure.app s!"permission response {status.text} for interaction {id}: {reason}"))
+
+def permissionCommand (host : CommonHost) (evidence : Evidence) (inv : Invocation)
+    (respond : Bool) : Execution Nat := do
+  let id := (← inv.requiredInteger "<INTERACTION_ID>").toNat
+  let event := (← inv.requiredInteger "--event-id").toNat
+  let director := (← inv.requiredInteger "--from-member-id").toNat
+  let runId := if respond then (inv.integer "--expected-run-id").map Int.toNat else none
+  let failure := fun cause => Failure.app cause (contextLine runId (some id) none)
+  let db ← get
+  let some state := db.runtime.find? (fun item => item.interactions.any (fun i => i.id == id))
+    | throw (failure s!"Interaction {id} not found")
+  let some observed := evidence.permission.find? (·.interactionId == id)
+    | throw (Failure.missingEvidence s!"live permission interaction {id}")
+  let observed := {observed with event := {observed.event with
+    state := state, context := {observed.event.context with receipts := state.inputs.map Events.InputRow.receipt}}}
+  let a ← liftExcept ((verifyPermissionAssociation observed.event id event director).mapError failure)
+  let (placement, pane) ← liveControlTarget db.storage state.run (failure "permission member placement unavailable")
+  let scope := Multiplexer.Lock.Scope.pane placement.backend placement.session pane.paneId
+  let path ← liftExcept ((Multiplexer.Lock.path scope (.ok state.run.owner.database.canonicalPath)).mapError failure)
+  let deadline := min observed.deadline (observed.now + 5000)
+  permissionTime failure observed.now observed.now deadline
+  let (acquiredAt, descriptor) ← acquireControlLock "permission" (failure "permission pane input lock is busy")
+    failure (permissionTime failure) scope path observed.now deadline observed.lock.paneLocks
+  let held : HeldControlLock := ⟨path, descriptor, observed.lock.acquiredIdentity, deadline⟩
+  let (output, refusal) ← try
+    permissionExchange observed ⟨state.run, placement, a⟩ held acquiredAt inv respond failure
+  catch cause =>
+    closeControlLock "permission" path descriptor
+    throw cause
+  closeControlLock "permission" path descriptor
+  emit host output
+  if let some cause := refusal then throw cause
+  return 0
 
 def runMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) : Execution Nat := do
   let path ← inv.requiredText "--descriptor"
@@ -893,7 +1033,8 @@ def runMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) : Exe
   request "open database" [host.resolvePath (Storage.plainFilename selectedPath)]
   let some database := host.database.find? (fun observation => observation.path == absolute)
     | throw (Failure.missingEvidence s!"database {absolute}")
-  storageResult (Storage.requireCurrent selectedPath host.release.version database.opened)
+  let live ← appResult (← classifyLiveDatabase selectedPath host.release.version .create false database)
+  appResult (requireCurrentDatabase selectedPath live)
   request "load private launch descriptor" [path]
   let some observed := evidence.runner | throw (Failure.missingEvidence "allocated runner descriptor")
   let runtime := (← get).runtime
@@ -990,6 +1131,7 @@ def execute (host : CommonHost) (evidence : Evidence) (inv : Invocation) : Execu
 attribute [spec_entry] execute dispatchMember deliveryRefusal pressMember pressDiagnostic captureMember
   reconcileInput inputPresentation eventPresentation runtimeValue permissionCommand
   permissionInspectionPresentation permissionResponsePresentation inputDigest
+  PermissionSnapshot PermissionLockEvidence
   runMember
 
 end Cli.Control

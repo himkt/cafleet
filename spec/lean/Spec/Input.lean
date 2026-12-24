@@ -116,6 +116,7 @@ inductive Event where
   | bookkeepingFence (failure : BookkeepingFailure)
   | requeueImmediate | lostRequeue (committed : Bool)
   | reconcile (result : Disposition) | retire | crash | takeover
+  | releaseImmediate
 
 def Event.attempts : Event → Nat
   | .firstBytes _ | .unknownWrite => 1
@@ -209,6 +210,10 @@ inductive Step (i : Identity) : State → Event → State → Prop where
       Step i (owned i .ready (.pending .beginAttempt d)) .suspend (owned i .ready .queued)
   | confirmRestore {g : Check} {d : Nat} (proof : g.zero i) (before : g.now < d) :
       Step i (owned i .ready (.pending .restore d)) .confirmRestore (owned i .ready .queued)
+  | cancelPendingBegin {g : Check} {d : Nat} {src : Source} (proof : g.zero i)
+      (exact : src.row = Change.beginAttempt.source ∨ src.row = Change.beginAttempt.destination) :
+      Step i (owned i src.row (.pending .beginAttempt d)) (.retain (.settle src))
+        (owned i src.row (.pending (.settle src) d))
   | expire {g : Check} {d : Nat} {c : Change} {src : Source}
       (proof : g.zero i) (expired : d ≤ g.now)
       (unresolved : c = .beginAttempt ∨ c = .restore)
@@ -231,6 +236,9 @@ inductive Step (i : Identity) : State → Event → State → Prop where
   | stopImmediate {g : Check} {d : Nat} (proof : g.zero i) :
       Step i (owned i .inProgress (.armed .immediate d)) .stopImmediate
         (owned i .inProgress (.stopped .zero))
+  | releaseImmediate {g : Check} (proof : g.zero i) (locked : g.locked i) :
+      Step i (owned i .inProgress (.stopped .zero)) .releaseImmediate
+        (owned i .ready .empty)
   | firstBytes {g : Check} {d n : Nat} {p : Path} (guard : g.writable i d) (positive : 0 < n) :
       Step i (owned i .inProgress (.armed p d)) (.firstBytes n)
         (owned i .inProgress (.writing d n))
@@ -284,7 +292,7 @@ def attempts (events : List Event) := (events.map Event.attempts).sum
 def State.spent (s : State) : Prop :=
   s.row ≠ .absent ∧ s.row ≠ .ready ∧
     match s.live with
-    | .queued | .pending .. | .armed .. => False
+    | .queued | .pending .. | .armed .. | .stopped .zero => False
     | _ => True
 
 private theorem spentStep (step : Step i s e t) (spent : s.spent) :
@@ -469,7 +477,7 @@ theorem interruptedWrite (i : Identity) :
 
 attribute [spec_entry] Trace atMostOneAttempt settledContinuation lostImmediateAck
   lostBeginBeforeExpiry lostBeginAtExpiry lostSourceBeforeExpiry lostSourceAtExpiry
-  zeroByteRetry interruptedWrite
+  zeroByteRetry interruptedWrite Step.cancelPendingBegin Step.releaseImmediate
 
 #print axioms atMostOneAttempt
 #print axioms settledContinuation

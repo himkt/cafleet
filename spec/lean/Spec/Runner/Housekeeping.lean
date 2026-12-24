@@ -51,7 +51,7 @@ private def isQueued (entry : InputService.Entry) : Bool :=
 
 private def isDeferredActive (entry : InputService.Entry) : Bool :=
   match entry.current.live with
-  | .armed .deferred _ | .writing .. | .stopped _ => true
+  | .armed .deferred _ | .pending .beginAttempt _ | .pending .restore _ | .writing .. | .stopped _ => true
   | _ => false
 
 private def isFinalizing (entry : InputService.Entry) : Bool :=
@@ -59,18 +59,10 @@ private def isFinalizing (entry : InputService.Entry) : Bool :=
   | .pending (.settle _) _ => true
   | _ => false
 
-def validateTarget (expected observed : Target) : Except ReadFailure (Option String) := do
-  unless observed.owner == expected.owner && observed.running &&
-      observed.owner.kind == .runner do
-    throw (.fatal "input coordinator no longer owns a running run")
-  if observed.runFingerprint != expected.runFingerprint ||
-      observed.nativeVersion != expected.nativeVersion then return some "target_changed"
-  if observed.memberFleet.isNone || observed.memberFleet != expected.memberFleet then
-    return some "target_inactive"
-  if !observed.ordinaryMember || observed.placement != expected.placement then
-    return some "target_changed"
-  observed.lockValid
-  return none
+private def needsCancellationRead (entry : InputService.Entry) : Bool :=
+  match entry.current.live with
+  | .pending .beginAttempt _ | .pending .restore _ => true
+  | _ => false
 
 private def rowText : Input.Row → String
   | .absent => "absent"
@@ -89,6 +81,8 @@ def validateSweep (expected : Target) (queued : List InputService.Entry) (sweep 
     let receipt ← receipt
     unless receipt.identity == entry.identity && receipt.key == entry.key do
       throw (.fatal s!"queued input {id} identity changed")
+    if entry.awaitingRead && receipt.row == .ready && receipt.metadata != entry.metadata then
+      throw (.fatal s!"queued input {id} metadata changed")
     if changed.isNone && receipt.row != .ready then changed := some (id, receipt.row)
   let target ← validateTarget expected sweep.target
   sweep.committed
@@ -122,12 +116,14 @@ private def stageCancellation (entry : InputService.Entry) (source : Input.Sourc
     literal := none
     profile := none
     delivery := none
+    pendingProgram := none
     closing := none
+    verification := none
     awaitingRead := false
     finishReason := some reason }
   ⟨retained, source, deadline, rfl, rfl, rfl, rfl, rfl, .cons proof .nil⟩
 
-def cancelEntry (entry : InputService.Entry)
+private def cancelReadyOrArmed (entry : InputService.Entry)
     (owner : Lifecycle.Ownership) (now : Nat) (reason : String) :
     Except String (Cancellation entry) := do
   unless entry.key.database == owner.database && entry.identity.epoch == owner.epoch &&
@@ -153,17 +149,6 @@ def cancelEntry (entry : InputService.Entry)
         pure (stageCancellation entry .inProgress reason proof)
       else throw "active input owner changed before zero-byte cancellation"
     | _ => throw "zero-byte cancellation requires a queued or unwritten deferred entry"
-
-theorem cancellation_fragment {entry : InputService.Entry} {plan : Cancellation entry}
-    (_result : cancelEntry entry owner now reason = .ok plan) :
-    plan.next.key = entry.key ∧ plan.next.identity = entry.identity ∧
-      plan.next.history = entry.history ++ [.retain (.settle plan.source)] ∧
-      Input.Trace entry.identity entry.current [.retain (.settle plan.source)] plan.next.current :=
-  ⟨plan.keyUnchanged, plan.identityUnchanged, plan.historyExtended, plan.trace⟩
-
-theorem cancellation_group {entry : InputService.Entry} {plan : Cancellation entry}
-    (_result : cancelEntry entry owner now reason = .ok plan) : plan.next.group = entry.group :=
-  plan.groupUnchanged
 
 structure ShutdownEdit (entry : InputService.Entry) where
   next : InputService.Entry
@@ -212,21 +197,20 @@ def confirmShutdownReady (entry : InputService.Entry) (owner : Lifecycle.Ownersh
   requireZeroByteShutdown entry
   checkShutdownReceipt entry owner observed .ready entry.metadata
 
-private def stageShutdownPending {source : Input.Source} {change : Input.Change} {deadline : Nat}
-    (entry : InputService.Entry) (now : Nat)
+private def stagePendingCancellation {source : Input.Source} {change : Input.Change} {deadline : Nat}
+    (entry : InputService.Entry) (now : Nat) (reason : String)
     (current : entry.current = Input.owned entry.identity source.row (.pending change deadline))
     (unresolved : change = .beginAttempt ∨ change = .restore)
-    (exactRow : source.row = change.source ∨ source.row = change.destination) : ShutdownEdit entry :=
+    (exactRow : source.row = change.source ∨ source.row = change.destination) : Cancellation entry :=
   let check := cancelCheck entry now
   have zero : check.zero entry.identity := ⟨⟨rfl, rfl⟩, rfl⟩
   let staged : Input.Step entry.identity entry.current (.retain (.settle source))
       (Input.owned entry.identity source.row (.pending (.settle source) deadline)) :=
     current.symm ▸ Input.Step.shutdownPending zero unresolved exactRow
-  let next := finishShutdownEntry (entry.advance staged) entry.metadata
-  ⟨next, [.retain (.settle source)], rfl, rfl, rfl, rfl, .cons staged .nil⟩
+  stageCancellation entry source reason staged
 
-def shutdownPending (entry : InputService.Entry) (owner : Lifecycle.Ownership) (now : Nat)
-    (observed : Receipt) : Except String (ShutdownEdit entry) := do
+private def cancelPending (entry : InputService.Entry) (owner : Lifecycle.Ownership) (now : Nat)
+    (reason : String) (observed : Receipt) : Except String (Cancellation entry) := do
   requireZeroByteShutdown entry
   checkShutdownReceipt entry owner observed entry.current.row entry.metadata
   match current : entry.current with
@@ -238,7 +222,7 @@ def shutdownPending (entry : InputService.Entry) (owner : Lifecycle.Ownership) (
             rcases unresolved with beginning | restoring
             · exact .inl (by rw [beginning]; rfl)
             · exact .inr (by rw [restoring]; rfl)
-          return stageShutdownPending entry now (source := .ready)
+          return stagePendingCancellation entry now reason (source := .ready)
             (change := change) (deadline := deadline) (by simp [current, ready, same, Input.owned, Input.Source.row])
             unresolved exactRow
         if progress : row = .inProgress then
@@ -247,7 +231,7 @@ def shutdownPending (entry : InputService.Entry) (owner : Lifecycle.Ownership) (
             rcases unresolved with beginning | restoring
             · exact .inr (by rw [beginning]; rfl)
             · exact .inl (by rw [restoring]; rfl)
-          return stageShutdownPending entry now (source := .inProgress)
+          return stagePendingCancellation entry now reason (source := .inProgress)
             (change := change) (deadline := deadline)
             (by simp [current, progress, same, Input.owned, Input.Source.row])
             unresolved exactRow
@@ -255,6 +239,29 @@ def shutdownPending (entry : InputService.Entry) (owner : Lifecycle.Ownership) (
       else throw "shutdown staging requires an unresolved begin or restore"
     else throw "pending shutdown receipt belongs to a different epoch"
   | _ => throw "shutdown staging requires an owned pending receipt"
+
+def cancelEntry (entry : InputService.Entry) (owner : Lifecycle.Ownership) (now : Nat)
+    (reason : String) (observed : Option Receipt := none) : Except String (Cancellation entry) :=
+  match observed with
+  | none => cancelReadyOrArmed entry owner now reason
+  | some receipt => cancelPending entry owner now reason receipt
+
+theorem cancellation_fragment {entry : InputService.Entry} {plan : Cancellation entry}
+    (_result : cancelEntry entry owner now reason = .ok plan) :
+    plan.next.key = entry.key ∧ plan.next.identity = entry.identity ∧
+      plan.next.history = entry.history ++ [.retain (.settle plan.source)] ∧
+      Input.Trace entry.identity entry.current [.retain (.settle plan.source)] plan.next.current :=
+  ⟨plan.keyUnchanged, plan.identityUnchanged, plan.historyExtended, plan.trace⟩
+
+theorem cancellation_group {entry : InputService.Entry} {plan : Cancellation entry}
+    (_result : cancelEntry entry owner now reason = .ok plan) : plan.next.group = entry.group :=
+  plan.groupUnchanged
+
+def shutdownPending (entry : InputService.Entry) (owner : Lifecycle.Ownership) (now : Nat)
+    (observed : Receipt) : Except String (ShutdownEdit entry) := do
+  let plan ← cancelPending entry owner now "runner_stopped" observed
+  return ⟨plan.next, [.retain (.settle plan.source)], plan.keyUnchanged, plan.identityUnchanged,
+    plan.groupUnchanged, plan.historyExtended, plan.trace⟩
 
 private def shutdownPublish {before : Input.Source} {deadline : Nat}
     (entry : InputService.Entry) (metadata : ReceiptMetadata) (reason : String)
@@ -386,9 +393,9 @@ def shutdownPossible (entry : InputService.Entry) (owner : Lifecycle.Ownership)
 inductive InputFrame (input : InputService.State) : InputService.State → Prop where
   | unchanged : InputFrame input input
   | canceled {entry : InputService.Entry} {owner : Lifecycle.Ownership} {now : Nat}
-      {reason : String} {plan : Cancellation entry}
+      {reason : String} {observed : Option Receipt} {plan : Cancellation entry}
       (found : input.entry entry.key = some entry)
-      (planned : cancelEntry entry owner now reason = .ok plan) :
+      (planned : cancelEntry entry owner now reason observed = .ok plan) :
       InputFrame input (replaceEntry input plan.next)
 
 private structure Work where
@@ -451,32 +458,39 @@ private def serviceWith (state : State) (input : InputService.State) (now : Nat)
   if entries.any isFinalizing then return keep blocked
   let active := entries.find? isDeferredActive
   let unwritten := active.filter (fun entry => match entry.current.live with
-    | .armed .deferred _ => true
+    | .armed .deferred _ | .pending .beginAttempt _ | .pending .restore _ => true
     | _ => false)
   if queued.isEmpty && unwritten.isNone then return keep blocked
-  let requested := { blocked with
-    actions := blocked.actions ++ [.readSweep (queued.map (·.identity.inputId)) 1000] }
+  let readIds := (queued ++ (unwritten.filter needsCancellationRead).toList).map (·.identity.inputId)
+  let requested := { blocked with actions := blocked.actions ++ [.readSweep readIds 1000] }
   match present : evidence with
   | none => return keep requested
   | some observed =>
-    match observed.sweep >>= validateSweep observed.expected queued with
+    match observed.sweep >>= fun sweep => do
+      let result ← validateSweep observed.expected queued sweep
+      pure (sweep, result) with
     | .error (.fatal cause) => return keep { requested with failure := some cause }
     | .error _ => return keep (updateHead requested queued now observed)
-    | .ok (some (id, row), _) =>
+    | .ok (_, some (id, row), _) =>
       let last := requested.state
       return keep { requested with
         state := { last with fenced := true }
         failure := some s!"queued input {id} changed to {rowText row} outside the runner queue" }
-    | .ok (none, reason) =>
+    | .ok (sweep, none, reason) =>
       let selected := unwritten.or (if active.isNone then queued.head? else none)
       match reason, selected with
       | some reason, some selected =>
         match found : input.entry selected.key with
         | none => return keep { requested with failure := some "selected queue entry disappeared" }
         | some entry =>
-          if entry.awaitingRead then return keep requested
-          else if same : entry.key = selected.key then
-            match planned : cancelEntry entry observed.expected.owner now reason with
+          if same : entry.key = selected.key then
+            let receipt ← if needsCancellationRead entry then
+                match sweep.receipts.lookup entry.identity.inputId with
+                | some (.ok receipt) => pure (some receipt)
+                | some (.error (.fatal cause)) => return keep { requested with failure := some cause }
+                | _ => return keep requested
+              else pure none
+            match planned : cancelEntry entry observed.expected.owner now reason receipt with
             | .error cause => return keep { requested with failure := some cause }
             | .ok plan =>
               let action := Action.finalize entry.key entry.identity plan.source reason
@@ -564,7 +578,7 @@ theorem bookkeeping_at_deadline (deadline : Nat) :
     bookkeepingDeadline deadline deadline = deadline + 1000 := by
   simp [bookkeepingDeadline]
 
-attribute [spec_entry] validateTarget validateSweep service serviceWithoutResponse
+attribute [spec_entry] validateSweep service serviceWithoutResponse
   cancelEntry cancellation_fragment cancellation_group deferredPreflight recordFinalizationFailure dispatchBlocked
   InputFrame replaceEntry service_input_frame serviceWithoutResponse_input
   reconcileReady service_before_due bookkeeping_at_deadline

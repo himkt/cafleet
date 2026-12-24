@@ -37,6 +37,7 @@ The [release version](../Cargo.toml), [shipped skills](../assets/skills/), [pres
 - Visible asset files in relative path order — [`Release.collectAssets`](lean/Spec/Release.lean)
 - Embedded SQL and release asset bytes — [`Release.embed`](lean/Spec/Release.lean)
 - Ordered installation effects and retained prefix on failure — [`Release.setupPlan`](lean/Spec/Release.lean)
+- Final target tree after completed installation effects — [`Release.applySetupEffects`](lean/Spec/Release.lean)
 - Final installed bytes from completed installation effects — [`Release.installedFiles`](lean/Spec/Release.lean)
 
 ## 4. Process responsibilities
@@ -71,6 +72,7 @@ A fleet groups a Director and its Members. Messages join a sender to a recipient
 ### 5.6 Typed records and wire presenters
 
 - Public message projection — [`Storage.decode`](lean/Spec/Storage.lean)
+- Raw public columns, requested message ID and UTF-8 errors — [`Storage.decodeMessageRead`](lean/Spec/Storage.lean)
 - Fleet record decoding — [`Storage.decodeFleet`](lean/Spec/Storage.lean)
 
 ## 6. Operations
@@ -221,6 +223,9 @@ Follow a command from parsing through its broker, multiplexer and runtime operat
 #### Schema-version guard
 
 - Invocation preflight, open and schema revalidation — [`Cli.openInvocation`](lean/Spec/Cli/Core.lean)
+- Read-only snapshot selection and change detection — [`Cli.preflightDatabase`](lean/Spec/Cli/Execution.lean)
+- Live connection setup and file classification — [`Cli.classifyLiveDatabase`](lean/Spec/Cli/Execution.lean)
+- Serialized initialization and rollback under the write lock — [`Cli.initializeSetup`](lean/Spec/Cli/Core.lean)
 
 #### `cafleet fleet` — Fleet Management
 
@@ -302,10 +307,15 @@ Follow a command from parsing through its broker, multiplexer and runtime operat
 #### `cafleet message` — Message Broker
 
 - Send and show operation dispatch and output — [`Cli.messageCommand`](lean/Spec/Cli/Core.lean)
+- Requested message lookup and public row decoding — [`Cli.readPublicMessage`](lean/Spec/Cli/Core.lean)
 
 #### `cafleet member` — Member Lifecycle + Pane Interaction
 
 - Member lifecycle, signal deferral and roster commands — [`Cli.Member.execute`](lean/Spec/Cli/Member.lean)
+- Creation deadline from layout acquisition through the start acknowledgement — [`Cli.Member.create`](lean/Spec/Cli/Member.lean)
+- Requested permission mode, selection source and launch arguments in the registered run — [`Cli.Member.LaunchIntent.encode`](lean/Spec/Cli/Member.lean)
+- Target refresh on retry and the deletion deadline — [`Cli.Member.delete`](lean/Spec/Cli/Member.lean)
+- Recorded run, correlated health, unresolved receipts and delivery status — [`Cli.Member.showMember`](lean/Spec/Cli/Member.lean)
 
 ##### `member create`
 
@@ -320,7 +330,7 @@ The [member creation path](#cafleet-member--member-lifecycle--pane-interaction) 
 
 ##### `member prompt`
 
-- Wrapped prompt and native exec dispatch with signal deferral through the runner reply — [`Cli.Control.dispatchMember`](lean/Spec/Cli/Control.lean)
+- Wrapped prompt and exec, signal deferral and reply validation against the durable receipt — [`Cli.Control.dispatchMember`](lean/Spec/Cli/Control.lean)
 - Refusal text and effect boundary — [`Cli.Control.deliveryRefusal`](lean/Spec/Cli/Control.lean)
 - Effect-independent input identity — [`Cli.Control.inputDigest`](lean/Spec/Cli/Control.lean)
 
@@ -335,7 +345,7 @@ The [ordinary input dispatch](#member-prompt) covers both prompts and native exe
 
 ##### `member capture`
 
-- Capture window, output rendering and digest — [`Cli.Control.captureMember`](lean/Spec/Cli/Control.lean)
+- Capture on the registered server, output rendering and digest — [`Cli.Control.captureMember`](lean/Spec/Cli/Control.lean)
 
 #### Runtime presentation
 
@@ -351,6 +361,8 @@ The [ordinary input dispatch](#member-prompt) covers both prompts and native exe
 
 - Immutable response binding — [`Permission.fixedResponse`](lean/Spec/Permission.lean)
 - Permission association and pinned runner dispatch — [`Cli.Control.permissionCommand`](lean/Spec/Cli/Control.lean)
+- Permission visibility and interaction from the same observation — [`Cli.Control.PermissionSnapshot`](lean/Spec/Cli/Control.lean)
+- Descriptor, placement and owner checks during permission exchange — [`Cli.Control.PermissionLockEvidence`](lean/Spec/Cli/Control.lean)
 - Exact permission inspection output — [`Cli.Control.permissionInspectionPresentation`](lean/Spec/Cli/Control.lean)
 - Exact permission response output — [`Cli.Control.permissionResponsePresentation`](lean/Spec/Cli/Control.lean)
 - CLI control family execution — [`Cli.Control.execute`](lean/Spec/Cli/Control.lean)
@@ -973,7 +985,15 @@ The runner connects a child PTY, its outer terminal and durable state. Screen sn
 - Request-correlated input and lifecycle replies — [`ControlFrame.decodeReply`](lean/Spec/ControlFrame.lean)
 - Sender monotonic expiration — [`ControlFrame.captureExpiration`](lean/Spec/ControlFrame.lean)
 - Receiver admission deadline — [`ControlFrame.receiveDeadline`](lean/Spec/ControlFrame.lean)
+- Owner identity and the receiver’s service interval — [`ControlFrame.admitConversation`](lean/Spec/ControlFrame.lean)
 - Executable control exchange validation — [`ControlFrame.verifyConversation`](lean/Spec/ControlFrame.lean)
+- Client read and write progress, deadlines and disconnects — [`Runtime.ControlSocket.clientExchange`](lean/Spec/Runtime/ControlSocket.lean)
+- Request admission and bounded reply buffering — [`Runtime.ControlSocket.serverStep`](lean/Spec/Runtime/ControlSocket.lean)
+- Wire conversation and socket observations — [`ControlExchange.Exchange`](lean/Spec/ControlExchange.lean)
+- Health sample tied to the runner and child — [`ControlExchange.Health`](lean/Spec/ControlExchange.lean)
+- Evidence for the requested operation — [`ControlExchange.Service`](lean/Spec/ControlExchange.lean)
+- Receiver deadline and decoded reply — [`ControlExchange.Result`](lean/Spec/ControlExchange.lean)
+- Correlate the wire exchange with its owner and service outcome — [`ControlExchange.run`](lean/Spec/ControlExchange.lean)
 
 ##### Bounded input draining
 
@@ -1035,6 +1055,8 @@ The runner connects a child PTY, its outer terminal and durable state. Screen sn
 - Committed insertion with lost reply binds the key — [`Runner.lost_committed_insertion_binds`](lean/Spec/Runner/Ordinary.lean)
 - Rolled-back insertion leaves the key unbound — [`Runner.rolled_back_insertion_unbound`](lean/Spec/Runner/Ordinary.lean)
 - Receipt and write histories — [`Input.Trace`](lean/Spec/Input.lean)
+- Zero-byte settlement after confirming a pending begin — [`Input.Step.cancelPendingBegin`](lean/Spec/Input.lean)
+- Return an immediate reservation to ready after a verified zero-byte stop — [`Input.Step.releaseImmediate`](lean/Spec/Input.lean)
 - Attempt bound per operation — [`Input.atMostOneAttempt`](lean/Spec/Input.lean)
 - Settlement and future write authority — [`Input.settledContinuation`](lean/Spec/Input.lean)
 - Lost confirmation of an immediate reservation — [`Input.lostImmediateAck`](lean/Spec/Input.lean)
@@ -1123,7 +1145,7 @@ The [submission plans](#measured-submission-plans-and-settle-intervals) and [mes
 - Existence and agreement of all successors — [`Runner.DeferredWitness.successor_outcomes`](lean/Spec/Runner/Deferred.lean)
 - Constructive initial runner state — [`Runner.DeferredWitness.initial_reachable`](lean/Spec/Runner/Deferred.lean)
 - Shared two-entry FIFO prefix — [`Runner.DeferredWitness.commonQueue`](lean/Spec/Runner/Deferred.lean)
-- Committed and unchanged lost-reply recovery before expiry — [`Runner.DeferredWitness.recoveredBegin`](lean/Spec/Runner/Deferred.lean)
+- Lost-reply recovery before expiry and a fresh target check before the first byte — [`Runner.DeferredWitness.recoveredBegin`](lean/Spec/Runner/Deferred.lean)
 - Zero-byte settlement of both durable branches — [`Runner.DeferredWitness.expiredBegin`](lean/Spec/Runner/Deferred.lean)
 - Ineligible-editor branch — [`Runner.DeferredWitness.ineligibleHead`](lean/Spec/Runner/Deferred.lean)
 - Expiry branch of the held FIFO head — [`Runner.DeferredWitness.atDeadline`](lean/Spec/Runner/Deferred.lean)
@@ -1155,7 +1177,8 @@ The [submission plans](#measured-submission-plans-and-settle-intervals) and [mes
 - Due reads with unavailable observations — [`Runner.Housekeeping.serviceWithoutResponse`](lean/Spec/Runner/Housekeeping.lean)
 - Housekeeping cadence proof — [`Runner.Housekeeping.service_before_due`](lean/Spec/Runner/Housekeeping.lean)
 - Single-snapshot receipt and target validation — [`Runner.Housekeeping.validateSweep`](lean/Spec/Runner/Housekeeping.lean)
-- Stored owner, run and placement validation — [`Runner.Housekeeping.validateTarget`](lean/Spec/Runner/Housekeeping.lean)
+- Stored owner, run and placement validation — [`Runner.Housekeeping.validateTarget`](lean/Spec/Runner/Ordinary.lean)
+- Fresh committed target check before a deferred first byte — [`Runner.Housekeeping.recheckTarget`](lean/Spec/Runner/Ordinary.lean)
 - Zero-byte cancellation at the affected entry — [`Runner.Housekeeping.cancelEntry`](lean/Spec/Runner/Housekeeping.lean)
 - Identity-preserving cancellation trace fragment — [`Runner.Housekeeping.cancellation_fragment`](lean/Spec/Runner/Housekeeping.lean)
 - Pending finalization retry — [`Runner.Housekeeping.deferredPreflight`](lean/Spec/Runner/Housekeeping.lean)
@@ -1385,6 +1408,7 @@ The [submission plans](#measured-submission-plans-and-settle-intervals) and [mes
 
 - Request-bound command and risk evidence — [`Agent.observedOperation`](lean/Spec/Agent.lean)
 - Message reception, durable association and request-bound consumption — [`Agent.receive`](lean/Spec/Agent.lean)
+- Event verification required for inherited response authority — [`Agent.State.inheritedAuthority`](lean/Spec/Agent.lean)
 - Current inspection and response binding — [`Agent.inspectionBinding`](lean/Spec/Agent.lean)
 
 #### Coverage and latency
@@ -1487,6 +1511,31 @@ Command evidence includes output bytes, exit status and durable rows. Function e
 - Vector and recording evidence — [`Evidence.Accepts`](lean/Spec/Evidence.lean)
 - Replay with failure locations — [`Evidence.check`](lean/Spec/Evidence.lean)
 - Agreement between replay and acceptance — [`Evidence.check_iff_accepts`](lean/Spec/Evidence.lean)
+
+#### Message reconciliation and delivery diagnostics
+
+Start with the required comparisons and use each case's observables to select evidence. Match CLI observations to the invocation and runtime observations to the checked turn sequence. The busy-commit checks pair a separate reader's transaction history with the accounting request and its later retries.
+
+- Required message reconciliation and delivery diagnostics comparisons — [`Evidence.requiredDeliveryComparisons`](lean/Spec/Evidence/Delivery.lean)
+- Role, output format and exchange obligations — [`Evidence.DeliveryComparison`](lean/Spec/Evidence/Delivery.lean)
+- Observable facts in each comparison — [`Evidence.ComparedObservation`](lean/Spec/Evidence/Delivery.lean)
+- Required observations for a selected case — [`Evidence.DeliveryComparison.observables`](lean/Spec/Evidence/Delivery.lean)
+- Message scheduling, continuation, failure and retirement cases — [`Evidence.ReconciliationScenario`](lean/Spec/Evidence/Delivery.lean)
+- Health, recovery, status probes and release boundaries — [`Evidence.DiagnosticScenario`](lean/Spec/Evidence/Delivery.lean)
+- CLI rendering under comparison — [`Evidence.OutputFormat`](lean/Spec/Evidence/Delivery.lean)
+- Delivery conditions that coexist with a healthy observation — [`Evidence.ExceptionalDelivery`](lean/Spec/Evidence/Delivery.lean)
+- Expected status and output streams — [`Evidence.CliBytes`](lean/Spec/Evidence/Delivery.lean)
+- Compare CLI results byte for byte — [`Evidence.checkCliBytes`](lean/Spec/Evidence/Delivery.lean)
+- CLI invocation, expected bytes and ordered host requests — [`Evidence.CliComparison`](lean/Spec/Evidence/Delivery.lean)
+- Compare exit status, streams and host arguments — [`Evidence.checkCliExchange`](lean/Spec/Evidence/Delivery.lean)
+- Raw turns, expected rows, effects and accepted child bytes — [`Evidence.RuntimeComparison`](lean/Spec/Evidence/Delivery.lean)
+- Replay the checked runtime and compare accepted child bytes — [`Evidence.checkRuntime`](lean/Spec/Evidence/Delivery.lean)
+- Separate reader and writer on a file-backed rollback journal — [`Evidence.CommitBusy`](lean/Spec/Evidence/Delivery.lean)
+- Distinguish a busy commit after a successful update and require rollback — [`Evidence.checkCommitBusy`](lean/Spec/Evidence/Delivery.lean)
+- Untouched draft and manual submission of an intermediate part — [`Evidence.RetryBranch`](lean/Spec/Evidence/Delivery.lean)
+- Reader lifetime and corresponding retry turns — [`Evidence.BusyReconciliation`](lean/Spec/Evidence/Delivery.lean)
+- Check zero-wait retries, manual forwarding and exact-once progress — [`Evidence.checkBusyReconciliation`](lean/Spec/Evidence/Delivery.lean)
+- Require both branches for each role — [`Evidence.checkBusyReconciliationSuite`](lean/Spec/Evidence/Delivery.lean)
 
 #### Safety proofs
 

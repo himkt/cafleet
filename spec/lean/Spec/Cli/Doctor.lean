@@ -586,11 +586,11 @@ private def databaseChecks (host : CommonHost) (evidence : Evidence) (settings :
   Cli.request "classify database read-only within 5000 ms" [path]
   let some database := host.database.find? (·.path == host.resolvePath path)
     | throw (Failure.missingEvidence s!"doctor database {path}")
-  if let .error cause := Storage.requireCurrent path version database.preflight then
-    return failure (storedDetail cause)
+  let preflight ← preflightDatabase path version database
+  if let .error cause := preflight >>= requireCurrentDatabase path then return failure cause
   Cli.request "open existing database read-only" [Config.sqliteFilename path]
-  if let .error cause := Storage.requireCurrent path version database.opened then
-    return failure (storedDetail cause)
+  let live ← classifyLiveDatabase path version .readOnly false database
+  if let .error cause := live >>= requireCurrentDatabase path then return failure cause
   Cli.request "read live member runs" [path]
   Cli.request "read live Director placements" [path]
   let members := evidence.runs >>= selectRuns host.rows

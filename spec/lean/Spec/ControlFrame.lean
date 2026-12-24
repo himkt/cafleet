@@ -272,7 +272,7 @@ private def healthGeometry (value : Value) : Except String Bool := do
   require (below == (rows < minRows || cols < minCols)) "control health geometry contradicts dimensions"
   return below
 
-private def healthObservation (value : Value) : Except String Unit := do
+def healthObservation (value : Value) : Except String Unit := do
   let entries ← fields value
   ordered entries ["visibility", "eligibility", "degraded", "diagnostic", "writer_diagnostic", "pending_count",
     "gap_count", "gap_open_since", "geometry"]
@@ -555,20 +555,36 @@ structure Conversation where
   sender : Option ClockSample
   receiver : Option ClockSample
 
-@[spec_entry] def verifyConversation (conversation : Conversation) : Except String Reply := do
-  let request ← decodeRequest conversation.request
+structure Admission where
+  request : Request
+  serviceAfter : Nat
+  receiverDeadline : Nat
+
+private def admit (conversation : Conversation) (request : Request) : Except String Admission := do
   require (conversation.firstHeaderAt ≤ conversation.requestCompleteAt) "control request frames arrived out of order"
   require (conversation.repliedAt < conversation.originalDeadline) "deadline exceeded"
   match request.expiration with
-  | none => pure ()
+  | none => return ⟨request, conversation.requestCompleteAt, conversation.originalDeadline⟩
   | some expiration =>
     let some sender := conversation.sender | throw "missing sender monotonic clock sample"
     let some receiver := conversation.receiver | throw "missing receiver monotonic clock sample"
     let sent ← captureExpiration conversation.originalDeadline sender
     require (sent == expiration) "control input expiration differs from the original deadline"
     require (conversation.requestCompleteAt ≤ receiver.before) "receiver clock sampled before the complete frame"
-    let _ ← receiveDeadline expiration conversation.firstHeaderAt receiver
-    pure ()
+    let deadline ← receiveDeadline expiration conversation.firstHeaderAt receiver
+    return ⟨request, receiver.after, deadline⟩
+
+@[spec_entry] def admitConversation (owner : Identity) (conversation : Conversation) :
+    Except String Admission := do
+  let request ← decodeRequest conversation.request
+  require (request.identity == owner) "control run/database/nonce/epoch identity mismatch"
+  let admitted ← admit conversation request
+  require (admitted.serviceAfter ≤ conversation.repliedAt) "control reply arrived before request admission"
+  return admitted
+
+@[spec_entry] def verifyConversation (conversation : Conversation) : Except String Reply := do
+  let request ← decodeRequest conversation.request
+  let _ ← admit conversation request
   decodeReply request conversation.reply
 
 end ControlFrame

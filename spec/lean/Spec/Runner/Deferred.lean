@@ -263,6 +263,19 @@ private def writeTurn (time ordinal : Nat) (write : WriteRequest) : Turn :=
 private def recordedWrite (ordinal : Nat) (write : WriteRequest) : Effect :=
   .request (requestId ordinal) (.ptyWrite write)
 
+private def freshDeferredTarget : Housekeeping.Evidence :=
+  let target : Housekeeping.Target := {
+    owner
+    running := true
+    runFingerprint := "deferred-witness-run"
+    nativeVersion := none
+    memberFleet := some 1
+    ordinaryMember := true
+    placement := some ⟨scenario.recipient, "$1", "server", "tmux", "codex", stamp, 0,
+      .right, some ⟨"@2", "cafleet-1-0", "%2"⟩⟩
+    lockValid := .ok () }
+  { expected := target, blocker := .ok [], sweep := .ok ⟨[], target, .ok ()⟩ }
+
 def recoveredBegin (committed : Bool) : Branch :=
   let pending := Input.Change.beginAttempt
   let read := ReceiptRequest.read first
@@ -273,7 +286,7 @@ def recoveredBegin (committed : Bool) : Branch :=
   let prefixBranch := extend commonQueue (beginAck committed)
   if committed then
     let write := literal first 4 original.literal
-    extend prefixBranch ⟨[before, writeTurn 6 5 write],
+    extend prefixBranch ⟨[before, { writeTurn 6 5 write with housekeeping := some freshDeferredTarget }],
       [outcome armed [issued 4 read], outcome armed [recordedWrite 5 write]]⟩
   else
     let update := ReceiptRequest.deferred first pending selectedHead
@@ -281,7 +294,7 @@ def recoveredBegin (committed : Bool) : Branch :=
     extend prefixBranch
       ⟨[before, { pane 6 with replies := [reply 5 update (.storage .committed)] },
         { pane 7 with replies := [reply 6 read (.receipt (some (first, .inProgress)) selectedHead)] },
-        writeTurn 8 7 write],
+        { writeTurn 8 7 write with housekeeping := some freshDeferredTarget }],
        [outcome (firstEntry .ready (some pending)) [issued 4 read],
         outcome (firstEntry .inProgress (some pending) true false selectedHead) [issued 5 update],
         outcome armed [issued 6 read], outcome armed [recordedWrite 7 write]]⟩

@@ -411,7 +411,7 @@ def tmuxCreateArgs (server : Server) (target : PaneTarget) (cwd : String)
       else do
         let pane ← orError opposite.head? "empty column has no opposite pane"
         let before := if side == .left then ["-b"] else []
-        return ["split-window", "-h", "-f"] ++ before ++ ["-l", "50%", "-d", "-t", pane]
+        pure (["split-window", "-h", "-f"] ++ before ++ ["-l", "50%", "-d", "-t", pane])
     | .newWindow session name =>
       .ok ["new-window", "-d", "-t", session ++ ":", "-n", name, "-c", cwd]
   let format := match target with

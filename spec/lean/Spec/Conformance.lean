@@ -1,6 +1,7 @@
 import Spec.Agent
 import Spec.Broker.QueueHead
 import Spec.Cli
+import Spec.ControlExchange
 import Spec.DirectorStatus
 import Spec.Drain
 import Spec.Extension
@@ -63,6 +64,9 @@ def operationMatches (operation : Operation) (host : Host) (role : Release.Role)
   Release.observationMatches host.identities operation.expected fields
 
 inductive Scenario where
+  | control
+  | controlClient (starting : Bool) (deadlineNs : Nat)
+  | controlServer
   | queueHead (recipient : Int)
   | delivery (invocation : Delivery)
   | operation (contract : Operation)
@@ -79,6 +83,9 @@ inductive Scenario where
   | agent
 
 inductive World where
+  | control (run : Events.Run) (service : ControlExchange.Service)
+  | controlClient (request : ByteArray)
+  | controlServer (state : Runtime.ControlSocket.ServerState)
   | queueHead (rows : List Storage.QueueHeadRow)
   | delivery (host : DeliveryHost)
   | operation (host : Host)
@@ -96,6 +103,9 @@ def World.Reachable (state : Runner.State) : Prop :=
   ∃ history effects, Runner.Reachable history effects state
 
 inductive Turn where
+  | control (exchange : ControlExchange.Exchange)
+  | controlClient (sample : Runtime.ControlSocket.ClientSample)
+  | controlServer (event : Runtime.ControlSocket.ServerEvent)
   | delivery (input : Runner.Delivery.Turn)
   | runner (input : Runner.Checked.Turn)
   | writeBoundary (turn : Runner.Turn) (evidence : Runner.WriteBoundary.Evidence)
@@ -106,6 +116,9 @@ inductive Turn where
   | agent (now : Nat) (input : Agent.Input) (host : Agent.HostEvidence)
 
 inductive Observation where
+  | control (result : Except String ControlExchange.Result)
+  | controlClient (result : Except String (Option Runtime.ControlSocket.ClientReply))
+  | controlServer (result : Runtime.ControlSocket.ServerOutcome)
   | queueHead (id : Option Int)
   | delivery (selection : Runner.Delivery.Selection) (steps : List Runner.Delivery.StepView)
   | operation (role : Release.Role) (fields : List Release.ObservedField)
@@ -136,7 +149,8 @@ def extensionTrace (state : Extension.State) (turns : List Turn) :
     | .extension now input host => some (now, Extension.step current input host)
     | _ => none) Extension.Transition.successor state 0 turns
 
-def agentTrace (state : Agent.State) (turns : List Turn) : Option (List Agent.Transition) :=
+def agentTrace (state : Agent.State) (turns : List Turn) : Option (List Agent.Transition) := do
+  guard state.inheritedAuthority
   session (fun current turn => match turn with
     | .agent now input host => do
       match input with
@@ -147,6 +161,13 @@ def agentTrace (state : Agent.State) (turns : List Turn) : Option (List Agent.Tr
     | _ => none) Agent.Transition.successor state 0 turns
 
 def Accepts : Scenario → World → List Turn → Observation → Prop
+  | .control, .control run service, [.control exchange], .control result =>
+      ControlExchange.run run service exchange = result
+  | .controlClient starting deadlineNs, .controlClient request, turns, .controlClient result =>
+      ∃ samples, turns = samples.map Turn.controlClient ∧
+        Runtime.ControlSocket.clientExchange starting request deadlineNs samples = result
+  | .controlServer, .controlServer state, [.controlServer event], .controlServer result =>
+      Runtime.ControlSocket.serverStep state event = result
   | .queueHead recipient, .queueHead rows, [], .queueHead id =>
       Broker.queuedHeadId recipient rows = id
   | .delivery invocation, .delivery host, turns, .delivery selection steps =>

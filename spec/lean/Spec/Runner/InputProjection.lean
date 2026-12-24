@@ -382,9 +382,8 @@ private theorem housekeepingExtends (framed : Housekeeping.InputFrame before aft
     InputKeysUnique after ∧ InputKeyExtends key before after := by
   cases framed with
   | unchanged => exact ⟨unique, .refl key before⟩
-  | canceled found planned =>
-      obtain ⟨sameKey, sameIdentity, history, trace⟩ := Housekeeping.cancellation_fragment planned
-      refine ⟨?_, .replace found rfl sameKey sameIdentity history trace key⟩
+  | @canceled _ _ _ _ _ plan found _ =>
+      refine ⟨?_, .replace found rfl plan.keyUnchanged plan.identityUnchanged plan.historyExtended plan.trace key⟩
       unfold InputKeysUnique Housekeeping.replaceEntry
       rw [replacedKeys]
       exact unique
@@ -474,8 +473,8 @@ private theorem housekeepingGroups (framed : Housekeeping.InputFrame before afte
     projectedInputGroups after key = projectedInputGroups before key := by
   cases framed with
   | unchanged => rfl
-  | @canceled entry _ _ _ plan found planned =>
-    obtain ⟨sameKey, _, _, _⟩ := Housekeeping.cancellation_fragment planned
+  | @canceled entry _ _ _ _ plan found _ =>
+    have sameKey := plan.keyUnchanged
     by_cases same : plan.next.key = key
     · have oldKey := sameKey.symm.trans same
       have oldSelected : before.entry key = some entry := by
