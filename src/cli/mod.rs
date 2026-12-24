@@ -604,18 +604,45 @@ mod tests {
     }
 
     #[test]
-    fn missing_member_show_id_is_named_on_the_first_stderr_line() {
+    fn parse_errors_name_the_offending_arguments_on_the_first_stderr_line() {
+        use crate::coding_agent::CodingAgent;
+
         let dir = tempfile::tempdir().unwrap();
         let settings = Settings::for_database(&dir.path().join("absent.db"));
-        let (output, _) = isolated_cli_with(&settings, &["member", "show"], &[], &[]);
-        assert_eq!(output.status.code(), Some(2));
-        assert!(output.stdout.is_empty(), "{output:?}");
-        let stderr = std::str::from_utf8(&output.stderr).unwrap();
-        let first_line = stderr.lines().next().expect("a parse error writes stderr");
-        assert!(
-            first_line.starts_with("error: ") && first_line.contains("<MEMBER_ID>"),
-            "{stderr}"
-        );
+        let mut fixed_value_details = vec!["--coding-agent", "bogus"];
+        fixed_value_details.extend(CodingAgent::all().iter().map(|agent| agent.name()));
+        let cases = [
+            ("member show", &["<MEMBER_ID>"][..]),
+            (
+                "message send --to-member-id 2 hello",
+                &["--from-member-id", "<FROM_MEMBER_ID>"],
+            ),
+            (
+                "message send --from-member-id 1 --to-member-id 2",
+                &["TEXT", "--file"],
+            ),
+            (
+                "message send --from-member-id 1 --to-member-id 2 hi --file -",
+                &["TEXT", "--file"],
+            ),
+            ("setup --coding-agent bogus", &fixed_value_details),
+        ];
+        let mut failures = Vec::new();
+        for (line, details) in cases {
+            let (output, _) = isolated_cli_with(&settings, &words(line), &[], &[]);
+            assert_eq!(output.status.code(), Some(2), "{line}: {output:?}");
+            assert!(output.stdout.is_empty(), "{line}: {output:?}");
+            let stderr = std::str::from_utf8(&output.stderr).unwrap();
+            let first_line = stderr.lines().next().expect("a parse error writes stderr");
+            if !first_line.starts_with("error: ")
+                || !details.iter().all(|detail| first_line.contains(detail))
+            {
+                failures.push(format!(
+                    "{line}: expected {details:?} on line one\n{stderr}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
