@@ -1065,6 +1065,44 @@ private def checkCliSyntax : IO Unit := do
 
 #eval checkCliSyntax
 
+private def checkTerminationSpan (host : Cli.CommonHost) : IO Unit := do
+  let work := Cli.request "complete protected work" []
+  let mask : Multiplexer.Lock.SignalMask := ⟨0, []⟩
+  let outermost : Cli.Execution Nat := do
+    let _ ← Cli.withTerminationSpan mask (.ok ()) [.term] work
+    Cli.emit { host with stdoutWrites := [.written] } (.text "unexpected normal output")
+    return 0
+  let nested : Cli.Execution Nat := do
+    let outer ← Cli.beginTerminationSpan mask (.ok ())
+    let (_, waiting) ← Cli.withTerminationSpan outer (.ok ()) [.term] work
+    unless waiting == ⟨1, [.term]⟩ do
+      throw (Cli.Failure.app "inner restoration did not retain TERM")
+    Cli.request "continue after inner restoration" []
+    let _ ← Cli.restoreTermination waiting []
+    return 0
+  let deferRequest := ("defer termination signals", ["SIGINT", "SIGTERM", "SIGHUP"])
+  let complete := ("complete protected work", [])
+  let restore := ("restore termination signal mask", [])
+  let deliver := ("deliver deferred signal", ["SIGTERM"])
+  for (label, action, expected) in [
+      ("outermost", outermost, [deferRequest, complete, restore, deliver]),
+      ("nested", nested, [deferRequest, deferRequest, complete, restore,
+        ("continue after inner restoration", []), restore, deliver])] do
+    let (outcome, _) := action.run.run {}
+    match outcome with
+    | .error failure =>
+      expectExact s!"Cli.withTerminationSpan: {label} reports TERM with empty diagnostics"
+        (Cli.terminated failure, failure.exitCode, failure.diagnostics) (true, 143, "")
+    | .ok _ => throw <| IO.userError s!"Cli.withTerminationSpan: {label} did not terminate"
+    let transition := Cli.runExecution host action
+    let requests ← transition.effects.mapM fun
+      | .request operation arguments => pure (operation, arguments)
+      | _ => throw <| IO.userError s!"Cli.withTerminationSpan: {label} emitted an output effect"
+    expectExact s!"Cli.withTerminationSpan: {label} restores before delivery" requests expected
+    expectExact s!"Cli.withTerminationSpan: {label} has no normal output or diagnostics"
+      (transition.exitCode, transition.stdoutAttempts, transition.stdout.data, transition.stderr.data,
+        transition.missingEvidence) (143, 0, #[], #[], none)
+
 private def checkCliDiagnostics : IO Unit := do
   let common : Cli.CommonHost := {
     release := ⟨"0.42.1", ByteArray.empty, .ok [], .ok [], .ok [], []⟩
@@ -1082,6 +1120,7 @@ private def checkCliDiagnostics : IO Unit := do
     observed.stderr.data
     "error: the following required arguments were not provided: <MEMBER_ID>\n".toUTF8.data
   expectDecision "Cli.runBytes: parser failure has complete evidence" observed.completeEvidence true
+  checkTerminationSpan common
 
 #eval checkCliDiagnostics
 
@@ -1533,6 +1572,288 @@ private def checkPendingAccounting : IO Unit := do
       (command.notificationInsertion "inbox") none
 
 #eval checkPendingAccounting
+
+private def checkPlanningYield : IO Unit := do
+  let fixture := Runner.Witness.pendingAccounting .member
+  let some original := fixture.turns.head?
+    | throw <| IO.userError "Runner.Planning: missing initial editor observation"
+  let some originalRow := original.inserts.head?
+    | throw <| IO.userError "Runner.Planning: missing queued head"
+  let row := { originalRow with text := String.ofList (List.replicate 16385 'a') }
+  let submission : Runner.Submission := ⟨"expired-during-planning", .prompt, "echo", 0⟩
+  let yielding := { original with
+    inserts := [row]
+    replies := []
+    submissions := [submission]
+    planningPending := true }
+  let beforeDue : Runner.Turn := { now := 249, owner := original.owner, wallStamp := original.wallStamp }
+  let turns := [yielding, beforeDue]
+  let (actual, steps) ← match Runner.Planning.replay fixture.start turns with
+    | .ok result => pure result
+    | .error cause => throw <| IO.userError s!"Runner.Planning: yielded trace: {cause}"
+  let key : Runner.OperationKey :=
+    ⟨fixture.scenario.owner.database, fixture.scenario.owner.runId, submission.operationKey⟩
+  expectExact "Runner.Planning: yielded turn preserves ordinary work and issues no preview request"
+    actual.effects (original.ptyReads.map Runner.Effect.forwardedOutput ++
+      [.inputResult key .absent (some "ordinary input is held before insertion")])
+  expectExact "Runner.Planning: the yielded head stays unreserved and running"
+    (actual.visible.queued, actual.status) ([row], .running)
+  expectDecision "Runner.Planning: the first turn yields and the pre-cadence turn bypasses work"
+    (steps.map (·.decision)) [.yielded, .bypass]
+  expectExact "Runner.Planning: the real fold budget stops before fit checks or admission"
+    (steps.map (fun step => (step.work.foldedBytes, step.work.fitChecks, step.candidate.isNone)))
+    [(16384, 0, true), (0, 0, true)]
+  let .ok (staged, _) := Runner.Planning.evaluate (Runner.Planning.start fixture.start) yielding
+    | throw <| IO.userError "Runner.Planning: could not inspect yielded state"
+  let .ok (elapsed, _) := Runner.Planning.evaluate staged beforeDue
+    | throw <| IO.userError "Runner.Planning: could not inspect non-due state"
+  expectExact "Runner.Planning: yielding preserves the clock and regular deadline"
+    (elapsed.runner.clock, elapsed.runner.deadlines.regular) (249, some 250)
+  match Runner.Planning.replay fixture.start [{ yielding with planningPending := false }] with
+  | .error _ => pure ()
+  | .ok _ => throw <| IO.userError "Runner.Planning: accepted a yielded turn with planningPending false"
+
+private def checkPlanningAccountingPriority : IO Unit := do
+  let fixture := Runner.Witness.pendingAccounting .member
+  let some due := fixture.turns.getLast?
+    | throw <| IO.userError "Runner.Planning: missing due accounting turn"
+  let (prior, _) ← match Runner.run fixture.start fixture.turns.dropLast with
+    | .ok result => pure result
+    | .error cause => throw <| IO.userError s!"Runner.Planning: accounting prefix: {cause}"
+  let (after, effects) ← match Runner.evaluate prior due with
+    | .ok result => pure result
+    | .error cause => throw <| IO.userError s!"Runner.Planning: due accounting turn: {cause}"
+  let (actual, steps) ← match Runner.Planning.replay prior [due] with
+    | .ok result => pure result
+    | .error cause => throw <| IO.userError s!"Runner.Planning: due accounting trace: {cause}"
+  expectDecision "Runner.Planning: due accounting bypasses planning" (steps.map (·.decision)) [.bypass]
+  expectExact "Runner.Planning: due accounting and occupied state follow the actual runner turn"
+    actual ⟨effects, after.visible, after.status⟩
+  let originalRow ← match after.queued.head? with
+    | some row => pure row
+    | none => throw <| IO.userError "Runner.Planning: missing the accounted row"
+  let row := { originalRow with
+    id := 2
+    status := "queued"
+    previewTotal := 0
+    previewWritten := 0
+    previewReservedAt := none
+    text := String.ofList (List.replicate 16385 'a') }
+  let draft := "\x1b[6;1H\x1b[2K\x1b[1m›\x1b[0m x\x1b[6;4H".toUTF8.data.toList
+  let release : Runner.Turn := {
+    now := 300
+    owner := due.owner
+    wallStamp := due.wallStamp
+    ptyReads := [draft]
+    inserts := [row]
+    paneLocked := true
+    drain := some (Runner.DrainInput.quiescent 300)
+    planningPending := true }
+  let (released, steps) ← match Runner.Planning.replay after [release] with
+    | .ok result => pure result
+    | .error cause => throw <| IO.userError s!"Runner.Planning: occupied release and new planning: {cause}"
+  expectDecision "Runner.Planning: the newly eligible head yields after occupied inspection"
+    (steps.map (·.decision)) [.yielded]
+  expectExact "Runner.Planning: occupied inspection releases the slot before planning yields"
+    (released.visible.occupied, released.effects) (none, [.forwardedOutput draft])
+
+#eval checkPlanningYield
+#eval checkPlanningAccountingPriority
+
+run_cmd Elab.Command.liftTermElabM do
+  checkTheorem `Runner.Planning.Trace.runner_trace (← `(
+    ∀ {initial : Runner.State} {turns : List Runner.Turn}
+        {actual : Runner.Observation} {steps : List Runner.Planning.StepView},
+      Runner.Planning.Trace initial turns actual steps →
+      ∃ final, Runner.Trace initial turns actual.effects final ∧
+        final.visible = actual.visible ∧ final.status = actual.status))
+  checkTheorem `Runner.Planning.Trace.runner_check (← `(
+    ∀ {invocation : Runner.Scenario} {initial : Runner.State} {turns : List Runner.Turn}
+        {actual : Runner.Observation} {steps : List Runner.Planning.StepView},
+      initial.scenario = invocation → Runner.Planning.Trace initial turns actual steps →
+      Runner.check invocation initial turns actual = .ok ()))
+  checkTheorem `Conformance.planning_runner (← `(
+    ∀ {invocation : Runner.Scenario} {start : Runner.State} {turns : List Conformance.Turn}
+        {actual : Runner.Observation} {steps : List Runner.Planning.StepView},
+      Conformance.Accepts (.planning invocation) (.runner start) turns (.planning actual steps) →
+      Conformance.Accepts (.runner invocation) (.runner start) turns (.runner actual)))
+
+example (invocation : Runner.Scenario) (start : Runner.State) (turns : List Conformance.Turn)
+    (actual : Runner.Observation) (steps : List Runner.Planning.StepView) :
+    Conformance.Accepts (.planning invocation) (.runner start) turns (.planning actual steps) ↔
+      start.scenario = invocation ∧ Conformance.World.Reachable start ∧
+        ∃ raw, turns = raw.map Conformance.Turn.runner ∧ Runner.Planning.Trace start raw actual steps :=
+  Iff.rfl
+
+open Runner Runner.WriteBoundary in
+private def checkLiteralBoundary : IO Unit := do
+  let .ok initial := create Crash.scenario
+    | throw <| IO.userError "Runner.WriteBoundary: cannot create the multipart runner"
+  let some opening := Crash.multipartBeforeCrash.head?
+    | throw <| IO.userError "Runner.WriteBoundary: missing multipart opening"
+  let shortWrite := { opening with
+    replies := opening.replies.map fun reply =>
+      if reply.request == .ptyWrite Crash.firstWrite then
+        { reply with response := .write (.accepted 2) }
+      else reply }
+  let (started, _) ← match evaluate initial shortWrite with
+    | .ok result => pure result
+    | .error cause => throw <| IO.userError s!"Runner.WriteBoundary: partial prefix: {cause}"
+  let turn : Runner.Turn := {
+    now := 1
+    wallStamp := opening.wallStamp
+    owner := opening.owner
+    paneLocked := true
+    drain := some (DrainInput.quiescent 1) }
+  let ready := prepareInbox (prepareTransport started turn).1 turn
+  let state := ready.state
+  let some proof := state.drainProof
+    | throw <| IO.userError "Runner.WriteBoundary: expected a newly acquired proof"
+  let write : WriteRequest := { Crash.firstWrite with offset := 2, bytes := Crash.firstWrite.bytes.drop 2 }
+  let placement : Storage.Placement := ⟨2, "session", "server", "tmux", "codex", opening.wallStamp,
+    0, .left, some ⟨"@1", "worker", "%2"⟩⟩
+  let binding := Binding.member placement
+  let owner := state.scenario.owner
+  let activity : Activity := ⟨state.outer.editorGeneration, proof.humanGeneration, proof.pointerGeneration,
+    state.outer.submitGeneration, proof.resizeSeq⟩
+  let anchor : Anchor := ⟨binding, activity, true, 0, 200⟩
+  let transaction : Transaction := {
+    mode := .immediate
+    busyWaitMs := 0
+    beganAt := 1
+    database := owner.database
+    owner := .verified owner
+    binding
+    queued := state.queued }
+  let readiness : Readiness := ⟨proof.instanceId, proof.turn, 2, 3, 4, .wouldBlock, .wouldBlock⟩
+  let evidence : Evidence := { transaction := some transaction, activity, observationGaps := 0, readiness }
+  let id := state.nextId
+  expectSuccess "Runner.WriteBoundary: a fresh drain authorizes the pinned suffix"
+    (validate state turn ready.due id write anchor evidence) ()
+  let reservedLater := state.queued.map (fun row => { row with
+    previewReservedAt := some "2026-02-03T01:02:11+00:00" })
+  for (label, request, input, failure) in [
+      ("unpinned bytes", { write with bytes := Crash.firstWrite.bytes }, evidence, Failure.requestMismatch),
+      ("missing immediate transaction", write, { evidence with transaction := none }, .transactionUnavailable),
+      ("nonzero busy wait", write, { evidence with transaction := some { transaction with busyWaitMs := 1 } },
+        .transactionMode),
+      ("changed database", write, { evidence with transaction := some { transaction with
+        database := { owner.database with instanceId := "replacement" } } }, .ownerMismatch),
+      ("changed ownership epoch", write, { evidence with transaction := some { transaction with
+        owner := .verified { owner with epoch := owner.epoch + 1 } } }, .ownerMismatch),
+      ("changed pane binding", write, { evidence with transaction := some { transaction with
+        binding := .member { placement with pane := some ⟨"@1", "worker", "%3"⟩ } } }, .bindingMismatch),
+      ("changed reservation", write, { evidence with transaction := some { transaction with
+        queued := reservedLater } }, .changedReservation),
+      ("stale drain turn", write, { evidence with readiness := { readiness with drainTurn := proof.turn + 1 } },
+        .staleDrain),
+      ("pointer changed", write, { evidence with activity := { activity with pointer := activity.pointer + 1 } },
+        .changedActivity),
+      ("outer input arrived", write, { evidence with readiness := { readiness with outer := .bytes [13] } },
+        .outerNotReady),
+      ("child output arrived", write, { evidence with readiness := { readiness with child := .bytes [65] } },
+        .childNotReady),
+      ("original deadline", write, { evidence with readiness := { readiness with syscallAt := 200 } }, .expired)] do
+    match validate state turn ready.due id request anchor input with
+    | .error actual => expectExact s!"Runner.WriteBoundary: {label}" actual failure
+    | .ok () => throw <| IO.userError s!"Runner.WriteBoundary: {label} authorized a write"
+  let consumed ← match consume state turn ready.due id write anchor evidence with
+    | .ok result => pure result
+    | .error cause => throw <| IO.userError s!"Runner.WriteBoundary: consume: {repr cause}"
+  expectExact "Runner.WriteBoundary: authorization clears its proof before the syscall"
+    (consumed.drainProof.isSome, consumed.visible, consumed.nextId) (false, state.visible, id)
+  match consume consumed turn ready.due id write anchor evidence with
+  | .error cause => expectExact "Runner.WriteBoundary: the same proof cannot authorize another write" cause .staleDrain
+  | .ok _ => throw <| IO.userError "Runner.WriteBoundary: reused a consumed proof"
+
+#eval checkLiteralBoundary
+
+open Runner Runner.WriteBoundary in
+run_cmd Elab.Command.liftTermElabM do
+  checkTheorem `Runner.WriteBoundary.consume_clears_drain (← `(
+    ∀ {state next : State} {turn : Runner.Turn} {due : Due} {id : RequestId}
+        {write : WriteRequest} {anchor : Anchor} {evidence : Evidence},
+      consume state turn due id write anchor evidence = .ok next → next.drainProof = none))
+  checkTheorem `Runner.WriteBoundary.consume_once (← `(
+    ∀ {state next : State} {turn : Runner.Turn} {due : Due} {id : RequestId}
+        {write : WriteRequest} {anchor : Anchor} {evidence : Evidence},
+      consume state turn due id write anchor evidence = .ok next →
+        consume next turn due id write anchor evidence = .error .staleDrain))
+
+open Runner Runner.WriteBoundary in
+example (state : State) (turn : Runner.Turn) (due : Due) (id : RequestId) (write : WriteRequest)
+    (anchor : Anchor) (evidence : Evidence) (result : Except Failure State) :
+    Conformance.Accepts (.writeBoundary due id write anchor) (.runner state)
+      [.writeBoundary turn evidence] (.writeBoundary result) ↔
+      consume state turn due id write anchor evidence = result :=
+  Iff.rfl
+
+private def checkRunnerResize : IO Unit := do
+  let fixture := Runner.Witness.pendingAccounting .member
+  let some opening := fixture.turns.head?
+    | throw <| IO.userError "Runner resize: missing initial child output"
+  let (before, _) ← match Runner.evaluate fixture.start { opening with service := false, replies := [] } with
+    | .ok result => pure result
+    | .error cause => throw <| IO.userError s!"Runner resize: initial child output: {cause}"
+  let owner := fixture.scenario.owner
+  let duplicate : Runner.Turn := {
+    now := 1
+    owner := .verified owner
+    wallStamp := opening.wallStamp
+    service := false
+    resize := some (8, 80) }
+  let (unchanged, _) ← match Runner.evaluate before duplicate with
+    | .ok result => pure result
+    | .error cause => throw <| IO.userError s!"Runner resize: duplicate size: {cause}"
+  let marks (state : Runner.State) :=
+    ((Runner.snapshot state).screenSeq, state.resizeSeq, state.childOutputWatermark)
+  expectExact "Runner resize: a duplicate report preserves all sequence evidence"
+    (unchanged.ptySize, marks unchanged) ((8, 80), marks before)
+  let resize : Runner.Turn := { duplicate with
+    now := 2
+    service := true
+    resize := some (8, 79)
+    paneLocked := true
+    drain := some (Runner.DrainInput.quiescent 2) }
+  let (resized, held) ← match Runner.evaluate unchanged resize with
+    | .ok result => pure result
+    | .error cause => throw <| IO.userError s!"Runner resize: changed size: {cause}"
+  let oldScreen := (Runner.snapshot unchanged).screenSeq
+  expectExact "Runner resize: a changed report advances only screen and resize evidence"
+    (resized.ptySize, marks resized) ((8, 79), oldScreen + 1, oldScreen + 1, unchanged.childOutputWatermark)
+  expectDecision "Runner resize: a fresh drain without child output cannot qualify after resizing"
+    (Runner.resizeOutputCurrent resized) false
+  expectExact "Runner resize: the due runner emits no reservation or literal before new child output" held []
+  let repeated := { duplicate with now := 3, resize := some (8, 79) }
+  let (sameSize, _) ← match Runner.evaluate resized repeated with
+    | .ok result => pure result
+    | .error cause => throw <| IO.userError s!"Runner resize: repeated changed size: {cause}"
+  expectExact "Runner resize: repeating the new size neither advances nor clears resize evidence"
+    (marks sameSize, Runner.resizeOutputCurrent sameSize) (marks resized, false)
+  let border := String.ofList (List.replicate 79 '─')
+  let screen := s!"\x1b[?1049h\x1b[?2004h\x1b[2J\x1b[5;1H{border}\r\n\x1b[1m›\x1b[0m \x1b[2mAsk Codex\x1b[0m\r\n{border}\r\n  GPT-6\x1b[6;3H"
+  let reservation : Queue.Reservation := ⟨2, 1, 1, 0, opening.wallStamp⟩
+  let reserve := Runner.Request.reserve owner reservation
+  let bytes := "\x1b[200~[cafleet #1 from #3] resume your work if something was running | body: hi\x1b[201~".toUTF8.data.toList
+  let message : Runner.MessagePart := ⟨⟨owner.database, 2⟩, 1, 1⟩
+  let write := Runner.Request.ptyWrite ⟨.message message, .literal, 1, 0, bytes⟩
+  let refreshed : Runner.Turn := { resize with
+    now := 252
+    resize := none
+    ptyReads := [screen.toUTF8.data.toList]
+    drain := some (Runner.DrainInput.quiescent 252)
+    replies := [⟨⟨1, 0⟩, reserve, .storage .committed⟩, ⟨⟨1, 1⟩, write, .outstanding⟩] }
+  let (resumed, emitted) ← match Runner.evaluate sameSize refreshed with
+    | .ok result => pure result
+    | .error cause => throw <| IO.userError s!"Runner resize: actual repaint: {cause}"
+  expectDecision "Runner resize: actual child output qualifies after the resize" (Runner.resizeOutputCurrent resumed) true
+  let requests := emitted.filter fun
+    | .request .. => true
+    | _ => false
+  expectExact "Runner resize: a verified repaint enables the pinned first literal"
+    requests [.request ⟨1, 0⟩ reserve, .request ⟨1, 1⟩ write]
+
+#eval checkRunnerResize
 
 private def checkMultipart : IO Unit := do
   let before ← match Runner.Multipart.verifyBeforeSubmit with
