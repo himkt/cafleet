@@ -59,21 +59,6 @@ private def evaluate (label : String) (state : State) (turn : Turn) : IO (State 
 private def prefixState (label : String) (branch : Branch) (length : Nat) : IO State := do
   (branch.turns.take length).foldlM (fun state turn => (·.1) <$> evaluate label state turn) initial
 
-private def queuedFixture (branch : Branch) : Branch :=
-  let turnWithMetadata (turn : Turn) : Turn := { turn with replies := turn.replies.map fun reply =>
-    let request := match reply.request with
-      | .receipt (.insert identity .deferred _) =>
-        let reason := if identity.key == "prompt:head" then "composer_geometry_unavailable" else "earlier_input"
-        .receipt (.insert identity .deferred { deferred := some (turn.wallStamp, reason) })
-      | .receipt (.deferred identity .beginAttempt _ wait) =>
-        let metadata : ReceiptMetadata := {
-          method := some .profile
-          deferred := some (turn.wallStamp, "composer_geometry_unavailable") }
-        .receipt (.deferred identity .beginAttempt metadata wait)
-      | other => other
-    { reply with request } }
-  { branch with turns := branch.turns.map turnWithMetadata }
-
 private def withResponse (turn : Turn) (response : Response) : Turn :=
   { turn with replies := turn.replies.map fun reply => { reply with response } }
 
@@ -185,7 +170,7 @@ private def checkSupersedingMenu : IO Unit := do
     (publications effects) [.inputResult row.key .ready (some "interaction_open") metadata]
 
 private def checkBeginRereads : IO Unit := do
-  let branch := queuedFixture (recoveredBegin true)
+  let branch := recoveredBegin true
   let before ← prefixState "committed begin awaiting reread" branch 5
   let turn ← fixtureItem branch.turns 5
   let row ← fixtureItem before.input.receipts 0
@@ -205,7 +190,7 @@ private def expiredHeadRequest (entry : InputService.Entry) : Request :=
     { entry.metadata with method := none, reason := some "delivery_budget_exhausted" } 1000)
 
 private def checkFinalizationFailure : IO Unit := do
-  let before ← prefixState "expired FIFO head" (queuedFixture atDeadline) 4
+  let before ← prefixState "expired FIFO head" atDeadline 4
   let attempt ← fixtureItem atDeadline.turns 4
   let after ← fixtureItem atDeadline.turns 5
   let entry ← fixtureItem before.input.entries 0
@@ -219,7 +204,7 @@ private def checkFinalizationFailure : IO Unit := do
   expect "permanent finalization failure issues no following reread" (requests effects) []
 
 private def checkFinalizationRetry : IO Unit := do
-  let before ← prefixState "expired FIFO head" (queuedFixture atDeadline) 4
+  let before ← prefixState "expired FIFO head" atDeadline 4
   let attempt ← fixtureItem atDeadline.turns 4
   let entry ← fixtureItem before.input.entries 0
   let request := expiredHeadRequest entry
@@ -511,7 +496,7 @@ private def checkRunnerReconciliation : IO Unit := do
   expect "follower service preserves the settled head" (resumed.input.receipts.head?.map (·.row)) (some settlement)
 
 private def checkQueuedReconciliation : IO Unit := do
-  let ready ← prefixState "reconciliation of a ready FIFO head" (queuedFixture commonQueue) 2
+  let ready ← prefixState "reconciliation of a ready FIFO head" commonQueue 2
   let head ← fixtureItem ready.input.receipts 0
   let follower ← fixtureItem ready.input.receipts 1
   let stamp := "2026-02-03T01:02:00+00:00"
@@ -529,7 +514,7 @@ private def checkQueuedReconciliation : IO Unit := do
 
 private def checkOrderlyShutdown : IO Unit := do
   let opening ← fixtureItem commonQueue.turns 0
-  let queued ← prefixState "shutdown with an ordinary FIFO" (queuedFixture commonQueue) 2
+  let queued ← prefixState "shutdown with an ordinary FIFO" commonQueue 2
   let head ← fixtureItem queued.input.receipts 0
   let follower ← fixtureItem queued.input.receipts 1
   let stopped := Input.Row.settled .notSubmitted
@@ -591,7 +576,7 @@ private def checkOrderlyShutdown : IO Unit := do
     ([record], [.inputResult receipt.key .uncertain (some "runner_stopped") uncertainMetadata], [])
 
 private def checkPendingBeginShutdown (committed : Bool) : IO Unit := do
-  let branch := queuedFixture (recoveredBegin committed)
+  let branch := recoveredBegin committed
   let pending ← prefixState "shutdown with begin still awaiting reread" branch 5
   let entry ← fixtureItem pending.input.entries 0
   let head ← fixtureItem pending.input.receipts 0

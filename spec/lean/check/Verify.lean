@@ -401,7 +401,7 @@ run_cmd Elab.Command.liftTermElabM do
       insertion key identity path .rolledBack = none))
   checkTheorem `Runner.lost_committed_insertion_binds (← `(
     ∀ (key : OperationKey) (identity : Input.Identity) (path : Input.Path),
-      insertion key identity path (.lostReply true) = some ⟨key, identity, initialReceipt path⟩))
+      insertion key identity path (.lostReply true) = some ⟨key, identity, initialReceipt path, {}⟩))
   checkTheorem `Runner.submit_at_deadline (← `(
     ∀ (active : ActiveWrite) (comparison : ComposerComparison) (verified locked : Bool) (bytes : List UInt8),
       submitRequest active active.deadline comparison verified locked bytes = none))
@@ -2354,7 +2354,7 @@ private def checkOrdinaryInput : IO Unit := do
   expectSuccess "Runner.preflight: changed payload can bind after rollback"
     (Runner.preflight key replacement 5 4 2 4 rolledBack.toList) (.new changed)
   let committed := Runner.insertion key first .immediate (.lostReply true)
-  let bound : Runner.Receipt := ⟨key, first, .inProgress⟩
+  let bound : Runner.Receipt := ⟨key, first, .inProgress, {}⟩
   expectExact "Runner.insertion: committed insertion binds even with a lost reply" committed (some bound)
   expectSuccess "Runner.preflight: changed digest conflicts after committed insertion"
     (Runner.preflight key replacement 5 4 2 4 committed.toList) (.bound bound false)
