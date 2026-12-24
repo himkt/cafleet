@@ -6,6 +6,7 @@ import Spec.Terminal
 import Spec.Detector.Registry
 import Spec.Drain
 import Spec.DirectorStatus
+import Spec.Events
 
 namespace Runner
 
@@ -40,11 +41,45 @@ structure OperationKey where
   key : String
   deriving DecidableEq, Repr
 
+structure ReceiptMetadata where
+  method : Option Events.DeliveryMethod := none
+  reason : Option String := none
+  deferred : Option (String × String) := none
+  stopCause : Option Events.StopCause := none
+  deriving DecidableEq, Repr
+
+def ReceiptMetadata.select (metadata : ReceiptMetadata) (method : Events.DeliveryMethod)
+    (reason : Option String) : ReceiptMetadata :=
+  { metadata with method := some method, reason }
+
+def ReceiptMetadata.clearSelection (metadata : ReceiptMetadata) : ReceiptMetadata :=
+  { metadata with method := none, reason := none }
+
+def ReceiptMetadata.enqueue (metadata : ReceiptMetadata) (stamp reason : String) : ReceiptMetadata :=
+  { metadata.clearSelection with deferred := metadata.deferred.or (some (stamp, reason)) }
+
+def ReceiptMetadata.cancel (metadata : ReceiptMetadata) (reason : String) : ReceiptMetadata :=
+  { metadata.clearSelection with reason := some reason, stopCause := none }
+
 structure Receipt where
   key : OperationKey
   identity : Input.Identity
   row : Input.Row
+  metadata : ReceiptMetadata := {}
   deriving DecidableEq, Repr
+
+def Receipt.eventReceipt (receipt : Receipt) : Option Events.Receipt := do
+  let state ← match receipt.row with
+    | .absent => none
+    | .ready => some .ready
+    | .inProgress => some .inProgress
+    | .uncertain => some .uncertain
+    | .accepted => some .accepted
+    | .settled .submitted => some .settledSubmitted
+    | .settled .notSubmitted => some .settledNotSubmitted
+    | .settled .abandonedUncertain => some .settledAbandoned
+  return ⟨receipt.identity.inputId, receipt.key.run, state, receipt.metadata.deferred,
+    receipt.metadata.method, receipt.metadata.reason, receipt.metadata.stopCause⟩
 
 namespace Housekeeping
 
@@ -129,6 +164,54 @@ inductive TransactionResult where
   | committed | rolledBack | contention | lostReply (committed : Bool) | failed
   deriving DecidableEq, Repr
 
+inductive AccountingPhase where
+  | begin | verify | update | commit
+  deriving DecidableEq, Repr
+
+inductive AccountingCode where
+  | busy | locked | other
+  deriving DecidableEq, Repr
+
+inductive AccountingRollback where
+  | notAttempted | succeeded (autocommit : Bool) | failed (autocommit : Bool)
+  deriving DecidableEq, Repr
+
+inductive AccountingObservation where
+  | committed (autocommit : Bool)
+  | failure (phase : AccountingPhase) (code : AccountingCode) (autocommit : Bool)
+      (rollback : AccountingRollback)
+  | unconfirmed (committed : Bool)
+  deriving DecidableEq, Repr
+
+inductive AccountingFailure where
+  | permanent | ambiguousCommit | rollbackFailure
+  deriving DecidableEq, Repr
+
+inductive AccountingDecision where
+  | committed | committedWithoutReply | retry
+  | fenced (discard : Bool) (reason : AccountingFailure)
+  deriving DecidableEq, Repr
+
+def AccountingObservation.classify : AccountingObservation → AccountingDecision
+  | .committed true => .committed
+  | .committed false => .fenced true .ambiguousCommit
+  | .unconfirmed true => .committedWithoutReply
+  | .unconfirmed false => .fenced false .ambiguousCommit
+  | .failure phase code autocommit rollback =>
+    let idle := match rollback with
+      | .notAttempted => autocommit
+      | .succeeded idle | .failed idle => idle
+    let clean := match autocommit, rollback with
+      | true, .notAttempted => phase != .commit
+      | false, .succeeded true => true
+      | _, _ => false
+    if (code == .busy || code == .locked) && clean then .retry
+    else
+      let reason := match rollback with
+        | .failed _ | .succeeded false => .rollbackFailure
+        | _ => if phase == .commit then .ambiguousCommit else .permanent
+      .fenced (!idle) reason
+
 inductive OwnerObservation where
   | verified (owner : Lifecycle.Ownership)
   | unverified
@@ -148,10 +231,12 @@ structure NativeCapability where
   deriving DecidableEq, Repr
 
 inductive ReceiptRequest where
-  | insert (identity : Input.Identity) (path : Input.Path)
-  | deferred (identity : Input.Identity) (change : Input.Change)
-  | read (identity : Input.Identity)
-  | record (identity : Input.Identity) (result : Input.Row)
+  | insert (identity : Input.Identity) (path : Input.Path) (metadata : ReceiptMetadata := {})
+  | deferred (identity : Input.Identity) (change : Input.Change) (metadata : ReceiptMetadata := {})
+      (waitMs : Nat := 0)
+  | read (identity : Input.Identity) (waitMs : Nat := 0)
+  | record (identity : Input.Identity) (result : Input.Row) (metadata : ReceiptMetadata := {})
+      (waitMs : Nat := 0) (expected : Option (Input.Row × String) := none)
   deriving DecidableEq, Repr
 
 inductive Request where
@@ -170,10 +255,16 @@ structure RequestId where
 
 inductive Response where
   | storage (result : TransactionResult)
+  | accounting (observed : AccountingObservation)
   | write (result : WriteResult)
-  | receipt (observed : Option (Input.Identity × Input.Row))
+  | receipt (observed : Option (Input.Identity × Input.Row)) (metadata : ReceiptMetadata := {})
   | noResponse | outstanding | processLost
   deriving DecidableEq, Repr
+
+def Response.accountingDecision : Response → AccountingDecision
+  | .accounting observed => observed.classify
+  | .noResponse | .processLost => .fenced false .ambiguousCommit
+  | _ => .fenced false .permanent
 
 structure Reply where
   id : RequestId
@@ -208,11 +299,32 @@ def DrainInput.quiescent (now : Nat) : DrainInput :=
     { startedAt := now, deadline := now + 200, mode := .retain, verifiedChatAt := none },
     [⟨now, facts, now⟩]⟩
 
+inductive ReceiptControl where
+  | query (key : OperationKey) (identity : Input.Identity) (deadline : Nat)
+  | reconcile (key : OperationKey) (identity : Input.Identity) (expected : Input.Row)
+      (disposition : Input.Disposition) (evidenceRef : String) (deadline : Nat)
+  | retire (key : OperationKey) (identity : Input.Identity) (disposition : Input.Disposition) (deadline : Nat)
+  deriving DecidableEq, Repr
+
+def ReceiptControl.key : ReceiptControl → OperationKey
+  | .query key .. | .reconcile key .. | .retire key .. => key
+
+inductive ReceiptControlResult where
+  | rejected (cause : String)
+  | missing
+  | present (receipt : Receipt) (stage : Events.Stage) (outputSequence : Option Nat)
+  | settled (identity : Input.Identity) (disposition : Input.Disposition)
+  | retired (identity : Input.Identity)
+  deriving DecidableEq, Repr
+
 inductive Effect where
   | request (id : RequestId) (request : Request)
   | forwardedOutput (bytes : List UInt8)
   | ownerFenced (owner : Lifecycle.Ownership)
+  | discardAccountingConnection
   | inputResult (key : OperationKey) (row : Input.Row) (diagnostic : Option String)
+      (metadata : ReceiptMetadata := {})
+  | receiptControlResult (key : OperationKey) (result : ReceiptControlResult)
   | housekeeping (action : Housekeeping.Action)
   | directorStatus (effect : DirectorStatus.Effect)
   | diagnostic (text : String)
@@ -241,12 +353,16 @@ structure Turn where
   planningPending : Bool := false
   reopen : Option Scenario := none
   submissions : List Submission := []
+  receiptControl : Option ReceiptControl := none
   nativeCapability : Option NativeCapability := none
   housekeeping : Option Housekeeping.Evidence := none
   directorStatus : Option DirectorHost := none
   replies : List Reply := []
 
 attribute [spec_entry] Scenario RecipientKey OperationKey MessagePart WriteRequest WriteResult
-  Accounting Request RequestId Response Effect DrainInput DrainInput.quiescent DirectorHost NativeCapability Turn
+  ReceiptMetadata Receipt Receipt.eventReceipt ReceiptRequest Accounting Request RequestId Response Effect
+  ReceiptControl ReceiptControlResult
+  DrainInput DrainInput.quiescent DirectorHost NativeCapability Turn
+  AccountingObservation.classify Response.accountingDecision
 
 end Runner

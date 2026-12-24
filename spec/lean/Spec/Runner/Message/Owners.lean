@@ -96,6 +96,14 @@ theorem request_local {operation : Request}
     {preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)}
     (safe : LocalJournal key state) : LocalJournal key (request state turn operation preview).state := safe
 
+theorem abandon_step_local {entry : RequestId × Request} (safe : LocalJournal key state) :
+    LocalJournal key (abandonOutstandingStep turn state entry) := by
+  obtain ⟨id, operation⟩ := entry
+  cases operation <;> try exact safe
+  next write =>
+    cases target : write.target <;> simp only [abandonOutstandingStep, target]
+    all_goals first | exact safe | (apply append <;> exact safe)
+
 theorem completeNotification_local (safe : LocalJournal key state) :
     LocalJournal key (completeNotification state turn active part).1 := by
   unfold completeNotification
@@ -127,6 +135,18 @@ theorem stopNotification_local (safe : LocalJournal key state) :
   · rw [ite_eq_left missing]
     exact append safe safe
   rw [ite_eq_right missing]
+  let attempt := if ambiguous || active.effective then active.attemptedAt else none
+  let planned := match attempt with
+    | some stamp => (Request.uncertain state.scenario.owner active.reservation stamp,
+        Queue.uncertain state.queued active.reservation stamp)
+    | none => (Request.release state.scenario.owner active.reservation,
+        Queue.release state.queued active.reservation)
+  by_cases lost : ((request state turn planned.1).response == .processLost) = true
+  · dsimp only [planned, attempt] at lost
+    erw [ite_eq_left lost]
+    apply append <;> exact safe
+  dsimp only [planned, attempt] at lost
+  erw [ite_eq_right lost]
   have finish (next : State) (effect : Effect) (recorded : List Effect)
       (stable : LocalJournal key next) :
       LocalJournal key (match closeInterrupted active.write turn.now ambiguous with
@@ -164,6 +184,10 @@ theorem resolveNotificationWrite_local (safe : LocalJournal key state) :
 
 theorem advanceNotification_local (safe : LocalJournal key state) :
     LocalJournal key (advanceNotification state turn active echoChecked).1 := by
+  have selected (guard : Bool) (yes no : State × List Effect)
+      (onTrue : LocalJournal key yes.1) (onFalse : LocalJournal key no.1) :
+      LocalJournal key (if guard then yes else no).1 := by
+    split <;> assumption
   unfold advanceNotification
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   repeat' first
@@ -171,6 +195,8 @@ theorem advanceNotification_local (safe : LocalJournal key state) :
     | (apply append <;> exact safe)
     | (apply resolveNotificationWrite_local; exact safe)
     | (apply stopNotification_local; exact safe)
+    | (apply abandon_step_local; exact safe)
+    | apply selected
     | split
 
 theorem startPart_local (safe : LocalJournal key state) :
@@ -202,7 +228,8 @@ theorem serviceClosing_local (safe : LocalJournal key state) :
     LocalJournal key (serviceClosing state turn).1 := by
   unfold serviceClosing
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  repeat' first | exact safe | (apply crash <;> first | exact safe | rfl) | apply resolveClosing_local | split
+  repeat' first | exact safe | (apply crash <;> first | exact safe | rfl) |
+    (apply abandon_step_local; exact safe) | apply resolveClosing_local | split
 
 theorem resolveEnter_local (safe : LocalJournal key state) :
     LocalJournal key (resolveEnter state turn requestId write result) := by
@@ -216,7 +243,8 @@ theorem serviceEnter_local (safe : LocalJournal key state) :
     LocalJournal key (serviceEnter state turn due editor).1 := by
   unfold serviceEnter
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  repeat' first | exact safe | (apply resolveEnter_local; exact safe) | split
+  repeat' first | exact safe | (apply resolveEnter_local; exact safe) |
+    (apply abandon_step_local; exact safe) | split
 
 end LocalJournal
 

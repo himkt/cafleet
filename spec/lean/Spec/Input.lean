@@ -101,6 +101,9 @@ def Check.writable (g : Check) (i : Identity) (deadline : Nat) : Prop :=
 def Check.locked (g : Check) (i : Identity) : Prop :=
   g.excludes i ∧ g.paneLocked = true ∧ g.synchronized = true
 
+inductive BookkeepingFailure where
+  | missing | conflicting | permanent
+
 inductive Event where
   | immediateInsert | enqueue | lostInsert (path : Path) (committed : Bool)
   | existing (request : Identity) (result : Row) | conflict (request : Identity)
@@ -110,6 +113,7 @@ inductive Event where
   | confirmBegin | confirmRestore | publish | expire | suspend
   | zeroWrite | firstBytes (bytes : Nat) | unknownWrite | suffix (bytes : Nat)
   | stopImmediate | interrupt | bookkeepingFailed | accepted | uncertain
+  | bookkeepingFence (failure : BookkeepingFailure)
   | requeueImmediate | lostRequeue (committed : Bool)
   | reconcile (result : Disposition) | retire | crash | takeover
 
@@ -211,6 +215,12 @@ inductive Step (i : Identity) : State → Event → State → Prop where
       (exact : src.row = c.source ∨ src.row = c.destination) :
       Step i (owned i src.row (.pending c d)) .expire
         (owned i src.row (.pending (.settle src) d))
+  | shutdownPending {g : Check} {d : Nat} {c : Change} {src : Source}
+      (proof : g.zero i)
+      (unresolved : c = .beginAttempt ∨ c = .restore)
+      (exact : src.row = c.source ∨ src.row = c.destination) :
+      Step i (owned i src.row (.pending c d)) (.retain (.settle src))
+        (owned i src.row (.pending (.settle src) d))
   | publish {g : Check} {d : Nat} {src : Source} (owner : g.observed = i) :
       Step i (owned i (.settled .notSubmitted) (.pending (.settle src) d)) .publish
         (owned i (.settled .notSubmitted) .cached)
@@ -236,6 +246,8 @@ inductive Step (i : Identity) : State → Event → State → Prop where
   | bookkeepingFailed {b : Progress} :
       Step i (owned i .inProgress (.stopped b)) .bookkeepingFailed
         (owned i .inProgress (.stopped b))
+  | bookkeepingFence {s : State} (failure : BookkeepingFailure) (inactive : s.live.permit = false) :
+      Step i s (.bookkeepingFence failure) { s with live := .fenced }
   | accepted {g : Check} {d n : Nat} (owner : g.observed = i) :
       Step i (owned i .inProgress (.writing d n)) .accepted
         (owned i .accepted (.stopped (.positive n)))

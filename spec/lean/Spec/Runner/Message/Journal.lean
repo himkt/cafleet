@@ -31,6 +31,9 @@ theorem prepareTransport_local (safe : LocalJournal key state)
     unfold observed
     split <;> exact ingested
   unfold prepareTransport
+  dsimp only
+  split
+  · exact reopen_local safe admitted
   apply fold_local _ _ (fun s reply => lateReply s turn reply state.pending.isNone)
   · intro s reply replySafe
     exact lateReply_local replySafe
@@ -40,7 +43,7 @@ theorem prepareTransport_local (safe : LocalJournal key state)
 theorem prepareInbox_local (safe : LocalJournal key state) :
     LocalJournal key (prepareInbox state turn).state := by
   let closed := serviceClosing state turn
-  let human := if closed.1.status == .running && !closed.1.transportStopped then
+  let human := if closed.1.status == .running && !closed.1.transportStopped && !closed.1.processLost then
     forwardHuman closed.1 turn else (closed.1, [])
   have closedSafe : LocalJournal key closed.1 := serviceClosing_local safe
   have humanSafe : LocalJournal key human.1 := by
@@ -87,7 +90,11 @@ theorem serviceInbox_local {prepared : PreparedInbox} (safe : LocalJournal key p
   split
   · exact serviceOrdinary_local (servicePending_local safe)
   split
-  · exact safe
+  · split
+    · exact serviceOrdinary_local safe
+    · exact safe
+  split
+  · exact serviceOrdinary_local safe
   let entered := serviceEnter state turn due editor
   have entering : LocalJournal key entered.1 := serviceEnter_local safe
   split
@@ -96,15 +103,25 @@ theorem serviceInbox_local {prepared : PreparedInbox} (safe : LocalJournal key p
     (entered.1.notification.isSome || entered.1.occupied.isSome || entered.1.frozen.isSome)
   have served : LocalJournal key ordinary.1 := serviceOrdinary_local entering
   split
+  · exact served
+  split
   · exact advanceNotification_local served
   split
   · exact startNotification_local served
   · exact served
 
+theorem finishProcessLoss_local (safe : LocalJournal key state) :
+    LocalJournal key (finishProcessLoss state turn) := by
+  have observed : LocalJournal key (abandonOutstanding state turn) := abandonOutstanding_local safe
+  unfold finishProcessLoss
+  apply crash <;> first | exact observed | rfl
+
 theorem finishPrepared_local {before : State} {drainedAtDecision : Bool}
     (safe : LocalJournal key state) :
     LocalJournal key (finishPrepared before state turn drainedAtDecision).1 := by
   unfold finishPrepared
+  split
+  · exact finishProcessLoss_local safe
   split
   · have started : LocalJournal key (beginDirectorStatus state {turn with shutdown := true}).1 :=
       beginDirectorStatus_local safe
@@ -116,6 +133,8 @@ theorem service_local (safe : LocalJournal key state) (admitted : entryAdmissibl
   have transported := prepareTransport_local safe admitted
   unfold service
   dsimp only
+  split
+  · exact finishProcessLoss_local transported
   split
   · exact shutdown_local (beginDirectorStatus_local transported)
   · apply finishPrepared_local

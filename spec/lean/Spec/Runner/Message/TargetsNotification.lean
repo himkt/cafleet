@@ -82,6 +82,12 @@ theorem stopLocal {active : Notification} {state : State} {key : RecipientKey}
     cases attempt <;> trivial
   let sent := request state turn planned.1
   have sentLocal : At key sent.state := requestLocal safe operationSafe
+  by_cases lost : (sent.response == .processLost) = true
+  · dsimp only [sent, planned, attempt] at lost
+    erw [ite_eq_left lost]
+    exact fenceLocal (state := sent.state) (owner := state.scenario.owner) sentLocal
+  dsimp only [sent, planned, attempt] at lost
+  erw [ite_eq_right lost]
   have occupiedStable (next : State) (stable : At key next) :
       At key (if unknown || active.effective then
         match active.write.target with

@@ -41,6 +41,10 @@ theorem stopNotification_passive (safe : Passive recipient state)
     | none => (.release state.scenario.owner active.reservation,
         Queue.release state.queued active.reservation)
   let sent := request state turn planned.1
+  change Passive recipient (if sent.response == Response.processLost then
+    (_ : State × List Effect) else _).1
+  split
+  · exact journal_passive (fenced_passive (state := sent.state) safe) rfl
   have storedOther {queued : List Storage.MessageRow} (stored : planned.2 = .ok queued) :
       queued.filter (·.recipient == recipient) = passiveRows recipient state.messages := by
     rw [← safe.rows]
@@ -158,21 +162,31 @@ theorem advanceNotification_passive (safe : Passive recipient state)
         (foreign : next.reservation.recipient ≠ recipient) :
         Preserved recipient (issued next write preview).state :=
       ⟨note_passive (state := state) (next := next) safe foreign⟩
+    have abandoned {next : Notification} {write : WriteRequest} {preview}
+        (foreign : next.reservation.recipient ≠ recipient) :
+        let sent := issued next write preview
+        Preserved recipient (abandonOutstandingStep turn sent.state (sent.id, .ptyWrite write)) :=
+      ⟨abandonOutstandingStep_passive (note_passive (state := state) (next := next) safe foreign)⟩
     have processed {next : Notification} {write : WriteRequest} {preview} {result : WriteResult}
         (foreign : next.reservation.recipient ≠ recipient) :
         let sent := issued next write preview
         Preserved recipient (resolveNotificationWrite sent.state turn next sent.id write result).1 :=
       ⟨resolveNotificationWrite_passive
         (note_passive (state := state) (next := next) safe foreign) foreign⟩
+    have branch {condition : Prop} [Decidable condition] {yes no : State × List Effect}
+        (left : Preserved recipient yes.1) (right : Preserved recipient no.1) :
+        Preserved recipient (if condition then yes else no).1 := by
+      split <;> assumption
     repeat' first
       | exact ⟨stopNotification_passive safe different⟩
       | exact ⟨stopNotification_passive safe (other (echoedReservation (by assumption)))⟩
-      | (first | apply offered | apply processed) <;>
+      | (first | apply offered | apply processed | apply abandoned) <;>
         first
         | exact other ((stampedReservation _).trans (echoedReservation (by assumption)))
         | exact other (stampedReservation active)
         | exact other (echoedReservation (by assumption))
         | exact different
+      | apply branch
       | split
 
 private theorem startPart_passive {insertion : String} (safe : Passive recipient state)

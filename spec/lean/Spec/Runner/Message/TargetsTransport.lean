@@ -2,30 +2,6 @@ import Spec.Runner.Message.TargetsNotification
 
 namespace Runner.Message.Targets
 
-private theorem abandonOutstandingStepLocal {key : RecipientKey} {state : State}
-    {turn : Turn} {entry : RequestId × Request}
-    (safe : At key state) (entryLocal : RequestLocal key entry.2) :
-    At key (abandonOutstandingStep turn state entry) := by
-  obtain ⟨id, operation⟩ := entry
-  cases operation <;> try exact safe
-  case ptyWrite write =>
-    have recorded : At key (recordWrite state id write .possibleIO).1 :=
-      recordWriteLocal safe entryLocal
-    unfold abandonOutstandingStep
-    dsimp only
-    split <;> try exact recorded
-    refine ⟨recorded.awaiting, recorded.closing, ?_, recorded.enter, recorded.occupied, recorded.writes,
-      recorded.frozen⟩
-    intro active present
-    change (state.notification.map _) = some active at present
-    cases previous : state.notification with
-    | none => simp [previous] at present
-    | some old =>
-      have oldLocal := safe.notification old previous
-      rw [previous] at present
-      simp only [Option.map_some, Option.some.injEq] at present
-      split at present <;> cases present <;> exact oldLocal
-
 theorem abandonOutstandingLocal {key : RecipientKey} {state : State} {turn : Turn}
     (safe : At key state) : At key (abandonOutstanding state turn) := by
   have fold (entries : List (RequestId × Request)) (current : State)
@@ -71,6 +47,8 @@ private theorem lateReplyLocal {key : RecipientKey} {state : State} {turn : Turn
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   split
   · exact safe
+  split
+  · exact safe
   rename_i absent
   have present : (reply.id, reply.request) ∈ state.awaiting := by simpa using absent
   let current := { state with awaiting := state.awaiting.filter (· != (reply.id, reply.request)) }
@@ -78,6 +56,10 @@ private theorem lateReplyLocal {key : RecipientKey} {state : State} {turn : Turn
     refine ⟨?_, safe.closing, safe.notification, safe.enter, safe.occupied, safe.writes, safe.frozen⟩
     intro entry found
     exact safe.awaiting entry (List.mem_filter.mp found).1
+  split
+  · exact abandonOutstandingStepLocal
+      (show At key {current with processLost := true} from filtered)
+      (safe.awaiting (reply.id, reply.request) present)
   split
   · rename_i write issued
     have writeLocal : TargetLocal key write.target := by
@@ -127,6 +109,10 @@ private theorem foldLocal {α : Type} {key : RecipientKey}
 
 theorem prepareTransportLocal {key : RecipientKey} {state : State} {turn : Turn}
     (safe : At key state) : At key (prepareTransport state turn).1 := by
+  unfold prepareTransport
+  dsimp only
+  split
+  · exact reopenLocal safe
   let opened := reopen state turn
   let handled := serviceHousekeeping opened.1 turn
   let output := ingest handled.1 turn

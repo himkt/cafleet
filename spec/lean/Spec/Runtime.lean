@@ -1,5 +1,6 @@
 import Spec.Events
 import Spec.ControlFrame
+import Spec.Detector
 
 namespace Runtime
 
@@ -43,6 +44,7 @@ inductive Effect where
   | creationResult (result : Completion)
   | transportInput (requested accepted : List UInt8)
   | transportOutput (bytes : List UInt8)
+  | screenObserved (sequence : UInt64) (idle : Bool)
   | outerEof
   | eventQueued (kind : Events.Kind)
   | eventTransaction (sequence deadline : Nat)
@@ -122,6 +124,18 @@ inductive Phase where
   | done (result : Completion)
   deriving Repr
 
+structure ScreenMonitor where
+  terminal : Option Terminal.State := none
+  episodes : Detector.EpisodeState := {}
+  openingEvidence : Option Events.Evidence := none
+  pending : List Events.Transition := []
+  refresh : Bool := false
+
+instance : Repr ScreenMonitor where
+  reprPrec monitor _ :=
+    repr (monitor.terminal.map Terminal.snapshot, monitor.episodes.active.map (·.sequence),
+      monitor.openingEvidence, monitor.pending.length, monitor.refresh)
+
 structure State where
   durable : Events.State
   phase : Phase
@@ -134,6 +148,7 @@ structure State where
   cleanupComplete : Bool := false
   cleanupDiagnostics : List String := []
   outputSeq : UInt64 := 0
+  screen : ScreenMonitor := {}
   deriving Repr
 
 structure CreationDescriptor where
@@ -211,6 +226,7 @@ inductive Action where
   | observe (transition : Events.Transition)
   | transport (reads : List Lifecycle.OuterRead) (written : Nat)
       (childOutput : List UInt8) (displayAccepted : Nat) (observationSeq : UInt64)
+  | resize (rows cols : Nat) (observationSeq : UInt64)
   | service (worker : Option WorkerEvidence) (shutdown : Option ShutdownTurn)
   | stop (evidence : StopEvidence)
   | ownerLost (observed : Lifecycle.ProcessEvidence)
@@ -234,6 +250,8 @@ structure Visible where
   pendingEvents : Nat
   unsavedEvents : Nat
   outputSeq : UInt64
+  interactionHeld : Bool
+  measuredInteraction : Option (Nat × String)
   deriving Repr
 
 inductive Observation where
@@ -243,8 +261,12 @@ inductive Observation where
 
 def visible (state : State) : Visible :=
   ⟨state.durable.run, state.durable.events, state.durable.interactions, state.durable.messages,
-    state.durable.inputs, state.cleanupComplete, state.cleanupDiagnostics, state.writer.queue.length,
-    state.writer.unsaved, state.outputSeq⟩
+    state.durable.inputs, state.cleanupComplete, state.cleanupDiagnostics,
+    state.writer.queue.length + state.screen.pending.length,
+    state.writer.unsaved, state.outputSeq,
+    state.screen.episodes.active.isSome || state.screen.episodes.candidate.isSome,
+    (if Events.writeHoldsInput state.writer || !state.screen.pending.isEmpty then none
+      else Detector.measuredInteraction state.screen.episodes)⟩
 
 private def check (p : Bool) (error : String) : Except String Unit :=
   if p then .ok () else .error error
@@ -484,8 +506,103 @@ private def queueEvent (state : State) (transition : Events.Transition) :
   let gapWall := if !held && Events.writeHoldsInput writer then some transition.observedAt else state.gapWall
   return ({state with writer, gapWall}, effects)
 
+private def frameSequence (frame : Terminal.Snapshot) : Except String UInt64 := do
+  check (frame.screenSeq < 18446744073709551616) "child output observation sequence exhausted"
+  return UInt64.ofNat frame.screenSeq
+
+private def episodeClassification (episode : Detector.Episode) : Except String Events.Classification :=
+  match episode.opening.kind with
+  | .permission => .ok .permissionRequest
+  | .question => .ok .question
+  | .unknownInteraction => .ok .unknownInteraction
+  | _ => .error "noninteraction opened a detector episode"
+
+private def episodeTransition (run : Events.Run) (wall : String) (current : Events.Evidence)
+    (previous : Option Events.Evidence) (event : Detector.EpisodeEvent) :
+    Except String Events.Transition := do
+  let (body, evidence) ← match event with
+    | .opened episode =>
+      pure (Events.EventBody.opened episode.sequence (← episodeClassification episode), current)
+    | .closed episode reason => do
+      let classification ← episodeClassification episode
+      match reason with
+      | "not_visible" => pure (.closed episode.sequence classification .notVisible, current)
+      | "superseded" =>
+        let some opening := previous | throw "superseded episode lacks opening evidence"
+        pure (.closed episode.sequence classification .superseded, opening)
+      | _ => throw "unexpected detector episode close reason"
+  return ⟨run.owner.runId, 0, wall, evidence, body⟩
+
+private def ScreenMonitor.pause (screen : ScreenMonitor) : ScreenMonitor :=
+  {screen with
+    episodes := {screen.episodes with
+      active := screen.episodes.active.map fun active => {active with visible := false}
+      candidate := none
+      clearSince := none}
+    refresh := true}
+
+private def flushScreenTransitions (state : State) : Except String (State × List Effect) := do
+  let mut next := state
+  let mut remaining := state.screen.pending
+  let mut effects := []
+  for transition in state.screen.pending do
+    if Events.writeHoldsInput next.writer then break
+    let (updated, emitted) ← queueEvent next transition
+    effects := effects ++ emitted
+    next := updated
+    if !emitted.contains (.eventQueued transition.body.kind) then
+      next := {next with screen := next.screen.pause}
+      break
+    remaining := remaining.drop 1
+  return ({next with screen := {next.screen with pending := remaining}}, effects)
+
+private def observeFrame (state : State) (wall : String) (frame : Terminal.Snapshot)
+    (idle : Bool) : Except String (State × List Effect) := do
+  if Events.writeHoldsInput state.writer || !state.screen.pending.isEmpty then
+    return ({state with screen := state.screen.pause}, [])
+  let run := state.durable.run
+  let sequence ← frameSequence frame
+  let backend ← Detector.Backend.parse run.backend
+  let (observation, semantic) := Detector.inspectFrame backend .member frame
+  let (episodes, events) := Detector.observeEpisode state.screen.episodes state.now observation semantic
+  let effects := [Effect.screenObserved sequence idle]
+  if events.isEmpty then
+    return ({state with screen := {state.screen with episodes, refresh := false}}, effects)
+  let current ← Events.lifecycleEvidence run observation.ruleId sequence
+  let pending ← events.mapM (episodeTransition run wall current state.screen.openingEvidence)
+  let screen := {state.screen with
+    episodes
+    openingEvidence := if episodes.active.isSome then some current else none
+    pending
+    refresh := false}
+  let (next, emitted) ← flushScreenTransitions {state with screen}
+  return (next, effects ++ emitted)
+
+private def idleObservation (state : State) (wall : String) :
+    Except String (State × List Effect) := do
+  let (next, effects) ← flushScreenTransitions state
+  if !next.screen.refresh && !Detector.recheckDue next.screen.episodes next.now then
+    return (next, effects)
+  let some terminal := next.screen.terminal | return (next, effects)
+  let (observed, emitted) ← observeFrame next wall (Terminal.snapshot terminal) true
+  return (observed, effects ++ emitted)
+
+private def resize (state : State) (rows cols : Nat) (claimed : UInt64) (wall : String)
+    (classify : Bool) : Except String (State × List Effect) := do
+  let terminal ← match state.screen.terminal with
+    | none => Terminal.initial rows cols
+    | some terminal => Terminal.resize terminal rows cols
+  let frame := Terminal.snapshot terminal
+  let sequence ← frameSequence frame
+  check (sequence == claimed) "child output observation sequence changed"
+  let episodes := {state.screen.episodes with
+    active := state.screen.episodes.active.map fun active => {active with visible := false}}
+  let next := {state with screen := {state.screen with terminal := some terminal, episodes}, outputSeq := sequence}
+  if classify then idleObservation next wall else return (next, [])
+
 private def transport (state : State) (reads : List Lifecycle.OuterRead) (written : Nat)
-    (childOutput : List UInt8) (displayAccepted : Nat) (observeSeq : UInt64) :
+    (childOutput : List UInt8) (displayAccepted : Nat) (observeSeq : UInt64)
+    (wall : String) (classify : Bool) :
     Except String (State × List Effect) := do
   let outer ← Lifecycle.transportTick state.outer reads written
   let received := reads.flatMap fun read =>
@@ -493,13 +610,30 @@ private def transport (state : State) (reads : List Lifecycle.OuterRead) (writte
   let requested := state.outer.queue ++ received
   let queued := state.display ++ childOutput
   check (queued.length <= 262144 && displayAccepted <= queued.length) "invalid outer display write count"
-  check (if childOutput.isEmpty then observeSeq == state.outputSeq else observeSeq > state.outputSeq)
-    "child output observation sequence changed"
   let effects := (if requested.isEmpty then [] else [Effect.transportInput requested outer.written]) ++
     (if displayAccepted == 0 then [] else [.transportOutput (queued.take displayAccepted)]) ++
     (if outer.eofReported && (!state.outer.eof || !state.outer.queue.isEmpty) then [.outerEof] else [])
-  return ({state with outer := outer.state, display := queued.drop displayAccepted, outputSeq := observeSeq},
-    effects)
+  let next := {state with outer := outer.state, display := queued.drop displayAccepted}
+  if childOutput.isEmpty then
+    check (observeSeq == state.outputSeq) "child output observation sequence changed"
+    if classify then
+      let (observed, emitted) ← idleObservation next wall
+      return (observed, effects ++ emitted)
+    return (next, effects)
+  let some terminal := state.screen.terminal | throw "child output requires a raw viewport"
+  let (terminal, frames) := Terminal.feed terminal ⟨childOutput.toArray⟩
+  let sequence ← frameSequence (Terminal.snapshot terminal)
+  check (sequence == observeSeq) "child output observation sequence changed"
+  let (ready, pendingEffects) ← flushScreenTransitions
+    {next with screen := {next.screen with terminal := some terminal}, outputSeq := sequence}
+  let mut next := ready
+  let mut emitted := effects ++ pendingEffects
+  if classify then
+    for frame in frames do
+      let (observed, frameEffects) ← observeFrame next wall frame false
+      next := observed
+      emitted := emitted ++ frameEffects
+  return (next, emitted)
 
 private def freshGapEvent (state : State) (wall : String) :
     Except String Events.Transition := do
@@ -528,6 +662,9 @@ private def serviceWriter (state : State) (observation : Option WorkerEvidence)
   let deadline := Events.writeDeadline state.now stopAt
   let result ← Events.serviceWriter state.durable writer context state.now stopAt observed.reply
     observed.replacement wall
+  let counted := if result.writer.fenced then
+    {result.writer with unsaved := result.writer.unsaved + state.screen.pending.length}
+    else result.writer
   let replacementEffects := if result.replacement.isSome then
     [Effect.eventTransaction sequence (Events.writeDeadline (max state.now observed.reply.responseAt) stopAt)]
     else []
@@ -535,19 +672,22 @@ private def serviceWriter (state : State) (observation : Option WorkerEvidence)
   let newHold := !Events.writeHoldsInput writer && hasHold
   let diagnostic := match result.effect with
     | .fenceAndCount =>
-      result.writer.writerDiagnostic.toList.map (Effect.writerFenced result.writer.unsaved)
+      counted.writerDiagnostic.toList.map (Effect.writerFenced counted.unsaved)
     | .retrySame => [Effect.writerRetry sequence result.writer.retryAt]
     | _ => []
   let heldEffects := if newHold then [Effect.holdProgrammaticInput] else []
   let replied := if result.replacement.isSome then
     observed.replacement.elim observed.reply.responseAt Events.CommitObservation.responseAt
     else observed.reply.responseAt
+  let screen := if counted.fenced then {state.screen.pause with pending := []}
+    else if newHold then state.screen.pause else state.screen
   let next := {
     state with
     durable := result.state
-    writer := result.writer
+    writer := counted
     now := replied
     gapWall := if newHold then some wall else state.gapWall
+    screen
   }
   let effects := [Effect.eventTransaction sequence deadline] ++ replacementEffects ++
     eventEffects state.durable result.state ++ diagnostic ++ heldEffects
@@ -585,23 +725,31 @@ private def recordNativeExit (state : State) (native : Lifecycle.NativeExit) (wa
   let run := state.durable.run
   let openEpisode := state.durable.interactions.find? (fun i =>
     i.runId == run.owner.runId && i.closed.isNone)
-  let mut next := state
-  let mut effects := []
-  if let some interaction := openEpisode then
-    let closed : Events.Transition := ⟨run.owner.runId, 0, wall, interaction.openingEvidence,
-      .closed interaction.episode interaction.classification .processExited⟩
-    let (after, emitted) ← queueEvent next closed
-    next := after
-    effects := effects ++ emitted
+  let (episodes, events) := Detector.closeEpisode state.screen.episodes true false
+  let next := {state with screen := {state.screen with episodes, openingEvidence := none, refresh := false}}
+  let closing ← match events with
+    | [.closed active _] => do
+      let some evidence := state.screen.openingEvidence | throw "exiting episode lacks opening evidence"
+      pure (some (Events.Transition.mk run.owner.runId 0 wall evidence
+        (.closed active.sequence (← episodeClassification active) .processExited)))
+    | [] => pure (openEpisode.bind fun interaction =>
+      if (state.writer.queue ++ state.screen.pending).any (fun transition => match transition.body with
+          | .closed episode _ _ => episode == interaction.episode
+          | _ => false) then none
+      else some ⟨run.owner.runId, 0, wall, interaction.openingEvidence,
+        .closed interaction.episode interaction.classification .processExited⟩)
+    | _ => throw "invalid detector process-exit transition"
   let results ← Events.unpublishedResults next.durable (activeReceipts next)
   let evidence ← Events.lifecycleEvidence run "runner-lifecycle" state.outputSeq
   let required := results.filter fun result =>
-    !next.writer.queue.any (fun already => already.body == result)
-  for body in required ++ [nativeExitBody native] do
-    let (after, emitted) ← queueEvent next ⟨run.owner.runId, 0, wall, evidence, body⟩
-    next := after
-    effects := effects ++ emitted
-  return (next, effects)
+    !(next.writer.queue ++ next.screen.pending).any (fun already => already.body == result)
+  let terminal := (required ++ [nativeExitBody native]).map fun body =>
+    Events.Transition.mk run.owner.runId 0 wall evidence body
+  let pending := next.screen.pending ++ closing.toList ++ terminal
+  if next.writer.fenced then
+    let writer := {next.writer with unsaved := next.writer.unsaved + pending.length}
+    return ({next with writer, screen := {next.screen with pending := []}}, [])
+  flushScreenTransitions {next with screen := {next.screen with pending}}
 
 private def stopStart (state : State) (report : StopEvidence) (wall : String) :
     Except String (State × List Effect) := do
@@ -708,7 +856,7 @@ private def shutdownStep (state : State) (entered : Shutdown) (observed : Shutdo
     check (joinedAt >= cleanup.deadlines.storage && joinedAt <= state.now &&
       joinedAt <= cleanup.deadlines.join) "writer did not join within its deadline"
     effects := effects ++ [.stopWriter cleanup.deadlines.storage cleanup.deadlines.join]
-    let unsaved := next.writer.queue.length + next.writer.unsaved
+    let unsaved := next.writer.queue.length + next.screen.pending.length + next.writer.unsaved
     let gap := if next.writer.gapStarted.isSome then next.writer.gapCount else 0
     if joinedAt > cleanup.deadlines.storage then
       cleanup := {cleanup with errors := cleanup.errors ++ ["shutdown exceeded its original storage deadline"]}
@@ -716,7 +864,8 @@ private def shutdownStep (state : State) (entered : Shutdown) (observed : Shutdo
       let detail := s!"pending events={unsaved} unsaved observation gap={gap}"
       cleanup := {cleanup with errors := cleanup.errors ++ [detail]}
       effects := effects ++ [.diagnostic detail]
-    next := {next with writer := {next.writer with queue := [], unsaved := unsaved}}
+    let writer := {next.writer with queue := [], unsaved := unsaved}
+    next := {next with writer, screen := {next.screen with pending := []}}
     cleanup := {cleanup with writerJoined := true}
   else check observed.joinedAt.isNone "writer join result has no due operation"
   if cleanup.ptyClosed && cleanup.outputEnded && cleanup.writerJoined then
@@ -880,12 +1029,16 @@ def initial (scenario : Scenario) (durable : Events.State) (now : Nat)
       check (id == run.owner.runId && run.owner.epoch > 0 && now < limit)
         "recovery requires a recorded run within its original deadline"
       pure .recoverable
+  let nextEpisode := durable.interactions.foldl
+    (fun next interaction => if interaction.runId == run.owner.runId then max next (interaction.episode + 1)
+      else next) 1
   return {
     durable := durable
     phase := phase
     now := now
     cleanupComplete := previousCleanup
     cleanupDiagnostics := diagnostics
+    screen := {episodes := {nextSequence := nextEpisode}}
   }
 
 private def monotonic (previous : State) (turn : Turn) : Except String State := do
@@ -903,10 +1056,19 @@ private def applyTurn (scenario : Scenario) (state : State) (turn : Turn) :
     let .create config := scenario | throw "creation turn requires a creation scenario"
     createStep config state pending observation
   | .compensating cleanup, .compensation result => compensationStep state cleanup result
-  | .live, .observe transition => queueEvent state transition
+  | .live, .observe transition =>
+    check (transition.body.kind != .opened && transition.body.kind != .closed)
+      "screen episode transitions require raw terminal observations"
+    let (observed, effects) ← idleObservation state turn.wall
+    let (after, queued) ← queueEvent observed transition
+    return (after, effects ++ queued)
   | .live, .transport reads written output displayAccepted seq =>
-    transport state reads written output displayAccepted seq
-  | .live, .service worker none => serviceWriter state worker none turn.wall
+    transport state reads written output displayAccepted seq turn.wall true
+  | .live, .resize rows cols seq => resize state rows cols seq turn.wall true
+  | .live, .service worker none =>
+    let (observed, effects) ← idleObservation state turn.wall
+    let (after, written) ← serviceWriter observed worker none turn.wall
+    return (after, effects ++ written)
   | .live, .stop snapshot => stopStart state snapshot turn.wall
   | .live, .ownerLost observed | .shuttingDown _, .ownerLost observed =>
     check (Lifecycle.verifiedTerminated state.durable.run.owner.process observed)
@@ -915,18 +1077,25 @@ private def applyTurn (scenario : Scenario) (state : State) (turn : Turn) :
   | .shuttingDown cleanup, .transport reads written output displayAccepted seq =>
     check (!cleanup.ptyClosed && state.now < cleanup.deadlines.child)
       "transport is beyond the child shutdown deadline"
-    transport state reads written output displayAccepted seq
+    transport state reads written output displayAccepted seq turn.wall cleanup.native.isNone
+  | .shuttingDown cleanup, .resize rows cols seq =>
+    check (!cleanup.ptyClosed && state.now < cleanup.deadlines.child)
+      "transport is beyond the child shutdown deadline"
+    resize state rows cols seq turn.wall cleanup.native.isNone
   | .shuttingDown cleanup, .service worker observed =>
-    let (next, writerEffects) ← serviceWriter state worker (some cleanup.deadlines.storage) turn.wall
+    let (ready, screenEffects) ← if state.now >= cleanup.deadlines.storage then pure (state, [])
+      else if cleanup.native.isNone && !cleanup.ptyClosed && state.now < cleanup.deadlines.child then
+        idleObservation state turn.wall else flushScreenTransitions state
+    let (next, writerEffects) ← serviceWriter ready worker (some cleanup.deadlines.storage) turn.wall
     let acting := (!cleanup.ptyClosed && state.now >= cleanup.deadlines.child) ||
       (!cleanup.outputEnded && state.now >= cleanup.deadlines.display) ||
       (!cleanup.writerJoined && state.now >= cleanup.deadlines.storage)
     if acting then
       let some response := observed | throw "shutdown service lacks due cleanup observations"
       let (after, shutdownEffects) ← shutdownStep next cleanup response turn.wall
-      return (after, writerEffects ++ shutdownEffects)
+      return (after, screenEffects ++ writerEffects ++ shutdownEffects)
     check observed.isNone "shutdown service supplied an observation before a cleanup boundary"
-    return (next, writerEffects)
+    return (next, screenEffects ++ writerEffects)
   | .recoverable, .recover observed => recoverStart state observed (recoveryLimit scenario state.now)
   | .recovering resume, .advanceRecovery context write response =>
     recoveryStep state resume context write response turn.wall

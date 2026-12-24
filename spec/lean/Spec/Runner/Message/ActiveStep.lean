@@ -73,6 +73,10 @@ private theorem serviceSupported (projection : MessageProjection)
   unfold service
   dsimp only
   split
+  · exact ⟨transport.trans (finishProcessLoss_active_advance projection transported turn safe coherent db address
+      (fun active installed => ⟨(live active installed).1, (live active installed).2.1⟩) coverage),
+      finishProcessLoss_lineage transported turn safe⟩
+  split
   · refine ⟨transport.trans (beginDirectorStatus_shutdown_active_advance projection transported turn
       safe coherent db address ?_ coverage), ?_⟩
     · intro active installed
@@ -83,6 +87,9 @@ private theorem serviceSupported (projection : MessageProjection)
       (prepareInbox_advance projection transported turn (serviceClosing_lineage_advance projection safe turn db))
     have preparedSafe := prepareInbox_lineage safe turn
     have preparedCoherent := prepareInbox_coherent coherent turn
+    have preparedLive := prepareInbox_notificationLive transported turn live
+    have preparedIsolated := prepareInbox_notificationIsolated transported turn live
+      (prepareTransport_notificationIsolated before turn history.notificationIsolated)
     have fields := prepareInbox_fields transported turn
     have preparedDb : projection.key.database = prepared.state.scenario.owner.database := by
       rw [fields.scenario]
@@ -95,21 +102,42 @@ private theorem serviceSupported (projection : MessageProjection)
       rw [← preparedRecipient, fields.queued]
       exact coverage
     have publish (worked : State) (same : worked.scenario = prepared.state.scenario)
-        (supported : MessageLineage worked ∧ projection.Advance prepared.state worked) :
+        (supported : MessageLineage worked ∧ projection.Advance prepared.state worked)
+        (workedCoherent : ReservationCoherent worked) (workedLive : NotificationLive worked)
+        (workedCovered : RecipientCreationCovered prepared.state.scenario.recipient
+          projection.creationTimestamps worked.queued) :
         projection.Advance before (finishPrepared before worked turn prepared.drainReady).1 ∧
-        MessageLineage (finishPrepared before worked turn prepared.drainReady).1 :=
-      ⟨preparedPath.trans (supported.2.trans (finishPrepared_advance projection before worked turn
-        prepared.drainReady (by rw [same]; exact preparedDb))),
+        MessageLineage (finishPrepared before worked turn prepared.drainReady).1 := by
+      have workedDb : projection.key.database = worked.scenario.owner.database := by rw [same]; exact preparedDb
+      have workedRecipient : projection.key.recipient = worked.scenario.recipient := by rw [same]; exact preparedRecipient
+      have lost := finishProcessLoss_active_advance projection worked turn supported.1 workedCoherent workedDb
+        workedRecipient (fun active installed => ⟨(workedLive active installed).1, (workedLive active installed).2.1⟩)
+        (by rw [preparedRecipient]; exact workedCovered)
+      exact ⟨preparedPath.trans (supported.2.trans (finishPrepared_advance projection before worked turn
+        prepared.drainReady workedDb (fun _ => lost))),
         finishPrepared_messageLineage before worked turn prepared.drainReady supported.1⟩
     split
     · rename_i pending wait selected
+      change (if prepared.state.processLost then none else accountingRequest before turn (entryDue before turn)) =
+        some (.account pending wait) at selected
+      have requested : accountingRequest before turn (entryDue before turn) = some (.account pending wait) := by
+        by_cases dead : prepared.state.processLost = true
+        · simp [dead] at selected
+        · simpa [dead] using selected
+      have waiting := (accountingRequest_prepareInbox requested allowed).1
       exact publish _ (Identity.mandatory_scenario prepared turn pending)
-        (mandatorySupported projection history turn allowed pending wait selected
+        (mandatorySupported projection history turn allowed pending wait requested
           preparedSafe preparedCoherent preparedDb preparedRecipient preparedCovered)
+        (mandatory_coherent_of_pending prepared turn pending preparedCoherent waiting)
+        (serviceMandatory_notificationLive prepared turn pending preparedLive preparedIsolated)
+        (serviceMandatory_covered prepared turn pending preparedCovered)
     · exact publish _ (Identity.inbox_scenario prepared turn)
         (serviceInbox_supported projection prepared turn preparedSafe preparedCoherent
           (fresh.prepareTransport allowed).prepareInbox (reachable_prepared_frontier history allowed)
           valid preparedDb preparedRecipient preparedCovered)
+        (inbox_coherent prepared turn preparedCoherent)
+        (serviceInbox_notificationLive prepared turn preparedLive preparedIsolated)
+        (serviceInbox_covered prepared turn preparedCovered)
 
 theorem Reachable.active_supported (projection : MessageProjection)
     (history : Reachable turns effects before) (transition : step before turn emitted after)

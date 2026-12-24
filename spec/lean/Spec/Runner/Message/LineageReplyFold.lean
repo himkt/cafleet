@@ -47,17 +47,58 @@ private def LiteralReplyPreserver (turn : Turn) : Prop :=
       other.target = .message part → other.stage ≠ .literal) →
     MessageLineage (resolveNotificationWrite state turn active id write result).1
 
+private theorem abandon_reply_state (state : State) (turn : Turn) (entry : RequestId × Request)
+    (awaiting : List (RequestId × Request)) :
+    abandonOutstandingStep turn { state with processLost := true, awaiting } entry =
+      { abandonOutstandingStep turn state entry with processLost := true, awaiting } := by
+  rcases entry with ⟨id, operation⟩
+  cases operation <;> try rfl
+  case ptyWrite write =>
+    cases target : write.target <;>
+      simp [abandonOutstandingStep, target, recordWrite, journal, messageMicrostep, State.messagePhase]
+
+private theorem abandoned_awaiting (state : State) (turn : Turn) (entry : RequestId × Request) :
+    (abandonOutstandingStep turn state entry).awaiting = state.awaiting := by
+  rcases entry with ⟨id, operation⟩
+  cases operation <;> try rfl
+  case ptyWrite write =>
+    cases target : write.target <;> simp [abandonOutstandingStep, target, recordWrite, journal]
+
+theorem lateReply_processLost (state : State) (turn : Turn) (reply : Reply) (allow : Bool)
+    (running : state.processLost = false) (waiting : (reply.id, reply.request) ∈ state.awaiting)
+    (lost : reply.response = .processLost) :
+    lateReply state turn reply allow =
+      ({ abandonOutstandingStep turn state (reply.id, reply.request) with
+          processLost := true
+          awaiting := state.awaiting.filter (· != (reply.id, reply.request)) }, []) := by
+  simp [lateReply, running, waiting, lost, Id.run, Pure.pure, abandon_reply_state]
+
 private theorem lateReply_lineage_of_resolver (state : State) (turn : Turn) (reply : Reply)
     (allowLiteralCompletion : Bool) (safe : MessageLineage state) (coherent : ReservationCoherent state)
     (valid : Response.matches reply.request reply.response = true) (resolve : LiteralReplyPreserver turn) :
     MessageLineage (lateReply state turn reply allowLiteralCompletion).1 := by
   rcases reply with ⟨id, operation, response⟩
+  by_cases stopped : state.processLost = true
+  · simpa [lateReply, stopped] using safe
+  have running : state.processLost = false := Bool.eq_false_iff.mpr stopped
   by_cases outstanding : (id, operation) ∈ state.awaiting
-  · cases operation <;> try (simpa [lateReply, outstanding] using safe)
+  · by_cases lost : response = .processLost
+    · rw [lateReply_processLost _ _ _ _ running outstanding lost]
+      have recorded := abandonOutstandingStep_lineage (turn := turn) safe outstanding
+      refine recorded.reframe ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ present => present,
+        ?_, rfl, rfl, Nat.le_refl _, ⟨[], by simp, by simp⟩⟩
+      intro entry present
+      rw [abandoned_awaiting]
+      exact (List.mem_filter.mp present).1
+    have survives : (response == .processLost) = false := by
+      cases response <;> first | rfl | exact False.elim (lost rfl)
+    cases operation <;> try (simpa [lateReply, stopped, outstanding, survives] using safe)
     next write =>
       let keep := fun entry : RequestId × Request => entry != (id, .ptyWrite write)
-      let filtered := { state with awaiting := state.awaiting.filter keep }
-      have filteredSafe : MessageLineage filtered := safe.filterAwaiting keep
+      let filtered := { state with processLost := false, awaiting := state.awaiting.filter keep }
+      have filteredSafe : MessageLineage filtered :=
+        safe.reframe ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ present => present,
+          fun _ present => (List.mem_filter.mp present).1, rfl, rfl, Nat.le_refl _, ⟨[], by simp [filtered], by simp⟩⟩
       have filteredCoherent : ReservationCoherent filtered :=
         ⟨coherent.pendingFrozen, coherent.activeFrozen, coherent.exclusive⟩
       have key (stage : write.stage = .closePaste ∨ write.stage = .submit) :
@@ -65,10 +106,10 @@ private theorem lateReply_lineage_of_resolver (state : State) (turn : Turn) (rep
         have tracked := safe.keyReply outstanding stage
         exact ⟨tracked.seen, tracked.ordered⟩
       cases observed : writeResult response with
-      | none => simpa [lateReply, outstanding, observed] using safe
+      | none => simpa [lateReply, stopped, outstanding, survives, observed] using safe
       | some result =>
         cases target : write.target <;> cases stage : write.stage <;>
-          simp [lateReply, outstanding, observed, target, stage, Id.run, Pure.pure]
+          simp [lateReply, stopped, outstanding, survives, observed, target, stage, Id.run, Pure.pure]
         all_goals try exact filteredSafe
         case message.literal part =>
           cases allow : allowLiteralCompletion with
@@ -104,7 +145,7 @@ private theorem lateReply_lineage_of_resolver (state : State) (turn : Turn) (rep
           case possibleIO =>
             change MessageLineage { (recordWrite filtered id write .possibleIO).1 with transportStopped := true }
             exact stoppedTransport_lineage (recorded .possibleIO)
-  · simpa [lateReply, outstanding] using safe
+  · simpa [lateReply, running, outstanding] using safe
 
 def replyFoldStep (turn : Turn) (allowLiteralCompletion : Bool)
     (accumulated : State × List Effect) (reply : Reply) : State × List Effect :=
@@ -158,6 +199,7 @@ private theorem matchedReply (turn : Turn) (valid : turn.validReplySupply = true
 
 def beforeTransportReplies (state : State) (turn : Turn) : State :=
   let opening := reopen state turn
+  if opening.1.processLost then opening.1 else
   let housekeeping := serviceHousekeeping opening.1 turn
   let output := ingest housekeeping.1 turn
   let observed := if observedLost output.1 turn then
@@ -168,7 +210,18 @@ def beforeTransportReplies (state : State) (turn : Turn) : State :=
 
 @[spec_entry] theorem prepareTransport_replyFold (state : State) (turn : Turn) :
     (prepareTransport state turn).1 =
-      (turn.replies.foldl (replyFoldStep turn state.pending.isNone) (beforeTransportReplies state turn, [])).1 := rfl
+      (turn.replies.foldl (replyFoldStep turn state.pending.isNone) (beforeTransportReplies state turn, [])).1 := by
+  have inactive (replies : List Reply) (initial : State × List Effect)
+      (stopped : initial.1.processLost = true) :
+      replies.foldl (replyFoldStep turn state.pending.isNone) initial = initial := by
+    induction replies with
+    | nil => rfl
+    | cons reply rest ih =>
+      simpa [replyFoldStep, lateReply, stopped] using ih
+  by_cases stopped : (reopen state turn).1.processLost = true
+  · simp only [prepareTransport, beforeTransportReplies, stopped, ite_true]
+    rw [inactive turn.replies ((reopen state turn).1, []) stopped]
+  · simp only [prepareTransport, beforeTransportReplies, stopped, Bool.false_eq_true, ite_false] <;> rfl
 
 private theorem literalReplyPreserver (turn : Turn) : LiteralReplyPreserver turn := by
   intro state active id write result

@@ -140,7 +140,7 @@ private theorem inspectOccupied_lineage (safe : MessageLineage state) (due : Due
   unfold prepareInbox
   let closed := (serviceClosing state turn).1
   have close : MessageLineage closed := serviceClosing_lineage safe turn
-  let human := (if closed.status == .running && !closed.transportStopped then
+  let human := (if closed.status == .running && !closed.transportStopped && !closed.processLost then
     forwardHuman closed turn else (closed, [])).1
   have forward : MessageLineage human := by
     unfold human
@@ -235,7 +235,7 @@ private theorem prepareInbox_afterClosing (state : State) (turn : Turn) :
     InboxFrame (serviceClosing state turn).1 (prepareInbox state turn).state := by
   unfold prepareInbox
   let closed := (serviceClosing state turn).1
-  let human := (if closed.status == .running && !closed.transportStopped then
+  let human := (if closed.status == .running && !closed.transportStopped && !closed.processLost then
     forwardHuman closed turn else (closed, [])).1
   have forward : InboxFrame closed human := by
     unfold human
@@ -267,16 +267,32 @@ private theorem closingReplyOperational (state : State) (turn : Turn) (closing :
   dsimp only [Id.run, Pure.pure, Bind.bind, Id.instMonad]
   split <;> first | exact ⟨rfl, rfl, .inl rfl⟩ | exact ⟨rfl, rfl, .inr rfl⟩
 
+private theorem abandonStep_frame (state : State) (turn : Turn) (entry : RequestId × Request) :
+    InboxFrame state (abandonOutstandingStep turn state entry) := by
+  obtain ⟨id, operation⟩ := entry
+  cases operation <;> try exact ⟨rfl, rfl, rfl⟩
+  next write =>
+    unfold abandonOutstandingStep
+    dsimp only
+    split <;> exact ⟨rfl, rfl, rfl⟩
+
 private theorem closingOperational (state : State) (turn : Turn) :
     let closed := (serviceClosing state turn).1
     closed.queued = state.queued ∧ closed.fenced = state.fenced ∧
       (closed.status = state.status ∨ closed.status = .completed 1) := by
+  have abandoned (current : State) (entry : RequestId × Request) (before : InboxFrame state current) :
+      let next := abandonOutstandingStep turn current entry
+      next.queued = state.queued ∧ next.fenced = state.fenced ∧
+        (next.status = state.status ∨ next.status = .completed 1) := by
+    have frame := before.trans (abandonStep_frame current turn entry)
+    exact ⟨frame.queued, frame.fenced, .inl frame.status⟩
   unfold serviceClosing
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   repeat' first
     | exact ⟨rfl, rfl, .inl rfl⟩
     | exact ⟨rfl, rfl, .inr rfl⟩
     | exact closingReplyOperational _ _ _ _ _ _
+    | (apply abandoned; exact ⟨rfl, rfl, rfl⟩)
     | split
 
 @[spec_entry] structure InboxFields (before after : State) : Prop where

@@ -17,6 +17,14 @@ private theorem InboxNotificationFrame.trans {before middle after : State}
   ⟨last.notification.trans first.notification, last.status.trans first.status, last.fenced.trans first.fenced,
     last.closing.trans first.closing, last.stopped.trans first.stopped, last.awaiting.trans first.awaiting⟩
 
+private theorem abandonStep_notificationNone {state : State} {turn : Turn} {entry : RequestId × Request}
+    (inactive : state.notification = none) :
+    (abandonOutstandingStep turn state entry).notification = none := by
+  obtain ⟨id, operation⟩ := entry
+  cases operation <;> try exact inactive
+  case ptyWrite write =>
+    cases target : write.target <;> simp [abandonOutstandingStep, target, recordWrite, journal, inactive]
+
 private theorem closing_notification (state : State) (turn : Turn) (live : NotificationLive state) :
     (serviceClosing state turn).1.notification = none ∨ (serviceClosing state turn).1 = state := by
   cases closing : state.closing with
@@ -28,7 +36,11 @@ private theorem closing_notification (state : State) (turn : Turn) (live : Notif
       | some active => rw [(live active installed).2.2] at closing; contradiction
     apply Or.inl
     simp only [serviceClosing, closing, Id.run]
-    repeat' first | exact inactive | dsimp only | split
+    repeat' first
+      | exact inactive
+      | exact abandonStep_notificationNone (by exact inactive)
+      | dsimp only
+      | split
     unfold resolveClosing
     dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
     split <;> exact inactive
@@ -74,7 +86,7 @@ private theorem prepareInbox_notification (state : State) (turn : Turn) (live : 
     let next := (prepareInbox state turn).state
     next.notification = none ∨ InboxNotificationFrame state next := by
   let closed := (serviceClosing state turn).1
-  let forwarded := (if closed.status == .running && !closed.transportStopped then
+  let forwarded := (if closed.status == .running && !closed.transportStopped && !closed.processLost then
     forwardHuman closed turn else (closed, [])).1
   let drained := (drainInbox forwarded turn).1
   let started := (beginInboxStatus drained turn).1

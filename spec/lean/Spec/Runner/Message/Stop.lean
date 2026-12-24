@@ -190,6 +190,11 @@ theorem stopNotification_advance (projection : MessageProjection) (state : State
     | none => (.release state.scenario.owner active.reservation,
         Queue.release state.queued active.reservation)
   let sent := request state turn planned.1
+  have exchange : projection.Advance state sent.state := stop_stutter projection state _ rfl rfl rfl rfl rfl
+  let crashed := sent.response == Response.processLost
+  change projection.Advance state (if crashed then (_ : State × List Effect) else _).1
+  split
+  · exact exchange.trans (stop_fence_advance projection sent.state turn database recipient running)
   let result := match sent.response with
     | .storage result => result
     | _ => .failed
@@ -243,7 +248,6 @@ theorem stopNotification_advance (projection : MessageProjection) (state : State
     · cases active.write.target <;> exact ⟨step.1.trans
         (stop_stutter projection next _ rfl rfl rfl rfl rfl), step.2⟩
     · exact step
-  have exchange : projection.Advance state sent.state := stop_stutter projection state _ rfl rfl rfl rfl rfl
   let supported (updated : { after : State // MessageRows sent.state.queued action after.queued } × List Effect) :=
     projection.Advance sent.state (journal sent.state updated.1.val turn action updated.1.property) ∧
       updated.1.val.scenario = sent.state.scenario
@@ -324,7 +328,17 @@ theorem stopNotification_fields (state : State) (turn : Turn) (active : Notifica
   · rw [ite_eq_left missing]
     exact ⟨rfl, rfl⟩
   rw [ite_eq_right missing]
+  let planned := match attempt with
+    | some stamp => (Request.uncertain state.scenario.owner active.reservation stamp,
+        Queue.uncertain state.queued active.reservation stamp)
+    | none => (.release state.scenario.owner active.reservation,
+        Queue.release state.queued active.reservation)
+  let sent := request state turn planned.1
   let fields := fun next : State => next.scenario = state.scenario ∧ next.writes = state.writes
+  let crashed := sent.response == Response.processLost
+  change fields (if crashed then (_ : State × List Effect) else _).1
+  split
+  · exact ⟨rfl, rfl⟩
   have finish (next : State) (effects : List Effect) (stable : fields next) :
       fields (match closeInterrupted active.write turn.now unknown with
         | .ok closing => ({ next with closing }, effects)

@@ -71,7 +71,7 @@ private def secondAccepted := WriteResult.accepted secondWrite.bytes.length
 
 private def accountFirst : Turn :=
   { turn 10 firstCompletion with replies := [reply 1 (.ptyWrite firstWrite) (.write firstAccepted),
-    reply 2 (.account firstAccount 0) (.storage .committed)] }
+    reply 2 (.account firstAccount 0) (.accounting (.committed true))] }
 
 private def submitFirst : Turn :=
   { turn 50 firstCompletion with
@@ -87,7 +87,7 @@ private def clearFirst : Turn :=
     drainAcquiredAt := some 100
     drain := some (DrainInput.quiescent 100)
     replies := [reply 4 (.ptyWrite secondWrite) (.write secondAccepted),
-      reply 5 (.account lastAccount 0) (.storage .contention)] }
+      reply 5 (.account lastAccount 0) (.accounting (.failure .commit .busy false (.succeeded true)))] }
 
 private def submitSecond : Turn :=
   { turn 150 secondCompletion with
@@ -98,7 +98,8 @@ private def submitSecond : Turn :=
 private def clearSecond : Turn := { turn 200 secondCompletion with ptyReads := [emptyFrame] }
 
 private def retryAccounting : Turn :=
-  { turn 250 secondCompletion with replies := [reply 7 (.account lastAccount 0) (.storage .contention)] }
+  { turn 250 secondCompletion with replies :=
+    [reply 7 (.account lastAccount 0) (.accounting (.failure .begin .busy true .notAttempted))] }
 
 def multipartBeforeCrash : List Turn :=
   [setupMultipart, accountFirst, submitFirst, clearFirst, submitSecond, clearSecond, retryAccounting]
@@ -169,7 +170,8 @@ def multipartOutcome (pending retired : State) : Prop :=
   pending.queued = [pendingRow 1] ∧ pending.pending = some lastAccount ∧
   pending.occupied.any (fun editor => editor.part == ⟨key, 1, 2⟩ &&
     editor.submittedAt.isSome && editor.savedClear) = true ∧
-  pending.messages.any (fun step => step.action == .account firstAccount (.storage .committed)) = true ∧
+  pending.messages.any (fun step =>
+    step.action == .account firstAccount (.accounting (.committed true))) = true ∧
   pending.writes = [firstRecord, firstSubmitRecord, secondRecord, secondSubmitRecord] ∧
   countAttempts (matchingPart 1) pending.writes = 1 ∧ countAttempts (matchingPart 2) pending.writes = 1 ∧
   retired.queued = [retiredRow secondCompletion] ∧ retired.pending = none ∧

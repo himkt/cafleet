@@ -68,6 +68,22 @@ private theorem request_advance (projection : MessageProjection) (state : State)
     projection.Advance state (request state turn operation).state := by
   exact MessageProjection.Advance.frame (projection := projection) rfl rfl rfl rfl rfl
 
+theorem abandonKey_advance (projection : MessageProjection) (state : State) (turn : Turn)
+    (id : RequestId) (write : WriteRequest) (notLiteral : write.stage ≠ .literal)
+    (first : firstMessageEffect projection.key state.writes ⟨id, write, .possibleIO⟩ = none) :
+    projection.Advance state (abandonOutstandingStep turn state (id, .ptyWrite write)) := by
+  let logged := recordWrite state id write .possibleIO
+  have quiet : (write.stage == .literal) = false :=
+    Bool.eq_false_iff.mpr (fun stage => notLiteral (beq_iff_eq.mp stage))
+  have recorded : projection.Advance state logged.1 := by
+    refine ⟨[], by simp [MessageProjection.events, logged, recordWrite], ?_⟩
+    exact MessageSegment.empty.next (recordWrite_stutter projection state id write .possibleIO first)
+  have journaled : projection.Advance state (journal state logged.1 turn (.write logged.2)) :=
+    keyJournal_advance projection state logged.1 turn logged.2 notLiteral rfl rfl rfl rfl rfl first
+  cases target : write.target with
+  | message part => simpa [abandonOutstandingStep, target, quiet] using journaled
+  | ordinary | human | permission => simpa only [abandonOutstandingStep, target] using recorded
+
 theorem serviceClosing_advance (projection : MessageProjection) (state : State) (turn : Turn)
     (database : projection.key.database = state.scenario.owner.database)
     (first : ∀ closing, state.closing = some closing → ∀ write, closing.request turn.now = some write →
@@ -85,15 +101,25 @@ theorem serviceClosing_advance (projection : MessageProjection) (state : State) 
     · exact .refl ..
     split
     · rename_i write authorized
+      have stage : write.stage = .closePaste := by
+        unfold Closing.request at authorized
+        split at authorized
+        · exact congrArg WriteRequest.stage (Option.some.inj authorized).symm
+        · contradiction
+      split
+      · rename_i lost
+        have response : writeResult (request state turn (.ptyWrite write)).response = some .possibleIO := by
+          rw [beq_iff_eq.mp lost]
+          rfl
+        apply (request_advance projection state turn _).trans
+        exact abandonKey_advance projection _ turn _ write (by simp [stage])
+          (first closing present write authorized .possibleIO response)
       split
       · rename_i result completed
         apply (request_advance projection state turn _).trans
         apply resolveClosing_advance
         · exact database
-        · unfold Closing.request at authorized
-          split at authorized
-          · exact congrArg WriteRequest.stage (Option.some.inj authorized).symm
-          · contradiction
+        · exact stage
         · exact first closing present write authorized result completed
       · exact request_advance projection state turn (.ptyWrite write)
     · exact crashJournal_advance projection state { state with closing := none, status := .completed 1 }
@@ -130,6 +156,6 @@ theorem serviceEnter_advance (projection : MessageProjection) (state : State) (t
     | split
 
 attribute [spec_entry] firstMessageEffect_none_of_seen resolveClosing_advance resolveEnter_advance
-  serviceClosing_advance enterProjectionRequest serviceEnter_advance
+  abandonKey_advance serviceClosing_advance enterProjectionRequest serviceEnter_advance
 
 end Runner

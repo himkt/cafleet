@@ -1,4 +1,4 @@
-import Spec.Runner.Message.TargetsCore
+import Spec.Runner.Message.TargetsTransport
 
 namespace Runner.Message.Targets
 
@@ -16,16 +16,24 @@ private theorem finishDirectorLocal (safe : At key state) :
   simp only [Id.run]
   repeat' first | exact safe | split
 
+theorem finishProcessLossLocal (safe : At key state) : At key (finishProcessLoss state turn) := by
+  have abandoned := abandonOutstandingLocal (turn := turn) safe
+  refine ⟨abandoned.awaiting, ?_, ?_, ?_, abandoned.occupied, abandoned.writes, ?_⟩ <;>
+    intro _ impossible <;> cases impossible
+
 theorem finishPreparedLocal (safe : At key state) :
     At key (finishPrepared before state turn drainedAtDecision).1 := by
   unfold finishPrepared
+  split
+  · exact finishProcessLossLocal safe
   split
   · exact beginDirectorLocal (turn := {turn with shutdown := true}) safe
   · exact finishDirectorLocal safe
 
 theorem ordinaryLocal (safe : At key state) :
     At key (serviceOrdinary state turn editor notificationOwns).1 := by
-  by_cases blocked : (state.scenario.role != .member || !turn.service || state.transportStopped) = true
+  by_cases blocked : (state.scenario.role != .member || !turn.service || state.transportStopped ||
+    state.processLost) = true
   · simpa [serviceOrdinary, blocked] using safe
   · let context := ordinaryContext state turn editor notificationOwns
     cases observed : InputService.service state.input context (ordinaryRequestTurn context turn) with
@@ -65,9 +73,12 @@ private theorem closeLocal (safe : At key state) : At key (serviceClosing state 
       | exact withNoClosing (state := state) safe
       | (apply requestLocal safe; exact closeRequestLocal closerSafe (by assumption))
       | split
-    have permitted := closeRequestLocal closerSafe (now := turn.now) (by assumption)
-    have sent : At key (request state turn (.ptyWrite _)).state := requestLocal safe permitted
-    exact resolveClosingLocal sent closerSafe permitted
+    all_goals
+      have permitted := closeRequestLocal closerSafe (now := turn.now) (by assumption)
+      have sent : At key (request state turn (.ptyWrite _)).state := requestLocal safe permitted
+      first
+      | exact resolveClosingLocal sent closerSafe permitted
+      | exact abandonOutstandingStepLocal sent permitted
   · exact safe
 
 private theorem forwardLocal (safe : At key state) : At key (forwardHuman state turn).1 := by
@@ -112,7 +123,7 @@ theorem prepareInboxLocal (safe : At key state) : At key (prepareInbox state tur
   unfold prepareInbox
   let closed := serviceClosing state turn
   have first : At key closed.1 := closeLocal safe
-  let forwarded := if closed.1.status == .running && !closed.1.transportStopped then
+  let forwarded := if closed.1.status == .running && !closed.1.transportStopped && !closed.1.processLost then
     forwardHuman closed.1 turn else (closed.1, [])
   have second : At key forwarded.1 := by
     unfold forwarded

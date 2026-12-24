@@ -58,7 +58,10 @@ private theorem reopen_entryFrame (running : before.status = .running)
       (EntryFrame.same (before := before) (after := before) rfl rfl rfl rfl rfl)
   | some scenario =>
     have verified : turn.owner = .verified scenario.owner := by
-      simp only [entryAdmissible, opened, canReopen, Bool.and_eq_true, beq_iff_eq] at admitted
+      delta entryAdmissible at admitted
+      simp only [opened] at admitted
+      delta canReopen at admitted
+      simp only [Bool.and_eq_true, beq_iff_eq] at admitted
       grind only
     have same := OwnerObservation.verified.inj (verified.symm.trans owned)
     have framed : EntryFrame before { before with scenario } := .same rfl same rfl rfl rfl
@@ -116,6 +119,9 @@ private theorem prepareTransport_entryFrame
       (fun state row => insert_entryFrame state turn row)
   have noLiteralCompletion : before.pending.isNone = false := by simp [waiting]
   unfold prepareTransport
+  dsimp only
+  split
+  · exact reopen_entryFrame running owned admitted
   rw [noLiteralCompletion]
   exact throughInput.trans (inserts.trans (fold_entryFrame turn.replies (inserted.1, [])
     (fun state reply => lateReply state turn reply false) (fun state reply => late_entryFrame state turn reply)))

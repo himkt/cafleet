@@ -49,6 +49,17 @@ private theorem abandonOutstanding_active_advance (projection : MessageProjectio
   reopen_advance projection state turn database.symm admitted
     (abandonOutstanding_active_advance projection state turn lineage coherent database recipient live covered)
 
+@[spec_entry] theorem finishProcessLoss_active_advance (projection : MessageProjection) (state : State) (turn : Turn)
+    (lineage : MessageLineage state) (coherent : ReservationCoherent state)
+    (database : projection.key.database = state.scenario.owner.database)
+    (recipient : projection.key.recipient = state.scenario.recipient)
+    (live : ∀ active, state.notification = some active → state.status = .running ∧ state.fenced = false)
+    (covered : ∀ row ∈ Messaging.sqlQueue projection.key.recipient state.queued,
+      row.createdAt ∈ projection.creationTimestamps) :
+    projection.Advance state (finishProcessLoss state turn) :=
+  finishProcessLoss_advance projection state turn database.symm
+    (abandonOutstanding_active_advance projection state turn lineage coherent database recipient live covered)
+
 @[spec_entry] theorem beginDirectorStatus_shutdown_active_advance
     (projection : MessageProjection) (transported : State) (turn : Turn)
     (lineage : MessageLineage transported) (coherent : ReservationCoherent transported)

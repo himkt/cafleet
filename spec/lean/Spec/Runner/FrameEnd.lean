@@ -116,6 +116,10 @@ private theorem stop_quiet (state : State) (turn : Turn) (active : Notification)
     unfold planned
     cases attempt <;> trivial
   let sent := request state turn planned.1
+  change Quiet state (if sent.response == .processLost then (_ : State × List Effect) else _)
+  split
+  · apply Quiet.journal
+    exact (Quiet.request state turn planned.1 legal).reframe rfl rfl rfl
   have retained (next : State) (recorded : List Effect) (quiet : Quiet state (next, sent.effect :: recorded)) :
       Quiet state ((if unknown || active.effective then
         match active.write.target with
@@ -186,6 +190,18 @@ private theorem Quiet.rebase {state middle : State} {result : State × List Effe
   exact ⟨(Stable.same messages writes input).trans following.stable,
     following.writes.trans (congrArg ordinaryWrites writes), following.requests⟩
 
+private theorem abandoned_quiet (state : State) (turn : Turn) (id : RequestId) (write : WriteRequest)
+    (legal : NonordinaryTarget write.target) :
+    Quiet state (abandonOutstandingStep turn state (id, .ptyWrite write), []) := by
+  refine ⟨abandonOutstandingStep_stable _ _ _, ?_, rfl⟩
+  have unchanged := record_ordinary_unchanged (state := state) (id := id) (result := .possibleIO) legal
+  cases target : write.target <;> simpa only [abandonOutstandingStep, target, journal] using unchanged
+
+private theorem Quiet.choose {condition : Prop} [Decidable condition]
+    (selected : Quiet state before) (fallback : Quiet state after) :
+    Quiet state (if condition then before else after) := by
+  split <;> assumption
+
 private theorem advance_quiet (state : State) (turn : Turn) (active : Notification)
     (echoChecked : Bool) (legal : NonordinaryTarget active.write.target) :
     Quiet state (advanceNotification state turn active echoChecked) := by
@@ -228,9 +244,16 @@ private theorem advance_quiet (state : State) (turn : Turn) (active : Notificati
       | (apply Quiet.rebase ((Quiet.request _ _ (.ptyWrite _) (by
            first | exact permitted rfl (by assumption)
                  | exact permitted (echoedWrite (by assumption)) (by assumption)) _).append
+           (abandoned_quiet _ _ _ _ (by
+             first | exact permitted rfl (by assumption)
+                   | exact permitted (echoedWrite (by assumption)) (by assumption)))) <;> rfl)
+      | (apply Quiet.rebase ((Quiet.request _ _ (.ptyWrite _) (by
+           first | exact permitted rfl (by assumption)
+                 | exact permitted (echoedWrite (by assumption)) (by assumption)) _).append
            (resolved_quiet _ _ _ _ _ _ (by
              first | exact permitted rfl (by assumption)
                    | exact permitted (echoedWrite (by assumption)) (by assumption)))) <;> rfl)
+      | apply Quiet.choose
       | split
 
 private theorem startPart_quiet (state : State) (turn : Turn) (frozen : FrozenNotification)
@@ -360,7 +383,11 @@ theorem serviceInbox_factor (prepared : PreparedInbox) (turn : Turn)
   split
   · exact EndFactor.prepend (pending_quiet _ _ _) (ordinary_factor _ _ _ _)
   split
-  · exact (Quiet.same rfl rfl rfl (by rfl)).factor turn
+  · split
+    · exact ordinary_factor _ _ _ _
+    · exact (Quiet.same rfl rfl rfl (by rfl)).factor turn
+  split
+  · exact ordinary_factor _ _ _ _
   let entered := serviceEnter state turn due editor
   have entering := enter_quiet state turn due editor
   split
@@ -369,6 +396,8 @@ theorem serviceInbox_factor (prepared : PreparedInbox) (turn : Turn)
     (entered.1.notification.isSome || entered.1.occupied.isSome || entered.1.frozen.isSome)
   have served : EndFactor state turn (ordinary.1, entered.2.1 ++ ordinary.2) :=
     EndFactor.prepend entering (ordinary_factor _ _ _ _)
+  split
+  · exact served
   split
   · rename_i active present
     have nextSafe := serviceOrdinaryNonordinary (turn := turn) (editor := editor)
@@ -381,7 +410,8 @@ theorem serviceInbox_factor (prepared : PreparedInbox) (turn : Turn)
 
 def evaluationInput (state : State) (turn : Turn) : InputService.State :=
   let transported := (prepareTransport state turn).1
-  if turn.shutdown then InputService.retire transported.input
+  if transported.processLost then transported.input
+  else if turn.shutdown then shutdownPreparedInput (beginDirectorStatus transported turn).1 turn
   else (prepareInbox transported turn).state.input
 
 private theorem begin_nonordinary (safe : Nonordinary state) :
@@ -404,12 +434,20 @@ def EvaluationFactor (state : State) (turn : Turn) (result : State × List Effec
     (if retired then InputService.retire serviced else serviced) = result.1.input ∧
     InputFactor (evaluationInput state turn) state.writes turn ({ result.1 with input := serviced }, result.2)
 
-private theorem publication (before state : State) (turn : Turn) (ready : Bool) :
+private theorem publication (before state : State) (turn : Turn) (ready : Bool)
+    (safe : Nonordinary state) :
     let result := finishPrepared before state turn ready
-    LogExtends state result.1 ∧ result.1.writes = state.writes ∧ ordinaryRequests result.2 = [] ∧
-      (if state.transportStopped then InputService.retire state.input else state.input) = result.1.input := by
+    LogExtends state result.1 ∧ ordinaryWrites result.1.writes = ordinaryWrites state.writes ∧
+      ordinaryRequests result.2 = [] ∧
+      (if state.processLost || state.transportStopped then InputService.retire state.input
+        else state.input) = result.1.input := by
+  by_cases lost : state.processLost = true
+  · simp only [finishPrepared, lost, ite_true, Bool.true_or]
+    exact ⟨finishProcessLoss_logs state turn, (finishProcessLoss_ordinary state turn safe).1,
+      rfl, (finishProcessLoss_input state turn).symm⟩
+  simp only [finishPrepared, lost, Bool.false_eq_true, ite_false, Bool.false_or]
   by_cases stopped : state.transportStopped = true
-  · simp only [finishPrepared, ite_eq_left stopped]
+  · simp only [ite_eq_left stopped]
     let director := beginDirectorStatus state { turn with shutdown := true }
     let ended := { director.1 with
       status := .completed 1
@@ -418,11 +456,12 @@ private theorem publication (before state : State) (turn : Turn) (ready : Bool) 
     have stable := beginDirectorStatus_stable state { turn with shutdown := true }
     have quiet := beginDirectorStatus_ordinary state { turn with shutdown := true }
     exact ⟨LogExtends.journal (after := ended) (stable.1.trans (.same rfl rfl)) director.1 turn .crash,
-      begin_writes _ _,
+      congrArg ordinaryWrites (begin_writes _ _),
       by rw [ordinaryRequests_append, quiet]; rfl, congrArg InputService.retire stable.2.symm⟩
-  · simp only [finishPrepared, ite_eq_right stopped]
+  · simp only [ite_eq_right stopped]
     have stable := finishDirectorStatus_stable before state turn ready
-    exact ⟨stable.1, finish_writes _ _ _ _, finishDirectorStatus_ordinary _ _ _ _, stable.2.symm⟩
+    exact ⟨stable.1, congrArg ordinaryWrites (finish_writes _ _ _ _),
+      finishDirectorStatus_ordinary _ _ _ _, stable.2.symm⟩
 
 theorem service_factor (state : State) (turn : Turn) (safe : Nonordinary state) :
     let result := service state turn
@@ -431,8 +470,18 @@ theorem service_factor (state : State) (turn : Turn) (safe : Nonordinary state) 
   have transportedSafe := prepareTransportNonordinary (turn := turn) safe
   have transportLogs := prepareTransport_logs state turn
   obtain ⟨transportWrites, transportRequests⟩ := prepareTransport_ordinary state turn safe
+  by_cases lost : transported.1.processLost = true
+  · change (prepareTransport state turn).1.processLost = true at lost
+    simp only [service, ite_eq_left lost]
+    obtain ⟨lossWrites, _⟩ := finishProcessLoss_ordinary transported.1 turn transportedSafe
+    refine ⟨transportLogs.trans (finishProcessLoss_logs _ _), transported.1.input, true,
+      (finishProcessLoss_input _ _).symm, [], ?_, transportRequests, .inl ⟨?_, rfl⟩⟩
+    · rw [List.append_nil]
+      exact lossWrites.trans transportWrites
+    · rw [evaluationInput, ite_eq_left lost]
+  change ¬(prepareTransport state turn).1.processLost = true at lost
   by_cases closing : turn.shutdown = true
-  · simp only [service, ite_eq_left closing]
+  · simp only [service, ite_eq_right lost, ite_eq_left closing]
     let director := beginDirectorStatus transported.1 turn
     let ended := shutdown director.1 turn
     have directorStable := beginDirectorStatus_stable transported.1 turn
@@ -440,19 +489,21 @@ theorem service_factor (state : State) (turn : Turn) (safe : Nonordinary state) 
     obtain ⟨shutdownWrites, shutdownRequests⟩ :=
       shutdown_ordinary director.1 turn (begin_nonordinary (turn := turn) transportedSafe)
     refine ⟨(transportLogs.trans directorStable.1).trans (shutdown_logs _ _),
-      ended.1.input, false, rfl, [], ?_, ?_, .inl ⟨?_, rfl⟩⟩
+      shutdownPreparedInput director.1 turn, true, (shutdown_input _ _).symm, [],
+      ?_, ?_, .inl ⟨?_, rfl⟩⟩
     · rw [List.append_nil, shutdownWrites, begin_writes, transportWrites]
     · change ordinaryRequests (transported.2 ++ director.2 ++ ended.2) = []
       rw [ordinaryRequests_append, ordinaryRequests_append, transportRequests, directorRequests,
         shutdownRequests]
       rfl
-    · change (shutdown director.1 turn).1.input = evaluationInput state turn
-      rw [shutdown_input, directorStable.2, evaluationInput, ite_eq_left closing]
-  · simp only [service, ite_eq_right closing]
+    · change shutdownPreparedInput director.1 turn = evaluationInput state turn
+      rw [evaluationInput, ite_eq_right lost, ite_eq_left closing]
+  · simp only [service, ite_eq_right lost, ite_eq_right closing]
     let prepared := prepareInbox transported.1 turn
     have preparedSafe := prepareInboxNonordinary (turn := turn) transportedSafe
     obtain ⟨preparedWrites, preparedRequests⟩ := prepareInbox_ordinary transported.1 turn transportedSafe
-    let worked := match accountingRequest state turn (entryDue state turn) with
+    let worked := match if prepared.state.processLost then none
+        else accountingRequest state turn (entryDue state turn) with
       | some (.account pending _) => serviceMandatory prepared turn pending
       | _ => serviceInbox prepared turn
     have workedFactor : EndFactor prepared.state turn worked := by
@@ -460,8 +511,13 @@ theorem service_factor (state : State) (turn : Turn) (safe : Nonordinary state) 
       split
       · exact serviceMandatory_factor _ _ _
       · exact serviceInbox_factor _ _ preparedSafe
+    have workedSafe : Nonordinary worked.1 := by
+      dsimp only [worked]
+      split
+      · exact mandatoryNonordinary preparedSafe
+      · exact serviceInboxNonordinary preparedSafe
     obtain ⟨publishedLogs, publishedWrites, publishedRequests, publishedInput⟩ :=
-      publication state worked.1 turn prepared.drainReady
+      publication state worked.1 turn prepared.drainReady workedSafe
     obtain ⟨logs, added, writes, requests, called⟩ := workedFactor
     have allRequests : ordinaryRequests
         (transported.2 ++ prepared.effects ++ worked.2 ++
@@ -470,13 +526,13 @@ theorem service_factor (state : State) (turn : Turn) (safe : Nonordinary state) 
         transportRequests, preparedRequests, publishedRequests]
       simp only [List.nil_append, List.append_nil]
     refine ⟨(transportLogs.trans (prepareInbox_logs transported.1 turn)).trans (logs.trans publishedLogs),
-      worked.1.input, worked.1.transportStopped, publishedInput, added, ?_, ?_, ?_⟩
+      worked.1.input, worked.1.processLost || worked.1.transportStopped, publishedInput, added, ?_, ?_, ?_⟩
     · change ordinaryWrites (finishPrepared state worked.1 turn prepared.drainReady).1.writes =
         ordinaryWrites state.writes ++ added
       rw [publishedWrites, writes, preparedWrites, transportWrites]
     · exact allRequests.trans requests
     · have inputAtService : evaluationInput state turn = prepared.state.input := by
-        rw [evaluationInput, ite_eq_right closing]
+        rw [evaluationInput, ite_eq_right lost, ite_eq_right closing]
       rw [inputAtService]
       change (worked.1.input = prepared.state.input ∧ added = []) ∨
         ∃ context effects, InputService.service prepared.state.input context (ordinaryRequestTurn context turn) =

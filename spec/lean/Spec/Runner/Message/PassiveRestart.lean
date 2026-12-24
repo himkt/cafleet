@@ -4,21 +4,6 @@ namespace Runner.Passive
 
 variable {recipient : Int} {state : State} {turn : Turn}
 
-private theorem abandonOutstandingStep_passive {entry : RequestId × Request}
-    (safe : Passive recipient state) : Passive recipient (abandonOutstandingStep turn state entry) := by
-  obtain ⟨id, operation⟩ := entry
-  cases operation <;> try exact safe
-  next write =>
-    cases target : write.target <;>
-      try simpa only [abandonOutstandingStep, target, recordWrite] using safe
-    simp only [abandonOutstandingStep, target, recordWrite]
-    apply journal_passive _ rfl
-    refine ⟨safe.active, safe.pending, ?_, safe.frozen, safe.rows, safe.valid⟩
-    intro n present
-    obtain ⟨prior, saved, equal⟩ := Option.map_eq_some_iff.mp present
-    have compatible := safe.notification prior saved
-    split at equal <;> cases equal <;> exact compatible
-
 @[spec_entry] theorem abandonOutstanding_passive (safe : Passive recipient state) :
     Passive recipient (abandonOutstanding state turn) := by
   have loop (entries : List (RequestId × Request)) (base : State) (valid : Passive recipient base) :
@@ -29,26 +14,38 @@ private theorem abandonOutstandingStep_passive {entry : RequestId × Request}
       exact induction _ (abandonOutstandingStep_passive valid)
   exact loop state.awaiting { state with awaiting := [] } safe
 
+@[spec_entry] theorem finishProcessLoss_passive (safe : Passive recipient state) :
+    Passive recipient (finishProcessLoss state turn) := by
+  have prior : Passive recipient (abandonOutstanding state turn) := abandonOutstanding_passive safe
+  unfold finishProcessLoss
+  exact crash_passive ⟨prior.active, by simp, by simp, by simp, prior.rows, prior.valid⟩
+
 @[spec_entry] theorem shutdown_passive (safe : Passive recipient state) :
     Passive recipient (shutdown state turn).1 := by
   let base := abandonOutstanding state turn
   have prior : Passive recipient base := abandonOutstanding_passive safe
-  by_cases authorized : (turn.owner == .verified base.scenario.owner ||
-      Lifecycle.verifiedTerminated base.scenario.owner.process turn.priorOwner) = true
-  · simp only [shutdown, ← show base = abandonOutstanding state turn from rfl, authorized, ↓reduceIte]
-    apply journal_passive _ rfl
-    refine ⟨prior.active, ?_, ?_, ?_, ?_, prior.valid⟩
-    · simp
-    · simp
-    · simp
-    · dsimp only
-      split
-      · rename_i queued id committed
-        exact (Queue.retire_preserves_other base.attemptEvidence (base.queueSnapshot recipient)
-          prior.active committed).trans prior.rows
-      · exact prior.rows
-  · simp only [shutdown, ← show base = abandonOutstanding state turn from rfl, authorized]
-    exact journal_passive ⟨prior.active, by simp, by simp, by simp, prior.rows, prior.valid⟩ rfl
+  let stopped := shutdownOrdinary base turn
+  let adjusted := { base with input := stopped.input, occurrence := stopped.occurrence }
+  unfold shutdown
+  dsimp only
+  split
+  · exact finishProcessLoss_passive (state := adjusted) prior
+  · by_cases authorized : (turn.owner == .verified (abandonOutstanding state turn).scenario.owner ||
+        Lifecycle.verifiedTerminated (abandonOutstanding state turn).scenario.owner.process turn.priorOwner) = true
+    · simp only [authorized, ↓reduceIte]
+      apply journal_passive _ rfl
+      refine ⟨prior.active, ?_, ?_, ?_, ?_, prior.valid⟩
+      · simp
+      · simp
+      · simp
+      · dsimp only
+        split
+        · rename_i queued id committed
+          exact (Queue.retire_preserves_other base.attemptEvidence (base.queueSnapshot recipient)
+            prior.active committed).trans prior.rows
+        · exact prior.rows
+    · simp only [authorized]
+      exact journal_passive ⟨prior.active, by simp, by simp, by simp, prior.rows, prior.valid⟩ rfl
 
 private theorem restartCompleted_passive {scenario : Scenario}
     (safe : Passive recipient state) (sameRecipient : scenario.recipient = state.scenario.recipient) :
@@ -63,9 +60,12 @@ private theorem restartCompleted_passive {scenario : Scenario}
   | some scenario =>
     have sameRecipient : scenario.recipient = state.scenario.recipient := by
       cases permitted : canReopen state scenario turn with
-      | false => simp [entryAdmissible, requested, permitted] at admitted
+      | false =>
+        delta entryAdmissible at admitted
+        simp [requested, permitted] at admitted
       | true =>
-        simp only [canReopen, Bool.and_eq_true, beq_iff_eq] at permitted
+        delta canReopen at permitted
+        simp only [Bool.and_eq_true, beq_iff_eq] at permitted
         exact permitted.1.1.2.symm
     let base := abandonOutstanding state turn
     have prior : Passive recipient base := abandonOutstanding_passive safe

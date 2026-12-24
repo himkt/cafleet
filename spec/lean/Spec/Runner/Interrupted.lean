@@ -104,7 +104,8 @@ private def ordinaryCase (path : Path) (branch : Branch) : Example :=
   let seq := paintedSeq start
   let (kind, operationPrefix) : Input.Kind × String := if path == .exec then (.exec, "! ") else (.prompt, "")
   let id := identity kind
-  let insert := Request.receipt (.insert id .immediate)
+  let selected : ReceiptMetadata := { method := some .profile }
+  let insert := Request.receipt (.insert id .immediate selected)
   let propose := { drained 0 seq with
     ptyReads := [initialFrame]
     submissions := [⟨operationKey.key, kind, literalBody, 5000⟩]
@@ -129,10 +130,13 @@ private def ordinaryCase (path : Path) (branch : Branch) : Example :=
   let retry := record 4 closeRequest (.accepted 6)
   let retryTurn := { evidence 4900 with replies := [writeReply retry] }
   let last := if !opened then 2 else if retrying branch then 5 else 4
-  let final := Request.receipt (.record id .uncertain)
+  let (reason, cause) : String × Events.StopCause :=
+    if branch == .closeFailed || branch == .closeShort then ("write_failed", .writeFailed)
+    else if branch == .closeRetry then ("deadline_expired", .deadlineExpired)
+    else ("short_write", .shortWrite)
+  let metadata := { selected with stopCause := some cause }
+  let final := Request.receipt (.record id .uncertain metadata)
   let settled := { turn (if retrying branch then 4901 else 4801) with replies := [reply last final (.storage .committed)] }
-  let reason := if branch == .closeFailed || branch == .closeShort then "write_failed"
-    else if branch == .closeRetry then "deadline_expired" else "short_write"
   let literalWrites := [first] ++ (if opened then [more] else [])
   let cleanup := if !opened then [] else if retrying branch then [close, retry] else [close]
   let writes := literalWrites ++ cleanup
@@ -140,8 +144,9 @@ private def ordinaryCase (path : Path) (branch : Branch) : Example :=
     (if retrying branch then [retryTurn] else []) ++ [settled]
   let effects : List Effect := [.forwardedOutput initialFrame, .request ⟨1, 0⟩ insert] ++
     literalWrites.map writeEffect ++ checkReads.map Effect.forwardedOutput ++ cleanup.map writeEffect ++
-    [.request ⟨1, last⟩ final, .inputResult operationKey .uncertain (some reason)]
-  ⟨start.scenario, start, turns, ⟨effects, ⟨[], none, none, false, [], [⟨operationKey, id, .uncertain⟩], writes⟩, .running⟩⟩
+    [.request ⟨1, last⟩ final, .inputResult operationKey .uncertain (some reason) metadata]
+  ⟨start.scenario, start, turns,
+    ⟨effects, ⟨[], none, none, false, [], [⟨operationKey, id, .uncertain, metadata⟩], writes⟩, .running⟩⟩
 
 private def message : Storage.MessageRow :=
   { id := 1, sender := 3, recipient := 2, createdAt := stamp, status := "queued", statusTimestamp := stamp,
@@ -152,6 +157,15 @@ private def reservation : Queue.Reservation := ⟨2, 1, 1, 0, stamp⟩
 private def messagePart : MessagePart := ⟨⟨owner.database, 2⟩, 1, 1⟩
 
 private def messageBody : String := "[cafleet #1 from #3] resume your work if something was running | body: 界a"
+
+private def directorIdentity : DirectorStatus.Identity := Witness.directorTestIdentity owner 2
+
+private def directorTurn (input : Turn) (publish : Bool) : Turn :=
+  { input with directorStatus := some (Witness.directorTestHost directorIdentity input.now publish) }
+
+private def firstPublication : List Effect :=
+  let sample : DirectorStatus.Sample := ⟨stamp, ⟨12, 120⟩, some ⟨5, 40⟩, ⟨.ready, "ready", some 1⟩, none⟩
+  Witness.directorTestPublicationEffects directorIdentity 4600 sample
 
 private structure RelaySuffix where
   turns : List Turn
@@ -176,12 +190,13 @@ private def relaySuffix (branch : Branch) : RelaySuffix :=
     if branch == .closeFailed then
       ⟨[{ turn 4800 with replies := [writeReply close] }], [writeEffect close, .exit 1], [close], .completed 1⟩
     else if branch == .closeTimeout then
-      ⟨[{ turn 4800 with replies := [writeReply close] }, turn 5050],
-        [writeEffect close, .exit 1], [close], .completed 1⟩
+      ⟨[{ turn 4800 with replies := [writeReply close] }, directorTurn (turn 5050) false],
+        [writeEffect close, .exit 1] ++ Witness.directorTestOpening directorIdentity 5050, [close], .completed 1⟩
     else if short then
       ⟨[{ turn 4800 with replies := [writeReply close] },
-        { turn 5049 with replies := [writeReply continueClose, writeReply human] }],
-        [writeEffect close, writeEffect continueClose, writeEffect human], [close, continueClose, human], .running⟩
+        directorTurn { turn 5049 with replies := [writeReply continueClose, writeReply human] } false],
+        [writeEffect close, writeEffect continueClose, writeEffect human] ++ Witness.directorTestOpening directorIdentity 5049,
+        [close, continueClose, human], .running⟩
     else
       ⟨[{ turn 4800 with replies := [writeReply close, writeReply human] }],
         [writeEffect close, writeEffect human], [close, human], .running⟩
@@ -196,10 +211,10 @@ private def notificationCase (branch : Branch) : Example :=
   let reserve := Request.reserve owner reservation
   let first := record 1 (literalWrite target 1 frame 0) (.accepted 2)
   let more := record 2 (literalWrite target 1 frame 2) (.accepted (interruptedOffset - 2))
-  let staged := { drained 4600 seq with
+  let staged := directorTurn { drained 4600 seq with
     ptyReads := [initialFrame]
     inserts := [message]
-    replies := [reply 0 reserve (.storage .committed), writeReply first] }
+    replies := [reply 0 reserve (.storage .committed), writeReply first] } true
   let continued := { drained 4601 seq with replies := [writeReply more] }
   let opened := branch != .splitOpener
   let transactionId := if opened then 3 else 2
@@ -210,8 +225,9 @@ private def notificationCase (branch : Branch) : Example :=
   let suffix := relaySuffix branch
   let turns := [staged] ++ (if opened then [continued] else []) ++ [cutoff] ++ suffix.turns
   let writes := [first] ++ (if opened then [more] else [])
-  let effects := [.forwardedOutput initialFrame, .request ⟨1, 0⟩ reserve] ++ writes.map writeEffect ++
-    [.request ⟨1, transactionId⟩ transaction] ++ suffix.effects
+  let effects := [.forwardedOutput initialFrame] ++ Witness.directorTestOpening directorIdentity 4600 ++
+    [.request ⟨1, 0⟩ reserve, writeEffect first] ++ firstPublication ++
+    (if opened then [writeEffect more] else []) ++ [.request ⟨1, transactionId⟩ transaction] ++ suffix.effects
   let uncertain := { message with status := "uncertain" }
   let occupancy : Occupied := { part := messagePart }
   ⟨start.scenario, start, turns,
@@ -321,7 +337,11 @@ theorem checked_no_submit (path : Path) (branch : Branch)
     (replayed : let e := scenarioCase path branch; Trace e.start e.turns effects next) :
     submitRequests effects = 0 := by
   rw [(checked_all_successors path branch verified replayed).1]
-  cases path <;> cases branch <;> rfl
+  cases path <;> cases branch <;> first
+    | rfl
+    | simp [scenarioCase, notificationCase, relaySuffix, firstPublication, submitRequests,
+        writeEffect, record, literalWrite,
+        Witness.directorTestOpening, Witness.directorTestPublicationEffects, List.countP_append, List.countP_map]
 
 attribute [spec_entry] scenarioCase certifiedCase checkExamples common_prefix start_reachable checked_accepts
   checked_successor checked_all_successors checked_no_submit

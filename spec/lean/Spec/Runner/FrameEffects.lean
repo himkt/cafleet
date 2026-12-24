@@ -64,6 +64,16 @@ private theorem resolveClosing_ordinary (state : State) (turn : Turn) (closing :
   unfold OrdinaryClean resolveClosing
   repeat' first | exact ⟨writes, rfl⟩ | split
 
+theorem abandonStep_ordinary (state : State) {turn : Turn}
+    (entry : RequestId × Request) (safe : NonordinaryRequest entry.2) :
+    ordinaryWrites (abandonOutstandingStep turn state entry).writes = ordinaryWrites state.writes := by
+  obtain ⟨id, operation⟩ := entry
+  cases operation <;> try rfl
+  case ptyWrite write =>
+    have unchanged := record_ordinary_unchanged (state := state) (id := id)
+      (result := .possibleIO) safe
+    cases h : write.target <;> simpa only [abandonOutstandingStep, h, journal] using unchanged
+
 private theorem serviceClosing_ordinary (state : State) (turn : Turn) (safe : Nonordinary state) :
     OrdinaryClean state (serviceClosing state turn) := by
   unfold serviceClosing
@@ -86,6 +96,8 @@ private theorem serviceClosing_ordinary (state : State) (turn : Turn) (safe : No
         exact safe.closing closing available
       have requested := request_ordinary_empty (state := state) (turn := turn)
         (operation := .ptyWrite write) permitted
+      split
+      · exact ⟨abandonStep_ordinary _ _ permitted, requested⟩
       split
       · rename_i result _
         have resolved := resolveClosing_ordinary (request state turn (.ptyWrite write)).state
@@ -127,7 +139,7 @@ theorem prepareInbox_ordinary (state : State) (turn : Turn) (safe : Nonordinary 
       ordinaryRequests (prepareInbox state turn).effects = [] := by
   unfold prepareInbox
   let closed := serviceClosing state turn
-  let human := if closed.1.status == .running && !closed.1.transportStopped then
+  let human := if closed.1.status == .running && !closed.1.transportStopped && !closed.1.processLost then
     forwardHuman closed.1 turn else (closed.1, [])
   let drained := drainInbox human.1 turn
   let status := beginInboxStatus drained.1 turn
@@ -168,14 +180,6 @@ theorem prepareInbox_ordinary (state : State) (turn : Turn) (safe : Nonordinary 
 
 private theorem abandonOutstanding_ordinary (state : State) (turn : Turn) (safe : Nonordinary state) :
     ordinaryWrites (abandonOutstanding state turn).writes = ordinaryWrites state.writes := by
-  have step (next : State) (entry : RequestId × Request) (safeEntry : NonordinaryRequest entry.2) :
-      ordinaryWrites (abandonOutstandingStep turn next entry).writes = ordinaryWrites next.writes := by
-    obtain ⟨id, operation⟩ := entry
-    cases operation <;> try rfl
-    case ptyWrite write =>
-      have unchanged := record_ordinary_unchanged (state := next) (id := id)
-        (result := .possibleIO) safeEntry
-      cases h : write.target <;> simpa only [abandonOutstandingStep, h, journal] using unchanged
   have fold (entries : List (RequestId × Request)) (initial : State)
       (valid : ∀ entry ∈ entries, NonordinaryRequest entry.2) :
       ordinaryWrites (entries.foldl (abandonOutstandingStep turn) initial).writes =
@@ -184,15 +188,45 @@ private theorem abandonOutstanding_ordinary (state : State) (turn : Turn) (safe 
     | nil => rfl
     | cons request remaining ih =>
       rw [List.foldl_cons, ih _ (fun entry present => valid entry (.tail _ present))]
-      exact step initial request (valid request (.head _))
+      exact abandonStep_ordinary initial request (valid request (.head _))
   exact fold state.awaiting { state with awaiting := [] } safe.awaiting
+
+private theorem ordinary_shutdownEffects (effects : List ShutdownInputEffect) :
+    ordinaryRequests (effects.map ShutdownInputEffect.toEffect) = [] := by
+  induction effects with
+  | nil => rfl
+  | cons effect remaining ih =>
+    cases effect <;>
+      simpa only [List.map_cons, ShutdownInputEffect.toEffect, ordinaryRequests,
+        List.filterMap_cons, InputService.writeRequestOfEffect] using ih
 
 theorem shutdown_ordinary (state : State) (turn : Turn) (safe : Nonordinary state) :
     OrdinaryClean state (shutdown state turn) := by
+  let canceled := abandonOutstanding state turn
+  let stopped := shutdownOrdinary canceled turn
+  let updated := {canceled with input := stopped.input, occurrence := stopped.occurrence}
   have abandoned := abandonOutstanding_ordinary state turn safe
-  simp only [OrdinaryClean, shutdown, journal]
-  repeat' first | exact ⟨abandoned, rfl⟩ | split
-  all_goals exact ⟨abandoned, rfl⟩
+  have noOutstanding : updated.awaiting = [] := abandonOutstanding_awaiting state turn
+  have lostWrites : ordinaryWrites (finishProcessLoss updated turn).writes = ordinaryWrites state.writes := by
+    change ordinaryWrites (abandonOutstanding updated turn).writes = _
+    unfold abandonOutstanding
+    rw [noOutstanding]
+    exact abandoned
+  have noRequests := ordinary_shutdownEffects stopped.effects
+  dsimp only [stopped, canceled] at noRequests
+  unfold shutdown
+  dsimp only
+  split
+  · exact ⟨lostWrites, noRequests⟩
+  · constructor
+    · exact abandoned
+    · simp only [ordinaryRequests_append, noRequests, List.nil_append]
+      repeat' first | rfl | split
+
+@[spec_entry] theorem finishProcessLoss_ordinary (state : State) (turn : Turn)
+    (safe : Nonordinary state) :
+    OrdinaryClean state (finishProcessLoss state turn, []) :=
+  ⟨abandonOutstanding_ordinary state turn safe, rfl⟩
 
 private theorem account_ordinary (state : State) (pending : Accounting) (response : Response) :
     OrdinaryClean state (applyAccounting state pending response) := by
@@ -251,6 +285,12 @@ private theorem stopNotification_ordinary (state : State) (turn : Turn)
     apply request_ordinary_empty
     unfold planned
     cases attempt <;> trivial
+  by_cases lost : (sent.response == .processLost) = true
+  · dsimp only [sent, planned, attempt] at lost
+    erw [ite_eq_left lost]
+    exact ⟨rfl, empty⟩
+  dsimp only [sent, planned, attempt] at lost
+  erw [ite_eq_right lost]
   have occupiedStable (next : State) (same : ordinaryWrites next.writes = ordinaryWrites state.writes) :
       ordinaryWrites (if unknown || active.effective then
         match active.write.target with
@@ -319,9 +359,13 @@ private theorem lateReply_ordinary (state : State) (turn : Turn) (reply : Reply)
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   split
   · exact ⟨rfl, rfl⟩
+  split
+  · exact ⟨rfl, rfl⟩
   rename_i absent
   have present : (reply.id, reply.request) ∈ state.awaiting := by simpa using absent
   have requestSafe : NonordinaryRequest reply.request := safe.awaiting _ present
+  split
+  · exact ⟨abandonStep_ordinary _ _ requestSafe, rfl⟩
   split
   · rename_i write issued
     have target : NonordinaryTarget write.target := by
@@ -374,6 +418,10 @@ private theorem fold_ordinary {α : Type} (items : List α) (initial : State × 
 
 theorem prepareTransport_ordinary (state : State) (turn : Turn) (safe : Nonordinary state) :
     OrdinaryClean state (prepareTransport state turn) := by
+  unfold prepareTransport
+  dsimp only
+  split
+  · exact reopen_ordinary state turn safe
   let opened := reopen state turn
   let handled := serviceHousekeeping opened.1 turn
   let entered := ingest handled.1 turn

@@ -102,9 +102,10 @@ private theorem insertMessage_append_subset (state : State) (turn : Turn) (row :
     let output := ingest housekeeping.1 turn
     let observed := if observedLost output.1 turn then
       { output.1 with input := InputService.retire output.1.input } else output.1
-    CreationCovered timestamps (turn.inserts.foldl (fun accumulated row =>
+    let inserted := turn.inserts.foldl (fun accumulated row =>
       let emitted := insertMessage accumulated.1 turn row
-      (emitted.1, accumulated.2 ++ emitted.2)) (observed, [])).1.queued := by
+      (emitted.1, accumulated.2 ++ emitted.2)) (observed, [])
+    CreationCovered timestamps (if opening.1.processLost then opening.1 else inserted.1).queued := by
   let opening := reopen state turn
   let housekeeping := serviceHousekeeping opening.1 turn
   let output := ingest housekeeping.1 turn
@@ -118,6 +119,12 @@ private theorem insertMessage_append_subset (state : State) (turn : Turn) (row :
   have ready : CreationCovered timestamps observed.queued := by
     unfold observed
     split <;> exact housed
-  exact foldl_insertMessage_creationCovered turn turn.inserts (observed, []) ready incoming
+  let inserted := turn.inserts.foldl (fun accumulated row =>
+    let emitted := insertMessage accumulated.1 turn row
+    (emitted.1, accumulated.2 ++ emitted.2)) (observed, [])
+  change CreationCovered timestamps (if opening.1.processLost then opening.1 else inserted.1).queued
+  split
+  · exact reopened
+  · exact foldl_insertMessage_creationCovered turn turn.inserts (observed, []) ready incoming
 
 end Runner

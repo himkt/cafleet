@@ -1,4 +1,4 @@
-import Spec.Runner.Authority
+import Spec.Runner
 
 namespace Runner.Message.Targets
 
@@ -73,6 +73,30 @@ theorem recordWriteLocal {id : RequestId} (safe : At key state) (target : Target
   rcases member with prior | rfl
   · exact safe.writes record prior
   · exact target
+
+theorem abandonOutstandingStepLocal {key : RecipientKey} {state : State}
+    {turn : Turn} {entry : RequestId × Request}
+    (safe : At key state) (entryLocal : RequestLocal key entry.2) :
+    At key (abandonOutstandingStep turn state entry) := by
+  obtain ⟨id, operation⟩ := entry
+  cases operation <;> try exact safe
+  case ptyWrite write =>
+    have recorded : At key (recordWrite state id write .possibleIO).1 :=
+      recordWriteLocal safe entryLocal
+    unfold abandonOutstandingStep
+    dsimp only
+    split <;> try exact recorded
+    refine ⟨recorded.awaiting, recorded.closing, ?_, recorded.enter, recorded.occupied, recorded.writes,
+      recorded.frozen⟩
+    intro active present
+    change (state.notification.map _) = some active at present
+    cases previous : state.notification with
+    | none => simp [previous] at present
+    | some old =>
+      have oldLocal := safe.notification old previous
+      rw [previous] at present
+      simp only [Option.map_some, Option.some.injEq] at present
+      split at present <;> cases present <;> exact oldLocal
 
 theorem journalLocal {rows : MessageRows before.queued action after.queued}
     (safe : At key after) : At key (journal before after turn action rows) := safe

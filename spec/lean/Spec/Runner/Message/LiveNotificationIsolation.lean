@@ -1,5 +1,4 @@
-import Spec.Runner.Message.LiveIsolation
-import Spec.Runner.Message.NotificationClearing
+import Spec.Runner.Message.LiveTransport
 import Spec.Runner.Message.Requests
 
 namespace Runner
@@ -86,8 +85,14 @@ private theorem literalRequest_notificationIsolated (state : State) (turn : Turn
         else { echoed with attemptedAt := some turn.wallStamp }
       let evidence := stamped.attemptedAt.map fun stamp => (⟨stamped.reservation, stamp⟩ : Queue.Attempt)
       let issuing := { state with notification := some stamped, attemptEvidence := evidence }
-      NotificationIsolated (request issuing turn (.ptyWrite write) (some preview)).state := by
-    intro stamped evidence issuing
+      let sent := request issuing turn (.ptyWrite write) (some preview)
+      NotificationIsolated (Id.run do
+        if sent.response == .processLost then
+          return (abandonOutstandingStep turn sent.state (sent.id, .ptyWrite write), [sent.effect])
+        let some result := writeResult sent.response | return (sent.state, [sent.effect])
+        let (next, effects) := resolveNotificationWrite sent.state turn stamped sent.id write result
+        return (next, sent.effect :: effects)).1 := by
+    intro stamped evidence issuing sent
     have stampedWrite : stamped.write = echoed.write := by
       dsimp only [stamped]
       split <;> rfl
@@ -97,8 +102,18 @@ private theorem literalRequest_notificationIsolated (state : State) (turn : Turn
     have stampedTarget : stamped.write.target ≠ .human := by
       rw [stampedWrite, sameWrite]
       exact nonhuman
-    exact literalRequest_notificationIsolated state turn stamped write evidence preview available
-      stampedTarget issuedTarget excluded
+    have issuedSafe : NotificationIsolated sent.state :=
+      literalRequest_notificationIsolated state turn stamped write evidence preview available
+        stampedTarget issuedTarget excluded
+    dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
+    by_cases lost : (sent.response == .processLost) = true
+    · rw [ite_eq_left lost]
+      exact abandonOutstandingStep_notificationIsolated issuedSafe
+    rw [ite_eq_right lost]
+    cases result : writeResult sent.response with
+    | none => exact issuedSafe
+    | some value =>
+      exact resolveNotificationWrite_notificationIsolated sent.state turn stamped sent.id write value rfl issuedSafe
   unfold advanceNotification
   simp only [Id.run]
   split
@@ -114,6 +129,19 @@ private theorem literalRequest_notificationIsolated (state : State) (turn : Turn
       · split
         next cause missing => exact NotificationIsolated.empty rfl
         next ready =>
+          have verified : turn.owner = .verified state.scenario.owner := by
+            by_cases observed : turn.owner = .verified state.scenario.owner
+            · exact observed
+            · have denied : ¬(!state.owns turn) = true := by assumption
+              exact False.elim (denied (by simp [State.owns, observed]))
+          have locked : turn.paneLocked = true := by
+            cases held : turn.paneLocked
+            · have denied : ¬(!state.directorBound || !turn.paneLocked || !requestDrainReady state turn) = true := by
+                assumption
+              exact False.elim (denied (by simp [held]))
+            · rfl
+          let preview : ValidatedPreview state.scenario.owner turn.owner turn.paneLocked :=
+            ⟨active.reservation, state.queued, state.queueSnapshot, ready, verified, locked⟩
           cases echoChecked
           · dsimp only [Bind.bind, Pure.pure, Id.instMonad]
             simp only [Bool.false_eq_true, ↓reduceIte]
@@ -121,21 +149,13 @@ private theorem literalRequest_notificationIsolated (state : State) (turn : Turn
             next echoed checked =>
               have sameWrite := (notificationEcho_preserves state active echoed false checked).2.1
               split
-              next write issued =>
-                split
-                · exact resolveNotificationWrite_notificationIsolated _ _ _ _ _ _ rfl
-                    (finishes echoed write _ sameWrite issued)
-                · exact finishes echoed write _ sameWrite issued
+              next write issued => exact finishes echoed write preview sameWrite issued
               next => exact NotificationIsolated.empty (stop_notification_none _ _ _ _)
             next => exact NotificationIsolated.empty (stop_notification_none _ _ _ _)
           · dsimp only [Bind.bind, Pure.pure, Id.instMonad]
             simp only [↓reduceIte]
             split
-            next write issued =>
-              split
-              · exact resolveNotificationWrite_notificationIsolated _ _ _ _ _ _ rfl
-                  (finishes active write _ rfl issued)
-              · exact finishes active write _ rfl issued
+            next write issued => exact finishes active write preview rfl issued
             next => exact NotificationIsolated.empty (stop_notification_none _ _ _ _)
 
 private theorem startPart_notificationIsolated (state : State) (turn : Turn) (frozen : FrozenNotification)

@@ -16,6 +16,7 @@ theorem lateReply_passive {reply : Reply} {allowLiteralCompletion : Bool}
     | (apply resolveNotificationWrite_passive; exact safe; exact safe.notification _ (by assumption))
     | exact resolveClosing_passive safe
     | exact resolveEnter_passive safe
+    | (apply abandonOutstandingStep_passive; exact safe)
     | dsimp only
     | split
   all_goals
@@ -49,6 +50,9 @@ theorem prepareTransport_passive (safe : Passive recipient state)
     unfold observed
     split <;> exact ingested
   unfold prepareTransport
+  dsimp only
+  split
+  · exact reopen_passive safe admitted
   apply fold_passive _ _ (fun s reply => lateReply s turn reply state.pending.isNone)
   · intro s reply replySafe
     exact lateReply_passive replySafe
@@ -58,7 +62,7 @@ theorem prepareTransport_passive (safe : Passive recipient state)
 theorem prepareInbox_passive (safe : Passive recipient state) :
     Passive recipient (prepareInbox state turn).state := by
   let closed := serviceClosing state turn
-  let human := if closed.1.status == .running && !closed.1.transportStopped then
+  let human := if closed.1.status == .running && !closed.1.transportStopped && !closed.1.processLost then
     forwardHuman closed.1 turn else (closed.1, [])
   have closedSafe : Passive recipient closed.1 := serviceClosing_passive safe
   have humanSafe : Passive recipient human.1 := by
@@ -105,7 +109,11 @@ theorem serviceInbox_passive {prepared : PreparedInbox} (safe : Passive recipien
   split
   · exact serviceOrdinary_passive (servicePending_passive safe)
   split
-  · exact safe
+  · split
+    · exact serviceOrdinary_passive safe
+    · exact safe
+  split
+  · exact serviceOrdinary_passive safe
   let entered := serviceEnter state turn due editor
   have entering : Passive recipient entered.1 := serviceEnter_passive safe
   split
@@ -113,6 +121,8 @@ theorem serviceInbox_passive {prepared : PreparedInbox} (safe : Passive recipien
   let ordinary := serviceOrdinary entered.1 turn editor
     (entered.1.notification.isSome || entered.1.occupied.isSome || entered.1.frozen.isSome)
   have served : Passive recipient ordinary.1 := serviceOrdinary_passive entering
+  split
+  · exact served
   split
   · rename_i active present
     exact advanceNotification_passive served (served.notification active present)
@@ -124,6 +134,8 @@ theorem finishPrepared_passive {before : State} {drainedAtDecision : Bool}
     (safe : Passive recipient state) :
     Passive recipient (finishPrepared before state turn drainedAtDecision).1 := by
   unfold finishPrepared
+  split
+  · exact finishProcessLoss_passive safe
   split
   · have started : Passive recipient (beginDirectorStatus state {turn with shutdown := true}).1 :=
       beginDirectorStatus_passive safe
@@ -157,9 +169,15 @@ theorem service_passive (safe : Passive recipient state) (admitted : entryAdmiss
   unfold service
   dsimp only
   split
+  · exact finishProcessLoss_passive transported
+  split
   · exact shutdown_passive (beginDirectorStatus_passive transported)
   · apply finishPrepared_passive
     have prepared := prepareInbox_passive (turn := turn) transported
+    by_cases dead : (prepareInbox (prepareTransport state turn).1 turn).state.processLost = true
+    · rw [ite_eq_left dead]
+      exact serviceInbox_passive prepared
+    rw [ite_eq_right dead]
     split
     · apply serviceMandatory_passive prepared
       apply safe.pending

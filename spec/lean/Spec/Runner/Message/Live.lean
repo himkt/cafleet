@@ -142,11 +142,18 @@ private theorem serviceInbox_operational (prepared : PreparedInbox) (turn : Turn
   split
   · exact ordinary_operational (pending_operational operational turn prepared.due) turn prepared.editor true
   split
-  · exact operational
+  · split
+    · exact ordinary_operational operational turn prepared.editor _
+    · exact operational
   rename_i blocked
   obtain ⟨running, closing⟩ : prepared.state.status = .running ∧ prepared.state.closing = none := by
     cases status : prepared.state.status <;> cases closer : prepared.state.closing <;> simp_all
-  have available : prepared.state.transportStopped = false := Bool.eq_false_iff.mpr stopped
+  have available : prepared.state.transportStopped = false := by
+    cases available : prepared.state.transportStopped
+    · rfl
+    · simp [available] at stopped
+  split
+  · exact ordinary_operational operational turn prepared.editor _
   let entered := (serviceEnter prepared.state turn prepared.due prepared.editor).1
   have enteredSupport : NotificationOperational entered :=
     enter_operational operational turn prepared.due prepared.editor
@@ -155,6 +162,8 @@ private theorem serviceInbox_operational (prepared : PreparedInbox) (turn : Turn
   let owns := entered.notification.isSome || entered.occupied.isSome || entered.frozen.isSome
   let ordinary := (serviceOrdinary entered turn prepared.editor owns).1
   have legal : NotificationOperational ordinary := ordinary_operational enteredSupport turn prepared.editor owns
+  split
+  · exact legal
   split
   · rename_i active installed
     exact ⟨advanceNotification_notificationLive ordinary turn active false installed legal.1,
@@ -170,6 +179,16 @@ private theorem serviceInbox_operational (prepared : PreparedInbox) (turn : Turn
         (ordinaryAvailable.trans (enteredAvailable.trans available)) legal.2⟩
   · exact legal
 
+theorem serviceInbox_notificationLive (prepared : PreparedInbox) (turn : Turn)
+    (live : NotificationLive prepared.state) (isolated : NotificationIsolated prepared.state) :
+    NotificationLive (serviceInbox prepared turn).1 :=
+  (serviceInbox_operational prepared turn ⟨live, isolated⟩).1
+
+theorem serviceMandatory_notificationLive (prepared : PreparedInbox) (turn : Turn) (pending : Accounting)
+    (live : NotificationLive prepared.state) (isolated : NotificationIsolated prepared.state) :
+    NotificationLive (serviceMandatory prepared turn pending).1 :=
+  (serviceMandatory_operational prepared turn pending ⟨live, isolated⟩).1
+
 private theorem service_operational (state : State) (turn : Turn) (operational : NotificationOperational state) :
     NotificationOperational (service state turn).1 := by
   let transported := (prepareTransport state turn).1
@@ -177,6 +196,8 @@ private theorem service_operational (state : State) (turn : Turn) (operational :
   have isolated : NotificationIsolated transported := prepareTransport_notificationIsolated state turn operational.2
   unfold service
   dsimp only
+  split
+  · exact operational_empty rfl
   split
   · apply operational_empty
     unfold shutdown

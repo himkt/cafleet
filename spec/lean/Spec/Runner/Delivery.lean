@@ -1,3 +1,4 @@
+import Spec.Detector.Submission
 import Spec.Runner.Editor
 import Spec.Runner.Types
 
@@ -55,6 +56,10 @@ structure Program where
   stages : List Stage
   deriving DecidableEq, Repr
 
+def Program.minimumAttemptMs (program : Program) : Nat :=
+  (program.stages.map (·.settleAfterMs)).sum + Detector.stageMarginMs +
+    (if program.verified then Detector.verificationMs else 0)
+
 inductive Selection where
   | queued (reason : String)
   | held (reason : String)
@@ -107,8 +112,11 @@ def select (cap : Capability) (observation : Observation) (kind : Input.Kind)
   if let some reason := observation.interaction.reason then return .queued reason
   if editor.blocked then return .queued "interaction_open"
   if observation.earlierInput then return .queued "earlier_input"
-  let some plan := cap.plan
-    | return .ready (← fallbackProgram observation cap.nativeVersion kind literal)
+  let some plan := cap.plan | do
+    let program ← fallbackProgram observation cap.nativeVersion kind literal
+    if observation.remainingMs < program.minimumAttemptMs then
+      return .queued "delivery_budget_exhausted"
+    return .ready program
   if observation.frame.rows < (Detector.geometry observation.backend).minRows ||
       observation.frame.cols < (Detector.geometry observation.backend).minCols then
     return .queued "composer_too_small"
@@ -123,8 +131,7 @@ def select (cap : Capability) (observation : Observation) (kind : Input.Kind)
     throw "native composer payload exceeds 65536 bytes"
   if cap.verifiedComposer && !editor.fitsOrdinary kind ((prefixFor kind) ++ literal) then
     return .queued "composer_too_small"
-  if cap.verifiedComposer &&
-      observation.remainingMs < Detector.minimumAttemptMs observation.backend true true then
+  if observation.remainingMs < Detector.minimumAttemptMs observation.backend true cap.verifiedComposer then
     return .queued "delivery_budget_exhausted"
   return .ready ⟨.profile, none, cap.verifiedComposer, cap.nativeVersion,
     [⟨.literal, literalBytes, Detector.literalSettleMs observation.backend⟩, ⟨.submit, plan.submit, 0⟩]⟩
@@ -171,6 +178,8 @@ def nextRequest (active : Active) (obs : StageObservation) : Decision := Id.run 
     return if active.written == 0 then .requeue reason else .stop reason
   if !obs.observerReady then
     return if active.written == 0 then .wait else .stop "observer_unavailable"
+  if active.written == 0 && active.deadline - obs.now < active.program.minimumAttemptMs then
+    return .requeue "delivery_budget_exhausted"
   if !obs.paneLocked then
     return if active.holdsPane then .stop "pane_input_busy" else .wait
   if !obs.drainVerified || obs.now < active.readyAt then return .wait
@@ -346,7 +355,7 @@ def check : Except String Unit := do
 
 end Witness
 
-attribute [spec_entry] productionCapability fallbackProgram select Active.start Active.holdsPane
+attribute [spec_entry] productionCapability fallbackProgram select Program.minimumAttemptMs Active.start Active.holdsPane
   nextRequest advance preserves_attempt step replay Witness.fallbackTrace Witness.interactionTrace
   Witness.fallback_settles Witness.fallback_rechecks Witness.fallback_blocks_first_escape Witness.check
 

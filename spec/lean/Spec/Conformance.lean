@@ -6,8 +6,7 @@ import Spec.Drain
 import Spec.Extension
 import Spec.Runner
 import Spec.Runner.Delivery
-import Spec.Runner.Planning
-import Spec.Runner.WriteBoundary
+import Spec.Runner.Checked
 import Spec.Runtime
 
 namespace Conformance
@@ -68,6 +67,7 @@ inductive Scenario where
   | delivery (invocation : Delivery)
   | operation (contract : Operation)
   | cli (argv : List ByteArray)
+  | agentCommand (invocation : Agent.ShellInvocation)
   | runner (invocation : Runner.Scenario)
   | planning (invocation : Runner.Scenario)
   | writeBoundary (due : Runner.Due) (id : Runner.RequestId) (write : Runner.WriteRequest)
@@ -83,7 +83,9 @@ inductive World where
   | delivery (host : DeliveryHost)
   | operation (host : Host)
   | cli (host : Cli.HostEvidence)
-  | runner (state : Runner.State)
+  | agentCommand (policy : Backend.CommandPolicy)
+  | runner (state : Runner.Checked.State)
+  | boundary (state : Runner.State)
   | runtime (state : Runtime.State)
   | directorStatus (state : DirectorStatus.State)
   | drain (state : Drain.State)
@@ -95,7 +97,7 @@ def World.Reachable (state : Runner.State) : Prop :=
 
 inductive Turn where
   | delivery (input : Runner.Delivery.Turn)
-  | runner (input : Runner.Turn)
+  | runner (input : Runner.Checked.Turn)
   | writeBoundary (turn : Runner.Turn) (evidence : Runner.WriteBoundary.Evidence)
   | runtime (input : Runtime.Turn)
   | directorStatus (input : DirectorStatus.Turn)
@@ -108,6 +110,7 @@ inductive Observation where
   | delivery (selection : Runner.Delivery.Selection) (steps : List Runner.Delivery.StepView)
   | operation (role : Release.Role) (fields : List Release.ObservedField)
   | cli (result : Cli.Transition)
+  | agentCommand (result : Agent.CommandAuthorization)
   | runner (result : Runner.Observation)
   | planning (actual : Runner.Observation) (steps : List Runner.Planning.StepView)
   | writeBoundary (result : Except Runner.WriteBoundary.Failure Runner.State)
@@ -138,6 +141,7 @@ def agentTrace (state : Agent.State) (turns : List Turn) : Option (List Agent.Tr
     | .agent now input host => do
       match input with
       | .preview _ _ _ timestamp | .service _ _ timestamp _ => guard (now = timestamp)
+      | .command _ => guard host.commandPolicy.isSome
       | _ => pure ()
       return (now, Agent.receive current input host)
     | _ => none) Agent.Transition.successor state 0 turns
@@ -151,13 +155,15 @@ def Accepts : Scenario → World → List Turn → Observation → Prop
   | .operation contract, .operation host, [], .operation role fields =>
       operationMatches contract host role fields = true
   | .cli argv, .cli host, [], .cli observed => Cli.acceptsBytes argv host observed
+  | .agentCommand invocation, .agentCommand policy, [], .agentCommand observed =>
+      Agent.authorizeCommand invocation policy = observed
   | .runner invocation, .runner start, turns, .runner observed =>
       ∃ supplied, turns = supplied.map Turn.runner ∧
-        Runner.Accepts invocation start supplied observed
+        Runner.Checked.Accepts invocation start supplied observed
   | .planning invocation, .runner start, turns, .planning actual steps =>
-      start.scenario = invocation ∧ World.Reachable start ∧
-        ∃ raw, turns = raw.map Turn.runner ∧ Runner.Planning.Trace start raw actual steps
-  | .writeBoundary due id write anchor, .runner state, [.writeBoundary turn evidence],
+      ∃ raw, turns = raw.map Turn.runner ∧ Runner.Checked.Reachable start ∧
+        Runner.Checked.replay invocation start raw = .ok (actual, steps)
+  | .writeBoundary due id write anchor, .boundary state, [.writeBoundary turn evidence],
       .writeBoundary result =>
       Runner.WriteBoundary.consume state turn due id write anchor evidence = result
   | .runtime invocation, .runtime start, turns, .runtime observed =>
@@ -174,63 +180,43 @@ def Accepts : Scenario → World → List Turn → Observation → Prop
       agentTrace start turns = some calls
   | _, _, _, _ => False
 
-theorem planning_runner {invocation : Runner.Scenario} {start : Runner.State}
+theorem planning_runner {invocation : Runner.Scenario} {start : Runner.Checked.State}
     {turns : List Turn} {actual : Runner.Observation} {steps : List Runner.Planning.StepView}
     (accepted : Accepts (.planning invocation) (.runner start) turns (.planning actual steps)) :
     Accepts (.runner invocation) (.runner start) turns (.runner actual) := by
-  obtain ⟨same, prior, raw, mapped, trace⟩ := accepted
-  exact ⟨raw, mapped, prior, trace.runner_check same⟩
+  obtain ⟨raw, mapped, prior, trace⟩ := accepted
+  exact ⟨raw, mapped, prior, by simp [Runner.Checked.check, trace]⟩
 
-theorem runner_iff (invocation : Runner.Scenario) (start : Runner.State)
-    (turns : List Runner.Turn) (observed : Runner.Observation) :
+theorem runner_iff (invocation : Runner.Scenario) (start : Runner.Checked.State)
+    (turns : List Runner.Checked.Turn) (observed : Runner.Observation) :
     Accepts (.runner invocation) (.runner start) (turns.map Turn.runner) (.runner observed) ↔
-    Runner.Accepts invocation start turns observed := by
-  have same (xs ys : List Runner.Turn) :
+    Runner.Checked.Accepts invocation start turns observed := by
+  have same (xs ys : List Runner.Checked.Turn) :
       xs.map Turn.runner = ys.map Turn.runner ↔ xs = ys := by
     induction xs generalizing ys with
     | nil => cases ys <;> simp
     | cons x xs ih => cases ys <;> simp [ih]
   simp [Accepts, same]
 
-theorem runner_check_iff (invocation : Runner.Scenario) (start : Runner.State)
-    (turns : List Runner.Turn) (observed : Runner.Observation) (prior : World.Reachable start) :
-    Runner.check invocation start turns observed = .ok () ↔
+theorem runner_check_iff (invocation : Runner.Scenario) (start : Runner.Checked.State)
+    (turns : List Runner.Checked.Turn) (observed : Runner.Observation) (prior : Runner.Checked.Reachable start) :
+    Runner.Checked.check invocation start turns observed = .ok () ↔
       Accepts (.runner invocation) (.runner start) (turns.map Turn.runner) (.runner observed) := by
   rw [runner_iff]
   exact ⟨fun checked => ⟨prior, checked⟩, fun accepted => accepted.2⟩
 
-theorem runner_history {invocation : Runner.Scenario} {start : Runner.State}
-    {turns : List Runner.Turn} {observed : Runner.Observation}
+theorem runner_history {invocation : Runner.Scenario} {start : Runner.Checked.State}
+    {turns : List Runner.Checked.Turn} {observed : Runner.Observation}
     (accepted : Accepts (.runner invocation) (.runner start) (turns.map Turn.runner)
       (.runner observed)) :
-    ∃ final, Runner.Trace start turns observed.effects final ∧ World.Reachable final ∧
+    ∃ final, Runner.Trace start.planning.runner (turns.map Prod.fst) observed.effects final ∧ World.Reachable final ∧
       observed.visible = final.visible ∧ observed.status = final.status := by
-  obtain ⟨⟨prior, emitted, reachable⟩, checked⟩ := (runner_iff ..).mp accepted
-  simp only [Runner.check] at checked
-  split at checked
-  · cases checked
-  cases result : Runner.run start turns with
-  | error cause => rw [result] at checked; cases checked
-  | ok pair =>
-    obtain ⟨final, effects⟩ := pair
-    simp only [result, Bind.bind, Except.bind] at checked
-    split at checked
-    · cases checked
-    next same =>
-      have exactEffects := Classical.byContradiction same
-      have trace : Runner.Trace start turns observed.effects final := by
-        rw [exactEffects]
-        exact result
-      refine ⟨final, trace, ⟨_, _, reachable.extend_trace trace⟩, ?_⟩
-      split at checked
-      · cases checked
-      next visible =>
-        split at checked
-        · cases checked
-        next status => exact ⟨Classical.byContradiction visible, Classical.byContradiction status⟩
+  obtain ⟨final, steps, reached, checked, visible, status⟩ := ((runner_iff ..).mp accepted).history
+  exact ⟨final.planning.runner, Runner.Planning.run_runner (Runner.Checked.run_checked checked).1,
+    reached.runner, visible, status⟩
 
-theorem runner_rejects_changed_effects {invocation : Runner.Scenario} {start : Runner.State}
-    {turns : List Runner.Turn} {observed altered : Runner.Observation}
+theorem runner_rejects_changed_effects {invocation : Runner.Scenario} {start : Runner.Checked.State}
+    {turns : List Runner.Checked.Turn} {observed altered : Runner.Observation}
     (accepted : Accepts (.runner invocation) (.runner start) (turns.map Turn.runner)
       (.runner observed)) (changed : altered.effects ≠ observed.effects) :
     ¬ Accepts (.runner invocation) (.runner start) (turns.map Turn.runner) (.runner altered) := by

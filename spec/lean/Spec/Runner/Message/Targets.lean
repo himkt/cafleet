@@ -4,6 +4,12 @@ import Spec.Runner.Message.TargetsTransport
 
 namespace Runner.Message.Targets
 
+private theorem chooseLocal {condition : Prop} [Decidable condition]
+    {selected fallback : State × List Effect}
+    (valid : At key selected.1) (otherwise : At key fallback.1) :
+    At key (if condition then selected else fallback).1 := by
+  split <;> assumption
+
 private theorem advanceLocal {active : Notification} (safe : At key state)
     (activeSafe : TargetLocal key active.write.target) :
     At key (advanceNotification state turn active echoChecked).1 := by
@@ -42,6 +48,12 @@ private theorem advanceLocal {active : Notification} (safe : At key state)
         TargetLocal key next.write.target := by rwa [same]
     have queued {next : Notification} (same : next.write = active.write) :
         At key {state with notification := some next} := withNotification safe (targetSafe same)
+    have abandoned {current : State} {write : WriteRequest}
+        {preview : Option (ValidatedPreview current.scenario.owner turn.owner turn.paneLocked)}
+        (prepared : At key current) (legal : RequestLocal key (.ptyWrite write)) :
+        At key (abandonOutstandingStep turn (request current turn (.ptyWrite write) preview).state
+          ((request current turn (.ptyWrite write) preview).id, .ptyWrite write)) :=
+      abandonOutstandingStepLocal (requestLocal (preview := preview) prepared legal) legal
     repeat' first
       | exact stopLocal safe (targetSafe rfl)
       | exact stopLocal safe (targetSafe (echoedWrite (by assumption)))
@@ -69,6 +81,15 @@ private theorem advanceLocal {active : Notification} (safe : At key state)
            | exact activeSafe
          · apply literalRequestLocal _ (by assumption)
            first | exact activeSafe | exact targetSafe (echoedWrite (by assumption)))
+      | (apply abandoned
+         · first
+           | exact queued ((stampedWrite _).trans (echoedWrite (by assumption)))
+           | exact queued (stampedWrite active)
+           | exact queued (echoedWrite (by assumption))
+           | exact queued rfl
+         · apply literalRequestLocal _ (by assumption)
+           first | exact activeSafe | exact targetSafe (echoedWrite (by assumption)))
+      | apply chooseLocal
       | split
 
 private theorem startPartLocal {insertion : String} (safe : At key state)
@@ -149,7 +170,11 @@ private theorem serviceInboxLocal {prepared : PreparedInbox} (safe : At key prep
   split
   · exact ordinaryLocal (pendingLocal safe)
   split
-  · exact safe
+  · split
+    · exact ordinaryLocal safe
+    · exact safe
+  split
+  · exact ordinaryLocal safe
   have entered := serviceEnterLocal (turn := turn) (due := due) (editor := editor) safe
   split
   · exact entered
@@ -157,6 +182,8 @@ private theorem serviceInboxLocal {prepared : PreparedInbox} (safe : At key prep
     (serviceEnter state turn due editor).1.occupied.isSome ||
     (serviceEnter state turn due editor).1.frozen.isSome
   have served := ordinaryLocal (turn := turn) (editor := editor) (notificationOwns := owns) entered
+  split
+  · exact served
   split
   · rename_i active present
     exact advanceLocal served (served.notification active present)
@@ -171,6 +198,9 @@ private theorem shutdownLocal (safe : At key state) : At key (shutdown state tur
   let abandoned := abandonOutstanding state turn
   have prior : At key abandoned := abandonOutstandingLocal safe
   unfold shutdown
+  dsimp only
+  split
+  · exact finishProcessLossLocal prior
   repeat' first
     | (refine ⟨prior.awaiting, ?_, ?_, ?_, prior.occupied, prior.writes, ?_⟩ <;>
        intro _ impossible <;> cases impossible)
@@ -180,7 +210,10 @@ private theorem serviceLocal (safe : At state.recipientKey state)
     (admitted : entryAdmissible state turn = true) :
     At state.recipientKey (service state turn).1 := by
   unfold service
+  dsimp only
   have transported := prepareTransportLocal (turn := turn) safe
+  split
+  · exact finishProcessLossLocal transported
   split
   · exact shutdownLocal (beginDirectorLocal transported)
   have prepared := prepareInboxLocal (turn := turn) transported

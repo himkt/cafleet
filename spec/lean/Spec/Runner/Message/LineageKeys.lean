@@ -254,6 +254,19 @@ private theorem requestKey_reply (safe : MessageLineage state)
   exact ⟨seen, fun part target => ⟨safe.previewAttempt_le (seen part target),
     .inr ⟨rfl, Nat.lt_succ_self _⟩⟩⟩
 
+theorem abandonKey_lineage {id : RequestId} (safe : MessageLineage state)
+    (valid : KeyReplyLineage state id write) (notLiteral : write.stage ≠ .literal) (turn : Turn) :
+    MessageLineage (abandonOutstandingStep turn state (id, .ptyWrite write)) := by
+  let logged := recordWrite state id write .possibleIO
+  have quiet : (write.stage == .literal) = false :=
+    Bool.eq_false_iff.mpr (fun stage => notLiteral (beq_iff_eq.mp stage))
+  have recorded := recordKey_lineage safe valid .possibleIO
+  have journaled : MessageLineage (journal state logged.1 turn (.write logged.2)) :=
+    { recorded with frozenValid := recorded.frozenValid }
+  cases target : write.target with
+  | message part => simpa [abandonOutstandingStep, target, quiet] using journaled
+  | ordinary | human | permission => simpa only [abandonOutstandingStep, target] using recorded
+
 private theorem closer_request_fields {closing : Closing} {now : Nat} {write : WriteRequest}
     (requested : closing.request now = some write) :
     write.target = closing.target ∧ write.stage = .closePaste ∧ write.attempt = closing.attempt := by
@@ -293,7 +306,10 @@ theorem serviceClosing_lineage (safe : MessageLineage state) (turn : Turn) :
     split
     · rename_i write issued
       have seen := safe.closerSeen installed issued
-      have sent := requestKey_lineage safe (.inl (closer_request_fields issued).2.1) seen turn
+      have stage := (closer_request_fields issued).2.1
+      have sent := requestKey_lineage safe (.inl stage) seen turn
+      split
+      · exact abandonKey_lineage sent (requestKey_reply safe seen turn) (by simp [stage]) turn
       split
       · exact resolveClosing_lineage sent installed (requestKey_reply safe seen turn) turn _
       · exact sent
@@ -355,7 +371,8 @@ theorem serviceEnter_lineage_advance (projection : MessageProjection) (safe : Me
     (requestKey_reply safe (safe.submitSeen installed) turn).project projection.key result
 
 attribute [spec_entry] messageAttemptSeen_append_existing KeyReplyLineage KeyReplyLineage.project
-  MessageLineage.keyReply resolveClosing_lineage resolveEnter_lineage serviceClosing_lineage serviceEnter_lineage
+  MessageLineage.keyReply resolveClosing_lineage resolveEnter_lineage abandonKey_lineage
+  serviceClosing_lineage serviceEnter_lineage
   resolveClosing_lineage_advance resolveEnter_lineage_advance serviceClosing_lineage_advance serviceEnter_lineage_advance
 
 end Runner

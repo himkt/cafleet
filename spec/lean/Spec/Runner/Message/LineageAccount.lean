@@ -206,7 +206,7 @@ private theorem recordedAccounting_messageLineage {state : State} {pending : Acc
   unfold applyAccounting
   repeat' first
     | exact lineage
-    | exact fence_messageLineage lineage noLiteral
+    | exact fence_messageLineage (owner := pending.owner) lineage noLiteral
     | exact recordedAccounting_messageLineage lineage inactive matching (by assumption)
     | exact fence_messageLineage
         (recordedAccounting_messageLineage lineage inactive matching (by assumption)) noLiteral

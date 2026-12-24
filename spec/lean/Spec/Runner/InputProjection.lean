@@ -394,6 +394,18 @@ private theorem retiringExtends (unique : InputKeysUnique before) (key : Operati
       InputKeyExtends key before (InputService.retire before) :=
   ⟨by simpa only [InputKeysUnique, retiredKeys] using unique, .retire key before⟩
 
+private theorem shutdownTrailExtends (trail : ShutdownInputTrail before after)
+    (unique : InputKeysUnique before) (key : OperationKey) :
+    InputKeysUnique after ∧ InputKeyExtends key before after := by
+  induction trail with
+  | same => exact ⟨unique, .refl key _⟩
+  | replace _ found edit ih =>
+    refine ⟨?_, ih.2.trans (.replace found rfl edit.keyUnchanged edit.identityUnchanged
+      edit.historyExtended edit.trace key)⟩
+    unfold InputKeysUnique Housekeeping.replaceEntry
+    rw [replacedKeys]
+    exact ih.1
+
 private theorem evaluationInputExtends (state : State) (turn : Turn)
     (unique : InputKeysUnique state.input) (key : OperationKey) :
     InputKeysUnique (Frame.evaluationInput state turn) ∧
@@ -425,18 +437,38 @@ private theorem evaluationInputExtends (state : State) (turn : Turn)
   have transportedSafe : InputKeysUnique transported.input ∧
       InputKeyExtends key state.input transported.input := by
     rw [show transported.input = _ from Frame.prepareTransport_input state turn]
-    change InputKeysUnique (if _ then InputService.retire handled.input else handled.input) ∧
-      InputKeyExtends key state.input (if _ then InputService.retire handled.input else handled.input)
+    change InputKeysUnique (if opened.processLost then opened.input
+        else if _ then InputService.retire handled.input else handled.input) ∧
+      InputKeyExtends key state.input (if opened.processLost then opened.input
+        else if _ then InputService.retire handled.input else handled.input)
     split
-    · obtain ⟨valid, extension⟩ := retiringExtends handledSafe.1 key
-      exact ⟨valid, openedSafe.2.trans (handledSafe.2.trans extension)⟩
-    · exact ⟨handledSafe.1, openedSafe.2.trans handledSafe.2⟩
-  unfold Frame.evaluationInput
-  split
-  · obtain ⟨valid, extension⟩ := retiringExtends transportedSafe.1 key
-    exact ⟨valid, transportedSafe.2.trans extension⟩
-  · rw [Frame.prepareInbox_input]
+    · exact openedSafe
+    · split
+      · obtain ⟨valid, extension⟩ := retiringExtends handledSafe.1 key
+        exact ⟨valid, openedSafe.2.trans (handledSafe.2.trans extension)⟩
+      · exact ⟨handledSafe.1, openedSafe.2.trans handledSafe.2⟩
+  let final := if transported.processLost then transported.input
+    else if turn.shutdown then Frame.shutdownPreparedInput (beginDirectorStatus transported turn).1 turn
+    else (prepareInbox transported turn).state.input
+  change InputKeysUnique final ∧ InputKeyExtends key state.input final
+  dsimp only [final]
+  by_cases lost : transported.processLost = true
+  · rw [ite_eq_left lost]
     exact transportedSafe
+  · rw [ite_eq_right lost]
+    by_cases closing : turn.shutdown = true
+    · rw [ite_eq_left closing]
+      let director := (beginDirectorStatus transported turn).1
+      have same := (Frame.beginDirectorStatus_stable transported turn).2
+      change director.input = transported.input at same
+      have directorSafe := transportedSafe.1
+      rw [← same] at directorSafe
+      obtain ⟨valid, extension⟩ := shutdownTrailExtends (Frame.shutdown_input_trace director turn)
+        directorSafe key
+      rw [same] at extension
+      exact ⟨valid, transportedSafe.2.trans extension⟩
+    · rw [ite_eq_right closing, Frame.prepareInbox_input]
+      exact transportedSafe
 
 private theorem housekeepingGroups (framed : Housekeeping.InputFrame before after) (key : OperationKey) :
     projectedInputGroups after key = projectedInputGroups before key := by
@@ -456,6 +488,25 @@ private theorem housekeepingGroups (framed : Housekeeping.InputFrame before afte
       simp [projectedInputGroups, nextSelected, oldSelected, plan.groupUnchanged]
     · unfold projectedInputGroups Housekeeping.replaceEntry InputService.State.entry
       rw [InputService.find_replace_other before.entries plan.next key same]
+
+private theorem shutdownTrailGroups (trail : ShutdownInputTrail before after) (key : OperationKey) :
+    projectedInputGroups after key = projectedInputGroups before key := by
+  induction trail with
+  | same => rfl
+  | @replace input entry _ found edit ih =>
+    rw [← ih]
+    by_cases same : edit.next.key = key
+    · have oldKey := edit.keyUnchanged.symm.trans same
+      have oldSelected : input.entry key = some entry := by
+        simpa only [oldKey] using found
+      have nextSelected : (Housekeeping.replaceEntry input edit.next).entry key = some edit.next := by
+        unfold Housekeeping.replaceEntry InputService.State.entry
+        rw [← same]
+        apply InputService.find_replace_present input.entries edit.next entry
+        simpa [InputService.State.entry, edit.keyUnchanged] using found
+      simp [projectedInputGroups, nextSelected, oldSelected, edit.groupUnchanged]
+    · unfold projectedInputGroups Housekeeping.replaceEntry InputService.State.entry
+      rw [InputService.find_replace_other input.entries edit.next key same]
 
 private theorem evaluationInputGroups (state : State) (turn : Turn) (key : OperationKey) :
     projectedInputGroups (Frame.evaluationInput state turn) key = projectedInputGroups state.input key := by
@@ -481,16 +532,28 @@ private theorem evaluationInputGroups (state : State) (turn : Turn) (key : Opera
   let transported := (prepareTransport state turn).1
   have third : projectedInputGroups transported.input key = projectedInputGroups state.input key := by
     rw [show transported.input = _ from Frame.prepareTransport_input state turn]
-    change projectedInputGroups (if _ then InputService.retire handled.input else handled.input) key = _
+    change projectedInputGroups (if opened.processLost then opened.input
+      else if _ then InputService.retire handled.input else handled.input) key = _
     split
-    · rw [retireGroups, second, first]
-    · exact second.trans first
-  unfold Frame.evaluationInput
-  split
-  · rw [retireGroups]
+    · exact first
+    · split
+      · rw [retireGroups, second, first]
+      · exact second.trans first
+  change projectedInputGroups (if transported.processLost then transported.input
+    else if turn.shutdown then Frame.shutdownPreparedInput (beginDirectorStatus transported turn).1 turn
+    else (prepareInbox transported turn).state.input) key = _
+  by_cases lost : transported.processLost = true
+  · rw [ite_eq_left lost]
     exact third
-  · rw [Frame.prepareInbox_input]
-    exact third
+  · rw [ite_eq_right lost]
+    by_cases closing : turn.shutdown = true
+    · rw [ite_eq_left closing]
+      let director := (beginDirectorStatus transported turn).1
+      have groups := shutdownTrailGroups (Frame.shutdown_input_trace director turn) key
+      rw [(Frame.beginDirectorStatus_stable transported turn).2] at groups
+      exact groups.trans third
+    · rw [ite_eq_right closing, Frame.prepareInbox_input]
+      exact third
 
 private theorem stepEndInputExtends (reachable : Reachable turns prior state)
     (stepped : step state turn effects next)

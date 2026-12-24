@@ -70,7 +70,7 @@ private def opened : Turn :=
     drain := some (DrainInput.quiescent 0)
     replies := [reply 0 (.reserve owner reserved) (.storage .committed),
       reply 1 (.ptyWrite firstWrite) (.write firstAccepted),
-      reply 2 (.account firstPending 0) (.storage .contention)] }
+      reply 2 (.account firstPending 0) (.accounting (.failure .commit .busy false (.succeeded true)))] }
 
 private def earlyEmpty : Turn := { turn 50 with ptyReads := [empty] }
 
@@ -83,7 +83,7 @@ private def submitted : Turn :=
 private def clearance : Turn := { turn 150 with ptyReads := [empty] }
 
 private def resolved : Turn :=
-  { turn 250 with replies := [reply 4 (.account firstPending 0) (.storage .committed)] }
+  { turn 250 with replies := [reply 4 (.account firstPending 0) (.accounting (.committed true))] }
 
 private def prefixTurns := [opened, earlyEmpty, submitted, clearance, resolved]
 
@@ -154,7 +154,7 @@ private def releaseTurn (admitted : Bool) : Turn :=
     drain := some draftDrain
     replies := if admitted then [
       reply 5 (.ptyWrite secondWrite) (.write secondAccepted),
-      reply 6 (.account secondPending 0) (.storage .committed)] else [] }
+      reply 6 (.account secondPending 0) (.accounting (.committed true))] else [] }
 
 private def releaseObservation (admitted : Bool) : Observation :=
   let output := Effect.forwardedOutput (draft admitted)

@@ -45,6 +45,7 @@ theorem forwardHuman_advance (projection : MessageProjection) (state : State) (t
 
 theorem lateReply_advance (projection : MessageProjection) (state : State) (turn : Turn)
     (reply : Reply) (allowLiteralCompletion : Bool)
+    (running : state.processLost = false) (surviving : reply.response ≠ .processLost)
     (stagePath :
       let filtered := { state with awaiting := state.awaiting.filter (· != (reply.id, reply.request)) }
       ∀ write result, reply.request = .ptyWrite write → writeResult reply.response = some result →
@@ -56,17 +57,21 @@ theorem lateReply_advance (projection : MessageProjection) (state : State) (turn
         (write.stage = .submit → projection.Advance filtered (resolveEnter filtered turn reply.id write result))) :
     projection.Advance state (lateReply state turn reply allowLiteralCompletion).1 := by
   rcases reply with ⟨id, operation, response⟩
-  let filtered := { state with awaiting := state.awaiting.filter (· != (id, operation)) }
+  have notLost : (response == .processLost) = false := by
+    cases response <;> first | rfl | exact False.elim (surviving rfl)
+  simp only [running] at stagePath
+  let filtered := { state with processLost := false, awaiting := state.awaiting.filter (· != (id, operation)) }
   have removed : projection.Advance state filtered := .frame projection rfl rfl rfl rfl rfl
   by_cases outstanding : (id, operation) ∈ state.awaiting
   · cases operation <;>
-      try (simpa [lateReply, outstanding] using MessageProjection.Advance.refl projection state)
+      try (simpa [lateReply, running, outstanding, notLost] using MessageProjection.Advance.refl projection state)
     next write =>
       cases resolved : writeResult response with
-      | none => simpa [lateReply, outstanding, resolved] using MessageProjection.Advance.refl projection state
+      | none =>
+        simpa [lateReply, running, outstanding, notLost, resolved] using MessageProjection.Advance.refl projection state
       | some result =>
         cases target : write.target <;> cases stage : write.stage <;>
-          simp [lateReply, outstanding, resolved, target, stage, Id.run, Pure.pure]
+          simp [lateReply, running, outstanding, notLost, resolved, target, stage, Id.run, Pure.pure]
         all_goals try exact removed
         case message.literal part =>
           cases allow : allowLiteralCompletion with
@@ -91,7 +96,7 @@ theorem lateReply_advance (projection : MessageProjection) (state : State) (turn
             cases forwarded : humanWrite (recordWrite filtered id write (.accepted n)).1 n with
             | ok next => simpa [filtered, forwarded] using recorded.trans (humanWrite_advance projection forwarded)
             | error cause => simpa [filtered, forwarded] using recorded
-  · simpa [lateReply, outstanding] using MessageProjection.Advance.refl projection state
+  · simpa [lateReply, running, outstanding] using MessageProjection.Advance.refl projection state
 
 theorem drainInbox_advance (projection : MessageProjection) (state : State) (turn : Turn) :
     projection.Advance state (drainInbox state turn).1 := by
@@ -163,18 +168,24 @@ theorem serviceInbox_advance (projection : MessageProjection) (prepared : Prepar
     · rename_i pending
       exact (pendingPath pending).trans (serviceOrdinary_advance projection _ turn prepared.editor true)
     · split
-      · exact .refl projection _
-      · let entered := (serviceEnter prepared.state turn prepared.due prepared.editor).1
-        let notificationOwns := entered.notification.isSome || entered.occupied.isSome || entered.frozen.isSome
-        have ordinaryPath := enterPath.trans (serviceOrdinary_advance projection entered turn prepared.editor notificationOwns)
-        split
-        · exact enterPath
-        · split
-          next active present => exact ordinaryPath.trans (notificationPath active present)
-          next absent =>
-            split
-            · exact ordinaryPath.trans (reservePath (Option.eq_none_iff_forall_ne_some.mpr absent))
+      · split
+        · exact serviceOrdinary_advance projection _ turn prepared.editor _
+        · exact .refl projection _
+      · split
+        · exact serviceOrdinary_advance projection _ turn prepared.editor _
+        · let entered := (serviceEnter prepared.state turn prepared.due prepared.editor).1
+          let notificationOwns := entered.notification.isSome || entered.occupied.isSome || entered.frozen.isSome
+          have ordinaryPath := enterPath.trans (serviceOrdinary_advance projection entered turn prepared.editor notificationOwns)
+          split
+          · exact enterPath
+          · split
             · exact ordinaryPath
+            · split
+              next active present => exact ordinaryPath.trans (notificationPath active present)
+              next absent =>
+                split
+                · exact ordinaryPath.trans (reservePath (Option.eq_none_iff_forall_ne_some.mpr absent))
+                · exact ordinaryPath
 
 theorem beginDirectorStatus_advance (projection : MessageProjection) (state : State) (turn : Turn) :
     projection.Advance state (beginDirectorStatus state turn).1 := by
@@ -185,7 +196,7 @@ theorem prepareInbox_advance (projection : MessageProjection) (state : State) (t
     (closing : projection.Advance state (serviceClosing state turn).1) :
     projection.Advance state (prepareInbox state turn).state := by
   let closed := (serviceClosing state turn).1
-  let forwarded := (if closed.status == .running && !closed.transportStopped then forwardHuman closed turn
+  let forwarded := (if closed.status == .running && !closed.transportStopped && !closed.processLost then forwardHuman closed turn
     else (closed, [])).1
   have human : projection.Advance closed forwarded := by
     unfold forwarded
@@ -219,9 +230,12 @@ theorem finishDirectorStatus_advance (projection : MessageProjection) (before st
   repeat' first | exact .frame projection rfl rfl rfl rfl rfl | (dsimp only) | split
 
 theorem finishPrepared_advance (projection : MessageProjection) (before state : State) (turn : Turn)
-    (drainReady : Bool) (database : projection.key.database = state.scenario.owner.database) :
+    (drainReady : Bool) (database : projection.key.database = state.scenario.owner.database)
+    (lost : state.processLost = true → projection.Advance state (finishProcessLoss state turn)) :
     projection.Advance state (finishPrepared before state turn drainReady).1 := by
   unfold finishPrepared
+  split
+  · exact lost (by assumption)
   split
   · let stopping := (beginDirectorStatus state { turn with shutdown := true }).1
     let stopped := { stopping with
@@ -278,38 +292,50 @@ theorem prepareTransport_advance (projection : MessageProjection) (state : State
     unfold source
     split <;> exact .frame projection rfl rfl rfl rfl rfl
   have inserts := insertMessages_advance projection turn turn.inserts source [] sourceDatabase
-  exact opening.trans ((serviceHousekeeping_advance projection opened turn).trans
-    ((ingest_advance projection housekeeping turn).trans (stable.trans (inserts.trans replyAdvance))))
+  by_cases lost : (reopen state turn).1.processLost = true
+  · simpa only [prepareTransport, lost, ite_true] using opening
+  · unfold prepareTransport
+    dsimp only
+    simp only [lost]
+    exact opening.trans ((serviceHousekeeping_advance projection opened turn).trans
+      ((ingest_advance projection housekeeping turn).trans (stable.trans (inserts.trans replyAdvance))))
 
 theorem step_advance_compose (projection : MessageProjection) {before after : State} {turn : Turn}
     {effects : List Effect} (transition : step before turn effects after)
     (transport : projection.Advance before (prepareTransport before turn).1)
+    (transportLoss : (prepareTransport before turn).1.processLost = true →
+      projection.Advance (prepareTransport before turn).1 (finishProcessLoss (prepareTransport before turn).1 turn))
     (shutdownPath : turn.shutdown = true →
       let director := beginDirectorStatus (prepareTransport before turn).1 turn
       projection.Advance director.1 (shutdown director.1 turn).1)
     (inboxPath : turn.shutdown = false →
       let transported := (prepareTransport before turn).1
       let prepared := prepareInbox transported turn
-      let worked := match accountingRequest before turn (entryDue before turn) with
+      let worked := match if prepared.state.processLost then none else accountingRequest before turn (entryDue before turn) with
         | some (.account pending _) => serviceMandatory prepared turn pending
         | _ => serviceInbox prepared turn
       projection.Advance transported prepared.state ∧ projection.Advance prepared.state worked.1 ∧
-        projection.key.database = worked.1.scenario.owner.database) :
+        projection.key.database = worked.1.scenario.owner.database ∧
+        (worked.1.processLost = true → projection.Advance worked.1 (finishProcessLoss worked.1 turn))) :
     projection.Advance before after := by
   unfold step evaluate at transition
   split at transition
   · have stepped : service before turn = (after, effects) := Except.ok.inj transition
     have result : (service before turn).1 = after := congrArg Prod.fst stepped
     rw [← result]
-    unfold service
-    cases stopping : turn.shutdown with
-    | false =>
-      obtain ⟨prepare, work, database⟩ := inboxPath stopping
-      simp only [Bool.false_eq_true, ite_false]
-      exact transport.trans (prepare.trans (work.trans (finishPrepared_advance projection before _ turn _ database)))
-    | true =>
-      simp only [ite_true]
-      exact transport.trans ((beginDirectorStatus_advance projection _ turn).trans (shutdownPath stopping))
+    by_cases dead : (prepareTransport before turn).1.processLost = true
+    · simpa only [service, dead, ite_true] using transport.trans (transportLoss dead)
+    · unfold service
+      dsimp only
+      simp only [dead]
+      cases stopping : turn.shutdown with
+      | false =>
+        obtain ⟨prepare, work, database, lost⟩ := inboxPath stopping
+        simp only [Bool.false_eq_true, ite_false]
+        exact transport.trans (prepare.trans (work.trans (finishPrepared_advance projection before _ turn _ database lost)))
+      | true =>
+        simp only [ite_true]
+        exact transport.trans ((beginDirectorStatus_advance projection _ turn).trans (shutdownPath stopping))
   · contradiction
 
 theorem Reachable.message_projection_of_step (projection : MessageProjection)

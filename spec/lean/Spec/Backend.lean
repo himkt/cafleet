@@ -387,7 +387,20 @@ def opencodeShell (mode : String) : CommandShape → Option NativeDecision
     some (if memberBrokerCall command then .allow
       else if mode == "cafleet-ask" then .ask else .refuse)
 
-attribute [spec_entry] matchingRule memberBrokerCall codexCommand claudeCommand opencodeShell
+inductive CommandPolicy where
+  | codex (mode : String) (automaticReviewer requiresEscalation : Bool) (rules : List PrefixRule)
+  | claude (mode : String) (evidence : ClaudeCommand)
+  | opencode (mode : String)
+
+def commandDecision (policy : CommandPolicy) : CommandShape → Option NativeDecision
+  | .compound | .isolated [] => none
+  | command@(.isolated argv) =>
+    match policy with
+    | .codex mode reviewer escalation rules => some (codexCommand mode reviewer escalation rules argv)
+    | .claude mode evidence => some (claudeCommand mode { evidence with matcherArgv := argv })
+    | .opencode mode => opencodeShell mode command
+
+attribute [spec_entry] matchingRule memberBrokerCall codexCommand claudeCommand opencodeShell commandDecision
 
 
 end Backend

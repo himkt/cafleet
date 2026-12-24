@@ -97,7 +97,10 @@ private theorem ordinary_stable (state : State) (turn : Turn) (editor : Editor.I
   rename_i accounted
   have idle : prepared.state.pending = none := by simpa using accounted
   split
-  · exact ⟨lineage, .refl projection _⟩
+  · split
+    · exact ⟨serviceOrdinary_messageLineage lineage turn prepared.editor _,
+        serviceOrdinary_advance projection _ turn prepared.editor _⟩
+    · exact ⟨lineage, .refl projection _⟩
   rename_i blocked
   have running : prepared.state.status = .running := by
     by_cases isRunning : prepared.state.status = .running
@@ -107,6 +110,9 @@ private theorem ordinary_stable (state : State) (turn : Turn) (editor : Editor.I
     cases fenced : prepared.state.fenced
     · rfl
     · simp [fenced] at blocked
+  split
+  · exact ⟨serviceOrdinary_messageLineage lineage turn prepared.editor _,
+      serviceOrdinary_advance projection _ turn prepared.editor _⟩
   let entered := (serviceEnter prepared.state turn prepared.due prepared.editor).1
   have enteredLineage : MessageLineage entered := serviceEnter_lineage lineage turn prepared.due prepared.editor
   have enteredAdvance : projection.Advance prepared.state entered :=
@@ -118,6 +124,8 @@ private theorem ordinary_stable (state : State) (turn : Turn) (editor : Editor.I
   have served : MessageLineage ordinary := serviceOrdinary_messageLineage enteredLineage turn prepared.editor owns
   have projected : projection.Advance prepared.state ordinary :=
     enteredAdvance.trans (serviceOrdinary_advance projection entered turn prepared.editor owns)
+  split
+  · exact ⟨served, projected⟩
   have reservations := (enter_fields prepared.state turn prepared.due prepared.editor).trans
     (ordinary_fields entered turn prepared.editor owns)
   have fields := (enter_stable prepared.state turn prepared.due prepared.editor).trans

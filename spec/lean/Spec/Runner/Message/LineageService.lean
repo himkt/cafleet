@@ -2,6 +2,7 @@ import Spec.Runner.Coherence
 import Spec.Runner.Message.LineageAccount
 import Spec.Runner.Message.LineageAdmin
 import Spec.Runner.Message.LineageKeys
+import Spec.Runner.Message.LineageStop
 
 namespace Runner
 
@@ -47,7 +48,11 @@ theorem serviceInbox_messageLineage (prepared : PreparedInbox) (turn : Turn)
   rename_i waiting
   have idle : prepared.state.pending = none := by simpa using waiting
   split
-  · exact safe
+  · split
+    · exact serviceOrdinary_messageLineage safe turn prepared.editor _
+    · exact safe
+  split
+  · exact serviceOrdinary_messageLineage safe turn prepared.editor _
   let entered := (serviceEnter prepared.state turn prepared.due prepared.editor).1
   have entering : MessageLineage entered := serviceEnter_lineage safe turn prepared.due prepared.editor
   split
@@ -59,6 +64,8 @@ theorem serviceInbox_messageLineage (prepared : PreparedInbox) (turn : Turn)
     (ordinary_fields entered turn prepared.editor owns)
   have stillIdle : (inboxAfterOrdinary prepared turn).pending = none := fields.pending.trans idle
   have stillConsistent : ReservationCoherent (inboxAfterOrdinary prepared turn) := fields.coherent consistent
+  split
+  · exact served
   split
   next active present => exact notification.advance served stillConsistent stillIdle active present
   next absent =>
@@ -77,9 +84,18 @@ theorem beginDirectorStatus_messageLineage {state : State} (safe : MessageLineag
        first | exact installed | (split at installed <;> first | exact installed | contradiction))
     | split
 
+private theorem finishProcessLoss_messageLineage (state : State) (turn : Turn)
+    (safe : MessageLineage state) : MessageLineage (finishProcessLoss state turn) := by
+  have recorded := abandonOutstanding_lineage state turn safe
+  constructor <;> first
+    | exact recorded.messageWriteOrder
+    | simp [finishProcessLoss, journalCrash, journal, abandonOutstanding_awaiting]
+
 theorem finishPrepared_messageLineage (before state : State) (turn : Turn) (drainedAtDecision : Bool)
     (safe : MessageLineage state) : MessageLineage (finishPrepared before state turn drainedAtDecision).1 := by
   unfold finishPrepared
+  split
+  · exact finishProcessLoss_messageLineage state turn safe
   split
   · exact (beginDirectorStatus_messageLineage safe { turn with shutdown := true }).reframe
       (.same rfl rfl rfl rfl rfl rfl rfl (fun _ installed => installed) rfl rfl rfl (Nat.le_refl _) rfl)
@@ -107,10 +123,16 @@ theorem service_messageLineage (before : State) (turn : Turn)
   unfold service
   dsimp only
   split
+  · exact finishProcessLoss_messageLineage _ turn transport
+  split
   · rename_i ending
     exact stop ending (beginDirectorStatus_messageLineage transport turn)
   · apply finishPrepared_messageLineage
     have ready := prepare transport
+    by_cases dead : (prepareInbox (prepareTransport before turn).1 turn).state.processLost = true
+    · rw [ite_eq_left dead]
+      exact serviceInbox_messageLineage _ turn ready consistent notification
+    rw [ite_eq_right dead]
     split
     · rename_i pending budget selected
       obtain ⟨inactive, matching⟩ := mandatory pending budget selected

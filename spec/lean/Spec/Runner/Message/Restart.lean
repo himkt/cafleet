@@ -169,6 +169,22 @@ private theorem ownerTerminates (state : State) (turn : Turn)
       Lifecycle.verifiedTerminated state.scenario.owner.process turn.priorOwner = true := by
   simpa using authorization
 
+@[spec_entry] theorem finishProcessLoss_advance (projection : MessageProjection) (state : State) (turn : Turn)
+    (database : state.scenario.owner.database = projection.key.database)
+    (abandoned : projection.Advance state (abandonOutstanding state turn)) :
+    projection.Advance state (finishProcessLoss state turn) := by
+  have localDatabase : projection.key.database = (abandonOutstanding state turn).scenario.owner.database := by
+    rw [(abandon_identity state turn).1]
+    exact database.symm
+  apply abandoned.trans
+  unfold finishProcessLoss
+  apply crashJournal_advance projection _ _ turn localDatabase <;> rfl
+
+private theorem abandonEmpty {state : State} (turn : Turn) (awaiting : state.awaiting = []) :
+    abandonOutstanding state turn = state := by
+  cases state
+  simp_all [abandonOutstanding]
+
 theorem shutdown_advance (projection : MessageProjection) (state : State) (turn : Turn)
     (database : state.scenario.owner.database = projection.key.database)
     (abandoned : projection.Advance state (abandonOutstanding state turn)) :
@@ -176,52 +192,61 @@ theorem shutdown_advance (projection : MessageProjection) (state : State) (turn 
   have original := (abandon_identity state turn).1
   apply abandoned.trans
   let base := abandonOutstanding state turn
-  change projection.Advance base (shutdown state turn).1
   have baseDatabase : base.scenario.owner.database = projection.key.database := by
     change (abandonOutstanding state turn).scenario.owner.database = _
     rw [original, database]
-  by_cases authorized : (turn.owner == .verified (abandonOutstanding state turn).scenario.owner ||
-      Lifecycle.verifiedTerminated (abandonOutstanding state turn).scenario.owner.process turn.priorOwner) = true
-  · cases committed : Queue.retire (abandonOutstanding state turn).queued
-        (abandonOutstanding state turn).scenario.recipient (abandonOutstanding state turn).attemptEvidence with
-    | ok outcome =>
-      obtain ⟨queued, id⟩ := outcome
-      simp only [shutdown, authorized, ↓reduceIte]
-      refine retiredJournal_advance projection base _ turn _ baseDatabase ?_ ?_ ?_ ?_ ?_
-      · rfl
-      · rfl
-      · rfl
-      · simp [State.messagePhase]
-      · refine Or.inr ⟨base.attemptEvidence, id, ?_, ownerTerminates base turn authorized⟩
-        refine committed.trans (congrArg (fun rows => Except.ok (rows, id)) ?_)
-        dsimp only
-        split
-        · rename_i stored retiredId actual
-          exact (Prod.mk.inj (Except.ok.inj (committed.symm.trans actual))).1
-        · rename_i cause actual
-          rw [committed] at actual
-          cases actual
-    | error cause =>
-      simp only [shutdown, authorized, ↓reduceIte]
-      refine retiredJournal_advance projection base _ turn _ baseDatabase ?_ ?_ ?_ ?_ ?_
-      · rfl
-      · rfl
-      · rfl
-      · simp [State.messagePhase]
-      · apply Or.inl
-        dsimp only
-        split
-        · rename_i stored retiredId actual
-          rw [committed] at actual
-          cases actual
+  let stopped := shutdownOrdinary base turn
+  let adjusted := { base with input := stopped.input, occurrence := stopped.occurrence }
+  have ordinary : projection.Advance base adjusted := .frame projection rfl rfl rfl rfl rfl
+  apply ordinary.trans
+  by_cases lost : (shutdownOrdinary (abandonOutstanding state turn) turn).lost = true
+  · simp only [shutdown, lost, ↓reduceIte]
+    have awaiting : adjusted.awaiting = [] := abandonOutstanding_awaiting state turn
+    exact finishProcessLoss_advance projection adjusted turn baseDatabase
+      (by rw [abandonEmpty turn awaiting]; exact MessageProjection.Advance.refl projection adjusted)
+  · by_cases authorized : (turn.owner == .verified (abandonOutstanding state turn).scenario.owner ||
+        Lifecycle.verifiedTerminated (abandonOutstanding state turn).scenario.owner.process turn.priorOwner) = true
+    · cases committed : Queue.retire (abandonOutstanding state turn).queued
+          (abandonOutstanding state turn).scenario.recipient (abandonOutstanding state turn).attemptEvidence with
+      | ok outcome =>
+        obtain ⟨queued, id⟩ := outcome
+        simp only [shutdown, lost, authorized, ↓reduceIte]
+        refine retiredJournal_advance projection adjusted _ turn _ baseDatabase ?_ ?_ ?_ ?_ ?_
         · rfl
-  · simp only [shutdown, authorized]
-    refine retiredJournal_advance projection base _ turn _ baseDatabase ?_ ?_ ?_ ?_ ?_
-    · rfl
-    · rfl
-    · rfl
-    · simp [State.messagePhase]
-    · exact Or.inl rfl
+        · rfl
+        · rfl
+        · simp [State.messagePhase]
+        · refine Or.inr ⟨base.attemptEvidence, id, ?_, ownerTerminates base turn authorized⟩
+          refine committed.trans (congrArg (fun rows => Except.ok (rows, id)) ?_)
+          dsimp only
+          split
+          · rename_i stored retiredId actual
+            exact (Prod.mk.inj (Except.ok.inj (committed.symm.trans actual))).1
+          · rename_i cause actual
+            rw [committed] at actual
+            cases actual
+      | error cause =>
+        simp only [shutdown, lost, authorized, ↓reduceIte]
+        refine retiredJournal_advance projection adjusted _ turn _ baseDatabase ?_ ?_ ?_ ?_ ?_
+        · rfl
+        · rfl
+        · rfl
+        · simp [State.messagePhase]
+        · apply Or.inl
+          dsimp only
+          split
+          · rename_i stored retiredId actual
+            rw [committed] at actual
+            cases actual
+          · rfl
+    · simp only [shutdown, lost, authorized]
+      refine retiredJournal_advance projection adjusted _ turn _ baseDatabase ?_ ?_ ?_ ?_ ?_
+      · rfl
+      · rfl
+      · rfl
+      · simp [State.messagePhase]
+      · exact Or.inl rfl
+
 
 private theorem noReservations {rows : List Storage.MessageRow} {recipient : Int}
     (none : ¬(Messaging.sqlQueue recipient rows).any (fun row => 0 < row.previewTotal) = true) :
@@ -246,16 +271,19 @@ private theorem admissible_reopen {state : State} {turn : Turn} {scenario : Scen
       | false => simp [h] at both
     cases reopened : canReopen state scenario turn with
     | true => rfl
-    | false => simp [entryAdmissible, requested, reopened] at entry
+    | false =>
+      delta entryAdmissible at entry
+      simp [requested, reopened] at entry
   have facts : turn.owner = .verified scenario.owner ∧
       state.scenario.owner.database = scenario.owner.database ∧
       state.scenario.recipient = scenario.recipient ∧
       state.scenario.invocation < scenario.invocation ∧
-      (state.scenario.owner = scenario.owner ∨
+      ((state.processLost = false ∧ state.scenario.owner = scenario.owner) ∨
         (state.scenario.owner.epoch < scenario.owner.epoch ∧
           Lifecycle.verifiedTerminated state.scenario.owner.process turn.priorOwner = true)) := by
-    simpa [canReopen, and_assoc] using verified
-  exact ⟨facts.1, facts.2.1, facts.2.2.1, facts.2.2.2.2.imp_right And.right⟩
+    delta canReopen at verified
+    simpa [and_assoc] using verified
+  exact ⟨facts.1, facts.2.1, facts.2.2.1, facts.2.2.2.2.imp And.right And.right⟩
 
 private theorem restartCompleted_advance (projection : MessageProjection) (state : State) (turn : Turn)
     (scenario : Scenario) (database : state.scenario.owner.database = projection.key.database)
@@ -272,8 +300,9 @@ theorem reopen_advance (projection : MessageProjection) (state : State) (turn : 
     (allowed : Admissible state turn)
     (abandoned : projection.Advance state (abandonOutstanding state turn)) :
     projection.Advance state (reopen state turn).1 := by
+  delta reopen
   cases requested : turn.reopen with
-  | none => simpa [reopen, requested] using MessageProjection.Advance.refl projection state
+  | none => simpa [requested] using MessageProjection.Advance.refl projection state
   | some scenario =>
     obtain ⟨verified, sameDatabase, sameRecipient, owner⟩ := admissible_reopen requested allowed
     let base := abandonOutstanding state turn
@@ -290,12 +319,12 @@ theorem reopen_advance (projection : MessageProjection) (state : State) (turn : 
           · rfl
           · simp
           · simp
-        simpa [reopen, requested, sameOwner, running] using harmless
+        simpa [requested, sameOwner, running] using harmless
       · have down : base.messagePhase = .down := by simp [State.messagePhase, sameStatus, running]
         have authorized : turn.owner = .verified base.scenario.owner := by rwa [sameOwner, ← baseScenario] at verified
         by_cases occupied : (Messaging.sqlQueue base.scenario.recipient base.queued).any
             (fun row => 0 < row.previewTotal) = true
-        · simp [reopen, requested, sameOwner, running, base, occupied, Id.run]
+        · simp [sameOwner, running, base, occupied, Id.run]
           split
           · exact abandoned
           · rename_i queued id committed
@@ -313,11 +342,11 @@ theorem reopen_advance (projection : MessageProjection) (state : State) (turn : 
             exact abandoned.trans (advanced.trans restarted)
         · have restarted := restartCompleted_advance projection base turn scenario baseDatabase
             nextDatabase nextRecipient down verified (noReservations occupied)
-          simpa [reopen, requested, sameOwner, running, base, occupied] using abandoned.trans restarted
+          simpa [requested, sameOwner, running, base, occupied] using abandoned.trans restarted
     · have gone : Lifecycle.verifiedTerminated base.scenario.owner.process turn.priorOwner = true := by
         rw [baseScenario]
         exact owner.resolve_left (Ne.symm sameOwner)
-      simp [reopen, requested, sameOwner, Id.run]
+      simp [sameOwner, Id.run]
       split
       · rename_i queued id fresh committed created
         have stored : Queue.retire base.queued base.scenario.recipient state.attemptEvidence = .ok (queued, id) := by
@@ -342,6 +371,7 @@ theorem reopen_advance (projection : MessageProjection) (state : State) (turn : 
           ptySize := fresh.ptySize
           resizeSeq := fresh.resizeSeq
           status := .running
+          processLost := false
           fenced := false
           occupied := none
           enter := none
@@ -350,6 +380,8 @@ theorem reopen_advance (projection : MessageProjection) (state : State) (turn : 
           childOutputWatermark := 0
           drainState := none
           drainProof := none
+          fatalDrain := none
+          interactionEpisodes := {}
           awaiting := []
           attemptEvidence := none
           ordinaryBarrier := none
@@ -369,13 +401,13 @@ attribute [spec_entry] shutdown_advance reopen_advance
 
 private theorem journal_other_events (projection : MessageProjection) (before after : State)
     (turn : Turn) (action : MessageAction) (effect : MessageRows before.queued action after.queued)
-    (kind : action = .retire ∨ action = .restart)
+    (kind : action = .retire ∨ action = .restart ∨ action = .crash)
     (different : before.scenario.recipient ≠ projection.key.recipient)
     (messages : after.messages = before.messages) :
     projection.events (journal before after turn action effect) = projection.events before := by
   rw [projection.events_append before _ [messageMicrostep before after turn action effect]
     (by simp [journal, messages])]
-  rcases kind with rfl | rfl <;>
+  rcases kind with rfl | rfl | rfl <;>
     simp [MessageProjection.eventsAt, messageMicrostep, guard, different]
 
 private theorem segment_same_view {key : RecipientKey} {before after : MessageView}
@@ -408,17 +440,33 @@ private theorem stableView {projection : MessageProjection} {before after : Stat
     projection.view (shutdown state turn).1 = projection.view state ∧
       projection.events (shutdown state turn).1 = projection.events state := by
   let base := abandonOutstanding state turn
+  let stopped := shutdownOrdinary base turn
+  let adjusted := { base with input := stopped.input, occurrence := stopped.occurrence }
   have baseDifferent : base.scenario.recipient ≠ projection.key.recipient := by
     rw [(abandon_identity state turn).1]
     exact different
   have events : projection.events (shutdown state turn).1 = projection.events state := by
     rw [← abandonedEvents]
-    by_cases authorized : (turn.owner == .verified base.scenario.owner ||
-        Lifecycle.verifiedTerminated base.scenario.owner.process turn.priorOwner) = true
-    · simp only [shutdown, ← show base = abandonOutstanding state turn from rfl, authorized, ↓reduceIte]
-      split <;> exact journal_other_events projection base _ turn .retire _ (Or.inl rfl) baseDifferent rfl
-    · simp only [shutdown, ← show base = abandonOutstanding state turn from rfl, authorized]
-      exact journal_other_events projection base _ turn .retire _ (Or.inl rfl) baseDifferent rfl
+    unfold shutdown
+    dsimp only
+    split
+    · have awaiting : adjusted.awaiting = [] := abandonOutstanding_awaiting state turn
+      have observedDifferent : (abandonOutstanding adjusted turn).scenario.recipient ≠ projection.key.recipient := by
+        rw [(abandon_identity adjusted turn).1]
+        exact baseDifferent
+      have noEvent : projection.events (finishProcessLoss adjusted turn) =
+          projection.events (abandonOutstanding adjusted turn) := by
+        unfold finishProcessLoss journalCrash
+        exact journal_other_events projection (abandonOutstanding adjusted turn) _ turn .crash _
+          (Or.inr (Or.inr rfl)) observedDifferent rfl
+      change projection.events (finishProcessLoss adjusted turn) = projection.events adjusted
+      exact noEvent.trans (congrArg projection.events (abandonEmpty turn awaiting))
+    · by_cases authorized : (turn.owner == .verified (abandonOutstanding state turn).scenario.owner ||
+          Lifecycle.verifiedTerminated (abandonOutstanding state turn).scenario.owner.process turn.priorOwner) = true
+      · simp only [authorized, ↓reduceIte]
+        split <;> exact journal_other_events projection adjusted _ turn .retire _ (Or.inl rfl) baseDifferent rfl
+      · simp only [authorized]
+        exact journal_other_events projection adjusted _ turn .retire _ (Or.inl rfl) baseDifferent rfl
   exact ⟨stableView (shutdown_advance projection state turn database abandoned) events, events⟩
 
 @[spec_entry] theorem reopen_other (projection : MessageProjection) (state : State) (turn : Turn)
@@ -430,8 +478,9 @@ private theorem stableView {projection : MessageProjection} {before after : Stat
     projection.view (reopen state turn).1 = projection.view state ∧
       projection.events (reopen state turn).1 = projection.events state := by
   have events : projection.events (reopen state turn).1 = projection.events state := by
+    delta reopen
     cases requested : turn.reopen with
-    | none => simp [reopen, requested]
+    | none => simp
     | some scenario =>
       let base := abandonOutstanding state turn
       have baseDifferent : base.scenario.recipient ≠ projection.key.recipient := by
@@ -439,25 +488,25 @@ private theorem stableView {projection : MessageProjection} {before after : Stat
         exact different
       by_cases sameOwner : scenario.owner = state.scenario.owner
       · by_cases running : state.status = .running
-        · simp [reopen, requested, sameOwner, running, MessageProjection.events]
+        · simp [sameOwner, running, MessageProjection.events]
         · rw [← abandonedEvents]
           by_cases occupied : (Messaging.sqlQueue base.scenario.recipient base.queued).any
               (fun row => 0 < row.previewTotal) = true
-          · simp [reopen, requested, sameOwner, running, base, occupied, Id.run]
+          · simp [sameOwner, running, base, occupied, Id.run]
             split
             · rfl
             · apply Eq.trans
               · exact journal_other_events projection _ _ turn .restart _
-                  (Or.inr rfl) (by exact baseDifferent) rfl
+                  (Or.inr (Or.inl rfl)) (by exact baseDifferent) rfl
               · exact journal_other_events projection base _ turn .retire _ (Or.inl rfl) baseDifferent rfl
-          · simpa [reopen, requested, sameOwner, running, base, occupied] using
+          · simpa [requested, sameOwner, running, base, occupied] using
               journal_other_events projection base (restartCompleted base scenario) turn .restart
-                .unchanged (Or.inr rfl) baseDifferent rfl
-      · simp [reopen, requested, sameOwner, Id.run]
+                .unchanged (Or.inr (Or.inl rfl)) baseDifferent rfl
+      · simp [sameOwner, Id.run]
         split
         · apply Eq.trans
           · exact journal_other_events projection _ _ turn .restart _
-              (Or.inr rfl) (by exact baseDifferent) rfl
+              (Or.inr (Or.inl rfl)) (by exact baseDifferent) rfl
           · apply Eq.trans
             · exact journal_other_events projection base _ turn .retire _ (Or.inl rfl) baseDifferent rfl
             · exact abandonedEvents

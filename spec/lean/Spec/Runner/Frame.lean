@@ -117,6 +117,10 @@ theorem stopNotification_stable (state : State) (turn : Turn) (active : Notifica
         Queue.release state.queued active.reservation)
   let sent := request state turn planned.1
   have sentStable : Stable state sent.state := request_stable state turn planned.1
+  change Stable state (if sent.response == .processLost then (_ : State × List Effect) else _).1
+  split
+  · apply Stable.journal
+    exact sentStable.reframe rfl rfl rfl
   have occupiedStable (next : State) (stable : Stable state next) :
       Stable state (if unknown || active.effective then
         match active.write.target with
@@ -149,7 +153,8 @@ theorem stopNotification_stable (state : State) (turn : Turn) (active : Notifica
 theorem resolveNotificationWrite_stable (state : State) (turn : Turn)
     (active : Notification) (id : RequestId) (write : WriteRequest) (result : WriteResult) :
     Stable state (resolveNotificationWrite state turn active id write result).1 := by
-  simp only [resolveNotificationWrite, recordWrite]
+  delta resolveNotificationWrite
+  dsimp only [recordWrite]
   split
   · apply Stable.journal
     exact (record_stable state id write result).reframe rfl rfl rfl
@@ -206,13 +211,28 @@ private theorem humanWrite_stable {state next : State} {count : Nat}
   let fields := humanWrite_fields wrote
   Stable.same fields.1 fields.2.1 fields.2.2
 
+theorem abandonOutstandingStep_stable (state : State) (turn : Turn)
+    (entry : RequestId × Request) : Stable state (abandonOutstandingStep turn state entry) := by
+  obtain ⟨id, operation⟩ := entry
+  cases operation <;> try exact Stable.same rfl rfl rfl
+  case ptyWrite write =>
+    simp only [abandonOutstandingStep]
+    split
+    · apply Stable.journal
+      exact (record_stable state id write .possibleIO).reframe rfl rfl rfl
+    · exact record_stable state id write .possibleIO
+
 private theorem lateReply_stable (state : State) (turn : Turn) (reply : Reply) (allow : Bool) :
     Stable state (lateReply state turn reply allow).1 := by
-  simp only [lateReply, Id.run, idPure, recordWrite]
+  delta lateReply
+  dsimp only [Id.run, idPure, recordWrite]
   let filtered := { state with awaiting := state.awaiting.filter (· != (reply.id, reply.request)) }
   have stableFiltered : Stable state filtered := .same rfl rfl rfl
+  let lost := { filtered with processLost := true }
+  have stableLost : Stable state lost := .same rfl rfl rfl
   repeat' first
     | exact Stable.same rfl rfl rfl
+    | exact stableLost.trans (abandonOutstandingStep_stable lost turn (reply.id, reply.request))
     | exact stableFiltered.trans (resolveNotificationWrite_stable filtered _ _ _ _ _)
     | exact stableFiltered.trans (resolveClosing_stable filtered _ _ _ _ _)
     | exact stableFiltered.trans (resolveEnter_stable filtered _ _ _ _)
@@ -245,17 +265,7 @@ private theorem abandonOutstanding_stable (state : State) (turn : Turn) :
   apply List.foldlRecOn (motive := fun next => Stable state next)
   · exact Stable.same rfl rfl rfl
   · intro next prior entry _
-    have stage (current : State) (request : RequestId × Request) :
-        Stable current (abandonOutstandingStep turn current request) := by
-      obtain ⟨id, operation⟩ := request
-      cases operation <;> try exact Stable.same rfl rfl rfl
-      case ptyWrite write =>
-        simp only [abandonOutstandingStep]
-        split
-        · apply Stable.journal
-          exact (record_stable current id write .possibleIO).reframe rfl rfl rfl
-        · exact record_stable current id write .possibleIO
-    exact prior.trans (stage next entry)
+    exact prior.trans (abandonOutstandingStep_stable next turn entry)
 
 private theorem reopen_logs (state : State) (turn : Turn) : LogExtends state (reopen state turn).1 := by
   have abandoned := (abandonOutstanding_stable state turn).1
@@ -301,6 +311,11 @@ theorem serviceHousekeeping_input (state : State) (turn : Turn) :
 theorem prepareTransport_logs (state : State) (turn : Turn) :
     LogExtends state (prepareTransport state turn).1 := by
   unfold prepareTransport
+  dsimp only
+  by_cases lost : (reopen state turn).1.processLost = true
+  · rw [ite_eq_left lost]
+    exact reopen_logs state turn
+  rw [ite_eq_right lost]
   let opened := (reopen state turn).1
   let handled := (serviceHousekeeping opened turn).1
   let entered := (ingest handled turn).1
@@ -325,8 +340,13 @@ theorem prepareTransport_input (state : State) (turn : Turn) :
       let opened := (reopen state turn).1
       let handled := (serviceHousekeeping opened turn).1
       let entered := (ingest handled turn).1
-      if observedLost entered turn then InputService.retire handled.input else handled.input := by
+      if opened.processLost then opened.input
+      else if observedLost entered turn then InputService.retire handled.input else handled.input := by
   unfold prepareTransport
+  dsimp only
+  by_cases lost : (reopen state turn).1.processLost = true
+  · rw [ite_eq_left lost, ite_eq_left lost]
+  rw [ite_eq_right lost, ite_eq_right lost]
   let opened := (reopen state turn).1
   let handled := (serviceHousekeeping opened turn).1
   let entered := (ingest handled turn).1
@@ -344,16 +364,41 @@ theorem prepareTransport_input (state : State) (turn : Turn) :
   dsimp only [initial]
   split <;> rfl
 
+theorem finishProcessLoss_input (state : State) (turn : Turn) :
+    (finishProcessLoss state turn).input = InputService.retire state.input :=
+  congrArg InputService.retire (abandonOutstanding_stable state turn).2
+
+theorem finishProcessLoss_logs (state : State) (turn : Turn) :
+    LogExtends state (finishProcessLoss state turn) := by
+  unfold finishProcessLoss journalCrash
+  apply LogExtends.journal
+  exact (abandonOutstanding_stable state turn).1.trans (LogExtends.same rfl rfl)
+
+def shutdownPreparedInput (state : State) (turn : Turn) : InputService.State :=
+  (shutdownOrdinary (abandonOutstanding state turn) turn).input
+
 theorem shutdown_input (state : State) (turn : Turn) :
-    (shutdown state turn).1.input = InputService.retire state.input := by
-  have inputPreserved := congrArg InputService.retire (abandonOutstanding_stable state turn).2
-  unfold shutdown
-  repeat' first | exact inputPreserved | split
+    (shutdown state turn).1.input = InputService.retire (shutdownPreparedInput state turn) := by
+  let stopped := shutdownOrdinary (abandonOutstanding state turn) turn
+  change (if stopped.lost then (_ : State × List Effect) else _).1.input = _
+  split
+  · exact finishProcessLoss_input _ _
+  · repeat' first | rfl | split
+
+theorem shutdown_input_trace (state : State) (turn : Turn) :
+    ShutdownInputTrail state.input (shutdownPreparedInput state turn) := by
+  have trace := (shutdownOrdinary (abandonOutstanding state turn) turn).trail
+  change ShutdownInputTrail (abandonOutstanding state turn).input (shutdownPreparedInput state turn) at trace
+  exact (congrArg (fun before => ShutdownInputTrail before (shutdownPreparedInput state turn))
+    (abandonOutstanding_stable state turn).2) ▸ trace
 
 theorem shutdown_logs (state : State) (turn : Turn) : LogExtends state (shutdown state turn).1 := by
   have stable := (abandonOutstanding_stable state turn).1
-  unfold shutdown
-  repeat' first | exact stable.trans (LogExtends.same rfl rfl) | apply LogExtends.journal | split
+  let stopped := shutdownOrdinary (abandonOutstanding state turn) turn
+  change LogExtends state (if stopped.lost then (_ : State × List Effect) else _).1
+  split
+  · exact (stable.trans (LogExtends.same rfl rfl)).trans (finishProcessLoss_logs _ _)
+  · repeat' first | exact stable.trans (LogExtends.same rfl rfl) | apply LogExtends.journal | split
 
 private theorem serviceClosing_stable (state : State) (turn : Turn) :
     Stable state (serviceClosing state turn).1 := by
@@ -361,6 +406,7 @@ private theorem serviceClosing_stable (state : State) (turn : Turn) :
   repeat' first
     | exact Stable.same rfl rfl rfl
     | exact request_stable _ _ _
+    | exact (request_stable _ _ _).trans (abandonOutstandingStep_stable _ _ _)
     | exact (request_stable _ _ _).trans (resolveClosing_stable _ _ _ _ _ _)
     | apply Stable.journal
     | split
@@ -416,7 +462,7 @@ private theorem prepareInbox_stable (state : State) (turn : Turn) :
     Stable state (prepareInbox state turn).state := by
   unfold prepareInbox
   let closed := serviceClosing state turn
-  let forwarded := if closed.1.status == .running && !closed.1.transportStopped then
+  let forwarded := if closed.1.status == .running && !closed.1.transportStopped && !closed.1.processLost then
     forwardHuman closed.1 turn else (closed.1, [])
   have throughForward : Stable closed.1 forwarded.1 := by
     unfold forwarded
@@ -448,7 +494,8 @@ theorem prepareInbox_input (state : State) (turn : Turn) :
 theorem serviceOrdinary_messages (state : State) (turn : Turn) (editor : Editor.Inspection)
     (notificationOwns : Bool) :
     (serviceOrdinary state turn editor notificationOwns).1.messages = state.messages := by
-  by_cases blocked : (state.scenario.role != .member || !turn.service || state.transportStopped) = true
+  by_cases blocked : (state.scenario.role != .member || !turn.service ||
+      state.transportStopped || state.processLost) = true
   · simp [serviceOrdinary, blocked]
   · cases observed : InputService.service state.input (ordinaryContext state turn editor notificationOwns)
         (ordinaryRequestTurn (ordinaryContext state turn editor notificationOwns) turn) with
@@ -462,7 +509,8 @@ theorem serviceOrdinary_message_fields (state : State) (turn : Turn) (editor : E
     let next := (serviceOrdinary state turn editor notificationOwns).1
     next.messages = state.messages ∧ next.queued = state.queued ∧ next.scenario = state.scenario ∧
       next.messagePhase = state.messagePhase := by
-  by_cases blocked : (state.scenario.role != .member || !turn.service || state.transportStopped) = true
+  by_cases blocked : (state.scenario.role != .member || !turn.service ||
+      state.transportStopped || state.processLost) = true
   · simp [serviceOrdinary, blocked]
   · cases observed : InputService.service state.input (ordinaryContext state turn editor notificationOwns)
         (ordinaryRequestTurn (ordinaryContext state turn editor notificationOwns) turn) with
@@ -474,7 +522,8 @@ theorem serviceOrdinary_message_fields (state : State) (turn : Turn) (editor : E
 theorem serviceOrdinary_logs (state : State) (turn : Turn) (editor : Editor.Inspection)
     (notificationOwns : Bool) :
     LogExtends state (serviceOrdinary state turn editor notificationOwns).1 := by
-  by_cases blocked : (state.scenario.role != .member || !turn.service || state.transportStopped) = true
+  by_cases blocked : (state.scenario.role != .member || !turn.service ||
+      state.transportStopped || state.processLost) = true
   · simpa [serviceOrdinary, blocked] using LogExtends.refl state
   · cases observed : InputService.service state.input (ordinaryContext state turn editor notificationOwns)
         (ordinaryRequestTurn (ordinaryContext state turn editor notificationOwns) turn) with
@@ -543,7 +592,8 @@ theorem serviceOrdinary_factor (state : State) (turn : Turn) (editor : Editor.In
         (ordinaryRequestTurn (ordinaryContext state turn editor notificationOwns) turn) =
           .ok (next.1.input, next.2, writes) ∧
       next.1.writes = state.writes ++ writes := by
-  by_cases blocked : (state.scenario.role != .member || !turn.service || state.transportStopped) = true
+  by_cases blocked : (state.scenario.role != .member || !turn.service ||
+      state.transportStopped || state.processLost) = true
   · exact Or.inl (by simp [serviceOrdinary, blocked, ordinaryRequests])
   · cases observed : InputService.service state.input (ordinaryContext state turn editor notificationOwns)
         (ordinaryRequestTurn (ordinaryContext state turn editor notificationOwns) turn) with

@@ -28,6 +28,28 @@ private theorem noPending (safe : Slots state) (active : state.notification = so
   | none => rfl
   | some pending => rw [(safe.pending pending present).1] at active; contradiction
 
+private theorem abandonStepSlots (safe : Slots state) :
+    Slots (abandonOutstandingStep turn state entry) := by
+  obtain ⟨id, request⟩ := entry
+  unfold abandonOutstandingStep
+  dsimp only
+  split
+  · rename_i write
+    cases write.target <;> try exact safe
+    constructor
+    · intro pending present
+      have prior := safe.pending pending present
+      refine ⟨?_, prior.2⟩
+      change (state.notification.map _) = none
+      rw [prior.1]
+      rfl
+    · intro active present
+      change (state.notification.map _) = some active at present
+      cases prior : state.notification with
+      | none => simp [prior] at present
+      | some old => exact safe.active old prior
+  · exact safe
+
 private theorem fenceSlots (state : State) (owner : Lifecycle.Ownership) : Slots (fence state owner).1 :=
   emptySlots rfl rfl
 
@@ -51,6 +73,12 @@ private theorem createdSlots (created : create scenario = .ok state) : Slots sta
 
 private theorem journalSlots {rows : MessageRows before.queued action after.queued}
     (safe : Slots after) : Slots (journal before after turn action rows) := safe
+
+private theorem chooseSlots {condition : Prop} [Decidable condition]
+    {selected fallback : State × List Effect}
+    (valid : Slots selected.1) (otherwise : Slots fallback.1) :
+    Slots (if condition then selected else fallback).1 := by
+  split <;> assumption
 
 private theorem accountSlots (safe : Slots state) : Slots (applyAccounting state pending reply).1 := by
   unfold applyAccounting
@@ -89,6 +117,19 @@ private theorem stopSlots {active : Notification} (idle : state.pending = none)
   · rw [ite_eq_left missing]
     exact fenceSlots state state.scenario.owner
   rw [ite_eq_right missing]
+  let attempt := if unknown || active.effective then active.attemptedAt else none
+  let planned := match attempt with
+    | some stamp => (Request.uncertain state.scenario.owner active.reservation stamp,
+        Queue.uncertain state.queued active.reservation stamp)
+    | none => (.release state.scenario.owner active.reservation,
+        Queue.release state.queued active.reservation)
+  let sent := request state turn planned.1
+  by_cases interrupted : (sent.response == .processLost) = true
+  · dsimp only [sent, planned, attempt] at interrupted
+    erw [ite_eq_left interrupted]
+    exact fenceSlots sent.state state.scenario.owner
+  dsimp only [sent, planned, attempt] at interrupted
+  erw [ite_eq_right interrupted]
   have finish (next : State) (success : List Effect) (failure : String → List Effect)
       (pending : next.pending = none) (inactive : next.notification = none) :
       Slots (match closeInterrupted active.write turn.now unknown with
@@ -127,6 +168,8 @@ private theorem advanceSlots {active : Notification} (idle : state.pending = non
     | exact fenceSlots state state.scenario.owner
     | exact stopSlots idle _
     | exact resolveNotificationSlots idle closing
+    | exact abandonStepSlots (activeSlots idle closing)
+    | apply chooseSlots
     | split
 
 private theorem startPartSlots {insertion : String} (idle : state.pending = none) (closing : state.closing = none) :
@@ -206,29 +249,8 @@ private theorem lateSlots (safe : Slots state) :
        · exact noPending safe (by assumption)
        · exact safe.active _ (by assumption))
     | (apply SlotFrame.apply (humanWriteFrame (by assumption)); exact filteredSafe)
+    | exact abandonStepSlots filteredSafe
     | split
-
-private theorem abandonStepSlots (safe : Slots state) :
-    Slots (abandonOutstandingStep turn state entry) := by
-  obtain ⟨id, request⟩ := entry
-  unfold abandonOutstandingStep
-  dsimp only
-  split
-  · rename_i write
-    cases write.target <;> try exact safe
-    constructor
-    · intro pending present
-      have prior := safe.pending pending present
-      refine ⟨?_, prior.2⟩
-      change (state.notification.map _) = none
-      rw [prior.1]
-      rfl
-    · intro active present
-      change (state.notification.map _) = some active at present
-      cases prior : state.notification with
-      | none => simp [prior] at present
-      | some old => exact safe.active old prior
-  · exact safe
 
 private theorem abandonSlots (safe : Slots state) : Slots (abandonOutstanding state turn) := by
   have fold (entries : List (RequestId × Request)) (current : State) (safe : Slots current) :
@@ -272,6 +294,9 @@ private theorem replyAllSlots (rows : List Reply) (turn : Turn) (allow : Bool)
 
 private theorem prepareTransportSlots (safe : Slots state) : Slots (prepareTransport state turn).1 := by
   unfold prepareTransport
+  dsimp only
+  split
+  · exact reopenSlots safe
   apply replyAllSlots
   apply insertAllSlots
   have incoming := houseSlots (turn := turn) (reopenSlots (turn := turn) safe)
@@ -286,6 +311,7 @@ private theorem serviceClosingSlots (safe : Slots state) : Slots (serviceClosing
       | exact safe
       | exact ⟨fun pending present => ⟨(safe.pending pending present).1, rfl⟩, fun _ _ => rfl⟩
       | exact resolveClosingSlots safe selected
+      | exact abandonStepSlots safe
       | split
   · exact safe
 
@@ -318,7 +344,7 @@ private theorem prepareInboxSlots (safe : Slots state) : Slots (prepareInbox sta
   unfold prepareInbox
   let closed := (serviceClosing state turn).1
   have first : Slots closed := serviceClosingSlots safe
-  let forwarded := (if closed.status == .running && !closed.transportStopped then
+  let forwarded := (if closed.status == .running && !closed.transportStopped && !closed.processLost then
     forwardHuman closed turn else (closed, [])).1
   have second : Slots forwarded := by
     unfold forwarded
@@ -388,12 +414,16 @@ private theorem serviceInboxSlots {prepared : PreparedInbox} (safe : Slots prepa
   rename_i noPending
   have idle : state.pending = none := by simpa using noPending
   split
-  · exact safe
+  · split
+    · exact (ordinaryFrame _ _ _ _).apply safe
+    · exact safe
   rename_i ready
   have noCloser : state.closing = none := by
     cases held : state.closing with
     | none => rfl
     | some closer => simp [held] at ready
+  split
+  · exact (ordinaryFrame _ _ _ _).apply safe
   let entered := (serviceEnter state turn due editor).1
   have entering := enterFrame state turn due editor
   have enteredSafe : Slots entered := entering.apply safe
@@ -406,6 +436,8 @@ private theorem serviceInboxSlots {prepared : PreparedInbox} (safe : Slots prepa
   have frame := entering.trans ordinary
   have servedIdle := frame.pending.trans idle
   have servedClosed := frame.closing.trans noCloser
+  split
+  · exact servedSafe
   split
   · exact advanceSlots servedIdle servedClosed
   split
@@ -422,16 +454,24 @@ private theorem finishPreparedSlots (safe : Slots state) :
     Slots (finishPrepared before state turn drained).1 := by
   unfold finishPrepared
   split
+  · exact emptySlots rfl rfl
+  split
   · exact beginStatusSlots (turn := {turn with shutdown := true}) safe
   · exact finishDirectorSlots safe
 
 private theorem shutdownSlots (state : State) (turn : Turn) : Slots (shutdown state turn).1 := by
   unfold shutdown
+  dsimp only
+  split
+  · exact emptySlots rfl rfl
   repeat' first | exact emptySlots rfl rfl | split
 
 private theorem serviceSlots (safe : Slots state) : Slots (service state turn).1 := by
   unfold service
+  dsimp only
   have transported := prepareTransportSlots (turn := turn) safe
+  split
+  · exact emptySlots rfl rfl
   split
   · exact shutdownSlots _ _
   have prepared := prepareInboxSlots (turn := turn) transported

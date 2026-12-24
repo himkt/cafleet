@@ -2,6 +2,7 @@ import Spec.Cli.Execution
 import Spec.Events
 import Spec.Multiplexer
 import Spec.Permission.Detection
+import Spec.Runner.InputService
 
 namespace Cli.Control
 
@@ -85,18 +86,33 @@ structure EventRead where
 
 abbrev InputRow := Events.InputRow
 
+structure ReconciliationSnapshot where
+  atMs : Nat
+  database : Lifecycle.DatabaseIdentity
+  run : Events.Run
+  placement : Storage.Placement
+  row : InputRow
+  descriptor : Nat
+  descriptorIdentity : Multiplexer.Lock.FileIdentity
+  namedIdentity : Multiplexer.Lock.FileIdentity
+  ownerLock : Lifecycle.FileIdentity
+
 structure ReconciliationEvidence where
-  paneLock : Except String Unit
-  ownerSync : Except String Unit
-  query : Except String Nat
-  verifiedInputId : Nat
-  verifiedState : Events.ReceiptState
+  now : Nat
+  deadline : Nat
+  paneLocks : List (Nat × Multiplexer.Lock.Attempt)
+  afterLock : Except String ReconciliationSnapshot
+  ownerSync : Except String (Nat × Lifecycle.Ownership)
+  beforeQuery : Except String ReconciliationSnapshot
+  query : Except String (Nat × Nat)
+  beforeSettlement : Except String ReconciliationSnapshot
   activeWriter : Bool
   attemptLeasedOrAvailable : Bool
   commit : Except String Unit
-  afterCommit : Except String Events.InputRow
-  retire : Except String Unit
-  afterRetire : Except String Events.InputRow
+  settledReply : Except String (Nat × Nat)
+  afterCommit : Except String ReconciliationSnapshot
+  retire : Except String (Nat × Nat)
+  afterRetire : Except String ReconciliationSnapshot
 
 structure PermissionEvidence where
   interactionId : Nat
@@ -425,6 +441,20 @@ def inputStatus (state : Events.ReceiptState) : String × Option String :=
   | .settledNotSubmitted => ("settled", some "not_submitted")
   | .settledAbandoned => ("settled", some "abandoned_uncertain")
 
+private def settlementRow : Events.ReceiptState → Input.Row
+  | .ready => .ready
+  | .inProgress => .inProgress
+  | .accepted => .accepted
+  | .uncertain => .uncertain
+  | .settledSubmitted => .settled .submitted
+  | .settledNotSubmitted => .settled .notSubmitted
+  | .settledAbandoned => .settled .abandonedUncertain
+
+private def settledState : Input.Disposition → Events.ReceiptState
+  | .submitted => .settledSubmitted
+  | .notSubmitted => .settledNotSubmitted
+  | .abandonedUncertain => .settledAbandoned
+
 def inputPresentation (row : InputRow) (json : Bool) : Except String Formatting.Result := do
   let r := row.receipt
   let d ← Events.projectDelivery r
@@ -439,44 +469,186 @@ def inputPresentation (row : InputRow) (json : Bool) : Except String Formatting.
     ("defer_reason", nullable .str (r.deferred.map Prod.snd)),
     ("stop_cause", nullable (fun c => .str c.text) r.stopCause)])])
 
+private def noLiveReceiptRunner : Failure :=
+  Failure.app "receipt reconciliation requires the member's live runner; the input stays uncertain"
+
+private def receiptTarget (db : Storage.Rows) (run : Events.Run) :
+    Execution (Storage.Placement × Storage.Pane) := do
+  let some fleet := db.fleets.find? (·.id == Int.ofNat run.fleetId) |
+    throw noLiveReceiptRunner
+  if fleet.deletedAt.isSome || run.owner.kind != .runner ||
+      (run.status != .running && run.status != .degraded) then
+    throw noLiveReceiptRunner
+  let member ← brokerResult (Broker.getMember db run.memberId run.fleetId)
+  let some member := member | throw noLiveReceiptRunner
+  let some pane := member.placement.pane | throw noLiveReceiptRunner
+  if member.kind != .member || fleet.director != some (Int.ofNat run.directorId) ||
+      run.backend != member.placement.agent then
+    throw noLiveReceiptRunner
+  return (member.placement, pane)
+
+private def sameReceiptIdentity (left right : InputRow) : Bool :=
+  left.receipt.id == right.receipt.id && left.receipt.runId == right.receipt.runId &&
+    left.operationKey == right.operationKey && left.kind == right.kind &&
+    left.payloadDigest == right.payloadDigest && left.createdAt == right.createdAt
+
+private def sameReceiptRun (left right : Events.Run) : Bool :=
+  left.owner == right.owner && left.memberId == right.memberId && left.fleetId == right.fleetId &&
+    left.directorId == right.directorId && left.backend == right.backend &&
+    left.nativeVersion == right.nativeVersion
+
+private def receiptTime (previous atMs deadline : Nat) : Execution Unit := do
+  if atMs < previous then throw (Failure.missingEvidence "receipt reconciliation monotonic observations")
+  if atMs ≥ deadline then throw (Failure.app "operation exceeded its deadline")
+
+private def closeReceiptLock (path : Multiplexer.Lock.Path) (descriptor : Nat) : Execution Unit :=
+  request "release receipt pane input lock" [path.filename, toString descriptor]
+
+private def acquireReceiptLock (scope : Multiplexer.Lock.Scope) (path : Multiplexer.Lock.Path)
+    (now deadline : Nat) (attempts : List (Nat × Multiplexer.Lock.Attempt)) :
+    Execution (Nat × Nat) := do
+  let mut next := now
+  for ((atMs, attempt), index) in attempts.zipIdx do
+    receiptTime next atMs deadline
+    request "acquire receipt pane input lock" [path.filename, "0600", "exclusive", "nonblocking",
+      toString deadline]
+    if let some descriptor ← appResult (Multiplexer.Lock.checkAttempt scope path attempt) then
+      unless index + 1 == attempts.length do
+        closeReceiptLock path descriptor
+        throw (Failure.missingEvidence "receipt pane lock observations after acquisition")
+      return (atMs, descriptor)
+    match Multiplexer.Lock.onBusy .wrappedClient atMs deadline with
+    | .retryAt retry =>
+      if retry ≥ deadline then throw (Failure.app "receipt pane input remained busy")
+      request "wait for receipt pane input lock" [toString retry]
+      next := retry
+    | _ => throw (Failure.app "receipt pane input remained busy")
+  throw (Failure.missingEvidence "receipt pane input lock attempt")
+
+private structure ReceiptTarget where
+  run : Events.Run
+  placement : Storage.Placement
+  row : InputRow
+
+private structure HeldReceiptLock where
+  path : Multiplexer.Lock.Path
+  descriptor : Nat
+  identity : Multiplexer.Lock.FileIdentity
+  deadline : Nat
+
+private def validateReceiptSnapshot (target : ReceiptTarget) (held : HeldReceiptLock)
+    (previous : Nat) (snapshot : ReconciliationSnapshot) : Execution Unit := do
+  receiptTime previous snapshot.atMs held.deadline
+  if snapshot.database != target.run.owner.database then
+    throw (Failure.app "receipt connection and configured database differ")
+  if !sameReceiptRun snapshot.run target.run || snapshot.ownerLock != target.run.owner.lock ||
+      (snapshot.run.status != .running && snapshot.run.status != .degraded) then
+    throw (Failure.app "receipt run identity changed")
+  if snapshot.placement != target.placement then
+    throw (Failure.app "receipt member placement changed")
+  if snapshot.descriptor != held.descriptor || snapshot.descriptorIdentity != held.identity then
+    throw (Failure.app "held pane lock binding mismatch")
+  appResult (Multiplexer.Lock.checkBinding held.path held.path
+    (.ok snapshot.descriptorIdentity) (.ok snapshot.namedIdentity))
+  if !sameReceiptIdentity snapshot.row target.row then
+    throw (Failure.app "receipt immutable input identity changed")
+
+private def verifyReceiptState (target : ReceiptTarget) (held : HeldReceiptLock)
+    (previous : Nat) (snapshot : ReconciliationSnapshot) : Execution Unit := do
+  validateReceiptSnapshot target held previous snapshot
+  if snapshot.row.receipt.state != target.row.receipt.state then
+    throw (Failure.app "settlement CAS failed")
+
+private def reconcileLocked (target : ReceiptTarget) (held : HeldReceiptLock)
+    (observed : ReconciliationEvidence) (first : ReconciliationSnapshot) (acquiredAt : Nat)
+    (selected : Input.Disposition) (disposition reference stamp : String) : Execution InputRow := do
+  let row := target.row
+  let r := row.receipt
+  let id := r.id
+  let runId := toString r.runId
+  verifyReceiptState target held acquiredAt first
+  request "synchronize input owner" [runId, toString id, toString held.deadline]
+  let (synchronizedAt, owner) ← appResult observed.ownerSync
+  receiptTime first.atMs synchronizedAt held.deadline
+  unless owner == target.run.owner do throw (Failure.app "receipt run identity changed")
+  let beforeQuery ← appResult observed.beforeQuery
+  verifyReceiptState target held synchronizedAt beforeQuery
+  request "query runner receipt" [runId, row.operationKey, toString held.deadline]
+  let (queriedAt, queriedId) ← appResult observed.query
+  receiptTime beforeQuery.atMs queriedAt held.deadline
+  unless queriedId == id do throw (Failure.app "receipt query has no matching durable input identity")
+  request "reconcile runner receipt" [runId, toString id, (inputStatus r.state).1, disposition,
+    reference, toString held.deadline]
+  let beforeSettlement ← appResult observed.beforeSettlement
+  validateReceiptSnapshot target held queriedAt beforeSettlement
+  appResult (Runner.InputService.settlementCheck (settlementRow beforeSettlement.row.receipt.state)
+    (settlementRow r.state) selected observed.activeWriter observed.attemptLeasedOrAvailable)
+  appResult observed.commit
+  let updated := { beforeSettlement.row with
+    receipt := {beforeSettlement.row.receipt with state := settledState selected}
+    evidenceRef := some reference
+    updatedAt := stamp }
+  replaceInput r.runId updated
+  record (.commit "settle input")
+  let (acknowledgedAt, settledId) ← appResult observed.settledReply
+  receiptTime beforeSettlement.atMs acknowledgedAt held.deadline
+  if settledId != id then
+    throw (Failure.app "receipt settlement acknowledgment has no matching durable settlement")
+  let afterCommit ← appResult observed.afterCommit
+  validateReceiptSnapshot target held acknowledgedAt afterCommit
+  if afterCommit.row != updated then
+    throw (Failure.app "receipt settlement acknowledgment has no matching durable settlement")
+  request "retire runner receipt" [runId, toString id, toString held.deadline]
+  let (retiredAt, retiredId) ← appResult observed.retire
+  receiptTime afterCommit.atMs retiredAt held.deadline
+  if retiredId != id then
+    throw (Failure.app "receipt retirement acknowledgment has no matching durable input identity")
+  let afterRetire ← appResult observed.afterRetire
+  validateReceiptSnapshot target held retiredAt afterRetire
+  if afterRetire.row != updated then throw (Failure.app "receipt changed after retirement")
+  return updated
+
 def reconcileInput (rows : Evidence) (row : InputRow) (disposition reference stamp : String) :
     Execution InputRow := do
   let id := row.receipt.id
   let r := row.receipt
-  let selected ← match disposition with
-    | "submitted" => pure Events.ReceiptState.settledSubmitted
-    | "not-submitted" => pure Events.ReceiptState.settledNotSubmitted
-    | "abandoned-uncertain" => pure Events.ReceiptState.settledAbandoned
+  let selected : Input.Disposition ← match disposition with
+    | "submitted" => pure .submitted
+    | "not-submitted" => pure .notSubmitted
+    | "abandoned-uncertain" => pure .abandonedUncertain
     | _ => throw (Failure.usage "unknown input disposition")
   if blank reference then throw (Failure.usage "nonempty reconciliation evidence required")
   if (inputStatus r.state).2.isSome then
-    if r.state == selected then return row
-    throw (Failure.app "settled input disposition changed")
+    let current := settlementRow r.state
+    appResult (Runner.InputService.settlementCheck current current selected false false)
+    return row
+  let state ← get
+  let some run := state.runtime.find? (fun candidate => candidate.run.owner.runId == r.runId) |
+    throw noLiveReceiptRunner
+  let (placement, pane) ← receiptTarget state.storage run.run
   let some (_, observed) := rows.reconcile.find? (fun pair => pair.1 == id)
     | throw (Failure.missingEvidence s!"input {id} owner synchronization")
-  request "acquire receipt pane input lock" [toString r.runId, toString id]
-  appResult observed.paneLock
-  request "synchronize input owner" [toString r.runId, toString id]
-  appResult observed.ownerSync
-  request "query runner receipt" [toString r.runId, row.operationKey]
-  if (← appResult observed.query) != id then
-    throw (Failure.app "receipt query has no matching durable input identity")
-  if observed.verifiedInputId != id || observed.verifiedState != r.state then
-    throw (Failure.app "settlement CAS failed")
-  request "reconcile runner receipt" [toString r.runId, toString id, disposition, reference]
-  if observed.activeWriter then throw (Failure.app "reconciliation requires no active input writer")
-  if observed.attemptLeasedOrAvailable then
-    throw (Failure.app "reconciliation requires an unleased consumed attempt")
-  appResult observed.commit
-  let updated := {row with receipt := {r with state := selected}, evidenceRef := some reference, updatedAt := stamp}
-  replaceInput r.runId updated
-  record (.commit "settle input")
-  if (← appResult observed.afterCommit) != updated then
-    throw (Failure.app "receipt settlement acknowledgment has no matching durable settlement")
-  request "retire runner receipt" [toString r.runId, toString id]
-  appResult observed.retire
-  if (← appResult observed.afterRetire) != updated then
-    throw (Failure.app "receipt changed after retirement")
+  if observed.deadline > observed.now + 5000 then
+    throw (Failure.missingEvidence "original receipt reconciliation deadline")
+  receiptTime observed.now observed.now observed.deadline
+  let scope := Multiplexer.Lock.Scope.pane placement.backend placement.session pane.paneId
+  let path ← appResult (Multiplexer.Lock.path scope (.ok run.run.owner.database.canonicalPath))
+  let (acquiredAt, descriptor) ← acquireReceiptLock scope path observed.now observed.deadline observed.paneLocks
+  let updated ← try
+    let first ← appResult observed.afterLock
+    let held : HeldReceiptLock := ⟨path, descriptor, first.descriptorIdentity, observed.deadline⟩
+    reconcileLocked ⟨run.run, placement, row⟩ held observed first acquiredAt selected disposition reference stamp
+  catch failure =>
+    if Cli.terminated failure then throw failure
+    closeReceiptLock path descriptor
+    let committed := (← get).runtime.any fun current =>
+      current.run.owner.runId == r.runId && current.inputs.any fun input =>
+        sameReceiptIdentity input row && input.receipt.state == settledState selected
+    if committed && failure.exitCode == 1 then
+      let context := contextLine (some r.runId) none (some id) (some row.operationKey)
+      throw {failure with diagnostics := failure.diagnostics ++ context}
+    throw failure
+  closeReceiptLock path descriptor
   return updated
 
 private def runStatus : Lifecycle.RunStatus → String

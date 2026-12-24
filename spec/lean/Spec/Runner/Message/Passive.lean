@@ -227,11 +227,31 @@ theorem resolveClosing_passive (safe : Passive recipient state) :
     apply journal_passive <;> first | exact safe | rfl
   split <;> first | exact logged | (apply crash_passive <;> first | exact logged | rfl)
 
+theorem abandonOutstandingStep_passive {entry : RequestId × Request}
+    (safe : Passive recipient state) : Passive recipient (abandonOutstandingStep turn state entry) := by
+  obtain ⟨id, operation⟩ := entry
+  cases operation <;> try exact safe
+  next write =>
+    cases target : write.target <;>
+      try simpa only [abandonOutstandingStep, target, recordWrite] using safe
+    simp only [abandonOutstandingStep, target, recordWrite]
+    apply journal_passive _ rfl
+    refine ⟨safe.active, safe.pending, ?_, safe.frozen, safe.rows, safe.valid⟩
+    intro n present
+    obtain ⟨prior, saved, equal⟩ := Option.map_eq_some_iff.mp present
+    have compatible := safe.notification prior saved
+    split at equal <;> cases equal <;> exact compatible
+
 theorem serviceClosing_passive (safe : Passive recipient state) :
     Passive recipient (serviceClosing state turn).1 := by
   unfold serviceClosing
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  repeat' first | exact safe | (apply crash_passive <;> first | exact safe | rfl) | apply resolveClosing_passive | split
+  repeat' first
+    | exact safe
+    | (apply crash_passive <;> first | exact safe | rfl)
+    | (apply abandonOutstandingStep_passive; exact safe)
+    | apply resolveClosing_passive
+    | split
 
 theorem resolveEnter_passive (safe : Passive recipient state) :
     Passive recipient (resolveEnter state turn requestId write result) := by

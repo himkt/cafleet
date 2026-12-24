@@ -91,20 +91,63 @@ private theorem fenceNonordinary (safe : Nonordinary state) :
     Nonordinary (fence state owner).1 :=
   ⟨safe.awaiting, safe.closing, by simp [fence]⟩
 
+private theorem abandonStepNonordinary (safe : Nonordinary state) :
+    Nonordinary (abandonOutstandingStep turn state entry) := by
+  obtain ⟨id, operation⟩ := entry
+  unfold abandonOutstandingStep
+  split
+  · rename_i write
+    cases write.target
+    all_goals try exact safe
+    · refine ⟨safe.awaiting, safe.closing, ?_⟩
+      intro active present
+      change (state.notification.map _) = some active at present
+      cases previous : state.notification with
+      | none => simp [previous] at present
+      | some old =>
+        have oldSafe := safe.notification old previous
+        rw [previous] at present
+        simp only [Option.map_some, Option.some.injEq] at present
+        split at present <;> cases present <;> exact oldSafe
+  · exact safe
+
+private theorem abandonNonordinary (safe : Nonordinary state) :
+    Nonordinary (abandonOutstanding state turn) := by
+  have fold (entries : List (RequestId × Request)) (current : State)
+      (currentSafe : Nonordinary current) :
+      Nonordinary (entries.foldl (abandonOutstandingStep turn) current) := by
+    induction entries generalizing current with
+    | nil => exact currentSafe
+    | cons item rest ih => exact ih _ (abandonStepNonordinary currentSafe)
+  exact fold state.awaiting {state with awaiting := []} ⟨by simp, safe.closing, safe.notification⟩
+
+private theorem finishProcessLossNonordinary (safe : Nonordinary state) :
+    Nonordinary (finishProcessLoss state turn) :=
+  ⟨(abandonNonordinary (turn := turn) safe).awaiting,
+    by simp [finishProcessLoss, journalCrash, journal], by simp [finishProcessLoss, journalCrash, journal]⟩
+
 private theorem journalNonordinary {rows : MessageRows before.queued action after.queued}
     (safe : Nonordinary after) : Nonordinary (journal before after turn action rows) := safe
+
+private theorem chooseNonordinary {condition : Prop} [Decidable condition]
+    {selected fallback : State × List Effect}
+    (valid : Nonordinary selected.1) (otherwise : Nonordinary fallback.1) :
+    Nonordinary (if condition then selected else fallback).1 := by
+  split <;> assumption
 
 private theorem accountNonordinary (safe : Nonordinary state) :
     Nonordinary (applyAccounting state pending reply).1 := by
   unfold applyAccounting
   repeat' first
+    | exact fenceNonordinary (state := state) (owner := pending.owner) safe
     | exact fenceNonordinary ⟨safe.awaiting, safe.closing, safe.notification⟩
     | exact ⟨safe.awaiting, safe.closing, safe.notification⟩
     | split
 
 theorem serviceOrdinaryNonordinary (safe : Nonordinary state) :
     Nonordinary (serviceOrdinary state turn editor notificationOwns).1 := by
-  by_cases blocked : (state.scenario.role != .member || !turn.service || state.transportStopped) = true
+  by_cases blocked : (state.scenario.role != .member || !turn.service || state.transportStopped ||
+    state.processLost) = true
   · simpa [serviceOrdinary, blocked] using safe
   · let context := ordinaryContext state turn editor notificationOwns
     cases reported : InputService.service state.input context (ordinaryRequestTurn context turn) with
@@ -212,6 +255,9 @@ theorem serviceClosingNonordinary (safe : Nonordinary state) :
       | (apply resolveClosingNonordinary _ closerSafe
          apply requestNonordinary safe
          exact requestCloseNonordinary closerSafe (by assumption))
+      | (apply abandonStepNonordinary
+         apply requestNonordinary safe
+         exact requestCloseNonordinary closerSafe (by assumption))
       | split
   · exact safe
 
@@ -242,6 +288,8 @@ private theorem finishPreparedNonordinary (safe : Nonordinary state) :
     Nonordinary (finishPrepared before state turn drainedAtDecision).1 := by
   unfold finishPrepared
   split
+  · exact finishProcessLossNonordinary safe
+  split
   · exact beginDirectorNonordinary (turn := {turn with shutdown := true}) safe
   · exact finishDirectorNonordinary safe
 
@@ -250,7 +298,7 @@ theorem prepareInboxNonordinary (safe : Nonordinary state) :
   unfold prepareInbox
   let closed := serviceClosing state turn
   have first : Nonordinary closed.1 := serviceClosingNonordinary safe
-  let forwarded := if closed.1.status == .running && !closed.1.transportStopped then
+  let forwarded := if closed.1.status == .running && !closed.1.transportStopped && !closed.1.processLost then
     forwardHuman closed.1 turn else (closed.1, [])
   have second : Nonordinary forwarded.1 := by
     unfold forwarded
@@ -328,6 +376,12 @@ private theorem stopNonordinary {active : Notification}
     cases attempt <;> trivial
   let sent := request state turn planned.1
   have sentSafe : Nonordinary sent.state := requestNonordinary safe operationSafe
+  by_cases interrupted : (sent.response == .processLost) = true
+  · dsimp only [sent, planned, attempt] at interrupted
+    erw [ite_eq_left interrupted]
+    exact fenceNonordinary (state := sent.state) (owner := state.scenario.owner) sentSafe
+  dsimp only [sent, planned, attempt] at interrupted
+  erw [ite_eq_right interrupted]
   have occupiedStable (next : State) (stable : Nonordinary next) :
       Nonordinary (if unknown || active.effective then
         match active.write.target with
@@ -445,6 +499,12 @@ private theorem advanceNonordinary {active : Notification} (safe : Nonordinary s
         NonordinaryTarget next.write.target := by rwa [same]
     have queued {next : Notification} (same : next.write = active.write) :
         Nonordinary {state with notification := some next} := withNotification safe (targetSafe same)
+    have abandoned {current : State} {write : WriteRequest}
+        {preview : Option (ValidatedPreview current.scenario.owner turn.owner turn.paneLocked)}
+        (prepared : Nonordinary current) (legal : NonordinaryRequest (.ptyWrite write)) :
+        Nonordinary (abandonOutstandingStep turn (request current turn (.ptyWrite write) preview).state
+          ((request current turn (.ptyWrite write) preview).id, .ptyWrite write)) :=
+      abandonStepNonordinary (requestWithPreviewNonordinary prepared legal)
     repeat' first
       | exact stopNonordinary safe (targetSafe rfl)
       | exact stopNonordinary safe (targetSafe (echoedWrite (by assumption)))
@@ -470,6 +530,15 @@ private theorem advanceNonordinary {active : Notification} (safe : Nonordinary s
            | exact targetSafe (stampedWrite active)
            | exact targetSafe (echoedWrite (by assumption))
            | exact activeSafe)
+      | (apply abandoned
+         · first
+           | exact queued ((stampedWrite _).trans (echoedWrite (by assumption)))
+           | exact queued (stampedWrite active)
+           | exact queued (echoedWrite (by assumption))
+           | exact queued rfl
+         · apply requestLiteralNonordinary _ (by assumption)
+           first | exact activeSafe | exact targetSafe (echoedWrite (by assumption)))
+      | apply chooseNonordinary
       | split
 
 private theorem startPartNonordinary {insertion : String} (safe : Nonordinary state) :
@@ -549,43 +618,18 @@ theorem lateNonordinary (safe : Nonordinary state) :
       exact safe.notification _ (by assumption)
     | apply resolveClosingNonordinary filtered
       exact safe.closing _ (by assumption)
+    | exact abandonStepNonordinary filtered
     | (apply humanWriteNonordinary _ (by assumption); exact filtered)
     | split
-
-private theorem abandonNonordinary (safe : Nonordinary state) :
-    Nonordinary (abandonOutstanding state turn) := by
-  have preserves (current : State) (entry : RequestId × Request) (currentSafe : Nonordinary current) :
-      Nonordinary (abandonOutstandingStep turn current entry) := by
-    obtain ⟨id, request⟩ := entry
-    unfold abandonOutstandingStep
-    split
-    · rename_i write
-      cases write.target
-      all_goals try exact currentSafe
-      · refine ⟨currentSafe.awaiting, currentSafe.closing, ?_⟩
-        intro active present
-        change (current.notification.map _) = some active at present
-        cases previous : current.notification with
-        | none => simp [previous] at present
-        | some old =>
-          have oldSafe := currentSafe.notification old previous
-          rw [previous] at present
-          simp only [Option.map_some, Option.some.injEq] at present
-          split at present <;> cases present <;> exact oldSafe
-    · exact currentSafe
-  have fold (entries : List (RequestId × Request)) (current : State)
-      (currentSafe : Nonordinary current) :
-      Nonordinary (entries.foldl (abandonOutstandingStep turn) current) := by
-    induction entries generalizing current with
-    | nil => exact currentSafe
-    | cons item rest ih => exact ih _ (preserves current item currentSafe)
-  exact fold state.awaiting {state with awaiting := []} ⟨by simp, safe.closing, safe.notification⟩
 
 private theorem shutdownNonordinary (safe : Nonordinary state) :
     Nonordinary (shutdown state turn).1 := by
   let abandoned := abandonOutstanding state turn
   have unchanged : Nonordinary abandoned := abandonNonordinary safe
   unfold shutdown
+  dsimp only
+  split
+  · exact finishProcessLossNonordinary unchanged
   repeat' first
     | exact ⟨unchanged.awaiting, by simp [journal], by simp [journal]⟩
     | split
@@ -639,6 +683,9 @@ private theorem replyAllNonordinary (replies : List Reply) (turn : Turn)
 theorem prepareTransportNonordinary (safe : Nonordinary state) :
     Nonordinary (prepareTransport state turn).1 := by
   unfold prepareTransport
+  dsimp only
+  split
+  · exact reopenNonordinary safe
   apply replyAllNonordinary
   apply insertAllNonordinary
   have incoming := houseNonordinary (turn := turn) (reopenNonordinary (turn := turn) safe)
@@ -669,7 +716,7 @@ private theorem pendingNonordinary (safe : Nonordinary state) :
       · exact safe
   · exact safe
 
-private theorem mandatoryNonordinary {prepared : PreparedInbox} (safe : Nonordinary prepared.state) :
+theorem mandatoryNonordinary {prepared : PreparedInbox} (safe : Nonordinary prepared.state) :
     Nonordinary (serviceMandatory prepared turn pending).1 := by
   unfold serviceMandatory
   have sent := requestNonordinary (turn := turn) (operation := .account pending 0) (safe := safe)
@@ -678,7 +725,7 @@ private theorem mandatoryNonordinary {prepared : PreparedInbox} (safe : Nonordin
     (reply := (request prepared.state turn (.account pending 0)).response) sent
   exact serviceOrdinaryNonordinary ⟨next.awaiting, next.closing, next.notification⟩
 
-private theorem serviceInboxNonordinary {prepared : PreparedInbox} (safe : Nonordinary prepared.state) :
+theorem serviceInboxNonordinary {prepared : PreparedInbox} (safe : Nonordinary prepared.state) :
     Nonordinary (serviceInbox prepared turn).1 := by
   unfold serviceInbox
   rcases prepared with ⟨state, effects, due, editor, released, drainReady⟩
@@ -688,7 +735,11 @@ private theorem serviceInboxNonordinary {prepared : PreparedInbox} (safe : Nonor
   split
   · exact serviceOrdinaryNonordinary (pendingNonordinary safe)
   split
-  · exact safe
+  · split
+    · exact serviceOrdinaryNonordinary safe
+    · exact safe
+  split
+  · exact serviceOrdinaryNonordinary safe
   have entered := enterNonordinary (turn := turn) (due := due) (editor := editor) safe
   split
   · exact entered
@@ -696,6 +747,8 @@ private theorem serviceInboxNonordinary {prepared : PreparedInbox} (safe : Nonor
     (notificationOwns := (serviceEnter state turn due editor).1.notification.isSome ||
       (serviceEnter state turn due editor).1.occupied.isSome ||
       (serviceEnter state turn due editor).1.frozen.isSome) entered
+  split
+  · exact served
   split
   · rename_i active present
     exact advanceNonordinary served (served.notification active present)
@@ -706,7 +759,10 @@ private theorem serviceInboxNonordinary {prepared : PreparedInbox} (safe : Nonor
 theorem serviceNonordinary (safe : Nonordinary state) :
     Nonordinary (service state turn).1 := by
   unfold service
+  dsimp only
   have transported := prepareTransportNonordinary (turn := turn) safe
+  split
+  · exact finishProcessLossNonordinary transported
   split
   · exact shutdownNonordinary (beginDirectorNonordinary transported)
   have prepared := prepareInboxNonordinary (turn := turn) transported

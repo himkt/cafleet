@@ -1,3 +1,4 @@
+import Spec.Backend
 import Spec.Guide
 import Spec.Wire
 
@@ -73,6 +74,18 @@ def brokerVerb (invocation : ShellInvocation) : Option String := do
   | "message" :: verb :: _ =>
     if ["send", "show"].contains verb then some ("message " ++ verb) else none
   | _ => none
+
+structure CommandAuthorization where
+  brokerVerb : Option String
+  brokerPrefix : Bool
+  hostDecision : Option Backend.NativeDecision
+  deriving BEq, Repr
+
+def authorizeCommand (invocation : ShellInvocation) (policy : Backend.CommandPolicy) : CommandAuthorization :=
+  let command := match invocation with
+    | .command _ argv => Backend.CommandShape.isolated argv
+    | .compound .. => Backend.CommandShape.compound
+  ⟨brokerVerb invocation, Backend.memberBrokerCall command, Backend.commandDecision policy command⟩
 
 structure Route where
   member : Nat
@@ -205,6 +218,7 @@ inductive Progress where
 
 structure HostEvidence where
   reply : Request → Reply
+  commandPolicy : Option Backend.CommandPolicy := none
   approvalMode : ApprovalMode := .unknown
   inspection : Option String := none
   userDecision : Option (RequestBinding × String × String) := none
@@ -212,6 +226,7 @@ structure HostEvidence where
   observedProgress : List Progress := []
 
 inductive Input where
+  | command (invocation : ShellInvocation)
   | preview (director : Option Director) (database : Database) (line : String) (nowMs : Nat)
   | recover (director : Option Director) (key : MessageKey)
   | service (director : Option Director) (key : MessageKey) (nowMs : Nat) (needed : Bool)
@@ -221,12 +236,18 @@ inductive Input where
   deriving Repr
 
 inductive Effect where
+  | commandAuthorization (invocation : ShellInvocation) (result : CommandAuthorization)
   | request (request : Request)
   | received (key : MessageKey) (body : String) (exact : Bool)
   | persisted (key : MessageKey) (stage : Stage)
   | inspect (key : MessageKey) (argv : List String)
   | responseCommand (key : MessageKey) (argv : List String)
   deriving BEq, Repr
+
+def Effect.commandInvocation : Effect → Option ShellInvocation
+  | .request (.messageShow _ argv) | .request (.eventShow _ _ argv)
+  | .inspect _ argv | .responseCommand _ argv => some (.command [] argv)
+  | _ => none
 
 inductive Outcome where
   | ignored | waiting | received | recorded | historical | inspected
@@ -539,6 +560,9 @@ private def responseArgv (pending : Pending) : Option (List String) := do
 
 def receive (state : State) (input : Input) (host : HostEvidence) : Transition :=
   match input with
+  | .command invocation => match host.commandPolicy with
+    | some policy => ⟨state, [.commandAuthorization invocation (authorizeCommand invocation policy)], .inspected⟩
+    | none => unchanged state (.error "command policy evidence is missing")
   | .preview director database line nowMs =>
     match parseEnvelope database line with
     | none => unchanged state .ignored
@@ -575,6 +599,7 @@ def receive (state : State) (input : Input) (host : HostEvidence) : Transition :
     then ⟨{state with routes := route :: state.routes}, [], .recorded⟩
     else unchanged state (.error "refusal requires the command, absolute working directory and actual refusal")
 
-attribute [spec_entry] parseEnvelope parsePreview brokerVerb inboxRecipient inspectionBinding observedOperation receive
+attribute [spec_entry] parseEnvelope parsePreview brokerVerb authorizeCommand inboxRecipient inspectionBinding
+  observedOperation Effect.commandInvocation receive
 
 end Agent

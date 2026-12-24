@@ -28,10 +28,13 @@ def notificationTargetFree (state : State) (active : Notification) : Bool :=
       let stamped := if checked.attemptedAt.isSome then checked else { checked with attemptedAt := some turn.wallStamp }
       let attemptEvidence := stamped.attemptedAt.map fun time => (⟨stamped.reservation, time⟩ : Queue.Attempt)
       let sent := request { state with notification := some stamped, attemptEvidence } turn (.ptyWrite write) (some preview)
-      motive (match writeResult sent.response with
-        | none => (sent.state, [sent.effect])
-        | some result => let resolved := resolveNotificationWrite sent.state turn stamped sent.id write result
-                         (resolved.1, sent.effect :: resolved.2)).1) :
+      motive (if sent.response == .processLost then
+        (abandonOutstandingStep turn sent.state (sent.id, .ptyWrite write), [sent.effect])
+      else match writeResult sent.response with
+        | some result =>
+          let (next, effects) := resolveNotificationWrite sent.state turn stamped sent.id write result
+          (next, sent.effect :: effects)
+        | _ => (sent.state, [sent.effect])).1) :
     motive (advanceNotification state turn active echoChecked).1 := by
   let original := Editor.inspect state.scenario.backend state.scenario.role active.initialFrame
   let echoed := original.continuationPrefix (inspectEditor state) active.insertion
@@ -48,11 +51,6 @@ def notificationTargetFree (state : State) (active : Notification) : Bool :=
       checked.effective = active.effective ∧ checked.attemptedAt = active.attemptedAt := by
     cases found
     exact ⟨rfl, rfl, rfl, rfl⟩
-  have noResult {observed : Option WriteResult}
-      (missing : ∀ result, observed = some result → False) : observed = none := by
-    cases observed with
-    | none => rfl
-    | some result => exact False.elim (missing result rfl)
   unfold advanceNotification
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   split
@@ -65,26 +63,6 @@ def notificationTargetFree (state : State) (active : Notification) : Bool :=
       checked.write = active.write ∧ checked.effective = active.effective ∧
       checked.attemptedAt = active.attemptedAt) : motive (stopNotification state turn checked false).1 :=
     stopped checked fields.1 fields.2.1 fields.2.2.1 fields.2.2.2 clear
-  have sentCases {checked : Notification} {write : WriteRequest}
-      (preview : ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)
-      (fields : checked.reservation = active.reservation ∧ checked.write = active.write ∧
-        checked.effective = active.effective ∧ checked.attemptedAt = active.attemptedAt)
-      (selected : checked.write.request turn.now = some write)
-      (reservation : preview.reservation = active.reservation) (rows : preview.rows = state.queued) :
-      let stamped := if checked.attemptedAt.isSome then checked else {checked with attemptedAt := some turn.wallStamp}
-      let attemptEvidence := stamped.attemptedAt.map fun time => (⟨stamped.reservation, time⟩ : Queue.Attempt)
-      let sent := request {state with notification := some stamped, attemptEvidence} turn (.ptyWrite write) (some preview)
-      (∀ result, writeResult sent.response = some result →
-        motive (resolveNotificationWrite sent.state turn stamped sent.id write result).1) ∧
-        (writeResult sent.response = none → motive sent.state) := by
-    dsimp only
-    have processed := issued checked write preview fields.1 fields.2.1 fields.2.2.1
-      fields.2.2.2 clear selected reservation rows
-    constructor
-    · intro _ observed
-      simpa only [observed] using processed
-    · intro observed
-      simpa only [observed] using processed
   split
   · split
     · exact closed clear
@@ -110,20 +88,15 @@ def notificationTargetFree (state : State) (active : Notification) : Bool :=
     split
     · split
       · rename_i write selected
-        have sent := sentCases preview (selectedActive rfl) selected rfl rfl
-        split
-        · exact sent.1 _ (by assumption)
-        · exact sent.2 (noResult (by assumption))
+        exact issued active write preview rfl rfl rfl rfl clear selected rfl rfl
       · exact stop (selectedActive rfl)
     · split
       · rename_i checked accepted
         have fields := selectedEcho accepted
         split
         · rename_i write selected
-          have sent := sentCases preview fields selected rfl rfl
-          split
-          · exact sent.1 _ (by assumption)
-          · exact sent.2 (noResult (by assumption))
+          exact issued checked write preview fields.1 fields.2.1 fields.2.2.1 fields.2.2.2
+            clear selected rfl rfl
         · exact stop fields
       · exact stop (selectedActive rfl)
 

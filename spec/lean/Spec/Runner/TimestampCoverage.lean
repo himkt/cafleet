@@ -279,6 +279,17 @@ private theorem stopCovered (state : State) (turn : Turn) (active : Notification
   · rw [ite_eq_left missing]
     exact previous
   rw [ite_eq_right missing]
+  let planned := match attempt with
+    | some stamp => (Request.uncertain state.scenario.owner active.reservation stamp,
+      Queue.uncertain state.queued active.reservation stamp)
+    | none => (.release state.scenario.owner active.reservation, Queue.release state.queued active.reservation)
+  have branch {condition : Prop} [Decidable condition] {yes no : State × List Effect}
+      (left : ScopedCoverage scope timestamps yes.1.queued)
+      (right : ScopedCoverage scope timestamps no.1.queued) :
+      ScopedCoverage scope timestamps (if condition then yes else no).1.queued := by
+    split <;> assumption
+  apply branch
+  · exact previous
   have finish (next : State) (success : List Effect) (failure : String → List Effect)
       (covered : ScopedCoverage scope timestamps next.queued) :
       ScopedCoverage scope timestamps (match closeInterrupted active.write turn.now unknown with
@@ -296,10 +307,6 @@ private theorem stopCovered (state : State) (turn : Turn) (active : Notification
     · split <;> exact covered
     · exact covered
   apply occupied
-  let planned := match attempt with
-    | some stamp => (Request.uncertain state.scenario.owner active.reservation stamp,
-      Queue.uncertain state.queued active.reservation stamp)
-    | none => (.release state.scenario.owner active.reservation, Queue.release state.queued active.reservation)
   let sent := request state turn planned.1
   let result := match sent.response with | .storage result => result | _ => TransactionResult.failed
   let action := match attempt with
@@ -338,14 +345,31 @@ private theorem advanceNotificationCovered (state : State) (turn : Turn) (active
             (⟨stamped.reservation, attemptedAt⟩ : Queue.Attempt)
           let sent := request { state with notification := some stamped, attemptEvidence := evidence }
             turn (.ptyWrite write) (some preview)
-          match writeResult sent.response with
+          if sent.response == Response.processLost then
+            (abandonOutstandingStep turn sent.state (sent.id, .ptyWrite write), [sent.effect])
+          else match writeResult sent.response with
           | some result =>
             let outcome := resolveNotificationWrite sent.state turn stamped sent.id write result
             (outcome.1, sent.effect :: outcome.2)
           | _ => (sent.state, [sent.effect])
         | _ => stopNotification state turn updated false).1.queued := by
     split
-    · dsimp only
+    next write issued =>
+      let stamped := if updated.attemptedAt.isSome then updated
+        else { updated with attemptedAt := some turn.wallStamp }
+      let evidence := stamped.attemptedAt.map fun attemptedAt =>
+        (⟨stamped.reservation, attemptedAt⟩ : Queue.Attempt)
+      let sent := request { state with notification := some stamped, attemptEvidence := evidence }
+        turn (.ptyWrite write) (some preview)
+      change ScopedCoverage scope timestamps (if sent.response == Response.processLost then
+        (abandonOutstandingStep turn sent.state (sent.id, .ptyWrite write), [sent.effect])
+        else match writeResult sent.response with
+        | some result =>
+          let outcome := resolveNotificationWrite sent.state turn stamped sent.id write result
+          (outcome.1, sent.effect :: outcome.2)
+        | _ => (sent.state, [sent.effect])).1.queued
+      split
+      · exact previous.agree (abandonOutstandingStep_queued turn sent.state (sent.id, .ptyWrite write))
       split
       · exact resolveNotificationCovered _ _ _ _ _ _ previous
       · exact previous
@@ -441,6 +465,7 @@ private theorem lateCovered (state : State) (turn : Turn) (reply : Reply) (allow
     | exact resolveNotificationCovered _ _ _ _ _ _ previous
     | exact closingReplyCovered _ _ _ _ _ _ previous
     | exact enterReplyCovered _ _ _ _ _ previous
+    | exact previous.agree (abandonOutstandingStep_queued _ _ _)
     | split
   rename_i wrote
   rw [humanQueued wrote]
@@ -472,6 +497,9 @@ private theorem shutdownCovered (state : State) (turn : Turn)
   have abandoned : ScopedCoverage scope timestamps (abandonOutstanding state turn).queued :=
     previous.agree (abandonOutstanding_queued state turn)
   unfold shutdown
+  dsimp only
+  split
+  · exact abandoned.agree (abandonOutstanding_queued _ turn)
   exact journalCovered abandoned (by intro row same; cases same)
 
 private theorem insertedCovered (state : State) (turn : Turn) (row : MessageRow)
@@ -544,11 +572,15 @@ private theorem beforeRepliesScopedCovered (state : State) (turn : Turn)
     let output := (ingest housekeeping turn).1
     let observed := if observedLost output turn then { output with input := InputService.retire output.input }
       else output
-    RecipientCreationCovered recipient timestamps (turn.inserts.foldl (fun (previous : State × List Effect) row =>
+    RecipientCreationCovered recipient timestamps (if opening.processLost then opening else
+      (turn.inserts.foldl (fun (previous : State × List Effect) row =>
       let next := insertMessage previous.1 turn row
-      (next.1, previous.2 ++ next.2)) (observed, [])).1.queued :=
-  recipientCoverage_iff.mp (beforeRepliesScopedCovered state turn
-    (recipientCoverage_iff.mpr previous) (recipientCoverage_iff.mpr incoming))
+      (next.1, previous.2 ++ next.2)) (observed, [])).1).queued := by
+  dsimp only
+  split
+  · exact recipientCoverage_iff.mp (reopenedCovered state turn (recipientCoverage_iff.mpr previous))
+  · exact recipientCoverage_iff.mp (beforeRepliesScopedCovered state turn
+      (recipientCoverage_iff.mpr previous) (recipientCoverage_iff.mpr incoming))
 
 private theorem transportedCovered (state : State) (turn : Turn)
     (previous : ScopedCoverage scope timestamps state.queued)
@@ -564,8 +596,12 @@ private theorem transportedCovered (state : State) (turn : Turn)
     (next.1, previous.2 ++ next.2)) (observed, [])
   have insertedOk : ScopedCoverage scope timestamps inserted.1.queued :=
     beforeRepliesScopedCovered state turn previous stamps
-  exact foldCovered turn.replies (fun current reply => lateReply current turn reply state.pending.isNone)
-    (inserted.1, []) insertedOk (fun reply _ current known => lateCovered current turn reply _ known)
+  unfold prepareTransport
+  dsimp only
+  split
+  · exact reopenedCovered state turn previous
+  · exact foldCovered turn.replies (fun current reply => lateReply current turn reply state.pending.isNone)
+      (inserted.1, []) insertedOk (fun reply _ current known => lateCovered current turn reply _ known)
 
 @[spec_entry] theorem prepareTransport_creationCoveredRecipient (state : State) (turn : Turn)
     (previous : RecipientCreationCovered recipient timestamps state.queued)
@@ -588,7 +624,11 @@ private theorem closingCovered (state : State) (turn : Turn)
     ScopedCoverage scope timestamps (serviceClosing state turn).1.queued := by
   unfold serviceClosing
   dsimp only [Id.run, Pure.pure, Bind.bind]
-  repeat' first | exact previous | exact closingReplyCovered _ _ _ _ _ _ previous | split
+  repeat' first
+    | exact previous
+    | exact previous.agree (abandonOutstandingStep_queued _ _ _)
+    | exact closingReplyCovered _ _ _ _ _ _ previous
+    | split
 
 private theorem directorBeginQueued (state : State) (turn : Turn) :
     (beginDirectorStatus state turn).1.queued = state.queued := by
@@ -607,7 +647,7 @@ private theorem preparedCovered (state : State) (turn : Turn)
     ScopedCoverage scope timestamps (prepareInbox state turn).state.queued := by
   unfold prepareInbox
   let closed := (serviceClosing state turn).1
-  let forwarded := if closed.status == .running && !closed.transportStopped then
+  let forwarded := if closed.status == .running && !closed.transportStopped && !closed.processLost then
     forwardHuman closed turn else (closed, [])
   let human := forwarded.1
   have forward : human.queued = closed.queued := by
@@ -674,7 +714,11 @@ private theorem inboxCovered (prepared : PreparedInbox) (turn : Turn)
   split
   · exact ordinaryCovered _ _ _ _ (pendingCovered _ _ _ previous)
   split
-  · exact previous
+  · split
+    · exact ordinaryCovered _ _ _ _ previous
+    · exact previous
+  split
+  · exact ordinaryCovered _ _ _ _ previous
   let entered := (serviceEnter state turn due editor).1
   have enteredCovered := enterCovered state turn due editor previous
   split
@@ -682,15 +726,34 @@ private theorem inboxCovered (prepared : PreparedInbox) (turn : Turn)
   let owns := entered.notification.isSome || entered.occupied.isSome || entered.frozen.isSome
   have served := ordinaryCovered entered turn editor owns enteredCovered
   split
+  · exact served
+  split
   · exact advanceNotificationCovered _ _ _ _ served
   split
   · exact startNotificationCovered _ _ _ served
   · exact served
 
+theorem serviceInbox_covered (prepared : PreparedInbox) (turn : Turn)
+    (covered : RecipientCreationCovered recipient timestamps prepared.state.queued) :
+    RecipientCreationCovered recipient timestamps (serviceInbox prepared turn).1.queued :=
+  recipientCoverage_iff.mp (inboxCovered prepared turn (recipientCoverage_iff.mpr covered))
+
+theorem serviceMandatory_covered (prepared : PreparedInbox) (turn : Turn) (pending : Accounting)
+    (covered : RecipientCreationCovered recipient timestamps prepared.state.queued) :
+    RecipientCreationCovered recipient timestamps (serviceMandatory prepared turn pending).1.queued :=
+  recipientCoverage_iff.mp (mandatoryCovered prepared turn pending (recipientCoverage_iff.mpr covered))
+
+private theorem processLossCovered (state : State) (turn : Turn)
+    (previous : ScopedCoverage scope timestamps state.queued) :
+    ScopedCoverage scope timestamps (finishProcessLoss state turn).queued :=
+  previous.agree (abandonOutstanding_queued state turn)
+
 private theorem finishCovered (before state : State) (turn : Turn) (drainReady : Bool)
     (previous : ScopedCoverage scope timestamps state.queued) :
     ScopedCoverage scope timestamps (finishPrepared before state turn drainReady).1.queued := by
   unfold finishPrepared
+  split
+  · exact processLossCovered state turn previous
   split
   · exact previous.agree (directorBeginQueued state {turn with shutdown := true})
   · exact previous.agree (directorFinishQueued before state turn drainReady)
@@ -699,8 +762,11 @@ private theorem serviceScopedCovered (state : State) (turn : Turn)
     (previous : ScopedCoverage scope timestamps state.queued) (incoming : ScopedCoverage scope timestamps turn.inserts) :
     ScopedCoverage scope timestamps (service state turn).1.queued := by
   unfold service
+  dsimp only
   let transported := (prepareTransport state turn).1
   have brought := transportedCovered state turn previous incoming
+  split
+  · exact processLossCovered transported turn brought
   split
   · exact shutdownCovered _ _ (brought.agree (directorBeginQueued transported turn))
   let prepared := prepareInbox transported turn

@@ -40,7 +40,7 @@ theorem serviceOrdinary_messageLineage {state : State} (safe : MessageLineage st
     intro record member part target
     have kind := ordinary record member
     simp [Frame.isOrdinary, target] at kind
-  by_cases blocked : (state.scenario.role != .member || !turn.service || state.transportStopped) = true
+  by_cases blocked : (state.scenario.role != .member || !turn.service || state.transportStopped || state.processLost) = true
   · simpa [serviceOrdinary, blocked] using safe
   · cases observed : InputService.service state.input (ordinaryContext state turn editor notificationOwns)
         (ordinaryRequestTurn (ordinaryContext state turn editor notificationOwns) turn) with

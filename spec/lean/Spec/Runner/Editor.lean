@@ -1,4 +1,4 @@
-import Spec.Detector.Text
+import Spec.Detector
 import Spec.Runner.Timing
 
 namespace Runner.Editor
@@ -225,6 +225,12 @@ inductive HeaderEvidence where
 def Inspection.header (inspection : Inspection) (messageId senderId : Int) : HeaderEvidence := Id.run do
   if !inspection.verifiedChat || inspection.cleared then return .indeterminate
   let some editor := inspection.editor | return .indeterminate
+  let some rows := lines inspection editor | return .indeterminate
+  let some draft := joined inspection rows false | return .indeterminate
+  let leading := (draft.text.splitOn "[Pasted Content ").head!
+  let first := leading.toList.find? (!Detector.whitespace ·)
+  if first == some '/' || first == some '!' ||
+      (first.isNone && (leading.isEmpty || leading != draft.text)) then return .indeterminate
   let target := s!"[cafleet #{messageId} from #{senderId}]"
   let mut observed := ""
   for row in [editor.top:editor.bottom] do
@@ -300,6 +306,21 @@ def Inspection.compareWithVisibility (inspection : Inspection) (kind : Input.Kin
 def Inspection.compare (inspection : Inspection) (kind : Input.Kind) (literal : String) :
     ComposerComparison :=
   inspection.compareWithVisibility kind literal false
+
+@[spec_entry] def Inspection.measuredReplacement (inspection : Inspection) (ruleId literal : String) : Bool :=
+  let candidates := Detector.interactionMatches inspection.backend inspection.screen
+  let selected := Detector.selectRaw inspection.screen candidates
+  let regions := candidates.filter (·.rule.id == ruleId)
+  inspection.blocked && selected.ruleId == ruleId && selected.evidence == "complete" &&
+    [Detector.Kind.permission, .question, .unknownInteraction, .continuation].contains selected.kind &&
+    !regions.isEmpty && inspection.editor.any fun editor =>
+      complete editor && editor.modePrefix.isNone && !inspection.queued &&
+      regions.all (fun region => region.bottom ≤ editor.top || editor.bottom ≤ region.top) &&
+      !Detector.distinctTrailingSpaces inspection.backend inspection.screen editor &&
+      (Detector.bareEditor inspection.backend inspection.screen editor ||
+        (Detector.editorSuggestion inspection.backend inspection.screen editor &&
+          (Detector.extract inspection.backend inspection.screen editor).any fun text =>
+            Detector.compareLiteral text [literal] true == .contradicting))
 
 attribute [spec_entry] renderLiteral inspect Inspection.verifiedChat Inspection.cleared
   Inspection.ordinaryEligible Inspection.fitsOrdinary Inspection.notificationInsertion

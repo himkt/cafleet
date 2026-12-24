@@ -86,7 +86,7 @@ private theorem ReservationCoherent.pendingOfActive {state : State} (consistent 
     (present : state.pending = some pending) (frozen : state.frozen = some prior)
     (consistent : ReservationCoherent state)
     (committed : Queue.complete state.queued pending.reservation pending.completedAt = .ok rows) :
-    let next := (applyAccounting state pending (.storage .committed)).1
+    let next := (applyAccounting state pending (.accounting (.committed true))).1
     next.pending = none ∧ next.notification = none ∧
       next.frozen = (if pending.reservation.written + 1 < pending.reservation.total then
         some { prior with reservation := { pending.reservation with written := pending.reservation.written + 1 } }
@@ -94,7 +94,7 @@ private theorem ReservationCoherent.pendingOfActive {state : State} (consistent 
   obtain ⟨actual, backing, agreement⟩ := consistent.pendingFrozen pending present
   have equal : actual = prior := Option.some.inj (backing.symm.trans frozen)
   subst actual
-  simp only [applyAccounting]
+  simp only [applyAccounting, Response.accountingDecision, AccountingObservation.classify]
   split
   · rename_i cause rejected
     rw [committed] at rejected
@@ -127,6 +127,48 @@ private theorem ReservationCoherent.pendingOfActive {state : State} (consistent 
     exact ⟨next.pendingFrozen, next.activeFrozen, next.exclusive⟩
   · exact installedPending rfl rfl backing same
 
+private theorem mapActive_coherent (state : State) (consistent : ReservationCoherent state)
+    (transform : Notification → Notification) (keeps : ∀ active, (transform active).reservation = active.reservation) :
+    ReservationCoherent {state with notification := state.notification.map transform} := by
+  refine ⟨consistent.pendingFrozen, ?_, ?_⟩
+  · intro active candidate
+    change state.notification.map transform = some active at candidate
+    cases present : state.notification with
+    | none => simp [present] at candidate
+    | some original =>
+      simp only [present, Option.map_some, Option.some.injEq] at candidate
+      subst active
+      obtain ⟨frozen, backed, same⟩ := consistent.activeFrozen original present
+      exact ⟨frozen, backed, same.trans (keeps original).symm⟩
+  · intro pending present
+    change state.notification.map transform = none
+    rw [consistent.exclusive pending present]
+    rfl
+
+private theorem abandoned_step (state : State) (turn : Turn) (entry : RequestId × Request)
+    (consistent : ReservationCoherent state) :
+    ReservationCoherent (abandonOutstandingStep turn state entry) ∧
+      (state.notification = none → (abandonOutstandingStep turn state entry).notification = none) := by
+  obtain ⟨id, request⟩ := entry
+  unfold abandonOutstandingStep
+  split
+  · rename_i write
+    dsimp only
+    split
+    · let transform := fun (active : Notification) =>
+        if write.stage == .literal && active.write.target == write.target then
+          { active with effective := true } else active
+      have keeps (active : Notification) : (transform active).reservation = active.reservation := by
+        unfold transform
+        split <;> rfl
+      have coherent := mapActive_coherent state consistent transform keeps
+      refine ⟨⟨coherent.pendingFrozen, coherent.activeFrozen, coherent.exclusive⟩, ?_⟩
+      intro inactive
+      change state.notification.map transform = none
+      simp [inactive]
+    · exact ⟨⟨consistent.pendingFrozen, consistent.activeFrozen, consistent.exclusive⟩, fun inactive => inactive⟩
+  · exact ⟨consistent, fun inactive => inactive⟩
+
 set_option maxRecDepth 4096 in
 set_option maxHeartbeats 2000000 in
 @[spec_entry] theorem stop_coherent (state : State) (turn : Turn) (active : Notification)
@@ -148,6 +190,14 @@ set_option maxHeartbeats 2000000 in
   · rw [ite_eq_left missing]
     exact noOperations rfl rfl
   rw [ite_eq_right missing]
+  let planned := match attempt with
+    | some stamp => (Request.uncertain state.scenario.owner active.reservation stamp,
+      Queue.uncertain state.queued active.reservation stamp)
+    | none => (.release state.scenario.owner active.reservation, Queue.release state.queued active.reservation)
+  let crashed := (request state turn planned.1).response == Response.processLost
+  change ReservationCoherent (if crashed then (_ : State × List Effect) else _).1
+  split
+  · exact noOperations rfl rfl
   have finish (next : State) (success : List Effect) (failure : String → List Effect) (pending : next.pending = none)
       (notification : next.notification = none) :
       ReservationCoherent (match closeInterrupted active.write turn.now unknown with
@@ -193,7 +243,9 @@ set_option maxHeartbeats 2000000 in
             (⟨stamped.reservation, attemptedAt⟩ : Queue.Attempt)
           let sent := request { state with notification := some stamped, attemptEvidence := evidence }
             turn (.ptyWrite write) (some preview)
-          match writeResult sent.response with
+          if sent.response == Response.processLost then
+            (abandonOutstandingStep turn sent.state (sent.id, .ptyWrite write), [sent.effect])
+          else match writeResult sent.response with
           | some result =>
             let outcome := resolveNotificationWrite sent.state turn stamped sent.id write result
             (outcome.1, sent.effect :: outcome.2)
@@ -211,11 +263,15 @@ set_option maxHeartbeats 2000000 in
       let sent := request { state with notification := some stamped, attemptEvidence := evidence }
         turn (.ptyWrite write) (some preview)
       have next : ReservationCoherent sent.state := installedActive rfl idle backing sameStamp
-      change ReservationCoherent (match writeResult sent.response with
+      change ReservationCoherent (if sent.response == Response.processLost then
+        (abandonOutstandingStep turn sent.state (sent.id, .ptyWrite write), [sent.effect])
+        else match writeResult sent.response with
         | some result =>
           let outcome := resolveNotificationWrite sent.state turn stamped sent.id write result
           (outcome.1, sent.effect :: outcome.2)
         | _ => (sent.state, [sent.effect])).1
+      split
+      · exact (abandoned_step sent.state turn (sent.id, .ptyWrite write) next).1
       split
       · exact resolve_literal_coherent _ _ _ _ _ _ next idle ⟨frozen, backing, sameStamp⟩
       · exact next
@@ -315,8 +371,12 @@ theorem late_reply_coherent (state : State) (turn : Turn) (reply : Reply)
   let filtered := {state with awaiting := state.awaiting.filter (· != (reply.id, reply.request))}
   have coherent : ReservationCoherent filtered :=
     ⟨consistent.pendingFrozen, consistent.activeFrozen, consistent.exclusive⟩
+  let stopped := { filtered with processLost := true }
+  have stoppedCoherent : ReservationCoherent stopped :=
+    ⟨consistent.pendingFrozen, consistent.activeFrozen, consistent.exclusive⟩
   repeat' first
     | exact coherent
+    | exact (abandoned_step stopped turn (reply.id, reply.request) stoppedCoherent).1
     | exact resolvedEnter_coherent coherent
     | apply resolve_literal_coherent
       · exact coherent
@@ -378,6 +438,28 @@ private theorem closingReply_fields (state : State) (turn : Turn) (closing : Clo
   dsimp only [Id.run, Pure.pure, Bind.bind]
   repeat' first | exact ⟨rfl, rfl, rfl⟩ | (dsimp only) | split
 
+private theorem abandoningNonliteral_fields (state : State) (turn : Turn) (id : RequestId)
+    (write : WriteRequest) (stage : write.stage ≠ .literal) :
+    SameReservationFields state (abandonOutstandingStep turn state (id, .ptyWrite write)) := by
+  unfold abandonOutstandingStep
+  dsimp only
+  split
+  · refine ⟨rfl, ?_, rfl⟩
+    change (state.notification.map fun active =>
+      if write.stage == .literal && active.write.target == write.target then
+        { active with effective := true } else active) = state.notification
+    simp [stage]
+  · exact ⟨rfl, rfl, rfl⟩
+
+private theorem closing_request_nonliteral {closing : Closing} {now : Nat} {write : WriteRequest}
+    (issued : closing.request now = some write) : write.stage ≠ .literal := by
+  unfold Closing.request at issued
+  split at issued
+  · cases issued
+    intro same
+    cases same
+  · cases issued
+
 private theorem closing_fields (state : State) (turn : Turn) :
     SameReservationFields state (serviceClosing state turn).1 := by
   unfold serviceClosing
@@ -388,6 +470,10 @@ private theorem closing_fields (state : State) (turn : Turn) :
         (closingReply_fields _ _ _ _ _ _).frozen⟩
     | (dsimp only)
     | split
+  rename_i write issued crashed
+  let sent := request state turn (.ptyWrite write)
+  have frame := abandoningNonliteral_fields sent.state turn sent.id write (closing_request_nonliteral issued)
+  exact ⟨frame.pending, frame.active, frame.frozen⟩
 
 private theorem forwarding_fields (state : State) (turn : Turn) :
     SameReservationFields state (forwardHuman state turn).1 := by
@@ -409,6 +495,7 @@ private theorem draining_fields (state : State) (turn : Turn) :
   unfold drainTransport
   simp only [Id.run]
   repeat' first | exact ⟨rfl, rfl, rfl⟩ | split
+
 
 private theorem director_begin_fields (state : State) (turn : Turn) :
     SameReservationFields state (beginDirectorStatus state turn).1 := by
@@ -446,7 +533,7 @@ theorem ordinary_fields (state : State) (turn : Turn) (editor : Editor.Inspectio
     SameReservationFields state (prepareInbox state turn).state := by
   unfold prepareInbox
   let closed := (serviceClosing state turn).1
-  let forwarded := if closed.status == .running && !closed.transportStopped then
+  let forwarded := if closed.status == .running && !closed.transportStopped && !closed.processLost then
     forwardHuman closed turn else (closed, [])
   let human := forwarded.1
   have forward : SameReservationFields closed human := by
@@ -480,9 +567,13 @@ theorem ordinary_fields (state : State) (turn : Turn) (editor : Editor.Inspectio
   split <;> exact ⟨settled.pending, settled.active, settled.frozen⟩
 
 private theorem noNewLateActive (state : State) (turn : Turn) (reply : Reply) (allowCompletion : Bool)
+    (consistent : ReservationCoherent state)
     (inactive : state.notification = none) : (lateReply state turn reply allowCompletion).1.notification = none := by
   unfold lateReply
   dsimp only [Id.run, Pure.pure, Bind.bind]
+  let stopped := { state with processLost := true, awaiting := state.awaiting.filter (· != (reply.id, reply.request)) }
+  have stoppedCoherent : ReservationCoherent stopped :=
+    ⟨consistent.pendingFrozen, consistent.activeFrozen, consistent.exclusive⟩
   have enter (current : State) (nothing : current.notification = none) (id : RequestId)
       (write : WriteRequest) (result : WriteResult) :
       (resolveEnter current turn id write result).notification = none := by
@@ -494,6 +585,7 @@ private theorem noNewLateActive (state : State) (turn : Turn) (reply : Reply) (a
     (humanWrite_fields changed).active.trans nothing
   repeat' first
     | exact inactive
+    | exact (abandoned_step stopped turn (reply.id, reply.request) stoppedCoherent).2 inactive
     | exact (closingReply_fields _ _ _ _ _ _).active.trans inactive
     | (apply enter; exact inactive)
     | (apply human <;> first | assumption | exact inactive)
@@ -501,47 +593,6 @@ private theorem noNewLateActive (state : State) (turn : Turn) (reply : Reply) (a
     | (dsimp only)
     | split
 
-private theorem mapActive_coherent (state : State) (consistent : ReservationCoherent state)
-    (transform : Notification → Notification) (keeps : ∀ active, (transform active).reservation = active.reservation) :
-    ReservationCoherent {state with notification := state.notification.map transform} := by
-  refine ⟨consistent.pendingFrozen, ?_, ?_⟩
-  · intro active candidate
-    change state.notification.map transform = some active at candidate
-    cases present : state.notification with
-    | none => simp [present] at candidate
-    | some original =>
-      simp only [present, Option.map_some, Option.some.injEq] at candidate
-      subst active
-      obtain ⟨frozen, backed, same⟩ := consistent.activeFrozen original present
-      exact ⟨frozen, backed, same.trans (keeps original).symm⟩
-  · intro pending present
-    change state.notification.map transform = none
-    rw [consistent.exclusive pending present]
-    rfl
-
-private theorem abandoned_step (state : State) (turn : Turn) (entry : RequestId × Request)
-    (consistent : ReservationCoherent state) :
-    ReservationCoherent (abandonOutstandingStep turn state entry) ∧
-      (state.notification = none → (abandonOutstandingStep turn state entry).notification = none) := by
-  obtain ⟨id, request⟩ := entry
-  unfold abandonOutstandingStep
-  split
-  · rename_i write
-    dsimp only
-    split
-    · let transform := fun (active : Notification) =>
-        if write.stage == .literal && active.write.target == write.target then
-          { active with effective := true } else active
-      have keeps (active : Notification) : (transform active).reservation = active.reservation := by
-        unfold transform
-        split <;> rfl
-      have coherent := mapActive_coherent state consistent transform keeps
-      refine ⟨⟨coherent.pendingFrozen, coherent.activeFrozen, coherent.exclusive⟩, ?_⟩
-      intro inactive
-      change state.notification.map transform = none
-      simp [inactive]
-    · exact ⟨⟨consistent.pendingFrozen, consistent.activeFrozen, consistent.exclusive⟩, fun inactive => inactive⟩
-  · exact ⟨consistent, fun inactive => inactive⟩
 
 private theorem abandoned_fields (state : State) (turn : Turn) (consistent : ReservationCoherent state) :
     ReservationCoherent (abandonOutstanding state turn) ∧
@@ -604,7 +655,7 @@ private theorem replyAll_coherent (replies : List Reply) (turn : Turn) (allowCom
     let next := lateReply previous.1 turn item allowCompletion
     have onwards := ih (next.1, previous.2 ++ next.2)
       (late_reply_coherent previous.1 turn item allowCompletion consistent)
-    exact ⟨onwards.1, fun inactive => onwards.2 (noNewLateActive previous.1 turn item allowCompletion inactive)⟩
+    exact ⟨onwards.1, fun inactive => onwards.2 (noNewLateActive previous.1 turn item allowCompletion consistent inactive)⟩
 
 @[spec_entry] theorem transport_coherent (state : State) (turn : Turn) (consistent : ReservationCoherent state) :
     ReservationCoherent (prepareTransport state turn).1 ∧
@@ -628,14 +679,18 @@ private theorem replyAll_coherent (replies : List Reply) (turn : Turn) (allowCom
   have final := replyAll_coherent turn.replies turn state.pending.isNone (inserted.1, [])
     (ingested.coherent first.1)
   unfold prepareTransport
-  exact ⟨final.1, fun inactive => final.2 (ingested.active.trans (first.2 inactive))⟩
+  dsimp only
+  split
+  · exact first
+  · exact ⟨final.1, fun inactive => final.2 (ingested.active.trans (first.2 inactive))⟩
 
 private theorem shutdown_coherent (state : State) (turn : Turn) :
     ReservationCoherent (shutdown state turn).1 := by
   unfold shutdown
+  dsimp only
   repeat' first | exact noOperations rfl rfl | split
 
-private theorem mandatory_coherent (prepared : PreparedInbox) (turn : Turn) (pending : Accounting)
+@[spec_entry] theorem mandatory_coherent (prepared : PreparedInbox) (turn : Turn) (pending : Accounting)
     (consistent : ReservationCoherent prepared.state) (inactive : prepared.state.notification = none) :
     ReservationCoherent (serviceMandatory prepared turn pending).1 := by
   unfold serviceMandatory
@@ -645,7 +700,12 @@ private theorem mandatory_coherent (prepared : PreparedInbox) (turn : Turn) (pen
   have next := accounting_coherent sent.state pending sent.response sentCoherent inactive
   exact service_ordinary_coherent _ _ _ _ ⟨next.pendingFrozen, next.activeFrozen, next.exclusive⟩
 
-private theorem inbox_coherent (prepared : PreparedInbox) (turn : Turn)
+theorem mandatory_coherent_of_pending (prepared : PreparedInbox) (turn : Turn) (pending : Accounting)
+    (consistent : ReservationCoherent prepared.state) (present : prepared.state.pending = some pending) :
+    ReservationCoherent (serviceMandatory prepared turn pending).1 :=
+  mandatory_coherent prepared turn pending consistent (consistent.exclusive pending present)
+
+@[spec_entry] theorem inbox_coherent (prepared : PreparedInbox) (turn : Turn)
     (consistent : ReservationCoherent prepared.state) : ReservationCoherent (serviceInbox prepared turn).1 := by
   unfold serviceInbox
   rcases prepared with ⟨state, effects, due, editor, released, drainReady⟩
@@ -657,7 +717,11 @@ private theorem inbox_coherent (prepared : PreparedInbox) (turn : Turn)
   · rename_i waiting
     have idle : state.pending = none := by simpa using waiting
     split
-    · exact consistent
+    · split
+      · exact service_ordinary_coherent _ _ _ _ consistent
+      · exact consistent
+    split
+    · exact service_ordinary_coherent _ _ _ _ consistent
     let entered := (serviceEnter state turn due editor).1
     have entering := enter_fields state turn due editor
     have enteredCoherent : ReservationCoherent entered := entering.coherent consistent
@@ -669,6 +733,8 @@ private theorem inbox_coherent (prepared : PreparedInbox) (turn : Turn)
     have servedCoherent : ReservationCoherent served := fields.coherent consistent
     have stillIdle := fields.pending.trans idle
     split
+    · exact servedCoherent
+    split
     · rename_i active present
       exact advance_literal_coherent served turn active false servedCoherent stillIdle
         (servedCoherent.activeFrozen active present)
@@ -676,25 +742,31 @@ private theorem inbox_coherent (prepared : PreparedInbox) (turn : Turn)
     · exact start_notification_coherent served turn editor servedCoherent stillIdle
     · exact servedCoherent
 
-private theorem finish_prepared_fields (before state : State) (turn : Turn) (drainReady : Bool) :
-    SameReservationFields state (finishPrepared before state turn drainReady).1 := by
+private theorem finish_prepared_coherent (before state : State) (turn : Turn) (drainReady : Bool)
+    (consistent : ReservationCoherent state) :
+    ReservationCoherent (finishPrepared before state turn drainReady).1 := by
   unfold finishPrepared
   split
-  · have fields := director_begin_fields state { turn with shutdown := true }
-    exact ⟨fields.pending, fields.active, fields.frozen⟩
-  · exact director_finish_fields before state turn drainReady
+  · exact noOperations rfl rfl
+  split
+  · have next := (director_begin_fields state { turn with shutdown := true }).coherent consistent
+    exact ⟨next.pendingFrozen, next.activeFrozen, next.exclusive⟩
+  · exact (director_finish_fields before state turn drainReady).coherent consistent
 
 @[spec_entry] theorem service_reservation_coherent (state : State) (turn : Turn)
     (consistent : ReservationCoherent state) : ReservationCoherent (service state turn).1 := by
   unfold service
+  dsimp only
   let transported := (prepareTransport state turn).1
   have prior := transport_coherent state turn consistent
+  split
+  · exact noOperations rfl rfl
   split
   · exact shutdown_coherent _ _
   let prepared := prepareInbox transported turn
   have fields := prepared_fields transported turn
   have ready : ReservationCoherent prepared.state := fields.coherent prior.1
-  apply (finish_prepared_fields _ _ _ _).coherent
+  apply finish_prepared_coherent
   split
   · rename_i pending budget selected
     have inactive : state.notification = none := by

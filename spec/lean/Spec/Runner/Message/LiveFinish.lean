@@ -20,6 +20,9 @@ theorem finishPrepared_notificationLive (before state : State) (turn : Turn)
     NotificationLive (finishPrepared before state turn drainedAtDecision).1 := by
   unfold finishPrepared
   split
+  · intro active installed
+    cases installed
+  split
   · rename_i stopped
     intro active installed
     change (beginDirectorStatus state { turn with shutdown := true }).1.notification = some active at installed
@@ -31,6 +34,8 @@ theorem finishPrepared_notificationIsolated (before state : State) (turn : Turn)
     (drainedAtDecision : Bool) (isolated : NotificationIsolated state) :
     NotificationIsolated (finishPrepared before state turn drainedAtDecision).1 := by
   unfold finishPrepared
+  split
+  · exact NotificationIsolated.empty rfl
   split
   · rename_i stopped
     apply NotificationIsolated.empty

@@ -3,20 +3,6 @@ import Spec.Runner.Message.LineageStop
 
 namespace Runner
 
-private theorem abandon_awaiting_empty (state : State) (turn : Turn) :
-    (abandonOutstanding state turn).awaiting = [] := by
-  have fold (entries : List (RequestId × Request)) (before : State) :
-      (entries.foldl (abandonOutstandingStep turn) before).awaiting = before.awaiting := by
-    induction entries generalizing before with
-    | nil => rfl
-    | cons entry rest ih =>
-      rw [List.foldl_cons, ih]
-      obtain ⟨id, operation⟩ := entry
-      cases operation <;> try rfl
-      case ptyWrite write =>
-        cases target : write.target <;> simp [abandonOutstandingStep, target, recordWrite, journal]
-  exact fold state.awaiting { state with awaiting := [] }
-
 private theorem cleared_lineage {before after : State}
     (lineage : MessageLineage before)
     (awaiting : after.awaiting = [])
@@ -29,13 +15,29 @@ private theorem cleared_lineage {before after : State}
     | exact lineage.writeOrder.transport writes progress
     | simp [awaiting, frozen, pending, notification, closing, enter]
 
+@[spec_entry] theorem finishProcessLoss_lineage (state : State) (turn : Turn)
+    (lineage : MessageLineage state) : MessageLineage (finishProcessLoss state turn) := by
+  unfold finishProcessLoss
+  exact cleared_lineage (abandonOutstanding_lineage state turn lineage) (abandonOutstanding_awaiting state turn)
+    rfl rfl rfl rfl rfl rfl (.inl rfl)
+
 @[spec_entry] theorem shutdown_lineage (state : State) (turn : Turn)
     (lineage : MessageLineage state) : MessageLineage (shutdown state turn).1 := by
+  let base := abandonOutstanding state turn
+  let stopped := shutdownOrdinary base turn
+  let adjusted := { base with input := stopped.input, occurrence := stopped.occurrence }
   have prior := abandonOutstanding_lineage state turn lineage
-  have awaiting := abandon_awaiting_empty state turn
+  have existingWrites : adjusted.writes = base.writes ++ [] := by
+    change base.writes = base.writes ++ []
+    simp
+  have advanced : MessageLineage adjusted := prior.reframe
+    ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ installed => installed, fun _ member => member,
+      rfl, rfl, shutdownOrdinary_occurrence base turn, ⟨[], existingWrites, by simp⟩⟩
+  have awaiting : adjusted.awaiting = [] := abandonOutstanding_awaiting state turn
   unfold shutdown
   repeat' first
-    | exact cleared_lineage prior awaiting rfl rfl rfl rfl rfl rfl (.inl rfl)
+    | exact finishProcessLoss_lineage adjusted turn advanced
+    | exact cleared_lineage advanced awaiting rfl rfl rfl rfl rfl rfl (.inl rfl)
     | dsimp only
     | split
 
@@ -46,13 +48,15 @@ private theorem cleared_lineage {before after : State}
   | none => simpa only [reopen, opened, Id.run, Pure.pure] using lineage
   | some scenario =>
     have eligible : canReopen state scenario turn = true := by
-      simp only [entryAdmissible, opened, Bool.and_eq_true] at admitted
+      delta entryAdmissible at admitted
+      simp only [opened, Bool.and_eq_true] at admitted
       exact admitted.1.1.1.1.1.1.1
+    delta canReopen at eligible
     have sameRecipient : state.scenario.recipient = scenario.recipient := by
-      simp only [canReopen, Bool.and_eq_true, beq_iff_eq] at eligible
+      simp only [Bool.and_eq_true, beq_iff_eq] at eligible
       exact eligible.1.1.2
     have later : state.scenario.invocation < scenario.invocation := by
-      simp only [canReopen, Bool.and_eq_true, decide_eq_true_eq] at eligible
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at eligible
       exact eligible.1.2
     have advances : (abandonOutstanding state turn).nextId.precedes ⟨scenario.invocation, 0⟩ := by
       rw [(fresh.abandon (turn := turn)).2]

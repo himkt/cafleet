@@ -155,6 +155,11 @@ private def TransactionResult.messageAck : TransactionResult → Option Messagin
   | .lostReply true => some .lost
   | _ => none
 
+def AccountingFailure.messageFailure : AccountingFailure → Messaging.Failure
+  | .permanent => .permanent
+  | .ambiguousCommit => .ambiguousCommit
+  | .rollbackFailure => .rollbackFailure
+
 def MessageProjection.eventsAt (projection : MessageProjection)
     (move : MessageMicrostep) : Option Messaging.Event := do
   guard (move.owner.database == projection.key.database)
@@ -178,14 +183,15 @@ def MessageProjection.eventsAt (projection : MessageProjection)
     let p := plan accounting.reservation
     return .complete p.id p.part
   | .account accounting response =>
-    match response with
-    | .storage .contention | .storage .rolledBack => some .contention
-    | .storage result =>
-      if let some acknowledgment := result.messageAck then
-        if move.beforeRows != move.afterRows then return .account (plan accounting.reservation) acknowledgment
+    match response.accountingDecision with
+    | .retry => some .contention
+    | .committed | .committedWithoutReply =>
+      if move.beforeRows != move.afterRows then
+        return .account (plan accounting.reservation)
+          (if response.accountingDecision == .committed then .confirmed else .lost)
       if move.afterPhase == .fenced then some (.fence .ambiguousCommit) else none
-    | .noResponse => none
-    | _ => if move.afterPhase == .fenced then some (.fence .permanent) else none
+    | .fenced _ why =>
+      if move.afterPhase == .fenced then some (.fence why.messageFailure) else none
   | .release _ result =>
     if move.beforeRows != move.afterRows then return .release (← result.messageAck)
     if move.afterPhase == .fenced then some (.fence .failedRelease) else none
@@ -575,9 +581,10 @@ theorem MessageMove.contention (key : RecipientKey) (rows : Messaging.Rows) (pla
   exact .quiet (.contention rolledBack) (by intro id part impossible; nomatch impossible)
 
 theorem MessageProjection.account_move (projection : MessageProjection) (move : MessageMicrostep)
-    (writes : List WriteRecord) (pending : Accounting) (ack : Messaging.Ack)
-    (action : move.action = .account pending (.storage (match ack with
-      | .confirmed => .committed | .lost => .lostReply true)))
+    (writes : List WriteRecord) (pending : Accounting) (ack : Messaging.Ack) (reply : Response)
+    (action : move.action = .account pending reply)
+    (decision : reply.accountingDecision = match ack with
+      | .confirmed => .committed | .lost => .committedWithoutReply)
     (database : move.owner.database = projection.key.database)
     (localRecipient : move.recipient = projection.key.recipient)
     (recipient : pending.reservation.recipient = projection.key.recipient)
@@ -608,14 +615,14 @@ theorem MessageProjection.account_move (projection : MessageProjection) (move : 
   | lost =>
     simpa [MessageProjection.microstepView, MessageProjection.phase, MessageProjection.eventsAt,
       guard, action, database, localRecipient, owner, sameOwner, beforePhase,
-      afterPhase, updated, TransactionResult.messageAck, Messaging.Ack.resume, projectedOwner] using accounted
+      afterPhase, updated, decision, Messaging.Ack.resume, projectedOwner] using accounted
   | confirmed =>
     obtain ⟨_, _, _, progress, _⟩ := Queue.validated_reservation validated
     have nextPart : (pending.reservation.written + 1).toNat = pending.reservation.written.toNat + 1 := by omega
     by_cases final : pending.reservation.written.toNat + 1 = pending.reservation.total.toNat <;>
     simpa [MessageProjection.microstepView, MessageProjection.phase, MessageProjection.eventsAt,
       guard, action, database, localRecipient, owner, sameOwner, beforePhase,
-      afterPhase, updated, TransactionResult.messageAck, Messaging.Ack.resume, projectedOwner, Queue.Reservation.plan,
+      afterPhase, updated, decision, Messaging.Ack.resume, projectedOwner, Queue.Reservation.plan,
       Messaging.Plan.part, Messaging.Plan.next, nextPart, final] using accounted
 
 theorem messaging_projection {key : RecipientKey} {history : List Messaging.Event}

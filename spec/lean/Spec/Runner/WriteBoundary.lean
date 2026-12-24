@@ -64,13 +64,31 @@ inductive Failure where
   | changedReservation | outerNotReady | childNotReady | expired
   deriving DecidableEq, Repr
 
+structure Issue where
+  state : State
+  due : Due
+  id : RequestId
+  write : WriteRequest
+
+def Issue.effect (issue : Issue) : Effect := .request issue.id (.ptyWrite issue.write)
+
+def notificationEffect : Effect → Bool
+  | .request _ (.ptyWrite write) => match write.target, write.stage with
+    | .message _, .literal | .message _, .submit => true
+    | _, _ => false
+  | _ => false
+
+structure Receipt where
+  id : RequestId
+  write : WriteRequest
+  anchor : Anchor
+  evidence : Evidence
+  deriving DecidableEq, Repr
+
 private def Binding.matches (binding : Binding) (state : State) : Bool :=
   match binding, state.scenario.role with
   | .member placement, .member => placement.member == state.scenario.recipient && placement.pane.isSome
-  | .director identity, .director =>
-    identity.database == state.scenario.owner.database && identity.runner == state.scenario.owner.process &&
-      identity.director == state.scenario.recipient && state.directorRelay.all (fun relay =>
-        relay.status.verified && relay.status.binding == some identity)
+  | .director identity, .director => state.verifiedDirectorBinding == some identity
   | _, _ => false
 
 def validateLiteral (state : State) (write : WriteRequest) (anchor : Anchor) (transaction : Transaction)
@@ -103,9 +121,11 @@ def validate (state : State) (turn : Turn) (due : Due) (id : RequestId) (write :
   let some transport := state.drainState | throw .staleDrain
   let some input := turn.drain | throw .staleDrain
   let readiness := evidence.readiness
-  if evidence.halted || turn.shutdown || state.transportStopped || state.status != .running then throw .stopping
+  if evidence.halted || turn.shutdown || state.transportStopped || state.processLost || state.status != .running then
+    throw .stopping
   if !state.owns turn || !state.directorBound then throw .ownerMismatch
-  if !turn.paneLocked || turn.paneBusy || state.pending.isSome || state.closing.isSome then throw .writeBlocked
+  if !turn.paneLocked || turn.paneBusy || turn.receiptControl.isSome || state.pending.isSome || state.closing.isSome then
+    throw .writeBlocked
   if id ≠ state.nextId || write.bytes.isEmpty then throw .requestMismatch
   if readiness.syscallAt ≥ anchor.deadline || readiness.syscallAt ≥ input.request.deadline then throw .expired
   let some transaction := evidence.transaction | throw .transactionUnavailable
@@ -123,6 +143,7 @@ def validate (state : State) (turn : Turn) (due : Due) (id : RequestId) (write :
   | .error _ => throw .staleDrain
   | .ok () => pure ()
   if evidence.activity ≠ anchor.activity || evidence.observationGaps ≠ anchor.observationGaps ||
+      evidence.activity.editor ≠ state.outer.editorGeneration || evidence.activity.submit ≠ state.outer.submitGeneration ||
       evidence.activity.keyboard ≠ proof.humanGeneration || evidence.activity.pointer ≠ proof.pointerGeneration ||
       evidence.activity.resize ≠ proof.resizeSeq then throw .changedActivity
   if OuterInput.manualPending state.outer proof.childOutputSeq then throw .writeBlocked
@@ -160,6 +181,6 @@ theorem consume_once {state next : State} {turn : Turn} {due : Due} {id : Reques
   rfl
 
 attribute [spec_entry] Binding Activity Anchor TransactionMode Transaction Readiness Evidence Failure
-  validateLiteral validate consume consume_clears_drain consume_once
+  Issue Issue.effect notificationEffect Receipt validateLiteral validate consume consume_clears_drain consume_once
 
 end Runner.WriteBoundary

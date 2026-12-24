@@ -73,18 +73,25 @@ private def observe (state : Terminal.State) (now : Nat) (reads : List (List UIn
     drainAcquiredAt := some now
     drain := some (DrainInput.quiescent now) })
 
-private def record (kind : Input.Kind) (status : Input.Row) (atOccurrence : Nat) : Reply :=
-  reply atOccurrence (.receipt (.record (identity kind) status)) (.storage .committed)
+private def profileMetadata (cause : Option Events.StopCause := none) : ReceiptMetadata :=
+  { method := some .profile, stopCause := cause }
 
-private def settle (kind : Input.Kind) (status : Input.Row) (reason : Option String)
+private def record (kind : Input.Kind) (status : Input.Row) (atOccurrence : Nat)
+    (cause : Option Events.StopCause := none) : Reply :=
+  reply atOccurrence (.receipt (.record (identity kind) status (profileMetadata cause))) (.storage .committed)
+
+private def settle (kind : Input.Kind) (status : Input.Row) (cause : Option Events.StopCause)
     (atOccurrence : Nat) : List Effect :=
-  [.request ⟨1, atOccurrence⟩ (.receipt (.record (identity kind) status)), .inputResult key status reason]
+  let metadata := profileMetadata cause
+  [.request ⟨1, atOccurrence⟩ (.receipt (.record (identity kind) status metadata)),
+    .inputResult key status (cause.map Events.StopCause.text) metadata]
 
 private structure Suffix where
   turns : List Turn
   effects : List Effect
   row : Input.Row
   entered : Bool
+  stopCause : Option Events.StopCause
 
 private def unsubmitted (kind : Input.Kind) (terminal : Terminal.State) (atMargin : Nat)
     (unlocked : Bool) : Suffix :=
@@ -92,10 +99,10 @@ private def unsubmitted (kind : Input.Kind) (terminal : Terminal.State) (atMargi
   let (terminal, compared) := observe terminal (if unlocked then atMargin else atMargin + 1) [shown]
   let first := if unlocked then { compared with paneLocked := false } else compared
   let late := if unlocked then [(observe terminal (atMargin + 1) []).2] else []
-  let recorded := { hostTurn (atMargin + 2) with replies := [record kind .uncertain 2] }
+  let recorded := { hostTurn (atMargin + 2) with replies := [record kind .uncertain 2 (some .deadlineExpired)] }
   ⟨[first] ++ late ++ [recorded],
-    [.forwardedOutput shown] ++ settle kind .uncertain (some "deadline_expired") 2,
-    .uncertain, false⟩
+    [.forwardedOutput shown] ++ settle kind .uncertain (some .deadlineExpired) 2,
+    .uncertain, false, some .deadlineExpired⟩
 
 private def confirmed (kind : Input.Kind) (terminal : Terminal.State) (atMargin : Nat)
     (stale : Bool) : Suffix :=
@@ -117,7 +124,7 @@ private def confirmed (kind : Input.Kind) (terminal : Terminal.State) (atMargin 
   let resetEffects := if stale then [Effect.forwardedOutput bareFrame] else []
   ⟨[first, near] ++ additional ++ wait ++ [last],
     [.forwardedOutput bareFrame, .forwardedOutput bareFrame] ++ preceding ++ resetEffects ++
-      [.forwardedOutput bareFrame] ++ settle kind .accepted none 3, .accepted, true⟩
+      [.forwardedOutput bareFrame] ++ settle kind .accepted none 3, .accepted, true, none⟩
 
 private def unconfirmed (kind : Input.Kind) (terminal : Terminal.State) (atMargin : Nat)
     (hasDraft : Bool) : Suffix :=
@@ -140,10 +147,10 @@ private def unconfirmed (kind : Input.Kind) (terminal : Terminal.State) (atMargi
   let expiration := (observe terminal cutoff []).2
   let expiration := if hasDraft then expiration else { expiration with
     drainAcquiredAt := some (cutoff - 1), drain := some (DrainInput.quiescent (cutoff - 1)) }
-  let recorded := { hostTurn (cutoff + 1) with replies := [record kind .uncertain 3] }
+  let recorded := { hostTurn (cutoff + 1) with replies := [record kind .uncertain 3 (some .submitUnconfirmed)] }
   ⟨[first] ++ middle ++ [expiration, recorded],
-    [.forwardedOutput bareFrame] ++ observed ++ settle kind .uncertain (some "submit_unconfirmed") 3,
-    .uncertain, true⟩
+    [.forwardedOutput bareFrame] ++ observed ++ settle kind .uncertain (some .submitUnconfirmed) 3,
+    .uncertain, true, some .submitUnconfirmed⟩
 
 private def afterLiteral (kind : Input.Kind) (branch : Branch) (terminal : Terminal.State)
     (atMargin : Nat) : Suffix :=
@@ -168,7 +175,7 @@ def scenarioCase (kind : Input.Kind) (branch : Branch) : Example :=
   let clipped := branch == .clientCutoff || branch == .clientShortMargin
   let expiry := if clipped then 4500 else 7000
   let atMargin := (if clipped then 4500 else 5000) - 2250
-  let insert := Request.receipt (.insert (identity kind) .immediate)
+  let insert := Request.receipt (.insert (identity kind) .immediate profileMetadata)
   let write := literal kind
   let (terminal, proposal) := observe start.terminal 0 [initialFrame]
   let proposal := { proposal with
@@ -187,9 +194,10 @@ def scenarioCase (kind : Input.Kind) (branch : Branch) : Example :=
     .request ⟨1, 1⟩ (.ptyWrite write), .forwardedOutput echoed]
   let writes : List WriteRecord := [⟨⟨1, 1⟩, write, .accepted write.bytes.length⟩] ++
     (if next.entered then [⟨⟨1, 2⟩, enterRequest, .accepted 1⟩] else [])
-  let visible : Visible := ⟨[], none, none, false, [], [⟨key, identity kind, next.row⟩], writes⟩
+  let metadata := profileMetadata next.stopCause
+  let visible : Visible := ⟨[], none, none, false, [], [⟨key, identity kind, next.row, metadata⟩], writes⟩
   ⟨start.scenario, start, [proposal, written, early] ++ next.turns ++ [duplicate],
-    ⟨effects ++ next.effects ++ [.inputResult key next.row none], visible, .running⟩⟩
+    ⟨effects ++ next.effects ++ [.inputResult key next.row none metadata], visible, .running⟩⟩
 
 def caseMatrix : List (Input.Kind × Branch) :=
   ([.prompt, .exec] : List Input.Kind).flatMap fun kind =>

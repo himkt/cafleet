@@ -68,10 +68,30 @@ private theorem humanWriteIsolated (safe : NotificationIsolated state)
     cases written
     exact safe.frame rfl rfl (fun _ found => found)
 
+theorem abandonOutstandingStep_notificationIsolated (safe : NotificationIsolated state) :
+    NotificationIsolated (abandonOutstandingStep turn state entry) := by
+  obtain ⟨id, request⟩ := entry
+  unfold abandonOutstandingStep
+  dsimp only
+  split
+  · rename_i write
+    cases write.target <;> try exact safe.frame rfl rfl (fun _ found => found)
+    intro active installed
+    change (state.notification.map _) = some active at installed
+    cases prior : state.notification with
+    | none => simp [prior] at installed
+    | some old =>
+      obtain ⟨available, target, excluded⟩ := safe old prior
+      simp only [prior, Option.map_some, Option.some.injEq] at installed
+      split at installed <;> cases installed <;> exact ⟨available, target, excluded⟩
+  · exact safe
+
 private theorem lateReplyIsolated (state : State) (turn : Turn) (reply : Reply) (allow : Bool)
     (safe : NotificationIsolated state) : NotificationIsolated (lateReply state turn reply allow).1 := by
   unfold lateReply
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
+  split
+  · exact safe
   split
   · exact safe
   rename_i absent
@@ -79,6 +99,8 @@ private theorem lateReplyIsolated (state : State) (turn : Turn) (reply : Reply) 
   let current := {state with awaiting := state.awaiting.filter (· != (reply.id, reply.request))}
   have filtered : NotificationIsolated current := safe.frame rfl rfl
     (fun _ found => (List.mem_filter.mp found).1)
+  split
+  · exact abandonOutstandingStep_notificationIsolated (filtered.frame rfl rfl (fun _ found => found))
   split
   · rename_i write issued
     have inactive (human : write.target = .human) : state.notification = none := by
@@ -98,31 +120,13 @@ private theorem lateReplyIsolated (state : State) (turn : Turn) (reply : Reply) 
       | split
   · exact safe
 
-private theorem abandonStepIsolated (safe : NotificationIsolated state) :
-    NotificationIsolated (abandonOutstandingStep turn state entry) := by
-  obtain ⟨id, request⟩ := entry
-  unfold abandonOutstandingStep
-  dsimp only
-  split
-  · rename_i write
-    cases write.target <;> try exact safe.frame rfl rfl (fun _ found => found)
-    intro active installed
-    change (state.notification.map _) = some active at installed
-    cases prior : state.notification with
-    | none => simp [prior] at installed
-    | some old =>
-      obtain ⟨available, target, excluded⟩ := safe old prior
-      simp only [prior, Option.map_some, Option.some.injEq] at installed
-      split at installed <;> cases installed <;> exact ⟨available, target, excluded⟩
-  · exact safe
-
 private theorem abandonIsolated (safe : NotificationIsolated state) :
     NotificationIsolated (abandonOutstanding state turn) := by
   have fold (entries : List (RequestId × Request)) (current : State) (safe : NotificationIsolated current) :
       NotificationIsolated (entries.foldl (abandonOutstandingStep turn) current) := by
     induction entries generalizing current with
     | nil => exact safe
-    | cons item rest ih => exact ih _ (abandonStepIsolated safe)
+    | cons item rest ih => exact ih _ (abandonOutstandingStep_notificationIsolated safe)
   exact fold state.awaiting {state with awaiting := []} (safe.frame rfl rfl (by simp))
 
 private theorem reopenIsolated (safe : NotificationIsolated state) : NotificationIsolated (reopen state turn).1 := by
@@ -174,7 +178,11 @@ private theorem foldIsolated {α : Type} (items : List α) (initial : State × L
   have insertedSafe : NotificationIsolated inserted.1 :=
     foldIsolated turn.inserts (initial, []) (fun current row => insertMessage current turn row)
       (fun _ _ safe => insertIsolated safe) initialSafe
-  exact foldIsolated turn.replies (inserted.1, []) (fun current reply =>
-    lateReply current turn reply state.pending.isNone) (fun _ _ safe => lateReplyIsolated _ _ _ _ safe) insertedSafe
+  unfold prepareTransport
+  dsimp only
+  split
+  · exact reopenIsolated isolated
+  · exact foldIsolated turn.replies (inserted.1, []) (fun current reply =>
+      lateReply current turn reply state.pending.isNone) (fun _ _ safe => lateReplyIsolated _ _ _ _ safe) insertedSafe
 
 end Runner

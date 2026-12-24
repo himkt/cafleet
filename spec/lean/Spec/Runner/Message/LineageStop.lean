@@ -122,6 +122,13 @@ theorem stopNotification_lineage {state : State} {turn : Turn} {active : Notific
   have storage (write) : planned.1 ≠ .ptyWrite write := by
     unfold planned
     cases attempt <;> simp
+  let crashed := sent.response == Response.processLost
+  change MessageLineage (if crashed then (_ : State × List Effect) else _).1
+  split
+  ·
+    exact stop_frame lineage unawaited rfl rfl rfl (Nat.le_succ _) rfl
+      (by simp [journal, fence]) (by simp [journal, fence]) (fun _ found => found)
+      (by simp [journal, fence]) (request_storage_awaiting state turn planned.1 storage)
   let stable := fun next : State =>
     MessageLineage next ∧ next.writes = state.writes ∧ next.requestChannel = state.requestChannel
   have finish (next : State) (recorded : List Effect) (backed : stable next) :

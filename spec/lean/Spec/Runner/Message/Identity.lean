@@ -80,6 +80,18 @@ theorem stopNotification_scenario (state : State) (turn : Turn) (active : Notifi
   · rw [ite_eq_left missing]
     rfl
   rw [ite_eq_right missing]
+  let attempt := if unknown || active.effective then active.attemptedAt else none
+  let planned := match attempt with
+    | some stamp => (Request.uncertain state.scenario.owner active.reservation stamp,
+        Queue.uncertain state.queued active.reservation stamp)
+    | none => (Request.release state.scenario.owner active.reservation,
+        Queue.release state.queued active.reservation)
+  by_cases lost : ((request state turn planned.1).response == .processLost) = true
+  · dsimp only [planned, attempt] at lost
+    erw [ite_eq_left lost]
+    rfl
+  dsimp only [planned, attempt] at lost
+  erw [ite_eq_right lost]
   have finish (next : State) (effect : Effect) (recorded : List Effect)
       (stable : next.scenario = state.scenario) :
       (match closeInterrupted active.write turn.now unknown with
@@ -108,9 +120,14 @@ theorem resolveNotificationWrite_scenario (state : State) (turn : Turn) (active 
 
 theorem advanceNotification_scenario (state : State) (turn : Turn) (active : Notification) (echo : Bool) :
     (advanceNotification state turn active echo).1.scenario = state.scenario := by
+  have selected (guard : Bool) (yes no : State × List Effect)
+      (onTrue : yes.1.scenario = state.scenario) (onFalse : no.1.scenario = state.scenario) :
+      (if guard then yes else no).1.scenario = state.scenario := by
+    split <;> assumption
   unfold advanceNotification
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  repeat' first | rfl | rw [resolveNotificationWrite_scenario] | rw [stopNotification_scenario] | (dsimp only) | split
+  repeat' first | rfl | rw [stopNotification_scenario] | rw [abandonOutstandingStep_scenario] |
+    rw [resolveNotificationWrite_scenario] | apply selected | (dsimp only) | split
 
 theorem startPart_scenario (state : State) (turn : Turn) (frozen : FrozenNotification) (insertion : String) :
     (startPart state turn frozen insertion).1.scenario = state.scenario := by
@@ -133,7 +150,7 @@ theorem serviceClosing_scenario (state : State) (turn : Turn) :
     (serviceClosing state turn).1.scenario = state.scenario := by
   unfold serviceClosing
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  repeat' first | rfl | (rw [resolveClosing_scenario]) | (dsimp only) | split
+  repeat' first | rfl | rw [abandonOutstandingStep_scenario] | (rw [resolveClosing_scenario]) | (dsimp only) | split
 
 theorem forwardHuman_scenario (state : State) (turn : Turn) :
     (forwardHuman state turn).1.scenario = state.scenario := by
@@ -162,46 +179,45 @@ theorem serviceEnter_scenario (state : State) (turn : Turn) (due : Due) (editor 
     (serviceEnter state turn due editor).1.scenario = state.scenario := by
   unfold serviceEnter
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  repeat' first | rfl | (dsimp only) | rw [resolveEnter_scenario] | split
+  repeat' first | rfl | (dsimp only) | rw [abandonOutstandingStep_scenario] | rw [resolveEnter_scenario] | split
 
 theorem lateReply_scenario (state : State) (turn : Turn) (reply : Reply) (allow : Bool) :
     (lateReply state turn reply allow).1.scenario = state.scenario := by
   unfold lateReply
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  repeat' first | rfl | (dsimp only) | rw [resolveEnter_scenario] | rw [resolveClosing_scenario] | rw [resolveNotificationWrite_scenario] | split
+  repeat' first | rfl | (dsimp only) | rw [abandonOutstandingStep_scenario] | rw [resolveEnter_scenario] |
+    rw [resolveClosing_scenario] | rw [resolveNotificationWrite_scenario] | split
   all_goals
     rename_i written
     have same := human_scenario written
     exact same
 
 theorem abandon_scenario (state : State) (turn : Turn) :
-    (abandonOutstanding state turn).scenario = state.scenario := by
-  have loop (entries : List (RequestId × Request)) (s : State) :
-      (entries.foldl (abandonOutstandingStep turn) s).scenario = s.scenario := by
-    induction entries generalizing s with
-    | nil => rfl
-    | cons e rest ih =>
-      rw [List.foldl_cons, ih]
-      rcases e with ⟨id, req⟩
-      cases req <;> try rfl
-      next write =>
-        cases target : write.target <;> simp [abandonOutstandingStep, target, recordWrite, journal]
-  exact loop _ {state with awaiting := []}
+    (abandonOutstanding state turn).scenario = state.scenario :=
+  abandonOutstanding_scenario state turn
 
 theorem shutdown_scenario (state : State) (turn : Turn) :
-    (shutdown state turn).1.scenario = state.scenario :=
-  abandon_scenario state turn
+    (shutdown state turn).1.scenario = state.scenario := by
+  unfold shutdown
+  dsimp only
+  split
+  · rw [finishProcessLoss_scenario]
+    exact abandon_scenario state turn
+  · exact abandon_scenario state turn
 
 theorem canReopen_key (state : State) (turn : Turn) (scenario : Scenario)
     (admitted : entryAdmissible state turn = true) (opened : turn.reopen = some scenario) :
     (⟨scenario.owner.database, scenario.recipient⟩ : RecipientKey) = state.recipientKey := by
-  simp only [entryAdmissible, opened, canReopen, Bool.and_eq_true, beq_iff_eq] at admitted
+  delta entryAdmissible at admitted
+  simp only [opened] at admitted
+  delta canReopen at admitted
+  simp only [Bool.and_eq_true, beq_iff_eq] at admitted
   simp only [State.recipientKey, RecipientKey.mk.injEq]
   grind only
 
 theorem reopen_key (state : State) (turn : Turn) (admitted : entryAdmissible state turn = true) :
     (reopen state turn).1.recipientKey = state.recipientKey := by
-  unfold reopen
+  delta reopen
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   cases opened : turn.reopen with
   | none => rfl
@@ -224,6 +240,8 @@ theorem transport_scenario (state : State) (turn : Turn) :
     (prepareTransport state turn).1.scenario = (reopen state turn).1.scenario := by
   unfold prepareTransport
   dsimp only
+  split
+  · rfl
   rw [fold_scenario _ _ _ (fun s r => lateReply s turn r state.pending.isNone)
     (fun s r => lateReply_scenario s turn r _)]
   rw [fold_scenario _ _ _ (fun s r => insertMessage s turn r)
@@ -283,6 +301,8 @@ theorem finish_scenario (before state : State) (turn : Turn) (ready : Bool) :
     (finishPrepared before state turn ready).1.scenario = state.scenario := by
   unfold finishPrepared
   split
+  · exact finishProcessLoss_scenario _ _
+  split
   · exact beginDirectorStatus_scenario _ _
   · exact finishDirectorStatus_scenario _ _ _ _
 
@@ -290,6 +310,8 @@ theorem service_scenario (state : State) (turn : Turn) :
     (service state turn).1.scenario = (reopen state turn).1.scenario := by
   unfold service
   dsimp only
+  split
+  · rw [finishProcessLoss_scenario, transport_scenario]
   split
   · rw [shutdown_scenario, beginDirectorStatus_scenario, transport_scenario]
   · rw [finish_scenario]

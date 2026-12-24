@@ -104,14 +104,17 @@ private def cancelCheck (entry : InputService.Entry) (now : Nat) : Input.Check :
 structure Cancellation (entry : InputService.Entry) where
   next : InputService.Entry
   source : Input.Source
+  deadline : Nat
   keyUnchanged : next.key = entry.key
   identityUnchanged : next.identity = entry.identity
   historyExtended : next.history = entry.history ++ [.retain (.settle source)]
   groupUnchanged : next.group = entry.group
+  pending : next.current = Input.owned entry.identity source.row (.pending (.settle source) deadline)
   trace : Input.Trace entry.identity entry.current [.retain (.settle source)] next.current
 
 private def stageCancellation (entry : InputService.Entry) (source : Input.Source) (reason : String)
-    (proof : Input.Step entry.identity entry.current (.retain (.settle source)) next) :
+    (proof : Input.Step entry.identity entry.current (.retain (.settle source))
+      (Input.owned entry.identity source.row (.pending (.settle source) deadline))) :
     Cancellation entry :=
   let advanced := entry.advance proof
   let retained := { advanced with
@@ -122,7 +125,7 @@ private def stageCancellation (entry : InputService.Entry) (source : Input.Sourc
     closing := none
     awaitingRead := false
     finishReason := some reason }
-  ⟨retained, source, rfl, rfl, rfl, rfl, .cons proof .nil⟩
+  ⟨retained, source, deadline, rfl, rfl, rfl, rfl, rfl, .cons proof .nil⟩
 
 def cancelEntry (entry : InputService.Entry)
     (owner : Lifecycle.Ownership) (now : Nat) (reason : String) :
@@ -161,6 +164,219 @@ theorem cancellation_fragment {entry : InputService.Entry} {plan : Cancellation 
 theorem cancellation_group {entry : InputService.Entry} {plan : Cancellation entry}
     (_result : cancelEntry entry owner now reason = .ok plan) : plan.next.group = entry.group :=
   plan.groupUnchanged
+
+structure ShutdownEdit (entry : InputService.Entry) where
+  next : InputService.Entry
+  events : List Input.Event
+  keyUnchanged : next.key = entry.key
+  identityUnchanged : next.identity = entry.identity
+  groupUnchanged : next.group = entry.group
+  historyExtended : next.history = entry.history ++ events
+  trace : Input.Trace entry.identity entry.current events next.current
+
+private theorem appendShutdownTrace (first : Input.Trace identity source firstEvents middle)
+    (later : Input.Trace identity middle suffix destination) :
+    Input.Trace identity source (firstEvents ++ suffix) destination := by
+  induction first with
+  | nil => exact later
+  | cons step _ next => exact .cons step (next later)
+
+private def checkShutdownReceipt (entry : InputService.Entry) (owner : Lifecycle.Ownership)
+    (confirmed : Receipt) (row : Input.Row) (metadata : ReceiptMetadata) : Except String Unit := do
+  unless entry.key.database == owner.database && entry.key.run == owner.runId &&
+      entry.identity.run == owner.runId && entry.identity.epoch == owner.epoch && entry.identity.key == entry.key.key do
+    throw "shutdown receipt ownership changed"
+  unless confirmed == ⟨entry.key, entry.identity, row, metadata⟩ do
+    throw "shutdown receipt differs from the exact committed result"
+
+private def finishShutdownEntry (entry : InputService.Entry) (metadata : ReceiptMetadata)
+    (reason : String := "runner_stopped") : InputService.Entry :=
+  { entry with
+    payload := { entry.payload with literal := "" }
+    metadata
+    literal := none
+    profile := none
+    delivery := none
+    pendingProgram := none
+    closing := none
+    verification := none
+    awaitingRead := false
+    finishReason := some reason }
+
+private def requireZeroByteShutdown (entry : InputService.Entry) : Except String Unit := do
+  unless entry.group.isNone && entry.metadata.deferred.isSome && entry.metadata.stopCause.isNone do
+    throw "shutdown cancellation requires deferred zero-byte provenance"
+
+private def stageShutdownPending {source : Input.Source} {change : Input.Change} {deadline : Nat}
+    (entry : InputService.Entry) (now : Nat)
+    (current : entry.current = Input.owned entry.identity source.row (.pending change deadline))
+    (unresolved : change = .beginAttempt ∨ change = .restore)
+    (exactRow : source.row = change.source ∨ source.row = change.destination) : ShutdownEdit entry :=
+  let check := cancelCheck entry now
+  have zero : check.zero entry.identity := ⟨⟨rfl, rfl⟩, rfl⟩
+  let staged : Input.Step entry.identity entry.current (.retain (.settle source))
+      (Input.owned entry.identity source.row (.pending (.settle source) deadline)) :=
+    current.symm ▸ Input.Step.shutdownPending zero unresolved exactRow
+  let next := finishShutdownEntry (entry.advance staged) entry.metadata
+  ⟨next, [.retain (.settle source)], rfl, rfl, rfl, rfl, .cons staged .nil⟩
+
+def shutdownPending (entry : InputService.Entry) (owner : Lifecycle.Ownership) (now : Nat)
+    (observed : Receipt) : Except String (ShutdownEdit entry) := do
+  requireZeroByteShutdown entry
+  checkShutdownReceipt entry owner observed entry.current.row entry.metadata
+  match current : entry.current with
+  | ⟨row, .pending change deadline, some epoch⟩ =>
+    if same : epoch = entry.identity.epoch then
+      if unresolved : change = .beginAttempt ∨ change = .restore then
+        if ready : row = .ready then
+          have exactRow : Input.Source.ready.row = change.source ∨ Input.Source.ready.row = change.destination := by
+            rcases unresolved with beginning | restoring
+            · exact .inl (by rw [beginning]; rfl)
+            · exact .inr (by rw [restoring]; rfl)
+          return stageShutdownPending entry now (source := .ready)
+            (change := change) (deadline := deadline) (by simp [current, ready, same, Input.owned, Input.Source.row])
+            unresolved exactRow
+        if progress : row = .inProgress then
+          have exactRow : Input.Source.inProgress.row = change.source ∨
+              Input.Source.inProgress.row = change.destination := by
+            rcases unresolved with beginning | restoring
+            · exact .inr (by rw [beginning]; rfl)
+            · exact .inl (by rw [restoring]; rfl)
+          return stageShutdownPending entry now (source := .inProgress)
+            (change := change) (deadline := deadline)
+            (by simp [current, progress, same, Input.owned, Input.Source.row])
+            unresolved exactRow
+        throw "unresolved shutdown receipt has an unexpected source or destination row"
+      else throw "shutdown staging requires an unresolved begin or restore"
+    else throw "pending shutdown receipt belongs to a different epoch"
+  | _ => throw "shutdown staging requires an owned pending receipt"
+
+private def shutdownPublish {before : Input.Source} {deadline : Nat}
+    (entry : InputService.Entry) (metadata : ReceiptMetadata) (reason : String)
+    (source : entry.current = Input.owned entry.identity (.settled .notSubmitted)
+      (.pending (.settle before) deadline)) : ShutdownEdit entry :=
+  let check := cancelCheck entry 0
+  let publish : Input.Step entry.identity entry.current .publish
+      (Input.owned entry.identity (.settled .notSubmitted) .cached) :=
+    source.symm ▸ Input.Step.publish (g := check) rfl
+  let next := finishShutdownEntry (entry.advance publish) metadata reason
+  ⟨next, [.publish], rfl, rfl, rfl, rfl, .cons publish .nil⟩
+
+private def shutdownCommit {before : Input.Source} {deadline : Nat}
+    (entry : InputService.Entry) (metadata : ReceiptMetadata) (reason : String)
+    (now : Nat) (lostAck publish : Bool)
+    (source : entry.current = Input.owned entry.identity before.row
+      (.pending (.settle before) deadline)) : ShutdownEdit entry := by
+  let change := Input.Change.settle before
+  let event := if lostAck then Input.Event.lostAck change else .commit change
+  let check := cancelCheck entry now
+  have zero : check.zero entry.identity := ⟨⟨rfl, rfl⟩, rfl⟩
+  have due : change.due check deadline := trivial
+  have stored : Input.Step entry.identity entry.current event
+      (Input.owned entry.identity (.settled .notSubmitted) (.pending change deadline)) := by
+    rw [source]
+    cases lostAck
+    · exact .commit zero due
+    · exact .lostAck zero due
+  have quiet : event.attempts = 0 := by cases lostAck <;> rfl
+  let durable := { finishShutdownEntry (entry.advance stored quiet) metadata reason with awaitingRead := true }
+  let published := shutdownPublish durable metadata reason (before := before) (deadline := deadline) rfl
+  have history : published.next.history = entry.history ++ (event :: published.events) := by
+    rw [published.historyExtended]
+    change (entry.history ++ [event]) ++ published.events = _
+    rw [List.append_assoc]
+    rfl
+  exact if publish then
+    ⟨published.next, event :: published.events, published.keyUnchanged, published.identityUnchanged,
+      published.groupUnchanged, history, .cons stored published.trace⟩
+  else ⟨durable, [event], rfl, rfl, rfl, rfl, .cons stored .nil⟩
+
+private def shutdownZeroByteResult (entry : InputService.Entry) (owner : Lifecycle.Ownership) (now : Nat)
+    (committed : Receipt) (lostAck publish : Bool) : Except String (ShutdownEdit entry) := do
+  requireZeroByteShutdown entry
+  match state : entry.current with
+  | ⟨row, .pending (.settle source) deadline, some epoch⟩ =>
+    let reason := entry.finishReason.getD "runner_stopped"
+    let metadata := entry.metadata.cancel reason
+    checkShutdownReceipt entry owner committed (.settled .notSubmitted) metadata
+    if same : epoch = entry.identity.epoch then
+      if first : row = source.row then
+        return shutdownCommit entry metadata reason now lostAck publish
+          (before := source) (deadline := deadline) (by simp [state, first, same, Input.owned])
+      if done : row = .settled .notSubmitted then
+        if publish then
+          return shutdownPublish entry metadata reason (before := source) (deadline := deadline)
+            (by simp [state, done, same, Input.owned])
+        else
+          let next := { finishShutdownEntry entry metadata reason with awaitingRead := true }
+          return ⟨next, [], rfl, rfl, rfl, (List.append_nil _).symm, .nil⟩
+      throw "pending shutdown settlement has an unexpected receipt row"
+    else throw "pending shutdown settlement belongs to a different epoch"
+  | _ =>
+    let reason := "runner_stopped"
+    let metadata := entry.metadata.cancel reason
+    checkShutdownReceipt entry owner committed (.settled .notSubmitted) metadata
+    let staged ← cancelEntry entry owner now reason
+    let published := shutdownCommit staged.next metadata reason now lostAck publish
+      (before := staged.source) (deadline := staged.deadline) (by rw [staged.identityUnchanged]; exact staged.pending)
+    let events := [.retain (.settle staged.source)] ++ published.events
+    have history : published.next.history = entry.history ++ events := by
+      rw [published.historyExtended, staged.historyExtended, List.append_assoc]
+    return ⟨published.next, events, published.keyUnchanged.trans staged.keyUnchanged,
+      published.identityUnchanged.trans staged.identityUnchanged, published.groupUnchanged.trans staged.groupUnchanged,
+      history, appendShutdownTrace staged.trace (staged.identityUnchanged ▸ published.trace)⟩
+
+def shutdownZeroByte (entry : InputService.Entry) (owner : Lifecycle.Ownership) (now : Nat)
+    (confirmed : Receipt) (lostAck : Bool := false) : Except String (ShutdownEdit entry) :=
+  shutdownZeroByteResult entry owner now confirmed lostAck true
+
+def shutdownZeroByteCommitted (entry : InputService.Entry) (owner : Lifecycle.Ownership) (now : Nat)
+    (committed : Receipt) : Except String (ShutdownEdit entry) :=
+  shutdownZeroByteResult entry owner now committed true false
+
+private def shutdownWritten (entry : InputService.Entry) (metadata : ReceiptMetadata)
+    (source : entry.current = Input.owned entry.identity .inProgress (.writing deadline offset)) :
+    ShutdownEdit entry := by
+  have interrupted : Input.Step entry.identity entry.current .interrupt
+      (Input.owned entry.identity .inProgress (.stopped (.positive offset))) := source.symm ▸ Input.Step.interrupt
+  let stopped := entry.advance interrupted
+  let check := cancelCheck entry 0
+  have recorded : Input.Step entry.identity stopped.current .uncertain
+      (Input.owned entry.identity .uncertain (.stopped (.positive offset))) := .uncertain (g := check) rfl
+  let next := finishShutdownEntry (stopped.advance recorded) metadata
+  refine ⟨next, [.interrupt, .uncertain], rfl, rfl, rfl, ?_, .cons interrupted (.cons recorded .nil)⟩
+  change (entry.history ++ [.interrupt]) ++ [.uncertain] = _
+  rw [List.append_assoc]
+  rfl
+
+private def shutdownStopped (entry : InputService.Entry) (metadata : ReceiptMetadata)
+    (source : entry.current = Input.owned entry.identity .inProgress (.stopped progress)) :
+    ShutdownEdit entry :=
+  let check := cancelCheck entry 0
+  let recorded : Input.Step entry.identity entry.current .uncertain
+      (Input.owned entry.identity .uncertain (.stopped progress)) := source.symm ▸ Input.Step.uncertain (g := check) rfl
+  let next := finishShutdownEntry (entry.advance recorded) metadata
+  ⟨next, [.uncertain], rfl, rfl, rfl, rfl, .cons recorded .nil⟩
+
+def shutdownPossible (entry : InputService.Entry) (owner : Lifecycle.Ownership)
+    (confirmed : Receipt) : Except String (ShutdownEdit entry) := do
+  unless entry.group.isSome do throw "shutdown uncertainty requires a possible PTY effect"
+  let metadata := { entry.metadata with stopCause := some .runnerStopped }
+  checkShutdownReceipt entry owner confirmed .uncertain metadata
+  match source : entry.current with
+  | ⟨.inProgress, .writing deadline offset, some epoch⟩ =>
+    if same : epoch = entry.identity.epoch then
+      return shutdownWritten entry metadata (by simpa [Input.owned, same] using source)
+    else throw "shutdown writer epoch changed"
+  | ⟨.inProgress, .stopped .unknown, some epoch⟩ =>
+    if same : epoch = entry.identity.epoch then
+      return shutdownStopped entry metadata (by simpa [Input.owned, same] using source)
+    else throw "shutdown writer epoch changed"
+  | ⟨.inProgress, .stopped (.positive offset), some epoch⟩ =>
+    if same : epoch = entry.identity.epoch then
+      return shutdownStopped entry metadata (by simpa [Input.owned, same] using source)
+    else throw "shutdown writer epoch changed"
+  | _ => throw "shutdown uncertainty requires a writing or interrupted ordinary receipt"
 
 inductive InputFrame (input : InputService.State) : InputService.State → Prop where
   | unchanged : InputFrame input input
@@ -331,67 +547,6 @@ inductive Stage where
   | zeroBytes | partialBytes | unknown | submitted
   deriving DecidableEq, Repr
 
-structure FailureBookkeeping where
-  entry : InputService.Entry
-  original : String
-  diagnostic : Option String := none
-  request : Option (Nat × ReceiptRequest) := none
-  publish : Option (Stage × Nat × String) := none
-
-def bookkeepingDeadline (now deadline : Nat) : Nat :=
-  if now < deadline then deadline else now + 1000
-
-private def failedWrite (entry : InputService.Entry) (now deadline : Nat) (source : String)
-    (write : Except String Unit) (progress : Input.Progress)
-    (stopped : entry.current = Input.owned entry.identity .inProgress (.stopped progress)) :
-    FailureBookkeeping :=
-  let (stage, count) := match progress with
-    | .zero => (Stage.zeroBytes, 0)
-    | .unknown => (.unknown, 0)
-    | .positive n => (if entry.submitted then .submitted else .partialBytes, n)
-  if stage == .zeroBytes then ⟨entry, source, none, none, none⟩
-  else
-    let stop := entry.finishReason.getD "write_failed"
-    let operation := some (bookkeepingDeadline now deadline, ReceiptRequest.record entry.identity .uncertain)
-    match write with
-    | .error diagnostic =>
-      let proof : Input.Step entry.identity entry.current .bookkeepingFailed entry.current := by
-        rw [stopped]
-        exact .bookkeepingFailed
-      ⟨entry.advance proof, source, some diagnostic, operation, none⟩
-    | .ok () =>
-      let check := cancelCheck entry now
-      let proof : Input.Step entry.identity entry.current .uncertain
-          (Input.owned entry.identity .uncertain (.stopped progress)) := by
-        rw [stopped]
-        exact .uncertain (g := check) rfl
-      let next := { entry.advance proof with
-        literal := none
-        profile := none
-        delivery := none
-        verification := none
-        finishReason := some stop }
-      ⟨next, source, none, operation, some (stage, count, stop)⟩
-
-def immediateFailure (entry : InputService.Entry) (now deadline : Nat) (original : String)
-    (write : Except String Unit) : FailureBookkeeping := Id.run do
-  if entry.deferredAttemptStarted then return ⟨entry, original, none, none, none⟩
-  match status : entry.current with
-  | ⟨.inProgress, .writing due count, some epoch⟩ =>
-    if same : epoch = entry.identity.epoch then
-      let interrupt : Input.Step entry.identity entry.current .interrupt
-          (Input.owned entry.identity .inProgress (.stopped (.positive count))) := by
-        rw [status]
-        simpa [Input.owned, same] using
-          (Input.Step.interrupt (i := entry.identity) (d := due) (n := count))
-      let stopped := entry.advance interrupt
-      return failedWrite stopped now deadline original write (.positive count) rfl
-    else return ⟨entry, original, none, none, none⟩
-  | ⟨.inProgress, .stopped progress, some epoch⟩ =>
-    if same : epoch = entry.identity.epoch then
-      return failedWrite entry now deadline original write progress (by simpa [Input.owned, same] using status)
-    else return ⟨entry, original, none, none, none⟩
-  | _ => return ⟨entry, original, none, none, none⟩
 
 theorem service_before_due (state : State) (input : InputService.State) (now : Nat)
     (evidence : Evidence) (early : now < state.nextDue) :
@@ -406,6 +561,7 @@ theorem bookkeeping_at_deadline (deadline : Nat) :
 attribute [spec_entry] validateTarget validateSweep service serviceWithoutResponse
   cancelEntry cancellation_fragment cancellation_group deferredPreflight recordFinalizationFailure dispatchBlocked
   InputFrame replaceEntry service_input_frame serviceWithoutResponse_input
-  reconcileReady bookkeepingDeadline immediateFailure service_before_due bookkeeping_at_deadline
+  reconcileReady service_before_due bookkeeping_at_deadline
+  ShutdownEdit shutdownPending shutdownZeroByte shutdownZeroByteCommitted shutdownPossible
 
 end Runner.Housekeeping

@@ -197,7 +197,7 @@ theorem prepareTransport_beforeReplies_literalAuthority (before : State) (turn :
 theorem lateReply_unawaited (state : State) (turn : Turn) (reply : Reply) (allow : Bool)
     (fresh : (reply.id, reply.request) ∉ state.awaiting) :
     lateReply state turn reply allow = (state, []) := by
-  simp [lateReply, fresh]
+  cases lost : state.processLost <;> simp [lateReply, lost, fresh]
 
 theorem foldl_lateReply_unawaited (turn : Turn) (allow : Bool) (replies : List Reply)
     (initial : State × List Effect)
@@ -276,11 +276,14 @@ theorem advanceNotification_issued (state : State) (turn : Turn) (active : Notif
     let issuing := { state with notification := some stamped, attemptEvidence }
     let sent := request issuing turn (.ptyWrite write) (some preview)
     advanceNotification state turn active echoChecked =
-      match writeResult sent.response with
-      | none => (sent.state, [sent.effect])
-      | some result =>
-        let (next, effects) := resolveNotificationWrite sent.state turn stamped sent.id write result
-        (next, sent.effect :: effects) := by
+      if sent.response == .processLost then
+        (abandonOutstandingStep turn sent.state (sent.id, .ptyWrite write), [sent.effect])
+      else
+        match writeResult sent.response with
+        | none => (sent.state, [sent.effect])
+        | some result =>
+          let (next, effects) := resolveNotificationWrite sent.state turn stamped sent.id write result
+          (next, sent.effect :: effects) := by
   intro preview stamped attemptEvidence issuing sent
   have owns : state.owns turn = true := by simp [State.owns, verified, unfenced]
   simp only [advanceNotification, Id.run]
@@ -309,14 +312,20 @@ theorem advanceNotification_issued (state : State) (turn : Turn) (active : Notif
           dsimp only
           erw [issued]
           dsimp only
-          cases h : writeResult sent.response <;> simp [h, sent, issuing, attemptEvidence, stamped, preview] at *
+          by_cases lost : (sent.response == .processLost) = true
+          · simp [lost, sent, issuing, attemptEvidence, stamped, preview] at *
+          · cases h : writeResult sent.response <;>
+              simp [lost, h, sent, issuing, attemptEvidence, stamped, preview] at *
         · have selected : active = checkedActive := Option.some.inj checked
           subst checkedActive
           dsimp only [bind, pure, Id.instMonad]
           simp only [↓reduceIte]
           erw [issued]
           dsimp only
-          cases h : writeResult sent.response <;> simp [h, sent, issuing, attemptEvidence, stamped, preview] at *
+          by_cases lost : (sent.response == .processLost) = true
+          · simp [lost, sent, issuing, attemptEvidence, stamped, preview] at *
+          · cases h : writeResult sent.response <;>
+              simp [lost, h, sent, issuing, attemptEvidence, stamped, preview] at *
 
 theorem messageAttemptSeen_reissue (part : MessagePart) (writes : List WriteRecord)
     (first next : WriteRecord) (channel : next.requestId.invocation = first.requestId.invocation)

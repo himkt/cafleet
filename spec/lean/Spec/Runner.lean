@@ -51,7 +51,7 @@ structure EnterAuthority where
   deriving DecidableEq, Repr
 
 inductive Status where
-  | running | completed (exitStatus : Int)
+  | running | completed (exitStatus : Int) | lost
   deriving DecidableEq, Repr
 
 inductive MessagePhase where
@@ -79,7 +79,8 @@ inductive MessageRows (before : List Storage.MessageRow) : MessageAction → Lis
       (updated : Queue.reserve before reservation = .ok after) :
       MessageRows before (.reserve reservation result) after
   | accounted {reply : Response} {pending : Accounting}
-      (committed : reply = .storage .committed ∨ reply = .storage (.lostReply true))
+      (committed : reply.accountingDecision = .committed ∨
+        reply.accountingDecision = .committedWithoutReply)
       (updated : Queue.complete before pending.reservation pending.completedAt = .ok after) :
       MessageRows before (.account pending reply) after
   | released {result : TransactionResult} (committed : result.didCommit = true)
@@ -157,6 +158,8 @@ structure State where
   childOutputWatermark : Nat := 0
   drainState : Option Drain.State := none
   drainProof : Option Drain.Proof := none
+  fatalDrain : Option String := none
+  interactionEpisodes : Detector.EpisodeState := {}
   input : InputService.State := {}
   housekeeping : Housekeeping.State := {}
   directorRelay : Option DirectorRelay := none
@@ -169,6 +172,7 @@ structure State where
   occurrence : Nat := 0
   fenced : Bool := false
   transportStopped : Bool := false
+  processLost : Bool := false
   status : Status := .running
 
 structure Visible where
@@ -274,9 +278,42 @@ private def State.matchesDirectorBinding (state : State) (binding : DirectorStat
   binding.database == state.scenario.owner.database && binding.runner == state.scenario.owner.process &&
     binding.director == state.scenario.recipient
 
-def State.directorBound (state : State) : Bool :=
-  state.directorRelay.all fun relay => relay.status.verified &&
-    relay.status.binding.any state.matchesDirectorBinding
+@[spec_entry] def State.verifiedDirectorBinding (state : State) : Option DirectorStatus.Identity := do
+  let relay ← state.directorRelay
+  if relay.status.verified && !relay.status.stopped then
+    relay.status.binding.filter state.matchesDirectorBinding
+  else none
+
+@[spec_entry] def State.directorBound (state : State) : Bool :=
+  match state.scenario.role with
+  | .member => true
+  | .director => state.verifiedDirectorBinding.isSome
+
+@[spec_entry] theorem directorBound_director_iff (state : State) (role : state.scenario.role = .director) :
+    state.directorBound = true ↔
+      ∃ relay binding, state.directorRelay = some relay ∧ relay.status.verified = true ∧
+        relay.status.stopped = false ∧ relay.status.binding = some binding ∧
+        binding.database = state.scenario.owner.database ∧ binding.runner = state.scenario.owner.process ∧
+        binding.director = state.scenario.recipient := by
+  cases installed : state.directorRelay with
+  | none => simp [State.directorBound, State.verifiedDirectorBinding, role, installed]
+  | some relay =>
+    cases binding : relay.status.binding with
+    | none => simp [State.directorBound, State.verifiedDirectorBinding, role, installed, binding]
+    | some identity =>
+      simp [State.directorBound, State.verifiedDirectorBinding, State.matchesDirectorBinding, role, installed,
+        binding, Option.filter]
+      split
+      · rename_i ready
+        split
+        · rename_i matching
+          exact ⟨fun _ => ⟨ready.1, ready.2, matching.1.1, matching.1.2, matching.2⟩, fun _ => rfl⟩
+        · rename_i foreign
+          exact ⟨fun impossible => Bool.noConfusion impossible, fun holds =>
+            False.elim (foreign ⟨⟨holds.2.2.1, holds.2.2.2.1⟩, holds.2.2.2.2⟩)⟩
+      · rename_i unavailable
+        exact ⟨fun impossible => Bool.noConfusion impossible, fun holds =>
+          False.elim (unavailable ⟨holds.1, holds.2.1⟩)⟩
 
 def State.nextId (state : State) : RequestId := ⟨state.requestChannel, state.occurrence⟩
 
@@ -285,9 +322,9 @@ def Response.matches (request : Request) (reply : Response) : Bool :=
   | _, .noResponse | _, .processLost => true
   | .ptyWrite pty, .write (.accepted count) => count ≤ pty.bytes.length
   | .reserve .., .storage _ | .release .., .storage _ | .uncertain .., .storage _
-  | .account .., .storage _ | .ptyWrite _, .write _
+  | .account .., .accounting _ | .ptyWrite _, .write _
   | .ptyWrite _, .outstanding => true
-  | .receipt (.read _), .receipt _ => true
+  | .receipt (.read ..), .receipt .. => true
   | .receipt (.insert ..), .storage _ | .receipt (.deferred ..), .storage _
   | .receipt (.record ..), .storage _ => true
   | _, _ => false
@@ -300,7 +337,7 @@ def Turn.validReplySupply (turn : Turn) : Bool :=
 def canReopen (state : State) (scenario : Scenario) (turn : Turn) : Bool :=
   turn.owner == .verified scenario.owner && state.scenario.owner.database == scenario.owner.database &&
     state.scenario.recipient == scenario.recipient && state.scenario.invocation < scenario.invocation &&
-    (state.scenario.owner == scenario.owner ||
+    ((!state.processLost && state.scenario.owner == scenario.owner) ||
       (state.scenario.owner.epoch < scenario.owner.epoch &&
         Lifecycle.verifiedTerminated state.scenario.owner.process turn.priorOwner))
 
@@ -314,36 +351,21 @@ private def directorObservationsAdmissible (state : State) (turn : Turn) : Bool 
   if state.scenario.role != .director then turn.directorStatus.isNone
   else if !turn.service || turn.shutdown then true
   else
-    match state.directorRelay, turn.directorStatus with
-    | none, none => true
-    | relay, observations =>
-      let status := relay.elim ({} : DirectorStatus.State) (·.status)
-      let binding := observations.bind (·.bindingObservation)
-      let due := decide (status.nextBinding ≤ turn.now)
-      let (verified, bound) := match binding with
-        | some (_, .verified value) => (true, value.isSome)
-        | some (_, .unavailable) => (false, false)
-        | none => (status.verified, status.binding.isSome)
-      let identityMatches := match binding with
-        | some (_, .verified (some identity)) => state.matchesDirectorBinding identity
-        | _ => true
-      identityMatches && due == binding.isSome &&
-        ((verified && bound && status.publisher.next ≤ turn.now) ==
-          (observations.bind (·.publication)).isSome)
-
-def entryAdmissible (state : State) (turn : Turn) : Bool :=
-  let active := match turn.reopen with
-    | none => state.status == .running
-    | some scenario => canReopen state scenario turn
-  let replacement := turn.reopen.filter (·.owner != state.scenario.owner)
-  let invocation := replacement.elim state.requestChannel (·.invocation)
-  let first := if replacement.isSome then 0 else state.occurrence
-  active && state.clock ≤ turn.now && !(turn.paneLocked && turn.paneBusy) &&
-    turn.drain.all (fun drain => state.clock ≤ drain.request.startedAt) &&
-    turn.validReplySupply && directorOwnershipConsistent state turn && directorObservationsAdmissible state turn &&
-    (turn.replies.all (fun reply => state.awaiting.contains (reply.id, reply.request) ||
-      (reply.id.invocation == invocation && first ≤ reply.id.occurrence)) &&
-      turn.resize.all (fun (rows, cols) => 0 < rows && rows ≤ 65535 && 0 < cols && cols ≤ 65535))
+    let status := state.directorRelay.elim ({} : DirectorStatus.State) (·.status)
+    let binding := turn.directorStatus.bind (·.bindingObservation)
+    let due := decide (status.nextBinding ≤ turn.now)
+    let (verified, bound) := match binding with
+      | some (_, .verified value) => (true, value.isSome)
+      | some (_, .unavailable) => (false, false)
+      | none => (status.verified, status.binding.isSome)
+    let identityMatches := match binding with
+      | some (_, .verified (some identity)) => state.matchesDirectorBinding identity
+      | _ => true
+    let hostMatches := state.directorRelay.all fun relay =>
+      turn.directorStatus.all fun host => host.platform == relay.platform && host.uid == relay.uid
+    hostMatches && status.now ≤ turn.now && identityMatches && due == binding.isSome &&
+      ((verified && bound && status.publisher.next ≤ turn.now) ==
+        (turn.directorStatus.bind (·.publication)).isSome)
 
 structure Exchange where
   state : State
@@ -365,7 +387,12 @@ def request (state : State) (turn : Turn) (operation : Request)
     | .ptyWrite _ => state.requestAuthorities ++ [(id,
         ⟨state.scenario.owner, turn.owner, turn.paneLocked, turn.now, state.drainProof.map (·.acquiredAt), preview⟩)]
     | _ => state.requestAuthorities
-  ⟨{ state with occurrence := state.occurrence + 1, awaiting, drainProof, requestAuthorities }, id,
+  ⟨{ state with
+      occurrence := state.occurrence + 1
+      awaiting
+      drainProof
+      requestAuthorities
+      processLost := state.processLost || response == .processLost }, id,
     .request id operation, response⟩
 
 theorem request_queued (state : State) (turn : Turn) (operation : Request) :
@@ -378,14 +405,31 @@ theorem request_queued (state : State) (turn : Turn) (operation : Request) :
   let terminal ← Terminal.resize state.terminal size.1 size.2
   return some (terminal, size)
 
+private def observeInteraction (scenario : Scenario) (episodes : Detector.EpisodeState)
+    (now : Nat) (frame : Terminal.Snapshot) : Detector.EpisodeState :=
+  let role := if scenario.role == .member then Detector.Role.member else .director
+  (Detector.observeFrame scenario.backend role episodes now frame).1
+
+private def recheckInteraction (scenario : Scenario) (episodes : Detector.EpisodeState)
+    (now : Nat) (terminal : Terminal.State) : Detector.EpisodeState :=
+  if Detector.recheckDue episodes now then observeInteraction scenario episodes now (Terminal.snapshot terminal)
+  else episodes
+
 def ingest (state : State) (turn : Turn) : State × List Effect :=
   let resized := observedResize state turn.resize
   let updated := resized.toOption.join
   let initial := updated.map Prod.fst |>.getD state.terminal
   let ptySize := updated.map Prod.snd |>.getD state.ptySize
   let resizeSeq := updated.elim state.resizeSeq fun result => (Terminal.snapshot result.1).screenSeq
-  let terminal := turn.ptyReads.foldl
-    (fun terminal bytes => Terminal.feedFinal terminal ⟨bytes.toArray⟩) initial
+  let observedAt := turn.drain.elim turn.now (fun drain => min turn.now drain.request.startedAt)
+  let episodes := updated.elim state.interactionEpisodes fun result =>
+    observeInteraction state.scenario state.interactionEpisodes observedAt (Terminal.snapshot result.1)
+  let (terminal, episodes) := turn.ptyReads.foldl (fun (terminal, episodes) bytes =>
+    let (next, frames) := Terminal.feed terminal ⟨bytes.toArray⟩
+    (next, frames.foldl (fun current frame => observeInteraction state.scenario current observedAt frame) episodes))
+    (initial, episodes)
+  let interactionEpisodes := if turn.drain.isNone then recheckInteraction state.scenario episodes turn.now terminal
+    else episodes
   let seq := (Terminal.snapshot terminal).screenSeq
   let (outer, _) := OuterInput.step state.outer turn.now .tick seq
   let outer := turn.outerReads.foldl
@@ -402,6 +446,8 @@ def ingest (state : State) (turn : Turn) : State × List Effect :=
       resizeSeq
       outer
       childOutputWatermark
+      interactionEpisodes
+      fatalDrain := none
       drainProof := none },
     diagnostics ++ turn.ptyReads.map .forwardedOutput)
 
@@ -485,8 +531,8 @@ def fence (state : State) (owner : Lifecycle.Ownership) : State × List Effect :
 
 def applyAccounting (state : State) (pending : Accounting) (reply : Response) :
     State × List Effect :=
-  match reply with
-  | .storage .committed | .storage (.lostReply true) =>
+  match reply.accountingDecision with
+  | .committed | .committedWithoutReply =>
     match committed : Queue.complete state.queued pending.reservation pending.completedAt with
     | .error _ => fence state pending.owner
     | .ok rows =>
@@ -499,15 +545,18 @@ def applyAccounting (state : State) (pending : Accounting) (reply : Response) :
           (state.queueSnapshot key) committed
         pending := none
         frozen }
-      if reply == .storage .committed then (recorded, []) else fence recorded pending.owner
-  | .storage .contention | .storage .rolledBack | .noResponse => (state, [])
-  | _ => fence state pending.owner
+      if reply.accountingDecision == .committed then (recorded, []) else fence recorded pending.owner
+  | .retry => (state, [])
+  | .fenced discard _ =>
+    let stopped := fence state pending.owner
+    (stopped.1, (if discard then [.discardAccountingConnection] else []) ++ stopped.2)
 
 theorem applyAccounting_result (state : State) (pending : Accounting) (reply : Response) :
     let next := (applyAccounting state pending reply).1
     next.messages = state.messages ∧ next.writes = state.writes ∧ next.scenario = state.scenario ∧
       (next.queued = state.queued ∨
-        ((reply = .storage .committed ∨ reply = .storage (.lostReply true)) ∧
+        ((reply.accountingDecision = .committed ∨
+            reply.accountingDecision = .committedWithoutReply) ∧
           Queue.complete state.queued pending.reservation pending.completedAt = .ok next.queued)) := by
   dsimp only
   unfold applyAccounting
@@ -585,9 +634,9 @@ def drainTransport (state : State) (turn : Turn) : State × List Effect := Id.ru
     outer := state.outer
     childOutputSeq := state.childOutputWatermark
     resizeSeq := state.resizeSeq }
-  match Drain.run input.config transport input.request input.rounds with
+  match Drain.runObserved input.config transport input.request input.rounds with
   | .error reason => return (state, [.diagnostic reason])
-  | .ok result =>
+  | .ok (result, observations) =>
     let (drainState, drainProof) := Drain.take result.state
     let output := input.rounds.flatMap fun round => round.facts.filterMap fun fact =>
       match fact.endpoint, fact.reply with
@@ -597,11 +646,18 @@ def drainTransport (state : State) (turn : Turn) : State × List Effect := Id.ru
     let effects := match result.outcome with
       | .failed reason diagnostics => output ++ (reason :: diagnostics).map .diagnostic
       | _ => output
+    let episodes := observations.frames.foldl (fun current (atTime, frame) =>
+      observeInteraction state.scenario current atTime frame) state.interactionEpisodes
+    let interactionEpisodes := match result.outcome with
+      | .failed .. => episodes
+      | _ => recheckInteraction state.scenario episodes turn.now drainState.terminal
     return ({ state with
       terminal := drainState.terminal
       outer := drainState.outer
       childOutputWatermark := drainState.childOutputSeq
       drainState := some drainState
+      interactionEpisodes
+      fatalDrain := observations.fatalFailure
       drainProof }, effects)
 
 private def quiescentDrain (state : State) (turn : Turn) : Bool :=
@@ -642,6 +698,24 @@ def recordWrite (state : State) (id : RequestId) (write : WriteRequest)
     (result : WriteResult) : State × WriteRecord :=
   let record : WriteRecord := ⟨id, write, result⟩
   ({ state with writes := state.writes ++ [record] }, record)
+
+def abandonOutstandingStep (turn : Turn) (state : State) (entry : RequestId × Request) : State :=
+  let (id, request) := entry
+  match request with
+  | .ptyWrite write =>
+    let logged := recordWrite state id write .possibleIO
+    let recorded := logged.1
+    let evidence := logged.2
+    match write.target with
+    | .message _ =>
+      let notification := recorded.notification.map fun active =>
+        if write.stage == .literal && active.write.target == write.target then
+          { active with effective := true }
+        else active
+      let next := { recorded with notification }
+      journal state next turn (.write evidence)
+    | _ => recorded
+  | _ => state
 
 theorem recordWrite_fields (state : State) (id : RequestId) (write : WriteRequest) (result : WriteResult) :
     let (next, record) := recordWrite state id write result
@@ -711,6 +785,9 @@ def stopNotification (state : State) (turn : Turn) (active : Notification)
     | some stamp => (Request.uncertain owner reservation stamp, Queue.uncertain state.queued reservation stamp)
     | none => (.release owner reservation, Queue.release state.queued reservation)
   let sent := request state turn planned.1
+  if sent.response == .processLost then
+    let fenced := fence sent.state owner
+    return (journal sent.state fenced.1 turn .fence, [sent.effect])
   let result : TransactionResult := match sent.response with | .storage result => result | _ => .failed
   let action := match attempt with
     | some stamp => MessageAction.interrupt reservation stamp result
@@ -833,6 +910,8 @@ def advanceNotification (state : State) (turn : Turn) (active : Notification)
       let attemptEvidence := active.attemptedAt.map fun attemptedAt =>
         (⟨active.reservation, attemptedAt⟩ : Queue.Attempt)
       let sent := request { state with notification := some active, attemptEvidence } turn (.ptyWrite write) (some preview)
+      if sent.response == .processLost then
+        return (abandonOutstandingStep turn sent.state (sent.id, .ptyWrite write), [sent.effect])
       let some result := writeResult sent.response | return (sent.state, [sent.effect])
       let (next, effects) := resolveNotificationWrite sent.state turn active sent.id write result
       return (next, sent.effect :: effects)
@@ -918,6 +997,8 @@ def serviceClosing (state : State) (turn : Turn) : State × List Effect := Id.ru
   let some write := closing.request turn.now |
     return (journalCrash state { state with closing := none, status := .completed 1 } turn, [.exit 1])
   let sent := request state turn (.ptyWrite write)
+  if sent.response == .processLost then
+    return (abandonOutstandingStep turn sent.state (sent.id, .ptyWrite write), [sent.effect])
   let some result := writeResult sent.response | return (sent.state, [sent.effect])
   let (next, effects) := resolveClosing sent.state turn closing sent.id write result
   return (next, sent.effect :: effects)
@@ -984,7 +1065,13 @@ def serviceEnter (state : State) (turn : Turn) (due : Due) (editor : Editor.Insp
 
 def lateReply (state : State) (turn : Turn) (reply : Reply)
     (allowLiteralCompletion : Bool) : State × List Effect := Id.run do
+  if state.processLost then return (state, [])
   if !state.awaiting.contains (reply.id, reply.request) then return (state, [])
+  if reply.response == .processLost then
+    let state := { state with
+      processLost := true
+      awaiting := state.awaiting.filter (· != (reply.id, reply.request)) }
+    return (abandonOutstandingStep turn state (reply.id, reply.request), [])
   let .ptyWrite write := reply.request | return (state, [])
   let some result := writeResult reply.response | return (state, [])
   let state := { state with awaiting := state.awaiting.filter (· != (reply.id, reply.request)) }
@@ -1009,26 +1096,23 @@ def lateReply (state : State) (turn : Turn) (reply : Reply)
   | _, _ => pure ()
   return (state, [.diagnostic "PTY response arrived after its stage authority ended"])
 
-def abandonOutstandingStep (turn : Turn) (state : State) (entry : RequestId × Request) : State :=
-  let (id, request) := entry
-  match request with
-  | .ptyWrite write =>
-    let logged := recordWrite state id write .possibleIO
-    let recorded := logged.1
-    let evidence := logged.2
-    match write.target with
-    | .message _ =>
-      let notification := recorded.notification.map fun active =>
-        if write.stage == .literal && active.write.target == write.target then
-          { active with effective := true }
-        else active
-      let next := { recorded with notification }
-      journal state next turn (.write evidence)
-    | _ => recorded
-  | _ => state
-
 def abandonOutstanding (state : State) (turn : Turn) : State :=
   state.awaiting.foldl (abandonOutstandingStep turn) { state with awaiting := [] }
+
+def finishProcessLoss (state : State) (turn : Turn) : State :=
+  let observed := abandonOutstanding state turn
+  journalCrash observed { observed with
+    status := .lost
+    processLost := true
+    fenced := true
+    transportStopped := false
+    notification := none
+    frozen := none
+    enter := none
+    closing := none
+    pending := none
+    drainProof := none
+    input := InputService.retire observed.input } turn
 
 theorem abandonOutstandingStep_queued (turn : Turn) (state : State) (entry : RequestId × Request) :
     (abandonOutstandingStep turn state entry).queued = state.queued := by
@@ -1047,8 +1131,209 @@ theorem abandonOutstanding_queued (state : State) (turn : Turn) :
       rw [List.foldl_cons, induction, abandonOutstandingStep_queued]
   exact invariant state.awaiting { state with awaiting := [] }
 
+theorem abandonOutstandingStep_scenario (turn : Turn) (state : State) (entry : RequestId × Request) :
+    (abandonOutstandingStep turn state entry).scenario = state.scenario := by
+  obtain ⟨id, request⟩ := entry
+  cases request <;> try rfl
+  next write =>
+    cases target : write.target <;> simp [abandonOutstandingStep, target, recordWrite, journal]
+
+theorem abandonOutstanding_scenario (state : State) (turn : Turn) :
+    (abandonOutstanding state turn).scenario = state.scenario := by
+  have invariant (entries : List (RequestId × Request)) (start : State) :
+      (entries.foldl (abandonOutstandingStep turn) start).scenario = start.scenario := by
+    induction entries generalizing start with
+    | nil => rfl
+    | cons entry rest induction =>
+      rw [List.foldl_cons, induction, abandonOutstandingStep_scenario]
+  exact invariant state.awaiting { state with awaiting := [] }
+
+theorem abandonOutstanding_awaiting (state : State) (turn : Turn) :
+    (abandonOutstanding state turn).awaiting = [] := by
+  have invariant (entries : List (RequestId × Request)) (start : State) :
+      (entries.foldl (abandonOutstandingStep turn) start).awaiting = start.awaiting := by
+    induction entries generalizing start with
+    | nil => rfl
+    | cons entry rest induction =>
+      rw [List.foldl_cons, induction]
+      obtain ⟨id, operation⟩ := entry
+      cases operation <;> try rfl
+      case ptyWrite write =>
+        cases target : write.target <;> simp [abandonOutstandingStep, target, recordWrite, journal]
+  exact invariant state.awaiting { state with awaiting := [] }
+
+theorem finishProcessLoss_queued (state : State) (turn : Turn) :
+    (finishProcessLoss state turn).queued = state.queued :=
+  abandonOutstanding_queued state turn
+
+theorem finishProcessLoss_down (state : State) (turn : Turn) :
+    (finishProcessLoss state turn).messagePhase = .down := rfl
+
+theorem finishProcessLoss_scenario (state : State) (turn : Turn) :
+    (finishProcessLoss state turn).scenario = state.scenario :=
+  abandonOutstanding_scenario state turn
+
+theorem finishProcessLoss_awaiting (state : State) (turn : Turn) :
+    (finishProcessLoss state turn).awaiting = [] :=
+  abandonOutstanding_awaiting state turn
+
+inductive ShutdownInputTrail (before : InputService.State) : InputService.State → Prop where
+  | same : ShutdownInputTrail before before
+  | replace {input : InputService.State} {entry : InputService.Entry}
+      (prior : ShutdownInputTrail before input) (found : input.entry entry.key = some entry)
+      (edit : Housekeeping.ShutdownEdit entry) :
+      ShutdownInputTrail before (Housekeeping.replaceEntry input edit.next)
+
+inductive ShutdownInputEffect where
+  | request (id : RequestId) (receipt : ReceiptRequest)
+  | result (receipt : Receipt) (cause : Option String)
+  | diagnostic (cause : String)
+
+def ShutdownInputEffect.toEffect : ShutdownInputEffect → Effect
+  | .request id receipt => .request id (.receipt receipt)
+  | .result receipt cause => .inputResult receipt.key receipt.row cause receipt.metadata
+  | .diagnostic cause => .diagnostic cause
+
+structure ShutdownInputs (before : InputService.State) (first : Nat) where
+  input : InputService.State
+  trail : ShutdownInputTrail before input
+  occurrence : Nat
+  monotone : first ≤ occurrence
+  effects : List ShutdownInputEffect := []
+  failed : Bool := false
+  lost : Bool := false
+
+private def ShutdownInputs.fail (work : ShutdownInputs before first) (cause : String) :
+    ShutdownInputs before first :=
+  { work with failed := true, effects := work.effects ++ [.diagnostic cause] }
+
+private def shutdownReceipt (turn : Turn) (channel : Nat) (work : ShutdownInputs before first)
+    (receipt : ReceiptRequest) : ShutdownInputs before first × Response :=
+  let id : RequestId := ⟨channel, work.occurrence⟩
+  let response := ((turn.replies.find? fun reply =>
+    reply.id == id && reply.request == .receipt receipt).map (·.response)).getD .noResponse
+  ({ work with
+    occurrence := work.occurrence + 1
+    monotone := Nat.le_succ_of_le work.monotone
+    effects := work.effects ++ [.request id receipt]
+    lost := response == Response.processLost }, response)
+
+private def installShutdownEntry (work : ShutdownInputs before first)
+    (found : work.input.entry entry.key = some entry) (edit : Housekeeping.ShutdownEdit entry)
+    (publish : Bool) : ShutdownInputs before first :=
+  { work with
+    input := Housekeeping.replaceEntry work.input edit.next
+    trail := .replace work.trail found edit
+    effects := if publish then
+      work.effects ++ [.result edit.next.receipt edit.next.finishReason]
+      else work.effects }
+
+private theorem shutdownEntryKey {input : InputService.State} {key : OperationKey}
+    {entry : InputService.Entry} (found : input.entry key = some entry) : entry.key = key := by
+  have compared : (entry.key == key) = true :=
+    List.find?_some (p := fun (stored : InputService.Entry) => stored.key == key) found
+  exact beq_iff_eq.mp compared
+
+private def readShutdownSource (owner : Lifecycle.Ownership) (turn : Turn) (channel : Nat)
+    (work : ShutdownInputs before first) (key : OperationKey) : ShutdownInputs before first :=
+  match found : work.input.entry key with
+  | none => work.fail "queued shutdown receipt is missing"
+  | some entry =>
+    match entry.current.live with
+    | .pending .beginAttempt _ | .pending .restore _ =>
+      let (issued, response) := shutdownReceipt turn channel work (.read entry.identity)
+      match response with
+      | .processLost => issued
+      | .receipt (some (identity, row)) metadata =>
+        match Housekeeping.shutdownPending entry owner turn.now ⟨key, identity, row, metadata⟩ with
+        | .ok edit =>
+          installShutdownEntry { issued with input := work.input, trail := work.trail }
+            ((shutdownEntryKey found).symm ▸ found) edit false
+        | .error cause => issued.fail cause
+      | _ => issued.fail "ordinary shutdown requires a confirmed deferred receipt row"
+    | _ => work
+
+private def closeOrdinaryEntry (owner : Lifecycle.Ownership) (turn : Turn) (channel : Nat)
+    (work : ShutdownInputs before first) (key : OperationKey) : ShutdownInputs before first := Id.run do
+  if work.failed || work.lost then return work
+  let work := readShutdownSource owner turn channel work key
+  if work.failed || work.lost then return work
+  let ⟨entry, found⟩ ← match found : work.input.entry key with
+    | none => return work.fail "queued shutdown receipt is missing"
+    | some entry => pure (⟨entry, found⟩ : {entry // work.input.entry key = some entry})
+  have atEntry : work.input.entry entry.key = some entry := (shutdownEntryKey found).symm ▸ found
+  let possible := entry.group.isSome
+  let (source, reason) := match entry.current.live with
+    | .pending (.settle source) _ => (source, entry.finishReason.getD "runner_stopped")
+    | _ => (if entry.current.row == Input.Row.ready then Input.Source.ready else Input.Source.inProgress, "runner_stopped")
+  let alreadySettled := entry.current.row == Input.Row.settled .notSubmitted
+  let row := if possible then Input.Row.uncertain else .settled .notSubmitted
+  let metadata := if possible then { entry.metadata with stopCause := some .runnerStopped }
+    else entry.metadata.cancel reason
+  let operation := if possible then ReceiptRequest.record entry.identity row metadata
+    else if alreadySettled then .read entry.identity
+    else .deferred entry.identity (.settle source) metadata
+  let expected : Receipt := ⟨entry.key, entry.identity, row, metadata⟩
+  let planned ← match
+      (if possible then Housekeeping.shutdownPossible entry owner expected
+       else Housekeeping.shutdownZeroByte entry owner turn.now expected) with
+    | .error cause => return work.fail cause
+    | .ok edit => pure edit
+  let (issued, response) := shutdownReceipt turn channel work operation
+  if issued.lost then return issued
+  let install := fun (output : ShutdownInputs before first)
+      (edit : Housekeeping.ShutdownEdit entry) (publish : Bool) =>
+    installShutdownEntry { output with input := work.input, trail := work.trail } atEntry edit publish
+  let (observed, confirmed, lostAck) ← match response with
+    | .storage .committed => pure (issued, some expected, false)
+    | .receipt (some (identity, row)) metadata =>
+      if alreadySettled then pure (issued, some (Receipt.mk key identity row metadata), false)
+      else return issued.fail "ordinary shutdown expected a receipt transaction result"
+    | .storage (.lostReply true) =>
+      let (checked, observed) := shutdownReceipt turn channel issued (.read entry.identity)
+      let confirmed : Option Receipt := match observed with
+        | .receipt (some (identity, row)) metadata => some ⟨key, identity, row, metadata⟩
+        | _ => none
+      pure (checked, confirmed, true)
+    | _ => return issued.fail "ordinary shutdown receipt transaction did not commit"
+  if lostAck && confirmed != some expected then
+    let committed := if possible then Housekeeping.shutdownPossible entry owner expected
+      else Housekeeping.shutdownZeroByteCommitted entry owner turn.now expected
+    match committed with
+    | .error cause => return if observed.lost then observed else observed.fail cause
+    | .ok edit =>
+      let preserved := install observed edit false
+      return if preserved.lost then preserved else preserved.fail "ordinary shutdown receipt could not be confirmed"
+  let some confirmed := confirmed | return observed.fail "ordinary shutdown receipt could not be confirmed"
+  unless confirmed == expected do return observed.fail "shutdown receipt differs from the exact committed result"
+  if possible || !lostAck then return install observed planned true
+  match Housekeeping.shutdownZeroByte entry owner turn.now confirmed true with
+  | .error cause => return observed.fail cause
+  | .ok edit => return install observed edit true
+
+def shutdownOrdinary (state : State) (turn : Turn) : ShutdownInputs state.input state.occurrence :=
+  let initial : ShutdownInputs state.input state.occurrence :=
+    ⟨state.input, .same, state.occurrence, Nat.le_refl _, [], false, false⟩
+  let active := state.input.entries.filterMap fun entry =>
+    if ((entry.metadata.deferred.isSome || entry.group.isSome) && entry.current.row == .inProgress) ||
+        entry.finalizing then some entry.key
+    else none
+  let keys := (active ++ state.input.fifo).eraseDups
+  if keys.isEmpty then initial
+  else if turn.owner == .verified state.scenario.owner then
+    keys.foldl (closeOrdinaryEntry state.scenario.owner turn state.requestChannel) initial
+  else initial.fail "ordinary shutdown receipt transaction requires the live owner"
+
+@[spec_entry] theorem shutdownOrdinary_occurrence (state : State) (turn : Turn) :
+    state.occurrence ≤ (shutdownOrdinary state turn).occurrence :=
+  (shutdownOrdinary state turn).monotone
+
 def shutdown (state : State) (turn : Turn) : State × List Effect :=
   let state := abandonOutstanding state turn
+  let stopped := shutdownOrdinary state turn
+  let ordinaryEffects := stopped.effects.map ShutdownInputEffect.toEffect
+  let state := { state with input := stopped.input, occurrence := stopped.occurrence }
+  if stopped.lost then (finishProcessLoss state turn, ordinaryEffects) else
   let (snapshot, errors) : { rows : List Storage.MessageRow //
       (∀ key, Queue.Snapshot rows key) ∧ MessageRows state.queued .retire rows } × List Effect :=
     if turn.owner == .verified state.scenario.owner ||
@@ -1059,7 +1344,8 @@ def shutdown (state : State) (turn : Turn) : State × List Effect :=
           MessageRows.retired committed⟩, [])
       | .error cause => (⟨state.queued, state.queueSnapshot, .unchanged⟩, [Effect.diagnostic cause.message])
     else (⟨state.queued, state.queueSnapshot, .unchanged⟩, [.diagnostic "preview retirement requires verified prior owner termination"])
-  let result := Lifecycle.runnerExitStatus turn.nativeExit (turn.cleanupComplete && errors.isEmpty)
+  let result := Lifecycle.runnerExitStatus turn.nativeExit
+    (turn.cleanupComplete && errors.isEmpty && !stopped.failed)
   let (status, errors) := match result with
     | .ok code => (code, errors)
     | .error cause => (1, errors ++ [Effect.diagnostic cause])
@@ -1074,7 +1360,7 @@ def shutdown (state : State) (turn : Turn) : State × List Effect :=
     attemptEvidence := if errors.isEmpty then none else state.attemptEvidence
     input := InputService.retire state.input
     status := .completed status }
-  (journal state next turn .retire snapshot.property.2, errors ++ [Effect.exit status])
+  (journal state next turn .retire snapshot.property.2, ordinaryEffects ++ errors ++ [Effect.exit status])
 
 def restartCompleted (state : State) (scenario : Scenario) : State :=
   { state with
@@ -1091,6 +1377,8 @@ def restartCompleted (state : State) (scenario : Scenario) : State :=
     enter := none
     attemptEvidence := none
     drainProof := none
+    fatalDrain := none
+    interactionEpisodes := {}
     directorRelay := none
     input := InputService.retire state.input }
 
@@ -1133,6 +1421,7 @@ def reopen (state : State) (turn : Turn) : State × List Effect := Id.run do
       ptySize := fresh.ptySize
       resizeSeq := fresh.resizeSeq
       status := .running
+      processLost := false
       fenced := false
       occupied := none
       enter := none
@@ -1141,6 +1430,8 @@ def reopen (state : State) (turn : Turn) : State × List Effect := Id.run do
       childOutputWatermark := 0
       drainState := none
       drainProof := none
+      fatalDrain := none
+      interactionEpisodes := {}
       awaiting := []
       attemptEvidence := none
       ordinaryBarrier := none
@@ -1152,6 +1443,21 @@ def reopen (state : State) (turn : Turn) : State × List Effect := Id.run do
     return (journal old next turn .restart, [])
   | .error cause, _ => return (state, [.diagnostic cause.message])
   | _, .error cause => return (state, [.diagnostic cause])
+
+def entryAdmissible (state : State) (turn : Turn) : Bool :=
+  let active := match turn.reopen with
+    | none => state.status == .running
+    | some scenario => canReopen state scenario turn
+  let replacement := turn.reopen.filter (·.owner != state.scenario.owner)
+  let invocation := replacement.elim state.requestChannel (·.invocation)
+  let first := if replacement.isSome then 0 else state.occurrence
+  let opened := if turn.reopen.isSome then (reopen state turn).1 else state
+  active && state.clock ≤ turn.now && !(turn.paneLocked && turn.paneBusy) &&
+    turn.drain.all (fun drain => state.clock ≤ drain.request.startedAt) &&
+    turn.validReplySupply && directorOwnershipConsistent opened turn && directorObservationsAdmissible opened turn &&
+    (turn.replies.all (fun reply => state.awaiting.contains (reply.id, reply.request) ||
+      (reply.id.invocation == invocation && first ≤ reply.id.occurrence)) &&
+      turn.resize.all (fun (rows, cols) => 0 < rows && rows ≤ 65535 && 0 < cols && cols ≤ 65535))
 
 def deliveryCapability (scenario : Scenario) (turn : Turn) (kind : Input.Kind) : Delivery.Capability :=
   let version := match turn.nativeCapability with
@@ -1186,6 +1492,9 @@ def ordinaryContext (state : State) (turn : Turn) (editor : Editor.Inspection)
     editorEligible := editor.ordinaryEligible
     editorFits := fun input => editor.fitsOrdinary input.kind (rendered input)
     deliveryCapability := capability
+    activeEpisode := state.interactionEpisodes.active.map (·.sequence)
+    measuredInteraction := Detector.measuredInteraction state.interactionEpisodes
+    fatalDrain := state.fatalDrain
     observerReady := state.drainProof.all (fun proof => !proof.health.degraded) &&
       state.drainState.all (fun drain => !drain.parserFenced && drain.observationRemainder.isNone)
     notificationOccupied := notificationOwns
@@ -1194,7 +1503,7 @@ def ordinaryContext (state : State) (turn : Turn) (editor : Editor.Inspection)
     drainedChildOutput := requestDrainReady state turn && state.childOutputWatermark > 0 &&
       state.childOutputWatermark == frame.screenSeq
     manualPending := OuterInput.manualPending state.outer frame.screenSeq
-    fenced := state.fenced || state.housekeeping.fenced
+    fenced := observedLost state turn || state.housekeeping.fenced
     comparison := fun input =>
       if editor.occupancy == .suggestion then .suggestion
       else editor.compare input.kind (rendered input)
@@ -1208,7 +1517,7 @@ def serviceOrdinary (state : State) (turn : Turn) (editor : Editor.Inspection)
     (notificationOwns : Bool) : State × List Effect :=
   let frame := snapshot state
   let context := ordinaryContext state turn editor notificationOwns
-  if state.scenario.role != .member || !turn.service || state.transportStopped then (state, [])
+  if state.scenario.role != .member || !turn.service || state.transportStopped || state.processLost then (state, [])
   else match InputService.service state.input context (ordinaryRequestTurn context turn) with
     | .error cause => (state, [.diagnostic cause])
     | .ok (input, effects, writes) =>
@@ -1221,15 +1530,24 @@ def serviceOrdinary (state : State) (turn : Turn) (editor : Editor.Inspection)
         occurrence := state.occurrence + requests
         writes := state.writes ++ writes
         drainProof := if usedDrain then none else state.drainProof
-        ordinaryBarrier }, effects)
+        ordinaryBarrier
+        processLost := effects.any (fun effect =>
+          match effect with
+          | .request id request => turn.replies.any fun reply =>
+            reply.id == id && reply.request == request && reply.response == .processLost
+          | _ => false) }, effects)
+
+def ordinaryBlocksPreview (state : State) : Bool :=
+  state.input.inputFenced || state.input.bookkeepingPending
 
 def ordinaryOwns (state : State) : Bool :=
-  state.housekeeping.fenced || !state.input.fifo.isEmpty ||
+  ordinaryBlocksPreview state || state.housekeeping.fenced || !state.input.fifo.isEmpty ||
     state.input.entries.any InputService.Entry.active ||
     Housekeeping.dispatchBlocked state.input state.scenario.owner
 
 def serviceHousekeeping (state : State) (turn : Turn) : State × List Effect :=
-  if state.scenario.role != .member || !state.owns turn || !turn.service || turn.shutdown then (state, [])
+  if state.scenario.role != .member || turn.owner != .verified state.scenario.owner ||
+      !turn.service || turn.shutdown then (state, [])
   else if turn.housekeeping.any (fun evidence => evidence.expected.owner != state.scenario.owner) then
     (state, [.diagnostic "housekeeping target does not match the runner"])
   else
@@ -1317,7 +1635,8 @@ def finishDirectorStatus (before state : State) (turn : Turn) (drainedAtDecision
     return ({ state with directorRelay := some { relay with status } }, effects.map .directorStatus)
 
 def finishPrepared (before state : State) (turn : Turn) (drainedAtDecision : Bool) : State × List Effect :=
-  if state.transportStopped then
+  if state.processLost then (finishProcessLoss state turn, [])
+  else if state.transportStopped then
     let director := beginDirectorStatus state { turn with shutdown := true }
     let stopped := { director.1 with
       status := .completed 1
@@ -1328,6 +1647,7 @@ def finishPrepared (before state : State) (turn : Turn) (drainedAtDecision : Boo
 
 def prepareTransport (before : State) (turn : Turn) : State × List Effect :=
   let opening := reopen before turn
+  if opening.1.processLost then opening else
   let housekeeping := serviceHousekeeping opening.1 turn
   let output := ingest housekeeping.1 turn
   let state := if observedLost output.1 turn then
@@ -1349,10 +1669,10 @@ structure PreparedInbox where
   drainReady : Bool
 
 def drainInbox (state : State) (turn : Turn) : State × List Effect :=
-  if state.transportStopped then (state, []) else drainTransport state turn
+  if state.transportStopped || state.processLost then (state, []) else drainTransport state turn
 
 def beginInboxStatus (state : State) (turn : Turn) : State × List Effect :=
-  if state.transportStopped then (state, []) else beginDirectorStatus state turn
+  if state.transportStopped || state.processLost then (state, []) else beginDirectorStatus state turn
 
 @[spec_entry] def ordinaryBarrierCleared (state : State) (editor : Editor.Inspection) : Bool :=
   editor.cleared && state.ordinaryBarrier.any (· < state.childOutputWatermark) &&
@@ -1360,7 +1680,7 @@ def beginInboxStatus (state : State) (turn : Turn) : State × List Effect :=
 
 def prepareInbox (state : State) (turn : Turn) : PreparedInbox :=
   let closed := serviceClosing state turn
-  let human := if closed.1.status == .running && !closed.1.transportStopped then
+  let human := if closed.1.status == .running && !closed.1.transportStopped && !closed.1.processLost then
     forwardHuman closed.1 turn else (closed.1, [])
   let drainedOutput := drainInbox human.1 turn
   let status := beginInboxStatus drainedOutput.1 turn
@@ -1410,7 +1730,8 @@ private theorem ordinary_accounting_free (state : State) (turn : Turn) (editor :
     (serviceOrdinary state turn editor notificationOwns).2.filter isZeroWaitAccounting = [] := by
   apply filter_accounting_free
   intro id pending
-  by_cases blocked : (state.scenario.role != .member || !turn.service || state.transportStopped) = true
+  by_cases blocked : (state.scenario.role != .member || !turn.service ||
+      state.transportStopped || state.processLost) = true
   · simp [serviceOrdinary, blocked]
   · cases observed : InputService.service state.input
       (ordinaryContext state turn editor notificationOwns)
@@ -1476,8 +1797,10 @@ private theorem finishPrepared_accounting_free (before state : State) (turn : Tu
     (finishPrepared before state turn drained).2.filter isZeroWaitAccounting = [] := by
   unfold finishPrepared
   split
-  · simp [List.filter_append, director_begin_accounting_free, isZeroWaitAccounting]
-  · exact director_finish_accounting_free before state turn drained
+  · rfl
+  · split
+    · simp [List.filter_append, director_begin_accounting_free, isZeroWaitAccounting]
+    · exact director_finish_accounting_free before state turn drained
 
 private theorem housekeeping_accounting_free (state : State) (turn : Turn) :
     (serviceHousekeeping state turn).2.filter isZeroWaitAccounting = [] := by
@@ -1499,9 +1822,7 @@ private theorem closingReply_accounting_free (state : State) (turn : Turn) (clos
 private theorem closing_accounting_free (state : State) (turn : Turn) :
     (serviceClosing state turn).2.filter isZeroWaitAccounting = [] := by
   unfold serviceClosing
-  repeat' first | rfl | (dsimp only) | split
-  rename_i closing _ _ _ _ write _ _ result _
-  exact closingReply_accounting_free (request state turn (.ptyWrite write)).state turn closing state.nextId write result
+  repeat' first | rfl | apply closingReply_accounting_free | (dsimp only) | split
 
 private theorem drain_accounting_free (state : State) (turn : Turn) :
     (drainTransport state turn).2.filter isZeroWaitAccounting = [] := by
@@ -1553,6 +1874,9 @@ private theorem transport_accounting_free (state : State) (turn : Turn)
     (waiting : state.pending.isSome = true) :
     (prepareTransport state turn).2.filter isZeroWaitAccounting = [] := by
   unfold prepareTransport
+  dsimp only
+  split
+  · exact opening_accounting_free _ _
   have noLiteral : state.pending.isNone = false := by
     cases h : state.pending <;> simp [h] at waiting ⊢
   simp only [noLiteral]
@@ -1574,18 +1898,25 @@ private theorem transport_accounting_free (state : State) (turn : Turn)
 
 def serviceInbox (prepared : PreparedInbox) (turn : Turn) : State × List Effect := Id.run do
   let ⟨state, _, due, editor, released, _⟩ := prepared
-  if state.transportStopped then return (state, [])
+  if state.transportStopped || state.processLost then return (state, [])
   if state.pending.isSome then
     let (next, accounted) := servicePending state turn { due with regular := false }
     let (next, ordinary) := serviceOrdinary next turn editor true
     return (next, accounted ++ ordinary)
   if state.status != .running || !turn.service || state.closing.isSome || state.fenced then
+    if state.fenced && state.status == .running && turn.service && state.closing.isNone then
+      let notificationOwns := state.notification.isSome || state.occupied.isSome || state.frozen.isSome
+      return serviceOrdinary state turn editor notificationOwns
     return (state, [])
+  if turn.receiptControl.isSome || ordinaryBlocksPreview state then
+    let notificationOwns := state.notification.isSome || state.occupied.isSome || state.frozen.isSome
+    return serviceOrdinary state turn editor notificationOwns
   let (state, entered, consumesTurn) := serviceEnter state turn due editor
   if consumesTurn then return (state, entered)
   let notificationOwns := state.notification.isSome || state.occupied.isSome || state.frozen.isSome
   let (state, ordinary) := serviceOrdinary state turn editor notificationOwns
   let effects := entered ++ ordinary
+  if state.processLost || ordinaryBlocksPreview state then return (state, effects)
   if let some active := state.notification then
     let (next, written) := advanceNotification state turn active false
     return (next, effects ++ written)
@@ -1600,21 +1931,47 @@ def entryDue (state : State) (turn : Turn) : Due :=
 
 def service (before : State) (turn : Turn) : State × List Effect :=
   let transported := prepareTransport before turn
-  if turn.shutdown then
+  if transported.1.processLost then
+    (finishProcessLoss transported.1 turn, transported.2)
+  else if turn.shutdown then
     let director := beginDirectorStatus transported.1 turn
     let ended := shutdown director.1 turn
     (ended.1, transported.2 ++ director.2 ++ ended.2)
   else
     let prepared := prepareInbox transported.1 turn
-    let worked := match accountingRequest before turn (entryDue before turn) with
+    let worked := match if prepared.state.processLost then none
+        else accountingRequest before turn (entryDue before turn) with
       | some (.account pending _) => serviceMandatory prepared turn pending
       | _ => serviceInbox prepared turn
     let published := finishPrepared before worked.1 turn prepared.drainReady
     (published.1, transported.2 ++ prepared.effects ++ worked.2 ++ published.2)
 
+@[spec_entry] def intakeObserved (effects : List Effect) (turn : Turn) : Bool :=
+  match turn.receiptControl, turn.submissions with
+  | none, [] => true
+  | some control, [] => !turn.shutdown && effects.any fun
+    | .receiptControlResult key _ => key == control.key
+    | .request _ (.receipt (.read identity ..))
+    | .request _ (.receipt (.record identity ..)) =>
+      identity.key == control.key.key && identity.run == control.key.run
+    | _ => false
+  | none, [payload] => !turn.shutdown && effects.any fun
+    | .request _ (.receipt (.insert identity ..)) => identity.key == payload.operationKey
+    | .inputResult key .. => key.key == payload.operationKey
+    | _ => false
+  | _, _ => false
+
 def correlatedResponses (state : State) (effects : List Effect) (turn : Turn) : Bool :=
-  turn.replies.all fun reply => state.awaiting.contains (reply.id, reply.request) ||
-    effects.contains (.request reply.id reply.request)
+  let prior := (reopen state turn).1.awaiting
+  let supplied := turn.replies.map fun reply => (reply.id, reply.request)
+  let resolving := prior.filter (fun entry => supplied.contains entry)
+  let issued := effects.filterMap fun
+    | .request id operation => some (id, operation)
+    | _ => none
+  supplied == resolving ++ issued &&
+    (turn.replies.take resolving.length).all (fun reply => (writeResult reply.response).isSome) &&
+    (turn.replies.dropLast.all (fun reply => reply.response != .processLost)) &&
+    intakeObserved effects turn
 
 def admissible (state : State) (turn : Turn) : Bool :=
   entryAdmissible state turn && correlatedResponses state (service state turn).2 turn
@@ -1631,7 +1988,10 @@ theorem pending_accounting_evaluate (state : State) (turn : Turn) (pending : Acc
     (waiting : state.pending = some pending) (regular : (entryDue state turn).regular = true)
     (owner : turn.owner = .verified state.scenario.owner)
     (original : pending.owner = state.scenario.owner) (live : state.fenced = false)
-    (active : state.status = .running) (running : turn.shutdown = false) (advanced : step state turn effects next) :
+    (active : state.status = .running) (running : turn.shutdown = false)
+    (transportLive : (prepareTransport state turn).1.processLost = false)
+    (inboxLive : (prepareInbox (prepareTransport state turn).1 turn).state.processLost = false)
+    (advanced : step state turn effects next) :
     ∃ id, Effect.request id (.account pending 0) ∈ effects := by
   have required : accountingRequest state turn (entryDue state turn) = some (.account pending 0) := by
     simp [accountingRequest, waiting, regular, owner, original, live, active, running, State.owns]
@@ -1641,7 +2001,7 @@ theorem pending_accounting_evaluate (state : State) (turn : Turn) (pending : Acc
   let published := finishPrepared state worked.1 turn prepared.drainReady
   have serviced : service state turn =
       (published.1, transported.2 ++ prepared.effects ++ worked.2 ++ published.2) := by
-    simp [service, running, required, transported, prepared, worked, published]
+    simp [service, running, required, transportLive, inboxLive, transported, prepared, worked, published]
   unfold step evaluate at advanced
   by_cases valid : admissible state turn = true
   · have exactResult : service state turn = (next, effects) := by
@@ -1659,7 +2019,10 @@ theorem pending_accounting_exact (state : State) (turn : Turn) (pending : Accoun
     (waiting : state.pending = some pending) (regular : (entryDue state turn).regular = true)
     (owner : turn.owner = .verified state.scenario.owner)
     (original : pending.owner = state.scenario.owner) (live : state.fenced = false)
-    (active : state.status = .running) (running : turn.shutdown = false) (advanced : step state turn effects next) :
+    (active : state.status = .running) (running : turn.shutdown = false)
+    (transportLive : (prepareTransport state turn).1.processLost = false)
+    (inboxLive : (prepareInbox (prepareTransport state turn).1 turn).state.processLost = false)
+    (advanced : step state turn effects next) :
     ∃ id, effects.filter isZeroWaitAccounting = [Effect.request id (.account pending 0)] := by
   have required : accountingRequest state turn (entryDue state turn) = some (.account pending 0) := by
     simp [accountingRequest, waiting, regular, owner, original, live, active, running, State.owns]
@@ -1669,7 +2032,7 @@ theorem pending_accounting_exact (state : State) (turn : Turn) (pending : Accoun
   let published := finishPrepared state worked.1 turn prepared.drainReady
   have serviced : service state turn =
       (published.1, transported.2 ++ prepared.effects ++ worked.2 ++ published.2) := by
-    simp [service, running, required, transported, prepared, worked, published]
+    simp [service, running, required, transportLive, inboxLive, transported, prepared, worked, published]
   unfold step evaluate at advanced
   by_cases valid : admissible state turn = true
   · have exactResult : service state turn = (next, effects) := by
@@ -1773,6 +2136,34 @@ structure Example where
 
 namespace Witness
 
+def directorTestIdentity (owner : Lifecycle.Ownership) (recipient : Int) : DirectorStatus.Identity :=
+  ⟨owner.database, "fixture-director", owner.process, ⟨6, "fixture-native"⟩, 1, recipient⟩
+
+def directorTestHost (identity : DirectorStatus.Identity) (now : Nat) (publish : Bool) : DirectorHost :=
+  let namespaceEvidence : DirectorStatus.NamespaceEvidence :=
+    ⟨⟨"directory", false, 1000, 0o755, ⟨1, 20⟩⟩,
+      ⟨"directory", false, 1000, 0o700, ⟨1, 21⟩⟩,
+      ⟨"regular", false, 1000, 0o600, ⟨1, 22⟩⟩, ByteArray.empty⟩
+  { platform := .linux
+    uid := 1000
+    bindingObservation := some (now, .verified (some identity))
+    publication := if publish then
+      some ⟨.ok identity.database, identity.session, identity.fleet, .ok 1, now⟩ else none
+    bind := some ⟨namespaceEvidence, true, false, .error "fixture listener unavailable"⟩ }
+
+def directorTestOpening (identity : DirectorStatus.Identity) (now : Nat) : List Effect :=
+  let binding := [DirectorStatus.Effect.readBinding (now + 200), .finishBindingRead]
+  let namespaceEffect := match DirectorStatus.namespacePath .linux identity,
+      Lifecycle.runtimePaths identity.database 1 with
+    | .ok _, .ok paths => [.initializeNamespace paths.namespaceDir]
+    | _, _ => []
+  (binding ++ namespaceEffect).map .directorStatus
+
+def directorTestPublicationEffects (identity : DirectorStatus.Identity) (now : Nat)
+    (sample : DirectorStatus.Sample) : List Effect :=
+  [.directorStatus (.updateSample identity.session identity.fleet (now + 200) sample),
+    .directorStatus .commitSample]
+
 private def owner : Lifecycle.Ownership :=
   ⟨⟨"/cafleet.db", "instance", ⟨1, 2⟩⟩, 3, 4, .runner, ⟨5, "start"⟩,
     ⟨1, 6⟩, ⟨1, 7⟩, "runner"⟩
@@ -1828,6 +2219,8 @@ def pendingAccounting (role : Role) : Example :=
   let writeAccounting := Request.account pending 0
   let enter := Request.ptyWrite manual
   let due := Request.account pending 0
+  let director := role == .director
+  let binding := directorTestIdentity owner 2
   let initial := { (turn 0) with
     ptyReads := [emptyFrame]
     inserts := [testRow]
@@ -1835,18 +2228,28 @@ def pendingAccounting (role : Role) : Example :=
     drainedAt := some (Terminal.snapshot proposedOutput).screenSeq
     drainAcquiredAt := some 0
     drain := some (DrainInput.quiescent 0)
+    directorStatus := if director then some (directorTestHost binding 0 true) else none
     replies := [reply 0 reserve (.storage .committed), reply 1 stage (.write accepted),
-      reply 2 writeAccounting (.storage .contention)] }
+      reply 2 writeAccounting (.accounting (.failure .commit .busy false (.succeeded true)))] }
   let submit := { (turn 50) with
     ptyReads := [writtenOutput]
     outerReads := [[13]]
     replies := [reply 3 enter (.write (.accepted 1))] }
   let clear := { turn 100 with ptyReads := [emptyFrame] }
-  let resolve := { turn 250 with replies := [reply 4 due (.storage .committed)] }
-  let observed := [Effect.forwardedOutput emptyFrame, .request ⟨1, 0⟩ reserve,
-    .request ⟨1, 1⟩ stage, .request ⟨1, 2⟩ writeAccounting,
-    .forwardedOutput writtenOutput, .request ⟨1, 3⟩ enter,
-    .forwardedOutput emptyFrame, .request ⟨1, 4⟩ due]
+  let resolve := { turn 250 with
+    directorStatus := if director then some (directorTestHost binding 250 false) else none
+    replies := [reply 4 due (.accounting (.committed true))] }
+  let initialEffects := if director then directorTestOpening binding 0 else []
+  let resolveEffects := if director then directorTestOpening binding 250 else []
+  let geometry := Detector.geometry .codex
+  let sample : DirectorStatus.Sample :=
+    ⟨reservation.reservedAt, ⟨8, 80⟩, some ⟨geometry.minRows, geometry.minCols⟩,
+      ⟨.held, "accounting_pending", some 1⟩, none⟩
+  let published := if director then directorTestPublicationEffects binding 0 sample else []
+  let observed := [Effect.forwardedOutput emptyFrame] ++ initialEffects ++
+    [.request ⟨1, 0⟩ reserve, .request ⟨1, 1⟩ stage, .request ⟨1, 2⟩ writeAccounting] ++ published ++
+    [.forwardedOutput writtenOutput, .request ⟨1, 3⟩ enter, .forwardedOutput emptyFrame] ++ resolveEffects ++
+    [.request ⟨1, 4⟩ due]
   let row := { testRow with status := "sent", statusTimestamp := reservation.reservedAt }
   let occupied : Occupied := { part, submittedAt := some submitSeq, savedClear := true }
   ⟨scenario role, start, [initial, submit, clear, resolve],
@@ -1867,6 +2270,7 @@ theorem pendingAccounting_start (role : Role) : Reachable [] [] (pendingAccounti
 end Witness
 
 attribute [spec_entry] State Observation create entryAdmissible correlatedResponses admissible Admissible request
+  finishProcessLoss shutdownOrdinary shutdown ordinaryBlocksPreview
   freshNotificationPlan
   MessageMicrostep State.messagePhase canReopen accountingRequest accountingRequest_completed applyAccounting
   beginDirectorStatus finishDirectorStatus finishPrepared ordinaryRequestTurn serviceHousekeeping

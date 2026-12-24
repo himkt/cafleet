@@ -136,6 +136,9 @@ inductive EpisodeEvent where
   | opened (episode : Episode)
   | closed (episode : Episode) (reason : String)
 
+private def candidateSettleMs : Nat := 100
+private def boundarySettleMs : Nat := 250
+
 def observeEpisode (state : EpisodeState) (now : Nat) (observation : Observation)
     (semantic : List SemanticPart) : EpisodeState × List EpisodeEvent := Id.run do
   if [Kind.permission, .question, .unknownInteraction].contains observation.kind && !semantic.isEmpty then
@@ -145,7 +148,7 @@ def observeEpisode (state : EpisodeState) (now : Nat) (observation : Observation
         return (⟨state.nextSequence, some visible, none, none⟩, [])
     let first := if let some candidate := state.candidate then
       if candidate.semantic == semantic then candidate.since else now else now
-    if first + 100 ≤ now then
+    if first + candidateSettleMs ≤ now then
       let episode := ⟨state.nextSequence, observation, observation.ruleId, semantic, true⟩
       let events := state.active.toList.map (fun active => EpisodeEvent.closed active "superseded")
       return (⟨state.nextSequence + 1, some episode, none, none⟩, events ++ [.opened episode])
@@ -157,11 +160,32 @@ def observeEpisode (state : EpisodeState) (now : Nat) (observation : Observation
       return (⟨state.nextSequence, some { active with visible := true }, none, none⟩, [])
     if observation.verified then
       let since := state.clearSince.getD now
-      if since + 250 ≤ now then
+      if since + boundarySettleMs ≤ now then
         return ({ state with active := none, candidate := none, clearSince := none }, [.closed active "not_visible"])
       return (⟨state.nextSequence, some { active with visible := false }, none, some since⟩, [])
   let obscured := state.active.map fun active => { active with visible := false }
   return (⟨state.nextSequence, obscured, none, none⟩, [])
+
+def inspectFrame (backend : Backend) (role : Role) (frame : Terminal.Snapshot) :
+    Observation × List SemanticPart :=
+  let screen := Screen.fromSnapshot frame frame.cols (some frame.cursor) (some frame.alternateScreen)
+  let candidates := interactionMatches backend screen
+  (editorObservation backend screen role candidates, fingerprint screen candidates)
+
+def observeFrame (backend : Backend) (role : Role) (episodes : EpisodeState) (now : Nat)
+    (frame : Terminal.Snapshot) : EpisodeState × List EpisodeEvent :=
+  let (observed, semantic) := inspectFrame backend role frame
+  observeEpisode episodes now observed semantic
+
+def recheckDue (episodes : EpisodeState) (now : Nat) : Bool :=
+  episodes.candidate.any (fun candidate => candidate.since + candidateSettleMs ≤ now) ||
+    episodes.clearSince.any (fun since => since + boundarySettleMs ≤ now)
+
+def measuredInteraction (episodes : EpisodeState) : Option (Nat × String) := do
+  guard episodes.candidate.isNone
+  let active ← episodes.active
+  guard active.visible
+  return (active.sequence, active.liveRule)
 
 def closeEpisode (state : EpisodeState) (processExited verifiedOwnerLoss : Bool) :
     EpisodeState × List EpisodeEvent :=
@@ -172,5 +196,6 @@ def closeEpisode (state : EpisodeState) (processExited verifiedOwnerLoss : Bool)
   else (state, [])
 
 attribute [spec_entry] selectRaw answerMatches stageGateMatches observeScreen observe fingerprint observeEpisode closeEpisode
+attribute [spec_entry] inspectFrame observeFrame recheckDue measuredInteraction
 
 end Detector

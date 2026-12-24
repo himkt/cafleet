@@ -146,11 +146,14 @@ theorem notificationEdit_messageLineage (state : State) (active edited : Notific
     let issuing := { state with notification := some stamped, attemptEvidence }
     let sent := request issuing turn (.ptyWrite write) (some preview)
     (advanceNotification state turn active echoChecked =
-      match writeResult sent.response with
-      | none => (sent.state, [sent.effect])
-      | some result =>
-        let (next, effects) := resolveNotificationWrite sent.state turn stamped sent.id write result
-        (next, sent.effect :: effects)) ∧
+      if sent.response == .processLost then
+        (abandonOutstandingStep turn sent.state (sent.id, .ptyWrite write), [sent.effect])
+      else
+        match writeResult sent.response with
+        | none => (sent.state, [sent.effect])
+        | some result =>
+          let (next, effects) := resolveNotificationWrite sent.state turn stamped sent.id write result
+          (next, sent.effect :: effects)) ∧
       MessageLineage sent.state ∧ sent.state.notification = some stamped ∧
       sent.state.literalAuthority sent.id stamped ∧ LiteralPin stamped write ∧
       (∀ result, stamped.effective = messageAttemptSeen (state.previewPart stamped.reservation)

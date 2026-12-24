@@ -1,5 +1,6 @@
 import Spec.Runner.Message.Active
 import Spec.Runner.Message.Dispatch
+import Spec.Runner.Message.IssueProjection
 import Spec.Runner.Message.LineageResolve
 
 namespace Runner
@@ -100,81 +101,99 @@ set_option maxHeartbeats 3000000 in
       simp only [State.messagePhase, sentRunning, sentUnfenced, sentIdle, sentActive, running, unfenced, idle,
         live, stamps.1, stamps.2.2]
     have advance : projection.Advance state sent.state := .frame projection rfl rfl samePhase rfl rfl
-    change MessageLineage (match writeResult sent.response with
-      | none => (sent.state, [sent.effect])
-      | some result => let resolved := resolveNotificationWrite sent.state turn stamped sent.id write result
-                       (resolved.1, sent.effect :: resolved.2)).1 ∧
-      projection.Advance state (match writeResult sent.response with
-      | none => (sent.state, [sent.effect])
-      | some result => let resolved := resolveNotificationWrite sent.state turn stamped sent.id write result
-                       (resolved.1, sent.effect :: resolved.2)).1
-    cases observed : writeResult sent.response with
-    | none => exact ⟨issuedLineage, advance⟩
-    | some result =>
-      have validResponse := writeResult_matches write sent.response result
-        (request_response_matches staging turn (.ptyWrite write) (some preview) valid) observed
-      obtain ⟨address, stage, attempt, offset, bytes⟩ := ActiveWrite.request_matches stampedRequest
-      let pin : LiteralPin stamped write := ⟨address, stage, attempt, offset, bytes⟩
-      have replied : sent.response ≠ .outstanding := by
-        intro outstanding
-        rw [outstanding] at observed
-        cases observed
+    obtain ⟨address, stage, attempt, offset, bytes⟩ := ActiveWrite.request_matches stampedRequest
+    let pin : LiteralPin stamped write := ⟨address, stage, attempt, offset, bytes⟩
+    have unawaited (replied : sent.response ≠ .outstanding) : sent.state.NoAwaitingLiteral := by
       have awaits : sent.state.awaiting = staging.awaiting := by
         change (if sent.response == .outstanding then staging.awaiting ++ [(sent.id, .ptyWrite write)]
           else staging.awaiting) = staging.awaiting
         simp [replied]
-      have unawaited : sent.state.NoAwaitingLiteral := by
-        intro id prior part member target literal
-        rw [awaits] at member
-        exact noAwaitingLiteral_of_targetFree staged rfl stageClear id prior part member target literal
-      have sentCoherent : ReservationCoherent sent.state := by
-        refine ⟨?_, ?_, ?_⟩
-        · intro pending present
-          rw [sentIdle] at present
-          cases present
-        · intro current present
-          have same := Option.some.inj (sentActive.symm.trans present)
-          exact ⟨frozen, installed, frozenReservation.trans (stamps.1.symm.trans (congrArg Notification.reservation same))⟩
-        · intro pending present
-          rw [sentIdle] at present
-          cases present
-      have sentOrder : write.attempt ≤ sent.id.occurrence := by
-        change write.attempt ≤ staging.occurrence
-        simpa only [attempt] using stampOrder
-      have retained := resolveNotificationWrite_lineage sent.state turn stamped sent.id write result issuedLineage
-        sentCoherent sentActive pin validResponse rfl (Nat.lt_succ_self _) sentOrder unawaited
-      have authority := request_literalAuthority staging turn write stamped preview frontier previewStamp previewSource
-      have stampedTarget : stamped.reservation.recipient = projection.key.recipient := by simpa only [stamps.1] using checkedTarget
-      have stampedCoverage : ∀ row ∈ Messaging.sqlQueue stamped.reservation.recipient sent.state.queued,
-          row.createdAt ∈ projection.creationTimestamps := by
-        change ∀ row ∈ Messaging.sqlQueue stamped.reservation.recipient state.queued,
-          row.createdAt ∈ projection.creationTimestamps
-        simpa only [stamps.1] using localCoverage
-      obtain ⟨_, _, _, nonnegative, _⟩ := Queue.validated_reservation preview.validated
-      rw [previewStamp] at nonnegative
-      have partIndex : (stamped.reservation.written + 1).toNat = stamped.reservation.written.toNat + 1 := by omega
-      have key : (⟨state.scenario.owner.database, stamped.reservation.recipient⟩ : RecipientKey) = projection.key := by
-        cases exactKey : projection.key with
-        | mk path receiver =>
-          rw [exactKey] at database stampedTarget
-          change path = state.scenario.owner.database at database
-          change stamped.reservation.recipient = receiver at stampedTarget
-          rw [database, stampedTarget]
-      let selected : MessagePart := ⟨projection.key, stamped.reservation.id,
-        (stamped.reservation.plan (projection.owner state.scenario.owner) projection.reservationTime).part⟩
-      have projected : sent.state.previewPart stamped.reservation = selected := by
-        change state.previewPart stamped.reservation = selected
-        simp only [State.previewPart, selected, Queue.Reservation.plan, Messaging.Plan.part, partIndex]
-        rw [key]
-      have addressed := (issuedLineage.activeTarget stamped sentActive).trans (congrArg WriteTarget.message projected)
-      have history : stamped.effective = messageAttemptSeen selected sent.state.writes ⟨sent.id, write, result⟩ := by
-        rw [issuedLineage.activeEffect stamped sentActive, projected]
-        unfold State.previewSeen
-        symm
-        exact messageAttemptSeen_reissue selected sent.state.writes _ _ rfl attempt
-      exact ⟨retained, advance.trans (resolveNotificationWrite_authorized_advance projection sent.state turn stamped
-        sent.id write result running unfenced idle sentActive ⟨frozen, installed, frozenReservation.trans stamps.1.symm⟩
-        database recipient stampedTarget authority stampedCoverage stage address attempt offset bytes addressed validResponse history)⟩
+      intro id prior part member target literal
+      rw [awaits] at member
+      exact noAwaitingLiteral_of_targetFree staged rfl stageClear id prior part member target literal
+    have sentOrder : write.attempt ≤ sent.id.occurrence := by
+      change write.attempt ≤ staging.occurrence
+      simpa only [attempt] using stampOrder
+    have authority := request_literalAuthority staging turn write stamped preview frontier previewStamp previewSource
+    have stampedTarget : stamped.reservation.recipient = projection.key.recipient := by simpa only [stamps.1] using checkedTarget
+    have stampedCoverage : ∀ row ∈ Messaging.sqlQueue stamped.reservation.recipient sent.state.queued,
+        row.createdAt ∈ projection.creationTimestamps := by
+      change ∀ row ∈ Messaging.sqlQueue stamped.reservation.recipient state.queued,
+        row.createdAt ∈ projection.creationTimestamps
+      simpa only [stamps.1] using localCoverage
+    obtain ⟨_, _, _, nonnegative, _⟩ := Queue.validated_reservation preview.validated
+    rw [previewStamp] at nonnegative
+    have partIndex : (stamped.reservation.written + 1).toNat = stamped.reservation.written.toNat + 1 := by omega
+    have key : (⟨state.scenario.owner.database, stamped.reservation.recipient⟩ : RecipientKey) = projection.key := by
+      cases exactKey : projection.key with
+      | mk path receiver =>
+        rw [exactKey] at database stampedTarget
+        change path = state.scenario.owner.database at database
+        change stamped.reservation.recipient = receiver at stampedTarget
+        rw [database, stampedTarget]
+    let selected : MessagePart := ⟨projection.key, stamped.reservation.id,
+      (stamped.reservation.plan (projection.owner state.scenario.owner) projection.reservationTime).part⟩
+    have projected : sent.state.previewPart stamped.reservation = selected := by
+      change state.previewPart stamped.reservation = selected
+      simp only [State.previewPart, selected, Queue.Reservation.plan, Messaging.Plan.part, partIndex]
+      rw [key]
+    have addressed := (issuedLineage.activeTarget stamped sentActive).trans (congrArg WriteTarget.message projected)
+    have history (result : WriteResult) :
+        stamped.effective = messageAttemptSeen selected sent.state.writes ⟨sent.id, write, result⟩ := by
+      rw [issuedLineage.activeEffect stamped sentActive, projected]
+      unfold State.previewSeen
+      symm
+      exact messageAttemptSeen_reissue selected sent.state.writes _ _ rfl attempt
+    let outcome := if sent.response == .processLost then
+        (abandonOutstandingStep turn sent.state (sent.id, .ptyWrite write), [sent.effect])
+      else match writeResult sent.response with
+        | some result =>
+          let (next, effects) := resolveNotificationWrite sent.state turn stamped sent.id write result
+          (next, sent.effect :: effects)
+        | _ => (sent.state, [sent.effect])
+    change MessageLineage outcome.1 ∧ projection.Advance state outcome.1
+    unfold outcome
+    by_cases lost : (sent.response == .processLost) = true
+    · simp only [ite_eq_left lost]
+      have response : sent.response = .processLost := beq_iff_eq.mp lost
+      have clear := unawaited (by rw [response]; decide)
+      have message := address.trans addressed
+      have retained := notificationRecord_lineage sent.state turn stamped { stamped with effective := true }
+        sent.id write .possibleIO issuedLineage sentActive pin rfl (Nat.lt_succ_self _) sentOrder clear
+        rfl rfl rfl (by change true = _; simp [WriteRecord.possiblyEffective]) (fun _ => rfl)
+      have same : abandonOutstandingStep turn sent.state (sent.id, .ptyWrite write) =
+          notificationRecord sent.state turn sent.id write .possibleIO { stamped with effective := true } := by
+        simp [abandonOutstandingStep, message, addressed, stage, sentActive, notificationRecord, recordWrite]
+      exact ⟨same.symm ▸ retained, advance.trans (abandonNotificationWrite_authorized_advance projection sent.state
+        turn stamped sent.id write running unfenced idle sentActive database recipient stampedTarget authority
+        stampedCoverage stage address addressed (history .possibleIO))⟩
+    · simp only [ite_eq_right lost]
+      cases observed : writeResult sent.response with
+      | none => exact ⟨issuedLineage, advance⟩
+      | some result =>
+        have validResponse := writeResult_matches write sent.response result
+          (request_response_matches staging turn (.ptyWrite write) (some preview) valid) observed
+        have replied : sent.response ≠ .outstanding := by
+          intro outstanding
+          rw [outstanding] at observed
+          cases observed
+        have sentCoherent : ReservationCoherent sent.state := by
+          refine ⟨?_, ?_, ?_⟩
+          · intro pending present
+            rw [sentIdle] at present
+            cases present
+          · intro current present
+            have same := Option.some.inj (sentActive.symm.trans present)
+            exact ⟨frozen, installed, frozenReservation.trans (stamps.1.symm.trans (congrArg Notification.reservation same))⟩
+          · intro pending present
+            rw [sentIdle] at present
+            cases present
+        have retained := resolveNotificationWrite_lineage sent.state turn stamped sent.id write result issuedLineage
+          sentCoherent sentActive pin validResponse rfl (Nat.lt_succ_self _) sentOrder (unawaited replied)
+        exact ⟨retained, advance.trans (resolveNotificationWrite_authorized_advance projection sent.state turn stamped
+          sent.id write result running unfenced idle sentActive ⟨frozen, installed, frozenReservation.trans stamps.1.symm⟩
+          database recipient stampedTarget authority stampedCoverage stage address attempt offset bytes addressed validResponse
+          (history result))⟩
 
 @[spec_entry] theorem startPart_supported (projection : MessageProjection) (state : State) (turn : Turn)
     (frozen : FrozenNotification) (insertion : String) (lineage : MessageLineage state)

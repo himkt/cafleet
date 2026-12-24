@@ -8,10 +8,11 @@ CAFleet coordinates coding agents in tmux or herdr. A fleet has a Director and i
 
 ### 1.1 Conformance
 
-- Recover the runner trace from a checked planning trace — [`Conformance.planning_runner`](lean/Spec/Conformance.lean)
-
 An execution has a scenario, an initial world, a sequence of turns and an observation. The runner path includes the history inherited at invocation. The CLI path includes arguments, streams, environment and release inputs. Session traces follow extension callbacks and agent notifications in order.
 
+For a runner or planning observation, start at creation with the registered owner bindings. Carry the planner's progress and the original write evidence across the inherited prefix. Supply ordered replies and the raw checks for each notification literal and submit request. Both scenarios replay the same turns and require the same effects.
+
+- Recover the runner trace from a checked planning trace — [`Conformance.planning_runner`](lean/Spec/Conformance.lean)
 - Operation ownership, host requirements and observable fields — [`Conformance.operationMatches`](lean/Spec/Conformance.lean)
 - Trace extension from inherited state — [`Conformance.runner_history`](lean/Spec/Conformance.lean)
 - Rejection of a changed effect list — [`Conformance.runner_rejects_changed_effects`](lean/Spec/Conformance.lean)
@@ -717,6 +718,11 @@ The runner connects a child PTY, its outer terminal and durable state. Screen sn
 
 ##### Detection algorithm
 
+- Typed detector classification from a raw terminal snapshot — [`Detector.inspectFrame`](lean/Spec/Detector.lean)
+- Shared episode replay from a raw terminal snapshot — [`Detector.observeFrame`](lean/Spec/Detector.lean)
+- Candidate and verified-clear observation deadlines — [`Detector.recheckDue`](lean/Spec/Detector.lean)
+- Visible active episode and measured rule identity — [`Detector.measuredInteraction`](lean/Spec/Detector.lean)
+
 - Raw rule regions — [`Detector.rawMatchRegions`](lean/Spec/Detector/Editor.lean)
 - Raw empty regions — [`Detector.rawEmptyMatches`](lean/Spec/Detector/Editor.lean)
 - Rule selection and conflicts — [`Detector.selectRaw`](lean/Spec/Detector.lean)
@@ -779,6 +785,9 @@ The runner connects a child PTY, its outer terminal and durable state. Screen sn
 - Submit write authorization at the deadline — [`Runner.submit_at_deadline`](lean/Spec/Runner/Ordinary.lean)
 
 ###### Submission proof
+
+- Measured editor replacement and retained literal check — [`Runner.Editor.Inspection.measuredReplacement`](lean/Spec/Runner/Editor.lean)
+- Verification by a new interaction after submission — [`Runner.InputService.verifyMeasuredInteraction`](lean/Spec/Runner/InputService.lean)
 
 - Composed raw submit and receipt witness — [`Runner.VerifiedSubmit.scenarioCase`](lean/Spec/Runner/Submission.lean)
 - Prompt and exec boundary case matrix — [`Runner.VerifiedSubmit.caseMatrix`](lean/Spec/Runner/Submission.lean)
@@ -968,8 +977,11 @@ The runner connects a child PTY, its outer terminal and durable state. Screen sn
 
 ##### Bounded input draining
 
+- Replay with intermediate terminal observations — [`Drain.runObserved`](lean/Spec/Drain.lean)
+
 - Turn entry checks — [`Runner.entryAdmissible`](lean/Spec/Runner.lean)
-- Correlation against actual and outstanding requests — [`Runner.correlatedResponses`](lean/Spec/Runner.lean)
+- One submission per available intake opportunity — [`Runner.intakeObserved`](lean/Spec/Runner.lean)
+- Ordered outcomes for outstanding and newly issued requests — [`Runner.correlatedResponses`](lean/Spec/Runner.lean)
 - Raw bounded drain evidence — [`Runner.DrainInput`](lean/Spec/Runner/Types.lean)
 - Quiescent drain witness — [`Runner.DrainInput.quiescent`](lean/Spec/Runner/Types.lean)
 - Per-stream transfer quota — [`Drain.quota`](lean/Spec/Drain.lean)
@@ -990,6 +1002,22 @@ The runner connects a child PTY, its outer terminal and durable state. Screen sn
 - Admissible turns — [`Runner.Admissible`](lean/Spec/Runner.lean)
 
 ##### Durable input receipts and settlement
+
+- Live receipt query, reconciliation or retirement — [`Runner.ReceiptControl`](lean/Spec/Runner/Types.lean)
+- Observed receipt, settlement, retirement or rejection — [`Runner.ReceiptControlResult`](lean/Spec/Runner/Types.lean)
+- Per-receipt shutdown transition and trace — [`Runner.Housekeeping.ShutdownEdit`](lean/Spec/Runner/Housekeeping.lean)
+- Read the durable source or destination before cancelling a pending handoff — [`Runner.Housekeeping.shutdownPending`](lean/Spec/Runner/Housekeeping.lean)
+- Shutdown with a confirmed zero-byte outcome — [`Runner.Housekeeping.shutdownZeroByte`](lean/Spec/Runner/Housekeeping.lean)
+- Retain a committed cancellation until the runner confirms the result — [`Runner.Housekeeping.shutdownZeroByteCommitted`](lean/Spec/Runner/Housekeeping.lean)
+- Shutdown after a possibly effective input write — [`Runner.Housekeeping.shutdownPossible`](lean/Spec/Runner/Housekeeping.lean)
+
+- Immutable request fields and persistent delivery metadata — [`Runner.ReceiptRequest`](lean/Spec/Runner/Types.lean)
+- Reconciliation after owner, writer and attempt checks — [`Runner.InputService.settlementCheck`](lean/Spec/Runner/InputService.lean)
+- Complete attempt budget before writing the first byte — [`Runner.Delivery.Program.minimumAttemptMs`](lean/Spec/Runner/Delivery.lean)
+
+- Durable method, deferral, cancellation and stop fields — [`Runner.ReceiptMetadata`](lean/Spec/Runner/Types.lean)
+- Operation key, bound identity, durable row and delivery metadata — [`Runner.Receipt`](lean/Spec/Runner/Types.lean)
+- Project a runner receipt to the delivery report — [`Runner.Receipt.eventReceipt`](lean/Spec/Runner/Types.lean)
 
 - No stored row for an unbound key — [`Runner.InputService.entry_absent`](lean/Spec/Runner/Entry.lean)
 - Fresh receipt admission implies an absent key — [`Runner.InputService.preflight_new_absent`](lean/Spec/Runner/Entry.lean)
@@ -1111,9 +1139,9 @@ The [submission plans](#measured-submission-plans-and-settle-intervals) and [mes
 
 ##### Immediate attempt failure bookkeeping
 
-- Remaining deadline or bounded bookkeeping reserve — [`Runner.Housekeeping.bookkeepingDeadline`](lean/Spec/Runner/Housekeeping.lean)
+- Remaining deadline or bounded bookkeeping reserve — [`Runner.Housekeeping.bookkeepingDeadline`](lean/Spec/Runner/InputService.lean)
 - Bookkeeping reserve at the original cutoff proof — [`Runner.Housekeeping.bookkeeping_at_deadline`](lean/Spec/Runner/Housekeeping.lean)
-- Preservation of primary failure, stage and durable disposition — [`Runner.Housekeeping.immediateFailure`](lean/Spec/Runner/Housekeeping.lean)
+- Preservation of primary failure, stage and durable disposition — [`Runner.Housekeeping.immediateFailure`](lean/Spec/Runner/InputService.lean)
 
 ##### Queue housekeeping
 
@@ -1142,6 +1170,10 @@ The [submission plans](#measured-submission-plans-and-settle-intervals) and [mes
 - Bounded publication and uncertainty retention — [`DirectorStatus.publish`](lean/Spec/DirectorStatus.lean)
 
 ###### Live Director delivery status
+
+- Verified Director binding — [`Runner.State.verifiedDirectorBinding`](lean/Spec/Runner.lean)
+- Runner eligibility as a Member or bound Director — [`Runner.State.directorBound`](lean/Spec/Runner.lean)
+- Identity matching required for Director eligibility — [`Runner.directorBound_director_iff`](lean/Spec/Runner.lean)
 
 - Binding refresh and listener setup before reconciliation — [`DirectorStatus.beginTurn`](lean/Spec/DirectorStatus.lean)
 - Sample publication and listener service after reconciliation — [`DirectorStatus.finishTurn`](lean/Spec/DirectorStatus.lean)
@@ -1398,6 +1430,10 @@ See [output and formatting](#64-output--formatting) for wire fields, terminal te
 
 ### 7.7 Agent-operation contract — one-shot command isolation
 
+- Native host decision for a single command — [`Backend.commandDecision`](lean/Spec/Backend.lean)
+- Broker recognition, prefix coverage, and native authorization — [`Agent.authorizeCommand`](lean/Spec/Agent.lean)
+- Isolated invocation of a generated agent command — [`Agent.Effect.commandInvocation`](lean/Spec/Agent.lean)
+
 - Broker command eligibility — [`Agent.brokerVerb`](lean/Spec/Agent.lean)
 
 ## 8. Database schema
@@ -1641,6 +1677,40 @@ The [obligation checker](lean/check/Verify.lean) pairs theorem names with indepe
 
 ##### Notification service
 
+- Capture the prepared state for each automatic Enter — [`Runner.WriteBoundary.enterIssue`](lean/Spec/Runner/WriteBoundary/EnterIssue.lean)
+- Transaction phase, SQLite result, autocommit and rollback evidence — [`Runner.AccountingObservation.classify`](lean/Spec/Runner/Types.lean)
+- Accounting action for a confirmed, lost or absent response — [`Runner.Response.accountingDecision`](lean/Spec/Runner/Types.lean)
+
+- Exact prepared state, due record, request ID and bytes at issuance — [`Runner.WriteBoundary.Issue`](lean/Spec/Runner/WriteBoundary.lean)
+- PTY request effect for an issued write — [`Runner.WriteBoundary.Issue.effect`](lean/Spec/Runner/WriteBoundary.lean)
+- Notification literal and automatic Enter effect filter — [`Runner.WriteBoundary.notificationEffect`](lean/Spec/Runner/WriteBoundary.lean)
+- Request-correlated raw boundary observation — [`Runner.WriteBoundary.Receipt`](lean/Spec/Runner/WriteBoundary.lean)
+- Original owner and placement or Director session — [`Runner.WriteBoundary.Registration`](lean/Spec/Runner/WriteBoundary/Runner.lean)
+- Channel, message target and original attempt number — [`Runner.WriteBoundary.AttemptKey`](lean/Spec/Runner/WriteBoundary/Runner.lean)
+- Registered bindings and saved literal anchors — [`Runner.WriteBoundary.Ledger`](lean/Spec/Runner/WriteBoundary/Runner.lean)
+- Ledger initialized from a registered state and binding — [`Runner.WriteBoundary.Ledger.openFor`](lean/Spec/Runner/WriteBoundary/Runner.lean)
+- Checked final state, emitted effects and carried ledger — [`Runner.WriteBoundary.CheckedTurn`](lean/Spec/Runner/WriteBoundary/Runner.lean)
+- Actual pre-request checkpoint for a notification literal — [`Runner.WriteBoundary.literalIssue`](lean/Spec/Runner/WriteBoundary/Runner.lean)
+- Ordered write checkpoints from the Runner transport, inbox and service phases — [`Runner.WriteBoundary.issued`](lean/Spec/Runner/WriteBoundary/Runner.lean)
+- Exact request correlation and consumption of the syscall drain — [`Runner.WriteBoundary.validateIssue`](lean/Spec/Runner/WriteBoundary/Runner.lean)
+- Boundary grants for every issued notification write — [`Runner.WriteBoundary.ValidatedIssues`](lean/Spec/Runner/WriteBoundary/Runner.lean)
+- Runner turn checked against the measured write receipts — [`Runner.WriteBoundary.checkTurn`](lean/Spec/Runner/WriteBoundary/Runner.lean)
+- A checked turn proves the Runner step, exact notification effects and every grant — [`Runner.WriteBoundary.checkTurn_validated`](lean/Spec/Runner/WriteBoundary/Runner.lean)
+- A checked turn yields the concrete Runner step — [`Runner.WriteBoundary.checkTurn_step`](lean/Spec/Runner/WriteBoundary/Runner.lean)
+- Checked turn replay with the carried registration and attempt ledger — [`Runner.WriteBoundary.replay`](lean/Spec/Runner/WriteBoundary/Runner.lean)
+- Checked replay yields the corresponding concrete Runner trace — [`Runner.WriteBoundary.replay_trace`](lean/Spec/Runner/WriteBoundary/Runner.lean)
+- Project automatic Enter requests and their pre-request context — [`Runner.WriteBoundary.enterIssue_effects`](lean/Spec/Runner/WriteBoundary/EnterIssue.lean)
+- Recover the exact input state and due decision for an Enter issue — [`Runner.WriteBoundary.enterIssue_context`](lean/Spec/Runner/WriteBoundary/EnterIssue.lean)
+- Planning replay with an inherited tentative plan — [`Runner.Planning.replayFrom`](lean/Spec/Runner/Planning.lean)
+- Executable planning history with final state and effects — [`Runner.Planning.run`](lean/Spec/Runner/Planning.lean)
+- Runner execution behind the planning history — [`Runner.Planning.run_runner`](lean/Spec/Runner/Planning.lean)
+- Observation trace with inherited planning state — [`Runner.Planning.TraceFrom`](lean/Spec/Runner/Planning.lean)
+- Runner execution behind an inherited planning observation — [`Runner.Planning.TraceFrom.runner_trace`](lean/Spec/Runner/Planning.lean)
+- Planning states reached from the initial runner — [`Runner.Planning.Reachable`](lean/Spec/Runner/Planning.lean)
+- Runner reachability of a planning state — [`Runner.Planning.Reachable.runner`](lean/Spec/Runner/Planning.lean)
+- Strict planning observation check — [`Runner.Planning.checkStrict`](lean/Spec/Runner/Planning.lean)
+- Planning trace from a successful strict observation check — [`Runner.Planning.checkStrict_traceFrom`](lean/Spec/Runner/Planning.lean)
+
 - Bounded notification planning and actual runner effects — [`Runner.Planning.evaluate`](lean/Spec/Runner/Planning.lean)
 - Replay of planning yields, holds and admission — [`Runner.Planning.replay`](lean/Spec/Runner/Planning.lean)
 - Raw planning observations — [`Runner.Planning.Trace`](lean/Spec/Runner/Planning.lean)
@@ -1754,6 +1824,35 @@ The [obligation checker](lean/check/Verify.lean) pairs theorem names with indepe
 
 ##### Runner obligations
 
+- Reservation consistency through inbox work — [`Runner.inbox_coherent`](lean/Spec/Runner/Coherence.lean)
+- Reservation consistency through required accounting — [`Runner.mandatory_coherent`](lean/Spec/Runner/Coherence.lean)
+- Preview exclusion while settling ordinary input — [`Runner.ordinaryBlocksPreview`](lean/Spec/Runner.lean)
+- Request boundary and retained state on process loss — [`Runner.finishProcessLoss`](lean/Spec/Runner.lean)
+- Settlement of outstanding ordinary receipts in queue order — [`Runner.shutdownOrdinary`](lean/Spec/Runner.lean)
+- Monotonic request numbering across shutdown receipt transactions — [`Runner.shutdownOrdinary_occurrence`](lean/Spec/Runner.lean)
+- Orderly completion, reservation retirement and exit effects — [`Runner.shutdown`](lean/Spec/Runner.lean)
+- Projection of a possibly effective manual key after process loss — [`Runner.abandonKey_advance`](lean/Spec/Runner/Message/Keys.lean)
+- Attribution of the closing or submit key to the original attempt — [`Runner.abandonKey_lineage`](lean/Spec/Runner/Message/LineageKeys.lean)
+
+- Ordinary request effects at process loss — [`Runner.Frame.finishProcessLoss_ordinary`](lean/Spec/Runner/FrameEffects.lean)
+- Message projection through a lost process — [`Runner.finishProcessLoss_advance`](lean/Spec/Runner/Message/Restart.lean)
+- Projection for the active recipient after loss — [`Runner.finishProcessLoss_active_advance`](lean/Spec/Runner/Message/ActiveRestart.lean)
+- Preservation of other recipients at process loss — [`Runner.Passive.finishProcessLoss_passive`](lean/Spec/Runner/Message/PassiveRestart.lean)
+- Reservation history through process loss — [`Runner.finishProcessLoss_lineage`](lean/Spec/Runner/Message/LineageRestart.lean)
+- Possible write from the last authorized notification request — [`Runner.abandonNotificationWrite_authorized_advance`](lean/Spec/Runner/Message/IssueProjection.lean)
+
+- Runner turn and ordered notification write receipts — [`Runner.Checked.Turn`](lean/Spec/Runner/Checked.lean)
+- Planner progress and write authority — [`Runner.Checked.State`](lean/Spec/Runner/Checked.lean)
+- Registered owners at creation — [`Runner.Checked.start`](lean/Spec/Runner/Checked.lean)
+- Joint planning and write validation — [`Runner.Checked.run`](lean/Spec/Runner/Checked.lean)
+- Agreement on the final runner state and all effects — [`Runner.Checked.run_checked`](lean/Spec/Runner/Checked.lean)
+- Inherited prefixes validated from creation — [`Runner.Checked.Reachable`](lean/Spec/Runner/Checked.lean)
+- Projection to the runner history — [`Runner.Checked.Reachable.runner`](lean/Spec/Runner/Checked.lean)
+- Executable observation and planning decisions — [`Runner.Checked.replay`](lean/Spec/Runner/Checked.lean)
+- Comparison with the supplied observation — [`Runner.Checked.check`](lean/Spec/Runner/Checked.lean)
+- Runner acceptance from a validated prefix — [`Runner.Checked.Accepts`](lean/Spec/Runner/Checked.lean)
+- Extension through all accepted turns — [`Runner.Checked.Accepts.history`](lean/Spec/Runner/Checked.lean)
+
 - Inherited histories — [`Runner.Reachable`](lean/Spec/Runner.lean)
 - Extension of inherited histories — [`Runner.Reachable.extend_trace`](lean/Spec/Runner.lean)
 - Invocation start and reattachment — [`Runner.Start`](lean/Spec/Runner.lean)
@@ -1763,8 +1862,8 @@ The [obligation checker](lean/check/Verify.lean) pairs theorem names with indepe
 - Successor existence — [`Runner.step_exists`](lean/Spec/Runner.lean)
 - Runner history evaluation — [`Runner.run`](lean/Spec/Runner.lean)
 - Runner history relation — [`Runner.Trace`](lean/Spec/Runner.lean)
-- Executable observation comparison — [`Runner.check`](lean/Spec/Runner.lean)
-- Attached runner and relay conformance — [`Runner.Accepts`](lean/Spec/Runner.lean)
+- Effect, status and visible state comparison for the underlying transitions — [`Runner.check`](lean/Spec/Runner.lean)
+- Transition witnesses used by the protocol proofs — [`Runner.Accepts`](lean/Spec/Runner.lean)
 - Literal pending-accounting observations — [`Runner.Witness.pendingAccounting`](lean/Spec/Runner.lean)
 - Reachability of the accounting witness start — [`Runner.Witness.pendingAccounting_start`](lean/Spec/Runner.lean)
 - Omitted accounting request mutation — [`Runner.Witness.withoutAccounting`](lean/Spec/Runner.lean)

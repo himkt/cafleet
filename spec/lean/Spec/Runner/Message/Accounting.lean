@@ -38,12 +38,10 @@ private theorem complete_changes {rows after : List Storage.MessageRow}
     simp only [Messaging.Plan.next, Messaging.Plan.part] at progress
     omega
 
-private def responseForAck : Messaging.Ack → Response
-  | .confirmed => .storage .committed
-  | .lost => .storage (.lostReply true)
-
 private theorem accountCommit_advance (projection : MessageProjection) (state : State)
-    (turn : Turn) (pending : Accounting) (ack : Messaging.Ack)
+    (turn : Turn) (pending : Accounting) (ack : Messaging.Ack) (reply : Response)
+    (decision : reply.accountingDecision = match ack with
+      | .confirmed => .committed | .lost => .committedWithoutReply)
     (database : state.scenario.owner.database = projection.key.database)
     (localRecipient : state.scenario.recipient = projection.key.recipient)
     (recipient : pending.reservation.recipient = projection.key.recipient)
@@ -54,11 +52,9 @@ private theorem accountCommit_advance (projection : MessageProjection) (state : 
     (validated : Queue.validate state.queued pending.reservation = .ok ())
     (covered : ∀ row ∈ Messaging.sqlQueue pending.reservation.recipient state.queued,
       row.createdAt ∈ projection.creationTimestamps) :
-    let reply := responseForAck ack
     let after := (applyAccounting state pending reply).1
     projection.Advance state
       (journal state after turn (.account pending reply) (applyAccounting_rowEffect state pending reply)) := by
-  let reply := responseForAck ack
   let after := (applyAccounting state pending reply).1
   let rowEffect := applyAccounting_rowEffect state pending reply
   let move := messageMicrostep state after turn (.account pending reply) rowEffect
@@ -68,7 +64,7 @@ private theorem accountCommit_advance (projection : MessageProjection) (state : 
   have sameWrites : after.writes = state.writes := result.2.1
   have sameScenario : after.scenario = state.scenario := result.2.2.1
   have rowsMatch : after.queued = rows := by
-    cases ack <;> simp only [after, reply, responseForAck, applyAccounting] <;> split <;> simp_all <;> rfl
+    cases ack <;> simp only [after, applyAccounting, decision] <;> split <;> simp_all <;> rfl
   have phaseBefore : state.messagePhase = .pending pending := by
     simp [State.messagePhase, running, live, waiting]
   have phaseAfter : after.messagePhase = match ack with
@@ -79,16 +75,16 @@ private theorem accountCommit_advance (projection : MessageProjection) (state : 
     obtain ⟨_, _, _, nonneg, progress⟩ := Queue.validated_reservation validated
     cases ack with
     | lost =>
-      simp only [after, reply, responseForAck, applyAccounting]
+      simp only [after, applyAccounting, decision]
       split <;> simp_all [fence, State.messagePhase]
     | confirmed =>
       by_cases final : pending.reservation.written + 1 = pending.reservation.total
       · have projected := congrArg Int.toNat final
-        simp only [after, reply, responseForAck, applyAccounting]
+        simp only [after, applyAccounting, decision]
         split <;> simp_all [State.messagePhase]
       · have more : pending.reservation.written + 1 < pending.reservation.total := by omega
         have projected : (pending.reservation.written + 1).toNat ≠ pending.reservation.total.toNat := by omega
-        simp only [after, reply, responseForAck, applyAccounting]
+        simp only [after, applyAccounting, decision]
         split <;> simp_all [State.messagePhase]
   have saved : Queue.complete state.queued pending.reservation pending.completedAt = .ok after.queued := by
     rw [rowsMatch]
@@ -101,11 +97,11 @@ private theorem accountCommit_advance (projection : MessageProjection) (state : 
     have unchangedOwner := congrArg Scenario.owner sameScenario
     cases ack with
     | confirmed =>
-      exact projection.account_move move state.writes pending .confirmed rfl database localRecipient
+      exact projection.account_move move state.writes pending .confirmed reply rfl decision database localRecipient
         recipient owner unchangedOwner phaseBefore phaseAfter authority
         (state.queueSnapshot pending.reservation.recipient) covered validated saved updated
     | lost =>
-      exact projection.account_move move state.writes pending .lost rfl database localRecipient
+      exact projection.account_move move state.writes pending .lost reply rfl decision database localRecipient
         recipient owner unchangedOwner phaseBefore phaseAfter authority
         (state.queueSnapshot pending.reservation.recipient) covered validated saved updated
   apply journal_advance projection state after turn (.account pending reply) rowEffect sameMessages
@@ -169,10 +165,6 @@ theorem journalApplyAccounting_advance (projection : MessageProjection) (state :
     projection.Advance state
       (journal state (applyAccounting state pending reply).1 turn (.account pending reply)
         (applyAccounting_rowEffect state pending reply)) := by
-  have committed := accountCommit_advance projection state turn pending .confirmed database localRecipient
-    recipient owner observed running live waiting notification frozen validated covered
-  have lost := accountCommit_advance projection state turn pending .lost database localRecipient
-    recipient owner observed running live waiting notification frozen validated covered
   have contention : MessageMove projection.key (projection.view state) state.writes (some .contention)
       (projection.view state) state.writes := by
     have phase : state.messagePhase = .pending pending := by
@@ -182,30 +174,23 @@ theorem journalApplyAccounting_advance (projection : MessageProjection) (state :
       (projection.completionTime pending.completedAt) state.writes ⟨0, false, false, false, true⟩ rfl
     simpa [MessageProjection.view, MessageView.ofRows, database, localRecipient, phase,
       MessageProjection.phase] using step
-  cases reply with
-  | noResponse =>
-    refine accountStable_advance projection state turn pending _ none rfl ?_ .stutter
-    simp [MessageProjection.eventsAt, messageMicrostep, database, localRecipient, guard]
-  | storage outcome =>
-    cases outcome with
-    | committed => exact committed
-    | lostReply persisted =>
-      cases persisted
-      · refine accountFence_advance projection state turn pending _ .ambiguousCommit database localRecipient running rfl ?_
-        simp [MessageProjection.eventsAt, messageMicrostep, database, localRecipient, guard, applyAccounting,
-          fence, State.messagePhase, running] <;> rfl
-      · exact lost
-    | rolledBack | contention =>
-      refine accountStable_advance projection state turn pending _ (some .contention) rfl ?_ contention
-      all_goals simp [MessageProjection.eventsAt, messageMicrostep, database, localRecipient, guard]
-    | failed =>
-      refine accountFence_advance projection state turn pending _ .ambiguousCommit database localRecipient running rfl ?_
-      simp [MessageProjection.eventsAt, messageMicrostep, database, localRecipient, guard, applyAccounting,
-        fence, State.messagePhase, running] <;> rfl
-  | write _ | receipt _ | outstanding | processLost =>
-    refine accountFence_advance projection state turn pending _ .permanent database localRecipient running rfl ?_
-    all_goals simp [MessageProjection.eventsAt, messageMicrostep, database, localRecipient, guard,
-      applyAccounting, fence, State.messagePhase, running]
+  cases decision : reply.accountingDecision with
+  | committed =>
+    exact accountCommit_advance projection state turn pending .confirmed reply decision database localRecipient
+      recipient owner observed running live waiting notification frozen validated covered
+  | committedWithoutReply =>
+    exact accountCommit_advance projection state turn pending .lost reply decision database localRecipient
+      recipient owner observed running live waiting notification frozen validated covered
+  | retry =>
+    refine accountStable_advance projection state turn pending reply (some .contention) ?_ ?_ contention
+    · simp [applyAccounting, decision]
+    · simp [MessageProjection.eventsAt, messageMicrostep, database, localRecipient, guard, decision]
+  | fenced discard why =>
+    refine accountFence_advance projection state turn pending reply
+      why.messageFailure database localRecipient running ?_ ?_
+    · simp [applyAccounting, decision]
+    · simp [MessageProjection.eventsAt, messageMicrostep, database, localRecipient, guard,
+        applyAccounting, decision, fence, State.messagePhase, running]
 
 theorem completeNotification_advance (projection : MessageProjection) (state : State)
     (turn : Turn) (active : Notification) (part : MessagePart)

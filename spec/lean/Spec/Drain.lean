@@ -127,6 +127,10 @@ structure Result where
   humanDelta : Nat
   pointerDelta : Nat
 
+structure Observations where
+  frames : List (Nat × Terminal.Snapshot)
+  fatalFailure : Option String
+
 def outputSeq (state : State) : Nat := (Terminal.snapshot state.terminal).screenSeq
 
 def invalidate (state : State) : Except String State :=
@@ -151,13 +155,19 @@ private structure Work where
   round : Round
   facts : List Fact := []
   outcome : Option Outcome := none
+  observed : Array (Nat × Terminal.Snapshot) := #[]
+  fatalFailure : Option String := none
 
 private abbrev Machine := StateT Work (Except String)
 
 private def invalid (message : String) : Machine α := fun _ => .error message
 
 private def finish (result : Outcome) : Machine Unit :=
-  modify fun work => { work with outcome := some result }
+  let fatalFailure := match result with | .failed reason _ => some reason | _ => none
+  modify fun work => { work with outcome := some result, fatalFailure }
+
+private def expire : Machine Unit :=
+  modify fun work => { work with outcome := some (.failed "input drain deadline expired"), fatalFailure := none }
 
 private def required (condition : Bool) (message : String) : Machine Unit :=
   unless condition do invalid message
@@ -169,7 +179,7 @@ private def checkpoint : Machine Bool := do
   let work ← get
   if work.outcome.isSome then return false
   if work.now < work.request.deadline then return true
-  finish (.failed "input drain deadline expired")
+  expire
   return false
 
 private def next (endpoint : Endpoint) : Machine (Option Reply) := do
@@ -179,7 +189,7 @@ private def next (endpoint : Endpoint) : Machine (Option Reply) := do
   | [] =>
     if work.round.checkedAt ≥ work.request.deadline then
       set { work with now := work.round.checkedAt }
-      finish (.failed "input drain deadline expired")
+      expire
       return none
     invalid s!"missing required drain endpoint {repr endpoint}"
   | fact :: rest =>
@@ -259,7 +269,9 @@ private def observeBytes (bytes : List UInt8) : Machine Unit := do
     let consumed := frame.screenSeq - start
     let reply ← next (.observe frame.screenSeq)
     match reply with
-    | some (.callback .complete) => afterEndpoint
+    | some (.callback .complete) =>
+      modify fun work => { work with observed := work.observed.push (work.now, frame) }
+      afterEndpoint
     | some (.callback (.failure reason)) => finish (.failed reason)
     | none => pure ()
     | _ => invalid "screen observer supplied an invalid response"
@@ -392,13 +404,14 @@ private def executeRound : Machine Unit := do
   unless ← active do return
   candidate human child
 
-def run (config : Config) (initial : State) (request : Request) (trace : List Round) : Except String Result := do
+@[spec_entry] def runObserved (config : Config) (initial : State) (request : Request) (trace : List Round) :
+    Except String (Result × Observations) := do
   if config.inputCapacity == 0 || config.displayCapacity == 0 then throw "drain capacities must be positive"
   if initial.outer.retained.length > config.inputCapacity || initial.display.length > config.displayCapacity then
     throw "initial drain queues exceed capacity"
   if trace.length > roundLimit then throw "more than eight drain rounds"
   let state ← invalidate initial
-  let mut work : Work := ⟨config, request, state, {}, request.startedAt, ⟨0, [], 0⟩, [], none⟩
+  let mut work : Work := { config, request, state, now := request.startedAt, round := ⟨0, [], 0⟩ }
   let mut completed := 0
   if request.startedAt ≥ request.deadline then
     work := { work with outcome := some (.failed "input drain deadline expired") }
@@ -416,8 +429,12 @@ def run (config : Config) (initial : State) (request : Request) (trace : List Ro
     | _ => completed := completed + 1
   if work.outcome.isNone && completed != roundLimit then throw "unfinished drain trace"
   let outcome := work.outcome.getD (.pending "terminal output still arriving")
-  return ⟨work.state, outcome, completed, work.state.outer.humanGeneration - initial.outer.humanGeneration,
-    work.state.outer.pointerGeneration - initial.outer.pointerGeneration⟩
+  return (⟨work.state, outcome, completed, work.state.outer.humanGeneration - initial.outer.humanGeneration,
+    work.state.outer.pointerGeneration - initial.outer.pointerGeneration⟩,
+    ⟨work.observed.toList, work.fatalFailure⟩)
+
+def run (config : Config) (initial : State) (request : Request) (trace : List Round) : Except String Result :=
+  (runObserved config initial request trace).map Prod.fst
 
 def take (state : State) : State × Option Proof := ({ state with proof := none }, state.proof)
 

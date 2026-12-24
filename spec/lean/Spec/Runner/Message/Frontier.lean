@@ -25,6 +25,20 @@ private theorem Frontier.journal {before after : State} (safe : Frontier after)
     {rows : MessageRows before.queued action after.queued} :
     Frontier (journal before after turn action rows) := ⟨safe.fresh, safe.channel⟩
 
+private theorem abandonStepFrontier (safe : Frontier state) :
+    Frontier (abandonOutstandingStep turn state entry) := by
+  rcases entry with ⟨id, operation⟩
+  have preserved : (abandonOutstandingStep turn state (id, operation)).requestAuthorities = state.requestAuthorities ∧
+      (abandonOutstandingStep turn state (id, operation)).requestChannel = state.requestChannel ∧
+      (abandonOutstandingStep turn state (id, operation)).occurrence = state.occurrence ∧
+      (abandonOutstandingStep turn state (id, operation)).scenario.invocation = state.scenario.invocation := by
+    unfold abandonOutstandingStep
+    split
+    · rename_i write
+      cases write.target <;> exact ⟨rfl, rfl, rfl, rfl⟩
+    · exact ⟨rfl, rfl, rfl, rfl⟩
+  exact safe.same preserved.1 preserved.2.1 preserved.2.2.1 (Nat.le_of_eq preserved.2.2.2.symm)
+
 private theorem Frontier.created (created : create scenario = .ok state) : Frontier state := by
   by_cases invalid : scenario.recipient ≤ 0
   · simp [create, invalid] at created
@@ -50,7 +64,8 @@ private theorem accountingFrontier (safe : Frontier state) :
 
 private theorem ordinaryFrontier (safe : Frontier state) :
     Frontier (serviceOrdinary state turn editor notificationOwns).1 := by
-  by_cases blocked : (state.scenario.role != .member || !turn.service || state.transportStopped) = true
+  by_cases blocked :
+      (state.scenario.role != .member || !turn.service || state.transportStopped || state.processLost) = true
   · rw [serviceOrdinary, ite_eq_left blocked]
     exact safe
   let context := ordinaryContext state turn editor notificationOwns
@@ -108,7 +123,9 @@ private theorem closingFrontier (safe : Frontier state) : Frontier (serviceClosi
   repeat' first
     | exact safe.same rfl rfl rfl (Nat.le_refl _)
     | exact Frontier.request (turn := turn) (operation := .ptyWrite _) (preview := none) safe
+    | (apply abandonStepFrontier; exact safe.request)
     | exact closingResultFrontier safe.request
+    | (dsimp only [Prod.fst, Prod.snd])
     | split
 
 private theorem enterResultFrontier {id : RequestId} (safe : Frontier state) :
@@ -163,6 +180,12 @@ private theorem stopFrontier (safe : Frontier state) :
         Queue.release state.queued active.reservation)
   let sent := request state turn planned.1
   have sentSafe : Frontier sent.state := safe.request
+  by_cases lost : (sent.response == .processLost) = true
+  · dsimp only [sent, planned, attempt] at lost
+    erw [ite_eq_left lost]
+    exact sentSafe.same rfl rfl rfl (Nat.le_refl _)
+  dsimp only [sent, planned, attempt] at lost
+  erw [ite_eq_right lost]
   have occupied (next : State) (valid : Frontier next) :
       Frontier (if unknown || active.effective then
         match active.write.target with
@@ -200,6 +223,11 @@ private theorem resolvedFrontier {id : RequestId} (safe : Frontier state) :
 
 private theorem advanceFrontier (safe : Frontier state) :
     Frontier (advanceNotification state turn active echoChecked).1 := by
+  have choose {guard : Prop} [Decidable guard] {left right : State}
+      (accepted : Frontier left) (rejected : Frontier right) : Frontier (if guard then left else right) := by
+    split
+    · exact accepted
+    · exact rejected
   unfold advanceNotification
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   repeat' first
@@ -207,10 +235,28 @@ private theorem advanceFrontier (safe : Frontier state) :
     | exact stopFrontier safe
     | (refine Frontier.request (turn := turn) (operation := .ptyWrite _) (preview := some _) ?_
        exact safe.same rfl rfl rfl (Nat.le_refl _))
+    | (refine abandonStepFrontier ?_
+       refine Frontier.request (turn := turn) (operation := .ptyWrite _) (preview := some _) ?_
+       exact safe.same rfl rfl rfl (Nat.le_refl _))
     | (apply resolvedFrontier
        refine Frontier.request (turn := turn) (operation := .ptyWrite _) (preview := some _) ?_
        exact safe.same rfl rfl rfl (Nat.le_refl _))
     | split
+  all_goals
+    rw [apply_ite Prod.fst]
+    apply choose
+    · dsimp only
+      apply abandonStepFrontier
+      apply Frontier.request
+      exact safe.same rfl rfl rfl (Nat.le_refl _)
+    · split
+      · dsimp only
+        apply resolvedFrontier
+        apply Frontier.request
+        exact safe.same rfl rfl rfl (Nat.le_refl _)
+      · dsimp only
+        apply Frontier.request
+        exact safe.same rfl rfl rfl (Nat.le_refl _)
 
 private theorem partFrontier {insertion : String} (safe : Frontier state) :
     Frontier (startPart state turn frozen insertion).1 := by
@@ -240,11 +286,16 @@ private theorem startFrontier (safe : Frontier state) :
 
 private theorem lateFrontier (safe : Frontier state) :
     Frontier (lateReply state turn reply allowLiteralCompletion).1 := by
+  have lost : Frontier (abandonOutstandingStep turn
+      { state with processLost := true, awaiting := state.awaiting.filter (· != (reply.id, reply.request)) }
+      (reply.id, reply.request)) :=
+    abandonStepFrontier (safe.same rfl rfl rfl (Nat.le_refl _))
   unfold lateReply
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   dsimp only [recordWrite, Prod.fst, Prod.snd]
   repeat' first
     | exact safe.same rfl rfl rfl (Nat.le_refl _)
+    | exact lost
     | (apply enterResultFrontier; exact safe.same rfl rfl rfl (Nat.le_refl _))
     | (apply resolvedFrontier; exact safe.same rfl rfl rfl (Nat.le_refl _))
     | (apply closingResultFrontier; exact safe.same rfl rfl rfl (Nat.le_refl _))
@@ -283,6 +334,10 @@ private theorem abandonFrontier (safe : Frontier state) : Frontier (abandonOutst
   obtain ⟨authority, channel, occurrence, invocation⟩ := abandonFields state turn
   exact safe.same authority channel occurrence (Nat.le_of_eq invocation.symm)
 
+private theorem finishLossFrontier (safe : Frontier state) : Frontier (finishProcessLoss state turn) := by
+  unfold finishProcessLoss
+  exact (abandonFrontier (turn := turn) safe).same rfl rfl rfl (Nat.le_refl _)
+
 private theorem reopenInvocation (admitted : entryAdmissible state turn = true)
     (opened : turn.reopen = some scenario) : state.scenario.invocation < scenario.invocation := by
   have allowed : canReopen state scenario turn = true := by
@@ -317,9 +372,21 @@ private theorem reopenFrontier (safe : Frontier state) (admitted : entryAdmissib
       · exact safe
 
 private theorem shutdownFrontier (safe : Frontier state) : Frontier (shutdown state turn).1 := by
-  unfold shutdown
+  let retired := abandonOutstanding state turn
+  let settled := shutdownOrdinary retired turn
+  let next := { retired with input := settled.input, occurrence := settled.occurrence }
   have abandoned := abandonFrontier (turn := turn) safe
-  repeat' first | exact abandoned.same rfl rfl rfl (Nat.le_refl _) | split
+  have monotone : retired.occurrence ≤ settled.occurrence := shutdownOrdinary_occurrence retired turn
+  have advanced : retired.nextId = next.nextId ∨ retired.nextId.precedes next.nextId := by
+    rcases Nat.eq_or_lt_of_le monotone with same | later
+    · exact .inl (congrArg (RequestId.mk retired.requestChannel) same)
+    · exact .inr (.inr ⟨rfl, later⟩)
+  have nextSafe : Frontier next := ⟨authorityFrontier_transport abandoned.fresh rfl advanced, abandoned.channel⟩
+  unfold shutdown
+  dsimp only
+  split
+  · exact finishLossFrontier nextSafe
+  repeat' first | exact nextSafe.same rfl rfl rfl (Nat.le_refl _) | split
 
 private theorem housekeepingFrontier (safe : Frontier state) :
     Frontier (serviceHousekeeping state turn).1 := by
@@ -342,10 +409,13 @@ private theorem foldFrontier {α : Type} (perform : State → α → State × Li
 
 private theorem transportFrontier (safe : Frontier state) (admitted : entryAdmissible state turn = true) :
     Frontier (prepareTransport state turn).1 := by
-  unfold prepareTransport
+  have opened := reopenFrontier safe admitted
+  by_cases lost : (reopen state turn).1.processLost = true
+  · simpa only [prepareTransport, lost, ite_true] using opened
+  simp [prepareTransport, lost]
   apply foldFrontier (fun state reply => lateReply state turn reply _) (fun _ _ => lateFrontier)
   apply foldFrontier (fun state row => insertMessage state turn row) (fun _ _ => insertFrontier)
-  have prepared := housekeepingFrontier (turn := turn) (reopenFrontier safe admitted)
+  have prepared := housekeepingFrontier (turn := turn) opened
   split <;> exact prepared.same rfl rfl rfl (Nat.le_refl _)
 
 private theorem drainFrontier (safe : Frontier state) : Frontier (drainInbox state turn).1 := by
@@ -365,6 +435,8 @@ private theorem finishFrontier (safe : Frontier state) :
     Frontier (finishPrepared before state turn drainedAtDecision).1 := by
   unfold finishPrepared
   split
+  · exact finishLossFrontier safe
+  split
   · exact (beginStatusFrontier (turn := { turn with shutdown := true }) safe).same rfl rfl rfl (Nat.le_refl _)
   unfold finishDirectorStatus
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
@@ -377,7 +449,7 @@ private theorem inspectFrontier (safe : Frontier state) : Frontier (inspectOccup
 private theorem prepareFrontier (safe : Frontier state) : Frontier (prepareInbox state turn).state := by
   unfold prepareInbox
   let closed := serviceClosing state turn
-  let human := if closed.1.status == .running && !closed.1.transportStopped
+  let human := if closed.1.status == .running && !closed.1.transportStopped && !closed.1.processLost
     then forwardHuman closed.1 turn else (closed.1, [])
   have closedSafe := closingFrontier (turn := turn) safe
   have humanSafe : Frontier human.1 := by
@@ -424,7 +496,11 @@ private theorem inboxFrontier {prepared : PreparedInbox} (safe : Frontier prepar
   split
   · exact ordinaryFrontier (pendingFrontier safe)
   split
-  · exact safe
+  · split
+    · exact ordinaryFrontier safe
+    · exact safe
+  split
+  · exact ordinaryFrontier safe
   have entered := enterFrontier (turn := turn) (due := due) (editor := editor) safe
   split
   · exact entered
@@ -433,6 +509,8 @@ private theorem inboxFrontier {prepared : PreparedInbox} (safe : Frontier prepar
       (serviceEnter state turn due editor).1.occupied.isSome ||
       (serviceEnter state turn due editor).1.frozen.isSome) entered
   split
+  · exact served
+  split
   · exact advanceFrontier served
   split
   · exact startFrontier served
@@ -440,12 +518,17 @@ private theorem inboxFrontier {prepared : PreparedInbox} (safe : Frontier prepar
 
 private theorem serviceFrontier (safe : Frontier state) (admitted : entryAdmissible state turn = true) :
     Frontier (service state turn).1 := by
-  unfold service
   have transported := transportFrontier safe admitted
-  split
-  · exact shutdownFrontier (beginStatusFrontier transported)
+  by_cases lost : (prepareTransport state turn).1.processLost = true
+  · simpa only [service, lost, ite_true] using finishLossFrontier (turn := turn) transported
+  by_cases shutdown : turn.shutdown = true
+  · simpa [service, lost, shutdown] using shutdownFrontier (turn := turn) (beginStatusFrontier (turn := turn) transported)
+  simp [service, lost, shutdown]
   have prepared := prepareFrontier (turn := turn) transported
   apply finishFrontier
+  by_cases preparedLost : (prepareInbox (prepareTransport state turn).1 turn).state.processLost = true
+  · simpa [preparedLost] using inboxFrontier (turn := turn) prepared
+  simp [preparedLost]
   split
   · exact mandatoryFrontier prepared
   · exact inboxFrontier prepared

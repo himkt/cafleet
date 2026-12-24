@@ -25,6 +25,12 @@ namespace Runner
     | none => (.release state.scenario.owner active.reservation,
         Queue.release state.queued active.reservation)
   let sent := request state turn planned.1
+  by_cases lost : (sent.response == .processLost) = true
+  · dsimp only [sent, planned, attempt] at lost
+    erw [ite_eq_left lost]
+    rfl
+  dsimp only [sent, planned, attempt] at lost
+  erw [ite_eq_right lost]
   have occupied (next : State) (empty : next.notification = none) :
       (if unknown || active.effective then
         match active.write.target with

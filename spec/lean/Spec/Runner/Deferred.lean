@@ -175,11 +175,17 @@ private def second : Input.Identity := inputId later 2 bravoDigest 1
 private def old : Input.Identity := inputId head 1 alphaDigest 1
 private def changed : Input.Identity := inputId head 1 changedDigest 2
 
-private def firstEntry (row : Input.Row) (pending : Option Input.Change := none)
-    (reading : Bool := false) (permit : Bool := false) : EntryView :=
-  ⟨⟨head, first, row⟩, permit, pending, reading⟩
+private def stamp := "2026-02-03T01:02:00+00:00"
 
-private def secondEntry : EntryView := ⟨⟨later, second, .ready⟩, false, none, false⟩
+private def queuedHead : ReceiptMetadata := { deferred := some (stamp, "composer_geometry_unavailable") }
+private def queuedTail : ReceiptMetadata := { deferred := some (stamp, "earlier_input") }
+private def selectedHead : ReceiptMetadata := { queuedHead with method := some .profile }
+
+private def firstEntry (row : Input.Row) (pending : Option Input.Change := none)
+    (reading : Bool := false) (permit : Bool := false) (metadata : ReceiptMetadata := queuedHead) : EntryView :=
+  ⟨⟨head, first, row, metadata⟩, permit, pending, reading⟩
+
+private def secondEntry : EntryView := ⟨⟨later, second, .ready, queuedTail⟩, false, none, false⟩
 
 private def outcome (first : EntryView) (effects : List Effect := []) : Observation :=
   ⟨[first, secondEntry], [head, later], effects⟩
@@ -189,7 +195,7 @@ private def viewReady : EntryView := firstEntry .ready
 private def requestId (ordinal : Nat) : RequestId := ⟨scenario.invocation, ordinal⟩
 
 private def turn (time : Nat) : Turn :=
-  { now := time, owner := .verified owner, wallStamp := "2026-02-03T01:02:00+00:00" }
+  { now := time, owner := .verified owner, wallStamp := stamp }
 
 private def issued (ordinal : Nat) (request : ReceiptRequest) : Effect :=
   .request (requestId ordinal) (.receipt request)
@@ -197,8 +203,9 @@ private def issued (ordinal : Nat) (request : ReceiptRequest) : Effect :=
 private def reply (ordinal : Nat) (request : ReceiptRequest) (response : Response) : Reply :=
   ⟨requestId ordinal, .receipt request, response⟩
 
-private def emit (key : OperationKey) (row : Input.Row) (reason : Option String := none) : Effect :=
-  .inputResult key row reason
+private def emit (key : OperationKey) (row : Input.Row) (reason : Option String := none)
+    (metadata : ReceiptMetadata := {}) : Effect :=
+  .inputResult key row reason metadata
 
 private def border : String := String.ofList (List.replicate 80 '─')
 
@@ -219,15 +226,16 @@ private def pane (time : Nat) (frames : List (List UInt8) := [emptyFrame]) : Tur
     drainAcquiredAt := some time
     drain := some (DrainInput.quiescent time) }
 
-private def queueEntry (time ordinal : Nat) (payload : Submission) (identity : Input.Identity) : Turn :=
+private def queueEntry (time ordinal : Nat) (payload : Submission) (identity : Input.Identity)
+    (metadata : ReceiptMetadata) : Turn :=
   { pane time [] with
     submissions := [payload]
-    replies := [reply ordinal (.insert identity .deferred) (.storage .committed)] }
+    replies := [reply ordinal (.insert identity .deferred metadata) (.storage .committed)] }
 
 def commonQueue : Branch :=
-  ⟨[queueEntry 0 0 original first, queueEntry 1 1 following second],
-   [⟨[viewReady], [head], [issued 0 (.insert first .deferred), emit head .ready]⟩,
-    outcome viewReady [issued 1 (.insert second .deferred), emit later .ready]]⟩
+  ⟨[queueEntry 0 0 original first queuedHead, queueEntry 1 1 following second queuedTail],
+   [⟨[viewReady], [head], [issued 0 (.insert first .deferred queuedHead), emit head .ready none queuedHead]⟩,
+    outcome viewReady [issued 1 (.insert second .deferred queuedTail), emit later .ready none queuedTail]]⟩
 
 private def extend (left right : Branch) : Branch :=
   ⟨left.turns ++ right.turns, left.expected ++ right.expected⟩
@@ -238,11 +246,11 @@ private def beginAck (committed : Bool) : Branch :=
   let pending := Input.Change.beginAttempt
   let row := if committed then Input.Row.inProgress else .ready
   ⟨[beginTurn, { pane 3 with
-       replies := [reply 2 (.deferred first pending) (.storage (.lostReply committed))] },
+       replies := [reply 2 (.deferred first pending selectedHead) (.storage (.lostReply committed))] },
       { pane 4 with replies := [reply 3 (.read first) .noResponse] }],
     [outcome (firstEntry .ready (some pending)) [.forwardedOutput emptyFrame],
-     outcome (firstEntry row (some pending) true) [issued 2 (.deferred first pending)],
-     outcome (firstEntry row (some pending) true) [issued 3 (.read first)]]⟩
+     outcome (firstEntry row (some pending) true false (if committed then selectedHead else queuedHead)) [issued 2 (.deferred first pending selectedHead)],
+     outcome (firstEntry row (some pending) true false (if committed then selectedHead else queuedHead)) [issued 3 (.read first)]]⟩
 
 private def literal (identity : Input.Identity) (attempt : Nat) (body : String) : WriteRequest :=
   ⟨.ordinary head identity.inputId, .literal, attempt, 0,
@@ -259,39 +267,42 @@ def recoveredBegin (committed : Bool) : Branch :=
   let pending := Input.Change.beginAttempt
   let read := ReceiptRequest.read first
   let before := if committed then
-      { pane 5 with replies := [reply 4 read (.receipt (some (first, .inProgress)))] }
-    else { pane 5 with replies := [reply 4 read (.receipt (some (first, .ready)))] }
-  let armed := firstEntry .inProgress none false true
+      { pane 5 with replies := [reply 4 read (.receipt (some (first, .inProgress)) selectedHead)] }
+    else { pane 5 with replies := [reply 4 read (.receipt (some (first, .ready)) queuedHead)] }
+  let armed := firstEntry .inProgress none false true selectedHead
   let prefixBranch := extend commonQueue (beginAck committed)
   if committed then
     let write := literal first 4 original.literal
     extend prefixBranch ⟨[before, writeTurn 6 5 write],
       [outcome armed [issued 4 read], outcome armed [recordedWrite 5 write]]⟩
   else
-    let update := ReceiptRequest.deferred first pending
+    let update := ReceiptRequest.deferred first pending selectedHead
     let write := literal first 6 original.literal
     extend prefixBranch
       ⟨[before, { pane 6 with replies := [reply 5 update (.storage .committed)] },
-        { pane 7 with replies := [reply 6 read (.receipt (some (first, .inProgress)))] },
+        { pane 7 with replies := [reply 6 read (.receipt (some (first, .inProgress)) selectedHead)] },
         writeTurn 8 7 write],
        [outcome (firstEntry .ready (some pending)) [issued 4 read],
-        outcome (firstEntry .inProgress (some pending) true) [issued 5 update],
+        outcome (firstEntry .inProgress (some pending) true false selectedHead) [issued 5 update],
         outcome armed [issued 6 read], outcome armed [recordedWrite 7 write]]⟩
 
 def expiredBegin (committed : Bool) : Branch :=
   let source := if committed then Input.Source.inProgress else .ready
   let settlement := Input.Change.settle source
   let read := ReceiptRequest.read first
-  let update := ReceiptRequest.deferred first settlement
+  let prior := if committed then selectedHead else queuedHead
+  let metadata := { queuedHead with reason := some "storage_unavailable" }
+  let update := ReceiptRequest.deferred first settlement metadata 1000
+  let confirm := ReceiptRequest.read first 1000
   let settled := Input.Row.settled .notSubmitted
   extend (extend commonQueue (beginAck committed))
-    ⟨[{ pane 5002 with replies := [reply 4 read (.receipt (some (first, source.row)))] },
+    ⟨[{ pane 5002 with replies := [reply 4 read (.receipt (some (first, source.row)) prior)] },
       { pane 5003 with replies := [reply 5 update (.storage .committed)] },
-      { pane 5004 with replies := [reply 6 read (.receipt (some (first, settled)))] }],
-     [outcome (firstEntry source.row (some settlement)) [issued 4 read],
-      outcome (firstEntry settled (some settlement) true) [issued 5 update],
-      ⟨[firstEntry settled, secondEntry], [later],
-        [issued 6 read, emit head settled (some "storage_unavailable")]⟩]⟩
+      { pane 5004 with replies := [reply 6 confirm (.receipt (some (first, settled)) metadata)] }],
+     [outcome (firstEntry source.row (some settlement) false false prior) [issued 4 read],
+      outcome (firstEntry settled (some settlement) true false metadata) [issued 5 update],
+      ⟨[firstEntry settled (metadata := metadata), secondEntry], [later],
+        [issued 6 confirm, emit head settled (some "storage_unavailable") metadata]⟩]⟩
 
 def ineligibleHead : Branch :=
   extend commonQueue ⟨[pane 2 []], [outcome viewReady]⟩
@@ -299,24 +310,25 @@ def ineligibleHead : Branch :=
 def atDeadline : Branch :=
   let expiration := Input.Change.settle .ready
   let terminal := Input.Row.settled .notSubmitted
-  let update := ReceiptRequest.deferred first expiration
-  let read := ReceiptRequest.read first
+  let metadata := { queuedHead with reason := some "delivery_budget_exhausted" }
+  let update := ReceiptRequest.deferred first expiration metadata 1000
+  let read := ReceiptRequest.read first 1000
   extend commonQueue ⟨[{ turn 2 with ptyReads := [emptyFrame] }, pane 5002,
       { pane 5003 with replies := [reply 2 update (.storage .committed)] },
-      { pane 5004 with replies := [reply 3 read (.receipt (some (first, terminal)))] }],
+      { pane 5004 with replies := [reply 3 read (.receipt (some (first, terminal)) metadata)] }],
     [outcome viewReady [.forwardedOutput emptyFrame],
       outcome (firstEntry .ready (some expiration)),
-      outcome (firstEntry terminal (some expiration) true) [issued 2 update],
-      ⟨[firstEntry terminal, secondEntry], [later],
-        [issued 3 read, emit head terminal (some "delivery_budget_exhausted")]⟩]⟩
+      outcome (firstEntry terminal (some expiration) true false metadata) [issued 2 update],
+      ⟨[firstEntry terminal (metadata := metadata), secondEntry], [later],
+        [issued 3 read, emit head terminal (some "delivery_budget_exhausted") metadata]⟩]⟩
 
 def conflictingReread : Branch :=
   let read := ReceiptRequest.read first
   let conflict := { first with digest := changedDigest }
   extend (extend commonQueue (beginAck true))
-    ⟨[{ pane 5 with replies := [reply 4 read (.receipt (some (conflict, .inProgress)))] }],
-     [outcome (firstEntry .inProgress none true)
-       [issued 4 read, emit head .inProgress (some "deferred input state changed")]]⟩
+    ⟨[{ pane 5 with replies := [reply 4 read (.receipt (some (conflict, .inProgress)) selectedHead)] }],
+     [outcome (firstEntry .inProgress (metadata := selectedHead))
+       [issued 4 read, .diagnostic "input 1: deferred receipt conflicts with its expected row, identity or metadata"]]⟩
 
 inductive FirstAttempt where
   | held | rolledBack | committed
@@ -325,8 +337,9 @@ inductive FirstAttempt where
 def identityReuse (branch : FirstAttempt) : Branch :=
   let visible := { pane 0 with ptyReads := [emptyFrame] }
   let common : Branch := ⟨[visible], [⟨[], [], [.forwardedOutput emptyFrame]⟩]⟩
-  let request := ReceiptRequest.insert old .immediate
-  let originalBound : EntryView := ⟨⟨head, old, .inProgress⟩, false, none, false⟩
+  let profile : ReceiptMetadata := { method := some .profile }
+  let request := ReceiptRequest.insert old .immediate profile
+  let originalBound : EntryView := ⟨⟨head, old, .inProgress, profile⟩, false, none, false⟩
   let firstTurn := { pane 1 with submissions := [original] }
   let changedTurn := { pane 2 with submissions := [replacement] }
   if branch == .committed then
@@ -341,7 +354,7 @@ def identityReuse (branch : FirstAttempt) : Branch :=
       submissions := [replacement] }
     extend common ⟨[committed, changedTurn, reopened],
       [⟨[originalBound], [], [issued 0 request,
-        emit head .inProgress (some "receipt insertion reply lost")]⟩,
+        emit head .inProgress (some "receipt insertion reply lost") profile]⟩,
        ⟨[originalBound], [], [conflict]⟩, ⟨[originalBound], [], [conflict]⟩]⟩
   else
     let (firstTurn, firstEffects, ordinal) := if branch == .held then
@@ -350,19 +363,19 @@ def identityReuse (branch : FirstAttempt) : Branch :=
       else
         ({ firstTurn with replies := [reply 0 request (.storage .rolledBack)] },
          [issued 0 request, emit head .absent (some "ordinary input insertion did not commit")], 1)
-    let insertion := ReceiptRequest.insert changed .immediate
-    let bound : EntryView := ⟨⟨head, changed, .inProgress⟩, true, none, false⟩
+    let insertion := ReceiptRequest.insert changed .immediate profile
+    let bound : EntryView := ⟨⟨head, changed, .inProgress, profile⟩, true, none, false⟩
     let write := literal changed ordinal replacement.literal
     let submittedFrame := editorFrame replacement.literal replacement.literal.length
     let submit : WriteRequest := ⟨.ordinary head changed.inputId, .submit, ordinal, 0, [13]⟩
     let submitTurn := { pane 1003 [emptyFrame, submittedFrame] with
       ptyReads := [submittedFrame]
       replies := [⟨requestId (ordinal + 2), .ptyWrite submit, .write (.accepted 1)⟩] }
-    let record := ReceiptRequest.record changed .accepted
+    let record := ReceiptRequest.record changed .accepted profile
     let confirm := { pane 1053 [emptyFrame, submittedFrame, emptyFrame] with
       ptyReads := [emptyFrame]
       replies := [reply (ordinal + 3) record (.storage .committed)] }
-    let accepted : EntryView := ⟨⟨head, changed, .accepted⟩, false, none, false⟩
+    let accepted : EntryView := ⟨⟨head, changed, .accepted, profile⟩, false, none, false⟩
     extend common ⟨[firstTurn,
         { changedTurn with replies := [reply ordinal insertion (.storage .committed)] },
         writeTurn 3 (ordinal + 1) write, submitTurn, confirm],
@@ -370,24 +383,27 @@ def identityReuse (branch : FirstAttempt) : Branch :=
        ⟨[bound], [], [recordedWrite (ordinal + 1) write]⟩,
        ⟨[bound], [], [.forwardedOutput submittedFrame, recordedWrite (ordinal + 2) submit]⟩,
        ⟨[accepted], [], [.forwardedOutput emptyFrame, issued (ordinal + 3) record,
-         emit head .accepted]⟩]⟩
+         emit head .accepted none profile]⟩]⟩
 
 private def fallbackKey : OperationKey := ⟨owner.database, owner.runId, "exec:fallback"⟩
 
 private def fallbackIdentity : Input.Identity := ⟨fallbackKey.run, fallbackKey.key, 1, .exec,
   "b2bf4efd6d2a3dec4c1b4236a8a616e03d188cd5696cf5ac6c59d508667e9564", 1, 2, owner.epoch⟩
 
+private def fallbackMetadata : ReceiptMetadata :=
+  { method := some .fallback, reason := some "submission_plan_unavailable" }
+
 def fallbackExec : Branch :=
   let payload : Submission := ⟨fallbackKey.key, .exec, "true", 6000⟩
-  let insertion := ReceiptRequest.insert fallbackIdentity .immediate
+  let insertion := ReceiptRequest.insert fallbackIdentity .immediate fallbackMetadata
   let target := WriteTarget.ordinary fallbackKey fallbackIdentity.inputId
   let escape : WriteRequest := ⟨target, .literal, 0, 0, [27]⟩
   let stagedLiteral : WriteRequest := ⟨target, .literal, 0, 1, "! true".toUTF8.data.toList⟩
   let submit : WriteRequest := ⟨target, .submit, 0, 0, [13]⟩
-  let record := ReceiptRequest.record fallbackIdentity .accepted
+  let record := ReceiptRequest.record fallbackIdentity .accepted fallbackMetadata
   let missing (turn : Turn) := { turn with nativeCapability := some ⟨some "0.177.3", [.prompt]⟩ }
-  let bound : EntryView := ⟨⟨fallbackKey, fallbackIdentity, .inProgress⟩, true, none, false⟩
-  let accepted : EntryView := ⟨⟨fallbackKey, fallbackIdentity, .accepted⟩, false, none, false⟩
+  let bound : EntryView := ⟨⟨fallbackKey, fallbackIdentity, .inProgress, fallbackMetadata⟩, true, none, false⟩
+  let accepted : EntryView := ⟨⟨fallbackKey, fallbackIdentity, .accepted, fallbackMetadata⟩, false, none, false⟩
   ⟨[{ pane 0 with ptyReads := [emptyFrame] },
     missing { pane 1 with submissions := [payload], replies := [reply 0 insertion (.storage .committed)] },
     missing (writeTurn 2 1 escape), { turn 501 with paneLocked := true }, writeTurn 502 2 stagedLiteral,
@@ -400,33 +416,35 @@ def fallbackExec : Branch :=
     ⟨[bound], [], [recordedWrite 2 stagedLiteral]⟩,
     ⟨[bound], [], []⟩,
     ⟨[bound], [], [recordedWrite 3 submit]⟩,
-    ⟨[accepted], [], [issued 4 record, emit fallbackKey .accepted]⟩]⟩
+    ⟨[accepted], [], [issued 4 record, emit fallbackKey .accepted none fallbackMetadata]⟩]⟩
 
 private def fallbackMenu : List UInt8 :=
   "\x1b[2J\x1b[4;1H  Would you like to run the following command?\r\n\x1b[1m› 1. Yes, proceed\x1b[0m".toUTF8.data.toList
 
 def fallbackBeforeEscape : Branch :=
   let frames := [emptyFrame, fallbackMenu]
-  let ready : EntryView := ⟨⟨fallbackKey, fallbackIdentity, .ready⟩, false, none, false⟩
-  let requeue := ReceiptRequest.record fallbackIdentity .ready
+  let deferred : ReceiptMetadata := { deferred := some ("2026-02-03T01:02:00+00:00", "interaction_open") }
+  let ready : EntryView := ⟨⟨fallbackKey, fallbackIdentity, .ready, deferred⟩, false, none, false⟩
+  let requeue := ReceiptRequest.record fallbackIdentity .ready deferred
   let blockedTurn := { pane 2 frames with
     ptyReads := [fallbackMenu]
     replies := [reply 1 requeue (.storage .committed)] }
   extend ⟨fallbackExec.turns.take 2, fallbackExec.expected.take 2⟩
     ⟨[blockedTurn],
      [⟨[ready], [fallbackKey], [.forwardedOutput fallbackMenu, issued 1 requeue,
-       emit fallbackKey .ready (some "interaction_open")]⟩]⟩
+       emit fallbackKey .ready (some "interaction_open") deferred]⟩]⟩
 
 def fallbackInterrupted : Branch :=
   let frames := [emptyFrame, fallbackMenu]
-  let inProgress : EntryView := ⟨⟨fallbackKey, fallbackIdentity, .inProgress⟩, false, none, false⟩
-  let uncertain : EntryView := ⟨⟨fallbackKey, fallbackIdentity, .uncertain⟩, false, none, false⟩
-  let record := ReceiptRequest.record fallbackIdentity .uncertain
+  let stopped := { fallbackMetadata with stopCause := some .interactionOpen }
+  let inProgress : EntryView := ⟨⟨fallbackKey, fallbackIdentity, .inProgress, fallbackMetadata⟩, false, none, false⟩
+  let uncertain : EntryView := ⟨⟨fallbackKey, fallbackIdentity, .uncertain, stopped⟩, false, none, false⟩
+  let record := ReceiptRequest.record fallbackIdentity .uncertain stopped
   extend ⟨fallbackExec.turns.take 3, fallbackExec.expected.take 3⟩
     ⟨[{ pane 502 frames with ptyReads := [fallbackMenu] },
       { pane 503 frames with replies := [reply 2 record (.storage .committed)] }],
      [⟨[inProgress], [], [.forwardedOutput fallbackMenu]⟩,
-      ⟨[uncertain], [], [issued 2 record, emit fallbackKey .uncertain (some "interaction_open")]⟩]⟩
+      ⟨[uncertain], [], [issued 2 record, emit fallbackKey .uncertain (some "interaction_open") stopped]⟩]⟩
 
 def checkAll : Except String Unit := do
   for (name, witness) in [("common FIFO", commonQueue), ("ineligible", ineligibleHead),

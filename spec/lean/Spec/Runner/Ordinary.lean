@@ -37,8 +37,8 @@ def TransactionResult.didCommit : TransactionResult → Bool
   | _ => false
 
 def insertion (key : OperationKey) (identity : Input.Identity) (path : Input.Path)
-    (outcome : TransactionResult) : Option Receipt :=
-  if outcome.didCommit then some ⟨key, identity, initialReceipt path⟩ else none
+    (outcome : TransactionResult) (metadata : ReceiptMetadata := {}) : Option Receipt :=
+  if outcome.didCommit then some ⟨key, identity, initialReceipt path, metadata⟩ else none
 
 structure Deferred where
   receipt : Receipt
@@ -46,10 +46,11 @@ structure Deferred where
   deadline : Nat
   deriving DecidableEq, Repr
 
-def Deferred.apply (pending : Deferred) (outcome : TransactionResult) : Except String Deferred := do
+def Deferred.apply (pending : Deferred) (outcome : TransactionResult)
+    (metadata : ReceiptMetadata := pending.receipt.metadata) : Except String Deferred := do
   if pending.receipt.row ≠ pending.change.source then throw "deferred input source changed"
   if outcome.didCommit then
-    return { pending with receipt := { pending.receipt with row := pending.change.destination } }
+    return { pending with receipt := { pending.receipt with row := pending.change.destination, metadata } }
   return pending
 
 inductive Recovery where
@@ -60,8 +61,8 @@ inductive Recovery where
 def Deferred.recover (pending : Deferred) (reading : Response) (now : Nat)
     (authorized eligible : Bool) : Recovery :=
   match reading with
-  | .receipt (some (identity, row)) =>
-    if identity ≠ pending.receipt.identity || row ≠ pending.receipt.row ||
+  | .receipt (some (identity, row)) metadata =>
+    if identity ≠ pending.receipt.identity || row ≠ pending.receipt.row || metadata ≠ pending.receipt.metadata ||
         (row ≠ pending.change.source && row ≠ pending.change.destination) then .fence
     else if !authorized then .wait
     else match pending.change with
@@ -79,7 +80,7 @@ def Deferred.recover (pending : Deferred) (reading : Response) (now : Nat)
           .expire { pending with change := .settle source }
         else if row == pending.change.source then .retry pending
         else .confirmRestore
-  | .receipt none | .processLost => .fence
+  | .receipt none _ | .processLost => .fence
   | _ => .wait
 
 def ordinaryLiteral (backend : Detector.Backend) (snapshot : Terminal.Snapshot)
@@ -102,7 +103,7 @@ theorem rolled_back_insertion_unbound (key : OperationKey) (identity : Input.Ide
 
 theorem lost_committed_insertion_binds (key : OperationKey) (identity : Input.Identity)
     (path : Input.Path) : insertion key identity path (.lostReply true) =
-      some ⟨key, identity, initialReceipt path⟩ := rfl
+      some ⟨key, identity, initialReceipt path, {}⟩ := rfl
 
 theorem submit_at_deadline (active : ActiveWrite) (comparison : ComposerComparison)
     (verified locked : Bool) (bytes : List UInt8) :
