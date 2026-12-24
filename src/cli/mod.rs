@@ -102,21 +102,56 @@ fn run_args(args: impl IntoIterator<Item = OsString>) -> Result<(), CafleetError
 }
 
 fn exit_parse_error(error: clap::Error) -> ! {
-    if error.kind() == ErrorKind::MissingRequiredArgument
-        && let Some(ContextValue::Strings(arguments)) = error.get(ContextKind::InvalidArg)
-        && arguments
-            .iter()
-            .any(|argument| argument.starts_with('<') && !argument.contains('|'))
-    {
-        let missing = arguments.join(", ");
-        let mut message = format!("the following required arguments were not provided: {missing}");
-        if let Some(ContextValue::StyledStr(usage)) = error.get(ContextKind::Usage) {
-            message.push_str(&format!("\n\n{usage}"));
-        }
-        message.push_str("\n\nFor more information, try '--help'.\n");
-        clap::Error::raw(error.kind(), message).exit();
+    let Some(mut headline) = parse_error_headline(&error) else {
+        error.exit();
+    };
+    if let Some(ContextValue::StyledStr(usage)) = error.get(ContextKind::Usage) {
+        headline.push_str(&format!("\n\n{usage}"));
     }
-    error.exit()
+    headline.push_str("\n\nFor more information, try '--help'.\n");
+    clap::Error::raw(error.kind(), headline).exit()
+}
+
+fn parse_error_headline(error: &clap::Error) -> Option<String> {
+    match error.kind() {
+        ErrorKind::MissingRequiredArgument => {
+            let ContextValue::Strings(arguments) = error.get(ContextKind::InvalidArg)? else {
+                return None;
+            };
+            Some(format!(
+                "the following required arguments were not provided: {}",
+                arguments.join(", ")
+            ))
+        }
+        ErrorKind::ArgumentConflict => {
+            let ContextValue::String(argument) = error.get(ContextKind::InvalidArg)? else {
+                return None;
+            };
+            let ContextValue::Strings(prior) = error.get(ContextKind::PriorArg)? else {
+                return None;
+            };
+            Some(format!(
+                "the argument '{argument}' cannot be used with: {}",
+                prior.join(", ")
+            ))
+        }
+        ErrorKind::InvalidValue => {
+            let ContextValue::String(argument) = error.get(ContextKind::InvalidArg)? else {
+                return None;
+            };
+            let ContextValue::String(value) = error.get(ContextKind::InvalidValue)? else {
+                return None;
+            };
+            let ContextValue::Strings(choices) = error.get(ContextKind::ValidValue)? else {
+                return None;
+            };
+            Some(format!(
+                "invalid value '{value}' for '{argument}' (possible values: {})",
+                choices.join(", ")
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// A Director-only command: its name, the query from its subject to the subject's fleet, the
