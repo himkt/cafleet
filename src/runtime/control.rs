@@ -277,7 +277,7 @@ impl Serialize for PermissionResponseResult {
     }
 }
 
-/// The wire's separate `decision` and `choice` fields, exactly one of them non-null.
+/// Requests carry the selected key. Replies also name the unused key with a null value.
 mod answer_wire {
     use crate::broker::runtime::PermissionDecision;
     use crate::coding_agent::terminal::AnswerKey;
@@ -288,7 +288,9 @@ mod answer_wire {
 
     #[derive(Serialize, Deserialize)]
     struct Answer {
+        #[serde(skip_serializing_if = "Option::is_none")]
         decision: Option<PermissionDecision>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         choice: Option<String>,
     }
 
