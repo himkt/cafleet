@@ -42,7 +42,7 @@ private def host (rows : Storage.Rows) (member : Cli.Member.Evidence) : Cli.Host
   { common :=
       { release := ⟨version, ByteArray.empty, .ok [], .ok [], .ok [], []⟩
         environment := [("HOME", "/home/test".toUTF8)]
-        database := [⟨database, current, current, current, .ok (), .ok ()⟩]
+        database := [{ path := database, preflight := current, opened := current, initialized := current }]
         rows, wallTime := time, canonicalExecutable := "/bin/cafleet"
         stdoutWrites := [.written] }
     setup := {}, messages := {}, control := {}, fleet := {}, member
@@ -76,37 +76,112 @@ private def runtime (status : String) : Cli.Member.RuntimeView :=
     ownerKind := "runner", ownerPid := 5, ownerIdentity := "runner"
     runnerPid := some 5, runnerIdentity := some "runner" }
 
-private def showMember (args : List String) (observed : Cli.Member.ShowEvidence) : Cli.Transition :=
-  run ("show" :: "2" :: args) (host recordedFleet { showMember := fun _ => some observed })
+private def databaseIdentity : Lifecycle.DatabaseIdentity :=
+  ⟨database, "0123456789abcdef0123456789abcdef", ⟨1, 2⟩⟩
+
+private def memberIdentity : Cli.Doctor.MemberIdentity :=
+  ⟨databaseIdentity, 1, 2, 1, 7, 2, nonce⟩
+
+private def runner : Lifecycle.ProcessIdentity := ⟨5, "runner"⟩
+private def child : Lifecycle.ProcessIdentity := ⟨6, "child"⟩
+
+private def input (id runId : Nat) (state : Events.ReceiptState)
+    (deferred : Option (String × String) := none) : Events.InputRow :=
+  ⟨⟨id, runId, state, deferred, if state == .ready then none else some .profile, none, none⟩,
+    s!"prompt:{id}", "prompt", nonce, time.stamp, time.stamp, none⟩
+
+private def runEvents (view : Cli.Member.RuntimeView) : List Events.State :=
+  let owner : Lifecycle.Ownership := ⟨databaseIdentity, 7, 2, .runner, runner, ⟨1, 3⟩, ⟨1, 4⟩, nonce⟩
+  let run : Events.Run :=
+    ⟨owner, 2, 1, 1, "codex", some "0.177.3",
+      if view.status == "exited" then .exited else .running, none, none⟩
+  let other := { run with owner := { owner with runId := 8 }, memberId := 3 }
+  [⟨other, [], [], [], [input 1 8 .accepted]⟩,
+    ⟨run, [], [], [], [input 9 7 .uncertain, input 3 7 .accepted,
+      input 6 7 .ready, input 5 7 .ready (some (time.stamp, "interaction_open")),
+      input 4 7 .settledSubmitted]⟩]
+
+private def startedRuntime : Cli.Member.RuntimeView :=
+  { runtime "running" with childPid := some 6, childIdentity := some "child" }
+
+private def showMember (args : List String) (view : Cli.Member.RuntimeView)
+    (observed : Cli.Member.ShowEvidence) : Cli.Transition :=
+  let evidence := host recordedFleet {
+    showMember := fun _ => some observed
+    readRun := fun _ => .ok ⟨view, memberIdentity⟩ }
+  run ("show" :: "2" :: args) { evidence with common := { evidence.common with runtime := runEvents view } }
 
 private def checkShowRecordedRun : IO Unit := do
-  let result := showMember ["--json"] {}
+  let result := showMember ["--json"] (runtime "running") {}
   complete "show: recorded run with unavailable probe" result 0
   require s!"show hid the recorded run: {stdout result}"
     (contains (stdout result) "\"runtime\":{\"run_id\":7,")
+  require s!"show did not project ordered unresolved IDs for run 7: {stdout result}"
+    (contains (stdout result) "\"unresolved_input_ids\":[3,5,9]")
+
+private def goodHealth : Cli.Member.Health :=
+  { identity := memberIdentity, runner, child := some child
+    observation := some { visibility := "not_visible", eligibility := "composer_empty", degraded := false }
+    delivery := some ⟨"fenced", 41⟩ }
+
+private def checkFailedHealth (label : String) (sample : Cli.Member.Health) : IO Unit := do
+  let result := showMember ["--json"] startedRuntime { probe := .ok sample }
+  complete label result 0
+  let output := stdout result
+  require s!"{label} accepted health: {output}"
+    (contains output "\"observation_probe\":\"failed\",\"observation\":null,")
+  require s!"{label} exposed delivery: {output}"
+    (contains output "\"message_delivery\":null")
 
 private def checkShowMalformedHealth : IO Unit := do
-  let observation : Cli.Member.Observation :=
-    ⟨.obj [("visibility", .str "unknown"), ("eligibility", .str "hold:gap"),
-      ("degraded", .bool true), ("diagnostic", .null)], "hold:gap", true, none⟩
-  let result := showMember ["--json"]
-    { runtime := some (runtime "running"), probe := .ok ⟨some observation, some ⟨"fenced", 41⟩⟩ }
-  complete "show: contradictory health" result 0
-  let output := stdout result
-  require s!"show accepted contradictory health: {output}"
-    (contains output "\"observation_probe\":\"failed\",\"observation\":null,")
-  require s!"show exposed delivery from contradictory health: {output}"
-    (contains output "\"message_delivery\":null")
+  let result := showMember ["--json"] startedRuntime { probe := .ok goodHealth }
+  complete "show: identity-bound health control" result 0
+  require s!"show did not expose verified health: {stdout result}"
+    (contains (stdout result) "\"observation_probe\":\"answered\",\"observation\":{\"visibility\":\"not_visible\",\"eligibility\":\"composer_empty\"" &&
+      contains (stdout result) "\"message_delivery\":{\"state\":\"fenced\",\"message_id\":41,\"source\":\"live\"")
+  let degraded : Cli.Member.Observation :=
+    { visibility := "unknown", eligibility := "hold:gap", degraded := true }
+  checkFailedHealth "show: degraded health with a null diagnostic"
+    { goodHealth with observation := some degraded }
+  checkFailedHealth "show: health from another database instance"
+    { goodHealth with identity := { memberIdentity with
+        database := { databaseIdentity with instanceId := "fedcba9876543210fedcba9876543210" } } }
+  checkFailedHealth "show: health from another runner generation"
+    { goodHealth with runner := { runner with started := "restarted" } }
 
 private def checkShowSuffix : IO Unit := do
   for (status, probe, suffix) in [
       ("running", .error "runner unreachable", "unavailable"),
-      ("running", .ok (⟨none, none⟩ : Cli.Member.Health), "pending"),
+      ("running", .ok ({ identity := memberIdentity, runner } : Cli.Member.Health), "pending"),
       ("exited", .error "skipped probe", "-")] do
-    let result := showMember [] { runtime := some (runtime status), probe }
+    let result := showMember [] (runtime status) { probe }
     complete s!"show text: {suffix}" result 0
     expect s!"show text: {suffix}" (stdout result)
       s!"2 worker active window=window\nRuntime: run=7 mode=approve-for-me status={status} coverage=tested observation={suffix}\n"
+
+private def checkDirectorDelivery : IO Unit := do
+  let identity : Cli.Doctor.DirectorIdentity :=
+    ⟨databaseIdentity, "director-session", 1, 1, runner, child⟩
+  let binding : Cli.Doctor.DirectorBinding :=
+    ⟨identity, "codex", "tmux", "/tmp/tmux.sock", "session", "@1", "%1", none, none, none, none⟩
+  let probe : Cli.Doctor.DirectorProbe :=
+    ⟨.ok true, .ok true, ⟨0, 1000000, .ok (identity, ⟨"unavailable", "fenced", some 41⟩)⟩, 0⟩
+  let observed : Cli.Member.ShowEvidence :=
+    { directorBinding := .ok (some binding), directorProbe := some probe, databaseIdentity := some databaseIdentity
+      canonicalDefault := some ⟨"/home/test/.local/share/cafleet/cafleet_0.42.1.db", .ok "/default.db"⟩ }
+  let showDirector := fun sample =>
+    run ["show", "1", "--json"] (host recordedFleet { showMember := fun _ => some sample })
+  let good := showDirector observed
+  complete "show Director: verified binding" good 0
+  require s!"show Director omitted bound live delivery: {stdout good}"
+    (contains (stdout good) "\"message_delivery\":{\"state\":\"fenced\",\"message_id\":41,\"source\":\"live\"")
+  require s!"show Director omitted original database in recovery: {stdout good}"
+    (contains (stdout good) "cafleet message show 41 --json --database-url sqlite:////cafleet.db")
+  let bad := showDirector { observed with
+    directorBinding := .ok (some { binding with pane := "%99" }) }
+  complete "show Director: unbound pane" bad 0
+  require s!"show Director exposed delivery from an unbound pane: {stdout bad}"
+    (contains (stdout bad) "\"message_delivery\":null")
 
 private def tmux (arguments : List String) (output : String) : Multiplexer.HostObservation :=
   ⟨⟨["tmux", "-S", "/tmp/tmux.sock"] ++ arguments, some 10000, true⟩, 5,
@@ -132,9 +207,13 @@ private def createEvidence (beforeProbeMs : Nat) : Cli.Member.CreateEvidence :=
     runtime := .ok (runtime "running"), shutdown := fun _ => .ok (), close := fun _ => .ok ()
     restore := fun _ => .ok (), remove := fun _ => .ok (), rollback := .ok () }
 
-private def create (beforeProbeMs : Nat) (options : List String := []) : Cli.Transition :=
+private def createWith (evidence : Cli.Member.CreateEvidence) (options : List String := []) :
+    Cli.Transition :=
   run (["create", "--fleet-id", "1", "--name", "worker", "--description", "observe"] ++
-    options ++ ["work"]) (host emptyFleet { create := some (createEvidence beforeProbeMs) })
+    options ++ ["work"]) (host emptyFleet { create := some evidence })
+
+private def create (beforeProbeMs : Nat) (options : List String := []) : Cli.Transition :=
+  createWith (createEvidence beforeProbeMs) options
 
 private def checkCreateDeadline : IO Unit := do
   let started := create 0
@@ -146,6 +225,18 @@ private def checkCreateDeadline : IO Unit := do
   expect "create: no stdout after expiry" (stdout expired) ""
   require "create: no version probe launches after expiry"
     (!(requests expired).any (fun request => request.1 == "probe native version"))
+  let late := createWith { createEvidence 0 with times := { startMs := some 9999 } }
+  complete "create: started reply at deadline" late 1
+  expect "create: late reply rolls back the published run" (commits late)
+    ["register pending member and run", "publish placement", "rollback member registration"]
+  let cleanup := (requests late).filter fun request =>
+    ["shutdown owned runner", "close failed launch pane", "restore spawned window",
+      "remove launch descriptor", "rollback member registration"].contains request.1
+  expect "create: compensate the verified owner, pane and descriptor" cleanup [
+    ("shutdown owned runner", ["runner"]), ("close failed launch pane", ["@2", "%2"]),
+    ("restore spawned window", ["@2"]), ("remove launch descriptor", ["/descriptor"]),
+    ("rollback member registration", ["2"])]
+  expect "create: late reply has no stdout" (stdout late) ""
 
 private def modeIntent (label : String) (result : Cli.Transition) : IO (List (Option String)) := do
   complete label result 0
@@ -165,10 +256,17 @@ private def checkCreateModeIntent : IO Unit := do
     [some "approve-for-me", some "0.177.3", some "approve-for-me", some "explicit",
       some "[\"--approve-for-me\"]"]
 
-private def delete (retryMs : Nat) : Cli.Transition :=
+private def delete (retryMs : Nat) (pending : Bool := false) (layoutWait : Nat := 0)
+    (times : Cli.Member.DeleteTimes := {}) : Cli.Transition :=
+  let pendingPlacement : Storage.PlacementRow :=
+    { workerPlacement with windowId := none, windowName := none, paneId := none }
+  let pendingRows :=
+    { recordedFleet with placements := [directorPlacement, pendingPlacement] }
+  let rows := if pending then [(0, pendingRows), (1, pendingRows)] else [(1, recordedFleet)]
   let evidence : Cli.Member.DeleteEvidence :=
     { paneLocks := [⟨0, .ok true, false⟩, ⟨retryMs, .ok true, true⟩]
-      layoutLock := .ok 0, beforeCleanup := true, runStatus := some "running", liveOwner := true
+      recheckedRows := rows, times
+      layoutLock := .ok layoutWait, beforeCleanup := true, runStatus := some "running", liveOwner := true
       shutdown := .ok [], beforeRecovery := true, recovery := .ok true, beforeClose := true
       close := .ok (), afterClose := true, finalize := .ok (), restore := .ok () }
   run ["delete", "2"] (host recordedFleet { delete := fun _ => some evidence })
@@ -184,6 +282,24 @@ private def checkDeleteBackoff : IO Unit := do
     ((requests early).countP (·.1 == "try pane input lock")) 1
   require "delete: early retry does not enter cleanup"
     (!(requests early).any (fun request => request.1 == "shutdown member runtime"))
+  let pending := delete 50 true
+  complete "delete: fresh snapshot shows a pending placement" pending 0
+  expect "delete: pending placement deregisters" (commits pending) ["deregister member"]
+  expect "delete: pending placement holds no second pane lock"
+    ((requests pending).countP (·.1 == "try pane input lock")) 1
+  require "delete: pending placement does not close the stale pane"
+    (!(requests pending).any (fun request => request.1 == "close member pane"))
+  require "delete: pending output names the absent pane"
+    (contains (stdout pending) "(pending — no pane)")
+  let inBudget := delete 50 false 200 { recoveryStartsMs := some 5199 }
+  complete "delete: recovery at one millisecond before the extended deadline" inBudget 0
+  require "delete: recovery receives the remaining budget"
+    ((requests inBudget).contains ("recover member runtime", ["2", "1"]))
+  let expired := delete 50 false 200 { recoveryStartsMs := some 5200 }
+  complete "delete: recovery at the extended deadline" expired 1
+  require "delete: elapsed work never starts recovery at the extended deadline"
+    (!(requests expired).any (fun request => request.1 == "recover member runtime"))
+  expect "delete: expired recovery does not deregister" (commits expired) []
 
 private def checkTmuxRightColumnArgv : IO Unit :=
   expect "tmux: empty right-column spawn argv"
@@ -194,7 +310,8 @@ private def checkTmuxRightColumnArgv : IO Unit :=
 
 #eval show IO Unit from do
   let cases := [("show recorded run", checkShowRecordedRun), ("show health validation", checkShowMalformedHealth),
-    ("show suffixes", checkShowSuffix), ("creation deadline", checkCreateDeadline),
+    ("show suffixes", checkShowSuffix), ("show Director delivery", checkDirectorDelivery),
+    ("creation deadline", checkCreateDeadline),
     ("creation mode intent", checkCreateModeIntent), ("deletion retry", checkDeleteBackoff),
     ("tmux right-column argv", checkTmuxRightColumnArgv)]
   let mut errors := []

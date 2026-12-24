@@ -60,8 +60,10 @@ private def checkInheritedAuthority : IO Unit := do
     proposal := actual.proposal, verified := some forgedEvent, stage := .verified }] }
   let unchecked := Conformance.agentTrace forged [turn]
   let direct := Agent.receive forged (.advance key approval) host
-  expect "an impossible inherited verified event cannot emit a response command"
-    (responseCommands (unchecked.getD []), responseCommands [direct]) ([], [])
+  expect "an impossible inherited verified event cannot start a trace or emit a response command"
+    (unchecked.isNone, responseCommands (unchecked.getD []), responseCommands [direct],
+      direct.successor.pending.any (fun pending => pending.stage == .decision))
+    (true, [], [], false)
 
 #eval checkInheritedAuthority
 
@@ -108,13 +110,26 @@ private def checkControlSocketServer : IO Unit := do
 #eval checkControlSocketClient
 #eval checkControlSocketServer
 
-private def checkCommitBusyEvidence : IO Unit := do
-  let evidence : Evidence.CommitBusy := {
+example (samples : List Runtime.ControlSocket.ClientSample) :
+    Conformance.Accepts (.controlClient false 10) (.controlClient socketFrame)
+      (samples.map Conformance.Turn.controlClient)
+      (.controlClient (Runtime.ControlSocket.clientExchange false socketFrame 10 samples)) :=
+  ⟨samples, rfl, rfl⟩
+
+example (before : Runtime.ControlSocket.ServerState) (event : Runtime.ControlSocket.ServerEvent) :
+    Conformance.Accepts .controlServer (.controlServer before) [.controlServer event]
+      (.controlServer (Runtime.ControlSocket.serverStep before event)) :=
+  rfl
+
+private def commitBusyEvidence : Evidence.CommitBusy := {
     database := ⟨"/cafleet.db", "0123456789abcdef0123456789abcdef", ⟨1, 2⟩⟩
     fileBacked := true, rollbackJournal := true, writer := 1, reader := 2
     reservedAt := 1, readerAt := 2, frameAt := 3, updateAt := 4
     commitAt := 5, rollbackAt := 6, readerReleasedAt := 7, updatedRows := 1
     commit := .failure .commit .busy false (.succeeded true) }
+
+private def checkCommitBusyEvidence : IO Unit := do
+  let evidence := commitBusyEvidence
   succeed "second reader blocks a commit after one successful update" (Evidence.checkCommitBusy evidence)
   for (label, changed) in [
       ("same connection cannot be the blocking reader", { evidence with reader := 1 }),
@@ -130,10 +145,13 @@ private def checkCommitBusyEvidence : IO Unit := do
 
 private def checkExactDiagnosticEvidence : IO Unit := do
   let host : Cli.HostEvidence := {
-    common := { release := ⟨"0.42.1", ByteArray.empty, .ok [], .ok [], .ok [], []⟩
-      wallTime := ⟨2026, 2, 3, 1, 2, 0, 0⟩, canonicalExecutable := "/bin/cafleet" }
+    common := {
+      release := ⟨"0.42.1", ByteArray.empty, .ok [], .ok [], .ok [], []⟩
+      wallTime := ⟨2026, 2, 3, 1, 2, 0, 0⟩
+      canonicalExecutable := "/bin/cafleet" }
     setup := {}, messages := {}, control := {}, fleet := {}, member := {}
-    doctor := { mux := ⟨[], .complete, .ok "", .ok (), .ok none, .ok false, .ok none⟩
+    doctor := {
+      mux := ⟨[], .complete, .ok "", .ok (), .ok none, .ok false, .ok none⟩
       databaseIdentity := .error "doctor is not used by this invocation" } }
   let argv := [ByteArray.mk #[255]]
   let actual : Evidence.CliBytes := ⟨2, ByteArray.empty, "error: invalid UTF-8 in command-line argument\n".toUTF8⟩
@@ -147,3 +165,110 @@ private def checkExactDiagnosticEvidence : IO Unit := do
 
 #eval checkCommitBusyEvidence
 #eval checkExactDiagnosticEvidence
+
+private def controlNonce : String := String.ofList (List.replicate 64 'a')
+
+private def controlOwner : Lifecycle.Ownership :=
+  ⟨⟨"/cafleet.db", "0123456789abcdef0123456789abcdef", ⟨1, 2⟩⟩,
+    9, 4, .runner, ⟨5, "runner-start"⟩, ⟨1, 6⟩, ⟨1, 7⟩, controlNonce⟩
+
+private def controlRun : Events.Run :=
+  ⟨controlOwner, 2, 1, 1, "codex", some "0.177.3", .running, none, none⟩
+
+private def checkRuntimeEvidence : IO Unit := do
+  let scenario : Runner.Scenario := ⟨.member, .codex, controlOwner, 2, 1, 8, 80⟩
+  let start ← succeed "initialize the evidence comparison runner" (Runner.create scenario)
+  let replay : Evidence.RuntimeComparison := ⟨scenario, [], [], ⟨[], start.visible, start.status⟩, []⟩
+  succeed "no accepted child bytes agrees with the checked empty runtime" (Evidence.checkRuntime replay)
+  match Evidence.checkRuntime { replay with childBytes := [65] } with
+  | .error cause =>
+    expect "unobserved accepted child bytes reject the comparison" cause "accepted child bytes differ from the checked writes"
+  | .ok () => throw <| IO.userError "the comparison accepted fabricated child bytes"
+  let missingRuntime : Evidence.BusyReconciliation :=
+    ⟨replay, commitBusyEvidence, ⟨1, 0⟩, .untouchedDraft, 0, 0⟩
+  if (Evidence.checkBusyReconciliation missingRuntime).isOk then
+    throw <| IO.userError "transaction evidence cannot stand in for the missing runtime retry observations"
+
+#eval checkRuntimeEvidence
+
+private def controlIdentity : String :=
+  r#"{"database_identity_json":{"canonical_path":"/cafleet.db","instance_id":"0123456789abcdef0123456789abcdef","device":1,"inode":2},"fleet_id":1,"member_id":2,"director_member_id":1,"run_id":9,"owner_epoch":4,"launch_nonce":"TOKEN"}"#.replace "TOKEN" controlNonce
+
+private def framedExchange (wire : ControlFrame.Conversation) : ControlExchange.Exchange := {
+  conversation := wire
+  client := [⟨0, .connect .connected⟩, ⟨wire.requestCompleteAt, .write (.accepted wire.request.size)⟩,
+    ⟨wire.repliedAt, .read (.bytes wire.reply)⟩]
+  server := [.poll wire.requestCompleteAt (.bytes wire.request) .wouldBlock,
+    .queueReply wire.reply (.accepted wire.reply.size)] }
+
+private def rejectExchange (label : String) (run : Events.Run) (service : ControlExchange.Service)
+    (wire : ControlFrame.Conversation) : IO Unit :=
+  if (ControlExchange.run run service (framedExchange wire)).isOk then
+    throw <| IO.userError s!"{label}: invalid raw exchange was accepted"
+
+example (run : Events.Run) (service : ControlExchange.Service) (exchange : ControlExchange.Exchange)
+    (cause : String) (result : ControlExchange.Result)
+    (rejected : ControlExchange.run run service exchange = .error cause) :
+    ¬Conformance.Accepts .control (.control run service) [.control exchange] (.control (.ok result)) := by
+  intro accepted
+  change ControlExchange.run run service exchange = .ok result at accepted
+  rw [rejected] at accepted
+  cases accepted
+
+private def checkRawHealthExchange : IO Unit := do
+  let header := "{\"protocol_version\":1,\"kind\":\"health\",\"identity\":" ++ controlIdentity ++ "}"
+  let result := "{\"identity\":" ++ controlIdentity ++
+    r#","runner":{"pid":5,"start_identity":"runner-start"},"child":null,"output_seq":0,"observation":null,"message_delivery":null}"#
+  let reply := "{\"protocol_version\":1,\"result\":" ++ result ++ "}"
+  let wire : ControlFrame.Conversation :=
+    ⟨frameBytes header.toUTF8, frameBytes reply.toUTF8, 10, 1, 1, 4, none, none⟩
+  let health : ControlExchange.Service := .health ⟨4, controlOwner.process, none, 0, .null, .null⟩
+  let accepted ← succeed "raw health request and reply agree with the live observation"
+    (ControlExchange.run controlRun health (framedExchange wire))
+  let .result observed := accepted.reply | throw <| IO.userError "health must return its result object"
+  let canonical ← succeed "canonical accepted health result" (Wire.canonical observed)
+  let expected ← succeed "canonical expected health result" (Wire.parseOrdered result >>= Wire.canonical)
+  expect "raw health returns the exact observed value" canonical expected
+  let duplicate := reply.replace "\"pid\":5" "\"pid\":5,\"pid\":5"
+  rejectExchange "duplicate nested health member" controlRun health
+    { wire with reply := frameBytes duplicate.toUTF8 }
+  let foreign := header.replace "\"owner_epoch\":4" "\"owner_epoch\":5"
+  rejectExchange "request owner epoch differs from the running owner" controlRun health
+    { wire with request := frameBytes foreign.toUTF8 }
+  let wrong := reply.replace "\"output_seq\":0" "\"output_seq\":1"
+  rejectExchange "well-formed health reply differs from native observation" controlRun health
+    { wire with reply := frameBytes wrong.toUTF8 }
+
+private def checkRawReceiptExchange : IO Unit := do
+  let request := "{\"protocol_version\":1,\"kind\":\"receipt\",\"identity\":" ++ controlIdentity ++
+    r#","expires_at_mono_ns":6000000000,"action":"query","operation_key":"never-inserted"}"#
+  let reply := r#"{"protocol_version":1,"result":{"kind":"receipt","receipt":{"status":"missing","input_id":null,"submission":null}}}"#
+  let wire : ControlFrame.Conversation :=
+    ⟨frameBytes request.toUTF8, frameBytes reply.toUTF8, 6000000000, 1000000, 1000000, 2000000,
+      some ⟨0, 0, 0⟩, some ⟨1000000, 1000000, 1000000⟩⟩
+  let scenario : Runner.Scenario := ⟨.member, .codex, controlOwner, 2, 1, 8, 80⟩
+  let key : Runner.OperationKey := ⟨controlOwner.database, 9, "never-inserted"⟩
+  let identity : Input.Identity := ⟨9, key.key, 1, .prompt, "missing", 0, 2, 4⟩
+  let read := Runner.Request.receipt (.read identity 5000)
+  let turn : Runner.Turn := {
+    now := 1, owner := .verified controlOwner, wallStamp := "2026-02-03T01:02:00+00:00", paneLocked := true
+    drainedAt := some 0, drainAcquiredAt := some 1, drain := some (Runner.DrainInput.quiescent 1)
+    receiptControl := some (.query key identity 5001)
+    replies := [⟨⟨1, 0⟩, read, .receipt none⟩] }
+  let service : ControlExchange.Service := .runner scenario [] [] [(turn, [])]
+  let accepted ← succeed "raw receipt query replays the matching missing result"
+    (ControlExchange.run controlRun service (framedExchange wire))
+  expect "receiver deadline caps the exact runtime query budget" accepted.receiverDeadline 5001000000
+  let duplicate := reply.replace "\"input_id\":null" "\"input_id\":null,\"input_id\":null"
+  rejectExchange "duplicate nested receipt field" controlRun service { wire with reply := frameBytes duplicate.toUTF8 }
+  rejectExchange "receiver at exact monotonic expiration" controlRun service
+    { wire with receiver := some ⟨1000000, 6000000000, 1000000⟩ }
+  let unrelated := request.replace "never-inserted" "another-operation"
+  rejectExchange "receipt service is for a different operation" controlRun service
+    { wire with request := frameBytes unrelated.toUTF8 }
+  let received := r#"{"protocol_version":1,"result":{"kind":"receipt","receipt":{"status":"present","input_id":1,"submission":{"status":"queued","input_id":1,"stage":"zero_bytes","output_seq":null,"reason":null,"delivery":{"status":"queued","method":null,"reason":null}}}}}"#
+  rejectExchange "well-formed present receipt differs from a missing durable result" controlRun service
+    { wire with reply := frameBytes received.toUTF8 }
+
+#eval checkRawHealthExchange
+#eval checkRawReceiptExchange
