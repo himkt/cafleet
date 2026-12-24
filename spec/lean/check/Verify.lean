@@ -260,27 +260,27 @@ run_cmd Elab.Command.liftTermElabM do
 
 run_cmd Elab.Command.liftTermElabM do
   checkTheorem `Conformance.runner_iff (← `(
-    ∀ (invocation : Runner.Scenario) (start : Runner.State) (turns : List Runner.Turn)
+    ∀ (invocation : Runner.Scenario) (start : Runner.Checked.State) (turns : List Runner.Checked.Turn)
       (observed : Runner.Observation),
       Conformance.Accepts (.runner invocation) (.runner start) (turns.map Conformance.Turn.runner)
-        (.runner observed) ↔ Runner.Accepts invocation start turns observed))
+        (.runner observed) ↔ Runner.Checked.Accepts invocation start turns observed))
   checkTheorem `Conformance.runner_check_iff (← `(
-    ∀ (invocation : Runner.Scenario) (start : Runner.State) (turns : List Runner.Turn)
+    ∀ (invocation : Runner.Scenario) (start : Runner.Checked.State) (turns : List Runner.Checked.Turn)
       (observed : Runner.Observation),
-      (∃ prior effects, Runner.Reachable prior effects start) →
-      (Runner.check invocation start turns observed = .ok () ↔
+      Runner.Checked.Reachable start →
+      (Runner.Checked.check invocation start turns observed = .ok () ↔
         Conformance.Accepts (.runner invocation) (.runner start) (turns.map Conformance.Turn.runner)
           (.runner observed))))
   checkTheorem `Conformance.runner_history (← `(
-    ∀ {invocation : Runner.Scenario} {start : Runner.State} {turns : List Runner.Turn}
+    ∀ {invocation : Runner.Scenario} {start : Runner.Checked.State} {turns : List Runner.Checked.Turn}
       {observed : Runner.Observation},
       Conformance.Accepts (.runner invocation) (.runner start) (turns.map Conformance.Turn.runner)
         (.runner observed) →
-      ∃ final, Runner.Trace start turns observed.effects final ∧
+      ∃ final, Runner.Trace start.planning.runner (turns.map Prod.fst) observed.effects final ∧
         (∃ prior effects, Runner.Reachable prior effects final) ∧
         observed.visible = final.visible ∧ observed.status = final.status))
   checkTheorem `Conformance.runner_rejects_changed_effects (← `(
-    ∀ {invocation : Runner.Scenario} {start : Runner.State} {turns : List Runner.Turn}
+    ∀ {invocation : Runner.Scenario} {start : Runner.Checked.State} {turns : List Runner.Checked.Turn}
       {observed altered : Runner.Observation},
       Conformance.Accepts (.runner invocation) (.runner start) (turns.map Conformance.Turn.runner)
         (.runner observed) → altered.effects ≠ observed.effects →
@@ -289,6 +289,9 @@ run_cmd Elab.Command.liftTermElabM do
   checkTheorem `Runner.step_exists (← `(
     ∀ (state : Runner.State) (turn : Runner.Turn),
       Runner.Admissible state turn → ∃ next effects, Runner.step state turn effects next))
+  checkTheorem `Runner.shutdownOrdinary_occurrence (← `(
+    ∀ (state : Runner.State) (turn : Runner.Turn),
+      state.occurrence ≤ (Runner.shutdownOrdinary state turn).occurrence))
   checkTheorem `Runner.pending_accounting_due (← `(
     ∀ (state : Runner.State) (turn : Runner.Turn) (due : Runner.Due) (pending : Runner.Accounting),
       state.pending = some pending → due.regular = true → turn.owner = .verified state.scenario.owner →
@@ -302,6 +305,8 @@ run_cmd Elab.Command.liftTermElabM do
       state.pending = some pending → (Runner.entryDue state turn).regular = true →
       turn.owner = .verified state.scenario.owner → pending.owner = state.scenario.owner →
       state.fenced = false → state.status = .running → turn.shutdown = false →
+      (Runner.prepareTransport state turn).1.processLost = false →
+      (Runner.prepareInbox (Runner.prepareTransport state turn).1 turn).state.processLost = false →
       Runner.step state turn effects next →
       ∃ id, Runner.Effect.request id (.account pending 0) ∈ effects))
   checkTheorem `Runner.pending_accounting_exact (← `(
@@ -310,6 +315,8 @@ run_cmd Elab.Command.liftTermElabM do
       state.pending = some pending → (Runner.entryDue state turn).regular = true →
       turn.owner = .verified state.scenario.owner → pending.owner = state.scenario.owner →
       state.fenced = false → state.status = .running → turn.shutdown = false →
+      (Runner.prepareTransport state turn).1.processLost = false →
+      (Runner.prepareInbox (Runner.prepareTransport state turn).1 turn).state.processLost = false →
       Runner.step state turn effects next →
       ∃ id, effects.filter (fun effect => match effect with
         | .request _ (.account _ 0) => true
@@ -533,7 +540,7 @@ run_cmd Elab.Command.liftTermElabM do
         pending.occupied.any (fun slot => slot.part == ⟨Crash.key, 1, 2⟩ &&
           slot.submittedAt.isSome && slot.savedClear) = true ∧
         pending.messages.any (fun microstep => microstep.action ==
-          .account Crash.firstAccount (.storage .committed)) = true ∧
+          .account Crash.firstAccount (.accounting (.committed true))) = true ∧
         pending.writes = records ∧
         countAttempts (fun target => target == .message ⟨Crash.key, 1, 1⟩) pending.writes = 1 ∧
         countAttempts (fun target => target == .message ⟨Crash.key, 1, 2⟩) pending.writes = 1 ∧
@@ -663,13 +670,14 @@ private def checkAccountingTransport : IO Unit := do
     status := "sent"
     statusTimestamp := "2026-02-03T01:02:15+00:00" }
   let pendingPhase := MessagePhase.pending Crash.lastAccount
+  let contention := Response.accounting (.failure .begin .busy true .notAttempted)
   for (writeResult, outcome, afterAccount, durableRow) in [
-      (WriteResult.possibleIO, TransactionResult.committed, MessagePhase.idle, sent),
-      (.failed, .contention, pendingPhase, reserved),
-      (.possibleIO, .lostReply true, .fenced, sent)] do
+      (WriteResult.possibleIO, Response.accounting (.committed true), MessagePhase.idle, sent),
+      (.failed, contention, pendingPhase, reserved),
+      (.possibleIO, .accounting (.unconfirmed true), .fenced, sent)] do
     let label := s!"Runner.evaluate: transport {repr writeResult}, accounting {repr outcome}"
     let failing := { manualTurn with now := 250, replies :=
-      [⟨manualId, .ptyWrite manual, .write writeResult⟩, ⟨accountingId, accounting, .storage outcome⟩] }
+      [⟨manualId, .ptyWrite manual, .write writeResult⟩, ⟨accountingId, accounting, outcome⟩] }
     let (next, effects) ← match evaluate pending failing with
       | .ok result => pure result
       | .error cause => throw <| IO.userError s!"{label}: {cause}"
@@ -681,12 +689,12 @@ private def checkAccountingTransport : IO Unit := do
     let journal := (next.messages.drop pending.messages.length).map fun entry =>
       (entry.beforePhase, entry.action, entry.afterPhase)
     expectDecision s!"{label}: accounting is journaled before transport crash"
-      journal [(pendingPhase, .account Crash.lastAccount (.storage outcome), afterAccount),
+      journal [(pendingPhase, .account Crash.lastAccount outcome, afterAccount),
         (afterAccount, .crash, .down)]
     expectExact s!"{label}: write history records the correlated transport outcome"
       (next.writes.drop pending.writes.length) [⟨manualId, manual, writeResult⟩]
     expectExact s!"{label}: exit and durable row" (next.status, next.queued) (.completed 1, [durableRow])
-    if outcome == .contention then
+    if outcome == contention then
       let carried : WriteRequest := ⟨.human, .forward, next.occurrence, 0, [13]⟩
       let reopening : Turn := {
         now := 500
@@ -1553,7 +1561,7 @@ private def checkPendingAccounting : IO Unit := do
     expectDecision s!"Runner.check: {repr role} clearance survives the regular accounting turn"
       (observation.visible.occupied.any (·.savedClear)) true
     let ordinaryDraft := "\x1b[6;1H\x1b[2K\x1b[1m›\x1b[0m x\x1b[6;4H".toUTF8.data.toList
-    let release := { previous with now := 300, replies := [], ptyReads := [ordinaryDraft] }
+    let release := { previous with now := 300, replies := [], ptyReads := [ordinaryDraft], directorStatus := none }
     let afterRelease := { observation with
       effects := observation.effects ++ [.forwardedOutput ordinaryDraft]
       visible := { observation.visible with occupied := none } }
@@ -1562,6 +1570,11 @@ private def checkPendingAccounting : IO Unit := do
     let final ← match Runner.run fixture.start (fixture.turns ++ [release]) with
       | .ok (state, _) => pure state
       | .error cause => throw <| IO.userError s!"Runner.run: ordinary draft frame: {cause}"
+    if role == .director then
+      let binding := Runner.Witness.directorTestIdentity fixture.scenario.owner fixture.scenario.recipient
+      expectDecision "Runner.run: Director accounting uses a verified and published binding"
+        (final.directorRelay.any fun relay => relay.status.verified &&
+          relay.status.binding == some binding && relay.status.publisher.durable.isSome) true
     let draft := Runner.Editor.inspect fixture.scenario.backend role (Terminal.snapshot final.terminal)
     expectDecision "Runner.Editor: the post-release ordinary draft has room for a notification"
       (draft.notificationInsertion "inbox") (some " inbox")
@@ -1572,6 +1585,255 @@ private def checkPendingAccounting : IO Unit := do
       (command.notificationInsertion "inbox") none
 
 #eval checkPendingAccounting
+
+private def checkDirectorBinding : IO Unit := do
+  let fixture := Runner.Witness.pendingAccounting .director
+  let some opening := fixture.turns.head?
+    | throw <| IO.userError "Runner.evaluate: missing Director opening"
+  let some host := opening.directorStatus
+    | throw <| IO.userError "Runner.evaluate: missing Director registration evidence"
+  let noBinding := { opening with replies := [], directorStatus := none }
+  match Runner.evaluate fixture.start noBinding with
+  | .error cause => expectDecision "Runner.evaluate: a due Director must observe binding" cause "inadmissible runner turn"
+  | .ok _ => throw <| IO.userError "Runner.evaluate: accepted a due Director turn without observing binding"
+  let manual : Runner.WriteRequest := ⟨.human, .forward, 0, 0, [120]⟩
+  let reply : Runner.Reply := ⟨⟨1, 0⟩, .ptyWrite manual, .write (.accepted 1)⟩
+  for outcome in [DirectorStatus.BindingObservation.unavailable, .verified none] do
+    let passiveHost := { host with
+      bindingObservation := some (opening.now, outcome)
+      publication := none
+      bind := none }
+    let passive := { noBinding with directorStatus := some passiveHost, outerReads := [[120]], replies := [reply] }
+    let (state, effects) ← match Runner.evaluate fixture.start passive with
+      | .ok result => pure result
+      | .error cause => throw <| IO.userError s!"Runner.evaluate: passive Director: {cause}"
+    let requests := effects.filterMap fun
+      | .request id request => some (id, request)
+      | _ => none
+    expectExact "Runner.evaluate: unbound Director permits manual input and holds automatic preview"
+      (requests, state.directorBound, state.queued)
+      ([(⟨1, 0⟩, .ptyWrite manual)], false, opening.inserts)
+
+private def checkOrderedReplies : IO Unit := do
+  let fixture := Runner.Witness.pendingAccounting .member
+  let some opening := fixture.turns.head?
+    | throw <| IO.userError "Runner.evaluate: missing multi-request opening"
+  for (label, replies) in [
+      ("reverse ordered responses", opening.replies.reverse),
+      ("omitted accounting outcome", opening.replies.dropLast)] do
+    match Runner.evaluate fixture.start { opening with replies } with
+    | .error cause => expectDecision s!"Runner.evaluate: {label}" cause "inadmissible runner turn"
+    | .ok _ => throw <| IO.userError s!"Runner.evaluate: accepted {label}"
+
+#eval checkDirectorBinding
+#eval checkOrderedReplies
+
+private def checkRequestProcessLoss : IO Unit := do
+  let fixture := Runner.Witness.pendingAccounting .member
+  let some opening := fixture.turns.head?
+    | throw <| IO.userError "Runner.evaluate: missing process-loss opening"
+  let requests := fun (effects : List Runner.Effect) => effects.filterMap fun
+    | .request id request => some (id, request)
+    | _ => none
+  for lostAt in [0, 1] do
+    let some lost := opening.replies[lostAt]?
+      | throw <| IO.userError "Runner.evaluate: process-loss control is missing its request"
+    let preceding := opening.replies.take lostAt
+    let turn := { opening with replies := preceding ++ [{ lost with response := .processLost }] }
+    let (next, effects) ← match Runner.evaluate fixture.start turn with
+      | .ok result => pure result
+      | .error cause => throw <| IO.userError s!"Runner.evaluate: process loss at {lostAt}: {cause}"
+    let expected := (preceding ++ [lost]).map fun reply => (reply.id, reply.request)
+    expectExact "Runner.evaluate: process loss halts requests at the observed boundary" (requests effects) expected
+    expectExact "Runner.evaluate: process loss fences without an orderly exit"
+      (next.status, next.processLost, next.fenced, effects.any fun effect =>
+        match effect with | .exit _ => true | _ => false) (.lost, true, true, false)
+    let sameOwner : Runner.Turn := {
+      now := 50
+      owner := opening.owner
+      wallStamp := opening.wallStamp
+      reopen := some { next.scenario with invocation := next.scenario.invocation + 1 } }
+    expectDecision "Runner.evaluate: process loss requires a different verified owner"
+      (Runner.entryAdmissible next sameOwner) false
+    if lostAt == 0 then
+      expectExact "Runner.evaluate: process loss before PTY I/O leaves no write history" next.writes []
+      expectExact "Runner.evaluate: process loss before reserve confirmation keeps the original row"
+        next.queued opening.inserts
+    else
+      let .ptyWrite write := lost.request
+        | throw <| IO.userError "Runner.evaluate: expected an outstanding process at a PTY write"
+      expectExact "Runner.evaluate: process loss at a write preserves possible I/O"
+        next.writes [⟨lost.id, write, .possibleIO⟩]
+      expectDecision "Runner.evaluate: process loss preserves the reservation for verified recovery"
+        (next.queued.any fun row => row.previewTotal == 1 && row.previewWritten == 0) true
+    let prior := next.scenario.owner
+    let owner := { prior with
+      epoch := prior.epoch + 1
+      process := ⟨prior.process.pid + 1, "replacement"⟩
+      nonce := "replacement" }
+    let scenario := { next.scenario with owner, invocation := next.scenario.invocation + 1 }
+    let takeover := { sameOwner with
+      owner := .verified owner
+      priorOwner := .absent
+      reopen := some scenario
+      service := false }
+    let (recovered, recoveryEffects) ← match Runner.evaluate next takeover with
+      | .ok result => pure result
+      | .error cause => throw <| IO.userError s!"Runner.evaluate: verified process-loss takeover: {cause}"
+    let expectedRows := if lostAt == 0 then opening.inserts else opening.inserts.map fun row =>
+      { row with status := "uncertain", statusTimestamp := opening.wallStamp }
+    expectExact "Runner.evaluate: verified takeover retires only the reserved preview"
+      (recovered.scenario, recovered.status, recovered.processLost, recovered.queued, recovered.writes)
+      (scenario, .running, false, expectedRows, next.writes)
+    expectExact "Runner.evaluate: takeover issues no new request for the old attempt" (requests recoveryEffects) []
+
+#eval checkRequestProcessLoss
+
+private def checkQuietEnterDraftGuard : IO Unit := do
+  let fixture := Runner.Witness.pendingAccounting .member
+  let some original := fixture.turns.head?
+    | throw <| IO.userError "Runner.evaluate: missing occupied notification fixture"
+  let opening := { original with
+    replies := original.replies.map fun reply =>
+      match reply.request with
+      | .account .. => { reply with response := .accounting (.committed true) }
+      | _ => reply }
+  let run (label : String) (state : Runner.State) (turn : Runner.Turn) :
+      IO (Runner.State × List Runner.Effect) := do
+    match Runner.evaluate state turn with
+    | .ok result => pure result
+    | .error cause => throw <| IO.userError s!"Runner.evaluate: {label}: {cause}"
+  let (occupied, _) ← run "open accounted preview" fixture.start opening
+  let some enter := occupied.enter
+    | throw <| IO.userError "Runner.evaluate: accounted preview must have Enter authority"
+  let submitRequests := fun (effects : List Runner.Effect) => effects.filterMap fun
+    | .request id (.ptyWrite request) => if request.stage == .submit then some (id, request) else none
+    | _ => none
+  let border := String.ofList (List.replicate 80 '─')
+  for (draft, permitted) in [("/reset", false), ("   /reset", false), ("!pwd", false),
+      ("   ordinary draft", true)] do
+    let screen := s!"\x1b[?1049h\x1b[?2004h\x1b[2J\x1b[5;1H{border}\r\n\x1b[1m›\x1b[0m {draft}\r\n{border}\r\n  GPT-6\x1b[6;{draft.length + 3}H".toUTF8.data.toList
+    let first : Runner.Turn := {
+      now := 50
+      owner := opening.owner
+      wallStamp := opening.wallStamp
+      paneLocked := true
+      ptyReads := [screen]
+      drain := some (Runner.DrainInput.quiescent 50) }
+    let (saved, _) ← run "initial draft inspection" occupied first
+    let early := { first with
+      now := 600049
+      ptyReads := []
+      drain := some (Runner.DrainInput.quiescent 600049) }
+    let (_, beforeQuiet) ← run "before the quiet deadline" saved early
+    expectExact "Runner.evaluate: draft is never submitted before the quiet deadline" (submitRequests beforeQuiet) []
+    let write : Runner.WriteRequest := ⟨.message enter.part, .submit, enter.attempt, 0, [13]⟩
+    let deadline := { early with
+      now := 600050
+      drain := some (Runner.DrainInput.quiescent 600050)
+      replies := if permitted then [⟨saved.nextId, .ptyWrite write, .outstanding⟩] else [] }
+    let (_, atQuiet) ← run "at the quiet deadline" saved deadline
+    expectExact s!"Runner.evaluate: quiet deadline for {repr draft}" (submitRequests atQuiet)
+      (if permitted then [(saved.nextId, write)] else [])
+    if draft == "/reset" then
+      let manual : Runner.WriteRequest := ⟨.human, .forward, saved.occurrence, 0, [13]⟩
+      let manualTurn : Runner.Turn := { early with
+        now := 100
+        outerReads := [[13]]
+        drain := some (Runner.DrainInput.quiescent 100)
+        replies := [⟨saved.nextId, .ptyWrite manual, .write (.accepted 1)⟩] }
+      let (submitted, effects) ← run "manual Enter on command draft" saved manualTurn
+      expectExact "Runner.evaluate: the manual Enter is forwarded exactly once"
+        effects [.request saved.nextId (.ptyWrite manual)]
+      expectDecision "Runner.evaluate: manual Enter establishes a verified submit boundary"
+        (submitted.outer.verifiedSubmit.isSome && submitted.occupied.any (·.submittedAt.isSome)) true
+
+#eval checkQuietEnterDraftGuard
+
+private def checkOrdinaryAfterPreviewFence : IO Unit := do
+  let fixture := Runner.Witness.pendingAccounting .member
+  let some opening := fixture.turns.head?
+    | throw <| IO.userError "Runner.run: missing preview accounting turn"
+  let fence := { opening with
+    replies := opening.replies.map fun reply =>
+      match reply.request with
+      | .account .. => { reply with response := .accounting (.failure .verify .other false (.succeeded true)) }
+      | _ => reply }
+  let (cleared, _) ← match Runner.run fixture.start (fence :: (fixture.turns.drop 1).take 2) with
+    | .ok result => pure result
+    | .error cause => throw <| IO.userError s!"Runner.run: fenced preview prefix: {cause}"
+  expectDecision "Runner.run: manual clearance leaves the message fence but releases the slot"
+    (cleared.fenced, cleared.occupied.isNone) (true, true)
+  let owner := cleared.scenario.owner
+  let payload : Runner.Submission := ⟨"prompt-after-preview-fence", .prompt, "echo", 5000⟩
+  let key : Runner.OperationKey := ⟨owner.database, owner.runId, payload.operationKey⟩
+  let .ok (.new identity) := Runner.preflight key payload cleared.scenario.recipient.toNat
+    owner.epoch cleared.input.nextInputId 250 cleared.input.receipts
+    | throw <| IO.userError "Runner.evaluate: expected a fresh ordinary input identity"
+  let insert := Runner.Request.receipt (.insert identity .immediate { method := some .profile })
+  let prompt : Runner.Turn := {
+    now := 250
+    owner := .verified owner
+    wallStamp := opening.wallStamp
+    paneLocked := true
+    drain := some (Runner.DrainInput.quiescent 250)
+    submissions := [payload]
+    replies := [⟨cleared.nextId, insert, .storage .committed⟩] }
+  let requests := fun (effects : List Runner.Effect) => effects.filterMap fun
+    | .request id request => some (id, request)
+    | _ => none
+  let (bound, effects) ← match Runner.evaluate cleared prompt with
+    | .ok result => pure result
+    | .error cause => throw <| IO.userError s!"Runner.evaluate: ordinary input with preview fenced: {cause}"
+  expectExact "Runner.evaluate: preview fence leaves the ordinary receipt transaction available"
+    (requests effects) [(cleared.nextId, insert)]
+  let bytes := "\x1b[200~echo\x1b[201~".toUTF8.data.toList
+  let write : Runner.WriteRequest := ⟨.ordinary key identity.inputId, .literal, cleared.nextId.occurrence, 0, bytes⟩
+  let writing := { prompt with
+    now := 251
+    drain := some (Runner.DrainInput.quiescent 251)
+    submissions := []
+    replies := [⟨bound.nextId, .ptyWrite write, .write (.accepted bytes.length)⟩] }
+  let (active, emitted) ← match Runner.evaluate bound writing with
+    | .ok result => pure result
+    | .error cause => throw <| IO.userError s!"Runner.evaluate: ordinary PTY with preview fenced: {cause}"
+  expectExact "Runner.evaluate: ordinary work resumes and the affected preview remains fenced"
+    (requests emitted, active.fenced, active.queued) ([(bound.nextId, .ptyWrite write)], true, cleared.queued)
+  let lost := { prompt with owner := .lost, replies := [] }
+  match Runner.evaluate cleared lost with
+  | .error cause =>
+    expectDecision "Runner.evaluate: rejects a submission from the lost owner"
+      cause "inadmissible runner turn"
+  | .ok _ => throw <| IO.userError "Runner.evaluate: accepted a submission from the lost owner"
+
+#eval checkOrdinaryAfterPreviewFence
+
+private def checkAccountingTransactionEvidence : IO Unit := do
+  let fixture := Runner.Witness.pendingAccounting .member
+  let some opening := fixture.turns.head?
+    | throw <| IO.userError "Runner.evaluate: missing accounting-transaction fixture"
+  for (label, response, expected, retain, discard) in [
+      ("busy before transaction", Runner.Response.accounting (.failure .begin .busy true .notAttempted),
+        Runner.AccountingDecision.retry, true, false),
+      ("locked update and confirmed rollback", .accounting (.failure .update .locked false (.succeeded true)),
+        .retry, true, false),
+      ("busy commit and failed rollback", .accounting (.failure .commit .busy false (.failed false)),
+        .fenced true .rollbackFailure, false, true),
+      ("unconfirmed accounting", .noResponse, .fenced false .ambiguousCommit, false, false)] do
+    let turn := { opening with
+      replies := opening.replies.map fun reply =>
+        match reply.request with
+        | .account .. => { reply with response }
+        | _ => reply }
+    let (next, effects) ← match Runner.evaluate fixture.start turn with
+      | .ok result => pure result
+      | .error cause => throw <| IO.userError s!"Runner.evaluate: {label}: {cause}"
+    expectExact s!"Runner.evaluate: {label} transaction decision" response.accountingDecision expected
+    expectExact s!"Runner.evaluate: {label} pending accounting and connection disposition"
+      (next.pending.isSome, next.fenced, effects.contains .discardAccountingConnection)
+      (retain, !retain, discard)
+
+#eval checkAccountingTransactionEvidence
 
 private def checkPlanningYield : IO Unit := do
   let fixture := Runner.Witness.pendingAccounting .member
@@ -1673,17 +1935,66 @@ run_cmd Elab.Command.liftTermElabM do
       initial.scenario = invocation → Runner.Planning.Trace initial turns actual steps →
       Runner.check invocation initial turns actual = .ok ()))
   checkTheorem `Conformance.planning_runner (← `(
-    ∀ {invocation : Runner.Scenario} {start : Runner.State} {turns : List Conformance.Turn}
+    ∀ {invocation : Runner.Scenario} {start : Runner.Checked.State} {turns : List Conformance.Turn}
         {actual : Runner.Observation} {steps : List Runner.Planning.StepView},
       Conformance.Accepts (.planning invocation) (.runner start) turns (.planning actual steps) →
       Conformance.Accepts (.runner invocation) (.runner start) turns (.runner actual)))
 
-example (invocation : Runner.Scenario) (start : Runner.State) (turns : List Conformance.Turn)
+example (invocation : Runner.Scenario) (start : Runner.Checked.State) (turns : List Conformance.Turn)
     (actual : Runner.Observation) (steps : List Runner.Planning.StepView) :
     Conformance.Accepts (.planning invocation) (.runner start) turns (.planning actual steps) ↔
-      start.scenario = invocation ∧ Conformance.World.Reachable start ∧
-        ∃ raw, turns = raw.map Conformance.Turn.runner ∧ Runner.Planning.Trace start raw actual steps :=
+      ∃ raw, turns = raw.map Conformance.Turn.runner ∧ Runner.Checked.Reachable start ∧
+        Runner.Checked.replay invocation start raw = .ok (actual, steps) :=
   Iff.rfl
+
+open Runner Runner.WriteBoundary in
+private def openingWriteReceipt (before : State) (turn : Runner.Turn)
+    (binding : Binding) : IO WriteBoundary.Receipt := do
+  let [issue] := issued before turn
+    | throw <| IO.userError "Runner.WriteBoundary: expected a single opening notification write"
+  let some proof := issue.state.drainProof
+    | throw <| IO.userError "Runner.WriteBoundary: missing the opening drain evidence"
+  let state := issue.state
+  let owner := state.scenario.owner
+  let activity : Activity := ⟨state.outer.editorGeneration, proof.humanGeneration, proof.pointerGeneration,
+    state.outer.submitGeneration, proof.resizeSeq⟩
+  let anchor : Anchor := ⟨binding, activity, true, 0, turn.now + 200⟩
+  let transaction : Transaction := ⟨.immediate, 0, turn.now, owner.database, .verified owner, binding,
+    state.queued, false, false⟩
+  let clocks : Readiness := ⟨proof.instanceId, proof.turn, turn.now, turn.now, turn.now, .wouldBlock, .wouldBlock⟩
+  return ⟨issue.id, issue.write, anchor, ⟨some transaction, activity, 0, clocks, false, false⟩⟩
+
+open Runner Runner.WriteBoundary in
+private def checkRunnerWriteEvidence : IO Unit := do
+  let .ok start := create Crash.scenario
+    | throw <| IO.userError "Runner.WriteBoundary: cannot create strict fixture"
+  let some opening := Crash.multipartBeforeCrash.head?
+    | throw <| IO.userError "Runner.WriteBoundary: missing strict fixture opening"
+  let placement : Storage.Placement := ⟨2, "session", "server", "tmux", "codex", opening.wallStamp,
+    0, .left, some ⟨"@1", "worker", "%2"⟩⟩
+  let binding := Binding.member placement
+  let receipt ← openingWriteReceipt start opening binding
+  expectExact "Runner.WriteBoundary: the raw turn issues the exact first literal"
+    (receipt.id, receipt.write) (⟨1, 1⟩, Crash.firstWrite)
+  let strict := Runner.Checked.start start [⟨start.scenario.owner, binding⟩]
+  let observation ← match Runner.Checked.replay start.scenario strict [(opening, [receipt])] with
+    | .ok (observed, _) => pure observed
+    | .error cause => throw <| IO.userError s!"Runner.Checked: valid write transaction: {cause}"
+  expectDecision "Runner.Checked: valid evidence admits the exact first literal"
+    (observation.effects.contains (.request ⟨1, 1⟩ (.ptyWrite Crash.firstWrite))) true
+  let evidence := receipt.evidence
+  let readable := { evidence with readiness := { evidence.readiness with outer := .bytes [13] } }
+  for (label, observed, cause) in [
+      ("missing immediate transaction", { evidence with transaction := none }, Failure.transactionUnavailable),
+      ("newly readable keyboard input", readable, .outerNotReady)] do
+    let changed := { receipt with evidence := observed }
+    match Runner.Checked.check start.scenario strict [(opening, [changed])] observation with
+    | .error actual =>
+      expectDecision s!"Runner.Checked: {label}" actual
+        s!"notification write boundary rejected the issued request: {repr cause}"
+    | .ok () => throw <| IO.userError s!"Runner.Checked: accepted {label}"
+
+#eval checkRunnerWriteEvidence
 
 open Runner Runner.WriteBoundary in
 private def checkLiteralBoundary : IO Unit := do
@@ -1783,7 +2094,7 @@ run_cmd Elab.Command.liftTermElabM do
 open Runner Runner.WriteBoundary in
 example (state : State) (turn : Runner.Turn) (due : Due) (id : RequestId) (write : WriteRequest)
     (anchor : Anchor) (evidence : Evidence) (result : Except Failure State) :
-    Conformance.Accepts (.writeBoundary due id write anchor) (.runner state)
+    Conformance.Accepts (.writeBoundary due id write anchor) (.boundary state)
       [.writeBoundary turn evidence] (.writeBoundary result) ↔
       consume state turn due id write anchor evidence = result :=
   Iff.rfl
@@ -1884,24 +2195,57 @@ private def checkMultipart : IO Unit := do
 
 #eval checkMultipart
 
-example (role : Runner.Role)
+private def checkStrictPendingAccounting : IO Unit := do
+  for role in [Runner.Role.member, .director] do
+    let fixture := Runner.Witness.pendingAccounting role
+    let opening :: remaining := fixture.turns
+      | throw <| IO.userError "Runner.Checked: missing pending accounting opening"
+    let owner := fixture.scenario.owner
+    let recipient := fixture.scenario.recipient
+    let binding : Runner.WriteBoundary.Binding := match role with
+      | .member => .member ⟨recipient, "session", "server", "tmux", "codex", opening.wallStamp,
+          0, .left, some ⟨"@1", "worker", "%2"⟩⟩
+      | .director => .director (Runner.Witness.directorTestIdentity owner recipient)
+    let receipt ← openingWriteReceipt fixture.start opening binding
+    let turns : List Runner.Checked.Turn := (opening, [receipt]) :: remaining.map (fun turn => (turn, []))
+    let start := Runner.Checked.start fixture.start [⟨owner, binding⟩]
+    expectSuccess s!"Runner.Checked: {repr role} due accounting witness has strict write evidence"
+      (Runner.Checked.check fixture.scenario start turns fixture.observation) ()
+    match Runner.Checked.check fixture.scenario start turns (omitDueAccounting fixture) with
+    | .error cause =>
+      expectDecision "Runner.Checked: rejects omitted mandatory accounting" cause
+        "runner observation differs from checked execution"
+    | .ok () => throw <| IO.userError "Runner.Checked: accepted an omitted accounting effect"
+    if role == .member then
+      let forged := { opening with planningPending := true, replies := [] }
+      let suppressed : Runner.Observation :=
+        ⟨opening.ptyReads.map Runner.Effect.forwardedOutput,
+          { fixture.start.visible with queued := opening.inserts }, .running⟩
+      match Runner.Checked.check fixture.scenario start [(forged, [])] suppressed with
+      | .error cause =>
+        expectDecision "Runner.Checked: a fitting head cannot claim a yield"
+          cause "planning yield differs from the bounded planner"
+      | .ok () => throw <| IO.userError "Runner.Checked: accepted a forged yield for a fitting head"
+
+#eval checkStrictPendingAccounting
+
+example (role : Runner.Role) (start : Runner.Checked.State) (turns : List Runner.Checked.Turn)
+    (prior : Runner.Checked.Reachable start)
     (verified :
       let fixture := Runner.Witness.pendingAccounting role
-      Runner.check fixture.scenario fixture.start fixture.turns fixture.observation = .ok ())
+      Runner.Checked.check fixture.scenario start turns fixture.observation = .ok ())
     (changed :
       let fixture := Runner.Witness.pendingAccounting role
       (omitDueAccounting fixture).effects ≠ fixture.observation.effects) :
     let fixture := Runner.Witness.pendingAccounting role
     let scenario := Conformance.Scenario.runner fixture.scenario
-    let world := Conformance.World.runner fixture.start
-    let turns := fixture.turns.map Conformance.Turn.runner
+    let world := Conformance.World.runner start
+    let turns := turns.map Conformance.Turn.runner
     let observation := fixture.observation
     Conformance.Accepts scenario world turns (.runner observation) ∧
       ¬ Conformance.Accepts scenario world turns (.runner (omitDueAccounting fixture)) := by
   let fixture := Runner.Witness.pendingAccounting role
-  have prior : Conformance.World.Reachable fixture.start :=
-    ⟨[], [], Runner.Witness.pendingAccounting_start role⟩
-  have accepted := (Conformance.runner_check_iff fixture.scenario fixture.start fixture.turns
+  have accepted := (Conformance.runner_check_iff fixture.scenario start turns
     fixture.observation prior).mp verified
   exact ⟨accepted, Conformance.runner_rejects_changed_effects accepted changed⟩
 
@@ -2099,7 +2443,7 @@ private def checkDeferredWitnesses : IO Unit := do
     (Runner.DeferredWitness.identityReuse .committed)
   expectDecision "Runner.DeferredWitness: conflicting payload writes no bytes" (deferredWrites history) []
   let details := (history.flatMap (·.effects)).filterMap fun
-    | .inputResult _ _ detail => detail
+    | .inputResult _ _ detail _ => detail
     | _ => none
   expectDecision "Runner.DeferredWitness: conflict remains after owner loss"
     (details.filter (· == "conflicting input operation key reuse")).length 2
@@ -2126,7 +2470,7 @@ private def checkVerifiedSubmission : IO Unit := do
       | _ => none
     expectDecision s!"{label}: exact submit-key trace" submitRequests (List.replicate attempts [13])
     let results := fixture.observation.effects.filterMap fun
-      | .inputResult key receipt reason => some (key.key, receipt, reason)
+      | .inputResult key receipt reason _ => some (key.key, receipt, reason)
       | _ => none
     expectExact s!"{label}: terminal outcome and duplicate response for the same key" results
       [("verified-echo", row, cause), ("verified-echo", row, none)]
@@ -2180,7 +2524,7 @@ private def checkInterruptedPaste : IO Unit := do
         let reason := if branch == .closeFailed || branch == .closeShort then "write_failed"
           else if branch == .closeRetry then "deadline_expired" else "short_write"
         let outcomes := fixture.observation.effects.filterMap fun
-          | .inputResult _ row cause => some (row, cause)
+          | .inputResult _ row cause _ => some (row, cause)
           | _ => none
         expectExact s!"{label}: uncertain receipt and exact cleanup cause" outcomes [(.uncertain, some reason)]
 
