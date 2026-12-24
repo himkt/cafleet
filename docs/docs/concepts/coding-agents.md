@@ -13,13 +13,13 @@ Plain `cafleet setup` installs assets for every supported backend in one run, an
 - `cafleet fleet create --coding-agent` names the actual Director backend. It must match the verified [Director launch](director.md).
 - `cafleet member create --coding-agent` selects the spawned backend and is recorded as placement metadata; when omitted, the member inherits the spawning Director's placement backend.
 
-Check [Role eligibility](https://github.com/himkt/cafleet/blob/main/SPEC.md#role-eligibility) for the current verdicts and goal mechanisms. Choose a backend marked `yes` for each role.
+Check [Role eligibility](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#role-eligibility) for the current verdicts and goal mechanisms. Choose a backend marked `yes` for each role.
 
 ## Director requirements
 
 Run `cafleet doctor` before registering a Director. The `<agent>.version` row compares the executable on PATH with the minimum version for Director delivery. A warning gives the minimum when the probe fails or finds an older version. You can still use a different version as a member and check its live behavior separately.
 
-[Launch and register](director.md#launch-and-register) with a listed frontend at or above its minimum version. Registration also checks the live chat editor against the [PTY delivery requirements](https://github.com/himkt/cafleet/blob/main/SPEC.md#pty-delivery-requirement).
+[Launch and register](director.md#launch-and-register) with a listed frontend at or above its minimum version. Registration also checks the live chat editor against the [PTY delivery requirements](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#pty-delivery-requirement).
 
 | Backend | Preview during a running turn | Goal |
 |---|---|---|
@@ -39,9 +39,9 @@ CAFleet stages previews using bracketed paste for Codex and plain text for Claud
 | `codex` | `approve-for-me` | `auto` | Each member uses `--no-daemon` so commands see its own pane. |
 | `opencode` | `cafleet-ask` | `manual` | The [preset](#opencode-configuration) controls shell access. |
 
-See [launch policy](https://github.com/himkt/cafleet/blob/main/SPEC.md#launch-policy-and-capability-registry) for every mode and [spawn arguments](https://github.com/himkt/cafleet/blob/main/SPEC.md#per-backend-spawn-argv-exact-token-by-token) for sandbox boundaries.
+See [launch policy](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#launch-policy-and-capability-registry) for every mode and [spawn arguments](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#per-backend-spawn-argv-exact-token-by-token) for sandbox boundaries.
 
-[Member eligibility](https://github.com/himkt/cafleet/blob/main/SPEC.md#role-requirements) requires automatic detection and request-bound allow and deny for every default-mode approval form within documented layouts. The Director handles recognized forms as [runtime events](members.md#consume-a-runtime-event). Answer clipped or unrecognized forms in the member pane.
+[Member eligibility](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#role-requirements) requires automatic detection and request-bound allow and deny for every default-mode approval form within documented layouts. The Director handles recognized forms as [runtime events](members.md#consume-a-runtime-event). Answer clipped or unrecognized forms in the member pane.
 
 Member behavior follows the backend across native versions, even if the version probe fails. Detection, answering and composer support are independent. With `coverage=unknown`, use manual input and check [prompt and command fallback](members.md#explicit-prompts-and-commands).
 
@@ -49,7 +49,7 @@ Member behavior follows the backend across native versions, even if the version 
 
 An assigned member opens the exact role heading in its spawn prompt first, then resolves its own backend bindings and loads the requested skills. Design-document team members load both `cafleet` and `cafleet-design-doc` and continue their assigned workflow. The [member prompt example](../mixed-backend-team.md#create-and-dispatch-a-member) shows the ready command and how to receive assignments.
 
-The cafleet CLI works unchanged from any backend pane. `cafleet member create` renders the spawn prompt's identity and database placeholders to literals, so a member reads its IDs as plain text lines (e.g. `FLEET ID: 1`, `YOUR MEMBER ID: 4`) and passes them explicitly on every command, including a non-default database as [Storage](storage.md#backend) describes; the [spawn-prompt substitution contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#spawn-prompt-substitution) lists each placeholder and its label line. Each backend honors a leading-`!` shell shortcut on its input line, including the minimal `mini` interface of OpenCode member panes; [backend capabilities](https://github.com/himkt/cafleet/blob/main/SPEC.md#backend-capabilities) compares their sandbox and shell-command posture. `cafleet member exec` submits a visible native command through the runner ([Deliver generated input](members.md#deliver-generated-input)), and a member routes a command its harness does not run through the Director ([Command routing](members.md#command-routing)). The [CLI specification](https://github.com/himkt/cafleet/blob/main/SPEC.md#63-cli) is the full command reference.
+The cafleet CLI works unchanged from any backend pane. `cafleet member create` renders the spawn prompt's identity and database placeholders to literals, so a member reads its IDs as plain text lines (e.g. `FLEET ID: 1`, `YOUR MEMBER ID: 4`) and passes them explicitly on every command, including a non-default database as [Storage](storage.md#backend) describes; the [spawn-prompt substitution contract](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#spawn-prompt-substitution) lists each placeholder and its label line. Each backend honors a leading-`!` shell shortcut on its input line, including the minimal `mini` interface of OpenCode member panes; [backend capabilities](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#backend-capabilities) compares their sandbox and shell-command posture. `cafleet member exec` submits a visible native command through the runner ([Deliver generated input](members.md#deliver-generated-input)), and a member routes a command its harness does not run through the Director ([Command routing](members.md#command-routing)). The [CLI specification](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#63-cli) is the full command reference.
 
 ## One-shot command isolation
 
@@ -65,17 +65,17 @@ Explicit backend, model and effort values are overrides. Only the exact phrase `
 
 Evidence of insufficient capability can trigger a replacement with a strictly stronger model on the same backend, a bounded number of times per task; a user-pinned model requires your decision first.
 
-`cafleet member create --model <string>` forwards the value to the backend's model flag; omitted, the binary's default applies. Claude and Codex pass any value through and let the binary reject unknown models, so a new model needs no CAFleet release. OpenCode requires `<provider-id>/<model-id>`, checked at creation ([model selection contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#model-selection)).
+`cafleet member create --model <string>` forwards the value to the backend's model flag; omitted, the binary's default applies. Claude and Codex pass any value through and let the binary reject unknown models, so a new model needs no CAFleet release. OpenCode requires `<provider-id>/<model-id>`, checked at creation ([model selection contract](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#model-selection)).
 
 ## Reasoning effort
 
-`cafleet member create --effort <level>` forwards a reasoning-effort level to the spawned backend binary. Unlike `--model`, the level is validated per backend at create time, before any registration or multiplexer side effect; omitted, the binary uses its own default. OpenCode has no reasoning-effort control, so omit the flag for OpenCode members. The [reasoning effort contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#reasoning-effort) lists each backend's levels and forwarding form.
+`cafleet member create --effort <level>` forwards a reasoning-effort level to the spawned backend binary. Unlike `--model`, the level is validated per backend at create time, before any registration or multiplexer side effect; omitted, the binary uses its own default. OpenCode has no reasoning-effort control, so omit the flag for OpenCode members. The [reasoning effort contract](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#reasoning-effort) lists each backend's levels and forwarding form.
 
 ## Backend differences
 
-Compare [backend capabilities](https://github.com/himkt/cafleet/blob/main/SPEC.md#backend-capabilities) for reasoning effort and sandbox isolation. See [Pane layout](members.md#pane-layout) to identify members by pane title or label.
+Compare [backend capabilities](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#backend-capabilities) for reasoning effort and sandbox isolation. See [Pane layout](members.md#pane-layout) to identify members by pane title or label.
 
-The backend's measured framing and plain-input limit determine which [preview forms](members.md#pane-size) are eligible. The [measured submission plans](https://github.com/himkt/cafleet/blob/main/SPEC.md#measured-submission-plans-and-settle-intervals) owns the measured values.
+The backend's measured framing and plain-input limit determine which [preview forms](members.md#pane-size) are eligible. The [measured submission plans](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#measured-submission-plans-and-settle-intervals) owns the measured values.
 
 ## Backend configuration
 
@@ -83,7 +83,7 @@ The backend's measured framing and plain-input limit determine which [preview fo
 
 ### Config directories
 
-`CLAUDE_CONFIG_DIR` and `CODEX_HOME` relocate their backend's installed assets; `OPENCODE_CONFIG_DIR` relocates only the OpenCode presets and plugin, leaving its skills under `~/.config/opencode/skills`. Set the variable where you run `cafleet setup` and `cafleet member create`: `member create` forwards only the selected backend's variable to the member, which then reads the configuration CAFleet installed into. The [config-dir resolution contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#config-dir-resolution) specifies validation and every install target.
+`CLAUDE_CONFIG_DIR` and `CODEX_HOME` relocate their backend's installed assets; `OPENCODE_CONFIG_DIR` relocates only the OpenCode presets and plugin, leaving its skills under `~/.config/opencode/skills`. Set the variable where you run `cafleet setup` and `cafleet member create`: `member create` forwards only the selected backend's variable to the member, which then reads the configuration CAFleet installed into. The [config-dir resolution contract](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#config-dir-resolution) specifies validation and every install target.
 
 ### Working-directory trust
 
@@ -141,7 +141,7 @@ prefix_rule(
 
 Use the same prefix in Claude's `permissions.allow` as `Bash(cafleet --database-url sqlite:////srv/fleet.db message show *)`.
 
-These grants match the leading tokens through the broker verb and allow additional arguments. CAFleet selects the deepest `--database-url` in the command. Adding `--database-url sqlite:////srv/other.db` after `message show` leaves the prefix match intact and selects `/srv/other.db`. Database selection follows the [CLI contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#database-selection).
+These grants match the leading tokens through the broker verb and allow additional arguments. CAFleet selects the deepest `--database-url` in the command. Adding `--database-url sqlite:////srv/other.db` after `message show` leaves the prefix match intact and selects `/srv/other.db`. Database selection follows the [CLI contract](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#database-selection).
 
 Under `[sandbox_workspace_write]`, add `network_access = true` only for blocked
 multiplexer socket access, or `writable_roots = ["/absolute/database/directory"]`

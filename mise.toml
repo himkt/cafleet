@@ -11,7 +11,6 @@ config_roots = [
 "core:rust" = { version = "1.100.1", components = ["clippy", "rustfmt", "llvm-tools-preview"] }
 "core:zig" = "0.17.1"
 "cargo:cargo-llvm-cov" = "0.9.4"
-"github:leanprover/lean4" = "4.37.0"
 
 [tasks.skill-install]
 run = [
@@ -30,16 +29,37 @@ run = "RUST_TEST_THREADS=${RUST_TEST_THREADS:-$(cpus=$(if [ \"$(uname)\" = Darwi
 description = "Run inline unit tests (positional args forward to the cargo test harness)"
 
 [tasks.proof]
-description = "Check Lean proofs and the axioms of required theorems"
+description = "Build the Lean specification and verify its guide entries and required theorems"
 run = '''
 set -eu
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-for file in proofs/*.lean; do
-  module=${file##*/}
-  lean -DwarningAsError=true -R proofs -o "$out/${module%.lean}.olean" "$file"
-done
-LEAN_PATH="$out" lean -DwarningAsError=true proofs/check/Verify.lean
+mkdir -p "$out/spec/lean"
+cp spec/SPEC.md "$out/spec/"
+cp -R spec/lean/Spec.lean spec/lean/Spec spec/lean/lakefile.toml spec/lean/check "$out/spec/lean/"
+
+mise exec github:leanprover/lean4@4.37.0 -- sh -eu -c '
+  cd -P "$1"
+  lake build Spec
+
+  reached=$(printf "%s\n" \
+    "import Spec" \
+    "open Lean" \
+    "run_cmd do" \
+    "  let root := Name.mkSimple \"Spec\"" \
+    "  for name in (← getEnv).header.moduleNames do" \
+    "    if root.isPrefixOf name && name != root then" \
+    "      IO.println (String.intercalate \"/\" (name.toString.splitOn \".\") ++ \".lean\")" \
+    | lake env lean --stdin -DwarningAsError=true)
+  expected=$(find Spec -type f -name "*.lean" | LC_ALL=C sort)
+  actual=$(printf "%s\n" "$reached" | LC_ALL=C sort -u)
+  if [ "$actual" != "$expected" ]; then
+    printf "Spec.lean import coverage differs.\nExpected:\n%s\nReached:\n%s\n" "$expected" "$actual"
+    exit 1
+  fi
+
+  lake env lean -DwarningAsError=true check/Verify.lean
+' sh "$out/spec/lean"
 '''
 
 [tasks.coverage]

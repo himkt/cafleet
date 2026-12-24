@@ -1,4 +1,5 @@
 import Std
+import Spec.Guide
 
 namespace Input
 
@@ -411,6 +412,9 @@ theorem interruptedWrite (i : Identity) :
   · refine .cons (.reconcile locked .inProgress rfl trivial rfl (by intro h; cases h)) ?_
     exact .cons (.retire locked (.inl rfl)) (.cons (.repeatReconcile rfl) .nil)
   · exact .cons .crash (.cons (.existing rfl (by intro h; cases h)) .nil)
+
+attribute [spec_entry] Trace atMostOneAttempt settledContinuation lostImmediateAck
+  lostBeginBeforeExpiry lostBeginAtExpiry zeroByteRetry interruptedWrite
 
 #print axioms atMostOneAttempt
 #print axioms settledContinuation

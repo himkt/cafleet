@@ -1,4 +1,5 @@
 import Std
+import Spec.Guide
 
 namespace Messaging
 
@@ -481,6 +482,10 @@ theorem multipart_crash_retirement :
   intro n pos le
   have parts : n = 1 ∨ n = 2 := by omega
   rcases parts with rfl | rfl <;> simp [sample, Plan.next, Plan.part]
+
+attribute [spec_entry] Select Reachable reservation_unique reserved_progress reserved_head
+  selection_unique insert_preserves_head terminal_excluded at_most_one_attempt sent_delivered
+  multipart_crash_retirement
 
 #print axioms reservation_unique
 #print axioms reserved_progress
