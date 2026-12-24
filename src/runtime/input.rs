@@ -2148,14 +2148,11 @@ impl InputCoordinator {
                             )));
                         }
                         DeliveryChoice::Ready(selection)
-                            if (selection.method == storage::DeliveryMethod::Fallback
-                                || self.verified_composer(composer_operation))
-                                && deadline
-                                    .saturating_duration_since(self.services.clock.now())
-                                    < self.attempt_requirement(
-                                        composer_operation,
-                                        selection.stages.len(),
-                                    )? =>
+                            if deadline.saturating_duration_since(self.services.clock.now())
+                                < self.attempt_requirement(
+                                    composer_operation,
+                                    selection.stages.len(),
+                                )? =>
                         {
                             Err("delivery_budget_exhausted")
                         }
@@ -3517,11 +3514,10 @@ impl InputCoordinator {
             return Ok(None);
         }
         let status = observation.status();
-        let insufficient_budget = self.verified_composer(composer.operation)
-            && pending
-                .deadline
-                .saturating_duration_since(self.services.clock.now())
-                < self.attempt_requirement(composer.operation, composer.stages.len())?;
+        let insufficient_budget = pending
+            .deadline
+            .saturating_duration_since(self.services.clock.now())
+            < self.attempt_requirement(composer.operation, composer.stages.len())?;
         let defer_reason = match ordinary_blocker(&status) {
             Some(OrdinaryBlocker::Interaction) => interaction_cause(&status).as_str(),
             None if composer.requires_empty_composer() && !Self::composer_eligible(observation) => {
@@ -6865,11 +6861,7 @@ mod tests {
                     );
                     assert_eq!(r.child.written, b"\x1b! true\r", "{case}");
                 } else {
-                    assert!(
-                        r.child.written.is_empty(),
-                        "{case}: {:?}",
-                        r.child.written
-                    );
+                    assert!(r.child.written.is_empty(), "{case}: {:?}", r.child.written);
                     assert_eq!(result.status, SubmissionStatus::Queued, "{case}");
                     assert_eq!(result.stage, SubmissionStage::ZeroBytes, "{case}");
                     assert_eq!(stored.state, InputState::Ready, "{case}");
