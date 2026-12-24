@@ -1332,27 +1332,37 @@ exit 23"#,
         use crate::broker::MessageStatus::Uncertain;
         use std::cell::Cell;
 
-        with_delivery(|fixture, director| {
-            let message = fixture.send("interrupted by the operator");
-            let literal = fixture.literal(&message);
-            let frame = format!("\x1b[200~{literal}\x1b[201~");
-            let accepted = 20;
-            let manual = b"manual input";
-            let ready = Rc::new(Cell::new(false));
-            fixture.io.terminal.read_gate = Some(ready.clone());
-            fixture.io.terminal.chunks.push_back(manual.to_vec());
-            fixture.io.pty.after_next_write = Some(Box::new(move || ready.set(true)));
-            fixture.io.pty.max_write = accepted;
+        for (name, written_closer) in [("open literal", 0), ("partial closer", 2)] {
+            with_delivery(|fixture, director| {
+                let message = fixture.send("interrupted by the operator");
+                let literal = fixture.literal(&message);
+                let frame = format!("\x1b[200~{literal}\x1b[201~");
+                let (accepted, suffix): (usize, &[u8]) = if written_closer == 0 {
+                    (20, b"\x1b[201~")
+                } else {
+                    (frame.len() - 4, b"201~")
+                };
+                let manual = b"manual input";
+                let ready = Rc::new(Cell::new(false));
+                fixture.io.terminal.read_gate = Some(ready.clone());
+                fixture.io.terminal.chunks.push_back(manual.to_vec());
+                fixture.io.pty.after_next_write = Some(Box::new(move || ready.set(true)));
+                fixture.io.pty.max_write = accepted;
 
-            fixture.step(director, Some(""), 0).unwrap();
-            let closed = [&frame.as_bytes()[..accepted], b"\x1b[201~"].concat();
-            assert!(fixture.io.pty.written.starts_with(&closed));
-            assert_eq!(fixture.read(&message).status, Uncertain);
+                fixture.step(director, Some(""), 0).unwrap();
+                let closed = [&frame.as_bytes()[..accepted], suffix].concat();
+                assert!(fixture.io.pty.written.starts_with(&closed), "{name}");
+                assert_eq!(fixture.read(&message).status, Uncertain, "{name}");
 
-            fixture.step(director, None, 50).unwrap();
-            fixture.step(director, Some(&literal), 600_001).unwrap();
-            assert_eq!(fixture.io.pty.written, [closed.as_slice(), manual].concat());
-        });
+                fixture.step(director, None, 50).unwrap();
+                fixture.step(director, Some(&literal), 600_001).unwrap();
+                assert_eq!(
+                    fixture.io.pty.written,
+                    [closed.as_slice(), manual].concat(),
+                    "{name}"
+                );
+            });
+        }
     }
 
     #[test]

@@ -6034,6 +6034,66 @@ mod tests {
         }
 
         #[test]
+        fn an_uncommitted_first_request_leaves_its_key_available_to_a_changed_prompt() {
+            const KEY: &str = "prompt:unbound";
+            const REPLACEMENT: &str = "changed prompt";
+            for (name, held) in [("observer hold", true), ("rolled back insert", false)] {
+                let mut r = runner();
+                if held {
+                    r.controller
+                        .observer_failed(
+                            crate::runtime::observation::ObservationFailure::Detector,
+                            r.clock.as_ref(),
+                        )
+                        .unwrap();
+                } else {
+                    r.fixture.conn.execute_batch(
+                        "CREATE TRIGGER veto_first_insert AFTER INSERT ON member_input_operations
+                         BEGIN SELECT RAISE(ABORT, 'first insertion rolled back'); END",
+                    ).unwrap();
+                }
+                r.submit(InputControlOperation::SubmitPrompt(prompt(KEY, TEXT)));
+                if held {
+                    let result = reply(&mut r);
+                    assert_eq!(result.status, SubmissionStatus::Held, "{name}");
+                    assert_eq!(result.stage, SubmissionStage::ZeroBytes, "{name}");
+                    assert_eq!(result.input_id, None, "{name}");
+                } else {
+                    until(&mut r, |r| !r.replies.is_empty());
+                    let Err(error) = r.replies.pop().unwrap() else {
+                        panic!("the insertion trigger aborted the first request");
+                    };
+                    assert!(error.message().contains("first insertion rolled back"));
+                    r.fixture
+                        .conn
+                        .execute_batch("DROP TRIGGER veto_first_insert")
+                        .unwrap();
+                }
+                assert_eq!(
+                    storage::find_input(&r.fixture.conn, r.fixture.run.run_id, KEY).unwrap(),
+                    None,
+                    "{name}"
+                );
+                assert!(r.child.written.is_empty(), "{name}");
+                r.clear_synthetic_screen();
+                r.settle();
+                let request = prompt(KEY, REPLACEMENT);
+                let digest = storage::input_payload_digest(r.fixture.run.run_id, &request);
+                r.submit(InputControlOperation::SubmitPrompt(request));
+                let result = reply(&mut r);
+                assert_eq!(result.status, SubmissionStatus::Accepted, "{name}");
+                let stored = row(&r, result.input_id.unwrap());
+                assert_eq!(stored.payload_digest, digest, "{name}");
+                assert_eq!(stored.state, InputState::Accepted, "{name}");
+                assert_eq!(
+                    r.child.written,
+                    format!("{REPLACEMENT}\r").as_bytes(),
+                    "{name}"
+                );
+            }
+        }
+
+        #[test]
         fn a_competing_reservation_returns_the_original_receipt_without_write_authority() {
             let mut r = runner();
             start(&mut r);
@@ -6053,6 +6113,18 @@ mod tests {
             assert_eq!(result.input_id, Some(original.input_id));
             assert_eq!(result.status, SubmissionStatus::Uncertain);
             assert_eq!(result.stage, SubmissionStage::Unknown);
+            r.submit(InputControlOperation::SubmitPrompt(prompt(
+                "prompt:test",
+                "changed prompt",
+            )));
+            let Err(error) = r.replies.pop().unwrap() else {
+                panic!("the existing reservation binds the original prompt");
+            };
+            assert!(
+                error
+                    .message()
+                    .contains("conflicting input operation key reuse")
+            );
             assert_eq!(row(&r, original.input_id), original);
             assert!(r.child.written.is_empty());
         }
@@ -6287,7 +6359,7 @@ mod tests {
                 cols: 120,
             };
 
-            fn submitted_exec() -> Runner {
+            fn armed_exec() -> Runner {
                 let mut r = Runner::new("codex-0.177.3-composer-259-tmux-member-clear-120", None);
                 r.settle();
                 r.step(Step::Exec {
@@ -6296,12 +6368,45 @@ mod tests {
                 });
                 until(&mut r, |r| armed(r) && !r.child.written.is_empty());
                 assert_eq!(r.child.written, b"! echo test259");
+                r
+            }
+
+            fn submitted_exec() -> Runner {
+                let mut r = armed_exec();
                 let submitted_at = r.clock.now();
                 r.turn_before_idle_sleep().unwrap();
                 assert_eq!(r.clock.now(), submitted_at);
                 assert_eq!(r.child.written, PROGRAM);
                 assert!(r.replies.is_empty());
                 r
+            }
+
+            #[test]
+            fn verified_enter_requires_at_least_two_seconds_and_a_write_margin() {
+                for (name, remaining, submits) in [
+                    ("exact margin", Duration::from_millis(2250), true),
+                    ("below margin", Duration::from_millis(2249), false),
+                ] {
+                    let mut r = armed_exec();
+                    let deadline = r.coordinator.pending_deadline().unwrap();
+                    let id = pending_id(&r);
+                    r.clock.advance(deadline - remaining - r.clock.now());
+                    r.turn_before_idle_sleep().unwrap();
+                    if submits {
+                        assert_eq!(r.child.written, PROGRAM, "{name}");
+                        assert_eq!(row(&r, id).state, InputState::InProgress, "{name}");
+                        bare(&mut r);
+                        r.clock.advance(Duration::from_millis(50));
+                        observe(&mut r, frame("", 3));
+                        let result = reply(&mut r);
+                        assert_eq!(result.input_id, Some(id), "{name}");
+                        assert_eq!(row(&r, id).state, InputState::Accepted, "{name}");
+                    } else {
+                        uncertain(&mut r, StopCause::DeadlineExpired, SubmissionStage::Partial);
+                        assert_eq!(r.child.written, b"! echo test259", "{name}");
+                        assert_eq!(row(&r, id).state, InputState::Uncertain, "{name}");
+                    }
+                }
             }
 
             fn frame(content: &str, cursor: usize) -> Vec<u8> {
@@ -6392,6 +6497,44 @@ mod tests {
                     InputState::Accepted
                 );
             }
+
+            #[test]
+            fn a_clear_drained_before_the_cutoff_cannot_confirm_at_the_cutoff() {
+                let mut r = submitted_exec();
+                let id = pending_id(&r);
+                let cutoff = verification(&r).until;
+                bare(&mut r);
+                r.clock
+                    .advance(cutoff - Duration::from_millis(1) - r.clock.now());
+                let seq = r.transport.snapshot().screen_seq;
+                r.child.draw(frame("", 3));
+                drain(&mut r);
+                assert!(r.transport.snapshot().screen_seq > seq);
+                assert_eq!(r.eligibility(), InputEligibility::ComposerEmpty);
+                assert!(r.clock.now() < cutoff);
+                r.clock.advance(cutoff - r.clock.now());
+                let effective = r.coordinator.pending_deadline().unwrap();
+                let result = r
+                    .coordinator
+                    .verify_submit(
+                        &mut r.fixture.conn,
+                        &mut r.transport,
+                        &r.controller,
+                        effective,
+                    )
+                    .unwrap()
+                    .unwrap();
+                let InputControlReply::Submission(result) = result else {
+                    panic!("verification settles the original submission");
+                };
+                assert_eq!(result.input_id, Some(id));
+                assert_eq!(result.status, SubmissionStatus::Uncertain);
+                assert_eq!(result.stage, SubmissionStage::Submitted);
+                let stored = row(&r, id);
+                assert_eq!(stored.state, InputState::Uncertain);
+                assert_eq!(stored.stop_cause, Some(StopCause::SubmitUnconfirmed));
+                assert_eq!(r.child.written, PROGRAM);
+            }
         }
 
         #[test]
@@ -6467,6 +6610,51 @@ mod tests {
                     "literal write failed",
                 ))
             }));
+        }
+
+        #[test]
+        fn a_state_check_after_a_split_closer_rewrites_the_full_prompt_closer() {
+            for (name, refuse_close) in [("close succeeds", false), ("close fails", true)] {
+                let mut r = paste_enabled();
+                let prefix = format!("\x1b[200~{TEXT}\x1b[");
+                r.child.write_limit = Some(prefix.len());
+                start(&mut r);
+                until(&mut r, |r| !r.child.written.is_empty());
+                assert_eq!(r.child.written, prefix.as_bytes(), "{name}");
+                let deadline = r.coordinator.pending_deadline().unwrap();
+                form(&mut r, true);
+                r.clock
+                    .advance(deadline - Duration::from_millis(200) - r.clock.now());
+                r.child.write_limit = None;
+                r.child.refuse_paste_close = refuse_close;
+                let (suffix, cause) = if refuse_close {
+                    ("", StopCause::WriteFailed)
+                } else {
+                    ("\x1b[201~", StopCause::ShortWrite)
+                };
+                if refuse_close {
+                    let id = pending_id(&r);
+                    until(&mut r, |r| !r.replies.is_empty());
+                    let Err(error) = r.replies.pop().unwrap() else {
+                        panic!("the close stage failed");
+                    };
+                    assert!(
+                        error
+                            .message()
+                            .contains("native input write returned zero bytes")
+                    );
+                    let stored = row(&r, id);
+                    assert_eq!(stored.state, InputState::Uncertain, "{name}");
+                    assert_eq!(stored.stop_cause, Some(cause), "{name}");
+                } else {
+                    uncertain(&mut r, cause, SubmissionStage::Partial);
+                }
+                assert_eq!(
+                    r.child.written,
+                    format!("{prefix}{suffix}").as_bytes(),
+                    "{name}"
+                );
+            }
         }
 
         #[test]
@@ -7527,17 +7715,30 @@ mod tests {
 
         #[test]
         fn untouched_answer_stage_retries_without_repeating_the_first_byte() {
-            let mut r = synthetic(PermissionScenario::Inspection);
-            let input = allow(&mut r);
-            respond(&mut r, &input);
-            written(&mut r, b"y");
-            let deadline = r.coordinator.pending.as_ref().unwrap().deadline;
-            r.child.before_next_write = Some(Box::new(|| Err(ErrorKind::WouldBlock.into())));
-            until(&mut r, |r| r.child.before_next_write.is_none());
-            assert_eq!(r.coordinator.pending.as_ref().unwrap().deadline, deadline);
-            assert_eq!(r.child.written, b"y");
-            response(&mut r, SubmissionStatus::Accepted);
-            assert_eq!(r.child.written, b"y\r");
+            for (name, invalidate) in [("fresh validation", false), ("manual input", true)] {
+                let mut r = synthetic(PermissionScenario::Inspection);
+                let input = allow(&mut r);
+                respond(&mut r, &input);
+                written(&mut r, b"y");
+                let deadline = r.coordinator.pending.as_ref().unwrap().deadline;
+                r.child.before_next_write = Some(Box::new(|| Err(ErrorKind::WouldBlock.into())));
+                until(&mut r, |r| r.child.before_next_write.is_none());
+                assert_eq!(
+                    r.coordinator.pending.as_ref().unwrap().deadline,
+                    deadline,
+                    "{name}"
+                );
+                assert_eq!(r.child.written, b"y", "{name}");
+                if invalidate {
+                    r.human.chunks.push_back(b"x".to_vec());
+                    response(&mut r, SubmissionStatus::Uncertain);
+                    assert_eq!(r.child.written, b"yx", "{name}");
+                } else {
+                    response(&mut r, SubmissionStatus::Accepted);
+                    assert_eq!(r.child.written, b"y\r", "{name}");
+                }
+                no_receipts(&r);
+            }
         }
 
         #[test]
@@ -7928,11 +8129,31 @@ mod tests {
             assert_eq!(live.status, SubmissionStatus::Rejected);
             assert_eq!(live.stage, SubmissionStage::Partial);
             assert_eq!(live.output_seq, Some(point.output_seq));
+            let conflict = |r: &mut Runner| {
+                let mut changed = prompt(key);
+                let InputControlOperation::SubmitPrompt(ref mut request) = changed else {
+                    panic!("expected an ordinary prompt");
+                };
+                request.literal = "changed prompt".into();
+                r.submit(changed);
+                let Err(error) = reply(r) else {
+                    panic!("the settled key remains bound to the original prompt");
+                };
+                assert!(
+                    error
+                        .message()
+                        .contains("conflicting input operation key reuse")
+                );
+                assert_eq!(storage::get_input(&r.fixture.conn, id).unwrap(), settled);
+                assert_eq!(r.child.written, b"ord");
+            };
+            conflict(&mut r);
             assert!(matches!(
                 receipt(&mut r, ReceiptAction::Retire { input_id: id }).unwrap(),
                 ReceiptReply::Retired { input_id } if input_id == id
             ));
             assert!(r.coordinator.operations.is_empty());
+            conflict(&mut r);
             let history = present(&mut r, key, id);
             assert_eq!(history.status, SubmissionStatus::Rejected);
             assert_eq!(history.stage, SubmissionStage::Unknown);
