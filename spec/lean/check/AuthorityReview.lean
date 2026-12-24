@@ -242,6 +242,19 @@ private def checkRawHealthExchange : IO Unit := do
   let wrong := reply.replace "\"output_seq\":0" "\"output_seq\":1"
   rejectExchange "well-formed health reply differs from native observation" controlRun health
     { wire with reply := frameBytes wrong.toUTF8 }
+  let delayed := { wire with repliedAt := 6 }
+  let client (firstRead : Nat) : List Runtime.ControlSocket.ClientSample :=
+    [⟨0, .connect .connected⟩, ⟨1, .write (.accepted wire.request.size)⟩,
+      ⟨firstRead, .read (.bytes (wire.reply.extract 0 3))⟩,
+      ⟨6, .read (.bytes (wire.reply.extract 3 wire.reply.size))⟩]
+  let split : ControlExchange.Exchange := {
+    conversation := delayed, client := client 4
+    server := [.poll 1 (.bytes wire.request) .wouldBlock,
+      .queueReply wire.reply (.accepted 3), .poll 5 .wouldBlock (.accepted (wire.reply.size - 3))] }
+  let _ ← succeed "split health reply first reaches the client at the service observation"
+    (ControlExchange.run controlRun health split)
+  if (ControlExchange.run controlRun health { split with client := client 3 }).isOk then
+    throw <| IO.userError "health reply prefix reached the client before the service observation"
 
 private def checkRawReceiptExchange : IO Unit := do
   let request := "{\"protocol_version\":1,\"kind\":\"receipt\",\"identity\":" ++ controlIdentity ++
@@ -380,6 +393,53 @@ private def checkRawRunnerBackend : IO Unit := do
   rejectExchange "recorded Claude backend cannot authorize a Codex service"
     { controlRun with backend := "claude" } service wire
 
+private def checkDegradedSubmission : IO Unit := do
+  let (scenario, queued, _, wire) ← rawQueuedSubmission
+  let degraded := { controlRun with status := .degraded }
+  let [payload] := queued.submissions | throw <| IO.userError "expected one queued submission"
+  let duplicate := { queued with
+    now := 2, drainAcquiredAt := some 2, drain := some (Runner.DrainInput.quiescent 2)
+    submissions := [{ payload with expires := 5002 }], replies := [] }
+  let later := { wire with
+    firstHeaderAt := 2000000, requestCompleteAt := 2000000, repliedAt := 3000000
+    receiver := some ⟨2000000, 2000000, 2000000⟩ }
+  let _ ← succeed "the exact duplicate returns the previously queued receipt while degraded"
+    (ControlExchange.run degraded (.runner scenario [] [(queued, [])] [(duplicate, [])]) (framedExchange later))
+  rejectExchange "degraded runner cannot admit a new durable queued receipt" degraded
+    (.runner scenario [] [] [(queued, [])]) wire
+
+private def checkSplitControlOrdering (requestEarly : Bool) : IO Unit := do
+  let (scenario, queued, _, wire) ← rawQueuedSubmission
+  let [reply] := queued.replies | throw <| IO.userError "expected the original queue insertion reply"
+  let .receipt (.insert identity .deferred metadata) := reply.request
+    | throw <| IO.userError "expected the original deferred insertion"
+  let turn := { queued with
+    now := 2, drainAcquiredAt := some 2, drain := some (Runner.DrainInput.quiescent 2)
+    replies := [{ reply with request := .receipt (.insert { identity with createdAt := 2 } .deferred metadata) }] }
+  let wire := { wire with
+    requestCompleteAt := 1300000, repliedAt := 4000000
+    receiver := some ⟨1300000, 1300000, 1300000⟩ }
+  let client (firstWriteCount prefixReadAt : Nat) : List Runtime.ControlSocket.ClientSample :=
+    [⟨0, .connect .connected⟩, ⟨900000, .write (.accepted firstWriteCount)⟩,
+      ⟨1200000, .write (.accepted (wire.request.size - firstWriteCount))⟩,
+      ⟨prefixReadAt, .read (.bytes (wire.reply.extract 0 3))⟩,
+      ⟨4000000, .read (.bytes (wire.reply.extract 3 wire.reply.size))⟩]
+  let exchange : ControlExchange.Exchange := {
+    conversation := wire, client := client 3 2400000
+    server := [.poll 1000000 (.bytes (wire.request.extract 0 3)) .wouldBlock,
+      .poll 1300000 (.bytes (wire.request.extract 3 wire.request.size)) .wouldBlock,
+      .queueReply wire.reply .wouldBlock, .poll 2100000 .wouldBlock (.accepted 1),
+      .poll 2300000 .wouldBlock (.accepted 2), .poll 3000000 .wouldBlock (.accepted (wire.reply.size - 3))] }
+  let service : ControlExchange.Service := .runner scenario [] [] [(turn, [])]
+  let _ ← succeed "split request and reply follow cumulative accepted socket writes"
+    (ControlExchange.run controlRun service exchange)
+  let (label, samples) := if requestEarly then
+    ("server read three request bytes before the client wrote them", client 1 2400000)
+  else
+    ("client read three reply bytes before the intermediate server flush", client 3 2200000)
+  if (ControlExchange.run controlRun service { exchange with client := samples }).isOk then
+    throw <| IO.userError label
+
 private def checkRawShutdownExchange : IO Unit := do
   let prepared := { controlRun with status := .prepared }
   let request := "{\"protocol_version\":1,\"kind\":\"shutdown\",\"identity\":" ++ controlIdentity ++ "}"
@@ -447,3 +507,6 @@ private def checkRawPermissionExchange : IO Unit := do
 #eval checkServerBeforeClientWrite true
 #eval checkRawRunnerBackend
 #eval checkRawShutdownExchange
+#eval checkDegradedSubmission
+#eval checkSplitControlOrdering true
+#eval checkSplitControlOrdering false
