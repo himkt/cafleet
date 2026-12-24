@@ -63,3 +63,46 @@ private def checkInheritedAuthority : IO Unit := do
     (responseCommands (unchecked.getD []), responseCommands [direct]) ([], [])
 
 #eval checkInheritedAuthority
+
+private def frameBytes (body : ByteArray) : ByteArray :=
+  let n := body.size
+  ByteArray.mk #[(n / 16777216).toUInt8, (n / 65536).toUInt8, (n / 256).toUInt8, n.toUInt8] ++ body
+
+private def socketFrame : ByteArray := frameBytes "1".toUTF8
+
+private def checkControlSocketClient : IO Unit := do
+  let connected : Runtime.ControlSocket.ClientSample := ⟨1, .connect .connected⟩
+  let written : Runtime.ControlSocket.ClientSample := ⟨2, .write (.accepted socketFrame.size)⟩
+  for (label, expected, samples) in [
+      ("zero-length control write", "control endpoint disconnected during write",
+        [connected, ⟨2, .write (.accepted 0)⟩]),
+      ("EOF while waiting for a reply", "control endpoint disconnected before reply",
+        [connected, written, ⟨3, .read .eof⟩]),
+      ("EOF midway through a control header", "truncated control frame",
+        [connected, written, ⟨3, .read (.bytes (ByteArray.mk #[0, 0]))⟩, ⟨4, .read .eof⟩])] do
+    match Runtime.ControlSocket.clientExchange false socketFrame 10 samples with
+    | .error cause => expect label cause expected
+    | .ok _ => throw <| IO.userError s!"{label}: control client accepted the incomplete exchange"
+  let reply ← succeed "complete control reply" (Runtime.ControlSocket.clientExchange false socketFrame 10
+    [connected, written, ⟨3, .read (.bytes socketFrame)⟩])
+  let some reply := reply | throw <| IO.userError "a complete control reply must be returned"
+  expect "client returns the exact full frame and completion time" (reply.frame.data, reply.repliedAt) (socketFrame.data, 3)
+
+private def checkControlSocketServer : IO Unit := do
+  let requests (count : Nat) := (List.replicate count socketFrame).foldl (· ++ ·) ByteArray.empty
+  let atLimit := Runtime.ControlSocket.serverStep {} (.poll 1 (.bytes (requests 16)) .wouldBlock)
+  expect "exactly 16 requests are admitted in one tick" (atLimit.admitted.map (·.frame.data), atLimit.diagnostic)
+    (List.replicate 16 socketFrame.data, none)
+  let over := Runtime.ControlSocket.serverStep {} (.poll 1 (.bytes (requests 17)) .wouldBlock)
+  expect "the 17th request causes the tick to fail before admitting requests"
+    (over.admitted.length, over.diagnostic) (0, some "too many control requests per tick")
+  let maximum := frameBytes (ByteArray.mk (Array.replicate 65536 32))
+  let buffered := Runtime.ControlSocket.serverStep {} (.queueReply maximum .wouldBlock)
+  expect "a full-sized framed reply fits the empty buffer"
+    (buffered.state.output.size, buffered.diagnostic) (65540, none)
+  let overflow := Runtime.ControlSocket.serverStep buffered.state (.queueReply socketFrame .wouldBlock)
+  expect "another reply cannot append to a full control buffer"
+    (overflow.state.output.size, overflow.diagnostic) (65540, some "control reply buffer is full")
+
+#eval checkControlSocketClient
+#eval checkControlSocketServer

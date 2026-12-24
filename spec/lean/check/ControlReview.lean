@@ -137,6 +137,7 @@ private structure PermissionFixture where
   event : Control.EventRead
   metadata : Events.Evidence
   association : Permission.Association
+  terminal : Terminal.State
   frame : Permission.Detection.Frame
   token : String
 
@@ -146,7 +147,8 @@ private def permissionFixture : IO PermissionFixture := do
     "  Environment: local\r\n  Reason: Confirm the native permission form\r\n  $ true\r\n\r\n\r\n" ++
     "› 1. Yes, proceed (y)\r\n  3. No, and tell Codex what to do differently (esc)\r\n" ++
     "  Press enter to confirm or esc to cancel"
-  let snapshot := Terminal.snapshot (Terminal.feed initial approval.toUTF8).1
+  let terminal := (Terminal.feed initial approval.toUTF8).1
+  let snapshot := Terminal.snapshot terminal
   let screen := Detector.Screen.fromSnapshot snapshot 120 (some snapshot.cursor) (some snapshot.alternateScreen)
   let (candidate, _) := Detector.observeFrame .codex .member {} 0 snapshot
   let (episode, _) := Detector.observeFrame .codex .member candidate 100 snapshot
@@ -167,7 +169,7 @@ private def permissionFixture : IO PermissionFixture := do
   let association : Permission.Association :=
     ⟨⟨database, 7, owner.nonce, 2, "codex"⟩, 2, 1, 1, 11, 1, 10, 12, "codex-exec-approval"⟩
   let frame : Permission.Detection.Frame := ⟨screen, some association, episode, 0, 0, 0, 1, 2, "approval:1", none⟩
-  return ⟨{ baseHost with runtime := [state] }, event, metadata, association, frame,
+  return ⟨{ baseHost with runtime := [state] }, event, metadata, association, terminal, frame,
     String.ofList (List.replicate 64 'a')⟩
 
 private def permissionDrain (frame : Permission.Detection.Frame) : Permission.Drain :=
@@ -188,49 +190,116 @@ private def permissionWrites (transition : Transition) : List (List String) :=
   (requests transition).filterMap fun (name, argv) =>
     if name == "write permission answer stage" then some argv else none
 
-private def permissionEvidence (fixture : PermissionFixture) (visibility : String) :
-    Control.PermissionEvidence :=
+private def permissionSnapshot (fixture : PermissionFixture) : Control.PermissionSnapshot :=
+  let identity : Multiplexer.Lock.FileIdentity := ⟨1, 17, true, false⟩
+  let placement : Storage.Placement :=
+    ⟨2, "review", "/a", "tmux", "codex", wallTime.stamp, 1, .left, some ⟨"@1", "review", "%1"⟩⟩
+  { atMs := 100
+    event := fixture.event
+    placement
+    descriptor := 7
+    descriptorIdentity := identity
+    namedIdentity := identity }
+
+private def permissionEvidence (fixture : PermissionFixture) : Control.PermissionEvidence :=
   let issued := { fixture.frame with turn := 1 }
-  { interactionId := 11, event := fixture.event, frame := fixture.frame, drain := permissionDrain fixture.frame,
-    history := [.inspect issued (permissionDrain issued) 100 5100 (some fixture.token)],
-    now := 100, deadline := 5100, lock := .ok (), randomToken := some fixture.token, stages := [],
-    visibility, metadata := fixture.metadata }
+  let snapshot := permissionSnapshot fixture
+  { interactionId := 11
+    event := fixture.event
+    frame := fixture.frame
+    drain := permissionDrain fixture.frame
+    history := [.inspect issued (permissionDrain issued) 100 5100 (some fixture.token)]
+    now := 100
+    deadline := 5100
+    lock := {
+      paneLocks := [(100, .held 7)]
+      acquiredIdentity := snapshot.descriptorIdentity
+      afterLock := .ok snapshot
+      ownerSync := .ok (100, owner)
+      beforeExchange := .ok snapshot
+      afterExchange := .ok { snapshot with atMs := 101 } }
+    randomToken := some fixture.token
+    stages := []
+    metadata := fixture.metadata }
 
 private def permission (fixture : PermissionFixture) (evidence : Control.PermissionEvidence) (respond json : Bool) :
     IO Transition :=
   call fixture.host { permission := [evidence] } (permissionArgs fixture respond json)
 
+private def inspectionText (result : Transition) (json : Bool) : IO String := do
+  let text ← utf8 result.stdout
+  if json then return (← succeed "permission inspection JSON" (Lean.Json.parse text)).compress
+  return text
+
+private def permissionLockTrace (result : Transition) : List String :=
+  ((requests result).map Prod.fst).filter (fun name =>
+    name == "acquire permission pane input lock" || name == "release permission pane input lock" ||
+      name == "write permission answer stage")
+
 private def checkPermissionVisibility : IO Unit := do
   let fixture ← permissionFixture
-  let facts := permissionEvidence fixture "visible"
+  let facts := permissionEvidence fixture
+  let repainted := (Terminal.feed fixture.terminal "\x1b[2J\x1b[Hopaque redraw".toUTF8).1
+  let snapshot := Terminal.snapshot repainted
+  let obscured := { fixture.frame with
+    screen := Detector.Screen.fromSnapshot snapshot 120 (some snapshot.cursor) (some snapshot.alternateScreen)
+    episode := (Detector.observeFrame .codex .member fixture.frame.episode 100 snapshot).1
+    turn := 3 }
   for json in [false, true] do
     let live ← permission fixture facts false json
-    let text ← utf8 live.stdout
+    let text ← inspectionText live json
     expect "tested inspection projects the visible live request and token"
       (live.exitCode, live.missingEvidence, text.contains fixture.token,
         text.contains (if json then "\"visibility\":\"visible\"" else "visibility=visible"))
       (0, none, true, true)
-    let contradicted ← permission fixture { facts with visibility := "obscured" } false json
-    let text ← utf8 contradicted.stdout
-    expect "a stale visibility claim cannot obscure the live tested inspection"
-      (contradicted.exitCode, text.contains fixture.token,
-        text.contains (if json then "\"visibility\":\"visible\"" else "visibility=visible"))
-      (0, true, true)
+    let hidden ← permission fixture { facts with frame := obscured, drain := permissionDrain obscured } false json
+    let text ← inspectionText hidden json
+    expect "obscured inspection reports no tested token or answers"
+      (hidden.exitCode, hidden.missingEvidence, text.contains fixture.token,
+        text.contains (if json then "\"visibility\":\"obscured\"" else "visibility=obscured"),
+        text.contains (if json then "\"supported_decisions\":[]" else "answers=-"))
+      (0, none, false, true, true)
+    expect "both inspection outcomes release their verified descriptor"
+      (permissionLockTrace live, permissionLockTrace hidden)
+      (["acquire permission pane input lock", "release permission pane input lock"],
+        ["acquire permission pane input lock", "release permission pane input lock"])
 
 private def checkPermissionClock : IO Unit := do
   let fixture ← permissionFixture
-  let facts := permissionEvidence fixture "visible"
+  let facts := permissionEvidence fixture
   let normal ← permission fixture { facts with stages := permissionStages fixture 100 } true true
   expect "permission's fresh locked stage writes precisely y"
     (normal.exitCode, normal.missingEvidence, permissionWrites normal) (0, none, [["0", "0", "121"]])
   let regressed ← permission fixture { facts with stages := permissionStages fixture 99 } true true
   let stderr ← utf8 regressed.stderr
   expect "permission service before admission time emits no stage"
-    (regressed.exitCode, permissionWrites regressed, stderr.contains "permission action time regressed")
-    (1, [], true)
+    (regressed.exitCode, permissionWrites regressed, stderr.contains "permission action time regressed",
+      permissionLockTrace regressed)
+    (1, [], true, ["acquire permission pane input lock", "release permission pane input lock"])
+
+private def checkPermissionLock : IO Unit := do
+  let fixture ← permissionFixture
+  let snapshot := permissionSnapshot fixture
+  let facts := { permissionEvidence fixture with stages := permissionStages fixture 100 }
+  let replaced := { snapshot with namedIdentity := { snapshot.namedIdentity with inode := 18 } }
+  let redirected := { snapshot with placement := { snapshot.placement with server := "/b" } }
+  let cases := [
+    ("locked inode replacement", { facts.lock with afterLock := .ok replaced }, "held pane lock"),
+    ("placement changes during owner probe", { facts.lock with beforeExchange := .ok redirected },
+      "permission member placement changed")]
+  let normal ← permission fixture facts true true
+  expect "valid permission response writes only inside the acquired lock"
+    (normal.exitCode, permissionLockTrace normal)
+    (0, ["acquire permission pane input lock", "write permission answer stage", "release permission pane input lock"])
+  for (label, lock, diagnostic) in cases do
+    let blocked ← permission fixture { facts with lock } true true
+    let text ← utf8 blocked.stderr
+    expect label (blocked.exitCode, blocked.stdout.isEmpty, text.contains diagnostic, permissionLockTrace blocked)
+      (1, true, true, ["acquire permission pane input lock", "release permission pane input lock"])
 
 #eval checkDispatchReply
 #eval checkInvalidDispatchReply
 #eval checkCaptureServer
 #eval checkPermissionVisibility
 #eval checkPermissionClock
+#eval checkPermissionLock
