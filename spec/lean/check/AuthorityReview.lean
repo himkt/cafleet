@@ -201,6 +201,10 @@ private def framedExchange (wire : ControlFrame.Conversation) : ControlExchange.
   server := [.poll wire.requestCompleteAt (.bytes wire.request) .wouldBlock,
     .queueReply wire.reply (.accepted wire.reply.size)] }
 
+private def timedInputWire (request reply : String) : ControlFrame.Conversation :=
+  ⟨frameBytes request.toUTF8, frameBytes reply.toUTF8, 6000000000, 1000000, 1000000, 2000000,
+    some ⟨0, 0, 0⟩, some ⟨1000000, 1000000, 1000000⟩⟩
+
 private def rejectExchange (label : String) (run : Events.Run) (service : ControlExchange.Service)
     (wire : ControlFrame.Conversation) : IO Unit := do
   if (ControlExchange.run run service (framedExchange wire)).isOk then
@@ -243,9 +247,7 @@ private def checkRawReceiptExchange : IO Unit := do
   let request := "{\"protocol_version\":1,\"kind\":\"receipt\",\"identity\":" ++ controlIdentity ++
     r#","expires_at_mono_ns":6000000000,"action":"query","operation_key":"never-inserted"}"#
   let reply := r#"{"protocol_version":1,"result":{"kind":"receipt","receipt":{"status":"missing","input_id":null,"submission":null}}}"#
-  let wire : ControlFrame.Conversation :=
-    ⟨frameBytes request.toUTF8, frameBytes reply.toUTF8, 6000000000, 1000000, 1000000, 2000000,
-      some ⟨0, 0, 0⟩, some ⟨1000000, 1000000, 1000000⟩⟩
+  let wire := timedInputWire request reply
   let scenario : Runner.Scenario := ⟨.member, .codex, controlOwner, 2, 1, 8, 80⟩
   let key : Runner.OperationKey := ⟨controlOwner.database, 9, "never-inserted"⟩
   let identity : Input.Identity := ⟨9, key.key, 1, .prompt, "missing", 0, 2, 4⟩
@@ -272,3 +274,60 @@ private def checkRawReceiptExchange : IO Unit := do
 
 #eval checkRawHealthExchange
 #eval checkRawReceiptExchange
+
+private def checkRawSubmissionExchange : IO Unit := do
+  let request := "{\"protocol_version\":1,\"kind\":\"submit_prompt\",\"identity\":" ++ controlIdentity ++
+    r#","expires_at_mono_ns":6000000000,"operation_key":"prompt:queued","input_kind":"prompt","literal":"hello"}"#
+  let reply := r#"{"protocol_version":1,"result":{"kind":"submission","submission":{"status":"queued","input_id":1,"stage":"zero_bytes","output_seq":null,"reason":"composer_geometry_unavailable","delivery":{"status":"queued","method":null,"reason":"composer_geometry_unavailable"}}}}"#
+  let wire := timedInputWire request reply
+  let scenario : Runner.Scenario := ⟨.member, .codex, controlOwner, 2, 1, 8, 80⟩
+  let payload : Runner.Submission := ⟨"prompt:queued", .prompt, "hello", 5001⟩
+  let digest ← succeed "exact raw submission digest" (Runner.payloadDigest 9 .prompt "hello")
+  let identity : Input.Identity := ⟨9, payload.operationKey, 1, .prompt, digest, 1, 2, 4⟩
+  let stamp := "2026-02-03T01:02:00+00:00"
+  let metadata : Runner.ReceiptMetadata := { deferred := some (stamp, "composer_geometry_unavailable") }
+  let insert := Runner.Request.receipt (.insert identity .deferred metadata)
+  let turn : Runner.Turn := {
+    now := 1, owner := .verified controlOwner, wallStamp := stamp, paneLocked := true
+    drainedAt := some 0, drainAcquiredAt := some 1, drain := some (Runner.DrainInput.quiescent 1)
+    submissions := [payload], replies := [⟨⟨1, 0⟩, insert, .storage .committed⟩] }
+  let service : ControlExchange.Service := .runner scenario [] [] [(turn, [])]
+  let _ ← succeed "raw submission is queued with the admitted literal and deadline"
+    (ControlExchange.run controlRun service (framedExchange wire))
+  let otherLiteral := request.replace "\"hello\"" "\"changed\""
+  rejectExchange "well-formed raw submission substitutes a different literal" controlRun service
+    { wire with request := frameBytes otherLiteral.toUTF8 }
+  let longerBudget := { turn with submissions := [{ payload with expires := 5002 }] }
+  rejectExchange "submission cannot extend its admitted receiver deadline" controlRun
+    (.runner scenario [] [] [(longerBudget, [])]) wire
+
+private def checkRawPermissionExchange : IO Unit := do
+  let request := ("{\"protocol_version\":1,\"kind\":\"permission_respond\",\"identity\":" ++ controlIdentity ++
+    r#","expires_at_mono_ns":6000000000,"interaction_id":3,"event_id":27,"director_member_id":1,"expected_run_id":9,"expected_owner_epoch":4,"request_token":"TOKEN","decision":"allow"}"#).replace "TOKEN" controlNonce
+  let reply := r#"{"protocol_version":1,"result":{"kind":"permission_response","response":{"status":"accepted","member_id":2,"run_id":9,"owner_epoch":4,"interaction_id":3,"event_id":27,"decision":"allow","choice":null,"stage":"submitted","output_seq":1,"reason":null}}}"#
+  let wire := timedInputWire request reply
+  let database ← succeed "canonical permission owner database"
+    (Lifecycle.databaseIdentityPreimage controlOwner.database)
+  let owner : Permission.Owner := ⟨database, 9, controlNonce, 4, "codex"⟩
+  let association : Permission.Association := ⟨owner, 2, 1, 1, 3, 1, 27, 42, "shell"⟩
+  let plan : Permission.Plan := ⟨"tested-allow", "codex", "shell", .allow, "once", false, [⟨[13], none⟩]⟩
+  let prompt : Permission.Request := ⟨.request, "shell", "shell command", ["once"], "request", some "once", [plan]⟩
+  let live : Permission.Observation := ⟨some association, .request prompt, none, 1, 0, 0, 0, 1, 1, 1⟩
+  let drain : Permission.Drain := ⟨1, 1, 0, 0, 1, true, true, true⟩
+  let prior : List Permission.Action := [.inspect live drain 0 5001 (some controlNonce)]
+  let response : Permission.Response := ⟨owner, 1, 3, 27, controlNonce, .allow⟩
+  let write : Permission.WriteRequest := ⟨association, 0, 0, [13], 1⟩
+  let turns : List Permission.Action := [.respond response live 1 5001, .service live drain 2,
+    .complete write (.positive 1)]
+  let service : ControlExchange.Service := .permission association prior turns
+  let _ ← succeed "raw permission response follows the inspected token and accepted native byte"
+    (ControlExchange.run controlRun service (framedExchange wire))
+  let oldToken := "\"request_token\":\"" ++ controlNonce ++ "\""
+  let otherToken := "\"request_token\":\"" ++ String.ofList (List.replicate 64 'b') ++ "\""
+  rejectExchange "raw permission token cannot replace the inspected token" controlRun service
+    { wire with request := frameBytes (request.replace oldToken otherToken).toUTF8 }
+  rejectExchange "permission response cannot inherit a token without a prior inspection" controlRun
+    (.permission association [] turns) wire
+
+#eval checkRawSubmissionExchange
+#eval checkRawPermissionExchange

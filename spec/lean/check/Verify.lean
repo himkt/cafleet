@@ -1343,17 +1343,18 @@ private def checkAgentReceive : IO Unit := do
   let proposal := Agent.receive {} (.preview (some director) database (envelope ++ "body: " ++ body) 100) host
   expectDecision "Agent.receive: raw event proposal is persisted before any authority-dependent action"
     proposal.effects [.received key body false, .persisted key .receipt]
-  let show := Agent.Request.eventShow key 27 ["cafleet", "event", "show", "27", "--json"]
+  let showRequest := Agent.Request.eventShow key 27 ["cafleet", "event", "show", "27", "--json"]
   let document := "{\"event\":" ++ body ++
     r#","message_id":42,"notification_state":"inbox","run":{"run_id":9,"owner_epoch":4,"current_interaction_id":3,"status":"running"},"interaction":{"interaction_id":3,"run_id":9,"classification":"permission_request","closed_at":null}}"#
   let verified := Agent.receive proposal.successor (.verify key)
-    { host with reply := fun request => if request == show then .process 0 document "" else .unavailable "unexpected event show" }
+    { host with reply := fun request =>
+      if request == showRequest then .process 0 document "" else .unavailable "unexpected event show" }
   let [pending] := verified.successor.pending
     | throw <| IO.userError "Agent.receive: expected one verified pending event"
   let some event := pending.verified
     | throw <| IO.userError "Agent.receive: expected successful verification from the correlated event show"
   expectDecision "Agent.receive: only a correlated event show supplies the inspection command"
-    verified.effects [.request show, .persisted key .verified,
+    verified.effects [.request showRequest, .persisted key .verified,
       .inspect key ["cafleet", "permission", "inspect", "3", "--event-id", "27", "--from-member-id", "11", "--json"]]
   let token := String.ofList (List.replicate 64 'a')
   let binding : Agent.RequestBinding := ⟨"database", 27, 9, 3, 4, token, ["allow", "deny"]⟩
