@@ -461,6 +461,18 @@ enum RetainedSelection {
 }
 
 impl RetainedSelection {
+    fn writes_composer_literal(&self) -> bool {
+        matches!(
+            self,
+            Self::Composer {
+                method,
+                next_stage,
+                closing: false,
+                ..
+            } if *next_stage == usize::from(*method == storage::DeliveryMethod::Fallback)
+        )
+    }
+
     fn remaining<'a>(&self, stage: &'a [u8]) -> Result<&'a [u8]> {
         match self {
             Self::Composer {
@@ -749,15 +761,7 @@ pub(crate) struct InputGuard<'a> {
 
 impl InputGuard<'_> {
     pub(super) fn writes_composer_literal(&self) -> bool {
-        matches!(
-            &self.retained.selection,
-            RetainedSelection::Composer {
-                method,
-                next_stage,
-                closing: false,
-                ..
-            } if *next_stage == usize::from(*method == storage::DeliveryMethod::Fallback)
-        )
+        self.retained.selection.writes_composer_literal()
     }
 
     pub(super) fn begin_write(
@@ -4420,17 +4424,15 @@ impl InputCoordinator {
         }
         let retained = self.operations.get(&id).expect("pending receipt remains");
         let RetainedSelection::Composer {
-            stages,
-            next_stage,
-            offset,
-            ..
+            stages, next_stage, ..
         } = &retained.selection
         else {
             return Err(error("ordinary writer selection changed"));
         };
-        let literal_index = usize::from(composer.method == storage::DeliveryMethod::Fallback);
-        let between_chunks = *next_stage == literal_index && *offset > 0;
         let status = observation.status();
+        if let Some(OrdinaryBlocker::Interaction) = ordinary_blocker(&status) {
+            return Ok(Some(interaction_cause(&status)));
+        }
         if self.verified_composer(composer.operation)
             && observation
                 .composer_inspection()
@@ -4438,13 +4440,10 @@ impl InputCoordinator {
         {
             return Ok(Some(storage::StopCause::ComposerUnreadable));
         }
-        if let Some(OrdinaryBlocker::Interaction) = ordinary_blocker(&status) {
-            return Ok(Some(interaction_cause(&status)));
-        }
         let remaining = pending
             .deadline
             .saturating_duration_since(self.services.clock.now());
-        if (between_chunks && remaining <= PASTE_CLOSE_RESERVE)
+        if (retained.selection.writes_composer_literal() && remaining <= PASTE_CLOSE_RESERVE)
             || (*next_stage + 1 == stages.len()
                 && self.verified_composer(composer.operation)
                 && remaining < POST_SUBMIT_VERIFICATION + STAGE_WRITE_MARGIN)
@@ -4660,33 +4659,47 @@ impl InputCoordinator {
                 return Ok(None);
             }
         }
-        let stage = self
-            .pending
-            .as_ref()
-            .expect("armed pending input")
-            .bytes
-            .clone();
+        let pending = self.pending.as_ref().expect("armed pending input");
+        let stage = pending.bytes.clone();
         let boundary = self.deferred_boundary();
-        let write_deadline = boundary.map_or(effective, |(until, _)| effective.min(until));
+        let retained = self
+            .operations
+            .get(&id)
+            .expect("armed input remains retained");
+        let literal_cutoff = (boundary.is_none() && retained.selection.writes_composer_literal())
+            .then(|| pending.deadline - PASTE_CLOSE_RESERVE)
+            .filter(|cutoff| *cutoff < effective);
+        let write_deadline = boundary
+            .map(|(until, _)| until)
+            .or(literal_cutoff)
+            .map_or(effective, |until| effective.min(until));
+        let clock = self.services.clock.clone();
+        let literal_cutoff_reached = || literal_cutoff.is_some_and(|cutoff| clock.now() >= cutoff);
         let mut guard = match self.acquire_write_guard(conn, transport, observation, write_deadline)
         {
             Ok(Some(guard)) => guard,
             Ok(None) => return Ok(None),
-            Err(CafleetError::DeadlineExceeded) if boundary.is_some() => return Ok(None),
+            Err(CafleetError::DeadlineExceeded)
+                if boundary.is_some() || literal_cutoff_reached() =>
+            {
+                return Ok(None);
+            }
             Err(cause) => return Err(cause),
         };
         let before_stage = guard.retained.stage;
         let before_count = guard.retained.written_bytes;
         let literal_stage = guard.writes_composer_literal();
         let bytes = guard.retained.selection.remaining(&stage)?;
-        let write = transport.write_programmatic(pty, bytes, &mut guard, write_deadline);
-        if guard.deferred && matches!(write, Err(CafleetError::DeadlineExceeded)) {
-            return Ok(None);
-        }
+        let write = transport.write_programmatic(pty, bytes, &mut guard, effective);
         let attempted = matches!(
             guard.permit,
             GuardPermit::IoPossible | GuardPermit::ResultRecorded
         );
+        if matches!(write, Err(CafleetError::DeadlineExceeded))
+            && (guard.deferred || (!attempted && literal_cutoff_reached()))
+        {
+            return Ok(None);
+        }
         drop(guard);
         let wrote_at = self.services.clock.now();
         let effective = if boundary.is_some() {

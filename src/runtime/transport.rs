@@ -768,11 +768,11 @@ impl Transport {
         pty: &mut impl PtyIo,
         bytes: &[u8],
         guard: &mut InputGuard<'_>,
-        deadline: Instant,
+        completion_deadline: Instant,
     ) -> Result<ProgrammaticWrite> {
-        let effective = guard.begin_write(self, bytes, deadline)?;
+        let write_deadline = guard.begin_write(self, bytes, completion_deadline)?;
         self.invalidate_input_drain();
-        check_deadline(self.clock.now(), effective)?;
+        check_deadline(self.clock.now(), write_deadline)?;
         guard.mark_io_possible();
         let result = pty.try_write(bytes);
         let may_have_written = match &result {
@@ -792,10 +792,9 @@ impl Transport {
                 Ok(_) => recording,
             });
         }
-        // Deferred phase deadlines limit when the syscall starts. Its actual outcome
-        // determines the next phase even when the syscall returns after the cutoff.
+        // A write that starts before the literal cutoff may finish during the reserve.
         if !guard.deferred {
-            check_deadline(self.clock.now(), effective)?;
+            check_deadline(self.clock.now(), completion_deadline)?;
         }
         Self::programmatic_result(result, bytes.len())
     }
