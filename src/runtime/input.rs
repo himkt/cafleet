@@ -2148,7 +2148,8 @@ impl InputCoordinator {
                             )));
                         }
                         DeliveryChoice::Ready(selection)
-                            if self.verified_composer(composer_operation)
+                            if (selection.method == storage::DeliveryMethod::Fallback
+                                || self.verified_composer(composer_operation))
                                 && deadline
                                     .saturating_duration_since(self.services.clock.now())
                                     < self.attempt_requirement(
