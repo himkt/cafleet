@@ -1339,12 +1339,22 @@ private def checkAgentReceive : IO Unit := do
   let duplicate := Agent.receive first.successor
     (.preview (some director) database (envelope ++ "body: hello world") 102) host
   expectDecision "Agent.receive: previously consumed identity has no effects" duplicate.effects []
-  let body := r#"{"event_id":27}"#
+  let body := r#"{"event_id":27,"run_id":9,"kind":"interaction_opened","member_id":8,"fleet_id":3,"director_member_id":11,"interaction_id":3,"classification":"permission_request","director_action":{"kind":"review_permission_request","inspect_argv":["cafleet","permission","inspect","3","--event-id","27","--from-member-id","11","--json"]}}"#
   let proposal := Agent.receive {} (.preview (some director) database (envelope ++ "body: " ++ body) 100) host
   expectDecision "Agent.receive: raw event proposal is persisted before any authority-dependent action"
     proposal.effects [.received key body false, .persisted key .receipt]
-  let event : Agent.VerifiedEvent := ⟨⟨key, director, 27, body⟩, "permission_requested", 9, 4,
-    some 3, some .permission, []⟩
+  let show := Agent.Request.eventShow key 27 ["cafleet", "event", "show", "27", "--json"]
+  let document := "{\"event\":" ++ body ++
+    r#","message_id":42,"notification_state":"inbox","run":{"run_id":9,"owner_epoch":4,"current_interaction_id":3,"status":"running"},"interaction":{"interaction_id":3,"run_id":9,"classification":"permission_request","closed_at":null}}"#
+  let verified := Agent.receive proposal.successor (.verify key)
+    { host with reply := fun request => if request == show then .process 0 document "" else .unavailable "unexpected event show" }
+  let [pending] := verified.successor.pending
+    | throw <| IO.userError "Agent.receive: expected one verified pending event"
+  let some event := pending.verified
+    | throw <| IO.userError "Agent.receive: expected successful verification from the correlated event show"
+  expectDecision "Agent.receive: only a correlated event show supplies the inspection command"
+    verified.effects [.request show, .persisted key .verified,
+      .inspect key ["cafleet", "permission", "inspect", "3", "--event-id", "27", "--from-member-id", "11", "--json"]]
   let token := String.ofList (List.replicate 64 'a')
   let binding : Agent.RequestBinding := ⟨"database", 27, 9, 3, 4, token, ["allow", "deny"]⟩
   let facts : Agent.OperationEvidence :=

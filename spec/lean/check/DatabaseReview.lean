@@ -85,8 +85,8 @@ private def checkLiveOpenFailure : IO Unit := do
     "failed to apply connection PRAGMAs: denied" pragma
   expectExact "message show: distinguish preflight and live connection settings"
     ((requests pragma).filter (fun entry => entry.1 == "configure database connection"))
-    [("configure database connection", [dbPath, "read-only", "foreign_keys=ON", "busy_timeout=5000"]),
-      ("configure database connection", [dbPath, "read-write", "foreign_keys=ON", "busy_timeout=5000"])]
+    [("configure database connection", [dbPath, "read-only existing", "foreign_keys=ON", "busy_timeout=5000"]),
+      ("configure database connection", [dbPath, "read-write existing", "foreign_keys=ON", "busy_timeout=5000"])]
 
 #eval checkLiveOpenFailure
 
@@ -120,7 +120,7 @@ private def checkWalSnapshot : IO Unit := do
   expectExact "message show: read-only source access and bounded private snapshot retry"
     (requests result)
     [("inspect database", [dbPath]), ("open database for read-only preflight", [dbPath]),
-      ("configure database connection", [dbPath, "read-only", "foreign_keys=ON", "busy_timeout=5000"]),
+      ("configure database connection", [dbPath, "read-only existing", "foreign_keys=ON", "busy_timeout=5000"]),
       ("lock database main file shared", [dbPath, "5000"]),
       ("read database through read-only WAL index", [dbPath, "readonly_shm=1", "no checkpoint on close"]),
       ("create private database snapshot directory", ["0700"]),
@@ -128,6 +128,8 @@ private def checkWalSnapshot : IO Unit := do
       ("retry private database snapshot", [dbPath, "10"]),
       ("copy private database snapshot", [dbPath, "main", "wal if present"]),
       ("read private database snapshot", [dbPath, "read-only"]),
+      ("bound database wait", [dbPath, "4990"]),
+      ("restore database busy timeout", [dbPath, "5000"]),
       ("remove private database snapshot directory", [])]
   expectExact "message show: incompatible preflight records no commit" (commits result) []
 
@@ -160,13 +162,14 @@ private def checkSetupTransaction : IO Unit := do
     ((String.fromUTF8? first.stdout).any (·.startsWith "Initialized database at /r3/cafleet.db.\n"),
       (String.fromUTF8? second.stdout).any (·.startsWith "Database already initialized at /r3/cafleet.db.\n"))
     (true, true)
-  for (label, evidence, phases) in [
-      ("version insert", { locked := emptyFile, insertVersion := .error "disk full" } : Cli.DatabaseInitializationEvidence,
+  let failures : List (String × Cli.DatabaseInitializationEvidence × List String) := [
+      ("version insert", { locked := emptyFile, insertVersion := .error "disk full" },
         ["begin setup transaction", "classify locked setup database", "initialize database schema", "insert database version",
           "roll back setup transaction"]),
       ("commit", { locked := emptyFile, commit := .error "disk full" },
         ["begin setup transaction", "classify locked setup database", "initialize database schema", "insert database version",
-          "commit setup transaction", "roll back setup transaction"])] do
+          "commit setup transaction", "roll back setup transaction"])]
+  for (label, evidence, phases) in failures do
     let failed := invoke (setupArgs "claude") (host { observed with initialization := some evidence })
     failWithoutOutput s!"setup: {label} failure" "database initialization failed: disk full" failed
     expectExact s!"setup: {label} failure rolls back without committing"
@@ -203,8 +206,8 @@ private def checkOpencodeModes : IO Unit := do
   for (label, selection) in [("omitted", []), ("reversed", modes.reverse)] do
     let inputs := { releaseInputs with opencodeModes := selection }
     let result := invoke (setupArgs "opencode") (host currentDatabase inputs)
-    expectExact s!"CLI setup rejects {label} OpenCode modes with unchanged assets"
-      (result.exitCode, result.missingEvidence) (1, none)
+    failWithoutOutput s!"CLI setup rejects {label} OpenCode modes with unchanged assets"
+      "OpenCode preset modes differ from the launch policy registry" result
     let setupEffects := result.effects.filterMap fun
       | .setup effect => some effect
       | _ => none
@@ -229,7 +232,10 @@ private def checkSetupSymlink : IO Unit := do
   let path := "/review-home/.codex/rules/cafleet.rules"
   let referent := "/operator/keep.rules"
   let original := "operator-owned bytes".toUTF8
-  let targets : List Release.SetupTarget := [⟨path, .symlink referent⟩, ⟨referent, .file original⟩]
+  let directories := ["/review-home", "/review-home/.codex", "/review-home/.codex/rules", "/operator"]
+  let targets : List Release.SetupTarget :=
+    directories.map (fun directory => ⟨directory, .directory⟩) ++
+      [⟨path, .symlink referent⟩, ⟨referent, .file original⟩]
   let setup := setupInvocation .codex
   let successful := Release.setupPlan releaseInputs embedded setup false none targets
   expectExact "setup: unlink the preset symlink before creating its replacement"

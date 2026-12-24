@@ -1,4 +1,5 @@
 import Spec.Conformance
+import Spec.Evidence.Delivery
 
 private def expect [BEq α] [Repr α] (label : String) (actual expected : α) : IO Unit :=
   unless actual == expected do
@@ -106,3 +107,43 @@ private def checkControlSocketServer : IO Unit := do
 
 #eval checkControlSocketClient
 #eval checkControlSocketServer
+
+private def checkCommitBusyEvidence : IO Unit := do
+  let evidence : Evidence.CommitBusy := {
+    database := ⟨"/cafleet.db", "0123456789abcdef0123456789abcdef", ⟨1, 2⟩⟩
+    fileBacked := true, rollbackJournal := true, writer := 1, reader := 2
+    reservedAt := 1, readerAt := 2, frameAt := 3, updateAt := 4
+    commitAt := 5, rollbackAt := 6, readerReleasedAt := 7, updatedRows := 1
+    commit := .failure .commit .busy false (.succeeded true) }
+  succeed "second reader blocks a commit after one successful update" (Evidence.checkCommitBusy evidence)
+  for (label, changed) in [
+      ("same connection cannot be the blocking reader", { evidence with reader := 1 }),
+      ("non-file database cannot demonstrate rollback-journal contention", { evidence with fileBacked := false }),
+      ("WAL does not demonstrate rollback-journal contention", { evidence with rollbackJournal := false }),
+      ("reader must hold its transaction through the failed commit", { evidence with readerReleasedAt := 4 }),
+      ("the failed commit must follow one updated row", { evidence with updatedRows := 0 }),
+      ("busy begin does not demonstrate busy commit", { evidence with commit := .failure .begin .busy false (.succeeded true) }),
+      ("busy commit must leave the transaction active", { evidence with commit := .failure .commit .busy true (.succeeded true) }),
+      ("rollback must restore autocommit", { evidence with commit := .failure .commit .busy false (.succeeded false) })] do
+    if (Evidence.checkCommitBusy changed).isOk then
+      throw <| IO.userError s!"{label}: invalid evidence was accepted"
+
+private def checkExactDiagnosticEvidence : IO Unit := do
+  let host : Cli.HostEvidence := {
+    common := { release := ⟨"0.42.1", ByteArray.empty, .ok [], .ok [], .ok [], []⟩
+      wallTime := ⟨2026, 2, 3, 1, 2, 0, 0⟩, canonicalExecutable := "/bin/cafleet" }
+    setup := {}, messages := {}, control := {}, fleet := {}, member := {}
+    doctor := { mux := ⟨[], .complete, .ok "", .ok (), .ok none, .ok false, .ok none⟩
+      databaseIdentity := .error "doctor is not used by this invocation" } }
+  let argv := [ByteArray.mk #[255]]
+  let actual : Evidence.CliBytes := ⟨2, ByteArray.empty, "error: invalid UTF-8 in command-line argument\n".toUTF8⟩
+  succeed "invalid UTF-8 has exact diagnostic bytes" (Evidence.checkCliBytes argv host actual)
+  for (label, changed) in [
+      ("different status", { actual with exitCode := 1 }),
+      ("unexpected stdout", { actual with stdout := "unexpected".toUTF8 }),
+      ("missing final newline", { actual with stderr := "error: invalid UTF-8 in command-line argument".toUTF8 })] do
+    if (Evidence.checkCliBytes argv host changed).isOk then
+      throw <| IO.userError s!"{label}: inexact diagnostic evidence was accepted"
+
+#eval checkCommitBusyEvidence
+#eval checkExactDiagnosticEvidence
