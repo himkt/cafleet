@@ -1872,12 +1872,16 @@ mod tests {
         }))
     }
 
-    fn respond() -> Value {
-        input(json!({
+    fn respond(answer: Value) -> Value {
+        let mut request = input(json!({
             "kind":"permission_respond", "interaction_id":12, "event_id":11, "director_member_id":1,
-            "expected_run_id":7, "expected_owner_epoch":2, "request_token":"a".repeat(64),
-            "decision":null, "choice":"not-now"
-        }))
+            "expected_run_id":7, "expected_owner_epoch":2, "request_token":"a".repeat(64)
+        }));
+        let Value::Object(answer) = answer else {
+            panic!("permission answer fields must be an object");
+        };
+        request.as_object_mut().unwrap().extend(answer);
+        request
     }
 
     fn query() -> Value {
@@ -1924,7 +1928,8 @@ mod tests {
             prompt(),
             exec,
             inspect(),
-            respond(),
+            respond(json!({"decision":"allow"})),
+            respond(json!({"choice":"not-now"})),
             query(),
             retire,
             reconcile(),
@@ -1986,17 +1991,30 @@ mod tests {
                 "{field}"
             );
         }
-        let mut missing = respond();
-        missing.as_object_mut().unwrap().remove("decision").unwrap();
-        assert!(decode_service_request(&bytes(&missing)).is_err());
+        for answer in [
+            json!({}),
+            json!({"decision":null}),
+            json!({"choice":null}),
+            json!({"decision":"allow","choice":null}),
+            json!({"decision":null,"choice":"not-now"}),
+            json!({"decision":"allow","choice":"not-now"}),
+        ] {
+            let request = respond(answer.clone());
+            let Err(error) = decode_service_request(&bytes(&request)) else {
+                panic!("accepted invalid permission answer {answer}");
+            };
+            assert_private(error);
+        }
         for (mut request, field, value) in [
             (prompt(), "protocol_version", json!(1.0)),
             (prompt(), "expires_at_mono_ns", json!(50_000_000_000.0)),
             (prompt(), "input_kind", json!("exec")),
             (query(), "input_id", json!(13)),
-            (respond(), "expected_owner_epoch", json!(1)),
-            (respond(), "decision", json!("allow")),
-            (respond(), "choice", Value::Null),
+            (
+                respond(json!({"choice":"not-now"})),
+                "expected_owner_epoch",
+                json!(1),
+            ),
             (reconcile(), "evidence_ref", json!("private evidence\n")),
         ] {
             request[field] = value;
@@ -2116,31 +2134,50 @@ mod tests {
     }
 
     #[test]
-    fn reply_choice_response_names_the_requested_choice_after_a_null_decision() {
-        let request = decoded(&respond());
-        let mut good = reply(json!({"kind":"permission_response","response":{
-            "status":"uncertain", "member_id":3, "run_id":7, "owner_epoch":2,
-            "interaction_id":12, "event_id":11, "decision":null, "choice":"not-now",
-            "stage":"partial", "output_seq":2, "reason":"short write"
-        }}));
-        reject_changes(
-            &request,
-            &good,
-            &[
-                ("/result/response/choice", json!("later")),
-                ("/result/response/choice", Value::Null),
-                ("/result/response/decision", json!("allow")),
-                ("/result/response/status", json!("accepted")),
-                ("/result/response/reason", json!(" ")),
-                ("/result/response/event_id", json!(12)),
-            ],
-        );
-        good["result"]["response"]
-            .as_object_mut()
+    fn reply_permission_response_names_the_requested_answer_and_includes_the_unused_null() {
+        for (selected, answer, mismatch, unused, other_answer) in [
+            ("decision", "allow", "deny", "choice", "not-now"),
+            ("choice", "not-now", "later", "decision", "allow"),
+        ] {
+            let request = serde_json::from_value::<Frame<InputControlRequest>>(respond(
+                json!({(selected):answer}),
+            ))
             .unwrap()
-            .remove("decision")
-            .unwrap();
-        assert!(decode_input_reply(&bytes(&good), &request).is_err());
+            .body;
+            let (decision, choice) = if selected == "decision" {
+                (Some(answer), None)
+            } else {
+                (None, Some(answer))
+            };
+            let mut good = reply(json!({"kind":"permission_response","response":{
+                "status":"uncertain", "member_id":3, "run_id":7, "owner_epoch":2,
+                "interaction_id":12, "event_id":11, "decision":decision, "choice":choice,
+                "stage":"partial", "output_seq":2, "reason":"short write"
+            }}));
+            let selected_path = format!("/result/response/{selected}");
+            let unused_path = format!("/result/response/{unused}");
+            reject_changes(
+                &request,
+                &good,
+                &[
+                    (&selected_path, json!(mismatch)),
+                    (&selected_path, Value::Null),
+                    (&unused_path, json!(other_answer)),
+                    ("/result/response/status", json!("accepted")),
+                    ("/result/response/reason", json!(" ")),
+                    ("/result/response/event_id", json!(12)),
+                ],
+            );
+            good["result"]["response"]
+                .as_object_mut()
+                .unwrap()
+                .remove(unused)
+                .unwrap();
+            assert!(
+                decode_input_reply(&bytes(&good), &request).is_err(),
+                "{selected} reply requires an explicit null {unused}"
+            );
+        }
     }
 
     #[test]
