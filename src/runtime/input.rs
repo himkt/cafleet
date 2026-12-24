@@ -6920,10 +6920,11 @@ mod tests {
 
         #[test]
         fn immediate_fallback_literal_reserves_the_last_250_milliseconds() {
-            for (case, early, split) in [
-                ("one millisecond before cutoff", true, false),
-                ("split UTF-8 suffix at cutoff", true, true),
-                ("first literal write at cutoff", false, false),
+            for (case, early, split, in_flight_ms) in [
+                ("one millisecond before cutoff", true, false, 0),
+                ("split UTF-8 suffix at cutoff", true, true, 0),
+                ("split UTF-8 syscall crosses cutoff", true, true, 2),
+                ("first literal write at cutoff", false, false, 0),
             ] {
                 let mut r = configured(|composer| composer.exec = None);
                 let expires = r.clock.now() + Duration::from_secs(5);
@@ -6956,15 +6957,33 @@ mod tests {
                 };
                 if early {
                     r.child.write_limit = split.then_some(3);
+                    if in_flight_ms != 0 {
+                        let clock = r.clock.clone();
+                        r.child.before_next_write = Some(Box::new(move || {
+                            clock.advance(Duration::from_millis(in_flight_ms));
+                            Ok(())
+                        }));
+                    }
                     service_at(&mut r, cutoff - Duration::from_millis(1));
+                    assert_eq!(
+                        r.clock.now(),
+                        cutoff - Duration::from_millis(1) + Duration::from_millis(in_flight_ms),
+                        "{case}"
+                    );
                     let expected = if split { retained } else { b"\x1b! \xc3\xa9" };
                     assert_eq!(r.child.written, expected, "{case}");
+                    assert!(r.replies.is_empty(), "{case}");
                     if !split {
                         continue;
                     }
+                    let id = AttemptKey::Receipt(pending_id(&r));
+                    let checkpoint = r.coordinator.retained_checkpoint(id).unwrap();
+                    assert_eq!(checkpoint.written_bytes, 4, "{case}");
+                    assert_eq!(checkpoint.stage, SubmissionStage::Partial, "{case}");
                     r.child.write_limit = None;
                 }
-                service_at(&mut r, cutoff);
+                let next_turn = cutoff.max(r.clock.now());
+                service_at(&mut r, next_turn);
                 assert_eq!(r.child.written, retained, "{case}");
                 let cause = if split {
                     StopCause::ShortWrite
