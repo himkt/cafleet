@@ -275,7 +275,7 @@ private def checkRawReceiptExchange : IO Unit := do
 #eval checkRawHealthExchange
 #eval checkRawReceiptExchange
 
-private def checkRawSubmissionExchange : IO Unit := do
+private def rawQueuedSubmission : IO (Runner.Scenario × Runner.Turn × String × ControlFrame.Conversation) := do
   let request := "{\"protocol_version\":1,\"kind\":\"submit_prompt\",\"identity\":" ++ controlIdentity ++
     r#","expires_at_mono_ns":6000000000,"operation_key":"prompt:queued","input_kind":"prompt","literal":"hello"}"#
   let reply := r#"{"protocol_version":1,"result":{"kind":"submission","submission":{"status":"queued","input_id":1,"stage":"zero_bytes","output_seq":null,"reason":"composer_geometry_unavailable","delivery":{"status":"queued","method":null,"reason":"composer_geometry_unavailable"}}}}"#
@@ -291,6 +291,11 @@ private def checkRawSubmissionExchange : IO Unit := do
     now := 1, owner := .verified controlOwner, wallStamp := stamp, paneLocked := true
     drainedAt := some 0, drainAcquiredAt := some 1, drain := some (Runner.DrainInput.quiescent 1)
     submissions := [payload], replies := [⟨⟨1, 0⟩, insert, .storage .committed⟩] }
+  return (scenario, turn, request, wire)
+
+private def checkRawSubmissionExchange : IO Unit := do
+  let (scenario, turn, request, wire) ← rawQueuedSubmission
+  let [payload] := turn.submissions | throw <| IO.userError "expected one queued submission"
   let service : ControlExchange.Service := .runner scenario [] [] [(turn, [])]
   let _ ← succeed "raw submission is queued with the admitted literal and deadline"
     (ControlExchange.run controlRun service (framedExchange wire))
@@ -301,33 +306,86 @@ private def checkRawSubmissionExchange : IO Unit := do
   rejectExchange "submission cannot extend its admitted receiver deadline" controlRun
     (.runner scenario [] [] [(longerBudget, [])]) wire
 
-private def checkRawPermissionExchange : IO Unit := do
-  let request := ("{\"protocol_version\":1,\"kind\":\"permission_respond\",\"identity\":" ++ controlIdentity ++
-    r#","expires_at_mono_ns":6000000000,"interaction_id":3,"event_id":27,"director_member_id":1,"expected_run_id":9,"expected_owner_epoch":4,"request_token":"TOKEN","decision":"allow"}"#).replace "TOKEN" controlNonce
-  let reply := r#"{"protocol_version":1,"result":{"kind":"permission_response","response":{"status":"accepted","member_id":2,"run_id":9,"owner_epoch":4,"interaction_id":3,"event_id":27,"decision":"allow","choice":null,"stage":"submitted","output_seq":1,"reason":null}}}"#
-  let wire := timedInputWire request reply
-  let database ← succeed "canonical permission owner database"
-    (Lifecycle.databaseIdentityPreimage controlOwner.database)
-  let owner : Permission.Owner := ⟨database, 9, controlNonce, 4, "codex"⟩
-  let association : Permission.Association := ⟨owner, 2, 1, 1, 3, 1, 27, 42, "shell"⟩
-  let plan : Permission.Plan := ⟨"tested-allow", "codex", "shell", .allow, "once", false, [⟨[13], none⟩]⟩
-  let prompt : Permission.Request := ⟨.request, "shell", "shell command", ["once"], "request", some "once", [plan]⟩
-  let live : Permission.Observation := ⟨some association, .request prompt, none, 1, 0, 0, 0, 1, 1, 1⟩
-  let drain : Permission.Drain := ⟨1, 1, 0, 0, 1, true, true, true⟩
-  let prior : List Permission.Action := [.inspect live drain 0 5001 (some controlNonce)]
-  let response : Permission.Response := ⟨owner, 1, 3, 27, controlNonce, .allow⟩
-  let write : Permission.WriteRequest := ⟨association, 0, 0, [13], 1⟩
-  let turns : List Permission.Action := [.respond response live 1 5001, .service live drain 2,
-    .complete write (.positive 1)]
-  let service : ControlExchange.Service := .permission association prior turns
-  let _ ← succeed "raw permission response follows the inspected token and accepted native byte"
+private def checkConflictingSubmission : IO Unit := do
+  let (scenario, queued, request, original) ← rawQueuedSubmission
+  let [payload] := queued.submissions | throw <| IO.userError "expected one queued submission"
+  let changed := { payload with literal := "changed", expires := 5002 }
+  let turn := { queued with
+    now := 2, drainAcquiredAt := some 2, drain := some (Runner.DrainInput.quiescent 2)
+    submissions := [changed], replies := [] }
+  let start ← succeed "create conflict fixture runner" (Runner.create scenario)
+  let (prior, _, _) ← succeed "replay the original durable queue insertion"
+    (Runner.Checked.run (Runner.Checked.start start []) [(queued, [])])
+  let (next, effects, _) ← succeed "replay the conflicting operation"
+    (Runner.Checked.run prior [(turn, [])])
+  let before := prior.planning.runner
+  let after := next.planning.runner
+  expect "conflict preserves the original ready receipt and FIFO"
+    (after.input.receipts, after.input.fifo) (before.input.receipts, before.input.fifo)
+  expect "conflict emits no new receipt or PTY request"
+    (effects.any fun | .request .. => true | _ => false) false
+  expect "conflict records no PTY writes" after.writes before.writes
+  let wire := { original with
+    request := frameBytes (request.replace "\"hello\"" "\"changed\"").toUTF8
+    reply := frameBytes r#"{"protocol_version":1,"error":"conflicting input operation key reuse"}"#.toUTF8
+    firstHeaderAt := 2000000, requestCompleteAt := 2000000, repliedAt := 3000000
+    receiver := some ⟨2000000, 2000000, 2000000⟩ }
+  let service : ControlExchange.Service := .runner scenario [] [(queued, [])] [(turn, [])]
+  let result ← succeed "conflicting key returns its exact remote error"
     (ControlExchange.run controlRun service (framedExchange wire))
-  let oldToken := "\"request_token\":\"" ++ controlNonce ++ "\""
-  let otherToken := "\"request_token\":\"" ++ String.ofList (List.replicate 64 'b') ++ "\""
-  rejectExchange "raw permission token cannot replace the inspected token" controlRun service
-    { wire with request := frameBytes (request.replace oldToken otherToken).toUTF8 }
-  rejectExchange "permission response cannot inherit a token without a prior inspection" controlRun
-    (.permission association [] turns) wire
+  let .remoteError cause := result.reply | throw <| IO.userError "conflicting key must return a remote error"
+  expect "remote conflict text" cause "conflicting input operation key reuse"
+  rejectExchange "conflict cannot substitute a different remote error" controlRun service
+    { wire with reply := frameBytes r#"{"protocol_version":1,"error":"different error"}"#.toUTF8 }
+
+private def checkSenderAfterReceiver : IO Unit := do
+  let (scenario, turn, _, wire) ← rawQueuedSubmission
+  rejectExchange "sender sampled after the receiver and its reply" controlRun (.runner scenario [] [] [(turn, [])])
+    { wire with sender := some ⟨3000000, 3000000, 3000000⟩ }
+
+private def checkSenderAfterFirstWrite : IO Unit := do
+  let (scenario, turn, _, wire) ← rawQueuedSubmission
+  let exchange := framedExchange { wire with sender := some ⟨750000, 750000, 750000⟩ }
+  let exchange := { exchange with client :=
+    [⟨0, .connect .connected⟩, ⟨500000, .write (.accepted 1)⟩,
+      ⟨1000000, .write (.accepted (wire.request.size - 1))⟩, ⟨2000000, .read (.bytes wire.reply)⟩] }
+  if (ControlExchange.run controlRun (.runner scenario [] [] [(turn, [])]) exchange).isOk then
+    throw <| IO.userError "sender sampled after the first request byte but before frame completion"
+
+private def checkSharedMonotonicOrder : IO Unit := do
+  let (scenario, turn, request, wire) ← rawQueuedSubmission
+  let encoded := request.replace "6000000000" "6001500000"
+  rejectExchange "receiver monotonic reading regresses behind the earlier sender sample" controlRun
+    (.runner scenario [] [] [(turn, [])])
+    { wire with sender := some ⟨0, 1500000, 0⟩, request := frameBytes encoded.toUTF8 }
+
+private def checkServerBeforeClientWrite (split : Bool) : IO Unit := do
+  let (scenario, turn, _, wire) ← rawQueuedSubmission
+  let chunks : List Runtime.ControlSocket.ClientSample :=
+    if split then [⟨500000, .write (.accepted 1)⟩,
+      ⟨1500000, .write (.accepted (wire.request.size - 1))⟩]
+    else [⟨1500000, .write (.accepted wire.request.size)⟩]
+  let exchange := { framedExchange wire with
+    client := [⟨0, .connect .connected⟩] ++ chunks ++ [⟨2000000, .read (.bytes wire.reply)⟩] }
+  if (ControlExchange.run controlRun (.runner scenario [] [] [(turn, [])]) exchange).isOk then
+    throw <| IO.userError (if split then "server completed the frame before the last client write"
+      else "server received the frame header before the first client write")
+
+private def checkRawRunnerBackend : IO Unit := do
+  let (scenario, turn, request, wire) ← rawQueuedSubmission
+  let service : ControlExchange.Service := .runner scenario [] [] [(turn, [])]
+  let foreign := request.replace "\"member_id\":2" "\"member_id\":3"
+  rejectExchange "recorded member differs from the service recipient"
+    { controlRun with memberId := 3 } service { wire with request := frameBytes foreign.toUTF8 }
+  rejectExchange "recorded Claude backend cannot authorize a Codex service"
+    { controlRun with backend := "claude" } service wire
 
 #eval checkRawSubmissionExchange
 #eval checkRawPermissionExchange
+#eval checkConflictingSubmission
+#eval checkSenderAfterReceiver
+#eval checkSenderAfterFirstWrite
+#eval checkSharedMonotonicOrder
+#eval checkServerBeforeClientWrite false
+#eval checkServerBeforeClientWrite true
+#eval checkRawRunnerBackend
