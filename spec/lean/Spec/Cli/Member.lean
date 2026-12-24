@@ -1,5 +1,6 @@
 import Spec.Cli.Execution
 import Spec.Cli.Doctor
+import Spec.ControlExchange
 import Spec.ControlFrame
 import Spec.DirectorStatus
 import Spec.Multiplexer
@@ -252,9 +253,9 @@ structure DeleteEvidence where
   paneLocks : List LockAttempt
   layoutLock : Except String Nat
   beforeCleanup : Bool
-  runStatus : Option String
+  runStatus : Option Lifecycle.RunStatus
   liveOwner : Bool
-  shutdown : Except String (List String)
+  shutdown : Except String (ControlExchange.Shutdown × ControlExchange.Exchange)
   beforeRecovery : Bool
   recovery : Except String Bool
   beforeClose : Bool
@@ -815,28 +816,67 @@ private def deregister (id : Int) : Execution Unit := do
 private def requireStable (success : Bool) (stage : String) : Execution Unit := do
   unless success do throw (Failure.app ("member placement or runtime ownership changed " ++ stage))
 
+private def selectedDeletionRun (member : Broker.MemberRecord) : Execution (Option Events.Run) := do
+  let id := member.member.id
+  let rows ← currentRows
+  let runtime := (← get).runtime.filterMap fun current =>
+    if Int.ofNat current.run.memberId == id then some current.run else none
+  let some intent := rows.runs.reverse.find? (·.member == id) | do
+    unless runtime.isEmpty do
+      throw (Failure.app "member runtime is missing from the locked registry")
+    return none
+  let fleet ← brokerResult (Broker.requireLiveFleet rows member.member.fleet)
+  let matching := runtime.filter fun run =>
+    Int.ofNat run.fleetId == fleet.id && Int.ofNat run.directorId == fleet.director &&
+      run.backend == member.placement.agent && run.owner.nonce == intent.generation &&
+      run.owner.process.started == intent.owner && run.owner.runId > 0 && run.owner.epoch > 0
+  let [run] := matching | throw (Failure.app "could not verify the registered member runtime")
+  if let .text "registered" :: .text database :: _ := intent.payload then
+    unless run.owner.database.canonicalPath == database do
+      throw (Failure.app "registered member runtime database changed")
+  return some run
+
+private def shutdownMember (selected : Events.Run) (id : Int) (observed : DeleteEvidence)
+    (now deadline : Nat) : Execution Nat := do
+  let (service, exchange) ← stepResult "shutdown member runtime" [toString id, toString (deadline - now)]
+    observed.shutdown
+  let wire := exchange.conversation
+  let since := now * 1000000
+  unless wire.originalDeadline == deadline * 1000000 && since ≤ wire.firstHeaderAt &&
+      exchange.client.all (fun sample => since ≤ sample.atNs) do
+    throw (Failure.app "member shutdown exchange differs from the pinned deletion deadline")
+  let outcome ← appResult (ControlExchange.checkShutdown selected service exchange)
+  let finished ← phaseTime (wire.repliedAt / 1000000) deadline observed.times.shutdownFinishedMs
+    "runtime shutdown reply"
+  match outcome.cleanupState with
+  | .complete => return finished
+  | .incomplete =>
+    throw (Failure.app (s!"member {id} child cleanup remains unconfirmed: " ++
+      String.intercalate "; " outcome.diagnostics ++ "; inspect with cafleet doctor"))
+
 private def closeMember (member : Broker.MemberRecord) (pane : Storage.Pane)
-    (observed : DeleteEvidence) (killAt : Option DeleteInterruption) (started deadline : Nat) :
+    (run : Option Events.Run) (observed : DeleteEvidence) (killAt : Option DeleteInterruption)
+    (started deadline : Nat) :
     Execution Unit := do
   let id := member.member.id
   let times := observed.times
   let mut now ← phaseTime started deadline times.cleanupMs "member cleanup"
   request "revalidate member before cleanup" [toString id]
   requireStable observed.beforeCleanup "before cleanup"
-  if let some status := observed.runStatus then
-    if !["exited", "failed", "lost"].contains status && observed.liveOwner then
-      let diagnostics ← stepResult "shutdown member runtime" [toString id, toString (deadline - now)]
-        observed.shutdown
-      now ← phaseTime now deadline times.shutdownFinishedMs "runtime shutdown reply"
-      unless diagnostics.isEmpty do
-        throw (Failure.app (s!"member {id} child cleanup remains unconfirmed: " ++
-          String.intercalate "; " diagnostics ++ "; inspect with cafleet doctor"))
+  if let some selected := run then
+    let some status := observed.runStatus | throw (Failure.app "registered member runtime status is unavailable")
+    unless status == selected.status do
+      throw (Failure.app "member runtime status differs from the locked run")
+    if !selected.status.terminal && observed.liveOwner then
+      now ← shutdownMember selected id observed now deadline
     now ← phaseTime now deadline times.recoveryStartsMs "runtime recovery"
     request "revalidate member before recovery" [toString id]
     unless observed.beforeRecovery do throw (Failure.app "member runtime ownership changed during cleanup")
     let recovered ← stepResult "recover member runtime" [toString id, toString (deadline - now)] observed.recovery
     now ← phaseTime now deadline times.recoveryFinishedMs "runtime recovery result"
     unless recovered do throw (Failure.app "member recovery remains incomplete; inspect with cafleet doctor")
+  else if observed.runStatus.isSome then
+    throw (Failure.app "member runtime status has no registered run")
   now ← phaseTime now deadline times.closeStartsMs "member pane close"
   request "revalidate member before pane close" [toString id]
   requireStable observed.beforeClose "before pane close"
@@ -873,7 +913,8 @@ private def rejectDirector (member : Broker.MemberRecord) : Execution Unit := do
     throw (Failure.app "cannot deregister the root Director; use 'cafleet fleet delete' instead")
 
 private def closeWithLayout (member : Broker.MemberRecord) (pane : Storage.Pane)
-    (observed : DeleteEvidence) (killAt : Option DeleteInterruption) (lockedAt deadline : Nat) :
+    (run : Option Events.Run) (observed : DeleteEvidence) (killAt : Option DeleteInterruption)
+    (lockedAt deadline : Nat) :
     Execution Unit := do
   request "resolve placement multiplexer" [member.placement.backend, member.placement.server]
   let started ← phaseTime lockedAt deadline observed.times.layoutStartsMs "member layout lock"
@@ -883,7 +924,7 @@ private def closeWithLayout (member : Broker.MemberRecord) (pane : Storage.Pane)
     throw (Failure.app s!"fleet {fleet} pane layout remained busy for 60 seconds; member was not deleted.")
   let acquired := started + wait
   let extended := Multiplexer.Lock.deletionDeadline deadline started acquired
-  try closeMember member pane observed killAt acquired extended catch failure =>
+  try closeMember member pane run observed killAt acquired extended catch failure =>
     unless terminated failure do request "release fleet layout lock" [toString fleet]
     throw failure
   request "release fleet layout lock" [toString fleet]
@@ -937,7 +978,8 @@ private def deleteWithRetries (id : Int) (observed : DeleteEvidence)
           rejectDirector member
           match pane with
           | some pane =>
-            closeWithLayout member pane observed termination.killAt attempt.timeMs deadline
+            let run ← selectedDeletionRun member
+            closeWithLayout member pane run observed termination.killAt attempt.timeMs deadline
             return some (pane.paneId ++ " (killed)")
           | none =>
             deregister id

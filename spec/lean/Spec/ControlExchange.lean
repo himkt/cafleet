@@ -19,11 +19,19 @@ structure Health where
   observation : Wire.Value
   delivery : Wire.Value
 
+structure Shutdown where
+  atNs : Nat
+  owner : Lifecycle.Ownership
+  child : Option Lifecycle.ProcessIdentity
+  outcome : ShutdownOutcome
+  cleanupCommit : Except String Unit
+
 inductive Service where
   | runner (scenario : Runner.Scenario) (registrations : List Runner.WriteBoundary.Registration)
       (prior turns : List Runner.Checked.Turn)
   | permission (association : Permission.Association) (prior turns : List Permission.Action)
   | health (host : Health)
+  | shutdown (host : Shutdown)
 
 structure Result where
   receiverDeadline : Nat
@@ -38,20 +46,31 @@ private def verifySocket (exchange : Exchange) : Except String Unit := do
     | throw "control reply was not received"
   require (received.frame == wire.reply && received.repliedAt == wire.repliedAt)
     "control reply differs from the socket observation"
+  let some attempted := exchange.client.find? (fun sample => match sample.event with
+    | .write _ => true | _ => false) | throw "control request was not sent"
+  require (wire.sender.all (·.after ≤ attempted.atNs)) "sender clock sampled after the first request write"
+  let accepted := exchange.client.filterMap (fun sample => match sample.event with
+    | .write (.accepted _) => some sample.atNs | _ => none)
+  let some first := accepted.head? | throw "control request wrote no bytes"
+  let some last := accepted.getLast? | throw "control request wrote no bytes"
+  require (first ≤ wire.firstHeaderAt && last ≤ wire.requestCompleteAt)
+    "control request arrived before the corresponding client write"
   let mut state : ServerState := {}
   let mut frames : List AdmittedFrame := []
   let mut replied := false
   for event in exchange.server do
     if let .queueReply frame _ := event then
-      require (frames.length == 1 && !replied && frame == wire.reply)
+      require (frames.length == 1 && !replied && frame == wire.reply && state.now ≤ wire.repliedAt)
         "control server replied without one matching request"
       replied := true
     let outcome := serverStep state event
     if let some cause := outcome.diagnostic then throw cause
+    if outcome.state.output.size < state.output.size then
+      require (outcome.state.now ≤ wire.repliedAt) "control reply arrived before the corresponding server write"
     frames := frames ++ outcome.admitted
     state := outcome.state
   let [admitted] := frames | throw "control server did not admit exactly one request"
-  require (replied && state.output.isEmpty && admitted.frame == wire.request &&
+  require (replied && state.output.isEmpty && state.pending.isNone && admitted.frame == wire.request &&
       admitted.firstHeaderAt == wire.firstHeaderAt && admitted.completedAt == wire.requestCompleteAt)
     "control conversation differs from the server socket observation"
 
@@ -154,20 +173,54 @@ private def receiptValue (result : Runner.ReceiptControlResult) : Except String 
   | .settled identity _ => return .ok (render "settled" (some identity.inputId) .null)
   | .retired identity => return .ok (render "retired" (some identity.inputId) .null)
 
+private def sameRun (left right : Lifecycle.Ownership) : Bool :=
+  left.database == right.database && left.runId == right.runId
+
+private def matchesScenario (owner : Events.Run) (scenario : Runner.Scenario) : Bool :=
+  scenario.backend.name == owner.backend && scenario.recipient == Int.ofNat owner.memberId &&
+    scenario.role == .member
+
+private def matchesNative (owner : Events.Run) (turnOwner : Lifecycle.Ownership) (turn : Runner.Turn) : Bool :=
+  turn.nativeCapability.all (·.nativeVersion == owner.nativeVersion) &&
+    turn.housekeeping.all (fun evidence => evidence.expected.owner == turnOwner &&
+      evidence.expected.nativeVersion == owner.nativeVersion)
+
+private def checkConflict (before after : Runner.State) (submission : Runner.Submission)
+    (key : Runner.OperationKey) (row : Input.Row) (metadata : Runner.ReceiptMetadata)
+    (effects : List Runner.Effect) : Except String Unit := do
+  let some retained := before.input.entry key | throw "control conflict lacks the prior receipt"
+  let digest ← Runner.payloadDigest key.run submission.kind submission.literal
+  require ((retained.identity.kind != submission.kind || retained.identity.digest != digest) &&
+    row == retained.current.row && row != .absent && metadata == {}) "control conflict differs from the bound receipt"
+  require (before.input.receipts == after.input.receipts && before.input.fifo == after.input.fifo &&
+    before.input.nextInputId == after.input.nextInputId && before.writes == after.writes &&
+    !(effects.any fun
+      | .request _ (.receipt _) | .request _ (.ptyWrite _) => true | _ => false))
+    "control conflict changed receipt or PTY state"
+
 private def runnerReply (owner : Events.Run) (admitted : Admission) (repliedAt : Nat)
     (scenario : Runner.Scenario) (registrations : List Runner.WriteBoundary.Registration)
     (prior turns : List Runner.Checked.Turn) : Except String (Except String Wire.Value) := do
   let request := admitted.request
   let initial ← Runner.create scenario
+  let previousScenarios := scenario :: prior.filterMap (·.1.reopen)
+  require (previousScenarios.all fun old => !sameRun old.owner owner.owner || matchesScenario owner old)
+    "control service runner identity changed"
+  for (turn, _) in prior do
+    if let .verified previous := turn.owner then
+      if sameRun previous owner.owner then
+        require (matchesNative owner previous turn) "control service native version changed"
   let (start, _, _) ← Runner.Checked.run (Runner.Checked.start initial registrations) prior
   let state := start.planning.runner
-  require (state.scenario.owner == owner.owner && state.scenario.recipient == Int.ofNat owner.memberId &&
-    state.scenario.role == .member && state.status == .running) "control service runner identity changed"
+  require (state.scenario.owner == owner.owner && matchesScenario owner state.scenario &&
+    state.status == .running && (owner.status == .running || owner.status == .degraded))
+    "control service runner identity changed"
   let first :: remaining := turns | throw "missing control service turn"
   for (turn, _) in turns do
     atServiceTime admitted repliedAt (1000000 * turn.now)
     require (turn.owner == .verified owner.owner && turn.reopen.isNone && !turn.shutdown)
       "control service changed the runner owner"
+    require (matchesNative owner owner.owner turn) "control service native version changed"
   require (remaining.all fun (turn, _) => turn.receiptControl.isNone && turn.submissions.isEmpty)
     "control service contains another input request"
   if request.kind == "receipt" then
@@ -192,6 +245,9 @@ private def runnerReply (owner : Events.Run) (admitted : Admission) (repliedAt :
     | .inputResult actual row diagnostic metadata =>
       if actual == key then some (row, diagnostic, metadata) else none
     | _ => none).getLast? | throw "missing submission service result"
+  if diagnostic == some "conflicting input operation key reuse" then
+    checkConflict state final.planning.runner submission key row metadata effects
+    return .error "conflicting input operation key reuse"
   if row == .absent then
     return .ok (inputResult "submission" "submission"
       (submissionValue "rejected" none .zeroBytes none diagnostic none))
@@ -330,6 +386,30 @@ private def healthReply (owner : Events.Run) (admitted : Admission) (repliedAt :
   equalValue (← field value "observation") host.observation
   equalValue (← field value "message_delivery") host.delivery
 
+private def shutdownReply (owner : Events.Run) (admitted : Admission) (repliedAt : Nat)
+    (host : Shutdown) (reply : Reply) : Except String ShutdownOutcome := do
+  require (admitted.request.kind == "shutdown" && host.owner == owner.owner)
+    "control shutdown owner mismatch"
+  atServiceTime admitted repliedAt host.atNs
+  let value ← match reply with
+    | .result value => pure value
+    | .remoteError cause => throw cause
+  let observed ← decodeShutdownOutcome value
+  require (observed == host.outcome) "control shutdown result differs from lifecycle evidence"
+  require (host.child.all (fun child => child.pid > 0 && !child.started.trimAscii.isEmpty))
+    "control shutdown lacks a valid child generation"
+  require (host.child.isSome || observed.nativeExit.isNone) "control shutdown exit has no pinned child"
+  let complete := observed.cleanupState == .complete
+  if complete then
+    require (host.child.isSome || owner.status == .starting || owner.status == .prepared)
+      "control shutdown lacks a pinned started child"
+    require (host.child.isNone || observed.nativeExit.isSome) "control shutdown requires actual native status"
+    host.cleanupCommit.mapError ("cleanup evidence pending: " ++ ·)
+  if observed.nativeExit.isSome then
+    let _ ← Lifecycle.runnerExitStatus observed.nativeExit complete
+    pure ()
+  return observed
+
 private def ownerIdentity (owner : Events.Run) : Except String Identity := do
   let database ← Lifecycle.databaseIdentityPreimage owner.owner.database
   return ⟨database, owner.fleetId, owner.memberId, owner.directorId, owner.owner.runId,
@@ -346,8 +426,17 @@ private def ownerIdentity (owner : Events.Run) : Except String Identity := do
     matchResult reply (← runnerReply owner admitted wire.repliedAt scenario registrations prior turns)
   | .permission association prior turns => permissionReply owner admitted wire.repliedAt association prior turns reply
   | .health host => healthReply owner admitted wire.repliedAt host reply
+  | .shutdown host =>
+    let _ ← shutdownReply owner admitted wire.repliedAt host reply
+    pure ()
   return ⟨admitted.receiverDeadline, reply⟩
 
-attribute [spec_entry] Exchange Health Service Result
+@[spec_entry] def checkShutdown (owner : Events.Run) (host : Shutdown) (exchange : Exchange) :
+    Except String ShutdownOutcome := do
+  let result ← run owner (.shutdown host) exchange
+  let .result value := result.reply | throw "control shutdown requires a shutdown result"
+  decodeShutdownOutcome value
+
+attribute [spec_entry] Exchange Health Shutdown Service Result
 
 end ControlExchange

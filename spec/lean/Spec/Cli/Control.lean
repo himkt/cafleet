@@ -272,6 +272,18 @@ private def validateSubmissionReply (reply : Submission) (durable : Option Input
       throw "submission outcome requires a durable input identity"
   | _, _ => throw "submission reply has no matching durable input"
 
+private def historicalSubmission (receipt : Events.Receipt) : Except String (Option Submission) := do
+  let outcome : Option (Status × Events.Stage × Option String) := match receipt.state with
+    | .ready => receipt.deferred.map (fun (_, reason) => (.queued, .zeroBytes, some reason))
+    | .inProgress | .uncertain =>
+      some (.uncertain, .unknown, receipt.stopCause.map Events.StopCause.text)
+    | .accepted | .settledSubmitted => some (.accepted, .submitted, none)
+    | .settledNotSubmitted | .settledAbandoned =>
+      some (.rejected, .zeroBytes, some "input operation key is consumed")
+  let some (status, stage, reason) := outcome | return none
+  let delivery ← Events.projectDelivery receipt
+  return some ⟨status, stage, reason, some receipt.id, some delivery⟩
+
 def dispatchMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) (exec : Bool) :
     Execution Nat := do
   let id ← inv.requiredInteger "<MEMBER_ID>"
@@ -295,34 +307,42 @@ def dispatchMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) 
     throw (Failure.app "new input requires an active running member")
   let random ← appResult (observed.randomKey.mapError ("cannot generate input operation key: " ++ ·))
   let key := s!"{action}:{observed.runId}:{random}"
-  if observed.observedLiteral != literal then
-    throw (Failure.missingEvidence "the exact wrapped input literal")
-  if observed.deferredSignals.contains .kill then
-    throw (Failure.missingEvidence "resumed wrapped input execution after SIGKILL")
   let previous := run.inputs.find? (fun row => row.operationKey == key)
-  let durable := observed.committed.or previous
-  let (reply, _) ← Cli.withTerminationSpan observed.signalMask observed.deferSignals observed.deferredSignals do
-    request "runner submit input" [toString observed.runId, key, action, literal]
-    if let some row := durable then
+  let history ← match previous with
+    | none => pure none
+    | some row => do
+      if row.receipt.runId != observed.runId || row.receipt.id == 0 then
+        throw (Failure.missingEvidence "retained receipt identity")
       let digest ← appResult (inputDigest observed.runId action literal)
-      if row.receipt.runId != observed.runId || row.receipt.id == 0 ||
-          row.operationKey != key || row.kind != action || row.payloadDigest != digest then
-        throw (Failure.missingEvidence "durable receipt identity and digest")
-    if let some committed := observed.committed then
-      if run.inputs.any (fun row => row.receipt.id == committed.receipt.id && row.operationKey != key) then
-        throw (Failure.missingEvidence "unique durable receipt identity")
-      if let some previous := previous then
-        if previous.receipt.id != committed.receipt.id || previous.payloadDigest != committed.payloadDigest then
-          throw (Failure.app "conflicting input operation key reuse")
-        let settled := ([.settledSubmitted, .settledNotSubmitted, .settledAbandoned] :
-          List Events.ReceiptState).contains previous.receipt.state
-        if settled && previous != committed then
-          throw (Failure.missingEvidence "stable settled receipt")
-      let _ ← appResult (Events.projectDelivery committed.receipt)
-      replaceInput observed.runId committed
-      record (.commit "runner input receipt")
-    liftExcept (observed.response.mapError fun cause => Failure.app cause
-      (contextLine (some observed.runId) observed.interactionId none (some key)))
+      if row.kind != action || row.payloadDigest != digest then
+        throw (Failure.app "conflicting input operation key reuse"
+          (contextLine (some observed.runId) none (some row.receipt.id) (some key)))
+      if observed.committed.any (· != row) then
+        throw (Failure.missingEvidence "stable retained receipt")
+      appResult (historicalSubmission row.receipt)
+  let reply ← match history with
+    | some reply => pure reply
+    | none => do
+      if observed.observedLiteral != literal then
+        throw (Failure.missingEvidence "the exact wrapped input literal")
+      if observed.deferredSignals.contains .kill then
+        throw (Failure.missingEvidence "resumed wrapped input execution after SIGKILL")
+      let (reply, _) ← Cli.withTerminationSpan observed.signalMask observed.deferSignals observed.deferredSignals do
+        request "runner submit input" [toString observed.runId, key, action, literal]
+        if let (none, some committed) := (previous, observed.committed) then
+          let digest ← appResult (inputDigest observed.runId action literal)
+          if committed.receipt.runId != observed.runId || committed.receipt.id == 0 ||
+              committed.operationKey != key || committed.kind != action || committed.payloadDigest != digest then
+            throw (Failure.missingEvidence "durable receipt identity and digest")
+          if run.inputs.any (fun row => row.receipt.id == committed.receipt.id) then
+            throw (Failure.missingEvidence "unique durable receipt identity")
+          let _ ← appResult (Events.projectDelivery committed.receipt)
+          replaceInput observed.runId committed
+          record (.commit "runner input receipt")
+        liftExcept (observed.response.mapError fun cause => Failure.app cause
+          (contextLine (some observed.runId) observed.interactionId (previous.map (·.receipt.id)) (some key)))
+      pure reply
+  let durable := previous.or observed.committed
   liftExcept ((validateSubmissionReply reply durable).mapError fun cause => Failure.app cause
     (contextLine (some observed.runId) observed.interactionId (durable.map (·.receipt.id)) (some key)))
   if reply.status != .accepted && reply.status != .queued then

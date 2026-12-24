@@ -305,21 +305,36 @@ private def deliveryHealth (value : Value) : Except String Unit := do
   let _ ← read entries "message_id" id
   pure ()
 
-private def nativeExit (value : Value) : Except String Unit := do
+inductive CleanupState where
+  | complete | incomplete
+  deriving DecidableEq, Repr
+
+structure ShutdownOutcome where
+  nativeExit : Option Lifecycle.NativeExit
+  cleanupState : CleanupState
+  diagnostics : List String
+  deriving DecidableEq, Repr
+
+private def nativeExit (value : Value) : Except String Lifecycle.NativeExit := do
   let entries ← fields value
   match entries with
-  | [("Code", result)] | [("Signal", result)] =>
-    let _ ← integer (-2147483648) 2147483647 result
-    pure ()
+  | [("Code", result)] => Lifecycle.NativeExit.code <$> integer (-2147483648) 2147483647 result
+  | [("Signal", result)] => Lifecycle.NativeExit.signal <$> integer (-2147483648) 2147483647 result
   | _ => throw "invalid control native exit"
+
+@[spec_entry] def decodeShutdownOutcome (value : Value) : Except String ShutdownOutcome := do
+  let result ← fields value
+  ordered result ["native_exit", "cleanup_state", "diagnostics"]
+  let native ← read result "native_exit" (nullable nativeExit)
+  let cleanup ← read result "cleanup_state" (choose ["complete", "incomplete"])
+  let diagnostics ← read result "diagnostics" (fun value => array value >>= (·.mapM text))
+  require (cleanup != "complete" || diagnostics.isEmpty) "complete shutdown cleanup has empty diagnostics"
+  return ⟨native, if cleanup == "complete" then .complete else .incomplete, diagnostics⟩
 
 private def verifyLifecycleResult (request : Request) (result : Fields) : Except String Unit := do
   if request.kind == "shutdown" then
-    ordered result ["native_exit", "cleanup_state", "diagnostics"]
-    let _ ← read result "native_exit" (nullable nativeExit)
-    let cleanup ← read result "cleanup_state" (choose ["complete", "incomplete"])
-    let notes ← read result "diagnostics" (fun value => array value >>= (·.mapM text))
-    require (cleanup != "complete" || notes.isEmpty) "complete shutdown cleanup has empty diagnostics"
+    let _ ← decodeShutdownOutcome (.obj result)
+    pure ()
   else
     let common := ["identity", "runner"]
     match request.kind with
@@ -562,15 +577,19 @@ structure Admission where
 
 private def admit (conversation : Conversation) (request : Request) : Except String Admission := do
   require (conversation.firstHeaderAt ≤ conversation.requestCompleteAt) "control request frames arrived out of order"
+  require (conversation.requestCompleteAt ≤ conversation.repliedAt) "control reply arrived before the complete request"
   require (conversation.repliedAt < conversation.originalDeadline) "deadline exceeded"
   match request.expiration with
   | none => return ⟨request, conversation.requestCompleteAt, conversation.originalDeadline⟩
   | some expiration =>
     let some sender := conversation.sender | throw "missing sender monotonic clock sample"
     let some receiver := conversation.receiver | throw "missing receiver monotonic clock sample"
+    require (sender.after ≤ conversation.firstHeaderAt) "sender clock sampled after request admission"
+    require (sender.monotonic ≤ receiver.monotonic) "shared monotonic clock moved backwards"
     let sent ← captureExpiration conversation.originalDeadline sender
     require (sent == expiration) "control input expiration differs from the original deadline"
     require (conversation.requestCompleteAt ≤ receiver.before) "receiver clock sampled before the complete frame"
+    require (receiver.after ≤ conversation.repliedAt) "receiver clock sampled after the reply"
     let deadline ← receiveDeadline expiration conversation.firstHeaderAt receiver
     return ⟨request, receiver.after, deadline⟩
 
@@ -586,5 +605,7 @@ private def admit (conversation : Conversation) (request : Request) : Except Str
   let request ← decodeRequest conversation.request
   let _ ← admit conversation request
   decodeReply request conversation.reply
+
+attribute [spec_entry] CleanupState ShutdownOutcome
 
 end ControlFrame

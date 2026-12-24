@@ -314,7 +314,7 @@ Follow a command from parsing through its broker, multiplexer and runtime operat
 - Member lifecycle, signal deferral and roster commands — [`Cli.Member.execute`](lean/Spec/Cli/Member.lean)
 - Creation deadline from layout acquisition through the start acknowledgement — [`Cli.Member.create`](lean/Spec/Cli/Member.lean)
 - Requested permission mode, selection source and launch arguments in the registered run — [`Cli.Member.LaunchIntent.encode`](lean/Spec/Cli/Member.lean)
-- Target refresh on retry and the deletion deadline — [`Cli.Member.delete`](lean/Spec/Cli/Member.lean)
+- Target refresh, recorded run recovery and cleanup before pane close — [`Cli.Member.delete`](lean/Spec/Cli/Member.lean)
 - Recorded run, correlated health, unresolved receipts and delivery status — [`Cli.Member.showMember`](lean/Spec/Cli/Member.lean)
 
 ##### `member create`
@@ -330,7 +330,7 @@ The [member creation path](#cafleet-member--member-lifecycle--pane-interaction) 
 
 ##### `member prompt`
 
-- Wrapped prompt and exec, signal deferral and reply validation against the durable receipt — [`Cli.Control.dispatchMember`](lean/Spec/Cli/Control.lean)
+- Wrapped prompt and exec, retained operation lookup, signal deferral and reply validation — [`Cli.Control.dispatchMember`](lean/Spec/Cli/Control.lean)
 - Refusal text and effect boundary — [`Cli.Control.deliveryRefusal`](lean/Spec/Cli/Control.lean)
 - Effect-independent input identity — [`Cli.Control.inputDigest`](lean/Spec/Cli/Control.lean)
 
@@ -983,17 +983,22 @@ The runner connects a child PTY, its outer terminal and durable state. Screen sn
 - Outbound UTF-8 control framing — [`ControlFrame.encodeFrame`](lean/Spec/ControlFrame.lean)
 - Input and lifecycle request decoding — [`ControlFrame.decodeRequest`](lean/Spec/ControlFrame.lean)
 - Request-correlated input and lifecycle replies — [`ControlFrame.decodeReply`](lean/Spec/ControlFrame.lean)
+- Shutdown completion independent of diagnostic count — [`ControlFrame.CleanupState`](lean/Spec/ControlFrame.lean)
+- Native exit, cleanup state and diagnostics — [`ControlFrame.ShutdownOutcome`](lean/Spec/ControlFrame.lean)
+- Ordered shutdown fields and native exit validation — [`ControlFrame.decodeShutdownOutcome`](lean/Spec/ControlFrame.lean)
 - Sender monotonic expiration — [`ControlFrame.captureExpiration`](lean/Spec/ControlFrame.lean)
 - Receiver admission deadline — [`ControlFrame.receiveDeadline`](lean/Spec/ControlFrame.lean)
-- Owner identity and the receiver’s service interval — [`ControlFrame.admitConversation`](lean/Spec/ControlFrame.lean)
+- Owner identity, monotonic sample order and the receiver’s service interval — [`ControlFrame.admitConversation`](lean/Spec/ControlFrame.lean)
 - Executable control exchange validation — [`ControlFrame.verifyConversation`](lean/Spec/ControlFrame.lean)
 - Client read and write progress, deadlines and disconnects — [`Runtime.ControlSocket.clientExchange`](lean/Spec/Runtime/ControlSocket.lean)
 - Request admission and bounded reply buffering — [`Runtime.ControlSocket.serverStep`](lean/Spec/Runtime/ControlSocket.lean)
 - Wire conversation and socket observations — [`ControlExchange.Exchange`](lean/Spec/ControlExchange.lean)
 - Health sample tied to the runner and child — [`ControlExchange.Health`](lean/Spec/ControlExchange.lean)
+- Shutdown owner, child and durable cleanup evidence — [`ControlExchange.Shutdown`](lean/Spec/ControlExchange.lean)
+- Confirm the shutdown reply against the selected run and cleanup result — [`ControlExchange.checkShutdown`](lean/Spec/ControlExchange.lean)
 - Evidence for the requested operation — [`ControlExchange.Service`](lean/Spec/ControlExchange.lean)
 - Receiver deadline and decoded reply — [`ControlExchange.Result`](lean/Spec/ControlExchange.lean)
-- Correlate the wire exchange with its owner and service outcome — [`ControlExchange.run`](lean/Spec/ControlExchange.lean)
+- Correlate socket timing, recorded backend, operation identity and service outcome — [`ControlExchange.run`](lean/Spec/ControlExchange.lean)
 
 ##### Bounded input draining
 
