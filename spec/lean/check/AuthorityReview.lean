@@ -202,7 +202,7 @@ private def framedExchange (wire : ControlFrame.Conversation) : ControlExchange.
     .queueReply wire.reply (.accepted wire.reply.size)] }
 
 private def rejectExchange (label : String) (run : Events.Run) (service : ControlExchange.Service)
-    (wire : ControlFrame.Conversation) : IO Unit :=
+    (wire : ControlFrame.Conversation) : IO Unit := do
   if (ControlExchange.run run service (framedExchange wire)).isOk then
     throw <| IO.userError s!"{label}: invalid raw exchange was accepted"
 
