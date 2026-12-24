@@ -1472,17 +1472,31 @@ esac"#;
     #[test]
     #[ignore = "owned subprocess entry for wrapped CLI termination signals"]
     fn wrapped_input_signal_child() {
+        use nix::sys::pthread::pthread_kill;
         use nix::sys::signal::{SigSet, Signal};
+        use std::io::Read;
+        use std::os::unix::thread::JoinHandleExt;
 
-        let mut termination = SigSet::empty();
-        termination.add(Signal::SIGTERM);
-        termination.thread_unblock().unwrap();
         let args: Vec<String> =
             serde_json::from_str(&std::env::var("CAFLEET_TEST_WRAPPED_SIGNAL_ARGS").unwrap())
                 .unwrap();
-        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-        let result = crate::cli::test_support::run_cli(&args);
-        panic!("wrapped input returned with SIGTERM pending: {result:?}");
+        let cli = std::thread::spawn(move || {
+            let mut termination = SigSet::empty();
+            termination.add(Signal::SIGTERM);
+            termination.thread_unblock().unwrap();
+            let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+            let result = crate::cli::test_support::run_cli(&args);
+            panic!("wrapped input returned with SIGTERM pending: {result:?}");
+        });
+        std::io::stdin().read_exact(&mut [0]).unwrap();
+        // Queue SIGTERM for the thread that owns and restores the deferral mask.
+        pthread_kill(cli.as_pthread_t(), Signal::SIGTERM).unwrap();
+        std::fs::write(
+            std::env::var_os("CAFLEET_TEST_WRAPPED_SIGNAL_ACK").unwrap(),
+            [],
+        )
+        .unwrap();
+        cli.join().unwrap();
     }
 
     #[test]
@@ -1493,8 +1507,7 @@ esac"#;
         use crate::runtime::service::test_support::observation_services::wait_until;
         use crate::runtime::service::test_support::wire_frame;
         use crate::runtime::system::test_support::TestChild;
-        use nix::sys::signal::{Signal, kill};
-        use nix::unistd::Pid;
+        use nix::sys::signal::Signal;
         use std::io::{ErrorKind, Write};
         use std::os::unix::process::ExitStatusExt;
         use std::process::{Command as Process, Stdio};
@@ -1531,29 +1544,28 @@ esac"#;
                 &caller,
                 literal,
             ];
-            let mut child = {
-                // Only the child thread that runs the CLI unblocks SIGTERM.
-                let _inherited_mask = crate::time::DeferTermination::begin().unwrap();
-                TestChild::new(
-                    Process::new(std::env::current_exe().unwrap())
-                        .args([
-                            "--exact",
-                            test_path!(wrapped_input_signal_child),
-                            "--ignored",
-                            "--test-threads=1",
-                        ])
-                        .env_clear()
-                        .env("HOME", fixture._dir.path())
-                        .env(
-                            "CAFLEET_TEST_WRAPPED_SIGNAL_ARGS",
-                            serde_json::to_string(&args).unwrap(),
-                        )
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .spawn()
-                        .unwrap(),
-                )
-            };
+            let signal_ack = fixture._dir.path().join(format!("{verb}-signal-ack"));
+            let mut child = TestChild::new(
+                Process::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        test_path!(wrapped_input_signal_child),
+                        "--ignored",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env_clear()
+                    .env("HOME", fixture._dir.path())
+                    .env("CAFLEET_TEST_WRAPPED_SIGNAL_ACK", &signal_ack)
+                    .env(
+                        "CAFLEET_TEST_WRAPPED_SIGNAL_ARGS",
+                        serde_json::to_string(&args).unwrap(),
+                    )
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
             let mut probe = accept();
             assert_eq!(read_fixture_request(&mut probe)["kind"], "health", "{verb}");
             probe
@@ -1567,8 +1579,8 @@ esac"#;
             assert_eq!(request["kind"], format!("submit_{verb}"), "{verb}");
             assert_eq!(request["literal"], literal, "{verb}");
             assert!(child.try_wait().unwrap().is_none(), "{verb}");
-            let pid = Pid::from_raw(i32::try_from(child.id()).unwrap());
-            kill(pid, Signal::SIGTERM).unwrap();
+            child.stdin.take().unwrap().write_all(b"t").unwrap();
+            wait_until(|| signal_ack.exists() || child.try_wait().unwrap().is_some());
             if let Some(status) = child
                 .poll_until(Instant::now() + Duration::from_millis(150))
                 .unwrap()

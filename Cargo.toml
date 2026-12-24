@@ -28,7 +28,7 @@ tempfile = "3"
 unicode-width = "=0.2.2"
 
 [dev-dependencies]
-nix = { version = "0.32", features = ["term"] }
+nix = { version = "0.32", features = ["pthread", "term"] }
 rusqlite = { version = "0.44", features = ["trace"] }
 rustix = { version = "1", features = ["termios"] }
 
