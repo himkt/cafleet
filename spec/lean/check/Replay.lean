@@ -20,10 +20,15 @@ private def readScreens (directory : FilePath) : IO (List (String × String)) :=
     return some (stem, source)
   pure files
 
-private def requireReplay (path : FilePath) (result : Except String Nat) : IO Nat :=
+private def requireReplay (vectorPath screenDirectory : FilePath)
+    (result : Except String (Nat × Nat)) : IO (Nat × Nat) := do
   match result with
-  | .ok count => pure count
-  | .error reason => throw <| IO.userError s!"{path}: {reason}"
+  | .ok counts => pure counts
+  | .error reason =>
+    for (stage, path) in [("vectors: ", vectorPath), ("screens: ", screenDirectory)] do
+      if reason.startsWith stage then
+        throw <| IO.userError s!"{path}: {(reason.drop stage.length).toString}"
+    throw <| IO.userError s!"Evidence.check returned an unclassified error: {reason}"
 
 private def requireRejection (label : String) (result : Except String Nat) : IO Unit :=
   match result with
@@ -45,8 +50,8 @@ def main (args : List String) : IO Unit := do
   let [vectorFile, screenDirectory] := args
     | throw <| IO.userError "usage: lean --run check/Replay.lean VECTOR_FILE SCREEN_DIRECTORY"
   let vectors ← readUtf8 vectorFile
-  let vectorCount ← requireReplay vectorFile (Evidence.checkVectors vectors)
   let screens ← readScreens screenDirectory
-  let screenCount ← requireReplay screenDirectory (Evidence.checkScreens screens)
+  let (vectorCount, screenCount) ← requireReplay vectorFile screenDirectory
+    (Evidence.check vectors screens)
   checkNegativeControls vectorFile screenDirectory vectors screens
   IO.println s!"Replayed {vectorCount} terminal vectors and {screenCount} native screens"
