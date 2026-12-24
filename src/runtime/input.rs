@@ -6875,6 +6875,63 @@ mod tests {
             }
         }
 
+        #[test]
+        fn immediate_fallback_literal_reserves_the_last_250_milliseconds() {
+            for (case, early, split) in [
+                ("one millisecond before cutoff", true, false),
+                ("split UTF-8 suffix at cutoff", true, true),
+                ("first literal write at cutoff", false, false),
+            ] {
+                let mut r = configured(|composer| composer.exec = None);
+                let expires = r.clock.now() + Duration::from_secs(5);
+                r.submit_expiring_at(
+                    InputControlOperation::SubmitExec(SubmitInput {
+                        operation_key: "exec:fallback-literal-cutoff".into(),
+                        input_kind: InputKind::Exec,
+                        literal: "é".into(),
+                    }),
+                    expires,
+                );
+                until(&mut r, |r| !r.child.written.is_empty());
+                assert_eq!(r.child.written, b"\x1b", "{case}");
+                let cutoff = expires - Duration::from_millis(250);
+                let service_at = |r: &mut Runner, at| {
+                    let written = r.child.written.len();
+                    r.clock.advance(at - r.clock.now());
+                    for _ in 0..8 {
+                        r.turn_before_idle_sleep().unwrap();
+                        if r.child.written.len() != written || !r.replies.is_empty() {
+                            return;
+                        }
+                    }
+                    panic!("{case}: no write or reply at {at:?}");
+                };
+                let retained = if split {
+                    b"\x1b! \xc3".as_slice()
+                } else {
+                    b"\x1b"
+                };
+                if early {
+                    r.child.write_limit = split.then_some(3);
+                    service_at(&mut r, cutoff - Duration::from_millis(1));
+                    let expected = if split { retained } else { b"\x1b! \xc3\xa9" };
+                    assert_eq!(r.child.written, expected, "{case}");
+                    if !split {
+                        continue;
+                    }
+                    r.child.write_limit = None;
+                }
+                service_at(&mut r, cutoff);
+                assert_eq!(r.child.written, retained, "{case}");
+                let cause = if split {
+                    StopCause::ShortWrite
+                } else {
+                    StopCause::DeadlineExpired
+                };
+                uncertain(&mut r, cause, SubmissionStage::Partial);
+            }
+        }
+
         mod queue {
             use super::*;
 
