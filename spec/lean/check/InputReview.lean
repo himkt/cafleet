@@ -501,6 +501,57 @@ private def checkDeferredFirstTarget (inactive : Bool) : IO Unit := do
       (respond waiting retry first.request (.write (.accepted write.bytes.length)))
     expect "newly checked retry writes exactly the original literal" (requests effects) [first.request]
 
+private def checkReceiptCapacity : IO Unit := do
+  let first ← fixtureItem commonQueue.turns 0
+  let original ← fixtureItem first.submissions 0
+  let (initialQueue, _) ← evaluate "seed the ordinary receipt cache" initial first
+  let head ← fixtureItem initialQueue.input.receipts 0
+  let metadata : ReceiptMetadata := { deferred := some (first.wallStamp, "earlier_input") }
+  let operation (id : Nat) := { original with operationKey := s!"capacity:{id}" }
+  let insertion (id : Nat) (createdAt : Int) : Request :=
+    let payload := operation id
+    let identity := { head.identity with key := payload.operationKey, inputId := id, createdAt }
+    .receipt (.insert identity .deferred metadata)
+  let full ← (List.range' 2 4095).foldlM (fun state id => do
+    let turn := { first with submissions := [operation id] }
+    let (next, _) ← evaluate "fill the receipt cache through ordinary admission" state
+      (respond state turn (insertion id 0) (.storage .committed))
+    pure next) initialQueue
+  expect "4096 unretired receipts fill the ordinary cache"
+    (full.input.receipts.length, full.input.fifo.length) (4096, 4096)
+  let next := quietTurn full 1 first.wallStamp
+  let (duplicate, effects) ← evaluate "exact duplicate at ordinary receipt capacity" full
+    { next with submissions := [original] }
+  expect "duplicate returns the original ready receipt without allocating or writing"
+    (duplicate.input.receipts, duplicate.input.fifo, requests effects, publications effects)
+    (full.input.receipts, full.input.fifo, [], [.inputResult head.key .ready none head.metadata])
+  let evidence := "verified zero-byte input"
+  let settle := Request.receipt (.record head.identity (.settled .notSubmitted) head.metadata 5000
+    (some (.ready, evidence)))
+  let control := ReceiptControl.reconcile head.key head.identity .ready .notSubmitted evidence 5001
+  let (freed, effects) ← evaluate "settlement frees one ordinary receipt slot" full
+    (respond full { next with receiptControl := some control } settle (.storage .committed))
+  expect "freed slot retains the settled receipt and removes only its FIFO position"
+    (freed.input.receipts.head?, freed.input.fifo, requests effects, controlResults effects)
+    (some { head with row := .settled .notSubmitted }, full.input.fifo.drop 1, [settle],
+      [(head.key, .settled head.identity .notSubmitted)])
+  let new := operation 4097
+  let key := { head.key with key := new.operationKey }
+  let insert := insertion 4097 1
+  let (admitted, effects) ← evaluate "admit a fresh key after settlement frees a slot" freed
+    (respond freed { quietTurn freed 1 first.wallStamp with submissions := [new] } insert (.storage .committed))
+  expect "one new receipt is queued without reusing its identity or writing"
+    (admitted.input.receipts.length, admitted.input.receipts.getLast?.map (·.identity.inputId),
+      admitted.input.fifo, requests effects)
+    (4097, some 4097, freed.input.fifo ++ [key], [insert])
+  let (refused, effects) ← evaluate "ordinary receipt capacity refuses a new key explicitly" full
+    { next with submissions := [new] }
+  expect "capacity refusal leaves all receipts and FIFO positions intact"
+    (refused.input.receipts, refused.input.fifo, refused.input.nextInputId, requests effects)
+    (full.input.receipts, full.input.fifo, full.input.nextInputId, [])
+  expect "capacity refusal publishes an explicit result without a durable receipt"
+    (publications effects) [.inputResult key .absent (some "input receipt cache is at capacity") {}]
+
 private def queryResult (label : String) (state : State) (receipt : Receipt) (now : Nat)
     (metadata : ReceiptMetadata) : IO ReceiptControlResult := do
   let control := ReceiptControl.query receipt.key receipt.identity (now + 5000)
@@ -1017,3 +1068,4 @@ private def checkMeasuredInteraction : IO Unit := do
 #eval checkLostReadySweepCancellation
 #eval checkDeferredFirstTarget false
 #eval checkDeferredFirstTarget true
+#eval checkReceiptCapacity
