@@ -8,7 +8,7 @@ use rusqlite::TransactionBehavior;
 use std::time::Duration;
 use std::time::Instant;
 
-const SCHEMA_SQL: &str = include_str!(concat!(env!("OUT_DIR"), "/schema.sql"));
+const SCHEMA_SQL: &str = include_str!("../spec/schema.sql");
 
 /// The file path a `sqlite:///<path>` database URL names.
 pub(crate) fn database_path(database_url: &str) -> Result<&str, CafleetError> {

@@ -7082,45 +7082,38 @@ stored_enum!(Visibility, "observation.visibility", {
     NotVisible => "not_visible",
     Unknown => "unknown",
 });
+stored_enum!(GateReason, "observation.eligibility", {
+    Candidate => "candidate",
+    Interaction => "interaction",
+    Unknown => "unknown",
+    Geometry => "geometry",
+    ObserverUnavailable => "observer_unavailable",
+    Gap => "gap",
+});
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum GateReason {
-    Candidate,
-    Interaction,
-    Unknown,
-    /// No rule matches a pane below the backend's measured minimum.
-    Geometry,
-    ObserverUnavailable,
-    Gap,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    tag = "state",
-    content = "reason",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
+#[serde(try_from = "String", into = "String")]
 pub(crate) enum InputEligibility {
     ComposerEmpty,
     Hold(GateReason),
 }
-impl GateReason {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Candidate => "candidate",
-            Self::Interaction => "interaction",
-            Self::Unknown => "unknown",
-            Self::Geometry => "geometry",
-            Self::ObserverUnavailable => "observer_unavailable",
-            Self::Gap => "gap",
+impl TryFrom<String> for InputEligibility {
+    type Error = CafleetError;
+
+    fn try_from(value: String) -> Result<Self> {
+        if value == "composer_empty" {
+            return Ok(Self::ComposerEmpty);
         }
+        let reason = value
+            .strip_prefix("hold:")
+            .ok_or_else(|| error("invalid observation eligibility"))?;
+        Ok(Self::Hold(GateReason::try_from(reason)?))
     }
 }
-impl InputEligibility {
-    pub(crate) fn rendering(self) -> String {
-        match self {
-            Self::ComposerEmpty => "composer_empty".to_owned(),
-            Self::Hold(reason) => format!("hold:{}", reason.as_str()),
+impl From<InputEligibility> for String {
+    fn from(eligibility: InputEligibility) -> Self {
+        match eligibility {
+            InputEligibility::ComposerEmpty => "composer_empty".to_owned(),
+            InputEligibility::Hold(reason) => format!("hold:{}", reason.as_str()),
         }
     }
 }
@@ -7475,11 +7468,11 @@ pub(crate) fn materialize(draft: &TransitionDraft, sequence: i64) -> Result<Obse
 pub(crate) struct ObservationHealth {
     pub(crate) visibility: Visibility,
     pub(crate) eligibility: InputEligibility,
-    pub(crate) pending_count: u64,
-    pub(crate) gap_count: u64,
     pub(crate) degraded: bool,
     pub(crate) diagnostic: Option<String>,
     pub(crate) writer_diagnostic: Option<String>,
+    pub(crate) pending_count: u64,
+    pub(crate) gap_count: u64,
     pub(crate) gap_open_since: Option<String>,
     pub(crate) geometry: Option<PaneGeometry>,
 }
@@ -7813,8 +7806,45 @@ mod tests {
             let sequence = quiet(&mut fixture, "form-one");
             let after = health(&mut fixture);
             assert_eq!(after["output_seq"], sequence);
-            assert_eq!(after["observation"]["visibility"], "visible");
-            assert_eq!(after["observation"]["eligibility"]["state"], "hold");
+            assert_eq!(
+                after
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                [
+                    "identity",
+                    "runner",
+                    "child",
+                    "output_seq",
+                    "observation",
+                    "message_delivery"
+                ]
+            );
+            let observation = after["observation"].as_object().unwrap();
+            assert_eq!(
+                (
+                    observation.keys().map(String::as_str).collect::<Vec<_>>(),
+                    observation["eligibility"].as_str()
+                ),
+                (
+                    vec![
+                        "visibility",
+                        "eligibility",
+                        "degraded",
+                        "diagnostic",
+                        "writer_diagnostic",
+                        "pending_count",
+                        "gap_count",
+                        "gap_open_since",
+                        "geometry"
+                    ],
+                    Some("hold:interaction")
+                ),
+                "{after}"
+            );
+            assert_eq!(observation["visibility"], "visible");
             let run = fixture.fixture.run.run_id;
             fixture.finish();
             let db = &fixture.fixture.conn;
@@ -7879,6 +7909,7 @@ mod tests {
         assert_eq!(geometry.columns, runner.transport.snapshot().cols);
         geometry.below_minimum = !geometry.below_minimum;
         assert!(health.validate().is_err());
+        assert_eq!(value["eligibility"], "composer_empty");
     }
 
     #[test]

@@ -461,6 +461,18 @@ enum RetainedSelection {
 }
 
 impl RetainedSelection {
+    fn writes_composer_literal(&self) -> bool {
+        matches!(
+            self,
+            Self::Composer {
+                method,
+                next_stage,
+                closing: false,
+                ..
+            } if *next_stage == usize::from(*method == storage::DeliveryMethod::Fallback)
+        )
+    }
+
     fn remaining<'a>(&self, stage: &'a [u8]) -> Result<&'a [u8]> {
         match self {
             Self::Composer {
@@ -749,15 +761,7 @@ pub(crate) struct InputGuard<'a> {
 
 impl InputGuard<'_> {
     pub(super) fn writes_composer_literal(&self) -> bool {
-        matches!(
-            &self.retained.selection,
-            RetainedSelection::Composer {
-                method,
-                next_stage,
-                closing: false,
-                ..
-            } if *next_stage == usize::from(*method == storage::DeliveryMethod::Fallback)
-        )
+        self.retained.selection.writes_composer_literal()
     }
 
     pub(super) fn begin_write(
@@ -2148,13 +2152,11 @@ impl InputCoordinator {
                             )));
                         }
                         DeliveryChoice::Ready(selection)
-                            if self.verified_composer(composer_operation)
-                                && deadline
-                                    .saturating_duration_since(self.services.clock.now())
-                                    < self.attempt_requirement(
-                                        composer_operation,
-                                        selection.stages.len(),
-                                    )? =>
+                            if deadline.saturating_duration_since(self.services.clock.now())
+                                < self.attempt_requirement(
+                                    composer_operation,
+                                    selection.stages.len(),
+                                )? =>
                         {
                             Err("delivery_budget_exhausted")
                         }
@@ -3516,11 +3518,10 @@ impl InputCoordinator {
             return Ok(None);
         }
         let status = observation.status();
-        let insufficient_budget = self.verified_composer(composer.operation)
-            && pending
-                .deadline
-                .saturating_duration_since(self.services.clock.now())
-                < self.attempt_requirement(composer.operation, composer.stages.len())?;
+        let insufficient_budget = pending
+            .deadline
+            .saturating_duration_since(self.services.clock.now())
+            < self.attempt_requirement(composer.operation, composer.stages.len())?;
         let defer_reason = match ordinary_blocker(&status) {
             Some(OrdinaryBlocker::Interaction) => interaction_cause(&status).as_str(),
             None if composer.requires_empty_composer() && !Self::composer_eligible(observation) => {
@@ -4423,17 +4424,15 @@ impl InputCoordinator {
         }
         let retained = self.operations.get(&id).expect("pending receipt remains");
         let RetainedSelection::Composer {
-            stages,
-            next_stage,
-            offset,
-            ..
+            stages, next_stage, ..
         } = &retained.selection
         else {
             return Err(error("ordinary writer selection changed"));
         };
-        let literal_index = usize::from(composer.method == storage::DeliveryMethod::Fallback);
-        let between_chunks = *next_stage == literal_index && *offset > 0;
         let status = observation.status();
+        if let Some(OrdinaryBlocker::Interaction) = ordinary_blocker(&status) {
+            return Ok(Some(interaction_cause(&status)));
+        }
         if self.verified_composer(composer.operation)
             && observation
                 .composer_inspection()
@@ -4441,13 +4440,10 @@ impl InputCoordinator {
         {
             return Ok(Some(storage::StopCause::ComposerUnreadable));
         }
-        if let Some(OrdinaryBlocker::Interaction) = ordinary_blocker(&status) {
-            return Ok(Some(interaction_cause(&status)));
-        }
         let remaining = pending
             .deadline
             .saturating_duration_since(self.services.clock.now());
-        if (between_chunks && remaining <= PASTE_CLOSE_RESERVE)
+        if (retained.selection.writes_composer_literal() && remaining <= PASTE_CLOSE_RESERVE)
             || (*next_stage + 1 == stages.len()
                 && self.verified_composer(composer.operation)
                 && remaining < POST_SUBMIT_VERIFICATION + STAGE_WRITE_MARGIN)
@@ -4663,33 +4659,47 @@ impl InputCoordinator {
                 return Ok(None);
             }
         }
-        let stage = self
-            .pending
-            .as_ref()
-            .expect("armed pending input")
-            .bytes
-            .clone();
+        let pending = self.pending.as_ref().expect("armed pending input");
+        let stage = pending.bytes.clone();
         let boundary = self.deferred_boundary();
-        let write_deadline = boundary.map_or(effective, |(until, _)| effective.min(until));
+        let retained = self
+            .operations
+            .get(&id)
+            .expect("armed input remains retained");
+        let literal_cutoff = (boundary.is_none() && retained.selection.writes_composer_literal())
+            .then(|| pending.deadline - PASTE_CLOSE_RESERVE)
+            .filter(|cutoff| *cutoff < effective);
+        let write_deadline = boundary
+            .map(|(until, _)| until)
+            .or(literal_cutoff)
+            .map_or(effective, |until| effective.min(until));
+        let clock = self.services.clock.clone();
+        let literal_cutoff_reached = || literal_cutoff.is_some_and(|cutoff| clock.now() >= cutoff);
         let mut guard = match self.acquire_write_guard(conn, transport, observation, write_deadline)
         {
             Ok(Some(guard)) => guard,
             Ok(None) => return Ok(None),
-            Err(CafleetError::DeadlineExceeded) if boundary.is_some() => return Ok(None),
+            Err(CafleetError::DeadlineExceeded)
+                if boundary.is_some() || literal_cutoff_reached() =>
+            {
+                return Ok(None);
+            }
             Err(cause) => return Err(cause),
         };
         let before_stage = guard.retained.stage;
         let before_count = guard.retained.written_bytes;
         let literal_stage = guard.writes_composer_literal();
         let bytes = guard.retained.selection.remaining(&stage)?;
-        let write = transport.write_programmatic(pty, bytes, &mut guard, write_deadline);
-        if guard.deferred && matches!(write, Err(CafleetError::DeadlineExceeded)) {
-            return Ok(None);
-        }
+        let write = transport.write_programmatic(pty, bytes, &mut guard, effective);
         let attempted = matches!(
             guard.permit,
             GuardPermit::IoPossible | GuardPermit::ResultRecorded
         );
+        if matches!(write, Err(CafleetError::DeadlineExceeded))
+            && (guard.deferred || (!attempted && literal_cutoff_reached()))
+        {
+            return Ok(None);
+        }
         drop(guard);
         let wrote_at = self.services.clock.now();
         let effective = if boundary.is_some() {
@@ -6034,6 +6044,66 @@ mod tests {
         }
 
         #[test]
+        fn an_uncommitted_first_request_leaves_its_key_available_to_a_changed_prompt() {
+            const KEY: &str = "prompt:unbound";
+            const REPLACEMENT: &str = "changed prompt";
+            for (name, held) in [("observer hold", true), ("rolled back insert", false)] {
+                let mut r = runner();
+                if held {
+                    r.controller
+                        .observer_failed(
+                            crate::runtime::observation::ObservationFailure::Detector,
+                            r.clock.as_ref(),
+                        )
+                        .unwrap();
+                } else {
+                    r.fixture.conn.execute_batch(
+                        "CREATE TRIGGER veto_first_insert AFTER INSERT ON member_input_operations
+                         BEGIN SELECT RAISE(ABORT, 'first insertion rolled back'); END",
+                    ).unwrap();
+                }
+                r.submit(InputControlOperation::SubmitPrompt(prompt(KEY, TEXT)));
+                if held {
+                    let result = reply(&mut r);
+                    assert_eq!(result.status, SubmissionStatus::Held, "{name}");
+                    assert_eq!(result.stage, SubmissionStage::ZeroBytes, "{name}");
+                    assert_eq!(result.input_id, None, "{name}");
+                } else {
+                    until(&mut r, |r| !r.replies.is_empty());
+                    let Err(error) = r.replies.pop().unwrap() else {
+                        panic!("the insertion trigger aborted the first request");
+                    };
+                    assert!(error.message().contains("first insertion rolled back"));
+                    r.fixture
+                        .conn
+                        .execute_batch("DROP TRIGGER veto_first_insert")
+                        .unwrap();
+                }
+                assert_eq!(
+                    storage::find_input(&r.fixture.conn, r.fixture.run.run_id, KEY).unwrap(),
+                    None,
+                    "{name}"
+                );
+                assert!(r.child.written.is_empty(), "{name}");
+                r.clear_synthetic_screen();
+                r.settle();
+                let request = prompt(KEY, REPLACEMENT);
+                let digest = storage::input_payload_digest(r.fixture.run.run_id, &request);
+                r.submit(InputControlOperation::SubmitPrompt(request));
+                let result = reply(&mut r);
+                assert_eq!(result.status, SubmissionStatus::Accepted, "{name}");
+                let stored = row(&r, result.input_id.unwrap());
+                assert_eq!(stored.payload_digest, digest, "{name}");
+                assert_eq!(stored.state, InputState::Accepted, "{name}");
+                assert_eq!(
+                    r.child.written,
+                    format!("{REPLACEMENT}\r").as_bytes(),
+                    "{name}"
+                );
+            }
+        }
+
+        #[test]
         fn a_competing_reservation_returns_the_original_receipt_without_write_authority() {
             let mut r = runner();
             start(&mut r);
@@ -6053,6 +6123,18 @@ mod tests {
             assert_eq!(result.input_id, Some(original.input_id));
             assert_eq!(result.status, SubmissionStatus::Uncertain);
             assert_eq!(result.stage, SubmissionStage::Unknown);
+            r.submit(InputControlOperation::SubmitPrompt(prompt(
+                "prompt:test",
+                "changed prompt",
+            )));
+            let Err(error) = r.replies.pop().unwrap() else {
+                panic!("the existing reservation binds the original prompt");
+            };
+            assert!(
+                error
+                    .message()
+                    .contains("conflicting input operation key reuse")
+            );
             assert_eq!(row(&r, original.input_id), original);
             assert!(r.child.written.is_empty());
         }
@@ -6287,7 +6369,7 @@ mod tests {
                 cols: 120,
             };
 
-            fn submitted_exec() -> Runner {
+            fn armed_exec() -> Runner {
                 let mut r = Runner::new("codex-0.177.3-composer-259-tmux-member-clear-120", None);
                 r.settle();
                 r.step(Step::Exec {
@@ -6296,12 +6378,45 @@ mod tests {
                 });
                 until(&mut r, |r| armed(r) && !r.child.written.is_empty());
                 assert_eq!(r.child.written, b"! echo test259");
+                r
+            }
+
+            fn submitted_exec() -> Runner {
+                let mut r = armed_exec();
                 let submitted_at = r.clock.now();
                 r.turn_before_idle_sleep().unwrap();
                 assert_eq!(r.clock.now(), submitted_at);
                 assert_eq!(r.child.written, PROGRAM);
                 assert!(r.replies.is_empty());
                 r
+            }
+
+            #[test]
+            fn verified_enter_requires_at_least_two_seconds_and_a_write_margin() {
+                for (name, remaining, submits) in [
+                    ("exact margin", Duration::from_millis(2250), true),
+                    ("below margin", Duration::from_millis(2249), false),
+                ] {
+                    let mut r = armed_exec();
+                    let deadline = r.coordinator.pending_deadline().unwrap();
+                    let id = pending_id(&r);
+                    r.clock.advance(deadline - remaining - r.clock.now());
+                    r.turn_before_idle_sleep().unwrap();
+                    if submits {
+                        assert_eq!(r.child.written, PROGRAM, "{name}");
+                        assert_eq!(row(&r, id).state, InputState::InProgress, "{name}");
+                        bare(&mut r);
+                        r.clock.advance(Duration::from_millis(50));
+                        observe(&mut r, frame("", 3));
+                        let result = reply(&mut r);
+                        assert_eq!(result.input_id, Some(id), "{name}");
+                        assert_eq!(row(&r, id).state, InputState::Accepted, "{name}");
+                    } else {
+                        uncertain(&mut r, StopCause::DeadlineExpired, SubmissionStage::Partial);
+                        assert_eq!(r.child.written, b"! echo test259", "{name}");
+                        assert_eq!(row(&r, id).state, InputState::Uncertain, "{name}");
+                    }
+                }
             }
 
             fn frame(content: &str, cursor: usize) -> Vec<u8> {
@@ -6392,6 +6507,44 @@ mod tests {
                     InputState::Accepted
                 );
             }
+
+            #[test]
+            fn a_clear_drained_before_the_cutoff_cannot_confirm_at_the_cutoff() {
+                let mut r = submitted_exec();
+                let id = pending_id(&r);
+                let cutoff = verification(&r).until;
+                bare(&mut r);
+                r.clock
+                    .advance(cutoff - Duration::from_millis(1) - r.clock.now());
+                let seq = r.transport.snapshot().screen_seq;
+                r.child.draw(frame("", 3));
+                drain(&mut r);
+                assert!(r.transport.snapshot().screen_seq > seq);
+                assert_eq!(r.eligibility(), InputEligibility::ComposerEmpty);
+                assert!(r.clock.now() < cutoff);
+                r.clock.advance(cutoff - r.clock.now());
+                let effective = r.coordinator.pending_deadline().unwrap();
+                let result = r
+                    .coordinator
+                    .verify_submit(
+                        &mut r.fixture.conn,
+                        &mut r.transport,
+                        &r.controller,
+                        effective,
+                    )
+                    .unwrap()
+                    .unwrap();
+                let InputControlReply::Submission(result) = result else {
+                    panic!("verification settles the original submission");
+                };
+                assert_eq!(result.input_id, Some(id));
+                assert_eq!(result.status, SubmissionStatus::Uncertain);
+                assert_eq!(result.stage, SubmissionStage::Submitted);
+                let stored = row(&r, id);
+                assert_eq!(stored.state, InputState::Uncertain);
+                assert_eq!(stored.stop_cause, Some(StopCause::SubmitUnconfirmed));
+                assert_eq!(r.child.written, PROGRAM);
+            }
         }
 
         #[test]
@@ -6467,6 +6620,51 @@ mod tests {
                     "literal write failed",
                 ))
             }));
+        }
+
+        #[test]
+        fn a_state_check_after_a_split_closer_rewrites_the_full_prompt_closer() {
+            for (name, refuse_close) in [("close succeeds", false), ("close fails", true)] {
+                let mut r = paste_enabled();
+                let prefix = format!("\x1b[200~{TEXT}\x1b[");
+                r.child.write_limit = Some(prefix.len());
+                start(&mut r);
+                until(&mut r, |r| !r.child.written.is_empty());
+                assert_eq!(r.child.written, prefix.as_bytes(), "{name}");
+                let deadline = r.coordinator.pending_deadline().unwrap();
+                form(&mut r, true);
+                r.clock
+                    .advance(deadline - Duration::from_millis(200) - r.clock.now());
+                r.child.write_limit = None;
+                r.child.refuse_paste_close = refuse_close;
+                let (suffix, cause) = if refuse_close {
+                    ("", StopCause::WriteFailed)
+                } else {
+                    ("\x1b[201~", StopCause::ShortWrite)
+                };
+                if refuse_close {
+                    let id = pending_id(&r);
+                    until(&mut r, |r| !r.replies.is_empty());
+                    let Err(error) = r.replies.pop().unwrap() else {
+                        panic!("the close stage failed");
+                    };
+                    assert!(
+                        error
+                            .message()
+                            .contains("native input write returned zero bytes")
+                    );
+                    let stored = row(&r, id);
+                    assert_eq!(stored.state, InputState::Uncertain, "{name}");
+                    assert_eq!(stored.stop_cause, Some(cause), "{name}");
+                } else {
+                    uncertain(&mut r, cause, SubmissionStage::Partial);
+                }
+                assert_eq!(
+                    r.child.written,
+                    format!("{prefix}{suffix}").as_bytes(),
+                    "{name}"
+                );
+            }
         }
 
         #[test]
@@ -6596,6 +6794,49 @@ mod tests {
         }
 
         #[test]
+        fn a_structural_menu_preserves_the_cause_of_a_retained_interaction() {
+            const MENU: &[u8] = b"\x1b[2J\x1b[22;1H\x1b[1mSelect Model and Effort\x1b[0m";
+
+            for (name, retained, visibility, cause) in [
+                (
+                    "structural menu alone",
+                    false,
+                    Visibility::NotVisible,
+                    StopCause::ComposerUnreadable,
+                ),
+                (
+                    "menu obscures an opened interaction",
+                    true,
+                    Visibility::Obscured,
+                    StopCause::InteractionOpen,
+                ),
+            ] {
+                let mut r = after_literal();
+                until(&mut r, armed);
+                if retained {
+                    form(&mut r, true);
+                }
+                r.child.draw(MENU.to_vec());
+                drain(&mut r);
+                let inspection = r.controller.composer_inspection().unwrap();
+                assert_eq!(inspection.guard, ComposerGuard::Menu, "{name}");
+                assert_eq!(
+                    inspection.observation.kind,
+                    crate::coding_agent::ObservationKind::Unknown,
+                    "{name}"
+                );
+                assert_eq!(
+                    r.controller.active_episode_seq().is_some(),
+                    retained,
+                    "{name}"
+                );
+                assert_eq!(r.controller.status().visibility, visibility, "{name}");
+                uncertain(&mut r, cause, SubmissionStage::Partial);
+                assert_eq!(r.child.written, TEXT.as_bytes(), "{name}");
+            }
+        }
+
+        #[test]
         fn fallback_exec_holds_the_pane_across_both_settles_then_releases_it() {
             let mut r = configured(|composer| composer.exec = None);
             let url = r.coordinator.database_url.clone();
@@ -6634,6 +6875,136 @@ mod tests {
                     .unwrap()
                     .is_some()
             );
+        }
+
+        #[test]
+        fn fallback_exec_requires_the_complete_attempt_budget_before_escape() {
+            for (case, milliseconds, delay_ms, accepted) in [
+                ("exact budget throughout preflight", 1750, 0, true),
+                ("one millisecond short at admission", 1749, 0, false),
+                ("one millisecond lost before preflight", 1750, 1, false),
+            ] {
+                let mut r = configured(|composer| composer.exec = None);
+                let expires = r.clock.now() + Duration::from_millis(milliseconds);
+                r.submit_expiring_at(
+                    InputControlOperation::SubmitExec(SubmitInput {
+                        operation_key: "exec:fallback-budget".into(),
+                        input_kind: InputKind::Exec,
+                        literal: "true".into(),
+                    }),
+                    expires,
+                );
+                if delay_ms != 0 {
+                    assert!(r.replies.is_empty(), "{case}: admitted before the delay");
+                    assert!(r.child.written.is_empty(), "{case}: no service turn yet");
+                    r.clock.advance(Duration::from_millis(delay_ms));
+                }
+                for _ in 0..8 {
+                    if !r.replies.is_empty() || !r.child.written.is_empty() {
+                        break;
+                    }
+                    r.turn_before_idle_sleep().unwrap();
+                }
+                let result = reply(&mut r);
+                let stored = row(&r, result.input_id.unwrap());
+                if accepted {
+                    assert_eq!(result.status, SubmissionStatus::Accepted, "{case}");
+                    assert_eq!(stored.state, InputState::Accepted, "{case}");
+                    assert_eq!(
+                        stored.delivery_method,
+                        Some(storage::DeliveryMethod::Fallback),
+                        "{case}"
+                    );
+                    assert_eq!(r.child.written, b"\x1b! true\r", "{case}");
+                } else {
+                    assert!(r.child.written.is_empty(), "{case}: {:?}", r.child.written);
+                    assert_eq!(result.status, SubmissionStatus::Queued, "{case}");
+                    assert_eq!(result.stage, SubmissionStage::ZeroBytes, "{case}");
+                    assert_eq!(stored.state, InputState::Ready, "{case}");
+                    assert_eq!(
+                        stored.defer_reason.as_deref(),
+                        Some("delivery_budget_exhausted"),
+                        "{case}"
+                    );
+                    assert_eq!(stored.delivery_method, None, "{case}");
+                }
+            }
+        }
+
+        #[test]
+        fn immediate_fallback_literal_reserves_the_last_250_milliseconds() {
+            for (case, early, split, in_flight_ms) in [
+                ("one millisecond before cutoff", true, false, 0),
+                ("split UTF-8 suffix at cutoff", true, true, 0),
+                ("split UTF-8 syscall crosses cutoff", true, true, 2),
+                ("first literal write at cutoff", false, false, 0),
+            ] {
+                let mut r = configured(|composer| composer.exec = None);
+                let expires = r.clock.now() + Duration::from_secs(5);
+                r.submit_expiring_at(
+                    InputControlOperation::SubmitExec(SubmitInput {
+                        operation_key: "exec:fallback-literal-cutoff".into(),
+                        input_kind: InputKind::Exec,
+                        literal: "é".into(),
+                    }),
+                    expires,
+                );
+                until(&mut r, |r| !r.child.written.is_empty());
+                assert_eq!(r.child.written, b"\x1b", "{case}");
+                let cutoff = expires - Duration::from_millis(250);
+                let service_at = |r: &mut Runner, at| {
+                    let written = r.child.written.len();
+                    r.clock.advance(at - r.clock.now());
+                    for _ in 0..8 {
+                        r.turn_before_idle_sleep().unwrap();
+                        if r.child.written.len() != written || !r.replies.is_empty() {
+                            return;
+                        }
+                    }
+                    panic!("{case}: no write or reply at {at:?}");
+                };
+                let retained = if split {
+                    b"\x1b! \xc3".as_slice()
+                } else {
+                    b"\x1b"
+                };
+                if early {
+                    r.child.write_limit = split.then_some(3);
+                    if in_flight_ms != 0 {
+                        let clock = r.clock.clone();
+                        r.child.before_next_write = Some(Box::new(move || {
+                            clock.advance(Duration::from_millis(in_flight_ms));
+                            Ok(())
+                        }));
+                    }
+                    service_at(&mut r, cutoff - Duration::from_millis(1));
+                    assert_eq!(
+                        r.clock.now(),
+                        cutoff - Duration::from_millis(1) + Duration::from_millis(in_flight_ms),
+                        "{case}"
+                    );
+                    let expected = if split { retained } else { b"\x1b! \xc3\xa9" };
+                    assert_eq!(r.child.written, expected, "{case}");
+                    assert!(r.replies.is_empty(), "{case}");
+                    if !split {
+                        continue;
+                    }
+                    let id = AttemptKey::Receipt(pending_id(&r));
+                    let checkpoint = r.coordinator.retained_checkpoint(id).unwrap();
+                    assert_eq!(checkpoint.written_bytes, 4, "{case}");
+                    assert_eq!(checkpoint.stage, SubmissionStage::Partial, "{case}");
+                    r.child.write_limit = None;
+                }
+                let next_turn = cutoff.max(r.clock.now());
+                service_at(&mut r, next_turn);
+                assert_eq!(r.child.written, retained, "{case}");
+                let cause = if split {
+                    StopCause::ShortWrite
+                } else {
+                    StopCause::DeadlineExpired
+                };
+                uncertain(&mut r, cause, SubmissionStage::Partial);
+            }
         }
 
         mod queue {
@@ -7527,17 +7898,30 @@ mod tests {
 
         #[test]
         fn untouched_answer_stage_retries_without_repeating_the_first_byte() {
-            let mut r = synthetic(PermissionScenario::Inspection);
-            let input = allow(&mut r);
-            respond(&mut r, &input);
-            written(&mut r, b"y");
-            let deadline = r.coordinator.pending.as_ref().unwrap().deadline;
-            r.child.before_next_write = Some(Box::new(|| Err(ErrorKind::WouldBlock.into())));
-            until(&mut r, |r| r.child.before_next_write.is_none());
-            assert_eq!(r.coordinator.pending.as_ref().unwrap().deadline, deadline);
-            assert_eq!(r.child.written, b"y");
-            response(&mut r, SubmissionStatus::Accepted);
-            assert_eq!(r.child.written, b"y\r");
+            for (name, invalidate) in [("fresh validation", false), ("manual input", true)] {
+                let mut r = synthetic(PermissionScenario::Inspection);
+                let input = allow(&mut r);
+                respond(&mut r, &input);
+                written(&mut r, b"y");
+                let deadline = r.coordinator.pending.as_ref().unwrap().deadline;
+                r.child.before_next_write = Some(Box::new(|| Err(ErrorKind::WouldBlock.into())));
+                until(&mut r, |r| r.child.before_next_write.is_none());
+                assert_eq!(
+                    r.coordinator.pending.as_ref().unwrap().deadline,
+                    deadline,
+                    "{name}"
+                );
+                assert_eq!(r.child.written, b"y", "{name}");
+                if invalidate {
+                    r.human.chunks.push_back(b"x".to_vec());
+                    response(&mut r, SubmissionStatus::Uncertain);
+                    assert_eq!(r.child.written, b"yx", "{name}");
+                } else {
+                    response(&mut r, SubmissionStatus::Accepted);
+                    assert_eq!(r.child.written, b"y\r", "{name}");
+                }
+                no_receipts(&r);
+            }
         }
 
         #[test]
@@ -7928,11 +8312,31 @@ mod tests {
             assert_eq!(live.status, SubmissionStatus::Rejected);
             assert_eq!(live.stage, SubmissionStage::Partial);
             assert_eq!(live.output_seq, Some(point.output_seq));
+            let conflict = |r: &mut Runner| {
+                let mut changed = prompt(key);
+                let InputControlOperation::SubmitPrompt(ref mut request) = changed else {
+                    panic!("expected an ordinary prompt");
+                };
+                request.literal = "changed prompt".into();
+                r.submit(changed);
+                let Err(error) = reply(r) else {
+                    panic!("the settled key remains bound to the original prompt");
+                };
+                assert!(
+                    error
+                        .message()
+                        .contains("conflicting input operation key reuse")
+                );
+                assert_eq!(storage::get_input(&r.fixture.conn, id).unwrap(), settled);
+                assert_eq!(r.child.written, b"ord");
+            };
+            conflict(&mut r);
             assert!(matches!(
                 receipt(&mut r, ReceiptAction::Retire { input_id: id }).unwrap(),
                 ReceiptReply::Retired { input_id } if input_id == id
             ));
             assert!(r.coordinator.operations.is_empty());
+            conflict(&mut r);
             let history = present(&mut r, key, id);
             assert_eq!(history.status, SubmissionStatus::Rejected);
             assert_eq!(history.stage, SubmissionStage::Unknown);

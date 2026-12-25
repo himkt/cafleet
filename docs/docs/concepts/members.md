@@ -4,7 +4,7 @@ Register the calling session as Director, then create independent member panes a
 
 ## Registration and readiness
 
-`fleet create` overwrites the current Director window/tab name with `cafleet-<fleet_id>-0`, verifies the name and pane location, then atomically registers the Director with that placement and multiplexer server. Every later command drives the multiplexer through the recorded placement. Registration requires a live [verified Director launch](#director-pane-verification). A naming or verification failure rolls back uncommitted registration and leaves the Director pane running; an applied name remains, and the error identifies the attempted target for inspection. `member create` inherits that Director's backend unless overridden, validates model/effort, native policy and prompt identity before registration, then starts the member's owned PTY runner. A failed member creation rolls back or deregisters its pending member and reports the original cause with any cleanup error ([creation failure compensation](https://github.com/himkt/cafleet/blob/main/SPEC.md#creation-failure-compensation)).
+`fleet create` overwrites the current Director window/tab name with `cafleet-<fleet_id>-0`, verifies the name and pane location, then atomically registers the Director with that placement and multiplexer server. Every later command drives the multiplexer through the recorded placement. Registration requires a live [verified Director launch](#director-pane-verification). A naming or verification failure rolls back uncommitted registration and leaves the Director pane running; an applied name remains, and the error identifies the attempted target for inspection. `member create` inherits that Director's backend unless overridden, validates model/effort, native policy and prompt identity before registration, then starts the member's owned PTY runner. A failed member creation rolls back or deregisters its pending member and reports the original cause with any cleanup error ([creation failure compensation](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#creation-failure-compensation)).
 
 Members send `ready` first. The Director can assign work once it receives that message.
 
@@ -28,7 +28,7 @@ The Director window rename and its verification share a five-second budget durin
 
 Each ordinary member's pane carries `<member ID> - <member name>`, such as `12 - drafter`, so the pane shows the ID the `member` commands take: herdr labels the pane, and tmux sets its pane title, which shows when `pane-border-status` is on and which a coding agent may retitle. Ordinary pane naming is best effort; Director window naming is required for successful fleet registration. `member list` shows each member's `window` and `pane_id`, and `member create` and `member show` print `window=<name>`. These names are placement snapshots: existing fleets retain their recorded names, and later user renames leave the registry unchanged. Fleet deletion leaves the Director window's current name in place.
 
-Member creations and deletions in one fleet wait for each other, up to 60 seconds, so concurrent calls never pick the same slot. If you close an overflow window by hand while its members stay registered, the next `member create` fails and names the window and its members; run `cafleet member delete MEMBER_ID` for each, then retry. The [fleet window layout contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#fleet-window-layout) defines capacity, slot selection, naming and the layout lock.
+Member creations and deletions in one fleet wait for each other, up to 60 seconds, so concurrent calls never pick the same slot. If you close an overflow window by hand while its members stay registered, the next `member create` fails and names the window and its members; run `cafleet member delete MEMBER_ID` for each, then retry. The [fleet window layout contract](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#fleet-window-layout) defines capacity, slot selection, naming and the layout lock.
 
 ## Assignment and receiving
 
@@ -38,9 +38,9 @@ Messages are point-to-point: send one to each selected recipient. Runner-managed
 
 A member runs commands its host permits and routes a required denied command to the Director, who authorizes `member exec`: it visibly submits the actual native shell command and returns submission metadata. Inspect native output with `member capture`; after completion, continue a member the host has not resumed with an explicit `member prompt`. Inspect a failed or uncertain dispatch and its durable input receipt before any newly authorized retry. A held permission request follows [Member permission events](#member-permission-events).
 
-The [native dispatch contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#member-exec) owns validation, lock and uncertainty errors. File-edit permission gaps need a matching host rule or a Director edit.
+The [native dispatch contract](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#member-exec) owns validation, lock and uncertainty errors. File-edit permission gaps need a matching host rule or a Director edit.
 
-The [Director-only command guard](https://github.com/himkt/cafleet/blob/main/SPEC.md#director-only-command-guard) checks the root Director's `--from-member-id` for explicit pane input, permission answers and input reconciliation. The check is cooperative. Anyone can copy an ID, so follow your assigned role and route these actions to the Director.
+The [Director-only command guard](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#director-only-command-guard) checks the root Director's `--from-member-id` for explicit pane input, permission answers and input reconciliation. The check is cooperative. Anyone can copy an ID, so follow your assigned role and route these actions to the Director.
 
 ## Inspection and recovery
 
@@ -55,7 +55,7 @@ Use `cafleet doctor` to locate the problem, then inspect the affected pane.
 | Member runtime probe fails or observation stays degraded | Check `cafleet member show MEMBER_ID --json` for live status and recent diagnostics. If the runner cannot recover, delete and replace the member once authorized. |
 | Expected preview missing | Check the [message state](#deliver-generated-input) and recover the body before resending. |
 
-See the [doctor checks](https://github.com/himkt/cafleet/blob/main/SPEC.md#cafleet-doctor--environment-diagnosis) for warning and error thresholds and [runtime presentation](https://github.com/himkt/cafleet/blob/main/SPEC.md#runtime-presentation) for probe details. The Director has no member runtime.
+See the [doctor checks](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#cafleet-doctor--environment-diagnosis) for warning and error thresholds and [runtime presentation](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#runtime-presentation) for probe details. The Director has no member runtime.
 
 ### Missing replies
 
@@ -93,14 +93,14 @@ Omit `--permission-mode` for the backend default. Pass `--permission-mode MODE` 
 2. For an open request, run `cafleet permission inspect` with the event's arguments. Check visibility, supported answers and the current token. If the form is unsupported or a question lists no choices, ask the user to answer in the member pane and skip to step 6.
 3. Verify the operation, arguments, working directory, environment, targets, effects and choice scope from authorized evidence. Notifications omit command details. Ask the user to inspect anything unclear.
 4. Verify the Director's effective mode from its current session. In verified auto mode, evaluate the risk and decide allow or deny, or select a listed question choice. In every other or unknown mode, obtain the user's decision for this request before answering.
-5. Run [`cafleet permission respond`](https://github.com/himkt/cafleet/blob/main/SPEC.md#permission-commands) with the inspected values and `--decision` or `--choice`, or give the user the complete command to run.
-6. Check the native decision, actual output and [resumed work](https://github.com/himkt/cafleet/blob/main/SPEC.md#director-consumption-and-continuation). Closure alone proves no result. After closure the runner resumes pending delivery and reports deferred prompt and exec outcomes through `input_delivery_result`.
+5. Run [`cafleet permission respond`](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#permission-commands) with the inspected values and `--decision` or `--choice`, or give the user the complete command to run.
+6. Check the native decision, actual output and [resumed work](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#director-consumption-and-continuation). Closure alone proves no result. After closure the runner resumes pending delivery and reports deferred prompt and exec outcomes through `input_delivery_result`.
 
 ### Preserve a native request
 
 A candidate or open interaction holds previews and queues prompts and commands without typing, even Escape. Human input remains available. A change of request, focus or choices, human keyboard or pointer input, obscured screen, unreliable observation or lost ownership invalidates the token. Inspect again and confirm the decision even if the same form returns.
 
-The runner tracks [one answer per episode](https://github.com/himkt/cafleet/blob/main/SPEC.md#one-answer-per-episode) in memory from the first answer byte. For an `uncertain` response, check the native result in the pane. Only explicit prompts and commands have durable input receipts. Dispatching a separate command requires its own authorization.
+The runner tracks [one answer per episode](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#one-answer-per-episode) in memory from the first answer byte. For an `uncertain` response, check the native result in the pane. Only explicit prompts and commands have durable input receipts. Dispatching a separate command requires its own authorization.
 
 ### Deliver generated input
 
@@ -116,17 +116,17 @@ Follow [Missing replies](#missing-replies) to inspect a message by ID and resolv
 
 ### Explicit prompts and commands
 
-For `member prompt` and `member exec`, the runner uses bracketed paste when the plan supports it and the child enables it. Plain framing limits also affect [preview size](#pane-size). Oversized input without safe framing is refused before typing. Without a submission plan, [fallback](https://github.com/himkt/cafleet/blob/main/SPEC.md#delivery-method-and-interaction-priority) sends Escape first, which can interrupt work, change a draft or dismiss a form.
+For `member prompt` and `member exec`, the runner uses bracketed paste when the plan supports it and the child enables it. Plain framing limits also affect [preview size](#pane-size). Oversized input without safe framing is refused before typing. Without a submission plan, [fallback](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#delivery-method-and-interaction-priority) sends Escape first, which can interrupt work, change a draft or dismiss a form.
 
 On a verified run the runner checks the whole editor before typing and before Enter. Extra text or a blank edit row can withhold Enter with `literal_mismatch`. A key racing the final check can still join submission. A retained literal leaves submission unconfirmed.
 
-Inspect `cafleet input show INPUT_ID --json` for the [delivery result](https://github.com/himkt/cafleet/blob/main/SPEC.md#delivery-reporting) and `stop_cause`. Check `cafleet member show MEMBER_ID --json` for the composer diagnostic and inspect the pane before clearing or submitting leftover text. A manual clear can look like submission.
+Inspect `cafleet input show INPUT_ID --json` for the [delivery result](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#delivery-reporting) and `stop_cause`. Check `cafleet member show MEMBER_ID --json` for the composer diagnostic and inspect the pane before clearing or submitting leftover text. A manual clear can look like submission.
 
-If a queued attempt expires before typing, it settles as `not_submitted` and the queue resumes. An `uncertain` receipt pauses queued input and previews until the Director uses [input reconciliation](https://github.com/himkt/cafleet/blob/main/SPEC.md#runtime-event-and-input-commands) with pane evidence. After a possible prompt or command write, previews also wait for fresh, verified empty chat after that write. Settlement sends no input.
+If a queued attempt expires before typing, it settles as `not_submitted` and the queue resumes. An `uncertain` receipt pauses queued input and previews until the Director uses [input reconciliation](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#runtime-event-and-input-commands) with pane evidence. After a possible prompt or command write, previews also wait for fresh, verified empty chat after that write. Settlement sends no input.
 
 ### Stalled queues
 
-An interaction, insufficient pane space or a blocking `uncertain` receipt resets the queue head's wait for its first delivery attempt. A separate timer runs while the same receipt blocks queued input. Even during a dialog or in a small pane, the Director can receive an [`input_delivery_stalled` event](https://github.com/himkt/cafleet/blob/main/SPEC.md#input-delivery-stalled-event) naming that receipt for reconciliation.
+An interaction, insufficient pane space or a blocking `uncertain` receipt resets the queue head's wait for its first delivery attempt. A separate timer runs while the same receipt blocks queued input. Even during a dialog or in a small pane, the Director can receive an [`input_delivery_stalled` event](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#input-delivery-stalled-event) naming that receipt for reconciliation.
 
 | Wait | Director action |
 |---|---|
@@ -152,4 +152,4 @@ Read the tag after the first ` | `. A `body:` line is complete. For `part:` line
 
 Wait for the full message before acting. If a part is missing, repeated or inconsistent, [retrieve the original](#missing-replies) by ID. If the tail stops arriving, check by ID on the next turn after 30 seconds of silence, or sooner if you need the message. Use the original for exact newlines, tabs and trailing spaces. Ignore late parts after handling the message.
 
-CAFleet sizes all parts before typing and keeps the numbering fixed once delivery begins. If the pane shrinks or the smallest part cannot fit, enlarge it to resume. [Composer geometry](https://github.com/himkt/cafleet/blob/main/SPEC.md#composer-geometry-and-fit) describes how the visible area is measured.
+CAFleet sizes all parts before typing and keeps the numbering fixed once delivery begins. If the pane shrinks or the smallest part cannot fit, enlarge it to resume. [Composer geometry](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#composer-geometry-and-fit) describes how the visible area is measured.

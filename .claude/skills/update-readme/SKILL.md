@@ -1,8 +1,8 @@
 ---
 name: update-readme
 description: >-
-  Reconcile README.md with the documentation site and SPEC.md with the shipped
-  binary and code when those maintained surfaces change.
+  Reconcile README.md with the documentation site and the specification guide
+  with the shipped binary and code when those maintained surfaces change.
 allowed-tools: Read, Write, Edit, Glob, Grep, Bash
 ---
 
@@ -16,6 +16,6 @@ Retain the title, demo, pitch, Install, Documentation and License. Sync the pitc
 
 ## SPEC maintenance
 
-Apply [documentation ownership and update order](../../rules/documentation-maintenance.md#documentation-owners-and-update-triggers) for SPEC boundaries, numbering and detail. Reconcile the shipped binary and code against CLI options and defaults, environment, schema, native input, recipient PTY delivery, authored errors, JSON order, text layouts, runtime, multiplexer and backend behavior. Update related contracts together, remove obsolete concepts and describe current behavior affirmatively.
+Apply [documentation ownership and update order](../../rules/documentation-maintenance.md#documentation-owners-and-update-triggers). Use [the specification guide](../../../spec/SPEC.md) to locate the Lean contracts and release inputs. Compare the shipped binary and code with the applicable declarations and executable inputs. Route any discrepancy through the design workflow before changing the contract or its implementation.
 
-Retain exact current argv, SQL and error blocks, and reference bundled preset files by path. Verify `§` cross-references against the section headings. Report the focused validation performed and material limitations. Write all maintained artifacts in English.
+Preserve numbered navigation and link each guide entry to its fully qualified declaration. Verify section links and run the proof and corresponding runtime checks for contract changes. Report the focused validation performed and material limitations. Write all maintained artifacts in English.

@@ -2847,7 +2847,12 @@ pub(crate) mod test_support {
         ) {
             assert!(fixture.child.try_wait().unwrap().is_none());
             let status = health(fixture);
-            assert_eq!(status["observation"]["eligibility"]["state"], "hold");
+            assert!(
+                status["observation"]["eligibility"]
+                    .as_str()
+                    .is_some_and(|eligibility| eligibility.starts_with("hold:")),
+                "{status}"
+            );
             assert!(status["observation"]["gap_count"].as_u64().unwrap() > 0);
             if let Some(diagnostic) = status["observation"]["diagnostic"].as_str() {
                 assert_eq!(diagnostic, expected_diagnostic);
@@ -3637,6 +3642,14 @@ pub(crate) mod test_support {
             pub(crate) fn submit(&mut self, operation: InputControlOperation) {
                 self.catch_up_to_real_time();
                 let expires = self.clock.now() + Duration::from_secs(30);
+                self.submit_expiring_at(operation, expires);
+            }
+
+            pub(in crate::runtime) fn submit_expiring_at(
+                &mut self,
+                operation: InputControlOperation,
+                expires: Instant,
+            ) {
                 let request = InputControlRequest {
                     identity: ControlIdentity::from_run(&self.fixture.run),
                     expires_at_mono_ns: InputExpiration::capture(expires, self.clock.as_ref())
@@ -4154,7 +4167,12 @@ mod tests {
                 let begin = Instant::now();
                 let status = health(&mut fixture);
                 assert!(begin.elapsed() < Duration::from_millis(500));
-                assert_eq!(status["observation"]["eligibility"]["state"], "hold");
+                assert!(
+                    status["observation"]["eligibility"]
+                        .as_str()
+                        .is_some_and(|eligibility| eligibility.starts_with("hold:")),
+                    "{status}"
+                );
                 assert!(status["observation"]["pending_count"].as_u64().unwrap() <= 130);
                 fixture.assert_manual_io();
                 let sequence = health(&mut fixture)["output_seq"].as_u64().unwrap();
@@ -4707,55 +4725,85 @@ mod tests {
 
         #[test]
         fn pending_multipart_keeps_manual_clearance_for_the_frozen_continuation() {
-            let mut runner = Runner::message_runner(Paint::Empty);
-            let head = runner.send(LONG);
-            let next = runner.send(NEXT);
-            let id = head.message_id;
-            let reader = hold_reader_at_literal(&mut runner, id);
-            runner.clock.advance(Duration::from_millis(250));
-            runner.turn_before_idle_sleep().unwrap();
-            let first = String::from_utf8(runner.child.written.clone()).unwrap();
-            let (_, index, total) = multipart_payload(&first, &head);
-            assert_eq!(index, 1);
-            let reserved = super::progress(&reader, id);
-            assert_eq!(reserved.0, i64::try_from(total).unwrap());
-            assert_eq!(reserved.1, 0);
-            runner.repaint(Paint::Whole);
-            runner.turn_before_idle_sleep().unwrap();
-            runner.step(Step::Type(b"\r"));
-            runner.run_for(Duration::from_millis(180));
-            assert_eq!(runner.child.written, format!("{first}\r").as_bytes());
-            assert_eq!(runner.message(LONG), head);
-            assert_eq!(super::progress(&runner.fixture.conn, id), reserved);
+            let mut expected_continuation = None;
+            for (draft, admits) in [("/a-later-draft", false), ("draft", true)] {
+                let mut runner = Runner::message_runner(Paint::Empty);
+                let head = runner.send(LONG);
+                let next = runner.send(NEXT);
+                let id = head.message_id;
+                let reader = hold_reader_at_literal(&mut runner, id);
+                runner.clock.advance(Duration::from_millis(250));
+                runner.turn_before_idle_sleep().unwrap();
+                let first = String::from_utf8(runner.child.written.clone()).unwrap();
+                let (_, index, total) = multipart_payload(&first, &head);
+                assert_eq!(index, 1);
+                let reserved = super::progress(&reader, id);
+                assert_eq!(reserved.0, i64::try_from(total).unwrap());
+                assert_eq!(reserved.1, 0);
+                runner.repaint(Paint::Whole);
+                runner.turn_before_idle_sleep().unwrap();
+                runner.step(Step::Type(b"\r"));
+                runner.run_for(Duration::from_millis(180));
+                assert_eq!(runner.child.written, format!("{first}\r").as_bytes());
+                assert_eq!(runner.message(LONG), head);
+                assert_eq!(super::progress(&runner.fixture.conn, id), reserved);
 
-            runner.child.draw(synthetic_draft("/a-later-draft"));
-            runner.run_for(Duration::from_millis(120));
-            reader.execute_batch("ROLLBACK").unwrap();
-            runner.run_for(Duration::from_millis(500));
-            assert_eq!(runner.child.written, format!("{first}\r").as_bytes());
-            assert_eq!(runner.coordinator.staged_message_id(), None);
-            assert_eq!(runner.message(LONG), head);
-            assert_eq!(
-                super::progress(&runner.fixture.conn, id),
-                (reserved.0, 1, reserved.2)
-            );
-            assert_eq!(runner.message(NEXT), next);
-
-            runner.repaint(Paint::Empty);
-            runner.set_paint(Paint::Whole);
-            runner.run_for(Duration::from_secs(5));
-            let next_literal = runner.message_line(NEXT);
-            let bytes = std::str::from_utf8(&runner.child.written).unwrap();
-            let parts = bytes
-                .strip_suffix(&format!("{next_literal}\r"))
-                .expect("the later message follows the frozen continuation");
-            assert!(parts.starts_with(&format!("{first}\r")));
-            assert_eq!(
-                reassembled_submissions(parts.as_bytes(), &head),
-                LONG.replace('\n', "⏎").replace('\x1b', "\\x1b")
-            );
-            assert_eq!(runner.message_status(LONG), Sent);
-            assert_eq!(super::progress(&runner.fixture.conn, id), (0, 0, None));
+                runner.child.draw(synthetic_draft(draft));
+                runner.run_for(Duration::from_millis(120));
+                let submitted = format!("{first}\r");
+                assert_eq!(runner.child.written, submitted.as_bytes(), "{draft}");
+                assert_eq!(
+                    super::progress(&runner.fixture.conn, id),
+                    reserved,
+                    "{draft}"
+                );
+                reader.execute_batch("ROLLBACK").unwrap();
+                runner.run_for(Duration::from_millis(500));
+                assert_eq!(runner.message(NEXT), next, "{draft}");
+                if admits {
+                    let bytes = std::str::from_utf8(&runner.child.written).unwrap();
+                    let literal = bytes.strip_prefix(&format!("{submitted} ")).expect(bytes);
+                    assert_eq!(Some(literal), expected_continuation.as_deref(), "{draft}");
+                    let (_, index, count) = multipart_payload(literal, &head);
+                    assert_eq!((index, count), (2, total), "{draft}");
+                    let progress = if total == 2 {
+                        (0, 0, None)
+                    } else {
+                        (reserved.0, 2, reserved.2.clone())
+                    };
+                    assert_eq!(
+                        super::progress(&runner.fixture.conn, id),
+                        progress,
+                        "{draft}"
+                    );
+                    assert_eq!(runner.coordinator.staged_message_id(), Some(id), "{draft}");
+                    continue;
+                }
+                assert_eq!(runner.child.written, submitted.as_bytes(), "{draft}");
+                assert_eq!(runner.coordinator.staged_message_id(), None, "{draft}");
+                assert_eq!(runner.message(LONG), head, "{draft}");
+                assert_eq!(
+                    super::progress(&runner.fixture.conn, id),
+                    (reserved.0, 1, reserved.2),
+                    "{draft}"
+                );
+                runner.repaint(Paint::Empty);
+                runner.set_paint(Paint::Whole);
+                runner.run_for(Duration::from_secs(5));
+                let next_literal = runner.message_line(NEXT);
+                let bytes = std::str::from_utf8(&runner.child.written).unwrap();
+                let parts = bytes
+                    .strip_suffix(&format!("{next_literal}\r"))
+                    .expect("the later message follows the frozen continuation");
+                let continuation = parts.strip_prefix(&submitted).unwrap();
+                expected_continuation = Some(continuation.split_once('\r').unwrap().0.to_owned());
+                assert_eq!(
+                    reassembled_submissions(parts.as_bytes(), &head),
+                    LONG.replace('\n', "⏎").replace('\x1b', "\\x1b")
+                );
+                assert_eq!(runner.message_status(LONG), Sent);
+                assert_eq!(super::progress(&runner.fixture.conn, id), (0, 0, None));
+            }
         }
 
         #[test]
@@ -5338,6 +5386,44 @@ mod tests {
                         );
                         assert!(runner.coordinator.deferred_failed(), "{name}");
                         assert!(runner.child.written.is_empty(), "{name}");
+                    }
+                }
+            }
+
+            #[test]
+            fn an_unconfirmed_deferred_begin_retries_or_expires_from_its_unchanged_source() {
+                for (name, expired) in [("before expiry", false), ("at expiry", true)] {
+                    let mut runner = queued(Some(IDLE));
+                    let source = receipt(&runner, HEAD);
+                    let writer = hold_database_writer(&mut runner);
+                    runner.step(Step::Screen(IDLE));
+                    turn_until(&mut runner, |r| r.coordinator.pending_deadline().is_some());
+                    let deadline = runner.coordinator.pending_deadline().unwrap();
+                    runner.run_for(Duration::from_millis(400));
+                    assert_eq!(receipt(&runner, HEAD), source, "{name}");
+                    assert!(runner.child.written.is_empty(), "{name}");
+                    assert!(
+                        runner.payloads("input_delivery_result").is_empty(),
+                        "{name}"
+                    );
+
+                    writer.execute_batch("ROLLBACK").unwrap();
+                    if expired {
+                        advance_to(&runner, deadline);
+                    }
+                    runner.run_for(Duration::from_secs(3));
+                    assert_eq!(receipt(&runner, HEAD).input_id, source.input_id, "{name}");
+                    if expired {
+                        assert_zero_byte_settlement(&runner, "storage_unavailable");
+                        assert_result(&runner, "zero_bytes", None);
+                    } else {
+                        assert_eq!(runner.child.written, prompt_program(LITERAL), "{name}");
+                        assert_eq!(
+                            receipt(&runner, HEAD).state,
+                            storage::InputState::Accepted,
+                            "{name}"
+                        );
+                        assert_result(&runner, "submitted", None);
                     }
                 }
             }

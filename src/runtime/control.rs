@@ -277,7 +277,7 @@ impl Serialize for PermissionResponseResult {
     }
 }
 
-/// The wire's separate `decision` and `choice` fields, exactly one of them non-null.
+/// Requests carry the selected key. Replies also name the unused key with a null value.
 mod answer_wire {
     use crate::broker::runtime::PermissionDecision;
     use crate::coding_agent::terminal::AnswerKey;
@@ -288,7 +288,9 @@ mod answer_wire {
 
     #[derive(Serialize, Deserialize)]
     struct Answer {
+        #[serde(skip_serializing_if = "Option::is_none")]
         decision: Option<PermissionDecision>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         choice: Option<String>,
     }
 
@@ -1298,13 +1300,22 @@ pub(crate) struct HealthSnapshot {
 }
 impl HealthSnapshot {
     pub(crate) fn decode(value: Value, run: &RunRecord) -> Result<Self> {
-        let result: Self = serde_json::from_value(value).map_err(io_error)?;
+        let result = Self::deserialize(&value).map_err(io_error)?;
+        ensure(
+            serde_json::to_vec(&result).map_err(io_error)?
+                == serde_json::to_vec(&value).map_err(io_error)?,
+            "health reply requires its ordered fields",
+        )?;
         result.validate(run)?;
         Ok(result)
     }
     fn validate(&self, run: &RunRecord) -> Result<()> {
         self.identity.validate(run)?;
         if let Some(observation) = &self.observation {
+            ensure(
+                self.child.is_some(),
+                "health observation requires a started child",
+            )?;
             observation.validate()?;
         }
         if let Some(delivery) = self.message_delivery {
@@ -1485,17 +1496,30 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(super) fn health(run: &RunRecord) -> Value {
+    pub(crate) fn health(run: &RunRecord) -> Value {
         json!({
             "identity": ControlIdentity::from_run(run),
             "runner": {"pid":run.runner_pid.unwrap(), "start_identity":run.runner_start_identity},
             "child": {"pid":run.child_pid.unwrap(), "start_identity":run.child_start_identity},
             "output_seq":17, "observation":{
-                "visibility":"not_visible", "eligibility":{"state":"composer_empty"},
-                "pending_count":0, "gap_count":0, "degraded":false
+                "visibility":"not_visible", "eligibility":"composer_empty", "degraded":false,
+                "diagnostic":null, "writer_diagnostic":null,
+                "pending_count":0, "gap_count":0, "gap_open_since":null, "geometry":null
             },
             "message_delivery":null
         })
+    }
+
+    pub(crate) fn read_fixture_request(peer: &mut UnixStream) -> Value {
+        peer.set_nonblocking(false).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut header = [0; 4];
+        peer.read_exact(&mut header).unwrap();
+        let length = u32::from_be_bytes(header) as usize;
+        assert!((1..=1024).contains(&length));
+        let mut body = vec![0; length];
+        peer.read_exact(&mut body).unwrap();
+        serde_json::from_slice(&body).unwrap()
     }
 
     pub(crate) fn with_health_reply<T>(
@@ -1520,15 +1544,7 @@ pub(crate) mod test_support {
                         Err(error) if error.kind() == ErrorKind::WouldBlock => continue,
                         Err(error) => panic!("health fixture could not accept: {error}"),
                     };
-                    peer.set_nonblocking(false).unwrap();
-                    peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-                    let mut header = [0; 4];
-                    peer.read_exact(&mut header).unwrap();
-                    let length = u32::from_be_bytes(header) as usize;
-                    assert!((1..=1024).contains(&length));
-                    let mut body = vec![0; length];
-                    peer.read_exact(&mut body).unwrap();
-                    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+                    assert_eq!(read_fixture_request(&mut peer), expected);
                     peer.write_all(&reply).unwrap();
                 }
             });
@@ -1765,27 +1781,41 @@ mod tests {
         let mut gap = health(run);
         let since = "2026-11-21T12:04:08.000000+00:00";
         gap["observation"] = json!({
-            "visibility":"unknown", "eligibility":{"state":"hold","reason":"gap"},
-            "pending_count":0, "gap_count":1, "degraded":true, "diagnostic":"sink_unavailable",
-            "writer_diagnostic":"database is locked", "gap_open_since":since
+            "visibility":"unknown", "eligibility":"hold:gap", "degraded":true,
+            "diagnostic":"sink_unavailable", "writer_diagnostic":"database is locked",
+            "pending_count":0, "gap_count":1, "gap_open_since":since, "geometry":null
         });
-        let snapshot = HealthSnapshot::decode(gap.clone(), run).unwrap();
+        let repeated = duplicate(&reply(gap.clone()), "/result/observation/eligibility");
+        let Err(error) = decode_reply::<Value>(repeated.as_bytes()) else {
+            panic!("accepted duplicate observation eligibility");
+        };
+        assert_eq!(
+            error.message(),
+            "malformed or duplicate control JSON fields"
+        );
+        for (field, replacement) in [
+            ("eligibility", json!({"state":"hold","reason":"gap"})),
+            ("eligibility", json!("hold:undefined")),
+            ("eligibility", json!("hold:unknown")),
+            ("eligibility", Value::Null),
+            ("screen", json!("private screen")),
+            ("diagnostic", json!("private exception")),
+            ("writer_diagnostic", json!("x".repeat(513))),
+        ] {
+            let mut bad = gap.clone();
+            bad["observation"][field] = replacement.clone();
+            let decoded = decode_reply(&bytes(&reply(bad)))
+                .and_then(|result| HealthSnapshot::decode(result, run));
+            assert!(decoded.is_err(), "{field}={replacement}");
+        }
+        let result = decode_reply(&bytes(&reply(gap.clone()))).unwrap();
+        let snapshot = HealthSnapshot::decode(result, run).unwrap();
         let observation = snapshot.observation.unwrap();
         assert_eq!(observation.gap_open_since.as_deref(), Some(since));
         assert_eq!(
             observation.writer_diagnostic.as_deref(),
             Some("database is locked")
         );
-        for (field, replacement) in [
-            ("screen", json!("private screen")),
-            ("diagnostic", json!("private exception")),
-            ("writer_diagnostic", json!("x".repeat(513))),
-            ("eligibility", json!({"state":"hold","reason":"unknown"})),
-        ] {
-            let mut bad = gap.clone();
-            bad["observation"][field] = replacement;
-            assert!(HealthSnapshot::decode(bad, run).is_err(), "{field}");
-        }
         gap["observation"]["degraded"] = json!(false);
         gap["observation"]["diagnostic"] = Value::Null;
         gap["observation"]["writer_diagnostic"] = Value::Null;
@@ -1872,12 +1902,16 @@ mod tests {
         }))
     }
 
-    fn respond() -> Value {
-        input(json!({
+    fn respond(answer: Value) -> Value {
+        let mut request = input(json!({
             "kind":"permission_respond", "interaction_id":12, "event_id":11, "director_member_id":1,
-            "expected_run_id":7, "expected_owner_epoch":2, "request_token":"a".repeat(64),
-            "decision":null, "choice":"not-now"
-        }))
+            "expected_run_id":7, "expected_owner_epoch":2, "request_token":"a".repeat(64)
+        }));
+        let Value::Object(answer) = answer else {
+            panic!("permission answer fields must be an object");
+        };
+        request.as_object_mut().unwrap().extend(answer);
+        request
     }
 
     fn query() -> Value {
@@ -1924,7 +1958,8 @@ mod tests {
             prompt(),
             exec,
             inspect(),
-            respond(),
+            respond(json!({"decision":"allow"})),
+            respond(json!({"choice":"not-now"})),
             query(),
             retire,
             reconcile(),
@@ -1986,17 +2021,30 @@ mod tests {
                 "{field}"
             );
         }
-        let mut missing = respond();
-        missing.as_object_mut().unwrap().remove("decision").unwrap();
-        assert!(decode_service_request(&bytes(&missing)).is_err());
+        for answer in [
+            json!({}),
+            json!({"decision":null}),
+            json!({"choice":null}),
+            json!({"decision":"allow","choice":null}),
+            json!({"decision":null,"choice":"not-now"}),
+            json!({"decision":"allow","choice":"not-now"}),
+        ] {
+            let request = respond(answer.clone());
+            let Err(error) = decode_service_request(&bytes(&request)) else {
+                panic!("accepted invalid permission answer {answer}");
+            };
+            assert_private(error);
+        }
         for (mut request, field, value) in [
             (prompt(), "protocol_version", json!(1.0)),
             (prompt(), "expires_at_mono_ns", json!(50_000_000_000.0)),
             (prompt(), "input_kind", json!("exec")),
             (query(), "input_id", json!(13)),
-            (respond(), "expected_owner_epoch", json!(1)),
-            (respond(), "decision", json!("allow")),
-            (respond(), "choice", Value::Null),
+            (
+                respond(json!({"choice":"not-now"})),
+                "expected_owner_epoch",
+                json!(1),
+            ),
             (reconcile(), "evidence_ref", json!("private evidence\n")),
         ] {
             request[field] = value;
@@ -2116,31 +2164,50 @@ mod tests {
     }
 
     #[test]
-    fn reply_choice_response_names_the_requested_choice_after_a_null_decision() {
-        let request = decoded(&respond());
-        let mut good = reply(json!({"kind":"permission_response","response":{
-            "status":"uncertain", "member_id":3, "run_id":7, "owner_epoch":2,
-            "interaction_id":12, "event_id":11, "decision":null, "choice":"not-now",
-            "stage":"partial", "output_seq":2, "reason":"short write"
-        }}));
-        reject_changes(
-            &request,
-            &good,
-            &[
-                ("/result/response/choice", json!("later")),
-                ("/result/response/choice", Value::Null),
-                ("/result/response/decision", json!("allow")),
-                ("/result/response/status", json!("accepted")),
-                ("/result/response/reason", json!(" ")),
-                ("/result/response/event_id", json!(12)),
-            ],
-        );
-        good["result"]["response"]
-            .as_object_mut()
+    fn reply_permission_response_names_the_requested_answer_and_includes_the_unused_null() {
+        for (selected, answer, mismatch, unused, other_answer) in [
+            ("decision", "allow", "deny", "choice", "not-now"),
+            ("choice", "not-now", "later", "decision", "allow"),
+        ] {
+            let request = serde_json::from_value::<Frame<InputControlRequest>>(respond(
+                json!({(selected):answer}),
+            ))
             .unwrap()
-            .remove("decision")
-            .unwrap();
-        assert!(decode_input_reply(&bytes(&good), &request).is_err());
+            .body;
+            let (decision, choice) = if selected == "decision" {
+                (Some(answer), None)
+            } else {
+                (None, Some(answer))
+            };
+            let mut good = reply(json!({"kind":"permission_response","response":{
+                "status":"uncertain", "member_id":3, "run_id":7, "owner_epoch":2,
+                "interaction_id":12, "event_id":11, "decision":decision, "choice":choice,
+                "stage":"partial", "output_seq":2, "reason":"short write"
+            }}));
+            let selected_path = format!("/result/response/{selected}");
+            let unused_path = format!("/result/response/{unused}");
+            reject_changes(
+                &request,
+                &good,
+                &[
+                    (&selected_path, json!(mismatch)),
+                    (&selected_path, Value::Null),
+                    (&unused_path, json!(other_answer)),
+                    ("/result/response/status", json!("accepted")),
+                    ("/result/response/reason", json!(" ")),
+                    ("/result/response/event_id", json!(12)),
+                ],
+            );
+            good["result"]["response"]
+                .as_object_mut()
+                .unwrap()
+                .remove(unused)
+                .unwrap();
+            assert!(
+                decode_input_reply(&bytes(&good), &request).is_err(),
+                "{selected} reply requires an explicit null {unused}"
+            );
+        }
     }
 
     #[test]

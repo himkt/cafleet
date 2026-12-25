@@ -768,11 +768,11 @@ impl Transport {
         pty: &mut impl PtyIo,
         bytes: &[u8],
         guard: &mut InputGuard<'_>,
-        deadline: Instant,
+        completion_deadline: Instant,
     ) -> Result<ProgrammaticWrite> {
-        let effective = guard.begin_write(self, bytes, deadline)?;
+        let write_deadline = guard.begin_write(self, bytes, completion_deadline)?;
         self.invalidate_input_drain();
-        check_deadline(self.clock.now(), effective)?;
+        check_deadline(self.clock.now(), write_deadline)?;
         guard.mark_io_possible();
         let result = pty.try_write(bytes);
         let may_have_written = match &result {
@@ -792,10 +792,9 @@ impl Transport {
                 Ok(_) => recording,
             });
         }
-        // Deferred phase deadlines limit when the syscall starts. Its actual outcome
-        // determines the next phase even when the syscall returns after the cutoff.
+        // A write that starts before the literal cutoff may finish during the reserve.
         if !guard.deferred {
-            check_deadline(self.clock.now(), effective)?;
+            check_deadline(self.clock.now(), completion_deadline)?;
         }
         Self::programmatic_result(result, bytes.len())
     }
@@ -1949,8 +1948,6 @@ mod tests {
         assert!(writer.joined());
     }
 
-    /// The normative terminal conformance vectors of `SPEC.md` §9.2 are this test's inputs and
-    /// expected values, so the specification and the screen model cannot drift apart.
     mod spec_terminal_vectors {
         use crate::runtime::TerminalSize;
         use crate::runtime::transport::test_support::Observer;
@@ -1960,29 +1957,16 @@ mod tests {
         use serde_json::json;
         use std::collections::BTreeSet;
 
-        const SPEC: &str = include_str!("../../SPEC.md");
-        const VECTOR_FENCE: &str = "```vt-vector";
+        const VECTOR_PATH: &str = "spec/terminal-vectors.json";
+        const VECTOR_JSON: &str = include_str!("../../spec/terminal-vectors.json");
 
         fn spec_vectors() -> Vec<Value> {
-            let mut vectors = Vec::new();
-            let mut block: Option<String> = None;
-            for line in SPEC.lines() {
-                match &mut block {
-                    None if line.trim() == VECTOR_FENCE => block = Some(String::new()),
-                    None => {}
-                    Some(text) if line.trim() == "```" => {
-                        vectors.push(serde_json::from_str(text).unwrap_or_else(|error| {
-                            panic!("a vt-vector block is one JSON object: {error}: {text}")
-                        }));
-                        block = None;
-                    }
-                    Some(text) => {
-                        text.push_str(line);
-                        text.push('\n');
-                    }
-                }
-            }
-            assert!(block.is_none(), "every vt-vector block is closed");
+            let vectors: Vec<Value> = serde_json::from_str(VECTOR_JSON)
+                .unwrap_or_else(|error| panic!("{VECTOR_PATH}: {error}"));
+            assert!(
+                !vectors.is_empty(),
+                "{VECTOR_PATH}: expected a nonempty array"
+            );
             vectors
         }
 
@@ -2055,8 +2039,16 @@ mod tests {
                 &["row", "col"],
                 &["contents", "wide", "continuation", "fg", "bg", "faint"],
             );
-            let row = u16::try_from(expected["row"].as_u64().unwrap()).unwrap();
-            let col = u16::try_from(expected["col"].as_u64().unwrap()).unwrap();
+            let coordinate = |field| {
+                expected[field]
+                    .as_u64()
+                    .and_then(|value| u16::try_from(value).ok())
+                    .unwrap_or_else(|| {
+                        panic!("{id}: cell {field} must be a u16: {}", expected[field])
+                    })
+            };
+            let row = coordinate("row");
+            let col = coordinate("col");
             let cell = screen
                 .view()
                 .cell(row, col)
@@ -2077,10 +2069,7 @@ mod tests {
             }
         }
 
-        fn run_vector(vector: &Value) {
-            let id = vector["id"]
-                .as_str()
-                .unwrap_or_else(|| panic!("a vector names its id: {vector}"));
+        fn run_vector(vector: &Value, id: &str) {
             object_keys(
                 vector,
                 id,
@@ -2090,25 +2079,37 @@ mod tests {
             let mut terminal = TerminalState::new(size(&vector["rows"], &vector["cols"], id))
                 .unwrap_or_else(|error| panic!("{id}: {error}"));
             let mut observer = Observer::default();
-            let steps = vector["steps"].as_array().unwrap();
+            let steps = vector["steps"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{id}: steps is an array"));
             assert!(!steps.is_empty(), "{id}: steps is non-empty");
-            for step in steps {
-                let step_object = step.as_object().unwrap();
-                assert_eq!(step_object.len(), 1, "{id}: one action per step: {step}");
+            for (index, step) in steps.iter().enumerate() {
+                let context = format!("{id}: step {}", index + 1);
+                let step_object = step
+                    .as_object()
+                    .unwrap_or_else(|| panic!("{context}: object expected: {step}"));
+                assert_eq!(
+                    step_object.len(),
+                    1,
+                    "{context}: one action per step: {step}"
+                );
                 if let Some(hex) = step.get("feed_hex") {
-                    let bytes = hex_bytes(hex.as_str().unwrap(), id);
+                    let hex = hex
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{context}: feed_hex is a string: {step}"));
+                    let bytes = hex_bytes(hex, &context);
                     terminal
                         .feed_observed(&bytes, &mut observer)
-                        .unwrap_or_else(|error| panic!("{id}: {error}"));
+                        .unwrap_or_else(|error| panic!("{context}: {error}"));
                 } else if let Some(resize) = step.get("resize") {
-                    let [rows, cols] = resize.as_array().unwrap().as_slice() else {
-                        panic!("{id}: resize is [ROWS, COLS]: {step}")
+                    let Some([rows, cols]) = resize.as_array().map(Vec::as_slice) else {
+                        panic!("{context}: resize is [ROWS, COLS]: {step}")
                     };
                     terminal
-                        .resize(size(rows, cols, id))
-                        .unwrap_or_else(|error| panic!("{id}: {error}"));
+                        .resize(size(rows, cols, &context))
+                        .unwrap_or_else(|error| panic!("{context}: {error}"));
                 } else {
-                    panic!("{id}: a step is feed_hex or resize: {step}");
+                    panic!("{context}: a step is feed_hex or resize: {step}");
                 }
             }
             if let Some(observations) = vector.get("observations") {
@@ -2145,7 +2146,10 @@ mod tests {
             });
             for (key, value) in expect.as_object().unwrap() {
                 if key == "cells" {
-                    for cell in value.as_array().unwrap() {
+                    let cells = value
+                        .as_array()
+                        .unwrap_or_else(|| panic!("{id}: cells is an array: {value}"));
+                    for cell in cells {
                         assert_cell(&screen, cell, id);
                     }
                 } else {
@@ -2157,15 +2161,16 @@ mod tests {
         #[test]
         fn the_screen_model_meets_every_terminal_conformance_vector_of_the_specification() {
             let vectors = spec_vectors();
-            assert!(!vectors.is_empty(), "SPEC.md §9.2 holds vt-vector blocks");
             let mut ids = BTreeSet::new();
-            for vector in &vectors {
-                assert!(
-                    ids.insert(vector["id"].to_string()),
-                    "vector ids are unique: {}",
-                    vector["id"]
-                );
-                run_vector(vector);
+            for (index, vector) in vectors.iter().enumerate() {
+                let id = vector["id"].as_str().unwrap_or_else(|| {
+                    panic!(
+                        "{VECTOR_PATH}: vector {} needs a string ID: {vector}",
+                        index + 1
+                    )
+                });
+                assert!(ids.insert(id), "{VECTOR_PATH}: duplicate vector ID {id}");
+                run_vector(vector, id);
             }
         }
     }

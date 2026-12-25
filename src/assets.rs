@@ -489,7 +489,24 @@ test("a failed pause reports its cause without hiding the queue failure", async 
   h.faults.pause = Error("pause write failed")
   await assert.rejects(h.command("objective"), /queue rejected/)
   assert.ok(diagnostic.mock.calls.some(call => call.arguments.some(value => String(value).includes("pause write failed"))))
-  assert.equal(h.goal().status, "active")
+  assert.deepEqual(h.goal(), {
+    objective: "objective", status: "active", generation: 1, continuations: 1, idle_streak: 0,
+  })
+  assert.equal(h.storage.get("goal-generation/goal-session"), 2)
+  assert.match(h.entries.get("cafleet-goal"), /active.*objective/)
+  assert.deepEqual(h.items, [])
+})
+
+test("instruction entry failure retains the stored goal without enqueuing a continuation", async () => {
+  const h = await host()
+  const error = Error("instruction entry failed")
+  h.faults.put = error
+  await assert.rejects(h.command("new objective"), observed => observed === error)
+  assert.deepEqual(h.goal(), {
+    objective: "new objective", status: "active", generation: 1, continuations: 1, idle_streak: 0,
+  })
+  assert.equal(h.entries.size, 0)
+  assert.deepEqual(h.items, [])
 })
 
 for (const fault of ["read", "put"]) {

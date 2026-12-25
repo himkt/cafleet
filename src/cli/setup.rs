@@ -941,7 +941,7 @@ fn member_runtime_check(
         ObservationProbe::Answered(Some(health), _) => {
             let observation = format!(
                 "run={run_id} observation={}",
-                health.eligibility.rendering()
+                String::from(health.eligibility)
             );
             if health.degraded {
                 let degraded = format!(

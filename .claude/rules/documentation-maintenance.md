@@ -6,30 +6,27 @@ numbering/format rules live in the shared [design-document guidelines](../../ass
 
 ## Documentation owners and update triggers
 
-Update each affected owner in the same design cycle. For implementation, edit `SPEC.md` first, then site pages, README, bundled skills and project rules. Begin code changes once those surfaces agree.
+Update each affected owner in the same design cycle. Define a changed contract and its evidence first, then update the guide, site pages, README, bundled skills and project rules that help readers apply it. Begin implementation once those surfaces agree.
 
 | Reader and owner | Content and update trigger |
 |---|---|
-| Reimplementers — `SPEC.md` | Update every changed observable contract, including CLI validation and output, errors, environment, storage, wire formats, runtime, multiplexer and backend behavior. §6.7 owns role requirements and eligibility, Director extensions, spawn argv, model and effort validation, permission posture, presets and host evidence. |
+| Reimplementers — `spec/` | Update changed observable contracts in the owning Lean declarations and link public entry points from the guide. Update executable inputs and independent evidence for the behavior they cover. |
 | Users — `docs/` | Update features, concepts and the setup, configuration or decisions users perform. Give a new architectural axis its own Concepts page and keep recommended user permission profiles and backend differences in the site. |
 | New users — `README.md` | Use the `update-readme` skill when the pitch, installation steps, release assets, first-fleet guide, site landing page or specification destination changes. |
 | Agents — `assets/skills/` | Update the CLI reference when a command fact an agent acts on changes, including invocations, flags, required arguments, environment, output, errors and next commands. Role sections own procedures and link the CLI reference for command behavior. |
 | Backend-specific agent instructions — `assets/skills/cafleet/coding-agents.md` | Update the [runtime overlay](#coding-agent-overlay) when a backend-specific binding or capability changes. |
 | Contributors — `docs/docs/contributing.md` and `.claude/rules/` | Update the contributor guide for implementation, build, test and release changes, and the owning project rule for a changed convention. |
 
-Use the `update-readme` skill to reconcile SPEC with the shipped CLI. SPEC stands alone for reimplementation and conformance testing. Specify external contracts such as SQLite tables, embedded asset paths, multiplexer and backend programs, and extension host APIs in implementation-neutral terms. Restate behavior that a library defines incidentally. Keep deployed skills self-contained within the installed skill tree and SPEC independent of the site.
+Use the `update-readme` skill to reconcile the specification with the shipped CLI. The specification and matching release inputs suffice for reimplementation and conformance testing. Express observable decisions in Lean, including behavior that an implementation library supplies. Keep deployed skills self-contained within the installed skill tree and the specification independent of the site.
 
-`SPEC.md` edits preserve its section numbering (an empty numbered section is removed without renumbering the others) and contract-level detail, and stay descriptive — specification only, no recommendations or implementation advice. Paths that are part of a specified contract (the embedded `assets/` tree, embedded preset paths and their install targets) are `SPEC.md` content.
+| Artifact | Owns |
+|---|---|
+| [`spec/SPEC.md`](../../spec/SPEC.md) | Purpose, vocabulary, actors, boundaries, external assumptions, release inputs and links to the contracts and evidence. Preserve section numbering and linked headings for navigation. |
+| `spec/lean/Spec/` | Observable decisions and proofs, including exact CLI streams and diagnostics, transport, storage decisions and use of release inputs. Connect each decision to a public conformance entry point. |
+| [`spec/schema.sql`](../../spec/schema.sql) | Executable SQLite DDL and physical constraints. |
+| [`spec/terminal-vectors.json`](../../spec/terminal-vectors.json) and `assets/conformance/screens/` | Ordered terminal examples and native observations. Lean owns how to validate, replay and compare them. |
 
-Each `SPEC.md` fact class has one owning section. Every other section keeps only its own interaction with the fact plus a `§` pointer to the owner.
-
-| Fact class | Owning section | Other sections |
-|---|---|---|
-| CLI surface: synopsis, flags, validation order, output fields | §6.3 CLI | Module, runtime and multiplexer sections keep their behavior plus `§6.3 <heading>` |
-| Broker, multiplexer, runtime and backend behavior | Its module section (§6.1–§6.9) | §6.3 keeps the command-level outcome plus a `§` pointer |
-| Verbatim error strings | §6.3 `#### Error Messages`; backend contract errors in §6.7 `#### Contract error strings` | Action prose cites the row |
-| Table columns, enums, nullability, CHECKs, indexes | §8 exact DDL | §6.9 states runtime semantics only: identity, retention, transactional checks, privacy, claim release, audit immutability |
-| Cross-cutting policy | Its §6 owner | §7 keeps a `§` pointer and states only the policy no §6 section owns |
+Link public declarations by fully qualified name in the guide and apply `[spec_entry]` in their defining modules. When a sentence would change which executions conform, express that constraint in its Lean owner and link the declaration from the guide. Follow the [proof and runtime checks](../../docs/docs/contributing.md#proofs-and-runtime-evidence) before completing a contract change.
 
 ## Audiences and paths
 
@@ -45,7 +42,7 @@ user-visible artifacts, never in terms of where the implementation lives.
 - When a page needs to say where a protocol or catalog is defined, attribute
   it to the shipping artifact the reader has ("part of the cafleet skill",
   "bundled with every deployed skill replica") without the repo-internal file
-  path, or link the owning `SPEC.md` section for an exact contract.
+  path, or link the specification guide topic that indexes the exact contract.
 - When removing a path mention, replace it with a self-contained explanation
   of the behavior or a link to the page that owns the fact — never a bare
   deletion that leaves the sentence emptier.
@@ -78,8 +75,8 @@ Use at least two data rows in every table and at most two sentences per cell. Mo
 An enumeration that would otherwise appear on more than one page gets exactly
 one **owning page** carrying the table. Every other mention is a **link plus a
 one-clause summary** — enough for the reader to know whether to follow it, never
-a restatement of the owned attributes. `SPEC.md` applies the same rule between its
-sections, with a `§` reference as the link.
+a restatement of the owned attributes. In the specification, link from the guide
+to the declaration or input that owns the enumeration.
 
 Two rules keep the non-owning mentions honest:
 
@@ -110,7 +107,7 @@ Use the [Template](#template) for each backend in [coding-agents.md](../../asset
 
 Only [cafleet-model-list-refresh](../skills/cafleet-model-list-refresh/SKILL.md) updates catalogs, provenance and context notes, canonical Role defaults and the shared freshness date. Refresh model data from official sources at least every 30 days. Preserve that date during structural edits.
 
-Runtime documentation owns bindings, bound notes, worked resolutions and role eligibility. Whenever backend terminal behavior or supporting evidence changes, recheck both roles through the [contributor procedure](../../docs/docs/contributing.md#extend-a-coding-agent-backend), including Director delivery probes on both multiplexers. Verify extension goals live against the [goal requirement](../../SPEC.md#goal-requirement). Keep dated evidence in the candidate design, publish verdicts and goal mechanisms in [SPEC §6.7](../../SPEC.md#role-eligibility), declare the frontend and minimum version in [SPEC PTY delivery requirement](../../SPEC.md#pty-delivery-requirement) and give installed agents actionable caveats in the Template’s Role eligibility Basis cells.
+Runtime documentation owns bindings, bound notes, worked resolutions and role eligibility. Whenever backend terminal behavior or supporting evidence changes, recheck both roles through the [contributor procedure](../../docs/docs/contributing.md#extend-a-coding-agent-backend), including Director delivery probes on both multiplexers. Verify extension goals live against the [goal requirement](../../spec/SPEC.md#goal-requirement). Keep dated evidence in the candidate design, publish verdicts and goal mechanisms in [SPEC §6.7](../../spec/SPEC.md#role-eligibility), declare the frontend and minimum version in [SPEC PTY delivery requirement](../../spec/SPEC.md#pty-delivery-requirement) and give installed agents actionable caveats in the Template’s Role eligibility Basis cells.
 
 ### How the base and overlay connect
 
@@ -138,4 +135,4 @@ Use a `Note | Applies at` table, one caveat per row. Every Applies-at cell names
 
 #### Role eligibility
 
-Use a `Role | Eligible | Basis` table with one Director row and one Member row. Set Eligible to `yes` only when all [role requirements](../../SPEC.md#role-requirements) hold. For `no`, name each unmet requirement and its observed failure or mark it "not established". Give the Director’s goal source (`native` or `extension`) and minimum PTY version, and the Member’s measured approval coverage. Include runtime caveats that affect agent actions for each role.
+Use a `Role | Eligible | Basis` table with one Director row and one Member row. Set Eligible to `yes` only when all [role requirements](../../spec/SPEC.md#role-requirements) hold. For `no`, name each unmet requirement and its observed failure or mark it "not established". Give the Director’s goal source (`native` or `extension`) and minimum PTY version, and the Member’s measured approval coverage. Include runtime caveats that affect agent actions for each role.

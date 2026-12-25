@@ -8,6 +8,7 @@ pty = ["dep:filedescriptor", "dep:nix", "dep:portable-pty", "dep:rustix"]
 
 [dependencies]
 vt100 = "0.18.1"
+vte = { version = "0.15", default-features = false }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 filedescriptor = { version = "0.8", optional = true }

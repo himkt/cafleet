@@ -35,8 +35,22 @@ impl vt100::Callbacks for Callbacks {
     }
 }
 
+#[derive(Default)]
+struct InsertCells(bool);
+
+impl vte::Perform for InsertCells {
+    fn csi_dispatch(&mut self, _: &vte::Params, intermediates: &[u8], _: bool, action: char) {
+        self.0 = intermediates.is_empty() && action == '@';
+    }
+
+    fn terminated(&self) -> bool {
+        self.0
+    }
+}
+
 pub struct ScreenModel {
     parser: vt100::Parser<Callbacks>,
+    sequences: vte::Parser,
 }
 
 impl ScreenModel {
@@ -51,6 +65,7 @@ impl ScreenModel {
         let (rows, cols) = grid_size(size)?;
         Ok(Self {
             parser: vt100::Parser::new_with_callbacks(rows, cols, 0, Callbacks(Box::new(handler))),
+            sequences: vte::Parser::new(),
         })
     }
 
@@ -63,9 +78,31 @@ impl ScreenModel {
             .take_while(|&&byte| matches!(byte, 0x80..=0xbf))
             .count();
         for byte in &bytes[..continuation_bytes] {
-            self.parser.process(std::slice::from_ref(byte));
+            self.process(std::slice::from_ref(byte));
         }
-        self.parser.process(&bytes[continuation_bytes..]);
+        self.process(&bytes[continuation_bytes..]);
+    }
+
+    fn process(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let mut insert = InsertCells::default();
+            let consumed = self.sequences.advance_until_terminated(&mut insert, bytes);
+            let (chunk, rest) = bytes.split_at(consumed);
+            self.parser.process(chunk);
+            bytes = rest;
+            if insert.0 {
+                let screen = self.view();
+                let (row, col) = screen.cursor_position();
+                if screen
+                    .cell(row, col)
+                    .is_some_and(|cell| cell.is_wide_continuation())
+                {
+                    // vt100 marks the first inserted blank as a continuation. Deleting
+                    // and reinserting it clears the cut pair and restores the suffix.
+                    self.parser.process(b"\x1b[P\x1b[@");
+                }
+            }
+        }
     }
 
     pub fn feed_observed<B>(
@@ -256,6 +293,13 @@ mod tests {
     use crate::Size;
 
     #[test]
+    fn unicode_17_uses_one_cell_for_u18cd6() {
+        let mut model = ScreenModel::new(Size { rows: 1, cols: 4 }).unwrap();
+        model.feed("\u{18cd6}".as_bytes());
+        assert_eq!(model.view().cursor_position(), (0, 1), "U+18CD6");
+    }
+
+    #[test]
     fn fragmented_utf8_and_csi_resume_at_every_byte_boundary() {
         let bytes = "\x1b[2;3H界e\u{301} ✓".as_bytes();
         for split in 0..=bytes.len() {
@@ -269,6 +313,64 @@ mod tests {
                 "split at {split}"
             );
             assert_eq!(view.cursor_position(), (1, 7), "split at {split}");
+        }
+    }
+
+    #[test]
+    fn insert_and_delete_cells_clear_a_cut_wide_pair_across_split_input() {
+        use super::Color::{Default, Indexed};
+
+        let prefix = "\x1b[1;3;4;7;31;44m界\x1b[0;32mZ\x1b[0;2;35;46m\x1b[1;2H";
+        for (name, final_byte, suffix_col, blank_cols, expected_text) in [
+            ("DCH", 'P', 1, [2, 3], " Z  !"),
+            ("ICH", '@', 3, [1, 2], "   Z!"),
+        ] {
+            let input = format!("{prefix}\x1b[1{final_byte}\x1b[1;5H!");
+            let bytes = input.as_bytes();
+            for split in 0..=bytes.len() {
+                let case = format!("{name}, split at {split}");
+                let mut model = ScreenModel::new(Size { rows: 2, cols: 6 }).unwrap();
+                model.feed(&bytes[..split]);
+                model.feed(&bytes[split..]);
+                let view = model.view();
+                let cell = |col| view.cell(0, col).unwrap();
+
+                let lead = cell(0);
+                assert_eq!(lead.contents(), "", "{case}");
+                assert!(!lead.is_wide() && !lead.is_wide_continuation(), "{case}");
+                assert_eq!(
+                    (lead.fgcolor(), lead.bgcolor()),
+                    (Indexed(1), Indexed(4)),
+                    "{case}"
+                );
+                assert!(
+                    lead.bold() && lead.italic() && lead.underline() && lead.inverse(),
+                    "{case}"
+                );
+                assert!(!lead.dim(), "{case}");
+
+                let default = cell(5);
+                for col in blank_cols {
+                    assert_eq!(cell(col), default, "{case}, column {col}");
+                }
+                let suffix = cell(suffix_col);
+                assert_eq!(suffix.contents(), "Z", "{case}");
+                assert_eq!(
+                    (suffix.fgcolor(), suffix.bgcolor()),
+                    (Indexed(2), Default),
+                    "{case}"
+                );
+                let continued = cell(4);
+                assert_eq!(continued.contents(), "!", "{case}");
+                assert_eq!(
+                    (continued.fgcolor(), continued.bgcolor()),
+                    (Indexed(5), Indexed(6)),
+                    "{case}"
+                );
+                assert!(continued.dim(), "{case}");
+                assert_eq!(view.contents(), expected_text, "{case}");
+                assert_eq!(view.cursor_position(), (0, 5), "{case}");
+            }
         }
     }
 

@@ -5,6 +5,7 @@ use crate::output::format_json;
 use crate::runtime::system::read_stdin;
 use clap::Parser;
 use clap::Subcommand;
+use clap::error::{ContextKind, ContextValue, ErrorKind};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::ffi::OsString;
@@ -86,7 +87,7 @@ pub(crate) fn is_launch_argv(argv: &[String]) -> crate::error::Result<bool> {
 }
 
 fn run_args(args: impl IntoIterator<Item = OsString>) -> Result<(), CafleetError> {
-    let args = CliArgs::parse_from(args);
+    let args = CliArgs::try_parse_from(args).unwrap_or_else(|error| exit_parse_error(error));
     match args.command {
         Command::Launch { native } => {
             let code = crate::runtime::director::run(
@@ -97,6 +98,59 @@ fn run_args(args: impl IntoIterator<Item = OsString>) -> Result<(), CafleetError
             std::process::exit(code)
         }
         command => dispatch(&Settings::new(args.database_url)?, command),
+    }
+}
+
+fn exit_parse_error(error: clap::Error) -> ! {
+    let Some(mut headline) = parse_error_headline(&error) else {
+        error.exit();
+    };
+    if let Some(ContextValue::StyledStr(usage)) = error.get(ContextKind::Usage) {
+        headline.push_str(&format!("\n\n{usage}"));
+    }
+    headline.push_str("\n\nFor more information, try '--help'.\n");
+    clap::Error::raw(error.kind(), headline).exit()
+}
+
+fn parse_error_headline(error: &clap::Error) -> Option<String> {
+    match error.kind() {
+        ErrorKind::MissingRequiredArgument => {
+            let ContextValue::Strings(arguments) = error.get(ContextKind::InvalidArg)? else {
+                return None;
+            };
+            Some(format!(
+                "the following required arguments were not provided: {}",
+                arguments.join(", ")
+            ))
+        }
+        ErrorKind::ArgumentConflict => {
+            let ContextValue::String(argument) = error.get(ContextKind::InvalidArg)? else {
+                return None;
+            };
+            let ContextValue::Strings(prior) = error.get(ContextKind::PriorArg)? else {
+                return None;
+            };
+            Some(format!(
+                "the argument '{argument}' cannot be used with: {}",
+                prior.join(", ")
+            ))
+        }
+        ErrorKind::InvalidValue => {
+            let ContextValue::String(argument) = error.get(ContextKind::InvalidArg)? else {
+                return None;
+            };
+            let ContextValue::String(value) = error.get(ContextKind::InvalidValue)? else {
+                return None;
+            };
+            let ContextValue::Strings(choices) = error.get(ContextKind::ValidValue)? else {
+                return None;
+            };
+            Some(format!(
+                "invalid value '{value}' for '{argument}' (possible values: {})",
+                choices.join(", ")
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -581,6 +635,79 @@ mod tests {
             let conflict = usage_error(&args);
             assert_eq!(conflict.exit_code(), 2, "{line}");
             assert_eq!(conflict.kind(), ErrorKind::ArgumentConflict, "{line}");
+        }
+    }
+
+    #[test]
+    fn parse_errors_name_the_offending_arguments_on_the_first_stderr_line() {
+        use crate::coding_agent::CodingAgent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings::for_database(&dir.path().join("absent.db"));
+        let mut fixed_value_details = vec!["--coding-agent", "bogus"];
+        fixed_value_details.extend(CodingAgent::all().iter().map(|agent| agent.name()));
+        let cases = [
+            ("member show", &["<MEMBER_ID>"][..]),
+            (
+                "message send --to-member-id 2 hello",
+                &["--from-member-id", "<FROM_MEMBER_ID>"],
+            ),
+            (
+                "message send --from-member-id 1 --to-member-id 2",
+                &["TEXT", "--file"],
+            ),
+            (
+                "message send --from-member-id 1 --to-member-id 2 hi --file -",
+                &["TEXT", "--file"],
+            ),
+            ("setup --coding-agent bogus", &fixed_value_details),
+        ];
+        let mut failures = Vec::new();
+        for (line, details) in cases {
+            let (output, _) = isolated_cli_with(&settings, &words(line), &[], &[]);
+            assert_eq!(output.status.code(), Some(2), "{line}: {output:?}");
+            assert!(output.stdout.is_empty(), "{line}: {output:?}");
+            let stderr = std::str::from_utf8(&output.stderr).unwrap();
+            let first_line = stderr.lines().next().expect("a parse error writes stderr");
+            if !first_line.starts_with("error: ")
+                || !details.iter().all(|detail| first_line.contains(detail))
+            {
+                failures.push(format!(
+                    "{line}: expected {details:?} on line one\n{stderr}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn database_url_uses_the_deepest_level_and_rejects_same_level_repeats() {
+        for (line, expected) in [
+            ("cafleet --database-url root fleet list", "root"),
+            (
+                "cafleet --database-url root fleet --database-url group list",
+                "group",
+            ),
+            (
+                "cafleet --database-url root fleet --database-url group list --database-url leaf",
+                "leaf",
+            ),
+        ] {
+            let parsed = CliArgs::try_parse_from(words(line)).unwrap();
+            assert_eq!(parsed.database_url.as_deref(), Some(expected), "{line}");
+        }
+        for line in [
+            "--database-url a --database-url b fleet list --database-url leaf",
+            "--database-url root fleet --database-url a --database-url b list",
+            "--database-url root fleet list --database-url a --database-url b",
+        ] {
+            let error = usage_error(&words(line));
+            assert_eq!(error.exit_code(), 2, "{line}");
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{line}");
+            assert!(
+                error.to_string().contains("--database-url"),
+                "{line}: {error}"
+            );
         }
     }
 

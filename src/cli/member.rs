@@ -857,7 +857,7 @@ pub(crate) fn show_runtime(
     diagnostics: &[RunnerDiagnosticEntry],
 ) -> Value {
     let (observation, error) = match probe {
-        ObservationProbe::Answered(Some(health), _) => (observation_json(health), Value::Null),
+        ObservationProbe::Answered(Some(health), _) => (json!(health), Value::Null),
         ObservationProbe::Failed(message) => (Value::Null, json!(message)),
         ObservationProbe::Skipped | ObservationProbe::Answered(None, _) => {
             (Value::Null, Value::Null)
@@ -876,14 +876,6 @@ pub(crate) fn show_runtime(
     runtime
 }
 
-fn observation_json(health: &ObservationHealth) -> Value {
-    json!({"visibility":health.visibility.as_str(),"eligibility":health.eligibility.rendering(),
-        "degraded":health.degraded,"diagnostic":health.diagnostic,
-        "writer_diagnostic":health.writer_diagnostic,"pending_count":health.pending_count,
-        "gap_count":health.gap_count,"gap_open_since":health.gap_open_since,
-        "geometry":health.geometry})
-}
-
 fn diagnostic_json(entry: &RunnerDiagnosticEntry) -> Value {
     json!({"source":entry.source.as_str(),"message":entry.message,"first_at":entry.first_at,
         "last_at":entry.last_at,"count":entry.count})
@@ -896,7 +888,7 @@ pub(crate) fn observation_suffix(probe: &ObservationProbe) -> String {
         ObservationProbe::Answered(None, _) => " observation=pending".to_owned(),
         ObservationProbe::Answered(Some(health), _) => format!(
             " observation={}{}{}",
-            health.eligibility.rendering(),
+            String::from(health.eligibility),
             if health.degraded { " degraded" } else { "" },
             health
                 .geometry
@@ -1475,6 +1467,146 @@ esac"#;
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap()
+    }
+
+    #[test]
+    #[ignore = "owned subprocess entry for wrapped CLI termination signals"]
+    fn wrapped_input_signal_child() {
+        use nix::sys::pthread::pthread_kill;
+        use nix::sys::signal::{SigSet, Signal};
+        use std::io::Read;
+        use std::os::unix::thread::JoinHandleExt;
+
+        let args: Vec<String> =
+            serde_json::from_str(&std::env::var("CAFLEET_TEST_WRAPPED_SIGNAL_ARGS").unwrap())
+                .unwrap();
+        let cli = std::thread::spawn(move || {
+            let mut termination = SigSet::empty();
+            termination.add(Signal::SIGTERM);
+            termination.thread_unblock().unwrap();
+            let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+            let result = crate::cli::test_support::run_cli(&args);
+            panic!("wrapped input returned with SIGTERM pending: {result:?}");
+        });
+        std::io::stdin().read_exact(&mut [0]).unwrap();
+        // Queue SIGTERM for the thread that owns and restores the deferral mask.
+        pthread_kill(cli.as_pthread_t(), Signal::SIGTERM).unwrap();
+        std::fs::write(
+            std::env::var_os("CAFLEET_TEST_WRAPPED_SIGNAL_ACK").unwrap(),
+            [],
+        )
+        .unwrap();
+        cli.join().unwrap();
+    }
+
+    #[test]
+    fn wrapped_prompt_and_exec_defer_sigterm_until_the_runner_reply() {
+        use crate::runtime::control::test_support::{
+            SilentServer, activate, health, read_fixture_request,
+        };
+        use crate::runtime::service::test_support::observation_services::wait_until;
+        use crate::runtime::service::test_support::wire_frame;
+        use crate::runtime::system::test_support::TestChild;
+        use nix::sys::signal::Signal;
+        use std::io::{ErrorKind, Write};
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Command as Process, Stdio};
+
+        let mut fixture = crate::runtime::test_support::Fixture::new();
+        let (artifacts, _lock) = activate(&mut fixture);
+        let server = SilentServer::start(&artifacts.paths.control_socket).0;
+        let accept = || {
+            let mut accepted = None;
+            wait_until(|| match server.accept() {
+                Ok((peer, _)) => {
+                    accepted = Some(peer);
+                    true
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => false,
+                Err(error) => panic!("wrapped input control accept: {error}"),
+            });
+            let peer = accepted.unwrap();
+            peer.set_write_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            peer
+        };
+        let database = settings(&fixture.conn).database_url;
+        let member = fixture.run.member_id.to_string();
+        let caller = format!("--from-member-id={}", fixture.run.director_member_id);
+        let mut premature = Vec::new();
+        for (verb, literal) in [("prompt", "ask"), ("exec", "pwd")] {
+            let args = [
+                "--database-url",
+                &database,
+                "member",
+                verb,
+                &member,
+                &caller,
+                literal,
+            ];
+            let signal_ack = fixture._dir.path().join(format!("{verb}-signal-ack"));
+            let mut child = TestChild::new(
+                Process::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        test_path!(wrapped_input_signal_child),
+                        "--ignored",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env_clear()
+                    .env("HOME", fixture._dir.path())
+                    .env("CAFLEET_TEST_WRAPPED_SIGNAL_ACK", &signal_ack)
+                    .env(
+                        "CAFLEET_TEST_WRAPPED_SIGNAL_ARGS",
+                        serde_json::to_string(&args).unwrap(),
+                    )
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            let mut probe = accept();
+            assert_eq!(read_fixture_request(&mut probe)["kind"], "health", "{verb}");
+            probe
+                .write_all(&wire_frame(&json!({
+                    "protocol_version":1, "result":health(&fixture.run)
+                })))
+                .unwrap();
+            drop(probe);
+            let mut submission = accept();
+            let request = read_fixture_request(&mut submission);
+            assert_eq!(request["kind"], format!("submit_{verb}"), "{verb}");
+            assert_eq!(request["literal"], literal, "{verb}");
+            assert!(child.try_wait().unwrap().is_none(), "{verb}");
+            child.stdin.take().unwrap().write_all(b"t").unwrap();
+            wait_until(|| signal_ack.exists() || child.try_wait().unwrap().is_some());
+            if let Some(status) = child
+                .poll_until(Instant::now() + Duration::from_millis(150))
+                .unwrap()
+            {
+                premature.push((verb, status));
+                continue;
+            }
+            submission
+                .write_all(&wire_frame(&json!({
+                    "protocol_version":1, "error":"controlled runner reply"
+                })))
+                .unwrap();
+            let status = child
+                .poll_until(Instant::now() + Duration::from_secs(2))
+                .unwrap()
+                .unwrap_or_else(|| panic!("{verb} did not terminate after the runner reply"));
+            assert_eq!(
+                status.signal(),
+                Some(Signal::SIGTERM as i32),
+                "{verb}: {status}"
+            );
+        }
+        assert!(
+            premature.is_empty(),
+            "wrapped input terminated before its runner reply: {premature:?}"
+        );
     }
 
     #[test]

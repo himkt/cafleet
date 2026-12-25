@@ -422,6 +422,54 @@ mod tests {
     }
 
     #[test]
+    fn equal_preview_counters_decode_and_retire_but_fail_live_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = initialized_file_conn(&dir);
+        let (mut head, mut reservation) = enqueue(&mut conn);
+        let id = head.message_id;
+        assert_eq!(
+            conn.execute(
+                "UPDATE messages SET preview_total=1, preview_written=1, preview_reserved_at=?1 WHERE message_id=?2",
+                params![RESERVED, id],
+            )
+            .unwrap(),
+            1
+        );
+        let url = format!("sqlite:///{}", conn.path().unwrap());
+        drop(conn);
+
+        let mut conn = crate::db::connect(&url).unwrap();
+        assert_eq!(get_message(&conn, id).unwrap(), head);
+        reservation.total = 1;
+        reservation.written = 1;
+        let changes = conn.total_changes();
+        let tx = conn.transaction_with_behavior(Immediate).unwrap();
+        let error = reservation.validate(&tx, RESERVED).unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!("invalid preview progress 1 of 1 for message {id}")
+        );
+        assert_eq!(tx.total_changes(), changes);
+        assert_eq!(counters(&tx, id), (1, 1, Some(RESERVED.into())));
+        assert_eq!(get_message(&tx, id).unwrap(), head);
+
+        let evidence = PreviewAttempt {
+            reservation,
+            reserved_at: RESERVED.into(),
+            attempted_at: WRITTEN.into(),
+        };
+        assert_eq!(
+            retire_preview(&tx, reservation.recipient, Some(&evidence)).unwrap(),
+            Some(id)
+        );
+        tx.commit().unwrap();
+        head.status = MessageStatus::Uncertain;
+        head.status_timestamp = WRITTEN.into();
+        assert_eq!(get_message(&conn, id).unwrap(), head);
+        assert_eq!(counters(&conn, id), (0, 0, None));
+    }
+
+    #[test]
     fn retiring_a_preview_uses_the_attempt_time_for_matching_live_evidence() {
         for (name, evidence_recipient, evidence_message, total, written, reserved_at, expected) in [
             ("exact reservation", 0, 0, 2, 1, RESERVED, WRITTEN),
@@ -524,9 +572,16 @@ mod tests {
         let tx = conn.transaction_with_behavior(Immediate).unwrap();
         reservation.reserve(&tx, RESERVED).unwrap();
         tx.execute(
-            "UPDATE messages SET created_at='2000-01-01T00:00:00+00:00' WHERE message_id IN (?1, ?2)",
+            "UPDATE messages SET created_at='2026-01-01T01:00:00+02:00' WHERE message_id=?1",
+            [head.message_id],
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE messages SET created_at='2026-01-01T00:00:00Z' WHERE message_id IN (?1, ?2)",
             [first, second],
-        ).unwrap();
+        )
+        .unwrap();
+        let head = get_message(&tx, head.message_id).unwrap();
         assert_eq!(
             queued_head_id(&tx, recipient).unwrap(),
             Some(head.message_id)
