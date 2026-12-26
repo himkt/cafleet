@@ -4,9 +4,13 @@ use crate::broker::MessageStatus;
 use crate::error::CafleetError;
 use crate::time::now_stamp;
 use rusqlite::Connection;
+use rusqlite::Error;
 use rusqlite::OptionalExtension;
+use rusqlite::Row;
 use rusqlite::Transaction;
 use rusqlite::params;
+use rusqlite::types::FromSql;
+use rusqlite::types::Type;
 
 pub(crate) const MESSAGE_COLUMNS: &str =
     "message_id, from_member_id, to_member_id, created_at, status_state, status_timestamp, text";
@@ -201,15 +205,35 @@ pub(crate) fn retire_preview(
         .optional()?)
 }
 
-pub(crate) fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
+fn message_column<T: FromSql>(row: &Row<'_>, column: &str) -> rusqlite::Result<T> {
+    row.get(column).map_err(|error| {
+        let (index, storage_type, description) = match error {
+            Error::Utf8Error(index, _) => (index, Type::Text, "not valid UTF-8"),
+            Error::InvalidColumnType(index, _, storage_type) => {
+                (index, storage_type, "unexpected SQLite value")
+            }
+            other => return other,
+        };
+        Error::FromSqlConversionFailure(
+            index,
+            storage_type,
+            Box::new(CafleetError::InvalidStoredValue {
+                field: format!("messages.{column}"),
+                value: description.into(),
+            }),
+        )
+    })
+}
+
+pub(crate) fn map_message_row(row: &Row<'_>) -> rusqlite::Result<MessageRecord> {
     Ok(MessageRecord {
-        message_id: row.get(0)?,
-        from_member_id: row.get(1)?,
-        to_member_id: row.get(2)?,
-        created_at: row.get(3)?,
-        status: row.get(4)?,
-        status_timestamp: row.get(5)?,
-        text: row.get(6)?,
+        message_id: message_column(row, "message_id")?,
+        from_member_id: message_column(row, "from_member_id")?,
+        to_member_id: message_column(row, "to_member_id")?,
+        created_at: message_column(row, "created_at")?,
+        status: message_column(row, "status_state")?,
+        status_timestamp: message_column(row, "status_timestamp")?,
+        text: message_column(row, "text")?,
     })
 }
 
