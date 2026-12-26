@@ -2051,6 +2051,24 @@ private def checkRequestProcessLoss : IO Unit := do
 
 #eval checkRequestProcessLoss
 
+open Runner Runner.WriteBoundary in
+private def recordedWriteReceipt (before : State) (turn : Runner.Turn)
+    (binding : Binding) : IO WriteBoundary.Receipt := do
+  let [issue] := issued before turn
+    | throw <| IO.userError "Runner.WriteBoundary: expected one notification write"
+  let some proof := issue.state.drainProof
+    | throw <| IO.userError "Runner.WriteBoundary: missing the notification drain evidence"
+  let state := issue.state
+  let owner := state.scenario.owner
+  let activity : Activity := ⟨state.outer.editorGeneration, proof.humanGeneration, proof.pointerGeneration,
+    state.outer.submitGeneration, proof.resizeSeq⟩
+  let anchor : Anchor := ⟨binding, activity, true, 0, turn.now + 200⟩
+  let transaction : Transaction := ⟨.immediate, 0, turn.now, owner.database, .verified owner, binding,
+    state.queued, false, false⟩
+  let clocks : Readiness := ⟨proof.instanceId, proof.turn, turn.now, turn.now, turn.now, .wouldBlock, .wouldBlock⟩
+  return ⟨issue.id, issue.write, anchor, ⟨some transaction, activity, 0, clocks, false, false⟩⟩
+
+open Runner.WriteBoundary in
 private def checkQuietEnterDraftGuard : IO Unit := do
   let fixture := Runner.Witness.pendingAccounting .member
   let some original := fixture.turns.head?
@@ -2094,9 +2112,29 @@ private def checkQuietEnterDraftGuard : IO Unit := do
       now := 600050
       drain := some (Runner.DrainInput.quiescent 600050)
       replies := if permitted then [⟨saved.nextId, .ptyWrite write, .outstanding⟩] else [] }
-    let (_, atQuiet) ← run "at the quiet deadline" saved deadline
+    let (afterQuiet, atQuiet) ← run "at the quiet deadline" saved deadline
     expectExact s!"Runner.evaluate: quiet deadline for {repr draft}" (submitRequests atQuiet)
       (if permitted then [(saved.nextId, write)] else [])
+    if permitted then
+      let placement : Storage.Placement := ⟨fixture.scenario.recipient, "session", "server", "tmux",
+        "codex", opening.wallStamp, 0, .left, some ⟨"@1", "worker", "%2"⟩⟩
+      let binding := Binding.member placement
+      let receipt ← recordedWriteReceipt saved deadline binding
+      let ledger := Ledger.openFor saved binding
+      match checkEvaluated ledger saved deadline [receipt] afterQuiet atQuiet with
+      | .ok _ => pure ()
+      | .error cause => throw <| IO.userError s!"Runner.WriteBoundary: valid due submit: {cause}"
+      let (id, emitted, due, checkpoint) :: history := afterQuiet.notificationCheckpoints
+        | throw <| IO.userError "Runner.WriteBoundary: due submit has no checkpoint"
+      expectExact "Runner.WriteBoundary: the recorded submit checkpoint is due"
+        (id, emitted, due.occupied) (receipt.id, receipt.write, true)
+      let early := { afterQuiet with notificationCheckpoints :=
+        (id, emitted, { due with occupied := false }, checkpoint) :: history }
+      match checkEvaluated ledger saved deadline [receipt] early atQuiet with
+      | .error cause =>
+        expectExact "Runner.WriteBoundary: unchanged submit bytes require the recorded occupied deadline"
+          cause s!"notification write boundary rejected the issued request: {repr Failure.requestMismatch}"
+      | .ok _ => throw <| IO.userError "Runner.WriteBoundary: accepted a submit checkpoint with occupied due false"
     if draft == "/reset" then
       let manual : Runner.WriteRequest := ⟨.human, .forward, saved.occurrence, 0, [13]⟩
       let manualTurn : Runner.Turn := { early with
@@ -2249,7 +2287,8 @@ private def checkPlanningBudgetEdges : IO Unit := do
     let first := { opening with
       inserts := [{ row with text := body }]
       replies := []
-      planningPending := true }
+      planningPending := true
+      planningClock := if folded > 0 then some { deadline := 20, fitSamples := [0, 20] } else none }
     let (next, step) ← match Runner.Planning.evaluate (Runner.Planning.start fixture.start) first with
       | .ok result => pure result
       | .error cause => throw <| IO.userError s!"{name}: {cause}"
@@ -2299,6 +2338,11 @@ private def checkPlanningClockBoundary : IO Unit := do
     (resumed.resumed, resumed.work.foldedBytes, resumed.work.fitChecks, resumed.work.fitCutoff)
     (true, 0, 1, true)
   expectExact "Runner.Planning: continued yield produces no effects" resumed.effects []
+  match Runner.Planning.evaluate saved { resume with planningClock := none } with
+  | .error cause =>
+    expectExact "Runner.Planning: resuming a fit requires clock samples"
+      cause "planning clock samples differ from the observed fit iterations"
+  | .ok _ => throw <| IO.userError "Runner.Planning accepted a resumed fit without clock evidence"
 
   let border := String.ofList (List.replicate 79 '─')
   let paint := s!"\x1b[?1049h\x1b[?2004h\x1b[2J\x1b[5;1H{border}\r\n\x1b[1m›\x1b[0m \x1b[2mAsk Codex\x1b[0m\r\n{border}\r\n  GPT-6\x1b[6;3H"
@@ -2395,32 +2439,17 @@ example (invocation : Runner.Scenario) (start : Runner.Checked.State) (turns : L
   Iff.rfl
 
 open Runner Runner.WriteBoundary in
-private def openingWriteReceipt (before : State) (turn : Runner.Turn)
-    (binding : Binding) : IO WriteBoundary.Receipt := do
-  let [issue] := issued before turn
-    | throw <| IO.userError "Runner.WriteBoundary: expected a single opening notification write"
-  let some proof := issue.state.drainProof
-    | throw <| IO.userError "Runner.WriteBoundary: missing the opening drain evidence"
-  let state := issue.state
-  let owner := state.scenario.owner
-  let activity : Activity := ⟨state.outer.editorGeneration, proof.humanGeneration, proof.pointerGeneration,
-    state.outer.submitGeneration, proof.resizeSeq⟩
-  let anchor : Anchor := ⟨binding, activity, true, 0, turn.now + 200⟩
-  let transaction : Transaction := ⟨.immediate, 0, turn.now, owner.database, .verified owner, binding,
-    state.queued, false, false⟩
-  let clocks : Readiness := ⟨proof.instanceId, proof.turn, turn.now, turn.now, turn.now, .wouldBlock, .wouldBlock⟩
-  return ⟨issue.id, issue.write, anchor, ⟨some transaction, activity, 0, clocks, false, false⟩⟩
-
-open Runner Runner.WriteBoundary in
 private def checkRunnerWriteEvidence : IO Unit := do
   let .ok start := create Crash.scenario
     | throw <| IO.userError "Runner.WriteBoundary: cannot create strict fixture"
-  let some opening := Crash.multipartBeforeCrash.head?
+  let some rawOpening := Crash.multipartBeforeCrash.head?
     | throw <| IO.userError "Runner.WriteBoundary: missing strict fixture opening"
+  let opening := { rawOpening with
+    planningClock := some { deadline := rawOpening.now + 1, fitSamples := List.replicate 12 rawOpening.now } }
   let placement : Storage.Placement := ⟨2, "session", "server", "tmux", "codex", opening.wallStamp,
     0, .left, some ⟨"@1", "worker", "%2"⟩⟩
   let binding := Binding.member placement
-  let receipt ← openingWriteReceipt start opening binding
+  let receipt ← recordedWriteReceipt start opening binding
   expectExact "Runner.WriteBoundary: the raw turn issues the exact first literal"
     (receipt.id, receipt.write) (⟨1, 1⟩, Crash.firstWrite)
   let strict := Runner.Checked.start start [⟨start.scenario.owner, binding⟩]
@@ -2433,12 +2462,15 @@ private def checkRunnerWriteEvidence : IO Unit := do
   let key : AttemptKey := ⟨1, Crash.firstWrite.target, Crash.firstWrite.attempt⟩
   expectExact "Runner.Checked: the opening literal records one anchor under the pinned registration"
     (final.ledger.registrations, final.ledger.attempts) ([⟨start.scenario.owner, binding⟩], [(key, receipt.anchor)])
-  let withoutCheckpoint := { final.planning.runner with notificationCheckpoints := [] }
-  match checkEvaluated strict.ledger opening [receipt] withoutCheckpoint effects with
-  | .error cause =>
-    expectExact "Runner.WriteBoundary: a valid receipt requires a recorded checkpoint"
-      cause "notification issuance checkpoints differ from actual effects"
-  | .ok _ => throw <| IO.userError "Runner.WriteBoundary: accepted a write without its issuance checkpoint"
+  let [checkpoint] := final.planning.runner.notificationCheckpoints
+    | throw <| IO.userError "Runner.WriteBoundary: opening literal must record one checkpoint"
+  for (label, checkpoints) in [("missing", []), ("duplicate", [checkpoint, checkpoint])] do
+    let changed := { final.planning.runner with notificationCheckpoints := checkpoints }
+    match checkEvaluated strict.ledger start opening [receipt] changed effects with
+    | .error cause =>
+      expectExact s!"Runner.WriteBoundary: {label} issuance checkpoint"
+        cause "notification issuance checkpoints differ from actual effects"
+    | .ok _ => throw <| IO.userError s!"Runner.WriteBoundary: accepted a {label} issuance checkpoint"
   let evidence := receipt.evidence
   let readable := { evidence with readiness := { evidence.readiness with outer := .bytes [13] } }
   for (label, observed, cause) in [
@@ -2663,7 +2695,7 @@ private def checkStrictPendingAccounting : IO Unit := do
       | .member => .member ⟨recipient, "session", "server", "tmux", "codex", opening.wallStamp,
           0, .left, some ⟨"@1", "worker", "%2"⟩⟩
       | .director => .director (Runner.Witness.directorTestIdentity owner recipient)
-    let receipt ← openingWriteReceipt fixture.start opening binding
+    let receipt ← recordedWriteReceipt fixture.start opening binding
     let turns : List Runner.Checked.Turn := (opening, [receipt]) :: remaining.map (fun turn => (turn, []))
     let start := Runner.Checked.start fixture.start [⟨owner, binding⟩]
     expectSuccess s!"Runner.Checked: {repr role} due accounting witness has strict write evidence"
