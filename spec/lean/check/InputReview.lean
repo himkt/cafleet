@@ -602,24 +602,29 @@ private def checkUnresolvedDeferredAdmission : IO Unit := do
     (requests effects, publications effects, pending.input.fifo)
     ([], [.inputResult followerKey .absent (some "earlier_input") {}], [])
   let lookup := Request.receipt (.lookupAdmission key)
-  let mut waiting := pending
-  for now in [99, 100, 101] do
+  let firstLookup := quietTurn pending 99 first.wallStamp
+  let (unavailable, effects) ← evaluate "deferred admission lookup at 99 ms is unavailable" pending
+    (respond pending firstLookup lookup .noResponse)
+  expect "unavailable lookup issues exactly one read at 99 ms" (requests effects, publications effects) ([lookup], [])
+  expect "unavailable lookup keeps the pending slot without enqueueing"
+    (unavailable.input.pendingAdmission.isSome, unavailable.input.fifo, unavailable.input.receipts) (true, [], [])
+  let mut waiting := unavailable
+  for now in [100, 101, 198] do
     let turn := quietTurn waiting now first.wallStamp
-    let (next, effects) ← evaluate s!"deferred admission lookup unavailable at {now}" waiting
-      (respond waiting turn lookup .noResponse)
-    expect s!"unavailable lookup at {now} keeps the pending slot through expiry"
-      (requests effects, next.input.pendingAdmission.isSome, next.input.fifo, next.input.receipts)
-      ([lookup], true, [], [])
+    let (next, effects) ← evaluate s!"unchanged admission gate at {now} ms" waiting turn
+    expect s!"admission issues no requests or publications at {now} ms" (requests effects, publications effects) ([], [])
+    expect s!"admission remains pending at {now} ms"
+      (next.input.pendingAdmission.isSome, next.input.fifo, next.input.receipts) (true, [], [])
     waiting := next
   let confirmed := { identity with inputId := 42 }
-  let turn := quietTurn waiting 102 first.wallStamp
-  let (retained, effects) ← evaluate "admission lookup discovers a durable ready row after expiry" waiting
+  let turn := quietTurn waiting 199 first.wallStamp
+  let (retained, effects) ← evaluate "admission lookup discovers a durable ready row at the retry boundary" waiting
     (respond waiting turn lookup (.receipt (some (confirmed, .ready)) metadata))
   let receipt : Receipt := ⟨key, confirmed, .ready, metadata⟩
   expect "ready observation admits one FIFO entry with the allocated durable ID"
     (requests effects, retained.input.pendingAdmission.isNone, retained.input.fifo, retained.input.receipts)
     ([lookup], true, [key], [receipt])
-  let retry := { quietTurn retained 103 first.wallStamp with submissions := [submission] }
+  let retry := { quietTurn retained 200 first.wallStamp with submissions := [submission] }
   let (deduplicated, effects) ← evaluate "repeat the confirmed operation key" retained retry
   expect "confirmed retry returns the ready row without another reservation or enqueue"
     (requests effects, publications effects, deduplicated.input.fifo, deduplicated.input.receipts)
@@ -628,8 +633,8 @@ private def checkUnresolvedDeferredAdmission : IO Unit := do
     (respond waiting turn lookup (.receipt none))
   expect "confirmed absence clears the pending slot without enqueuing"
     (requests effects, absent.input.pendingAdmission.isNone, absent.input.fifo) ([lookup], true, [])
-  let next := { quietTurn absent 103 first.wallStamp with submissions := [{ submission with expires := 200 }] }
-  let inserted := { identity with createdAt := 103 }
+  let next := { quietTurn absent 200 first.wallStamp with submissions := [{ submission with expires := 300 }] }
+  let inserted := { identity with createdAt := 200 }
   let insert := Request.receipt (.insert inserted .deferred metadata)
   let (retried, effects) ← evaluate "confirmed absence permits a new attempt" absent
     (respond absent next insert (.storage .committed))
@@ -642,7 +647,7 @@ private def checkUnresolvedDeferredAdmission : IO Unit := do
     (requests effects, fenced.input.pendingAdmission.isNone, fenced.input.admissionFenced,
       fenced.input.receipts, fenced.input.fifo)
     ([lookup], true, true, [], [])
-  let next := { quietTurn fenced 103 first.wallStamp with submissions := [follower] }
+  let next := { quietTurn fenced 200 first.wallStamp with submissions := [follower] }
   let (held, effects) ← evaluate "offer a follower after a conflicting late row" fenced next
   expect "fenced admission prevents the next input from reserving or writing"
     (requests effects, held.input.fifo) ([], [])
