@@ -2561,6 +2561,51 @@ mod tests {
         }
 
         #[test]
+        fn editor_footer_and_permission_box_mutations_revoke_recorded_evidence() {
+            let cases = [
+                (
+                    "codex-0.171.0-preview-stalls-goal-staged-tmux-120-1",
+                    43,
+                    "(0s)",
+                    "(0x)",
+                    "codex-composer-text",
+                    None,
+                ),
+                (
+                    "opencode-2.2.7-allow-pre-stage-tmux-120-1",
+                    23,
+                    "█",
+                    "X",
+                    "opencode-shell-permission",
+                    Some("opencode-shell-allow-once"),
+                ),
+            ];
+            for (id, row, old, new, rule, answer) in cases {
+                let (backend, file) = bundled_file(id);
+                let original = &file["screens"][id];
+                let mut changed = original.clone();
+                let line = original["lines"][row].as_str().unwrap();
+                let replacement = line.replace(old, new);
+                assert_ne!(replacement, line, "{id}");
+                changed["lines"][row] = Value::String(replacement);
+
+                for (label, screen, expected) in
+                    [("original", original, true), ("mutated", &changed, false)]
+                {
+                    let observed = expected_observation(backend, screen).unwrap();
+                    assert_eq!(observed["observe"]["rule_id"] == rule, expected, "{id}: {label}");
+                    if let Some(answer) = answer {
+                        assert_eq!(
+                            observed["answers"].get(answer).is_some(),
+                            expected,
+                            "{id}: {label}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn mask_inside_replayable_approval_invalidates_both_citations() {
             let id = "codex-0.177.3-exec-approval-tmux-130";
             let (backend, file) = bundled_file(id);

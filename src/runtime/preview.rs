@@ -1293,6 +1293,43 @@ mod tests {
     }
 
     #[test]
+    fn planning_finishes_crlf_and_yields_at_the_trailing_scan_budget() {
+        let size = TerminalSize {
+            rows: 20,
+            cols: 560,
+        };
+        let frame = codex_composer_frame(size, "");
+        for (name, body, fits_first) in [
+            ("CRLF crosses the fold budget", format!("{}\r\n", "a".repeat(16_383)), true),
+            ("trailing scan hits the budget", " ".repeat(16_384), false),
+        ] {
+            let mut replay = Replay::new(CodingAgent::Codex, size);
+            let queued = replay.queue(&body);
+            let clock = replay.clock.clone();
+            let fitted = std::cell::Cell::new(false);
+            let allow = |_: &str| {
+                assert!(!fitted.replace(true), "{name}");
+                clock.advance(Duration::from_millis(200));
+                true
+            };
+            let (_, reason) = replay.check_fit(0, &frame, allow);
+            assert_eq!(reason, "planning", "{name}");
+            assert_eq!(fitted.get(), fits_first, "{name}");
+            if !fits_first {
+                let (_, reason) = replay.check_fit(250, b"", allow);
+                assert_eq!(reason, "planning", "{name}");
+                assert!(fitted.get(), "{name}");
+            }
+            assert!(replay.pty.written.is_empty(), "{name}");
+            assert_eq!(
+                broker::get_message(&replay.conn, queued.message_id).unwrap(),
+                queued,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn interrupted_fitting_resumes_only_for_the_same_editor() {
         let size = TerminalSize {
             rows: 20,

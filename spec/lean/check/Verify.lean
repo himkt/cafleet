@@ -1521,17 +1521,17 @@ private def checkRunnerTiming : IO Unit := do
   expectDecision "Runner.verificationCutoff: client expiry clips submit verification"
     (Runner.verificationCutoff 3500 5000) 5000
   let pending : Runner.Verification := ⟨5000, 10, none⟩
-  let clear := { pending with firstBare := some 4900 }
-  expectExact "Runner.verifySubmit: first fresh clear observation"
-    (Runner.verifySubmit pending 4900 4900 11 .bare) (.wait clear)
-  expectExact "Runner.verifySubmit: clear observations 49 ms apart"
-    (Runner.verifySubmit clear 4949 4949 12 .bare) (.wait clear)
-  expectExact "Runner.verifySubmit: clear observations 50 ms apart"
-    (Runner.verifySubmit clear 4950 4950 12 .bare) .accepted
+  let clear := { pending with firstBare := some 4905 }
+  expectExact "Runner.verifySubmit: first clear observation records the evaluation time"
+    (Runner.verifySubmit pending 4900 4905 11 .bare) (.wait clear)
+  expectExact "Runner.verifySubmit: 50 ms between acquisitions and 49 ms between evaluations"
+    (Runner.verifySubmit clear 4950 4954 12 .bare) (.wait clear)
+  expectExact "Runner.verifySubmit: clear evaluations 50 ms apart"
+    (Runner.verifySubmit clear 4950 4955 12 .bare) .accepted
   expectExact "Runner.verifySubmit: intervening retained draft resets corroboration"
     (Runner.verifySubmit clear 4925 4925 12 .retained) (.wait pending)
   expectExact "Runner.verifySubmit: without fresh output the evidence cannot corroborate"
-    (Runner.verifySubmit clear 4950 4950 10 .bare) (.wait clear)
+    (Runner.verifySubmit clear 4950 4955 10 .bare) (.wait pending)
   expectExact "Runner.verifySubmit: acquired before cutoff, evaluated at cutoff"
     (Runner.verifySubmit clear 4999 5000 12 .bare) .submitUnconfirmed
   expectExact "Runner.verifySubmit: draft retained at cutoff"
@@ -1923,6 +1923,33 @@ private def checkPlanningYield : IO Unit := do
   match Runner.Planning.replay fixture.start [{ yielding with planningPending := false }] with
   | .error _ => pure ()
   | .ok _ => throw <| IO.userError "Runner.Planning: accepted a yielded turn with planningPending false"
+
+private def checkPlanningBudgetEdges : IO Unit := do
+  let fixture := Runner.Witness.pendingAccounting .member
+  let some opening := fixture.turns.head?
+    | throw <| IO.userError "Runner.Planning: missing initial editor observation"
+  let some row := opening.inserts.head?
+    | throw <| IO.userError "Runner.Planning: missing queued head"
+  for (name, body, trailing, folded) in [
+      ("CRLF crosses the fold budget", String.ofList (List.replicate 16383 'a') ++ "\r\n", 2, 16385),
+      ("trailing scan hits the budget", String.ofList (List.replicate 16384 ' '), 16384, 0)] do
+    let first := { opening with
+      inserts := [{ row with text := body }]
+      replies := []
+      planningPending := true }
+    let (next, step) ← match Runner.Planning.evaluate (Runner.Planning.start fixture.start) first with
+      | .ok result => pure result
+      | .error cause => throw <| IO.userError s!"{name}: {cause}"
+    expectExact s!"{name}: consumed bytes" (step.work.trailingBytes, step.work.foldedBytes)
+      (trailing, folded)
+    expectDecision s!"{name}: enters fitting when the body is fully folded"
+      (0 < step.work.fitChecks) (0 < folded)
+    expectExact s!"{name}: yield forwards output alone"
+      step.effects (opening.ptyReads.map Runner.Effect.forwardedOutput)
+    expectExact s!"{name}: durable head remains queued and unreserved"
+      next.runner.visible.queued [{ row with text := body }]
+
+#eval checkPlanningBudgetEdges
 
 private def checkPlanningAccountingPriority : IO Unit := do
   let fixture := Runner.Witness.pendingAccounting .member

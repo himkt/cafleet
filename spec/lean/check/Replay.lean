@@ -46,6 +46,42 @@ private def checkNegativeControls (vectorPath screenDirectory : FilePath) (vecto
   requireRejection s!"{screenDirectory}: omitted {stem}.json control"
     (Evidence.checkScreens remaining)
 
+private def checkMutatedScreen (screens : List (String × String)) (backend : Detector.Backend)
+    (id : String) (row : Nat) (original replacement rule : String) (answer : Option String) :
+    Except String Unit := do
+  let some (_, source) := screens.find? (·.1 == backend.name)
+    | throw s!"{backend.name}: recording corpus missing"
+  let corpus ← Evidence.Screens.decodeCorpus backend source
+  let some (_, raw) := corpus.screens.find? (·.1 == id)
+    | throw s!"{id}: recording missing"
+  let recording ← Evidence.Screens.decodeRecording raw
+  let some originalRow := recording.lines[row]?
+    | throw s!"{id}: missing row {row}"
+  let changedRow := originalRow.replace original replacement
+  if originalRow == changedRow then throw s!"{id}: mutation did not change row {row}"
+  let changedRows := recording.lines.set! row changedRow
+  let changed := Lean.Json.mkObj ((← Evidence.Screens.objectFields recording.raw).map fun (key, value) =>
+    (key, if key == "lines" then Lean.toJson changedRows else value))
+  for (label, value, expected) in [("original", recording.raw, true), ("mutated", changed, false)] do
+    let screen ← Detector.Screen.decode value
+    let observation := Detector.observeScreen backend screen
+    let observed ← (← observation.getObjVal? "observe").getObjVal? "rule_id" >>= Lean.Json.getStr?
+    if (observed == rule) != expected then throw s!"{id} {label}: unexpected rule {observed}"
+    if let some answer := answer then
+      let answers ← observation.getObjVal? "answers"
+      if (answers.getObjVal? answer).isOk != expected then
+        throw s!"{id} {label}: unexpected answer authority for {answer}"
+
+private def checkPairedScreenMutations (screens : List (String × String)) : IO Unit := do
+  let result := do
+    checkMutatedScreen screens .codex "codex-0.171.0-preview-stalls-goal-staged-tmux-120-1"
+      43 "(0s)" "(0x)" "codex-composer-text" none
+    checkMutatedScreen screens .opencode "opencode-2.2.7-allow-pre-stage-tmux-120-1"
+      23 "█" "X" "opencode-shell-permission" (some "opencode-shell-allow-once")
+  match result with
+  | .ok () => pure ()
+  | .error reason => throw <| IO.userError reason
+
 def main (args : List String) : IO Unit := do
   let [vectorFile, screenDirectory] := args
     | throw <| IO.userError "usage: lean --run check/Replay.lean VECTOR_FILE SCREEN_DIRECTORY"
@@ -54,4 +90,5 @@ def main (args : List String) : IO Unit := do
   let (vectorCount, screenCount) ← requireReplay vectorFile screenDirectory
     (Evidence.check vectors screens)
   checkNegativeControls vectorFile screenDirectory vectors screens
+  checkPairedScreenMutations screens
   IO.println s!"Replayed {vectorCount} terminal vectors and {screenCount} native screens"
