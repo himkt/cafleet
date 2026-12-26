@@ -27,6 +27,20 @@ pub(crate) enum ChildExit {
     Signal(i32),
 }
 
+impl ChildExit {
+    pub(super) fn cause(self) -> serde_json::Value {
+        let (exit_code, exit_signal) = match self {
+            Self::Code(code) => (Some(code), None),
+            Self::Signal(signal) => (None, Some(signal)),
+        };
+        serde_json::json!({
+            "kind": RuntimeCauseKind::NativeExit.as_str(),
+            "exit_code": exit_code,
+            "exit_signal": exit_signal,
+        })
+    }
+}
+
 /// The shutdown boundaries two, three and four units after `start`, each clipped to `limit`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ShutdownDeadlines {
@@ -64,9 +78,6 @@ impl ShutdownDeadlines {
     }
     pub(crate) fn storage_deadline(&self) -> Instant {
         self.boundary(4)
-    }
-    pub(crate) fn remaining_storage_at(&self, now: Instant) -> Duration {
-        self.storage_deadline().saturating_duration_since(now)
     }
 }
 
@@ -156,7 +167,11 @@ pub(crate) trait ShutdownHost {
     fn final_native_exit(&mut self) -> Result<Option<ChildExit>>;
     fn native_was_spawned(&self) -> bool;
     fn flush_display_until(&mut self, deadline: Instant) -> Result<u64>;
-    fn finish_events_until(&mut self, deadline: Instant) -> Result<(u64, u64)>;
+    fn finish_events_until(
+        &mut self,
+        deadline: Instant,
+        native: Option<ChildExit>,
+    ) -> Result<(u64, u64)>;
     fn restore_terminal(&mut self) -> Result<()>;
 }
 
@@ -186,20 +201,20 @@ pub(crate) fn shutdown(
     reconcile_exit(&mut outcome, drained, "conflicting native exit status");
     note(&mut outcome.diagnostics, host.kill_verified_survivors());
     note(&mut outcome.diagnostics, host.close_pty());
+    let dropped_display_bytes = note(
+        &mut outcome.diagnostics,
+        host.flush_display_until(deadlines.display_deadline()),
+    )
+    .unwrap_or(0);
     let final_exit = note(&mut outcome.diagnostics, host.final_native_exit()).flatten();
     reconcile_exit(
         &mut outcome,
         final_exit,
         "conflicting final native exit status",
     );
-    let dropped_display_bytes = note(
-        &mut outcome.diagnostics,
-        host.flush_display_until(deadlines.display_deadline()),
-    )
-    .unwrap_or(0);
     let (pending_event_frames, unsaved_observation_gap) = note(
         &mut outcome.diagnostics,
-        host.finish_events_until(deadlines.storage_deadline()),
+        host.finish_events_until(deadlines.storage_deadline(), outcome.native_exit),
     )
     .unwrap_or((0, 0));
     note(&mut outcome.diagnostics, host.restore_terminal());
@@ -408,6 +423,13 @@ pub(crate) trait LaunchHost {
         clock: ShutdownDeadlines,
     ) -> Result<ShutdownOutcome>;
     fn close_pane(&mut self, pane: &SpawnedPane, deadline: Instant) -> Result<()>;
+    fn restore_layout_after_close(
+        &mut self,
+        _pane: &SpawnedPane,
+        _deadline: Instant,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 pub(crate) struct LaunchOutcome {
     pub(crate) member: RegisteredMember,
@@ -474,7 +496,9 @@ impl PendingGuard<'_> {
             Some(PaneCleanup::Unknown) => {
                 diagnostics.push("pane ID unknown; pane cleanup unconfirmed".into());
             }
-            Some(PaneCleanup::Attempted { error: None, .. }) | None => {}
+            Some(PaneCleanup::ClosedWithRestorationFailure { .. })
+            | Some(PaneCleanup::Attempted { error: None, .. })
+            | None => {}
         }
         if let Err(cause) = pending_failure(
             self.conn,
@@ -688,7 +712,7 @@ fn launch_registered(
         artifacts.remove_descriptor()?;
         Ok((current, placement, started))
     }));
-    let (primary, unwind) = match attempt {
+    let (mut primary, unwind) = match attempt {
         Ok(Ok((run, placement, started))) => {
             guard.armed = false;
             return Ok(LaunchOutcome {
@@ -723,9 +747,21 @@ fn launch_registered(
     }
     if let Some(pane) = pane {
         let panicked = "owned pane cleanup panicked; explicit reconciliation required";
-        guarded(&mut notes, panicked, || {
+        let closed = guarded(&mut notes, panicked, || {
             host.close_pane(&pane, deadlines.storage_deadline())
         });
+        if closed.is_some() {
+            let mut restoration = Vec::new();
+            guarded(&mut restoration, "layout restoration panicked", || {
+                host.restore_layout_after_close(&pane, deadlines.storage_deadline())
+            });
+            for diagnostic in restoration {
+                primary = primary.with_cleanup(format!(
+                    "pane {} was closed; layout restoration failed: {diagnostic}",
+                    pane.pane_id
+                ));
+            }
+        }
     }
     let failure = guard.rollback(primary, deadlines, notes, pane_cleanup);
     if let Some(payload) = unwind {
@@ -860,8 +896,15 @@ impl LaunchHost for NativeLaunchHost<'_> {
     fn close_pane(&mut self, pane: &SpawnedPane, deadline: Instant) -> Result<()> {
         self.mux
             .bounded(crate::time::Deadline::until(deadline))
-            .kill_pane(&pane.pane_id, &pane.window_id)
+            .close_pane(&pane.pane_id)
             .map_err(|cause| error(format!("runner pane cleanup failed: {cause}")))
+    }
+
+    fn restore_layout_after_close(&mut self, pane: &SpawnedPane, deadline: Instant) -> Result<()> {
+        self.mux
+            .bounded(crate::time::Deadline::until(deadline))
+            .restore_after_close(&pane.window_id)
+            .map_err(|cause| error(cause.to_string()))
     }
 }
 
@@ -1536,7 +1579,11 @@ mod tests {
             self.clock.advance(deadline - self.clock.now());
             Ok(13)
         }
-        fn finish_events_until(&mut self, deadline: Instant) -> Result<(u64, u64)> {
+        fn finish_events_until(
+            &mut self,
+            deadline: Instant,
+            _: Option<ChildExit>,
+        ) -> Result<(u64, u64)> {
             self.deadlines.push(deadline);
             Ok((2, 3))
         }

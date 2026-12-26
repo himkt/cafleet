@@ -14,6 +14,7 @@ use crate::runtime::transport::TransportProgress;
 use crate::runtime::*;
 use cafleet_terminal::attached::{self, AttachedTerminal};
 use rusqlite::Connection;
+use rusqlite::OptionalExtension;
 use rusqlite::params;
 use std::collections::VecDeque;
 use std::io::ErrorKind;
@@ -279,6 +280,10 @@ struct LiveShutdown<'a> {
     controller: &'a mut ObservationController,
     clock: &'a dyn crate::time::Clock,
     coordinator: Option<&'a mut InputCoordinator>,
+    conn: &'a mut Connection,
+    lock: &'a RunLock,
+    owner: &'a RunOwner,
+    degraded: bool,
 }
 impl LiveShutdown<'_> {
     fn poll_shutdown(&mut self) -> Result<ObservationStatus> {
@@ -293,8 +298,61 @@ impl LiveShutdown<'_> {
         #[cfg(not(test))]
         self.controller.poll(&snapshot, self.writer, self.clock)
     }
-    fn send_exit(&mut self) -> Result<()> {
-        if let Some(exit) = self.pty.try_wait()? {
+    fn finish_bookkeeping(&mut self, deadline: Instant, native: Option<ChildExit>) -> Result<()> {
+        check_deadline(self.clock.now(), deadline)?;
+        let fenced = if let Some(coordinator) = self.coordinator.as_mut() {
+            let fenced = coordinator.fence(self.conn, deadline);
+            coordinator.finish_pending_attempt();
+            fenced
+                .map(drop)
+                .map_err(|cause| cause.with_diagnostic("input fence"))
+        } else {
+            Ok(())
+        };
+        if !self.conn.is_autocommit() {
+            return CafleetError::merge_cleanup(
+                fenced,
+                Err(error(
+                    "shutdown storage requires autocommit on the runner connection",
+                )),
+            );
+        }
+        if self
+            .coordinator
+            .as_ref()
+            .is_some_and(|coordinator| coordinator.queue_resolution_failed())
+        {
+            return fenced;
+        }
+        let degraded = if self.degraded {
+            with_database_deadline(self.conn, deadline, |conn| {
+                self.lock.validate(conn, self.owner)?;
+                conn.execute(
+                    "UPDATE member_runs SET status='degraded',last_health_at=?1
+                     WHERE run_id=?2 AND owner_epoch=?3 AND status='running' AND child_pid IS NOT NULL",
+                    params![self.clock.wall_stamp(), self.owner.run_id, self.owner.owner_epoch],
+                )?;
+                Ok(())
+            })
+            .map_err(|cause| cause.with_diagnostic("degraded status"))
+        } else {
+            Ok(())
+        };
+        let published = if let Some(coordinator) = self.coordinator.as_ref() {
+            enqueue_stopped_results(
+                self.conn,
+                self.owner.run_id,
+                self.controller,
+                coordinator,
+                deadline,
+            )
+            .map_err(|cause| cause.with_diagnostic("result publication"))
+        } else {
+            Ok(())
+        };
+        CafleetError::merge_cleanup(CafleetError::merge_cleanup(fenced, degraded), published)?;
+        check_deadline(self.clock.now(), deadline)?;
+        if let Some(exit) = native {
             self.controller.child_exited(
                 exit,
                 &self.transport.snapshot(),
@@ -310,6 +368,10 @@ impl ShutdownHost for LiveShutdown<'_> {
         self.clock
     }
     fn gate_programmatic_input(&mut self) {
+        self.transport.invalidate_input_drain();
+        if let Some(coordinator) = self.coordinator.as_mut() {
+            coordinator.gate_shutdown();
+        }
         self.writer.set_deadline(self.deadlines.storage_deadline());
         #[cfg(test)]
         self.controller
@@ -341,7 +403,7 @@ impl ShutdownHost for LiveShutdown<'_> {
                 None => tick(self.transport)?,
             };
             self.poll_shutdown()?;
-            self.send_exit()?;
+            self.pty.try_wait()?;
             if !self.pty.survivors()? && progress.child_eof {
                 break;
             }
@@ -354,29 +416,27 @@ impl ShutdownHost for LiveShutdown<'_> {
     }
     fn close_pty(&mut self) -> Result<()> {
         self.pty.close()?;
-        while self.clock.now() < self.deadlines.storage_deadline() {
-            if (self.pty.try_wait()?.is_some() || !self.pty.has_child()) && !self.pty.survivors()? {
-                break;
-            }
-            nap_until(self.clock, self.deadlines.storage_deadline());
-        }
-        self.send_exit()?;
         ensure(
             self.transport.pending_input_bytes() == 0,
             "human input tail remains undelivered after native termination",
-        )?;
-        ensure(
-            !self.pty.survivors()?,
-            "owned descendants remain unconfirmed",
         )
     }
     fn flush_display_until(&mut self, deadline: Instant) -> Result<u64> {
         let (_, mut output) = self.terminal.endpoints().map_err(io_error)?;
-        while self.transport.pending_display_bytes() > 0 && self.clock.now() < deadline {
+        while self.clock.now() < deadline {
             self.transport.flush_display(&mut output)?;
+            let reaped = self.pty.try_wait()?.is_some() || !self.pty.has_child();
+            if reaped && !self.pty.survivors()? && self.transport.pending_display_bytes() == 0 {
+                break;
+            }
             nap_until(self.clock, deadline);
         }
-        Ok(self.transport.discard_display_tail() as u64)
+        let dropped = self.transport.discard_display_tail();
+        ensure(
+            !self.pty.survivors()?,
+            "owned descendants remain unconfirmed",
+        )?;
+        Ok(dropped as u64)
     }
     fn final_native_exit(&mut self) -> Result<Option<ChildExit>> {
         self.pty.try_wait()
@@ -384,27 +444,38 @@ impl ShutdownHost for LiveShutdown<'_> {
     fn native_was_spawned(&self) -> bool {
         self.pty.has_child()
     }
-    fn finish_events_until(&mut self, deadline: Instant) -> Result<(u64, u64)> {
-        self.send_exit()?;
-        if self
-            .deadlines
-            .remaining_storage_at(self.clock.now())
-            .is_zero()
-        {
-            return Err(crate::error::CafleetError::DeadlineExceeded);
-        }
-        while self.controller.has_pending() && self.clock.now() < deadline {
-            self.poll_shutdown()?;
-            nap_until(self.clock, deadline);
-        }
+    fn finish_events_until(
+        &mut self,
+        deadline: Instant,
+        native: Option<ChildExit>,
+    ) -> Result<(u64, u64)> {
+        let bookkeeping = (|| {
+            self.finish_bookkeeping(deadline, native)?;
+            while self.controller.has_pending() && self.clock.now() < deadline {
+                self.poll_shutdown()?;
+                nap_until(self.clock, deadline);
+            }
+            Ok::<(), CafleetError>(())
+        })();
         let (pending, gap) = self.writer.finish(deadline);
-        Ok((
+        let counts = (
             pending
                 .checked_add(self.controller.pending_transition_count())
                 .ok_or_else(|| error("pending event count overflow"))?,
             gap.checked_add(self.controller.unsaved_gap_count())
                 .ok_or_else(|| error("unsaved observation count overflow"))?,
-        ))
+        );
+        bookkeeping.map_err(|cause| {
+            let (pending, gap) = counts;
+            if pending > 0 || gap > 0 {
+                cause.with_diagnostic(format!(
+                    "pending events={pending} unsaved observation gap={gap}"
+                ))
+            } else {
+                cause
+            }
+        })?;
+        Ok(counts)
     }
     fn restore_terminal(&mut self) -> Result<()> {
         self.terminal.restore().map_err(io_error)
@@ -630,35 +701,10 @@ pub(crate) fn run_service(
         Ok(deadlines) => deadlines,
         Err(cause) => {
             let deadlines = shutdown_deadlines();
-            let mut message = cause.message().into_owned();
-            if started {
-                let degraded = with_database_deadline(
-                    &mut conn,
-                    deadlines.storage_deadline(),
-                    |conn| {
-                        lock.validate(conn, &owner)?;
-                        conn.execute("UPDATE member_runs SET status='degraded',last_health_at=?1 WHERE run_id=?2 AND owner_epoch=?3 AND status='running' AND child_pid IS NOT NULL",params![clock.wall_stamp(),run.run_id,owner.owner_epoch])?;
-                        Ok(())
-                    },
-                );
-                if let Err(cause) = degraded {
-                    message.push_str(&format!("; degraded status: {}", cause.message()));
-                }
-            }
-            failure = Some(message);
+            failure = Some(cause.message().into_owned());
             deadlines
         }
     };
-    if let Some(coordinator) = coordinator.as_mut() {
-        finish_stopped_inputs(
-            coordinator,
-            &mut conn,
-            run.run_id,
-            &controller,
-            deadlines.storage_deadline(),
-            &mut failure,
-        );
-    }
     let deadlines = pty.begin_shutdown(deadlines);
     let mut live = LiveShutdown {
         pty: &mut pty,
@@ -669,6 +715,10 @@ pub(crate) fn run_service(
         controller: &mut controller,
         clock: clock.as_ref(),
         coordinator: coordinator.as_mut(),
+        conn: &mut conn,
+        lock: &lock,
+        owner: &owner,
+        degraded: started && failure.is_some(),
     };
     let mut outcome = shutdown(&mut live, deadlines, native_exit);
     if let Some(cause) = failure {
@@ -681,11 +731,24 @@ pub(crate) fn run_service(
         outcome.fail(cause);
     }
     let diagnostics_at = clock.wall_stamp();
+    let mut shutdown_echoes: Vec<_> = outcome
+        .diagnostics
+        .iter()
+        .map(|message| diagnostic_text(message))
+        .collect();
     let (mut diagnostics, dropped) =
-        shutdown_diagnostics(&services.diagnostics, &outcome, &diagnostics_at);
+        shutdown_diagnostics(&services.diagnostics, &shutdown_echoes, &diagnostics_at);
     let persisted = with_database_deadline(&mut conn, deadlines.storage_deadline(), |conn| {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         lock.validate(&tx, &owner)?;
+        if pty.has_child() && outcome.cleanup_state == CleanupState::Complete {
+            let current = storage::get_run(&tx, run.run_id)?;
+            if !matches_durable_exit(&tx, &current, outcome.native_exit)? {
+                let message = "started child has no matching durable exit evidence";
+                shutdown_echoes.push(diagnostic_text(message));
+                outcome.fail(message);
+            }
+        }
         let evidence = match coordinator.as_ref() {
             Some(coordinator) => coordinator.preview_retirement(&tx)?,
             None => None,
@@ -703,13 +766,17 @@ pub(crate) fn run_service(
                 count: 1,
             });
         }
-        tx.execute("UPDATE member_runs SET cleanup_state=?1,cleanup_diagnostics_json=?2,last_health_at=?3,status=CASE WHEN child_pid IS NULL THEN 'failed' ELSE status END,ended_at=CASE WHEN child_pid IS NULL THEN ?3 ELSE ended_at END WHERE run_id=?4 AND owner_epoch=?5",params![outcome.cleanup_state.as_str(),serde_json::to_string(&outcome.diagnostics).map_err(io_error)?,clock.wall_stamp(),run.run_id,owner.owner_epoch])?;
+        let changed = tx.execute("UPDATE member_runs SET cleanup_state=?1,cleanup_diagnostics_json=?2,last_health_at=?3,status=CASE WHEN child_pid IS NULL THEN 'failed' ELSE status END,ended_at=CASE WHEN child_pid IS NULL THEN ?3 ELSE ended_at END WHERE run_id=?4 AND owner_epoch=?5",params![outcome.cleanup_state.as_str(),serde_json::to_string(&outcome.diagnostics).map_err(io_error)?,clock.wall_stamp(),run.run_id,owner.owner_epoch])?;
+        ensure(changed == 1, "cleanup lost runtime ownership")?;
         storage::write_runner_diagnostics(&tx, run.run_id, &diagnostics, dropped, &diagnostics_at)?;
+        check_deadline(clock.now(), deadlines.storage_deadline())?;
         tx.commit()?;
         Ok(())
     });
     if let Err(cause) = persisted {
-        outcome.fail(format!("cleanup evidence pending: {cause}"));
+        let message = format!("cleanup evidence pending: {cause}");
+        shutdown_echoes.push(diagnostic_text(&message));
+        outcome.fail(message);
     }
     if let Some(id) = shutdown_client
         && let Some(client) = clients.iter_mut().find(|client| client.id == id)
@@ -723,8 +790,10 @@ pub(crate) fn run_service(
             clock.sleep(Duration::from_millis(1));
         }
     }
-    for diagnostic in &outcome.diagnostics {
-        eprintln!("member runtime: {diagnostic}");
+    for message in shutdown_echoes {
+        services
+            .diagnostics
+            .echo(RunnerDiagnosticSource::Shutdown, message);
     }
     if let Some(payload) = unwind {
         std::panic::resume_unwind(payload);
@@ -736,6 +805,37 @@ pub(crate) fn run_service(
         outcome.native_exit,
         outcome.cleanup_state == CleanupState::Complete,
     )
+}
+
+fn matches_durable_exit(
+    conn: &Connection,
+    run: &RunRecord,
+    exit: Option<ChildExit>,
+) -> Result<bool> {
+    let Some(exit) = exit else {
+        return Ok(false);
+    };
+    if run.status != RunStatus::Exited || run.child_pid.is_none() {
+        return Ok(false);
+    }
+    let event_id = conn
+        .query_row(
+            "SELECT event_id FROM member_runtime_events
+             WHERE run_id=?1 AND kind IN ('runner_exited','runner_lost')
+             ORDER BY event_seq DESC LIMIT 1",
+            [run.run_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(event_id) = event_id else {
+        return Ok(false);
+    };
+    let event = storage::get_event(conn, event_id)?.event;
+    let cause = exit.cause();
+    Ok(event.kind == RuntimeEventKind::RunnerExited
+        && event.payload_json.get("cause") == Some(&cause)
+        && run.ended_at.as_ref() == Some(&event.observed_at)
+        && run.exit_code == cause["exit_code"].as_i64())
 }
 
 fn started(coordinator: &mut Option<InputCoordinator>) -> &mut InputCoordinator {
@@ -1135,9 +1235,8 @@ impl RunnerLoop<'_> {
             terminate: self.terminate,
             resize: self.resize,
             native_exit: &mut self.native_exit,
-            run_id: self.run.run_id,
         };
-        if let Some(deadlines) = io.observe_exit(coordinator, self.conn)? {
+        if let Some(deadlines) = io.observe_exit()? {
             return Ok(ControlFlow::Break(deadlines));
         }
         match self
@@ -1164,26 +1263,21 @@ impl RunnerLoop<'_> {
 /// `shutdown` entry per outcome diagnostic, with the buffer's dropped count.
 fn shutdown_diagnostics(
     diagnostics: &crate::runtime::diagnostics::RunnerDiagnostics,
-    outcome: &ShutdownOutcome,
+    messages: &[String],
     at: &str,
 ) -> (Vec<RunnerDiagnosticEntry>, u64) {
     let (mut entries, dropped) = diagnostics.drain();
-    entries.extend(
-        outcome
-            .diagnostics
-            .iter()
-            .map(|diagnostic| RunnerDiagnosticEntry {
-                source: RunnerDiagnosticSource::Shutdown,
-                message: diagnostic_text(diagnostic),
-                first_at: at.to_owned(),
-                last_at: at.to_owned(),
-                count: 1,
-            }),
-    );
+    entries.extend(messages.iter().map(|diagnostic| RunnerDiagnosticEntry {
+        source: RunnerDiagnosticSource::Shutdown,
+        message: diagnostic.clone(),
+        first_at: at.to_owned(),
+        last_at: at.to_owned(),
+        count: 1,
+    }));
     (entries, dropped)
 }
 
-/// The in-flight immediate input attempt that later turns drive to its reply.
+/// The in-flight client request that later turns drive to its reply.
 struct PendingAttempt {
     id: u64,
     deadline: Instant,
@@ -1193,7 +1287,7 @@ struct PendingAttempt {
 pub(crate) enum InputTurnOutcome {
     Continue,
     Shutdown(ShutdownDeadlines),
-    /// A control client's completed immediate attempt and its reply.
+    /// A control client's completed request and its reply.
     Reply {
         client: u64,
         result: Result<InputControlReply>,
@@ -1204,6 +1298,7 @@ pub(crate) enum InputTurnOutcome {
 pub(crate) trait InputTurnIo {
     fn clock(&self) -> &dyn crate::time::Clock;
     fn controller(&self) -> &ObservationController;
+    fn result_writer_failure(&self, input_id: i64) -> Option<&'static str>;
     fn quiesce(
         &mut self,
         coordinator: &mut InputCoordinator,
@@ -1229,15 +1324,11 @@ pub(crate) trait InputTurnIo {
     /// The deadlines of the shutdown a termination request starts.
     fn shutdown_deadlines(&self) -> ShutdownDeadlines;
     /// Records an observed native exit and returns the shutdown it starts.
-    fn observe_exit(
-        &mut self,
-        coordinator: &mut InputCoordinator,
-        conn: &mut Connection,
-    ) -> Result<Option<ShutdownDeadlines>>;
+    fn observe_exit(&mut self) -> Result<Option<ShutdownDeadlines>>;
 }
 
 /// The runner's input work after each transport turn: queue housekeeping, the in-flight
-/// immediate attempt, deferred retries and message delivery.
+/// client request, deferred retries and message delivery.
 pub(crate) struct InputTurns {
     pending: Option<PendingAttempt>,
     #[cfg(test)]
@@ -1257,7 +1348,7 @@ impl InputTurns {
         }
     }
 
-    /// Holds a client's accepted immediate attempt until a later turn completes it.
+    /// Holds an accepted client request until a later turn completes it.
     pub(crate) fn admit_client(&mut self, id: u64, deadline: Instant) -> Result<()> {
         ensure(
             self.pending.is_none(),
@@ -1293,7 +1384,7 @@ impl InputTurns {
                     if io.terminate_requested() {
                         return Ok(InputTurnOutcome::Shutdown(io.shutdown_deadlines()));
                     }
-                    if let Some(deadlines) = io.observe_exit(coordinator, conn)? {
+                    if let Some(deadlines) = io.observe_exit()? {
                         return Ok(InputTurnOutcome::Shutdown(deadlines));
                     }
                     io.advance_message(coordinator, conn, true, deadline)?;
@@ -1319,7 +1410,7 @@ impl InputTurns {
         Ok(InputTurnOutcome::Continue)
     }
 
-    /// Drives the in-flight immediate input to its client's reply.
+    /// Drives the in-flight input request to its client's reply.
     fn complete_pending_input(
         &mut self,
         coordinator: &mut InputCoordinator,
@@ -1331,6 +1422,14 @@ impl InputTurns {
             .as_ref()
             .expect("an attempt is in flight")
             .deadline;
+        if let Some(input_id) = coordinator.reconciliation_input() {
+            let result = coordinator.continue_reconciliation(
+                conn,
+                deadline,
+                io.result_writer_failure(input_id),
+            );
+            return Ok(self.complete_client(result));
+        }
         let verify_until = coordinator.verification_deadline();
         let drain_until = verify_until.map_or(deadline, |until| deadline.min(until));
         let verification_expired = |now| verify_until.is_some_and(|until| now >= until);
@@ -1347,7 +1446,7 @@ impl InputTurns {
                 if io.terminate_requested() {
                     return Ok(InputTurnOutcome::Shutdown(io.shutdown_deadlines()));
                 }
-                if let Some(deadlines) = io.observe_exit(coordinator, conn)? {
+                if let Some(deadlines) = io.observe_exit()? {
                     return Ok(InputTurnOutcome::Shutdown(deadlines));
                 }
                 if io.resize_requested() {
@@ -1362,11 +1461,18 @@ impl InputTurns {
         }
         coordinator.finish_pending_attempt();
         self.deferred_retry.next_at = None;
+        Ok(self.complete_client(result))
+    }
+
+    fn complete_client(&mut self, result: Result<Option<InputControlReply>>) -> InputTurnOutcome {
+        if matches!(result, Ok(None)) {
+            return InputTurnOutcome::Continue;
+        }
         let attempt = self.pending.take().expect("an attempt is in flight");
-        Ok(InputTurnOutcome::Reply {
+        InputTurnOutcome::Reply {
             client: attempt.id,
             result: result.map(|reply| reply.expect("completed input has a reply")),
-        })
+        }
     }
 
     fn retry_deferred(
@@ -1477,7 +1583,6 @@ struct LoopIo<'a, 'b> {
     terminate: &'a AtomicBool,
     resize: &'a AtomicBool,
     native_exit: &'a mut Option<ChildExit>,
-    run_id: i64,
 }
 
 impl InputTurnIo for LoopIo<'_, '_> {
@@ -1486,6 +1591,9 @@ impl InputTurnIo for LoopIo<'_, '_> {
     }
     fn controller(&self) -> &ObservationController {
         self.native.controller
+    }
+    fn result_writer_failure(&self, input_id: i64) -> Option<&'static str> {
+        self.native.writer.delivery_result_failure(input_id)
     }
     fn quiesce(
         &mut self,
@@ -1545,69 +1653,13 @@ impl InputTurnIo for LoopIo<'_, '_> {
     fn shutdown_deadlines(&self) -> ShutdownDeadlines {
         self.native.shutdown_deadlines()
     }
-    fn observe_exit(
-        &mut self,
-        coordinator: &mut InputCoordinator,
-        conn: &mut Connection,
-    ) -> Result<Option<ShutdownDeadlines>> {
+    fn observe_exit(&mut self) -> Result<Option<ShutdownDeadlines>> {
         let native = &mut *self.native;
         let Some(exit) = native.pty.try_wait()? else {
             return Ok(None);
         };
         *self.native_exit = Some(exit);
-        publish_stopped_results(
-            coordinator,
-            conn,
-            self.run_id,
-            native.controller,
-            native.clock,
-        )?;
-        native.controller.child_exited(
-            exit,
-            &native.transport.snapshot(),
-            native.writer,
-            native.clock,
-        )?;
         Ok(Some(native.shutdown_deadlines()))
-    }
-}
-
-fn publish_stopped_results(
-    coordinator: &mut InputCoordinator,
-    conn: &mut Connection,
-    run_id: i64,
-    controller: &ObservationController,
-    clock: &dyn crate::time::Clock,
-) -> Result<()> {
-    let deadline = clock.now() + Duration::from_secs(1);
-    coordinator.fence(deadline)?;
-    enqueue_stopped_results(conn, run_id, controller, deadline)
-}
-
-fn finish_stopped_inputs(
-    coordinator: &mut InputCoordinator,
-    conn: &mut Connection,
-    run_id: i64,
-    controller: &ObservationController,
-    deadline: Instant,
-    failure: &mut Option<String>,
-) {
-    let fenced = coordinator.fence(deadline);
-    coordinator.finish_pending_attempt();
-    let published = enqueue_stopped_results(conn, run_id, controller, deadline);
-    for (step, result) in [
-        ("input fence", fenced.map(|_| ())),
-        ("result publication", published),
-    ] {
-        if let Err(cause) = result {
-            let message = format!("{step}: {}", cause.message());
-            if let Some(prior) = failure {
-                prior.push_str("; ");
-                prior.push_str(&message);
-            } else {
-                *failure = Some(message);
-            }
-        }
     }
 }
 
@@ -1615,12 +1667,20 @@ fn enqueue_stopped_results(
     conn: &mut Connection,
     run_id: i64,
     controller: &ObservationController,
+    coordinator: &InputCoordinator,
     deadline: Instant,
 ) -> Result<()> {
     let unpublished = with_database_deadline(conn, deadline, |conn| {
         storage::unpublished_delivery_results(conn, run_id)
     })?;
     for (input_id, stage, cause) in unpublished {
+        let stage = if stage == "unknown" {
+            coordinator
+                .retained_delivery_stage(input_id)
+                .map_or(stage, |stage| stage.as_str())
+        } else {
+            stage
+        };
         controller
             .publish_delivery_result(storage::input_delivery_result_cause(input_id, stage, cause));
     }
@@ -1862,7 +1922,7 @@ pub(crate) mod test_support {
         clippy::disallowed_methods,
         reason = "the runner test allocates its independent outer terminal"
     )]
-    fn pty_files(rows: u16, cols: u16) -> (File, File) {
+    pub(crate) fn pty_files(rows: u16, cols: u16) -> (File, File) {
         let pair = nix::pty::openpty(
             Some(&nix::pty::Winsize {
                 ws_row: rows,
@@ -2974,6 +3034,8 @@ pub(crate) mod test_support {
             pub(in crate::runtime) typed: Vec<u8>,
             /// Whether the runner's input coordinator, rather than the human, is writing.
             pub(in crate::runtime) programmatic: bool,
+            pub(in crate::runtime) busy_tape:
+                Option<crate::runtime::preview::test_support::BusyTape>,
         }
 
         impl NativeChild {
@@ -3022,32 +3084,39 @@ pub(crate) mod test_support {
             }
 
             fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                if let Some(before) = self.before_next_write.take() {
-                    before()?;
+                let result = (|| {
+                    if let Some(before) = self.before_next_write.take() {
+                        before()?;
+                    }
+                    if self.refuse_paste_close && bytes == b"\x1b[201~" {
+                        return Ok(0);
+                    }
+                    if self
+                        .write_stop_after
+                        .is_some_and(|offset| self.written.len() >= offset)
+                    {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    let bytes =
+                        &bytes[..self.write_limit.map_or(bytes.len(), |n| n.min(bytes.len()))];
+                    if bytes.is_empty() {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    self.written.extend_from_slice(bytes);
+                    if let Some((submit, screen)) = &self.redraw
+                        && self.written.ends_with(submit)
+                    {
+                        self.typed.clear();
+                        self.screens.chunks.push_back(screen.clone());
+                    } else {
+                        self.echo(bytes);
+                    }
+                    Ok(bytes.len())
+                })();
+                if let Some(tape) = &self.busy_tape {
+                    tape.pty(bytes, &result, !self.programmatic);
                 }
-                if self.refuse_paste_close && bytes == b"\x1b[201~" {
-                    return Ok(0);
-                }
-                if self
-                    .write_stop_after
-                    .is_some_and(|offset| self.written.len() >= offset)
-                {
-                    return Err(io::ErrorKind::WouldBlock.into());
-                }
-                let bytes = &bytes[..self.write_limit.map_or(bytes.len(), |n| n.min(bytes.len()))];
-                if bytes.is_empty() {
-                    return Err(io::ErrorKind::WouldBlock.into());
-                }
-                self.written.extend_from_slice(bytes);
-                if let Some((submit, screen)) = &self.redraw
-                    && self.written.ends_with(submit)
-                {
-                    self.typed.clear();
-                    self.screens.chunks.push_back(screen.clone());
-                } else {
-                    self.echo(bytes);
-                }
-                Ok(bytes.len())
+                result
             }
             fn resize(&mut self, _: TerminalSize) -> Result<()> {
                 Ok(())
@@ -3128,6 +3197,9 @@ pub(crate) mod test_support {
             fn controller(&self) -> &ObservationController {
                 self.controller
             }
+            fn result_writer_failure(&self, input_id: i64) -> Option<&'static str> {
+                self.writer.delivery_result_failure(input_id)
+            }
             fn quiesce(
                 &mut self,
                 coordinator: &mut InputCoordinator,
@@ -3200,11 +3272,7 @@ pub(crate) mod test_support {
             fn shutdown_deadlines(&self) -> ShutdownDeadlines {
                 ShutdownDeadlines::starting_now(self.clock)
             }
-            fn observe_exit(
-                &mut self,
-                _: &mut InputCoordinator,
-                _: &mut rusqlite::Connection,
-            ) -> Result<Option<ShutdownDeadlines>> {
+            fn observe_exit(&mut self) -> Result<Option<ShutdownDeadlines>> {
                 Ok(None)
             }
         }

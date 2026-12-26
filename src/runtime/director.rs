@@ -294,44 +294,52 @@ impl Relay {
         Ok(relay)
     }
     fn serve(&mut self, mut advance: impl FnMut(&mut Self, Instant) -> Result<()>) -> Result<i32> {
-        let mut exit = None;
-        let mut until = None;
-        loop {
-            if self.resize.swap(false, Ordering::AcqRel) && exit.is_none() {
+        let exit = loop {
+            if self.resize.swap(false, Ordering::AcqRel) {
                 let size = self.terminal.size().map_err(io_error)?.into();
                 self.transport.resize(&mut self.pty, size)?;
             }
             let progress = self.tick()?;
             let now = self.clock.now();
-            if exit.is_none() {
-                exit = self.pty.try_wait()?;
+            if let Some(status) = self.pty.try_wait()? {
+                break status;
             }
-            if exit.is_some() {
-                if progress.child_eof
-                    || now >= *until.get_or_insert(now + Duration::from_millis(250))
-                {
-                    break;
-                }
-            } else if self.stopping() || progress.outer_eof {
-                break;
-            } else if !progress.child_eof
+            if self.stopping() || progress.outer_eof {
+                return Ok(1);
+            }
+            if !progress.child_eof
                 && let Err(cause) = advance(self, now)
             {
                 if let Some(status) = self.pty.try_wait()? {
-                    exit = Some(status);
-                    continue;
+                    break status;
                 }
                 return Err(cause);
             }
             if progress.forwarded_bytes == 0 && progress.human_bytes == 0 {
                 self.clock.sleep(Duration::from_millis(2));
             }
-        }
+        };
+        self.drain_after_exit()?;
         Ok(match exit {
-            Some(ChildExit::Code(code)) => code,
-            Some(ChildExit::Signal(signal)) => 128 + signal,
-            None => 1,
+            ChildExit::Code(code) => code,
+            ChildExit::Signal(signal) => 128 + signal,
         })
+    }
+
+    fn drain_after_exit(&mut self) -> Result<()> {
+        let deadline = self.clock.now() + Duration::from_millis(250);
+        let (_, mut output) = AttachedTerminal::endpoints(&mut self.terminal).map_err(io_error)?;
+        while self.clock.now() < deadline {
+            if self
+                .transport
+                .drain_exited_child(&mut self.pty, &mut output)?
+            {
+                return Ok(());
+            }
+            nap_until(self.clock.as_ref(), deadline);
+        }
+        self.transport.discard_display_tail();
+        Ok(())
     }
 
     fn shutdown(&mut self) -> Result<()> {
