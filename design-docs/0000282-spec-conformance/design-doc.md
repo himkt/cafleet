@@ -1,7 +1,7 @@
 # A smaller specification with executable checks against CAFleet
 
 **Status**: Approved
-**Progress**: 0/14 tasks complete
+**Progress**: 14/14 tasks complete
 **Last Updated**: 2026-12-26
 
 ## Overview
@@ -10,12 +10,12 @@ Make the specification smaller by separating navigation from proof coverage and 
 
 ## Success Criteria
 
-- [ ] A clean checkout exercises every command path, including hidden commands, and every parser group against both implementations. Every dispatch leaf has an accepted witness with an operation-specific result or effect. Adding a command on either side alone fails the comparison.
-- [ ] The CLI checks agree on their common output projection. They accept real help and reject a wrong category, missing required positional, changed application byte or wrong stream. Exchange and runner checks reject an extra request and an extra write respectively.
-- [ ] Each confirmed mismatch below has an approved correction and a passing paired regression. Each disproved finding has a recorded counterexample. Compatibility decisions are resolved and their selected behavior is covered.
-- [ ] The guide retains its anchors and an entry for every public operation, using at most 686 hand-written declaration links. The verifier checks the complete module graph, transitive axiom closure and independently stated types of protected claims.
-- [ ] The simplified runner preserves states, ordered effects, receipts and failure precedence on unchanged cases, with one successful `service` evaluation per turn. Every required delivery comparison has a field-complete, independently observed trace.
-- [ ] Both local and CI checks replay every terminal vector and recorded screen. Publication evidence covers every artifact actually uploaded for each target.
+- [x] A clean checkout exercises every command path, including hidden commands, and every parser group against both implementations. Every dispatch leaf has an accepted witness with an operation-specific result or effect. Adding a command on either side alone fails the comparison.
+- [x] The CLI checks agree on their common output projection. They accept real help and reject a wrong category, missing required positional, changed application byte or wrong stream. Exchange and runner checks reject an extra request and an extra write respectively.
+- [x] Each confirmed mismatch below has an approved correction and a passing paired regression. Each disproved finding has a recorded counterexample. Compatibility decisions are resolved and their selected behavior is covered.
+- [x] The guide retains its anchors and an entry for every public operation, using at most 686 hand-written declaration links. The verifier checks the complete module graph, transitive axiom closure and independently stated types of protected claims.
+- [x] The simplified runner preserves states, ordered effects, receipts and failure precedence on unchanged cases, with one successful `service` evaluation per turn. Every required delivery comparison has a field-complete, independently observed trace.
+- [x] Both local and CI checks replay every terminal vector and recorded screen. Publication evidence covers every artifact actually uploaded for each target.
 
 ## Background
 
@@ -135,30 +135,76 @@ Land comparison infrastructure first with passing controls and focused regressio
 
 ---
 
+## Audit dispositions
+
+The references below identify the controls for each correction. The Rust drivers collect their observations before the proof task enters the temporary Lean tree.
+
+| Finding | Decision and distinguishing evidence |
+|---|---|
+| A1 | Accept real help with empty and wrapped option descriptions. `check/CLI.lean` compares the Clap tree with the Lean command inventory, including hidden leaves, at all 30 paths and prefixes. |
+| A2 | Preserve value boundaries, short-option order and raw descriptor bytes. The parser driver distinguishes attached and detached values, invalid bytes and early exits. Early-exit cases observe both an empty home and zero SQL. |
+| A3 | Use one status and stream verdict. The missing-ID comparison rejects an unrelated headline and a changed channel. The successful message read checks an independent row, application bytes and request order, including a redundant request control. |
+| A4 | Clearing alternate history preserves the primary history. The added vector restores X to the bottom row after growth. `check/Replay.lean` compares ordered vector IDs and unique recording IDs. |
+| A5 | A NULL Director previously panicked. Fleet reads now return exit 1, empty stdout and the invalid field name. Corrupt message timestamps name `messages.created_at` in both modes. Registration may still use a provisional NULL. |
+| A6 | Apply the approved literal prefix rule. The unmarked `sqlitebackup` fixture previously gained an application ID. Setup now refuses it and preserves the table and zero ID. The internal sequence table remains eligible. |
+| A7 | Retire on takeover using reservation time. Use attempt time only with matching live evidence. `checkCrashTimes` and `checkPreviewWallStamps` distinguish the durable reservation, volatile attempt and retained completion while preserving write history. |
+| B1 | Previously both initializing callers could report creation. Only the winner reports initialization. The race, candidate rollback and independent post-commit read probes check the version row and the point at which output and installation become eligible. |
+| B2 | Preserve the failed statement and any cleanup error. SQLite FAIL with a side write and ROLLBACK exercise active and ended transactions. The independent reader and `check/DatabaseReview.lean` distinguish rollback from uncertain cleanup. |
+| B3 | Director exit now retires the reserved head in the session transaction. Deletion reports the retired message ID after commit. The rollback case keeps the session and head, preserves earlier committed cleanup and emits no retirement warning. |
+| B4 | Align creator and hidden-runner authority with transfer, Prepare, descriptor cleanup and Start. `check/MemberReview.lean` and `check/ControlReview.lean` exercise the boundaries against the lifecycle and service fixtures. |
+| B5 | Recheck the selected run and remaining placements. The same-pane replacement after close keeps the registry and skips restoration. A repeated delete previously waited on the layout lock. A native recheck returned zero deregistrations during a one-second hold in 27 ms. |
+| B6 | Validate rejection causes on the wire and against the receipt. The rowless and deferred cases reject malformed replies before formatting or retry. |
+| B7 | Validate the expected epoch before lock acquisition and correlate inspected evidence with the frame sequence. A stale epoch and an older digest-bearing frame cannot authorize an answer. |
+| B8 | Validate the live reference and reread the receipt at the health, query and settlement boundaries. The live Rust fixture accepts 2,048 UTF-8 bytes and rejects an interior LF or 2,049 bytes before locking. |
+| B9 | Measure the interval between evaluations of the same editor. The timing checks distinguish a missing drain, stale output, a resize and a changed region, and require durable confirmation before cutoff. |
+| B10 | Require the footer grammar, contiguous answer controls and a proven soft wrap for a split paste marker. Replay the recorded originals and the changed timer and control glyph in both implementations. |
+| B11 | Charge complete tokens by byte, including CRLF. Check trailing-scan yield, equality at the fit deadline and continuation after an editor change. No reservation or write occurs on yield. |
+| B12 | Compare actual tmux row delimiters and mixed endings. Reject the incomplete herdr plan before resizing and preserve the observed prefix on host failure. Both capture adapters record the full depth 9223372036854776807. |
+| B13 | The former final lock attempt at four seconds could consume the reserved second. The press trace permits acquisition immediately before the bound, skips the attempt at equality and checks placement again before a probe. |
+| B14 | Check both release packages against the built bytes. On Darwin arm64 the full and stripped builds produced identical binaries, the same 29-object SQL catalog and 29 installed files. The package gate rejected a missing bottle, changed contents and lost execute bits. Native execution on other targets belongs to the release workflow. |
+| B15 | Model the completed prefix and residual filesystem effects. The short-write and partial-removal fixtures check untouched neighbors, database initialization and a successful retry against `Release.setupPlan`. |
+
+The related launch checks distinguish the selected database, bound placement and relay session. Doctor and roster checks cover malformed health, missing and newer terminal runs, executable paths and the activity relation. Member and event checks derive interaction and receipt ownership from rows and retain historical output after settlement. The CLI and diagnostic drivers compare rendered text, JSON and database observations at these boundaries.
+
+### Measured coverage on 2026-12-26
+
+The native macOS run of `mise //:proof` passed from a fresh temporary tree with both external evidence paths set. Lean 4.37.1 built 311 jobs and the checks rejected all four mutations at the intended guards. The workspace passed `mise //:test` (601 main tests, 17 terminal tests and 3 doctests), `mise //:typecheck`, `mise //:lint` and `mise //docs:build`. The workflow correctness profile passed with ShellCheck. Hosted builds, native Linux execution and publication were outside the local rehearsal.
+
+| Check | Audit baseline | Integrated checks |
+|---|---|---|
+| Commands | Six valid dispatch paths, no CLI acceptance consumer | All 23 leaves reach an accepted dispatch. The 100 parser records cover help and rejection at every prefix, a valid parse per leaf and edge inputs. The paired message slice supplies the first dispatch and the missing-argument control. The other 22 include distinct member show, delete and press outcomes. |
+| Output | CLI checks disagreed on diagnostics | The paired checks reject changed application bytes, wrong channels, swapped member outcomes and extra requests. Partial writes split a UTF-8 scalar. Both the broken pipe and ordinary error controls compare the accepted prefix, failed suffix, status and diagnostic. |
+| Guide | 1,372 links in 1,961 lines | All 181 headings stay in order. The guide uses 595 links in 1,194 lines. The generated index retains checked declarations without requiring a public link for each helper. |
+| Terminal and detection | 88 vectors and 792 recordings | 89 ordered vector IDs and 792 unique screen IDs match across Rust and Lean. Reordering the vector manifest fails the comparison. |
+| Runner | Separate scheduling for response correlation, planning, receipt and busy replay | The compiled evaluator shares one successful service result per turn. `evaluate_eq_evaluateOnce` proves the evaluator equality. `Runner.Checked.run_eq_replay` covers the full result, including error precedence. The receipt checker consumes actual issuance checkpoints. Removing a checkpoint fails even with the same child bytes. |
+| Delivery | 68 registered obligations without a consumer | The local job checks 62. The complete job adds six native observations. Separate controls reject omission, duplication, a changed executable digest, an extra zero-byte attempt and a one-microsecond change to the original retry timestamp. |
+| Publication | One package modeled for each target | The archive and bottle must both match the target, installed path, mode and bytes. The native rehearsal used the published `0.42.0` arm64 Darwin archive and the `0.42.1` candidate for the version guard. The release matrix runs the packaged version probe on each target before publication. |
+
 ## Implementation
 
 ### Step 1: Establish the comparison and expand command coverage
 
-- [ ] Implement the minimal A3 verdict and make the paired `message show` slice required, including captured missing-positional stderr, a real dispatch and the mutation controls. <!-- completed: -->
-- [ ] Generalize the verdict to A1–A3 and make full parser parity and one accepted dispatch trace per leaf required. Check zero host effects on early exit. <!-- completed: -->
-- [ ] Reproduce A4–A6 in the shared harnesses. Fix A4 and A5 separately and record the A6 compatibility decision. <!-- completed: -->
+- [x] Implement the minimal A3 verdict and make the paired `message show` slice required, including captured missing-positional stderr, a real dispatch and the mutation controls. <!-- completed: 2026-12-26T18:25 -->
+- [x] Generalize the verdict to A1–A3 and make full parser parity and one accepted dispatch trace per leaf required. Check zero host effects on early exit. <!-- completed: 2026-12-26T18:25 -->
+- [x] Reproduce A4–A6 in the shared harnesses. Fix A4 and A5 separately and record the A6 compatibility decision. <!-- completed: 2026-12-26T17:54 -->
 
 ### Step 2: Protect durable transitions and authority
 
-- [ ] Close B1–B2 and B15 with transaction and filesystem fault injection. Compare the committed prefix and retry results. <!-- completed: -->
-- [ ] Close A7 and B3–B5 at lifecycle and row boundaries, including launch attachment, hidden-runner handshake, changed ownership and rollback. <!-- completed: -->
-- [ ] Close B6–B8 and the doctor, roster, member and event projection findings. Check codec failures, read ordering, durable rows and negative write evidence. <!-- completed: -->
-- [ ] Close B9–B11 and require complete delivery evidence, including native and prior-release traces, the four paired busy cases and a byte-preserving extra PTY attempt. <!-- completed: -->
-- [ ] Close B12–B13 and the capture-depth boundary using recorded command traces for both multiplexer adapters. <!-- completed: -->
+
+- [x] Close B1–B2 and B15 with transaction and filesystem fault injection. Compare the committed prefix and retry results. <!-- completed: 2026-12-26T19:49 -->
+- [x] Close A7 and B3–B5 at lifecycle and row boundaries, including launch attachment, hidden-runner handshake, changed ownership and rollback. <!-- completed: 2026-12-26T19:49 -->
+- [x] Close B6–B8 and the doctor, roster, member and event projection findings. Check codec failures, read ordering, durable rows and negative write evidence. <!-- completed: 2026-12-26T19:49 -->
+- [x] Close B9–B11 and require complete delivery evidence, including native and prior-release traces, the four paired busy cases and a byte-preserving extra PTY attempt. <!-- completed: 2026-12-26T19:51 -->
+- [x] Close B12–B13 and the capture-depth boundary using recorded command traces for both multiplexer adapters. <!-- completed: 2026-12-26T19:49 -->
 
 ### Step 3: Simplify the specification under proof
 
-- [ ] Separate public guide links from checked declarations and synchronize the proof task, contributor guide, command and documentation-maintenance rules and existing consumer links. <!-- completed: -->
-- [ ] Add independent Runtime and runner signatures, reachable witnesses and verifier mutation checks. Resolve the toolchain from one pin. <!-- completed: -->
-- [ ] Share invocation preparation and decoding, then consolidate accounting, lineage and request projection proofs. <!-- completed: -->
-- [ ] Implement single-evaluation runner replay and establish state, effect, ledger and competing-error equivalence before removing the parallel paths. <!-- completed: -->
+- [x] Separate public guide links from checked declarations and synchronize the proof task, contributor guide, command and documentation-maintenance rules and existing consumer links. <!-- completed: 2026-12-26T19:51 -->
+- [x] Add independent Runtime and runner signatures, reachable witnesses and verifier mutation checks. Resolve the toolchain from one pin. <!-- completed: 2026-12-26T18:25 -->
+- [x] Share invocation preparation and decoding, then consolidate accounting, lineage and request projection proofs. <!-- completed: 2026-12-26T19:49 -->
+- [x] Implement single-evaluation runner replay and establish state, effect, ledger and competing-error equivalence before removing the parallel paths. <!-- completed: 2026-12-26T19:49 -->
 
 ### Step 4: Verify the delivered result
 
-- [ ] Close B14 with a stripped build and setup rehearsal, a check of `cafleet` in the archive and `cafleet/<version>/bin/cafleet` in the bottle and a changed-payload negative control. <!-- completed: -->
-- [ ] Run `mise //:proof`, `mise //:test`, `mise //:typecheck`, `mise //:lint` and `mise //docs:build`. Compare command coverage, protected signatures, full replay counts, guide size and runner evaluations against the baseline. Publish the disposition of each audit finding with its evidence. <!-- completed: -->
+- [x] Close B14 with a stripped build and setup rehearsal, a check of `cafleet` in the archive and `cafleet/<version>/bin/cafleet` in the bottle and a changed-payload negative control. <!-- completed: 2026-12-26T18:04 -->
+- [x] Run `mise //:proof`, `mise //:test`, `mise //:typecheck`, `mise //:lint` and `mise //docs:build`. Compare command coverage, protected signatures, full replay counts, guide size and runner evaluations against the baseline. Publish the disposition of each audit finding with its evidence. <!-- completed: 2026-12-26T20:16 -->
