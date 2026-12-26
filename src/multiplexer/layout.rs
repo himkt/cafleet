@@ -18,9 +18,8 @@ fn pane_chrome_rows(multiplexer: MuxBackend) -> i64 {
 }
 
 /// The larger of the slot floor and measured editor minimum, plus the pane chrome.
-fn slot_rows_for_minimum(minimum: Option<(u16, u16)>, multiplexer: MuxBackend) -> i64 {
-    let minimum = minimum.map_or(DEFAULT_MIN_ROWS, |(min_rows, _)| i64::from(min_rows));
-    DEFAULT_MIN_ROWS.max(minimum) + pane_chrome_rows(multiplexer)
+fn slot_rows_for_minimum((min_rows, _): (u16, u16), multiplexer: MuxBackend) -> i64 {
+    DEFAULT_MIN_ROWS.max(i64::from(min_rows)) + pane_chrome_rows(multiplexer)
 }
 
 /// One concrete member pane of a column and the backend it runs.
@@ -62,7 +61,7 @@ pub(crate) fn fleet_window_name(fleet_id: i64, ordinal: i64) -> String {
 fn admits(
     height: i64,
     members: &[ColumnMember],
-    minimum: &impl Fn(CodingAgent) -> Option<(u16, u16)>,
+    minimum: &impl Fn(CodingAgent) -> (u16, u16),
     creating: CodingAgent,
     multiplexer: MuxBackend,
 ) -> bool {
@@ -100,7 +99,7 @@ fn choose_slot_with_minimum(
     fleet_id: i64,
     mut windows: impl Iterator<Item = Result<WindowOccupancy, CafleetError>>,
     last_window_ordinal: i64,
-    minimum: impl Fn(CodingAgent) -> Option<(u16, u16)>,
+    minimum: impl Fn(CodingAgent) -> (u16, u16),
     creating: CodingAgent,
     multiplexer: MuxBackend,
 ) -> Result<SlotChoice, CafleetError> {
@@ -158,7 +157,7 @@ mod tests {
 
     #[test]
     fn admission_caps_pane_count_and_reserves_the_largest_slot_with_chrome() {
-        let minimum = |agent| Some((if agent == Codex { 20 } else { 10 }, 18));
+        let minimum = |agent| (if agent == Codex { 20 } else { 10 }, 18);
         let cases = [
             ("last pane", 7, Claude, Claude, Tmux, 150, true),
             ("full column", 8, Claude, Claude, Tmux, 150, false),

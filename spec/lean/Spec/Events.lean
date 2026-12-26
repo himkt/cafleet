@@ -13,13 +13,12 @@ def require (condition : Bool) (field description : String) : Except String Unit
   if condition then .ok () else .error (invalid field description)
 
 inductive Kind where
-  | opened | closed | coverageUnknown | exited | lost | degraded | result | stalled
+  | opened | closed | exited | lost | degraded | result | stalled
   deriving DecidableEq, Repr
 
 def Kind.text : Kind → String
   | .opened => "interaction_opened"
   | .closed => "interaction_closed"
-  | .coverageUnknown => "coverage_unknown"
   | .exited => "runner_exited"
   | .lost => "runner_lost"
   | .degraded => "runner_degraded"
@@ -86,6 +85,43 @@ structure Evidence where
 def nullable (f : α → Wire.Value) (o : Option α) : Wire.Value := o.elim .null f
 def integer (value : Int) : Wire.Value := .num ⟨value, 0⟩
 def natural (value : Nat) : Wire.Value := integer value
+
+structure Reference where
+  eventId : Nat
+  runId : Nat
+  memberId : Nat
+  fleetId : Nat
+  directorMemberId : Nat
+  kind : Kind
+  deriving DecidableEq, Repr
+
+private def Reference.identities (ref : Reference) : List (String × Nat) :=
+  [("event_id", ref.eventId), ("run_id", ref.runId), ("member_id", ref.memberId),
+    ("fleet_id", ref.fleetId), ("director_member_id", ref.directorMemberId)]
+
+private def Reference.validId (id : Int) : Bool :=
+  0 < id && id ≤ 9223372036854775807
+
+@[spec_entry] def Reference.encode (ref : Reference) : Except String String := do
+  for (key, id) in ref.identities do
+    require (Reference.validId id) key "positive event reference identifier required"
+  Wire.encode (.obj ((ref.identities.map fun (key, id) => (key, natural id)) ++
+    [("kind", .str ref.kind.text)]))
+
+@[spec_entry] def Reference.ofPayload (payload : Wire.Value) : Except String Reference := do
+  let .obj fields := payload | throw "event reference requires an object"
+  let field := fun key => (fields.find? (fun entry => entry.1 == key)).map Prod.snd
+  let id := fun key => do
+    let some (.num value) := field key
+      | throw (invalid key "positive event reference identifier required")
+    require (value.exponent == 0 && Reference.validId value.mantissa) key
+      "positive event reference identifier required"
+    return value.mantissa.toNat
+  let some (.str kind) := field "kind" | throw (invalid "kind" "event kind required")
+  let kinds : List Kind := [.opened, .closed, .exited, .lost, .degraded, .result, .stalled]
+  let some kind := kinds.find? (·.text == kind) | throw (invalid "kind" "event kind required")
+  return ⟨← id "event_id", ← id "run_id", ← id "member_id", ← id "fleet_id",
+    ← id "director_member_id", kind⟩
 
 private def evidenceFields (backend : String) (version : Option String) (rule : String)
     (seq : UInt64) : List (String × Wire.Value) :=
@@ -166,7 +202,6 @@ def GapCause.text : GapCause → String
 inductive EventBody where
   | opened (episode : Nat) (classification : Classification)
   | closed (episode : Nat) (classification : Classification) (reason : CloseReason)
-  | coverageUnknown
   | exited (exitCode exitSignal : Option Int)
   | lost (runtimePathMissing : Bool)
   | gap (cause : GapCause) (count : Option Int) (startedAt endedAt : Option String)
@@ -178,7 +213,6 @@ inductive EventBody where
 def EventBody.kind : EventBody → Kind
   | .opened .. => .opened
   | .closed .. => .closed
-  | .coverageUnknown => .coverageUnknown
   | .exited .. => .exited
   | .lost .. => .lost
   | .gap .. | .rejected .. => .degraded
@@ -220,7 +254,7 @@ def validateTransition (runId : Nat) (backend : String)
   | .stalled id _ since =>
     require (id > 0) "cause_json" "a stalled record names exactly one waiting input or blocker and its wait start"
     require (validTimestamp since) "waiting_since" "RFC 3339 timestamp required"
-  | .coverageUnknown | .lost _ => pure ()
+  | .lost _ => pure ()
 
 inductive ReceiptState where
   | ready | inProgress | uncertain | accepted
@@ -228,12 +262,11 @@ inductive ReceiptState where
   deriving DecidableEq, Repr
 
 inductive DeliveryMethod where
-  | profile | fallback
+  | profile
   deriving DecidableEq, Repr
 
 def DeliveryMethod.text : DeliveryMethod → String
   | .profile => "profile"
-  | .fallback => "fallback"
 
 inductive DeliveryStatus where
   | queued | held | uncertain | submitted | notSubmitted
@@ -275,7 +308,6 @@ structure Delivery where
 def projectDelivery (r : Receipt) : Except String Delivery := do
   let selectedReason : Except String (Option String) := match r.method, r.reason with
     | some .profile, none => pure none
-    | some .fallback, some "submission_plan_unavailable" => pure r.reason
     | _, _ => throw (invalid "member_input_operations.delivery_method" "unknown stored delivery combination")
   match r.state with
   | .ready =>
@@ -510,7 +542,6 @@ def eventPayload (run : Run) (t : Transition) (id : Nat) (interactionId : Option
   let extra ← match t.body with
     | .opened .. => pure []
     | .closed _ _ reason => pure [("close_reason", .str reason.text)]
-    | .coverageUnknown => pure [cause "coverage_unknown"]
     | .exited code signal =>
       pure [cause "native_exit" [("exit_code", nullable integer code), ("exit_signal", nullable integer signal)]]
     | .lost pathMissing => pure [cause (if pathMissing then "runtime_path_missing" else "monitor_lost")]
@@ -537,7 +568,6 @@ def eventPayload (run : Run) (t : Transition) (id : Nat) (interactionId : Option
     ("classification", nullable (fun c => .str c.text) classification),
     ("observed_at", .str t.observedAt),
     ("source", .str (if classification.isSome then "runner_screen" else "runner_lifecycle")),
-    ("decision_outcome", .str "unknown"),
     ("evidence", .obj (evidenceFields e.backend e.nativeVersion e.ruleId e.screenSeq ++
       [("evidence_digest", .str e.digest)]))]
   let encoded ← Wire.encode (.obj (common ++ extra ++ [("director_action", action)]))

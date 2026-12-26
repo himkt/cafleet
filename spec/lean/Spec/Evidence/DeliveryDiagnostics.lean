@@ -70,7 +70,7 @@ private def showRun (value : Json) : Except String Cli.Member.ShowRun := do
   let view : Cli.Member.RuntimeView := {
     id := identity.run, epoch := identity.ownerEpoch
     mode := ← str value "resolved_mode", status := ← str value "status"
-    lastHealth := ← optStr value "last_health_at", coverage := ← str value "coverage"
+    lastHealth := ← optStr value "last_health_at"
     ownerKind := ← str value "owner_kind", ownerPid := ← int value "owner_pid"
     ownerIdentity := ← str value "owner_start_identity"
     runnerPid := ← optInt value "runner_pid", runnerIdentity := ← optStr value "runner_start_identity"

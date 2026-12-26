@@ -260,10 +260,8 @@ pub(crate) struct RunSettings {
     pub(crate) launch_nonce: String,
     pub(crate) requested_mode: Option<String>,
     pub(crate) resolved_mode: String,
-    pub(crate) mode_source: ModeSource,
     pub(crate) permission_argv_json: Value,
     pub(crate) native_version: Option<String>,
-    pub(crate) coverage: Coverage,
 }
 pub(crate) struct PendingRegistration {
     pub(crate) member: RegisteredMember,
@@ -318,10 +316,8 @@ fn register_pending_run(
                 runtime_path: paths.run_dir.to_string_lossy().into_owned(),
                 requested_mode: settings.requested_mode.clone(),
                 resolved_mode: settings.resolved_mode.clone(),
-                mode_source: settings.mode_source,
                 permission_argv_json: settings.permission_argv_json.clone(),
                 native_version: settings.native_version.clone(),
-                coverage: settings.coverage,
                 owner_pid: settings.creator.pid,
                 owner_start_identity: settings.creator.start_identity.clone(),
             },
@@ -1032,10 +1028,8 @@ mod tests {
             launch_nonce: "c".repeat(64),
             requested_mode: None,
             resolved_mode: "approve-for-me".into(),
-            mode_source: ModeSource::Default,
             permission_argv_json: fixture.run.permission_argv_json.clone(),
             native_version: None,
-            coverage: Coverage::Unknown,
         };
         (member, settings)
     }

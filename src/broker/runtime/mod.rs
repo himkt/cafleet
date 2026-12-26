@@ -120,9 +120,7 @@ fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         runtime_path: row.get("runtime_path")?,
         requested_mode: row.get("requested_mode")?,
         resolved_mode: row.get("resolved_mode")?,
-        mode_source: row.get("mode_source")?,
         permission_argv_json: json_column(row, "permission_argv_json", true)?,
-        coverage: row.get("coverage")?,
         status: row.get("status")?,
         native_version: row.get("native_version")?,
         owner_epoch: row.get("owner_epoch")?,
@@ -292,13 +290,12 @@ pub(crate) fn insert_run(conn: &Connection, new: &NewRun) -> Result<RunRecord, C
     )?;
     conn.execute(
             "INSERT INTO member_runs(member_id,fleet_id,director_member_id,backend,database_identity_json,
-             launch_nonce,runtime_path,requested_mode,resolved_mode,mode_source,permission_argv_json,
-             coverage,status,native_version,owner_epoch,
+             launch_nonce,runtime_path,requested_mode,resolved_mode,permission_argv_json,
+             status,native_version,owner_epoch,
              owner_kind,owner_pid,owner_start_identity,cleanup_state)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'starting',?13,1,'creator',?14,?15,'incomplete')",
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'starting',?11,1,'creator',?12,?13,'incomplete')",
             params![new.member_id,new.fleet_id,new.director_member_id,new.backend,new.database_identity_json.to_string(),
-                new.launch_nonce,new.runtime_path,new.requested_mode,new.resolved_mode,new.mode_source.as_str(),
-                new.permission_argv_json.to_string(),new.coverage.as_str(),
+                new.launch_nonce,new.runtime_path,new.requested_mode,new.resolved_mode,new.permission_argv_json.to_string(),
                 new.native_version,new.owner_pid,new.owner_start_identity],
         )?;
     let run = get_run(conn, conn.last_insert_rowid())?;
@@ -371,10 +368,14 @@ stored_enum!(RunStatus, "member_runs.status", {
     Degraded => "degraded", Recovering => "recovering",
     Exited => "exited", Failed => "failed", Lost => "lost"
 });
-stored_enum!(ModeSource, "member_runs.mode_source", { Default => "default", Explicit => "explicit" });
 stored_enum!(OwnerKind, "member_runs.owner_kind", { Creator => "creator", Runner => "runner", Reconciler => "reconciler" });
 stored_enum!(CleanupState, "member_runs.cleanup_state", { Complete => "complete", Incomplete => "incomplete" });
-stored_enum!(Coverage, "member_runs.coverage", { Tested => "tested", Unknown => "unknown" });
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Coverage {
+    Tested,
+    Unknown,
+}
 stored_enum!(InteractionClass, "member_interactions.classification", {
     PermissionRequest => "permission_request", Question => "question",
     UnknownInteraction => "unknown_interaction"
@@ -384,14 +385,14 @@ stored_enum!(InteractionCloseReason, "member_interactions.close_reason", {
     ProcessExited => "process_exited", MonitorLost => "monitor_lost"
 });
 stored_enum!(RuntimeEventKind,"member_runtime_events.kind", {
-    CoverageUnknown => "coverage_unknown", InteractionOpened => "interaction_opened",
+    InteractionOpened => "interaction_opened",
     InteractionClosed => "interaction_closed",
     InputDeliveryResult => "input_delivery_result", InputDeliveryStalled => "input_delivery_stalled",
     RunnerDegraded => "runner_degraded",
     RunnerLost => "runner_lost", RunnerExited => "runner_exited"
 });
 stored_enum!(RuntimeCauseKind, "cause.kind", {
-    CoverageUnknown => "coverage_unknown", NativeExit => "native_exit",
+    NativeExit => "native_exit",
     StoragePressure => "storage_pressure", StorageRecovered => "storage_recovered",
     ObserverError => "observer_error", MonitorLost => "monitor_lost",
     RuntimePathMissing => "runtime_path_missing", EventRejected => "event_rejected"
@@ -560,10 +561,8 @@ pub(crate) struct NewRun {
     pub(crate) runtime_path: String,
     pub(crate) requested_mode: Option<String>,
     pub(crate) resolved_mode: String,
-    pub(crate) mode_source: ModeSource,
     pub(crate) permission_argv_json: Value,
     pub(crate) native_version: Option<String>,
-    pub(crate) coverage: Coverage,
     pub(crate) owner_pid: i64,
     pub(crate) owner_start_identity: String,
 }
@@ -580,9 +579,7 @@ pub(crate) struct RunRecord {
     pub(crate) runtime_path: String,
     pub(crate) requested_mode: Option<String>,
     pub(crate) resolved_mode: String,
-    pub(crate) mode_source: ModeSource,
     pub(crate) permission_argv_json: Value,
-    pub(crate) coverage: Coverage,
     pub(crate) status: RunStatus,
     pub(crate) native_version: Option<String>,
     pub(crate) owner_epoch: i64,
@@ -741,7 +738,7 @@ stored_enum!(DeliveryStatus, "delivery.status", {
     NotSubmitted => "not_submitted", NotApplicable => "not_applicable"
 });
 stored_enum!(DeliveryMethod, "member_input_operations.delivery_method", {
-    Profile => "profile", Fallback => "fallback"
+    Profile => "profile"
 });
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -845,7 +842,7 @@ pub(crate) mod test_support {
         owner: &RunOwner,
         new: &NewInput,
     ) -> Result<InputOperation, CafleetError> {
-        match reserve_input_with_provenance(conn, owner, new, NewReservation::PLAIN)? {
+        match reserve_input_with_provenance(conn, owner, new, None)? {
             InputReservation::Inserted(operation) | InputReservation::Existing(operation) => {
                 Ok(operation)
             }
@@ -909,7 +906,6 @@ pub(crate) mod test_support {
                     .into(),
                 requested_mode: None,
                 resolved_mode: "never".into(),
-                mode_source: ModeSource::Default,
                 permission_argv_json: json!([
                     "--ask-for-approval",
                     "never",
@@ -917,7 +913,6 @@ pub(crate) mod test_support {
                     "workspace-write"
                 ]),
                 native_version: Some("0.163.0".into()),
-                coverage: Coverage::Unknown,
                 owner_pid: i64::from(std::process::id()),
                 owner_start_identity: "fixture-start-identity".into(),
             }
@@ -1173,6 +1168,34 @@ mod tests {
             let before = durable_state(&fixture.conn);
             assert!(create_run(&mut fixture.conn, &spec).is_err(), "{mismatch}");
             assert_eq!(durable_state(&fixture.conn), before, "{mismatch}");
+        }
+    }
+
+    #[test]
+    fn run_round_trip_preserves_omitted_and_explicit_default_requests() {
+        let mut fixture = Fixture::new();
+        let agent = crate::coding_agent::CodingAgent::Codex;
+        let default = agent.resolve_policy(None).unwrap();
+        for (name, requested) in [
+            ("omitted", None),
+            ("explicit", Some(default.resolved_mode())),
+        ] {
+            let member = register(&mut fixture.conn, fixture.fleet, name, None);
+            let mut spec = Fixture::spec(&fixture.conn, fixture.fleet, fixture.director, member);
+            let policy = agent.resolve_policy(requested).unwrap();
+            spec.requested_mode = policy.requested_mode().map(str::to_owned);
+            spec.resolved_mode = policy.resolved_mode().to_owned();
+            spec.permission_argv_json = json!(policy.permission_argv());
+            let run = create_run(&mut fixture.conn, &spec).unwrap();
+
+            let stored = get_run(&fixture.reopen(), run.run_id).unwrap();
+            assert_eq!(stored.requested_mode.as_deref(), requested, "{name}");
+            assert_eq!(stored.resolved_mode, default.resolved_mode(), "{name}");
+            assert_eq!(
+                stored.permission_argv_json,
+                json!(default.permission_argv()),
+                "{name}"
+            );
         }
     }
 

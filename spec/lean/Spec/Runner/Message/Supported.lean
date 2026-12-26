@@ -211,7 +211,7 @@ set_option maxHeartbeats 3000000 in
       attempt := state.occurrence
       literal := Literal.pin frame (state.scenario.backend == .codex) insertion
       deadline := turn.now + 200 },
-    frame, insertion, 0, false, none⟩
+    frame, insertion, state.outer.editorGeneration, 0, false, none⟩
   let started := { state with notification := some active }
   have issued := startPart_messageLineage state turn frozen insertion lineage idle
   have path : startPart state turn frozen insertion = advanceNotification started turn active true := issued.1

@@ -239,6 +239,7 @@ pub(super) struct NativeMatch {
     pub(super) region: ScreenRegion,
     pub(super) operation: Option<String>,
     pub(super) choices: Vec<NativeChoice>,
+    #[cfg(test)]
     pub(super) excerpt: String,
     pub(super) focus: Option<NativeFocus>,
     pub(super) continues: Option<&'static str>,
@@ -258,6 +259,7 @@ impl NativeMatch {
             priority,
             kind,
             region: region.bounds,
+            #[cfg(test)]
             excerpt: region.text(),
             operation: None,
             choices: Vec::new(),

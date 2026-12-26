@@ -24,11 +24,11 @@ use super::marker::{
     AccountingResolution, Activity, SubmissionController, SubmissionOutcome, WriteEvidence,
     WrittenPart,
 };
-use super::transport::{DrainedInput, InputDrain};
+use super::transport::{DrainedInput, InputDrain, PreviewReadiness};
 use super::{ByteInput, PtyIo, Result, ScreenSnapshot, Transport};
 use accounting::{Accounting, OwnedAttempt, PendingAccounting};
 use attempt::{LiteralAttempt, LiteralResult};
-use plan::{Fit, PlanningResult};
+use plan::{Fit, PlanningInput, PlanningResult};
 use plan::{HeadPlan, Planning};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,6 +345,31 @@ pub(super) struct DeliveryReport {
     written: Option<(WriteEvidence, WrittenPart)>,
 }
 
+enum HeadSelection {
+    Empty,
+    Verified(PlanningInput),
+    Held(DeliveryReport),
+}
+
+fn select_head(tx: &rusqlite::Transaction<'_>, recipient: i64) -> Result<HeadSelection> {
+    let Some(message) = broker::oldest_queued_message(tx, recipient)? else {
+        return Ok(HeadSelection::Empty);
+    };
+    Ok(match broker::runtime::event_reference(tx, &message) {
+        Ok(reference) => HeadSelection::Verified(PlanningInput { message, reference }),
+        Err(cause) => HeadSelection::Held(DeliveryReport {
+            diagnostic: Some((
+                message.message_id,
+                format!(
+                    "runtime event association could not be verified: {}",
+                    cause.message()
+                ),
+            )),
+            ..DeliveryReport::held("storage_unavailable")
+        }),
+    })
+}
+
 impl DeliveryReport {
     pub(super) fn held(reason: &'static str) -> Self {
         Self {
@@ -384,22 +409,23 @@ impl Delivery<'_> {
         submission.track(io.transport);
         let Some(proof) = io.transport.take_input_drain() else {
             if !io.transport.manual_input_pending() {
-                submission.reset_quiet();
+                submission.invalidate_chat();
             }
             return Ok(DeliveryReport::held("draining"));
         };
         submission.track_observation_gaps(proof.observation_gap_count());
         let blocked = || halted() || (self.resize_pending)();
         if blocked()
+            || preview.screen.screen_seq != proof.output_seq()
             || !io.transport.preview_screen_current()
             || io.transport.manual_input_pending()
         {
-            submission.reset_quiet();
+            submission.invalidate_chat();
             delivery.clear_planning();
             return Ok(DeliveryReport::held("draining"));
         }
         if submission.busy() && submission.requires_paste() && !io.transport.bracketed_paste() {
-            submission.reset_quiet();
+            submission.invalidate_chat();
             return Ok(DeliveryReport::held("paste_disabled"));
         }
         let result = (|| {
@@ -442,7 +468,7 @@ impl Delivery<'_> {
                 Ok(report)
             }
             Err(cause) if cause.transient_storage() => {
-                submission.reset_quiet();
+                submission.invalidate_chat();
                 Ok(DeliveryReport::held("storage_unavailable"))
             }
             Err(cause) => Err(cause),
@@ -481,7 +507,7 @@ impl DeliveryController {
         if !preview
             .inspection
             .notification()
-            .is_some_and(|editor| editor.admission)
+            .is_some_and(|editor| editor.admission && editor.complete && editor.text.is_empty())
         {
             self.clear_planning();
             return Ok(DeliveryReport::held("composer_busy"));
@@ -495,10 +521,10 @@ impl DeliveryController {
         };
         let new_head = self.owner.is_none();
         if new_head
-            && let Some(reason) =
+            && let Some(report) =
                 self.plan_head(turn, conn, &fit, io.clock, Activity::read(io.transport))?
         {
-            return Ok(DeliveryReport::held(reason));
+            return Ok(report);
         }
         let (head, written) = match &self.owner {
             Some(owner) => (&owner.plan, owner.written),
@@ -507,12 +533,12 @@ impl DeliveryController {
                 0,
             ),
         };
-        let Some(insertion) = fit.insertion(&head.literal(written)) else {
+        let literal = head.literal(written);
+        if fit.insertion(&literal).is_none() {
             return Ok(DeliveryReport::held("composer_too_small"));
-        };
-        let frame = turn.plan.literal_stage(&insertion, turn.framing)?;
-        let mut attempt =
-            LiteralAttempt::new(frame, insertion, preview, io.transport, turn.framing);
+        }
+        let frame = turn.plan.literal_stage(&literal, turn.framing)?;
+        let mut attempt = LiteralAttempt::new(frame, literal, preview, io.transport, turn.framing);
         let reservation = PreviewReservation {
             recipient: turn.recipient,
             message_id: head.id,
@@ -529,28 +555,35 @@ impl DeliveryController {
         }
         let busy_timeout = accounting::prepare_recovery(&mut self.standby, conn)?;
         if new_head {
+            let planning = self.planning.take().expect("new head has a plan");
             let reserved = preview_transaction(conn, turn.deadline, valid, |tx| {
-                if broker::queued_head_id(&tx, turn.recipient)? != Some(reservation.message_id)
+                match select_head(&tx, turn.recipient)? {
+                    HeadSelection::Verified(input) if input == planning.input => {}
+                    HeadSelection::Held(report) => return Ok(Err(report)),
+                    _ => return Ok(Err(DeliveryReport::held("draining"))),
+                }
+                if blocked()
+                    || !matches!(
+                        io.transport
+                            .preview_ready(&proof, io.outer, io.pty, turn.deadline)?,
+                        PreviewReadiness::Ready
+                    )
                     || blocked()
-                    || io.clock.now() >= turn.deadline
                 {
-                    return Ok(None);
+                    return Ok(Err(DeliveryReport::held("draining")));
                 }
                 let stamp = io.clock.wall_stamp();
                 reservation.reserve(&tx, &stamp)?;
                 tx.commit()?;
-                Ok(Some(stamp))
+                Ok(Ok(stamp))
             })?;
-            let Some(reserved_at) = reserved.flatten() else {
-                return Ok(DeliveryReport::held("draining"));
+            let reserved_at = match reserved {
+                Some(Ok(stamp)) => stamp,
+                Some(Err(report)) => return Ok(report),
+                None => return Ok(DeliveryReport::held("draining")),
             };
-            let plan = self
-                .planning
-                .take()
-                .expect("reservation has a plan")
-                .into_plan();
             self.owner = Some(MessageOwner {
-                plan,
+                plan: planning.into_plan(),
                 written: 0,
                 reserved_at,
             });
@@ -598,31 +631,36 @@ impl DeliveryController {
         fit: &Fit<'_, impl Fn(&str) -> bool>,
         clock: &dyn Clock,
         activity: Activity,
-    ) -> Result<Option<&'static str>> {
+    ) -> Result<Option<DeliveryReport>> {
         let deadline = Deadline::until(turn.deadline);
-        let message = preview_database(conn, deadline, |conn| {
-            broker::oldest_queued_message(conn, turn.recipient)
+        let selected = preview_database(conn, deadline, |conn| {
+            let tx = conn.transaction()?;
+            let selected = select_head(&tx, turn.recipient)?;
+            tx.commit()?;
+            Ok(selected)
         })?;
-        let Some(message) = message else {
-            self.planning = None;
-            return Ok(Some("ready"));
+        let input = match selected {
+            HeadSelection::Verified(input) => input,
+            HeadSelection::Empty => {
+                self.clear_planning();
+                return Ok(Some(DeliveryReport::held("ready")));
+            }
+            HeadSelection::Held(report) => {
+                self.clear_planning();
+                return Ok(Some(report));
+            }
         };
         if self.planning.as_ref().is_none_or(|plan| {
-            plan.id() != message.message_id || !plan.matches(fit.inspection, fit.framing, activity)
+            plan.input != input || !plan.matches(fit.inspection, fit.framing, activity)
         }) {
-            self.planning = Some(Planning::new(
-                message,
-                fit.inspection,
-                fit.framing,
-                activity,
-            ));
+            self.planning = Some(Planning::new(input, fit.inspection, fit.framing, activity));
         }
         let planning = self.planning.as_mut().expect("current head has a planner");
         match planning.advance(fit, clock, turn.deadline) {
-            PlanningResult::Pending => Ok(Some("planning")),
+            PlanningResult::Pending => Ok(Some(DeliveryReport::held("planning"))),
             PlanningResult::TooSmall => {
-                self.planning = None;
-                Ok(Some("composer_too_small"))
+                self.clear_planning();
+                Ok(Some(DeliveryReport::held("composer_too_small")))
             }
             PlanningResult::Ready => Ok(None),
         }
@@ -671,14 +709,14 @@ impl DeliveryController {
                 let state = match accounting {
                     Accounting::Committed => {
                         self.advance_reservation(reservation);
-                        WrittenPart::Committed
+                        WrittenPart::Committed(attempt.insertion.clone())
                     }
                     Accounting::Pending => {
                         self.pending = Some(PendingAccounting {
                             write: owned(),
                             completed_at,
                         });
-                        WrittenPart::AwaitingAccounting
+                        WrittenPart::AwaitingAccounting(attempt.insertion.clone())
                     }
                     Accounting::Fenced(cause) => {
                         self.fence(id, Some(owned()));
@@ -1513,7 +1551,7 @@ mod tests {
                 display: FakeDisplay::default(),
                 observer: Observer::default(),
                 detector: Detector::new(agent, Some(version)),
-                plan: agent.composer_plan(ComposerOperation::Prompt).unwrap(),
+                plan: agent.composer_plan(ComposerOperation::Prompt),
                 source: ComposerSource::Member,
                 framing: LiteralFraming::Plain,
                 sender,
@@ -1526,7 +1564,8 @@ mod tests {
         }
 
         fn occupy(&mut self) {
-            self.marker.stage(42, 2, &self.transport, self.framing);
+            self.marker
+                .stage(42, 2, &self.transport, self.framing, HEADER);
         }
 
         fn step(&mut self, advance: u64, bytes: &[u8]) -> Preview {
@@ -1641,53 +1680,37 @@ mod tests {
     }
 
     #[test]
-    fn full_opencode_window_holds_both_enter_paths_without_start_evidence() {
+    fn full_opencode_window_holds_enter_until_the_repaint_confirms_the_literal() {
         let size = TerminalSize {
             rows: 40,
             cols: 120,
         };
-        for (name, start, quiet_ms) in [
-            ("matching header", HEADER, 0),
-            ("different draft", "visible continuation", 600_000),
-        ] {
-            let mut replay = Replay::new(CodingAgent::Opencode, size);
-            replay.occupy();
-            let first = format!("{start}{}", " tail".repeat((116 - start.len()) / 5));
-            let rest = "rest ".repeat(23);
-            let full =
-                opencode_editor_frame(size.cols, &[&first, &rest, &rest, &rest, &rest, "end"]);
-            let preview = replay.step(0, &full);
-            let region = preview.inspection.editor.expect(name).editable;
-            assert_eq!(region.bottom - region.top, 6, "{name}");
-            replay.step(600_000, b"");
-            assert!(replay.pty.written.is_empty(), "{name}");
-            assert!(replay.marker.busy(), "{name}");
-
-            replay.step(0, &opencode_editor_frame(size.cols, &[start]));
-            if quiet_ms > 0 {
-                replay.step(quiet_ms - 1, b"");
-                assert!(replay.pty.written.is_empty(), "{name}");
-                replay.step(1, b"");
-            }
-            assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
-        }
+        let mut replay = Replay::new(CodingAgent::Opencode, size);
+        replay.occupy();
+        let rest = "rest ".repeat(23);
+        let full = opencode_editor_frame(size.cols, &[&rest, &rest, &rest, &rest, &rest, HEADER]);
+        let preview = replay.step(0, &full);
+        let region = preview.inspection.editor.unwrap().editable;
+        assert_eq!(region.bottom - region.top, 6);
+        assert!(replay.pty.written.is_empty());
+        assert!(replay.marker.busy());
+        replay.step(50, &opencode_editor_frame(size.cols, &[HEADER]));
+        assert_eq!(replay.pty.written, replay.plan.submit());
     }
 
     #[test]
     fn opencode_splits_a_short_body_if_its_projection_fills_the_editor() {
         let size = TerminalSize { rows: 40, cols: 80 };
-        let draft = "human draft ".repeat(4) + "end";
-        let frame = opencode_editor_frame(size.cols, &[&draft]);
+        let empty = opencode_editor_frame(size.cols, &[""]);
         for (name, words, status) in [
-            ("five rows", 42, MessageStatus::Sent),
-            ("six rows", 57, MessageStatus::Queued),
+            ("five rows", 57, MessageStatus::Sent),
+            ("six rows", 64, MessageStatus::Queued),
         ] {
             let mut replay = Replay::new(CodingAgent::Opencode, size);
             let body = "body ".repeat(words);
             let queued = replay.queue(body.trim_end());
-            replay.step(0, &frame);
-            let inserted = std::str::from_utf8(&replay.pty.written).unwrap();
-            let literal = inserted.strip_prefix(' ').expect(name);
+            replay.step(0, &empty);
+            let literal = std::str::from_utf8(&replay.pty.written).unwrap();
             let header = notification_header(queued.message_id, queued.from_member_id);
             let whole = format!(
                 "{header} resume your work if something was running | body: {}",
@@ -1932,7 +1955,7 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_fitting_resumes_only_for_the_same_editor() {
+    fn interrupted_fitting_resumes_only_in_verified_empty_chat() {
         let size = TerminalSize {
             rows: 20,
             cols: 560,
@@ -1969,14 +1992,19 @@ mod tests {
                 "{name}"
             );
 
+            if !draft.is_empty() {
+                replay.check_fit(250, &codex_composer_frame(size, draft), |_| {
+                    panic!("occupied editor reached fitting")
+                });
+                assert!(replay.pty.written.is_empty(), "{name}");
+            }
             let next = RefCell::new(None);
-            let frame = if draft.is_empty() {
-                Vec::new()
-            } else {
-                codex_composer_frame(size, draft)
-            };
             for turn in 0..256 {
-                let bytes = if turn == 0 { frame.as_slice() } else { b"" };
+                let bytes = if turn == 0 && !draft.is_empty() {
+                    empty.as_slice()
+                } else {
+                    b""
+                };
                 replay.check_fit(250, bytes, |literal| {
                     next.borrow_mut().get_or_insert_with(|| literal.to_owned());
                     true
@@ -1988,14 +2016,10 @@ mod tests {
             let next = next.into_inner().expect(name);
             let inserted = std::str::from_utf8(&replay.pty.written).unwrap();
             assert_eq!(inserted.chars().count(), 512, "{name}");
-            let literal = if draft.is_empty() {
+            if draft.is_empty() {
                 assert_ne!(next, first, "{name}");
-                inserted
-            } else {
-                assert!(next.starts_with(" [cafleet #"), "{name}");
-                inserted.strip_prefix(' ').expect(name)
-            };
-            let (payload, index, total) = test_support::multipart_payload(literal, &message);
+            }
+            let (payload, index, total) = test_support::multipart_payload(inserted, &message);
             assert_eq!(index, 1, "{name}");
             assert!(total >= 129, "{name}");
             assert!(body.starts_with(payload), "{name}");

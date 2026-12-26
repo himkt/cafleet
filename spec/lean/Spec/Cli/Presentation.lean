@@ -102,7 +102,7 @@ private def visibleChildren (path : List String) : List String :=
     if cmd == .memberRun || p.take path.length != path then none else p[path.length]?).eraseDups
 
 private def launchExample : String :=
-  "Example\n  cafleet launch -- codex resume\n  cafleet launch -- codex --no-daemon --model MODEL\n\nDirector delivery can insert a message into a verified chat draft. Automatic Enter submits the whole editor."
+  "Example\n  cafleet launch -- codex resume\n  cafleet launch -- codex --no-daemon --model MODEL\n\nDirector delivery waits for verified empty chat. Editing a staged notification cancels automatic Enter."
 
 private def generatedHelpSummary : String :=
   "Print this message or the help of the given subcommand(s)"

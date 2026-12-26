@@ -26,7 +26,6 @@ pub(crate) fn runtime_snapshot(row: &crate::broker::runtime::RuntimeSnapshot) ->
     let run = &row.run;
     json!({"run_id":run.run_id,"resolved_mode":run.resolved_mode,"status":run.status.as_str(),
         "owner_epoch":run.owner_epoch,"last_health_at":run.last_health_at,
-        "coverage":run.coverage.as_str(),
         "current_interaction_id":row.current_interaction_id,
         "unresolved_input_ids":row.unresolved_input_ids,"owner_kind":run.owner_kind.as_str(),"owner_pid":run.owner_pid,
         "owner_start_identity":run.owner_start_identity,"runner_pid":run.runner_pid,"runner_start_identity":run.runner_start_identity,
@@ -232,7 +231,7 @@ mod tests {
         let run = &output["runtime"];
         ordered(
             run,
-            "run_id resolved_mode status owner_epoch last_health_at coverage current_interaction_id unresolved_input_ids owner_kind owner_pid owner_start_identity runner_pid runner_start_identity child_pid child_start_identity",
+            "run_id resolved_mode status owner_epoch last_health_at current_interaction_id unresolved_input_ids owner_kind owner_pid owner_start_identity runner_pid runner_start_identity child_pid child_start_identity",
         );
         assert_eq!(run["run_id"], owner.run_id);
         assert_eq!(run["current_interaction_id"], event.interaction_id.unwrap());
@@ -244,7 +243,7 @@ mod tests {
         assert_eq!(
             crate::output::format_member_detail(&record),
             format!(
-                "{} worker active window=main\nRuntime: run={} mode=never status=running coverage=unknown",
+                "{} worker active window=main\nRuntime: run={} mode=never status=running",
                 f.member, owner.run_id
             )
         );
@@ -268,7 +267,7 @@ mod tests {
         assert_eq!(
             crate::output::format_runtime_event(&view),
             format!(
-                "Event: {} run={} seq=1 kind=interaction_opened notification=inbox message={}\nRuntime: run={} mode=never status=running coverage=unknown\nInteraction: {} classification=permission_request closed_at=- close_reason=-",
+                "Event: {} run={} seq=1 kind=interaction_opened notification=inbox message={}\nRuntime: run={} mode=never status=running\nInteraction: {} classification=permission_request closed_at=- close_reason=-",
                 event.event_id,
                 owner.run_id,
                 event.message_id.unwrap(),

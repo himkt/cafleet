@@ -109,11 +109,7 @@ def validateLiteral (state : State) (write : WriteRequest) (anchor : Anchor) (tr
   match Queue.validate transaction.queued active.reservation with
   | .error _ => throw .changedReservation
   | .ok () => pure ()
-  let initial := Editor.inspect state.scenario.backend state.scenario.role active.initialFrame
-  let editor := inspectEditor state
-  let opened := if active.write.literal.bracketed then pasteOpen.length else 0
-  let accepted := min (active.write.offset - opened) active.insertion.utf8ByteSize
-  if (initial.continuationPrefix editor active.insertion active.echoed accepted).isNone then throw .changedEditor
+  if (active.echoedPrefix state).isNone then throw .changedEditor
 
 def validate (state : State) (turn : Turn) (due : Due) (id : RequestId) (write : WriteRequest)
     (anchor : Anchor) (evidence : Evidence) : Except Failure Unit := do

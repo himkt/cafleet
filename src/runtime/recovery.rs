@@ -1154,15 +1154,7 @@ mod tests {
                 "audit:cancelled",
             )
             .unwrap();
-            let reason = "submission_plan_unavailable";
-            storage::begin_deferred_attempt(
-                conn,
-                &owner,
-                attempted,
-                DeliveryMethod::Fallback,
-                Some(reason),
-            )
-            .unwrap();
+            storage::begin_deferred_attempt(conn, &owner, attempted).unwrap();
             storage::record_input_uncertain(conn, &owner, attempted, StopCause::ShortWrite)
                 .unwrap();
             let reconciled = settle(
@@ -1235,7 +1227,7 @@ mod tests {
                 );
                 assert_eq!(
                     result.payload_json["delivery"],
-                    json!({"status":"uncertain","method":"fallback","reason":reason}),
+                    json!({"status":"uncertain","method":"profile","reason":null}),
                     "{path}"
                 );
                 assert_eq!(

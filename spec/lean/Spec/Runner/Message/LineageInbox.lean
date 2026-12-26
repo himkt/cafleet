@@ -109,7 +109,10 @@ private theorem drainTransport_lineage (safe : MessageLineage state) (turn : Tur
   repeat' first
     | exact safe
     | exact safe.reframe (.same rfl rfl rfl rfl rfl rfl rfl
-        (fun _ installed => installed) rfl rfl rfl (Nat.le_refl _) rfl)
+        (fun _ installed => by
+          dsimp only at installed
+          split at installed <;> first | contradiction | exact installed)
+        rfl rfl rfl (Nat.le_refl _) rfl)
     | split
 
 private theorem beginDirectorStatus_lineage (safe : MessageLineage state) (turn : Turn) :

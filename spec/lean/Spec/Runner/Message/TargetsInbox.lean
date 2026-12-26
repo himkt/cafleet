@@ -101,7 +101,13 @@ private theorem forwardLocal (safe : At key state) : At key (forwardHuman state 
 private theorem drainedLocal (safe : At key state) : At key (drainTransport state turn).1 := by
   unfold drainTransport
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  repeat' first | exact safe | split
+  repeat' first
+    | exact safe
+    | (refine ⟨safe.awaiting, safe.closing, safe.notification, ?_, safe.occupied, safe.writes, safe.frozen⟩
+       intro authority installed
+       dsimp only at installed
+       split at installed <;> first | contradiction | exact safe.enter authority installed)
+    | split
 
 private theorem inspectedLocal (safe : At key state) : At key (inspectOccupied state due editor) := by
   unfold inspectOccupied
@@ -116,7 +122,9 @@ private theorem inspectedLocal (safe : At key state) : At key (inspectOccupied s
       have same := Option.some.inj observed
       subst next
       exact recipient
-    repeat' first | exact safe | exact cleared | exact saved | split
+    have disarmed : At key {state with enter := none} :=
+      ⟨safe.awaiting, safe.closing, safe.notification, by simp, safe.occupied, safe.writes, safe.frozen⟩
+    repeat' first | exact safe | exact cleared | exact saved | exact disarmed | split
   · exact safe
 
 theorem prepareInboxLocal (safe : At key state) : At key (prepareInbox state turn).state := by

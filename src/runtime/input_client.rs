@@ -1195,7 +1195,7 @@ pub(crate) mod test_support {
             let mut fixture = Fixture::new();
             let (artifacts, lock, owner) = fixture.running_owner();
             assert_eq!(fixture.conn.execute(
-                "UPDATE member_runs SET native_version='0.163.0',coverage='tested',started_at=?1 WHERE run_id=?2",
+                "UPDATE member_runs SET native_version='0.163.0',started_at=?1 WHERE run_id=?2",
                 rusqlite::params![NOW, owner.run_id],
             ).unwrap(), 1);
             fixture.run = storage::get_run(&fixture.conn, owner.run_id).unwrap();
@@ -2097,10 +2097,7 @@ mod tests {
                         &mut observer,
                         &owner,
                         &new,
-                        storage::NewReservation {
-                            selection: None,
-                            defer_reason: Some("composer_busy"),
-                        },
+                        Some("composer_busy"),
                     )?
                 else {
                     panic!("{name}: expected the first reservation");
@@ -2108,13 +2105,7 @@ mod tests {
                 let id = queued.input_id;
                 let mut reply = historical_submission(&queued).expect("queued acknowledgment");
                 if state != InputState::Ready {
-                    storage::begin_deferred_attempt(
-                        &mut observer,
-                        &owner,
-                        id,
-                        DeliveryMethod::Profile,
-                        None,
-                    )?;
+                    storage::begin_deferred_attempt(&mut observer, &owner, id)?;
                 }
                 match state {
                     InputState::Accepted => {

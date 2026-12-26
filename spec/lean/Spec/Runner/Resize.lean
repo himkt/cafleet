@@ -38,7 +38,8 @@ namespace Runner
 
 @[spec_entry] theorem inspectEditor_resize_stale {state : State}
     (stale : resizeOutputCurrent state = false) : (inspectEditor state).verifiedChat = false := by
-  simp [inspectEditor, Editor.Inspection.withCurrentOutput, Editor.Inspection.verifiedChat, stale]
+  simp [inspectEditor, notificationOutputCurrent, Editor.Inspection.withCurrentOutput,
+    Editor.Inspection.verifiedChat, stale]
 
 end Runner
 

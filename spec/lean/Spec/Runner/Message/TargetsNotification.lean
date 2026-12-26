@@ -6,10 +6,7 @@ theorem completeLocal {active : Notification} {part : MessagePart} {state : Stat
     {key : RecipientKey} {turn : Turn} (safe : At key state) (recipient : part.recipient = key) :
     At key (completeNotification state turn active part).1 := by
   let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
-  let sender := (state.queued.find? (·.id == part.message)).map (·.sender)
-  let enter := sender.map fun sender =>
-    {part, sender, attempt := active.write.attempt, literalBoundary := (snapshot state).screenSeq,
-      bracketed := active.write.literal.bracketed : EnterAuthority}
+  let enter := notificationEnterAuthority state active part
   let installed := journal state
     {state with pending := some pending, notification := none, occupied := some {part}, enter}
     turn (.complete pending)
@@ -18,15 +15,7 @@ theorem completeLocal {active : Notification} {part : MessagePart} {state : Stat
       safe.writes, safe.frozen⟩
     · intro authority present
       change enter = some authority at present
-      unfold enter at present
-      cases observed : sender with
-      | none =>
-        rw [observed] at present
-        cases present
-      | some senderId =>
-        rw [observed] at present
-        cases present
-        exact recipient
+      simpa [(notificationEnterAuthority_fields present).1] using recipient
     · intro partInSlot present
       change some ({part} : Occupied) = some partInSlot at present
       cases present

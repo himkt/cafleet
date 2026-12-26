@@ -8,8 +8,6 @@ mod native_plan;
 mod opencode;
 pub(crate) mod terminal;
 
-use crate::broker::runtime::Coverage;
-use crate::broker::runtime::ModeSource;
 pub(crate) use crate::coding_agent::detector::AnswerMatch;
 pub(crate) use crate::coding_agent::detector::Detector;
 pub(crate) use crate::coding_agent::detector::MatchEvidence;
@@ -231,7 +229,6 @@ pub(crate) fn coding_agent(name: &str) -> Option<CodingAgent> {
 pub(crate) struct LaunchPolicySelection {
     requested_mode: Option<String>,
     resolved_mode: &'static str,
-    mode_source: ModeSource,
     permission_argv: Vec<String>,
 }
 
@@ -241,9 +238,6 @@ impl LaunchPolicySelection {
     }
     pub(crate) fn resolved_mode(&self) -> &'static str {
         self.resolved_mode
-    }
-    pub(crate) fn mode_source(&self) -> ModeSource {
-        self.mode_source
     }
     pub(crate) fn permission_argv(&self) -> &[String] {
         &self.permission_argv
@@ -322,11 +316,6 @@ impl CodingAgent {
         Ok(LaunchPolicySelection {
             requested_mode: requested.map(str::to_owned),
             resolved_mode: mode,
-            mode_source: if requested.is_some() {
-                ModeSource::Explicit
-            } else {
-                ModeSource::Default
-            },
             permission_argv: self.permission_arguments(mode),
         })
     }
@@ -471,7 +460,6 @@ impl NativeVersion {
 
 pub(crate) struct NativeLaunchIdentity {
     pub(crate) native_version: Option<String>,
-    pub(crate) coverage: Coverage,
     pub(crate) warning: Option<String>,
 }
 
@@ -479,16 +467,13 @@ pub(crate) fn native_launch_identity(
     backend: CodingAgent,
     probe: Result<String, CafleetError>,
 ) -> NativeLaunchIdentity {
-    let coverage = backend.detection_coverage();
     match probe {
         Ok(version) => NativeLaunchIdentity {
             native_version: Some(version),
-            coverage,
             warning: None,
         },
         Err(cause) => NativeLaunchIdentity {
             native_version: None,
-            coverage,
             warning: Some(format!(
                 "Warning: native version unavailable for {}: {}.",
                 backend.name(),
@@ -584,7 +569,7 @@ pub(crate) fn version_token(line: &str) -> Result<&str, &'static str> {
 pub(crate) mod test_support {
     use super::native_match::{Bounds, FocusStyle, NativeMatch, ScreenLines, native_pattern};
     use super::{CodingAgent, ComposerOperation, native_plan};
-    use crate::broker::runtime::{Coverage, InteractionClass, PermissionDecision};
+    use crate::broker::runtime::{InteractionClass, PermissionDecision};
     use crate::coding_agent::detector::ObservationKind;
     use crate::coding_agent::geometry::{ComposerGeometry, ReservedRows, TextWindow};
     use crate::coding_agent::terminal::{
@@ -675,8 +660,8 @@ pub(crate) mod test_support {
     #[derive(Clone)]
     pub(crate) struct ComposerCase {
         pub(crate) geometry: ComposerGeometry,
-        pub(crate) prompt: Option<SubmissionCase>,
-        pub(crate) exec: Option<SubmissionCase>,
+        pub(crate) prompt: SubmissionCase,
+        pub(crate) exec: SubmissionCase,
     }
 
     #[derive(Clone)]
@@ -723,8 +708,8 @@ pub(crate) mod test_support {
                     min_rows: 2,
                     min_columns: 18,
                 },
-                prompt: Some(SubmissionCase::default()),
-                exec: Some(SubmissionCase::default()),
+                prompt: SubmissionCase::default(),
+                exec: SubmissionCase::default(),
             }
         }
     }
@@ -747,9 +732,9 @@ pub(crate) mod test_support {
         pub(crate) fn composer_plan(&self, operation: ComposerOperation) -> Option<ComposerPlan> {
             let composer = self.composer.as_ref()?;
             let case = match operation {
-                ComposerOperation::Prompt => composer.prompt.as_ref(),
-                ComposerOperation::Exec => composer.exec.as_ref(),
-            }?;
+                ComposerOperation::Prompt => &composer.prompt,
+                ComposerOperation::Exec => &composer.exec,
+            };
             assert!((1..=32).contains(&case.submit.len()));
             let plain_literal_limit = case.plain_limit.map(|limit| match limit {
                 PlainLimitCase::Bytes(max) => native_plan::bytes(max),
@@ -767,14 +752,6 @@ pub(crate) mod test_support {
             self.composer
                 .as_ref()
                 .map(|composer| (composer.geometry.min_rows, composer.geometry.min_columns))
-        }
-
-        pub(crate) fn detection_coverage(&self) -> Coverage {
-            if self.permission.is_some() {
-                Coverage::Tested
-            } else {
-                Coverage::Unknown
-            }
         }
 
         pub(super) fn interactions(
@@ -1074,7 +1051,18 @@ mod tests {
                 let policy = agent.resolve_policy(None).unwrap();
                 assert_eq!(policy.requested_mode(), None, "{agent:?}");
                 assert_eq!(policy.resolved_mode(), default, "{agent:?}");
-                assert_eq!(policy.mode_source(), ModeSource::Default, "{agent:?}");
+                let explicit = agent.resolve_policy(Some(default)).unwrap();
+                assert_eq!(explicit.requested_mode(), Some(default), "{agent:?}");
+                assert_eq!(
+                    explicit.resolved_mode(),
+                    policy.resolved_mode(),
+                    "{agent:?}"
+                );
+                assert_eq!(
+                    explicit.permission_argv(),
+                    policy.permission_argv(),
+                    "{agent:?}"
+                );
                 agent
                     .build_spawn_argv_with_policy(prompt, "display name", model, effort, &policy)
                     .unwrap()
@@ -1129,7 +1117,6 @@ mod tests {
             let policy = agent.resolve_policy(Some(mode)).unwrap();
             assert_eq!(policy.requested_mode(), Some(mode), "{agent:?}");
             assert_eq!(policy.resolved_mode(), mode, "{agent:?}");
-            assert_eq!(policy.mode_source(), ModeSource::Explicit, "{agent:?}");
             assert!(
                 policy.permission_argv().iter().any(|arg| arg == mode),
                 "{agent:?}"
@@ -1352,12 +1339,11 @@ mod tests {
         }
 
         #[test]
-        fn failed_probe_preserves_coverage_and_warns() {
+        fn failed_probe_leaves_version_unset_and_warns() {
             for &agent in CodingAgent::all() {
                 let failed =
                     native_launch_identity(agent, Err(CafleetError::App("probe failed".into())));
                 assert_eq!(failed.native_version, None, "{agent:?}");
-                assert_eq!(failed.coverage, agent.detection_coverage(), "{agent:?}");
                 let warning = format!(
                     "Warning: native version unavailable for {}: probe failed.",
                     agent.name()

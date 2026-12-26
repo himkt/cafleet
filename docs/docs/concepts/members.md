@@ -69,7 +69,7 @@ sqlite3 -readonly '/tmp/director-example.db' 'SELECT message_id, from_member_id,
 
 For `waiting_for_clear`, inspect the editor for the staged message. If you resized the pane, wait for chat to repaint first. Compare the full draft with the corresponding part of the stored message and check the native transcript for prior submission. Press Enter from verified chat only when you intend to send everything in the editor.
 
-For a truncated notification, replace the draft with a request to read the original by ID and submit that request manually. Clearing alone keeps the slot occupied. See [Automatic submission](director.md#automatic-submission) for submission and release timing. Use a fresh PTY if the frontend supplies no usable release evidence.
+To discard a staged notification, replace it with a request to read the original by ID and **submit the request manually**. If the header is gone, submit a request to identify the missing message. Confirm the ID with the sender or the lookup above and check both endpoints before acting. Clearing alone keeps the slot occupied. A fresh empty editor after verified submission lets [delivery resume](director.md#automatic-submission). Use a fresh PTY if the frontend supplies no usable release evidence.
 
 For `accounting_pending`, restore write access to the original database and rerun the check. The same PTY owner retries recording automatically while the row remains reserved and queued. Inspect the pane and stored message before submitting the draft or arranging a resend.
 
@@ -89,7 +89,7 @@ Omit `--permission-mode` for the backend default. Pass `--permission-mode MODE` 
 
 ### Consume a runtime event
 
-1. Record the unfinished action. Use `cafleet event show EVENT_ID --json` to match the message, run and interaction. Treat a closed request as history.
+1. Record the unfinished action. The preview carries IDs and the event kind. Use `cafleet event show EVENT_ID --json` on the original database to verify the message ID, sender, fleet, Director, run, event and kind. Read the action only from that result. Treat a closed request as history.
 2. For an open request, run `cafleet permission inspect` with the event's arguments. Check visibility, supported answers and the current token. If the form is unsupported or a question lists no choices, ask the user to answer in the member pane and skip to step 6.
 3. Verify the operation, arguments, working directory, environment, targets, effects and choice scope from authorized evidence. Notifications omit command details. Ask the user to inspect anything unclear.
 4. Verify the Director's effective mode from its current session. In verified auto mode, evaluate the risk and decide allow or deny, or select a listed question choice. In every other or unknown mode, obtain the user's decision for this request before answering.
@@ -116,7 +116,7 @@ Follow [Missing replies](#missing-replies) to inspect a message by ID and resolv
 
 ### Explicit prompts and commands
 
-For `member prompt` and `member exec`, the runner uses bracketed paste when the plan supports it and the child enables it. Plain framing limits also affect [preview size](#pane-size). Oversized input without safe framing is refused before typing. Without a submission plan, [fallback](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#delivery-method-and-interaction-priority) sends Escape first, which can interrupt work, change a draft or dismiss a form.
+For `member prompt` and `member exec`, the runner uses bracketed paste when the plan supports it and the child enables it. Plain framing limits also affect [preview size](#pane-size). Oversized input without safe framing is refused before typing.
 
 Finish any manual paste before expecting a queued command or preview. The runner waits for the closing paste marker and rechecks the editor before generating keys.
 
@@ -145,7 +145,7 @@ When the rendered body fits, the recipient sees a line like this one.
 [cafleet #42 from #3] resume your work if something was running | body: Review the changes
 ```
 
-Each notification fits the editor and contains at most 512 Unicode characters (scalar values), including the header, separators next to draft text and any numbering. For a longer message or a smaller pane, CAFleet sends numbered parts under one message ID.
+Each notification fits the editor and contains at most 512 Unicode scalar values including the header and numbering. Long messages use numbered parts under one ID. A runtime event reference must fit in one part. Enlarge the pane if it cannot fit.
 
 ```text
 [cafleet #43 from #3] resume your work if something was running | part: Review the [1/2]

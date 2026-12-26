@@ -1,4 +1,5 @@
 import Spec.Backend
+import Spec.Events
 import Spec.Guide
 import Spec.Wire
 
@@ -125,7 +126,8 @@ structure Proposal where
   key : MessageKey
   director : Director
   event : Nat
-  canonical : String
+  text : String
+  exact : Bool
   deriving BEq
 
 structure VerifiedEvent where
@@ -195,17 +197,13 @@ inductive Reply where
   | unavailable (cause : String)
   deriving BEq, Repr
 
-structure VerificationEvidence where
-  request : Request
-  reply : Reply
-
 structure Pending where
   proposal : Proposal
   verified : Option VerifiedEvent := none
   stage : Stage := .receipt
   decision : Option (RequestBinding × String × Attribution × OperationEvidence) := none
   assessedOperation : Option OperationObservation := none
-  verification : Option VerificationEvidence := none
+  verification : Option String := none
 
 structure State where
   assemblies : List Assembly := []
@@ -290,49 +288,75 @@ private def replyStdout : Reply → Except String String
   | .process status _ stderr => throw s!"broker exit {status}: {stderr}"
   | .unavailable cause => throw cause
 
-private def jsonReply (host : HostEvidence) (request : Request) : Except String Lean.Json :=
-  (replyStdout (host.reply request)).bind Wire.parse
-
 private def field (json : Lean.Json) (key : String) : Except String Lean.Json := json.getObjVal? key
 private def nat (json : Lean.Json) (key : String) : Except String Nat := (field json key).bind Lean.Json.getNat?
 private def str (json : Lean.Json) (key : String) : Except String String := (field json key).bind Lean.Json.getStr?
 
-private def proposal (director : Director) (key : MessageKey) (text : String) : Option Proposal := do
-  guard (key.database.identity == director.database.identity)
-  let document ← (Wire.parse text).toOption
-  let event ← (nat document "event_id").toOption
-  guard (event > 0)
-  let canonical ← (Wire.parseOrdered text |>.bind Wire.canonical).toOption
-  return ⟨key, director, event, canonical⟩
+private def proposal (director : Director) (key : MessageKey) (text : String)
+    (exact : Bool) : Option Proposal := do
+  guard (key.id > 0 && key.database == director.database)
+  let reference ← (Wire.parseOrdered text >>= Events.Reference.ofPayload).toOption
+  guard (reference.memberId == key.sender && reference.fleetId == director.fleet &&
+    reference.directorMemberId == director.member && (exact || reference.encode.toOption == some text))
+  return ⟨key, director, reference.eventId, text, exact⟩
+
+private def findPending (state : State) (key : MessageKey) : Option Pending :=
+  state.pending.find? fun pending => pending.proposal.key == key
+
+private def dropPending (state : State) (key : MessageKey) : State :=
+  {state with pending := state.pending.filter (fun pending => identity pending.proposal.key != identity key)}
+
+private def storePending (state : State) (pending : Pending) : State :=
+  {state with pending := pending :: (dropPending state pending.proposal.key).pending}
+
+private def readBroker (state : State) (key : MessageKey) (request : Request) (host : HostEvidence)
+    (accept : String → Transition) : Transition :=
+  let reply := host.reply request
+  let result := match replyStdout reply with
+    | .ok output => accept output
+    | .error cause =>
+      let retired := dropPending state key
+      let missingEvent := match request with
+        | .eventShow _ event _ => reply == Reply.process 1 "" s!"Error: Event {event} not found\n"
+        | .messageShow .. => false
+      let invalid := match reply with
+        | .process 1 "" stderr => stderr.startsWith "Error: invalid stored value for "
+        | _ => false
+      if missingEvent then unchanged retired .received
+      else if invalid then unchanged retired (.error cause)
+      else unchanged state (.error cause)
+  {result with effects := .request request :: result.effects}
 
 private def received (state : State) (director : Option Director) (key : MessageKey)
-    (text : String) (exact : Bool) (effects : List Effect) : Transition :=
+    (text : String) (exact : Bool) : Transition :=
   let assemblies := state.assemblies.filter (fun assembly => identity assembly.key != identity key)
-  let successor := {state with
-    processed := identity key :: state.processed
+  let processed := if state.processed.contains (identity key) then state.processed
+    else identity key :: state.processed
+  let successor := {dropPending state key with
+    processed
     assemblies}
-  let effects := effects ++ [.received key text exact]
-  match director.bind (fun owner => proposal owner key text) with
+  let effects := [Effect.received key text exact]
+  match director.bind (fun owner => proposal owner key text exact) with
   | none => ⟨successor, effects, .received⟩
-  | some proposed => ⟨{successor with pending := {proposal := proposed} :: state.pending},
+  | some proposed => ⟨storePending successor {proposal := proposed},
       effects ++ [.persisted key .receipt], .recorded⟩
 
 private def recover (state : State) (director : Option Director) (key : MessageKey)
     (host : HostEvidence) : Transition :=
   let request := Request.messageShow key
     (["cafleet", "message", "show", toString key.id, "--json"] ++ databaseArgs key.database)
-  let result := do
-    let json ← jsonReply host request
-    let message ← field json "message"
-    unless (← nat message "message_id") == key.id && (← nat message "from_member_id") == key.sender do
-      throw "message show identity mismatch"
-    if let some owner := director then
-      unless (← nat message "to_member_id") == owner.member do
-        throw "message show recipient mismatch"
-    str message "text"
-  match result with
-  | .ok body => received state director key body true [.request request]
-  | .error cause => ⟨state, [.request request], .error cause⟩
+  readBroker state key request host fun output =>
+    let result := do
+      let message ← (← Wire.parse output).getObjVal? "message"
+      unless (← nat message "message_id") == key.id && (← nat message "from_member_id") == key.sender do
+        throw "message show identity mismatch"
+      if let some owner := director then
+        unless (← nat message "to_member_id") == owner.member do
+          throw "message show recipient mismatch"
+      str message "text"
+    match result with
+    | .ok body => received state director key body true
+    | .error cause => unchanged (dropPending state key) (.error cause)
 
 private def addPart (state : State) (director : Option Director) (key : MessageKey)
     (text : String) (index count nowMs : Nat) (host : HostEvidence) : Transition :=
@@ -342,7 +366,7 @@ private def addPart (state : State) (director : Option Director) (key : MessageK
   else
     let parts := ((index, text) :: assembly.parts).mergeSort (fun a b => a.1 <= b.1)
     if parts.length == count then
-      received state director key (String.join (parts.map Prod.snd)) false []
+      received state none key (String.join (parts.map Prod.snd)) false
     else ⟨replaceAssembly state {assembly with parts, lastNewMs := nowMs}, [], .waiting⟩
 
 private def actionKind (text : String) : Except String ActionKind :=
@@ -354,28 +378,28 @@ private def actionKind (text : String) : Except String ActionKind :=
   | _ => throw "unknown Director action"
 
 private def reconcileEvent (proposed : Proposal) (source : String) :
-    Except String (Option VerifiedEvent) := do
+    Except String (Option (VerifiedEvent × Bool)) := do
   let .obj fields ← Wire.parseOrdered source | throw "event show requires a JSON object"
   let some (_, eventValue) := fields.find? (fun field => field.1 == "event")
     | throw "event show requires an event payload"
-  let canonical ← Wire.canonical eventValue
+  let reference ← Events.Reference.ofPayload eventValue
+  let text ← if proposed.exact then Wire.encode eventValue else reference.encode
   let document ← Wire.parse source
+  let notification ← str document "notification_state"
+  if notification == "archived" then return none
   let event ← field document "event"
   let run ← field document "run"
   let interaction ← field document "interaction"
-  let id ← nat event "event_id"
-  let runId ← nat event "run_id"
+  let id := reference.eventId
+  let runId := reference.runId
+  let kind := reference.kind.text
   let epoch ← nat run "owner_epoch"
-  let kind ← str event "kind"
   unless id == proposed.event && (← nat document "message_id") == proposed.key.id &&
-      (← str document "notification_state") == "inbox" &&
-      (← nat event "member_id") == proposed.key.sender &&
-      (← nat event "fleet_id") == proposed.director.fleet &&
-      (← nat event "director_member_id") == proposed.director.member &&
-      (← nat run "run_id") == runId && canonical == proposed.canonical do
+      notification == "inbox" && (← nat run "run_id") == runId && text == proposed.text do
     throw "event show association mismatch"
+  let currentRun := ["running", "degraded"].contains (← str run "status")
   let action ← field event "director_action"
-  if action.isNull then return some ⟨proposed, kind, runId, epoch, none, none, []⟩
+  if action.isNull then return some (⟨proposed, kind, runId, epoch, none, none, []⟩, currentRun)
   let actionType ← (str action "kind").bind actionKind
   let argv ← (← (← field action "inspect_argv").getArr?).toList.mapM Lean.Json.getStr?
   match actionType with
@@ -391,83 +415,71 @@ private def reconcileEvent (proposed : Proposal) (source : String) :
     unless argv == expected do throw "permission inspection argv mismatch"
     let closed ← field interaction "closed_at"
     let current ← field run "current_interaction_id"
-    let status ← str run "status"
-    if !closed.isNull || current.getNat?.toOption != some interactionId ||
-        !(["running", "degraded"].contains status) then return none
-    return some ⟨proposed, kind, runId, epoch, some interactionId, some actionType, argv⟩
+    return some (⟨proposed, kind, runId, epoch, some interactionId, some actionType, argv⟩,
+      currentRun && closed.isNull && current.getNat?.toOption == some interactionId)
   | .stalled | .reconcile =>
     unless kind == "input_delivery_stalled" && interaction.isNull do
       throw "stalled delivery association mismatch"
-    let endpoint ← if actionType == .stalled then
-      pure ["member", "capture", toString proposed.key.sender]
-    else do
-      let blocker ← (← field event "blocked_by_input_id").getNat?
-      pure ["input", "show", toString blocker]
+    let (named, absent) := if actionType == .stalled then ("input_id", "blocked_by_input_id")
+      else ("blocked_by_input_id", "input_id")
+    let inputId ← nat event named
+    unless inputId > 0 && (← field event absent).isNull do
+      throw "stalled delivery input association mismatch"
+    let endpoint := if actionType == .stalled then ["member", "capture", toString proposed.key.sender]
+      else ["input", "show", toString inputId]
     unless argv == ["cafleet"] ++ endpoint ++ ["--json"] ++ databaseArgs proposed.key.database do
       throw "delivery inspection argv mismatch"
-    return some ⟨proposed, kind, runId, epoch, none, some actionType, argv⟩
-
-private def findPending (state : State) (key : MessageKey) : Option Pending :=
-  state.pending.find? fun pending => sameAssembly pending.proposal.key key
-
-private def storePending (state : State) (pending : Pending) : State :=
-  let others := state.pending.filter (fun entry => !sameAssembly entry.proposal.key pending.proposal.key)
-  {state with pending := pending :: others}
+    let unresolved ← (← (← field run "unresolved_input_ids").getArr?).toList.mapM Lean.Json.getNat?
+    return some (⟨proposed, kind, runId, epoch, none, some actionType, argv⟩,
+      currentRun && unresolved.contains inputId)
 
 private def eventShowRequest (proposed : Proposal) : Request :=
   .eventShow proposed.key proposed.event
     (["cafleet", "event", "show", toString proposed.event, "--json"] ++ databaseArgs proposed.key.database)
 
 private def receivedProposal (state : State) (proposed : Proposal) : Bool :=
-  state.processed.contains (identity proposed.key) && proposed.key.id > 0 && proposed.key.sender > 0 &&
-    (proposal proposed.director proposed.key proposed.canonical == some proposed)
+  state.processed.contains (identity proposed.key) &&
+    (proposal proposed.director proposed.key proposed.text proposed.exact == some proposed)
 
 private def Pending.validVerification (pending : Pending) : Bool :=
   match pending.verified, pending.verification with
-  | some verified, some evidence =>
-    evidence.request == eventShowRequest pending.proposal &&
-      ((replyStdout evidence.reply).bind (reconcileEvent pending.proposal)).toOption == some (some verified)
+  | some verified, some source =>
+    (reconcileEvent pending.proposal source).toOption == some (some (verified, true))
   | _, _ => false
 
 @[spec_entry] def State.inheritedAuthority (state : State) : Bool :=
+  let keys := state.pending.map (fun pending => identity pending.proposal.key)
+  keys.eraseDups == keys &&
   state.pending.all fun pending => receivedProposal state pending.proposal &&
-    match pending.stage, pending.verified with
-    | .receipt, none | .episodeDisappeared, none =>
-      pending.verification.isNone && pending.decision.isNone && pending.assessedOperation.isNone
-    | .receipt, some _ => false
-    | _, _ => pending.validVerification
+    if pending.stage == .receipt then
+      pending.verified.isNone && pending.verification.isNone &&
+        pending.decision.isNone && pending.assessedOperation.isNone
+    else pending.validVerification
+
+private def checkEvent (state : State) (proposed : Proposal) (host : HostEvidence)
+    (accept : String → VerifiedEvent → Bool → Transition) : Transition :=
+  readBroker state proposed.key (eventShowRequest proposed) host fun source =>
+    let retired := dropPending state proposed.key
+    match reconcileEvent proposed source with
+    | .error cause => unchanged retired (.error cause)
+    | .ok none => unchanged retired .historical
+    | .ok (some (verified, live)) => accept source verified live
 
 private def verify (state : State) (key : MessageKey) (host : HostEvidence) : Transition :=
   match findPending state key with
   | none => unchanged state (.error "no pending Director action")
-  | some pending => Id.run do
-    unless receivedProposal state pending.proposal do
-      return unchanged state (.error "no durable Director receipt for verification")
-    let key := pending.proposal.key
-    let request := eventShowRequest pending.proposal
-    let reply := host.reply request
-    match (replyStdout reply).bind (reconcileEvent pending.proposal) with
-    | .error cause => return ⟨state, [.request request], .error cause⟩
-    | .ok none =>
-      let next := {pending with
-        verified := none
-        verification := none
-        stage := .episodeDisappeared
-        decision := none
-        assessedOperation := none}
-      return ⟨storePending state next, [.request request, .persisted key .episodeDisappeared], .historical⟩
-    | .ok (some verified) =>
-      let next := if [Stage.receipt, .verified, .decision].contains pending.stage then
-        {pending with
-          verified := some verified
-          verification := some ⟨request, reply⟩
-          stage := .verified
-          decision := none
-          assessedOperation := none}
-      else pending
-      let effects := [.request request, .persisted key .verified] ++
-        if next.stage == .verified && verified.stage.isSome then [.inspect key verified.inspectArgv] else []
-      return ⟨storePending state next, if next.stage == .verified then effects else [.request request], .inspected⟩
+  | some pending =>
+    if pending.stage != .receipt then unchanged state .ignored
+    else if !receivedProposal state pending.proposal then
+      unchanged state (.error "no durable Director receipt for verification")
+    else checkEvent state pending.proposal host fun source verified live =>
+      if live then
+        let next : Pending := {
+          proposal := pending.proposal, verified := some verified, verification := some source, stage := .verified}
+        let effects := [Effect.persisted key .verified] ++
+          (if verified.stage.isSome then [.inspect key verified.inspectArgv] else [])
+        ⟨storePending state next, effects, .inspected⟩
+      else unchanged (dropPending state key) .historical
 
 private def tokenValid (token : String) : Bool :=
   token.length == 64 && token.toList.all (fun c => c.isDigit || ('a' <= c && c <= 'f'))
@@ -605,10 +617,14 @@ def receive (state : State) (input : Input) (host : HostEvidence) : Transition :
         | none => recover state director key host
         | some (.body text) =>
           if (findAssembly state key).isSome then recover state director key host
-          else received state director key text false []
+          else received state director key text false
         | some (.part text index count) => addPart state director key text index count nowMs host
   | .recover director key =>
-    if state.processed.contains (identity key) then unchanged state .ignored else recover state director key host
+    if !state.processed.contains (identity key) ||
+        (findPending state key).any (fun pending =>
+          pending.stage == .receipt && director == some pending.proposal.director) then
+      recover state director key host
+    else unchanged state .ignored
   | .service director key nowMs needed =>
     match findAssembly state key with
     | some assembly =>
@@ -617,19 +633,22 @@ def receive (state : State) (input : Input) (host : HostEvidence) : Transition :
     | none => unchanged state .ignored
   | .verify key => verify state key host
   | .advance key progress =>
-    let next := match findPending state key with
-      | some pending =>
-        if receivedProposal state pending.proposal && pending.validVerification then
-          progressPending pending progress host
-        else .error "verify the durable event before acting"
-      | none => .error "no pending Director action"
-    match next with
-    | .error cause => unchanged state (.error cause)
-    | .ok pending =>
-      let key := pending.proposal.key
-      let effects := [.persisted key pending.stage] ++ if pending.stage == .decision then
-        (responseArgv pending).toList.map (Effect.responseCommand key) else []
-      ⟨storePending state pending, effects, .recorded⟩
+    match findPending state key with
+    | none => unchanged state (.error "no pending Director action")
+    | some pending =>
+      if !receivedProposal state pending.proposal || !pending.validVerification then
+        unchanged state (.error "verify the durable event before acting")
+      else checkEvent state pending.proposal host fun _ verified live =>
+        if pending.verified != some verified then
+          unchanged (dropPending state key) (.error "event show authority changed")
+        else if !live && (match progress with | .decide .. => true | _ => false) then
+          unchanged (dropPending state key) .historical
+        else match progressPending pending progress host with
+          | .error cause => unchanged state (.error cause)
+          | .ok next =>
+            let effects := [.persisted key next.stage] ++ if next.stage == .decision then
+              (responseArgv next).toList.map (Effect.responseCommand key) else []
+            ⟨storePending state next, effects, .recorded⟩
   | .routedRefusal route =>
     if route.member > 0 && !route.command.isEmpty && route.cwd.startsWith "/" && !route.refusal.isEmpty
     then ⟨{state with routes := route :: state.routes}, [], .recorded⟩

@@ -221,11 +221,10 @@ pub(crate) fn format_member_list(members: &[MemberActivity]) -> String {
 pub(crate) fn format_runtime_snapshot(snapshot: &RuntimeSnapshot) -> String {
     let run = &snapshot.run;
     format!(
-        "Runtime: run={} mode={} status={} coverage={}",
+        "Runtime: run={} mode={} status={}",
         run.run_id,
         run.resolved_mode,
         run.status.as_str(),
-        run.coverage.as_str(),
     )
 }
 

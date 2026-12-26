@@ -229,9 +229,7 @@ theorem request_outstanding_literal (state : State) (turn : Turn) (write : Write
 
 theorem notificationEcho_preserves (state : State) (active next : Notification) (echoChecked : Bool)
     (checked : (if echoChecked then some active else do
-      let original := Editor.inspect state.scenario.backend state.scenario.role active.initialFrame
-      let echoed ← original.continuationPrefix (inspectEditor state) active.insertion active.echoed
-        (active.write.offset - if active.write.literal.bracketed then pasteOpen.length else 0)
+      let echoed ← active.echoedPrefix state
       return { active with echoed }) = some next) :
     next.reservation = active.reservation ∧ next.write = active.write ∧
       next.effective = active.effective ∧ next.attemptedAt = active.attemptedAt := by
@@ -254,9 +252,7 @@ theorem advanceNotification_issued (state : State) (turn : Turn) (active : Notif
     (qualified : requestDrainReady state turn = true)
     (validated : Queue.validate state.queued active.reservation = .ok ())
     (checked : (if echoChecked then some active else do
-      let original := Editor.inspect state.scenario.backend state.scenario.role active.initialFrame
-      let echoed ← original.continuationPrefix (inspectEditor state) active.insertion active.echoed
-        (active.write.offset - if active.write.literal.bracketed then pasteOpen.length else 0)
+      let echoed ← active.echoedPrefix state
       return { active with echoed }) = some checkedActive)
     (issued : checkedActive.write.request turn.now = some write) :
     let preview : ValidatedPreview state.scenario.owner turn.owner turn.paneLocked :=
@@ -292,9 +288,7 @@ theorem advanceNotification_issued (state : State) (turn : Turn) (active : Notif
       next accepted =>
         cases echoChecked
         · let continuation : Option Notification := do
-            let original := Editor.inspect state.scenario.backend state.scenario.role active.initialFrame
-            let echoed ← original.continuationPrefix (inspectEditor state) active.insertion active.echoed
-              (active.write.offset - if active.write.literal.bracketed then pasteOpen.length else 0)
+            let echoed ← active.echoedPrefix state
             return { active with echoed }
           change continuation = some checkedActive at checked
           dsimp only [continuation, bind, pure] at checked

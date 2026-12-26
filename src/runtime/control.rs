@@ -2446,7 +2446,7 @@ mod tests {
         let budget = Duration::from_millis(15);
         let response = reply(json!({"kind":"submission","submission":{
             "status":"uncertain","input_id":13,"stage":"partial","output_seq":null,
-            "reason":"short write","delivery":{"status":"uncertain","method":"fallback","reason":null}
+            "reason":"short write","delivery":{"status":"uncertain","method":"profile","reason":null}
         }}));
         let good = independent_frame(&bytes(&response));
         let InputControlReply::Submission(actual) = exchange(&good, false, budget).unwrap() else {

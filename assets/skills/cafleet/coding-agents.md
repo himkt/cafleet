@@ -15,7 +15,7 @@ A role is eligible (`yes`) only when evidence establishes every requirement; oth
 
 Follow [Director wake](director.md#director-wake) when delivery is held or unavailable.
 
-A Member needs a runner-compatible PTY and a default mode classed `auto` or `manual`. The backend declares coverage, detects each approval form the mode can render within its measured layouts and supplies request-bound allow and deny. Answer clipped or unrecognized forms in the native pane. A backend without detection launches with `coverage=unknown`.
+A Member needs a runner-compatible PTY, a default mode classed `auto` or `manual`, measured editor dimensions and submission plans for both composer operations. The backend detects each approval form the mode can render within its measured layouts and supplies request-bound allow and deny. Answer clipped or unrecognized forms in the native pane.
 
 ## claude
 

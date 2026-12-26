@@ -458,11 +458,15 @@ impl Transport {
             .checked_add(written)
             .expect("forwarded input byte count fits usize");
         let boundary = self.screen_seq();
-        let chat_verified = self
-            .preview_chat
-            .borrow()
-            .as_ref()
-            .is_some_and(|(sequence, proof)| *sequence == boundary && proof.upgrade().is_some());
+        let chat_verified = self.deferred_child_bytes.is_none()
+            && self.observation_complete()
+            && self
+                .preview_chat
+                .borrow()
+                .as_ref()
+                .is_some_and(|(sequence, proof)| {
+                    *sequence == boundary && proof.upgrade().is_some()
+                });
         while self
             .pending_submits
             .front()
@@ -481,9 +485,6 @@ impl Transport {
         for (index, &byte) in bytes.iter().enumerate() {
             let update = self.input_classifier.push(byte);
             let paste_started = update.boundary == Some(PasteBoundary::Start);
-            if paste_started {
-                self.manual_submit.prefix.clear();
-            }
             let Some(resolved) = update.resolved else {
                 continue;
             };
@@ -506,6 +507,8 @@ impl Transport {
                         .expect("submit byte offset fits usize");
                     self.pending_submits.push_back((end, submit));
                 }
+            } else {
+                self.manual_submit.prefix.clear();
             }
         }
         self.last_prefix_byte = self.input_classifier.has_pending_prefix().then_some(now);

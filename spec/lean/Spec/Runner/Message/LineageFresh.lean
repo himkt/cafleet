@@ -385,7 +385,7 @@ theorem MessageFresh.resolveEnter {id : RequestId} (fresh : MessageFresh state)
     refine ⟨recorded.writes, recorded.awaiting, recorded.active, recorded.closing, ?_, recorded.channel⟩
     intro authority present
     change (state.enter.bind fun old => if old.zeroAttempts ≥ 1 then none
-      else some {old with zeroAttempts := old.zeroAttempts + 1, quiet := none}) = some authority at present
+      else some {old with zeroAttempts := old.zeroAttempts + 1}) = some authority at present
     cases previous : state.enter with
     | none => rw [previous] at present; cases present
     | some old =>
@@ -413,10 +413,7 @@ theorem MessageFresh.completeNotification {active : Notification} (fresh : Messa
     (attempt : active.write.attempt ≤ state.occurrence) :
     MessageFresh (Runner.completeNotification state turn active part).1 := by
   let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
-  let sender := (state.queued.find? (·.id == part.message)).map (·.sender)
-  let enter := sender.map fun sender =>
-    {part, sender, attempt := active.write.attempt, literalBoundary := (snapshot state).screenSeq,
-      bracketed := active.write.literal.bracketed : EnterAuthority}
+  let enter := notificationEnterAuthority state active part
   let installed := journal state
     {state with pending := some pending, notification := none, occupied := some {part}, enter}
     turn (.complete pending)
@@ -425,10 +422,8 @@ theorem MessageFresh.completeNotification {active : Notification} (fresh : Messa
       fresh.closing, ?_, fresh.channel⟩
     intro authority present
     change enter = some authority at present
-    unfold enter at present
-    cases observed : sender with
-    | none => rw [observed] at present; cases present
-    | some senderId => rw [observed] at present; cases present; exact attempt
+    rw [(notificationEnterAuthority_fields present).2]
+    exact attempt
   let sent := Runner.request installed turn (.account pending 0)
   have sentFresh : MessageFresh sent.state := installedFresh.request (by
     intro _ _ impossible _
@@ -664,7 +659,12 @@ theorem MessageFresh.prepareTransport (fresh : MessageFresh state) (allowed : en
   apply transportFoldFresh _ _ (fun current row => insertMessage current turn row)
     (fun _ _ => transportInsertFresh)
   have prepared := transportHousekeepingFresh (turn := turn) (fresh.reopen allowed)
-  split <;> exact prepared.same rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
+  have inputObserved : MessageFresh (ingest (serviceHousekeeping (Runner.reopen state turn).1 turn).1 turn).1 := by
+    refine ⟨prepared.writes, prepared.awaiting, prepared.active, prepared.closing, ?_, prepared.channel⟩
+    intro authority installed
+    dsimp [ingest] at installed
+    split at installed <;> first | contradiction | exact prepared.enter authority installed
+  split <;> exact inputObserved.same rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
 
 private theorem closingRequestAttempt {closing : Closing} {write : WriteRequest}
     (selected : closing.request now = some write) : write.attempt = closing.attempt := by
@@ -710,7 +710,13 @@ theorem MessageFresh.drainTransport (fresh : MessageFresh state) :
     MessageFresh (Runner.drainTransport state turn).1 := by
   unfold Runner.drainTransport
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  repeat' first | exact fresh.same rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _) | split
+  repeat' first
+    | exact fresh
+    | (refine ⟨fresh.writes, fresh.awaiting, fresh.active, fresh.closing, ?_, fresh.channel⟩
+       intro authority installed
+       dsimp only at installed
+       split at installed <;> first | contradiction | exact fresh.enter authority installed)
+    | split
 
 theorem MessageFresh.drainInbox (fresh : MessageFresh state) :
     MessageFresh (Runner.drainInbox state turn).1 := by
@@ -772,9 +778,7 @@ set_option maxHeartbeats 1200000 in
 theorem MessageFresh.advanceNotification {active : Notification} (fresh : MessageFresh state)
     (bound : active.write.attempt ≤ state.occurrence) :
     MessageFresh (Runner.advanceNotification state turn active echoChecked).1 := by
-  let original := Editor.inspect state.scenario.backend state.scenario.role active.initialFrame
-  let echoed := original.continuationPrefix (inspectEditor state) active.insertion
-      active.echoed (active.write.offset - if active.write.literal.bracketed then pasteOpen.length else 0)
+  let echoed := active.echoedPrefix state
   have freshEcho {observed : Notification}
       (accepted : echoed.bind (fun echoed => some {active with echoed}) = some observed) :
       observed.write.attempt ≤ state.occurrence := by
@@ -958,18 +962,10 @@ theorem MessageFresh.serviceEnter (fresh : MessageFresh state) :
       exact attempt)
     have recorded (result : WriteResult) : MessageFresh (Runner.resolveEnter sent.state turn sent.id write result) :=
       sentFresh.resolveEnter (id := sent.id) (by intro _ _; exact ⟨attempt, .inr ⟨rfl, Nat.lt_succ_self _⟩⟩)
-    have updated (quiet : Option (QuietDraft × Nat)) :
-        MessageFresh {state with enter := some {authority with quiet}} := by
-      refine ⟨fresh.writes, fresh.awaiting, fresh.active, fresh.closing, ?_, fresh.channel⟩
-      intro current found
-      change some {authority with quiet} = some current at found
-      cases found
-      exact attempt
     have noEnter : MessageFresh {state with enter := none} :=
       ⟨fresh.writes, fresh.awaiting, fresh.active, fresh.closing, by simp, fresh.channel⟩
     repeat' first
       | exact fresh
-      | exact updated _
       | exact noEnter
       | exact sentFresh
       | exact recorded _

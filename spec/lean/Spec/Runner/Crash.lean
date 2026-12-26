@@ -60,6 +60,7 @@ private def setupMultipart : Turn :=
   { turn 0 reservedAt with
     ptyReads := [emptyFrame]
     inserts := [message]
+    headAssociation := some (.ordinary owner.database message.id)
     paneLocked := true
     drainedAt := some emptyFrame.length
     drainAcquiredAt := some 0

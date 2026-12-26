@@ -206,13 +206,7 @@ theorem completeNotification_advance (projection : MessageProjection) (state : S
     projection.Advance state (completeNotification state turn active part).1 := by
   let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
   let occupied : Occupied := { part }
-  let sender := (state.queued.find? (·.id == part.message)).map (·.sender)
-  let enter := sender.map fun id =>
-    { part
-      sender := id
-      attempt := active.write.attempt
-      literalBoundary := (Terminal.snapshot state.terminal).screenSeq
-      bracketed := active.write.literal.bracketed : EnterAuthority }
+  let enter := notificationEnterAuthority state active part
   let next := { state with pending := some pending, notification := none, occupied := some occupied, enter }
   let installed := journal state next turn (.complete pending)
   let owner := projection.owner state.scenario.owner

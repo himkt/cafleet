@@ -206,8 +206,8 @@ def literalSettleMs : Backend → Nat
   | .codex => 1000
   | _ => 500
 
-def minimumAttemptMs (backend : Backend) (hasPlan verified : Bool) : Nat :=
-  literalSettleMs backend + (if hasPlan then 0 else 500) + (if verified then 2000 else 0) + 250
+def minimumAttemptMs (backend : Backend) : Nat :=
+  literalSettleMs backend + 2000 + 250
 
 attribute [spec_entry] Backend.all Backend.parse rules answerPlans citationSubjects admissibleCitation
   validChoiceId validAnswerPlan submissionPlan geometry Geometry.textColumns Geometry.visibleRows

@@ -233,13 +233,7 @@ theorem journalAccount_messageLineage (state : State) (turn : Turn) (pending : A
     exact effective
   let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
   let occupied : Occupied := { part }
-  let sender := (state.queued.find? (·.id == part.message)).map (·.sender)
-  let enter := sender.map fun id =>
-    { part
-      sender := id
-      attempt := active.write.attempt
-      literalBoundary := (snapshot state).screenSeq
-      bracketed := active.write.literal.bracketed : EnterAuthority }
+  let enter := notificationEnterAuthority state active part
   let next := { state with pending := some pending, notification := none, occupied := some occupied, enter }
   let installed := journal state next turn (.complete pending)
   have staged : MessageLineage next := {
@@ -258,12 +252,9 @@ theorem journalAccount_messageLineage (state : State) (turn : Turn) (pending : A
     enterSeen := by
       intro authority found
       change enter = some authority at found
-      cases senderKnown : sender with
-      | none => simp [enter, senderKnown] at found
-      | some senderId =>
-        simp only [enter, senderKnown, Option.map_some, Option.some.injEq] at found
-        subst authority
-        exact seen
+      obtain ⟨samePart, sameAttempt⟩ := notificationEnterAuthority_fields found
+      rw [samePart, sameAttempt]
+      exact seen
     awaitingOrder := lineage.awaitingOrder
     awaitingStage := lineage.awaitingStage
     singleLiteral := lineage.singleLiteral

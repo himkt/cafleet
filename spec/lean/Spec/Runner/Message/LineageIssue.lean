@@ -132,9 +132,7 @@ theorem notificationEdit_messageLineage (state : State) (active edited : Notific
     (qualified : requestDrainReady state turn = true)
     (validated : Queue.validate state.queued active.reservation = .ok ())
     (checked : (if echoChecked then some active else do
-      let original := Editor.inspect state.scenario.backend state.scenario.role active.initialFrame
-      let echoed ← original.continuationPrefix (inspectEditor state) active.insertion active.echoed
-        (active.write.offset - if active.write.literal.bracketed then pasteOpen.length else 0)
+      let echoed ← active.echoedPrefix state
       return { active with echoed }) = some checkedActive)
     (issued : checkedActive.write.request turn.now = some write) :
     let preview : ValidatedPreview state.scenario.owner turn.owner turn.paneLocked :=
@@ -201,7 +199,7 @@ theorem notificationEdit_messageLineage (state : State) (active edited : Notific
         attempt := state.occurrence
         literal := Literal.pin frame (state.scenario.backend == .codex) insertion
         deadline := turn.now + 200 },
-      frame, insertion, 0, false, none⟩
+      frame, insertion, state.outer.editorGeneration, 0, false, none⟩
     let started := { state with notification := some active }
     startPart state turn frozen insertion = advanceNotification started turn active true ∧
       MessageLineage started ∧ active.write.attempt = started.occurrence := by

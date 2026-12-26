@@ -56,8 +56,6 @@ const POST_SUBMIT_VERIFICATION: Duration = Duration::from_secs(2);
 const BARE_CLEAR_CONFIRMATION: Duration = Duration::from_millis(50);
 pub(crate) const PRE_SUBMIT_WINDOW: Duration = Duration::from_secs(1);
 const PASTE_CLOSE_RESERVE: Duration = Duration::from_millis(250);
-const FALLBACK_ESCAPE: u8 = 0x1b;
-const FALLBACK_ENTER: u8 = 0x0d;
 const ANSWER_ALREADY_SENT: &str = "an answer was already sent for this episode";
 
 pub(crate) fn composer_submit_settle(backend: CodingAgent) -> Duration {
@@ -115,18 +113,6 @@ impl AttemptRecord {
             Self::PermissionAnswer => storage::InputState::InProgress,
         }
     }
-    fn delivery_method(&self) -> Option<storage::DeliveryMethod> {
-        match self {
-            Self::Receipt(operation) => operation.delivery_method,
-            Self::PermissionAnswer => None,
-        }
-    }
-    fn delivery_reason(&self) -> Option<&str> {
-        match self {
-            Self::Receipt(operation) => operation.delivery_reason.as_deref(),
-            Self::PermissionAnswer => None,
-        }
-    }
     fn receipt(&self) -> &storage::InputOperation {
         match self {
             Self::Receipt(operation) => operation,
@@ -167,10 +153,14 @@ impl InputServices {
         &self,
         backend: CodingAgent,
         operation: ComposerOperation,
-    ) -> Option<crate::coding_agent::terminal::ComposerPlan> {
+    ) -> crate::coding_agent::terminal::ComposerPlan {
         #[cfg(test)]
-        if let Some(behavior) = &self.behavior {
-            return behavior.composer_plan(operation);
+        if let Some(plan) = self
+            .behavior
+            .as_ref()
+            .and_then(|behavior| behavior.composer_plan(operation))
+        {
+            return plan;
         }
         backend.composer_plan(operation)
     }
@@ -333,10 +323,7 @@ pub(crate) struct QueuedInput {
 }
 
 struct DeliverySelection {
-    method: storage::DeliveryMethod,
-    reason: Option<&'static str>,
-    stages: Arc<[Arc<[u8]>]>,
-
+    stages: Arc<[Arc<[u8]>; 2]>,
     require_visible_literal: bool,
 }
 
@@ -523,8 +510,7 @@ const GATE_FINALIZATION_RESERVE: std::time::Duration = std::time::Duration::from
 
 enum RetainedSelection {
     Composer {
-        method: storage::DeliveryMethod,
-        stages: Arc<[Arc<[u8]>]>,
+        stages: Arc<[Arc<[u8]>; 2]>,
         next_stage: usize,
         offset: usize,
         closing: bool,
@@ -540,11 +526,10 @@ impl RetainedSelection {
         matches!(
             self,
             Self::Composer {
-                method,
-                next_stage,
+                next_stage: 0,
                 closing: false,
                 ..
-            } if *next_stage == usize::from(*method == storage::DeliveryMethod::Fallback)
+            }
         )
     }
 
@@ -592,9 +577,7 @@ struct PendingInput {
 
 struct ComposerDelivery {
     request: storage::NewInput,
-    method: storage::DeliveryMethod,
-    reason: Option<&'static str>,
-    stages: Arc<[Arc<[u8]>]>,
+    stages: Arc<[Arc<[u8]>; 2]>,
     written_stages: usize,
     started: bool,
     settle_until: Option<Instant>,
@@ -668,7 +651,7 @@ fn composer_stage_text(operation: ComposerOperation, literal: &[u8]) -> Result<[
 
 impl ComposerDelivery {
     fn requires_empty_composer(&self) -> bool {
-        self.method == storage::DeliveryMethod::Profile && !self.started
+        !self.started
     }
 }
 
@@ -741,23 +724,6 @@ fn waiting_since(since: Instant, now: Instant, clock: &dyn crate::time::Clock) -
         .checked_sub(now.duration_since(since))
         .expect("the bounded stall wait leaves a representable wall timestamp");
     crate::time::format_utc(waiting_since)
-}
-
-fn fallback_stages(prefix: &[u8], literal: &str) -> Result<Arc<[Arc<[u8]>]>> {
-    let size = prefix
-        .len()
-        .checked_add(literal.len())
-        .and_then(|size| size.checked_add(1))
-        .filter(|size| *size <= 65536)
-        .ok_or_else(|| error("native composer payload exceeds 65536 bytes"))?;
-    let mut text = Vec::with_capacity(size);
-    text.extend_from_slice(prefix);
-    text.extend_from_slice(literal.as_bytes());
-    Ok(Arc::from(vec![
-        Arc::from(&[FALLBACK_ESCAPE][..]),
-        Arc::from(text),
-        Arc::from(&[FALLBACK_ENTER][..]),
-    ]))
 }
 
 impl PendingInput {
@@ -864,7 +830,6 @@ impl InputGuard<'_> {
         )?;
         match &retained.selection {
             RetainedSelection::Composer {
-                method,
                 stages,
                 next_stage,
                 offset,
@@ -888,7 +853,7 @@ impl InputGuard<'_> {
                         .is_some_and(|stage| Arc::ptr_eq(stage, &retained.bytes)),
                     "composer stage selection changed",
                 )?;
-                if *method == storage::DeliveryMethod::Profile && *next_stage == 0 && *offset == 0 {
+                if *next_stage == 0 && *offset == 0 {
                     transport.validate_input_drain(proof, self.deadline)?
                 } else {
                     transport.validate_observation_drain(proof, self.deadline)?
@@ -1044,16 +1009,12 @@ enum WriteValidation {
 }
 
 impl InputCoordinator {
-    fn stage_settle(&self, before_submit: bool) -> Duration {
+    fn submit_settle(&self) -> Duration {
         #[cfg(test)]
         if let Some(settle) = self.services.stage_settle_override {
             return settle;
         }
-        if before_submit {
-            composer_submit_settle(self.backend)
-        } else {
-            STAGE_SETTLE
-        }
+        composer_submit_settle(self.backend)
     }
 
     pub(super) fn inspect_received(
@@ -2221,39 +2182,15 @@ impl InputCoordinator {
             coding_agent(&run.backend).ok_or_else(|| error("member run backend is unknown"))?;
         let plan = backend.composer_plan(ComposerOperation::Prompt);
         #[cfg(test)]
-        let plan = if let Some(behavior) = behavior {
-            behavior.composer_plan(ComposerOperation::Prompt)
-        } else {
-            plan
-        };
-        if let Some(plan) = plan {
-            transport.set_preview_submit(plan.submit());
-        }
+        let plan = behavior
+            .and_then(|behavior| behavior.composer_plan(ComposerOperation::Prompt))
+            .unwrap_or(plan);
+        transport.set_preview_submit(plan.submit());
         Ok(())
     }
 
-    fn verified_composer(&self, operation: ComposerOperation) -> bool {
-        self.composer_reader.composer_minimum().is_some()
-            && self
-                .services
-                .composer_plan(self.backend, operation)
-                .is_some()
-    }
-
-    fn attempt_requirement(&self, operation: ComposerOperation, stages: usize) -> Result<Duration> {
-        let submit_settle = self.stage_settle(true);
-        let settles = match stages {
-            2 => submit_settle,
-            3 => self.stage_settle(false) + submit_settle,
-            _ => unreachable!("a composer delivery has two or three stages"),
-        };
-        Ok(settles
-            + STAGE_WRITE_MARGIN
-            + if self.verified_composer(operation) {
-                POST_SUBMIT_VERIFICATION
-            } else {
-                Duration::ZERO
-            })
+    fn attempt_requirement(&self) -> Duration {
+        self.submit_settle() + STAGE_WRITE_MARGIN + POST_SUBMIT_VERIFICATION
     }
 
     /// The FIFO is stopped while any prompt or exec of the run is in progress or uncertain.
@@ -2438,12 +2375,9 @@ impl InputCoordinator {
                                 SubmissionResult::rejected_before_write(cause),
                             )));
                         }
-                        DeliveryChoice::Ready(selection)
+                        DeliveryChoice::Ready(_)
                             if deadline.saturating_duration_since(self.services.clock.now())
-                                < self.attempt_requirement(
-                                    composer_operation,
-                                    selection.stages.len(),
-                                )? =>
+                                < self.attempt_requirement() =>
                         {
                             Err("delivery_budget_exhausted")
                         }
@@ -2478,8 +2412,6 @@ impl InputCoordinator {
             )?;
             with_database_deadline(conn, deadline, |conn| self.validate_live(conn))?;
             let DeliverySelection {
-                method,
-                reason,
                 stages,
                 require_visible_literal,
             } = selection;
@@ -2488,8 +2420,6 @@ impl InputCoordinator {
                 bytes: stages[0].clone(),
                 delivery: PendingDelivery::Composer(Box::new(ComposerDelivery {
                     request: new_input,
-                    method,
-                    reason,
                     stages,
                     written_stages: 0,
                     started: false,
@@ -2519,54 +2449,41 @@ impl InputCoordinator {
         operation: ComposerOperation,
         literal: &str,
     ) -> Result<DeliveryChoice> {
-        let Some(plan) = self.services.composer_plan(self.backend, operation) else {
-            return Ok(DeliveryChoice::Ready(DeliverySelection {
-                method: storage::DeliveryMethod::Fallback,
-                reason: Some("submission_plan_unavailable"),
-                stages: fallback_stages(operation.prefix(), literal)?,
-                require_visible_literal: false,
-            }));
-        };
         if !Self::composer_eligible(observation) {
             if observation.status().eligibility == InputEligibility::Hold(GateReason::Geometry) {
                 return Ok(DeliveryChoice::NoFit("composer_too_small"));
             }
             return Ok(DeliveryChoice::Waiting);
         }
+        let plan = self.services.composer_plan(self.backend, operation);
         let framing = if self.bracketed_paste {
             plan.literal_framing()
         } else {
             crate::coding_agent::terminal::LiteralFraming::Plain
         };
         let bracketed = framing == crate::coding_agent::terminal::LiteralFraming::BracketedPaste;
-        let verified = self.verified_composer(operation);
-        let require_visible_literal = verified && observation.require_visible_literal();
+        let require_visible_literal = observation.require_visible_literal();
         if !bracketed && !plan.plain_literal_allowed(literal) {
             return Ok(DeliveryChoice::PlainLimit(
                 plan.plain_limit_refusal(literal, &self.run.backend),
             ));
         }
-        if verified {
-            let Some(live) = observation.live_composer() else {
-                return Ok(DeliveryChoice::NoFit("composer_geometry_unavailable"));
-            };
-            let prefix =
-                std::str::from_utf8(operation.prefix()).expect("operation prefixes are UTF-8");
-            let staged = format!("{prefix}{literal}");
-            let fits = if require_visible_literal {
-                live.fits_visible(&staged, framing, Headroom::Transient)
-            } else {
-                live.fits(&staged, framing, Headroom::Transient)
-            };
-            if !fits {
-                return Ok(DeliveryChoice::NoFit("composer_too_small"));
-            }
+        let Some(live) = observation.live_composer() else {
+            return Ok(DeliveryChoice::NoFit("composer_geometry_unavailable"));
+        };
+        let prefix = std::str::from_utf8(operation.prefix()).expect("operation prefixes are UTF-8");
+        let staged = format!("{prefix}{literal}");
+        let fits = if require_visible_literal {
+            live.fits_visible(&staged, framing, Headroom::Transient)
+        } else {
+            live.fits(&staged, framing, Headroom::Transient)
+        };
+        if !fits {
+            return Ok(DeliveryChoice::NoFit("composer_too_small"));
         }
         let [literal, submit] = plan.stages(literal, framing)?;
         Ok(DeliveryChoice::Ready(DeliverySelection {
-            method: storage::DeliveryMethod::Profile,
-            reason: None,
-            stages: Arc::from([Arc::from(literal), Arc::from(submit)]),
+            stages: Arc::new([Arc::from(literal), Arc::from(submit)]),
             require_visible_literal,
         }))
     }
@@ -2595,8 +2512,8 @@ impl InputCoordinator {
         self.deferred_failed
     }
 
-    pub(super) fn reset_message_quiet(&mut self) {
-        self.marker.reset_quiet();
+    pub(super) fn invalidate_message_chat(&mut self) {
+        self.marker.invalidate_chat();
     }
 
     #[cfg(test)]
@@ -2686,7 +2603,7 @@ impl InputCoordinator {
             || self.finalization.is_some()
             || !Self::preview_observation_eligible(observation)
         {
-            self.marker.reset_quiet();
+            self.marker.invalidate_chat();
             self.delivery.clear_planning();
         }
     }
@@ -2697,10 +2614,9 @@ impl InputCoordinator {
     }
 
     pub(super) fn message_pane(&mut self, allow_stage: bool) -> bool {
-        let observe = self.verified_composer(ComposerOperation::Prompt)
-            && (self.marker.busy() || allow_stage && self.can_stage_message());
+        let observe = self.marker.busy() || allow_stage && self.can_stage_message();
         if !observe {
-            self.marker.reset_quiet();
+            self.marker.invalidate_chat();
             self.delivery.clear_planning();
         }
         observe
@@ -2737,7 +2653,7 @@ impl InputCoordinator {
         let screen = transport.snapshot();
         self.marker.track(transport);
         if halted() || !Self::preview_observation_eligible(observation) {
-            self.marker.reset_quiet();
+            self.marker.invalidate_chat();
             self.delivery.clear_planning();
             return Ok(());
         }
@@ -2751,8 +2667,7 @@ impl InputCoordinator {
             transport.explicit_literal_blocks_preview(preview.verified_empty(), None);
         let plan = self
             .services
-            .composer_plan(self.backend, ComposerOperation::Prompt)
-            .expect("verified member prompt plan");
+            .composer_plan(self.backend, ComposerOperation::Prompt);
         let before = transport.human_generation();
         let before_pointer = transport.pointer_generation();
         let allow_enter = self.can_enter_message();
@@ -3289,8 +3204,7 @@ impl InputCoordinator {
             "unknown"
         };
         let after = after.map_or("unknown", |evidence| evidence.relation);
-        let literal_index = usize::from(composer.method == storage::DeliveryMethod::Fallback);
-        let staged = &composer.stages[literal_index];
+        let staged = &composer.stages[0];
         let chunks = composer_stage_text(composer.operation, staged)?;
         let framing = if staged[composer.operation.prefix().len()..].starts_with(PASTE_START) {
             "bracketed_paste"
@@ -3405,7 +3319,6 @@ impl InputCoordinator {
             .attempt_deadline
             .get_or_insert((now + DEFERRED_ATTEMPT_BUDGET).min(deadline));
         let input_id = head.receipt.input_id;
-        let composer_operation = head.operation;
         if now >= attempt_deadline {
             let obstacle = head.obstacle;
             return self.cancel_head(conn, observation, obstacle);
@@ -3427,14 +3340,12 @@ impl InputCoordinator {
             self.note_head_obstacle("pane_input_busy");
             return Ok(());
         };
-        let requirement = self.attempt_requirement(composer_operation, selection.stages.len())?;
+        let requirement = self.attempt_requirement();
         if attempt_deadline.saturating_duration_since(now) < requirement {
             self.note_head_obstacle("delivery_budget_exhausted");
             return Ok(());
         }
         let DeliverySelection {
-            method,
-            reason,
             stages,
             require_visible_literal,
         } = selection;
@@ -3446,7 +3357,6 @@ impl InputCoordinator {
                 operation: AttemptRecord::from(head.receipt.clone()),
                 bytes: stages[0].clone(),
                 selection: RetainedSelection::Composer {
-                    method,
                     stages: stages.clone(),
                     next_stage: 0,
                     offset: 0,
@@ -3468,8 +3378,6 @@ impl InputCoordinator {
                     kind: head.receipt.kind,
                     payload_digest: head.receipt.payload_digest.clone(),
                 },
-                method,
-                reason,
                 stages,
                 written_stages: 0,
                 started: false,
@@ -3483,7 +3391,7 @@ impl InputCoordinator {
                 deferred: Some(DeferredAttempt {
                     queued: head,
                     obstacle: "delivery_budget_exhausted",
-                    transition: Some(DeferredChange::Begin(method, reason)),
+                    transition: Some(DeferredChange::Begin),
                     comparison_obstacle: Some(storage::StopCause::ComposerUnreadable),
                 }),
 
@@ -3509,7 +3417,7 @@ impl InputCoordinator {
             return Some((verification.until.min(deadline), SubmitUnconfirmed));
         }
         let submit = composer.written_stages + 1 == composer.stages.len();
-        if submit && self.verified_composer(composer.operation) {
+        if submit {
             let margin = deadline - (POST_SUBMIT_VERIFICATION + STAGE_WRITE_MARGIN);
             let compare = composer
                 .settle_until
@@ -3522,12 +3430,7 @@ impl InputCoordinator {
             }
             return Some((margin, DeadlineExpired));
         }
-        let cutoff = if submit {
-            deadline
-        } else {
-            deadline - PASTE_CLOSE_RESERVE
-        };
-        Some((cutoff, DeadlineExpired))
+        Some((deadline - PASTE_CLOSE_RESERVE, DeadlineExpired))
     }
 
     pub(super) fn deferred_drain_deadline(&self, deadline: Instant) -> Instant {
@@ -3595,12 +3498,8 @@ impl InputCoordinator {
                 && let Some(head) = self.queue.front_mut()
             {
                 let blocker = ordinary_blocker(&observation.status());
-                let waiting_for_composer = blocker.is_none()
-                    && !Self::composer_eligible(observation)
-                    && self
-                        .services
-                        .composer_plan(self.backend, head.operation)
-                        .is_some();
+                let waiting_for_composer =
+                    blocker.is_none() && !Self::composer_eligible(observation);
                 if matches!(blocker, Some(OrdinaryBlocker::Interaction)) || waiting_for_composer {
                     head.attempt_deadline = None;
                 } else if head
@@ -3698,7 +3597,7 @@ impl InputCoordinator {
             .transition = Some(change);
         let prior = self.operations[&key].operation.receipt();
         let storage_deadline = deadline.min(self.services.clock.now() + DEFERRED_FINALIZATION);
-        let transition = if suspended && matches!(change, DeferredChange::Begin(..)) {
+        let transition = if suspended && matches!(change, DeferredChange::Begin) {
             self.observed_transition(conn, prior, change, storage_deadline)
         } else {
             self.transition_receipt(conn, prior, change, storage_deadline)
@@ -3788,7 +3687,7 @@ impl InputCoordinator {
         let insufficient_budget = pending
             .deadline
             .saturating_duration_since(self.services.clock.now())
-            < self.attempt_requirement(composer.operation, composer.stages.len())?;
+            < self.attempt_requirement();
         let defer_reason = match ordinary_blocker(&status) {
             Some(OrdinaryBlocker::Interaction) => interaction_cause(&status).as_str(),
             None if composer.requires_empty_composer() && !Self::composer_eligible(observation) => {
@@ -3863,10 +3762,7 @@ impl InputCoordinator {
                     conn,
                     &self.run.owner(),
                     &admission.request,
-                    storage::NewReservation {
-                        selection: None,
-                        defer_reason: Some(admission.reason),
-                    },
+                    Some(admission.reason),
                 )?
             };
             committed = Some(reservation);
@@ -4689,52 +4585,22 @@ impl InputCoordinator {
             DeliveryChoice::Ready(selection) => selection,
         };
         let DeliverySelection {
-            method,
-            reason,
             stages,
             require_visible_literal,
         } = selection;
         if let Some(id) = id {
-            let retained = self.operations.get(&id).expect("zero-byte receipt remains");
+            let retained = self
+                .operations
+                .get_mut(&id)
+                .expect("zero-byte receipt remains");
             ensure(
                 retained.stage == SubmissionStage::ZeroBytes
                     && retained.written_bytes == 0
                     && !retained.leased,
                 "zero-byte selection requires its recorded writer exclusion",
             )?;
-            if retained.operation.delivery_method() != Some(method)
-                || retained.operation.delivery_reason() != reason
-            {
-                let expected = retained.operation.receipt().clone();
-                let input_id = id.receipt_id();
-                let operation = with_database_deadline(conn, deadline, |conn| {
-                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    self.validate_live(&tx)?;
-                    ensure(
-                        storage::get_input(&tx, input_id)? == expected,
-                        "zero-byte selection receipt changed",
-                    )?;
-                    let count = tx.execute("UPDATE member_input_operations SET delivery_method=?1,delivery_reason=?2,updated_at=?3 WHERE input_id=?4 AND state='in_progress'", rusqlite::params![method.as_str(),reason,self.services.clock.wall_stamp(),input_id])?;
-                    ensure(
-                        count == 1,
-                        "zero-byte selection requires its in-progress receipt",
-                    )?;
-                    let operation = storage::get_input(&tx, input_id)?;
-                    tx.commit()?;
-                    Ok(operation)
-                })?;
-                self.operations
-                    .get_mut(&id)
-                    .expect("zero-byte receipt remains")
-                    .operation = AttemptRecord::from(operation);
-            }
-            let retained = self
-                .operations
-                .get_mut(&id)
-                .expect("zero-byte receipt remains");
             retained.bytes = stages[0].clone();
             retained.selection = RetainedSelection::Composer {
-                method,
                 stages: stages.clone(),
                 next_stage: 0,
                 offset: 0,
@@ -4747,8 +4613,6 @@ impl InputCoordinator {
             .expect("zero-byte pending input remains");
         pending.bytes = stages[0].clone();
         let composer = pending.composer_mut().expect("zero-byte composer remains");
-        composer.method = method;
-        composer.reason = reason;
         composer.stages = stages;
         composer.require_visible_literal = require_visible_literal;
         Ok(None)
@@ -4777,17 +4641,13 @@ impl InputCoordinator {
                 (AttemptKey::Answer, AttemptRecord::PermissionAnswer)
             }
             PendingDelivery::Composer(composer) => {
-                let reservation = storage::NewReservation {
-                    selection: Some((composer.method, composer.reason)),
-                    defer_reason: None,
-                };
                 let reservation = with_database_deadline(conn, effective, |conn| {
                     self.validate_live(conn)?;
                     storage::reserve_input_with_provenance(
                         conn,
                         &self.run.owner(),
                         &composer.request,
-                        reservation,
+                        None,
                     )
                 })?;
                 match reservation {
@@ -4819,7 +4679,6 @@ impl InputCoordinator {
                         next_stage: 0,
                     },
                     PendingDelivery::Composer(composer) => RetainedSelection::Composer {
-                        method: composer.method,
                         stages: composer.stages.clone(),
                         next_stage: 0,
                         offset: 0,
@@ -4860,11 +4719,7 @@ impl InputCoordinator {
         else {
             return Err(error("ordinary writer selection changed"));
         };
-        let literal_index = usize::from(composer.method == storage::DeliveryMethod::Fallback);
-        if *next_stage + 1 != stages.len()
-            || *next_stage <= literal_index
-            || !self.verified_composer(composer.operation)
-        {
+        if *next_stage + 1 != stages.len() || *next_stage == 0 {
             return Ok(None);
         }
         let screen = transport.snapshot();
@@ -4879,8 +4734,7 @@ impl InputCoordinator {
         screen: &ScreenSnapshot,
         phase: ComposerPhase,
     ) -> Result<ComposerInspection> {
-        let literal_index = usize::from(composer.method == storage::DeliveryMethod::Fallback);
-        let chunks = composer_stage_text(composer.operation, &composer.stages[literal_index])?;
+        let chunks = composer_stage_text(composer.operation, &composer.stages[0])?;
         let chunks = if chunks[0].is_empty() {
             &chunks[1..]
         } else {
@@ -4965,10 +4819,9 @@ impl InputCoordinator {
         if let Some(OrdinaryBlocker::Interaction) = ordinary_blocker(&status) {
             return Ok(Some(interaction_cause(&status)));
         }
-        if self.verified_composer(composer.operation)
-            && observation
-                .composer_inspection()
-                .is_some_and(|inspection| inspection.guard == ComposerGuard::Menu)
+        if observation
+            .composer_inspection()
+            .is_some_and(|inspection| inspection.guard == ComposerGuard::Menu)
         {
             return Ok(Some(storage::StopCause::ComposerUnreadable));
         }
@@ -4977,7 +4830,6 @@ impl InputCoordinator {
             .saturating_duration_since(self.services.clock.now());
         if (retained.selection.writes_composer_literal() && remaining <= PASTE_CLOSE_RESERVE)
             || (*next_stage + 1 == stages.len()
-                && self.verified_composer(composer.operation)
                 && remaining < POST_SUBMIT_VERIFICATION + STAGE_WRITE_MARGIN)
         {
             return Ok(Some(storage::StopCause::DeadlineExpired));
@@ -5132,14 +4984,11 @@ impl InputCoordinator {
         else {
             return Err(error("ordinary stop requires a composer selection"));
         };
-        let literal_index = usize::from(composer.method == storage::DeliveryMethod::Fallback);
-        let literal = &stages[literal_index];
-        let written = if *next_stage > literal_index {
-            literal.len()
-        } else if *next_stage == literal_index {
+        let literal = &stages[0];
+        let written = if *next_stage == 0 {
             *offset
         } else {
-            0
+            literal.len()
         };
         let prefix = composer.operation.prefix().len();
         let bracketed = literal
@@ -5308,11 +5157,11 @@ impl InputCoordinator {
                 .expect("next stage retained")
                 .bytes
                 .clone();
-            let settle = self.stage_settle(literal_stage);
+            let settle_until = self.services.clock.now() + self.submit_settle();
             let pending = self.pending.as_mut().expect("pending multistage response");
             if let Some(composer) = pending.composer_mut() {
                 composer.written_stages += 1;
-                composer.settle_until = Some(self.services.clock.now() + settle);
+                composer.settle_until = Some(settle_until);
             }
             pending.bytes = next_bytes;
             pending.phase = InputPhase::AwaitBeforeWrite;
@@ -6404,7 +6253,7 @@ mod tests {
 
         const BODY: &str = "preserve bracketed framing";
         let mut runner = Runner::synthetic_with(Rc::new(Cell::new(Paint::Whole)), |composer| {
-            composer.prompt.as_mut().unwrap().framing = LiteralFraming::BracketedPaste;
+            composer.prompt.framing = LiteralFraming::BracketedPaste;
         });
         runner
             .transport
@@ -6970,6 +6819,9 @@ mod tests {
                     let mut r = armed_exec();
                     let deadline = r.coordinator.pending_deadline().unwrap();
                     let id = pending_id(&r);
+                    let url = r.coordinator.database_url.clone();
+                    let placement = r.coordinator.placement.clone();
+                    assert!(PaneLock::try_acquire(&url, &placement).unwrap().is_none());
                     r.clock.advance(deadline - remaining - r.clock.now());
                     r.turn_before_idle_sleep().unwrap();
                     if submits {
@@ -6980,12 +6832,20 @@ mod tests {
                         observe(&mut r, frame("", 3));
                         let result = reply(&mut r);
                         assert_eq!(result.input_id, Some(id), "{name}");
-                        assert_eq!(row(&r, id).state, InputState::Accepted, "{name}");
+                        let stored = row(&r, id);
+                        assert_eq!(stored.state, InputState::Accepted, "{name}");
+                        assert_eq!(
+                            stored.delivery_method,
+                            Some(storage::DeliveryMethod::Profile),
+                            "{name}"
+                        );
+                        assert_eq!(stored.delivery_reason, None);
                     } else {
                         uncertain(&mut r, StopCause::DeadlineExpired, SubmissionStage::Partial);
                         assert_eq!(r.child.written, b"! echo test259", "{name}");
                         assert_eq!(row(&r, id).state, InputState::Uncertain, "{name}");
                     }
+                    assert!(PaneLock::try_acquire(&url, &placement).unwrap().is_some());
                 }
             }
 
@@ -7179,7 +7039,7 @@ mod tests {
 
         fn limited() -> Runner {
             configured(|composer| {
-                let plan = composer.prompt.as_mut().unwrap();
+                let plan = &mut composer.prompt;
                 plan.framing = LiteralFraming::BracketedPaste;
                 plan.plain_limit = Some(PlainLimitCase::Bytes(1));
             })
@@ -7451,211 +7311,27 @@ mod tests {
         }
 
         #[test]
-        fn open_manual_paste_blocks_fallback_escape_and_profile_literal() {
-            for (name, fallback, expected) in [
-                ("profile", false, b"! true".as_slice()),
-                ("fallback", true, b"\x1b! true".as_slice()),
-            ] {
-                let mut r = configured(|composer| {
-                    if fallback {
-                        composer.exec = None;
-                    }
-                });
-                r.step(Step::Type(b"\x1b[200~draft"));
-                r.turn();
-                let manual = r.child.written.clone();
-                assert_eq!(manual, b"\x1b[200~draft", "{name}");
-                r.step(Step::Exec {
-                    key: "exec:manual-paste",
-                    literal: "true",
-                });
-                r.run_for(SECOND);
-                assert_eq!(r.child.written, manual, "{name}");
-
-                r.step(Step::Type(b"\x1b[201~"));
-                let complete = [manual.as_slice(), b"\x1b[201~"].concat();
-                until(&mut r, |r| {
-                    r.child.written.len() >= complete.len() + expected.len()
-                });
-                assert!(
-                    r.child
-                        .written
-                        .starts_with(&[complete.as_slice(), expected].concat()),
-                    "{name}: {:?}",
-                    r.child.written
-                );
-            }
-        }
-
-        #[test]
-        fn fallback_exec_holds_the_pane_across_both_settles_then_releases_it() {
-            let mut r = configured(|composer| composer.exec = None);
-            let url = r.coordinator.database_url.clone();
-            let placement = r.coordinator.placement.clone();
-            r.step(Step::HoldPane);
+        fn open_manual_paste_blocks_the_profile_literal_until_closed() {
+            let mut r = runner();
+            r.step(Step::Type(b"\x1b[200~draft"));
+            r.turn();
+            let manual = b"\x1b[200~draft";
+            assert_eq!(r.child.written, manual);
             r.step(Step::Exec {
-                key: "exec:fallback",
+                key: "exec:manual-paste",
                 literal: "true",
             });
             r.run_for(SECOND);
-            assert!(r.child.written.is_empty());
-            r.step(Step::ReleasePane);
-            until(&mut r, |r| !r.child.written.is_empty());
-            assert_eq!(r.child.written, b"\x1b");
-            let escape = r.clock.now();
-            until(&mut r, |r| r.child.written.len() > 1);
-            assert_eq!(r.child.written, b"\x1b! true");
-            assert!(r.clock.now() - escape >= STAGE_SETTLE);
-            assert!(PaneLock::try_acquire(&url, &placement).unwrap().is_none());
-            let literal = r.clock.now();
-            let accepted = reply(&mut r);
-            assert_eq!(accepted.status, SubmissionStatus::Accepted);
-            assert!(r.clock.now() - literal >= SECOND);
-            assert_eq!(r.child.written, b"\x1b! true\r");
-            let stored = row(&r, accepted.input_id.unwrap());
-            assert_eq!(
-                stored.delivery_method,
-                Some(storage::DeliveryMethod::Fallback)
-            );
-            assert_eq!(
-                stored.delivery_reason.as_deref(),
-                Some("submission_plan_unavailable")
-            );
+            assert_eq!(r.child.written, manual);
+
+            r.step(Step::Type(b"\x1b[201~"));
+            let expected = b"\x1b[200~draft\x1b[201~! true";
+            until(&mut r, |r| r.child.written.len() >= expected.len());
             assert!(
-                PaneLock::acquire_released(&url, &placement)
-                    .unwrap()
-                    .is_some()
+                r.child.written.starts_with(expected),
+                "{:?}",
+                r.child.written
             );
-        }
-
-        #[test]
-        fn fallback_exec_requires_the_complete_attempt_budget_before_escape() {
-            for (case, milliseconds, delay_ms, accepted) in [
-                ("exact budget throughout preflight", 1750, 0, true),
-                ("one millisecond short at admission", 1749, 0, false),
-                ("one millisecond lost before preflight", 1750, 1, false),
-            ] {
-                let mut r = configured(|composer| composer.exec = None);
-                let expires = r.clock.now() + Duration::from_millis(milliseconds);
-                r.submit_expiring_at(
-                    InputControlOperation::SubmitExec(SubmitInput {
-                        operation_key: "exec:fallback-budget".into(),
-                        input_kind: InputKind::Exec,
-                        literal: "true".into(),
-                    }),
-                    expires,
-                );
-                if delay_ms != 0 {
-                    assert!(r.replies.is_empty(), "{case}: admitted before the delay");
-                    assert!(r.child.written.is_empty(), "{case}: no service turn yet");
-                    r.clock.advance(Duration::from_millis(delay_ms));
-                }
-                for _ in 0..8 {
-                    if !r.replies.is_empty() || !r.child.written.is_empty() {
-                        break;
-                    }
-                    r.turn_before_idle_sleep().unwrap();
-                }
-                let result = reply(&mut r);
-                let stored = row(&r, result.input_id.unwrap());
-                if accepted {
-                    assert_eq!(result.status, SubmissionStatus::Accepted, "{case}");
-                    assert_eq!(stored.state, InputState::Accepted, "{case}");
-                    assert_eq!(
-                        stored.delivery_method,
-                        Some(storage::DeliveryMethod::Fallback),
-                        "{case}"
-                    );
-                    assert_eq!(r.child.written, b"\x1b! true\r", "{case}");
-                } else {
-                    assert!(r.child.written.is_empty(), "{case}: {:?}", r.child.written);
-                    assert_eq!(result.status, SubmissionStatus::Queued, "{case}");
-                    assert_eq!(result.stage, SubmissionStage::ZeroBytes, "{case}");
-                    assert_eq!(stored.state, InputState::Ready, "{case}");
-                    assert_eq!(
-                        stored.defer_reason.as_deref(),
-                        Some("delivery_budget_exhausted"),
-                        "{case}"
-                    );
-                    assert_eq!(stored.delivery_method, None, "{case}");
-                }
-            }
-        }
-
-        #[test]
-        fn immediate_fallback_literal_reserves_the_last_250_milliseconds() {
-            for (case, early, split, in_flight_ms) in [
-                ("one millisecond before cutoff", true, false, 0),
-                ("split UTF-8 suffix at cutoff", true, true, 0),
-                ("split UTF-8 syscall crosses cutoff", true, true, 2),
-                ("first literal write at cutoff", false, false, 0),
-            ] {
-                let mut r = configured(|composer| composer.exec = None);
-                let expires = r.clock.now() + Duration::from_secs(5);
-                r.submit_expiring_at(
-                    InputControlOperation::SubmitExec(SubmitInput {
-                        operation_key: "exec:fallback-literal-cutoff".into(),
-                        input_kind: InputKind::Exec,
-                        literal: "é".into(),
-                    }),
-                    expires,
-                );
-                until(&mut r, |r| !r.child.written.is_empty());
-                assert_eq!(r.child.written, b"\x1b", "{case}");
-                let cutoff = expires - Duration::from_millis(250);
-                let service_at = |r: &mut Runner, at| {
-                    let written = r.child.written.len();
-                    r.clock.advance(at - r.clock.now());
-                    for _ in 0..8 {
-                        r.turn_before_idle_sleep().unwrap();
-                        if r.child.written.len() != written || !r.replies.is_empty() {
-                            return;
-                        }
-                    }
-                    panic!("{case}: no write or reply at {at:?}");
-                };
-                let retained = if split {
-                    b"\x1b! \xc3".as_slice()
-                } else {
-                    b"\x1b"
-                };
-                if early {
-                    r.child.write_limit = split.then_some(3);
-                    if in_flight_ms != 0 {
-                        let clock = r.clock.clone();
-                        r.child.before_next_write = Some(Box::new(move || {
-                            clock.advance(Duration::from_millis(in_flight_ms));
-                            Ok(())
-                        }));
-                    }
-                    service_at(&mut r, cutoff - Duration::from_millis(1));
-                    assert_eq!(
-                        r.clock.now(),
-                        cutoff - Duration::from_millis(1) + Duration::from_millis(in_flight_ms),
-                        "{case}"
-                    );
-                    let expected = if split { retained } else { b"\x1b! \xc3\xa9" };
-                    assert_eq!(r.child.written, expected, "{case}");
-                    assert!(r.replies.is_empty(), "{case}");
-                    if !split {
-                        continue;
-                    }
-                    let id = AttemptKey::Receipt(pending_id(&r));
-                    let checkpoint = r.coordinator.retained_checkpoint(id).unwrap();
-                    assert_eq!(checkpoint.written_bytes, 4, "{case}");
-                    assert_eq!(checkpoint.stage, SubmissionStage::Partial, "{case}");
-                    r.child.write_limit = None;
-                }
-                let next_turn = cutoff.max(r.clock.now());
-                service_at(&mut r, next_turn);
-                assert_eq!(r.child.written, retained, "{case}");
-                let cause = if split {
-                    StopCause::ShortWrite
-                } else {
-                    StopCause::DeadlineExpired
-                };
-                uncertain(&mut r, cause, SubmissionStage::Partial);
-            }
         }
 
         mod queue {
@@ -8077,24 +7753,14 @@ mod tests {
                                 kind: request.input_kind,
                                 payload_digest: storage::input_payload_digest(run.run_id, &request),
                             },
-                            storage::NewReservation {
-                                selection: None,
-                                defer_reason: Some("composer_busy"),
-                            },
+                            Some("composer_busy"),
                         )
                         .unwrap()
                     else {
                         panic!("{name}: expected a new receipt");
                     };
                     let id = queued.input_id;
-                    storage::begin_deferred_attempt(
-                        &mut r.fixture.conn,
-                        &owner,
-                        id,
-                        storage::DeliveryMethod::Profile,
-                        None,
-                    )
-                    .unwrap();
+                    storage::begin_deferred_attempt(&mut r.fixture.conn, &owner, id).unwrap();
                     let accepted = storage::record_input_state(
                         &mut r.fixture.conn,
                         &owner,

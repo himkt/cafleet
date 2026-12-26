@@ -72,92 +72,77 @@ private def fixtureItem (items : List α) (index : Nat) : IO α :=
   | some item => pure item
   | none => throw <| IO.userError s!"review fixture is missing item {index}"
 
-private def fallbackMetadata : ReceiptMetadata :=
-  { method := some .fallback, reason := some "submission_plan_unavailable" }
+private def observedFrame (state : State) (turn : Turn) (now : Nat) (frame : List UInt8) : Turn :=
+  let (terminal, _) := Terminal.feed state.terminal ⟨frame.toArray⟩
+  { turn with
+    now, ptyReads := [frame], replies := []
+    drainedAt := some (Terminal.snapshot terminal).screenSeq
+    drainAcquiredAt := some now
+    drain := some (DrainInput.quiescent now) }
 
-private def checkFallbackBudget : IO Unit := do
-  let opening ← prefixState "fallback opening frame" fallbackExec 1
-  let intake ← fixtureItem fallbackExec.turns 1
-  let submission ← fixtureItem intake.submissions 0
-  let reply ← fixtureItem intake.replies 0
-  let .receipt (.insert identity ..) := reply.request
-    | throw <| IO.userError "fallback fixture requires an insertion"
-  for (label, remaining, queued) in [("below fallback margin", 1749, true), ("exact fallback margin", 1750, false)] do
-    let observation : Delivery.Observation :=
-      ⟨.codex, Terminal.snapshot opening.terminal, .clear, true, false, remaining⟩
-    let selected ← succeed label (Delivery.select ⟨some "0.177.3", none, false⟩ observation .exec "true")
-    if queued then
-      expect label selected (.queued "delivery_budget_exhausted")
-    else
-      let .ready program := selected
-        | throw <| IO.userError s!"{label}: exact margin did not select fallback: {repr selected}"
-      expect label (program.stages.head?.map (·.bytes)) (some [27])
-    let path := if queued then Input.Path.deferred else .immediate
-    let metadata := if queued then
-        { deferred := some (intake.wallStamp, "delivery_budget_exhausted") }
-      else fallbackMetadata
-    let attempted := { intake with
-      submissions := [{ submission with expires := intake.now + remaining }]
-      replies := [{ reply with request := .receipt (.insert identity path metadata) }] }
-    let (next, emitted) ← succeed label (Runner.evaluate opening attempted)
-    expect label (rows next) [if queued then .ready else .inProgress]
-    expect label (writes emitted) []
-    expect label (next.input.receipts.map (·.metadata)) [metadata]
-    if !queued then
-      let escape ← fixtureItem fallbackExec.turns 2
-      let sameTick := { escape with
-        now := intake.now
-        drainAcquiredAt := some intake.now
-        drain := some (DrainInput.quiescent intake.now) }
-      let (_, effects) ← succeed label (Runner.evaluate next sameTick)
-      expect "exact fallback margin: Escape is the first PTY write" (writes effects) [[27]]
-      let deferred : ReceiptMetadata := { deferred := some (escape.wallStamp, "delivery_budget_exhausted") }
-      let reply ← fixtureItem escape.replies 0
-      let delayed := { escape with
-        replies := [⟨reply.id, .receipt (.record identity .ready deferred), .storage .committed⟩] }
-      let (requeued, effects) ← succeed "fallback margin spent before Escape" (Runner.evaluate next delayed)
-      let receipt ← fixtureItem requeued.input.receipts 0
-      expect "delayed fallback clears the unused selection on the same receipt"
-        (receipt.identity, receipt.row, receipt.metadata) (identity, .ready, deferred)
-      expect "delayed fallback issues no Escape" (writes effects) []
+private def quietTurn (state : State) (now : Nat) (stamp : String) : Turn :=
+  { now, owner := .verified state.scenario.owner, wallStamp := stamp, paneLocked := true,
+    drainedAt := some (Terminal.snapshot state.terminal).screenSeq,
+    drainAcquiredAt := some now, drain := some (DrainInput.quiescent now) }
+
+private def respond (state : State) (turn : Turn) (request : Request) (response : Response) : Turn :=
+  { turn with replies := [⟨⟨state.requestChannel, state.occurrence⟩, request, response⟩] }
+
+private def menuFrame : List UInt8 :=
+  "\x1b[2J\x1b[4;1H  Would you like to run the following command?\r\n\x1b[1m› 1. Yes, proceed\x1b[0m".toUTF8.data.toList
+
+private def nativeSubmission : Branch := identityReuse .held
+
+private def menuRequeue : IO Branch := do
+  let before ← prefixState "reserved native plan" nativeSubmission 3
+  let row ← fixtureItem before.input.receipts 0
+  let stamp := (← fixtureItem nativeSubmission.turns 3).wallStamp
+  let metadata : ReceiptMetadata := { deferred := some (stamp, "interaction_open") }
+  let turn := observedFrame before (quietTurn before 3 stamp) 3 menuFrame
+  let requeue := Request.receipt (.record row.identity .ready metadata)
+  return ⟨nativeSubmission.turns.take 3 ++ [respond before turn requeue (.storage .committed)], []⟩
+
+private def interruptedNative : IO Branch := do
+  let before ← prefixState "written native literal" nativeSubmission 4
+  let row ← fixtureItem before.input.receipts 0
+  let stamp := (← fixtureItem nativeSubmission.turns 3).wallStamp
+  let menu := observedFrame before (quietTurn before 502 stamp) 502 menuFrame
+  let (interrupted, _) ← evaluate "unreadable editor interrupts native literal" before menu
+  let metadata := { row.metadata with stopCause := some Events.StopCause.composerUnreadable }
+  let record := Request.receipt (.record row.identity .uncertain metadata)
+  return ⟨nativeSubmission.turns.take 4 ++ [menu,
+    respond interrupted (quietTurn interrupted 503 stamp) record (.storage .committed)], []⟩
 
 private def checkReceiptMetadata : IO Unit := do
-  let opening ← prefixState "receipt metadata: fallback opening" fallbackExec 1
-  let intake ← fixtureItem fallbackExec.turns 1
-  let insertReply ← fixtureItem intake.replies 0
-  let .receipt (.insert identity path _) := insertReply.request
-    | throw <| IO.userError "receipt metadata fixture requires insertion"
-  let changed := { fallbackMetadata with reason := none }
-  rejected "dropping the fallback insertion reason changes the correlated request" opening
-    { intake with replies := [{ insertReply with request := .receipt (.insert identity path changed) }] }
-  let (bound, _) ← succeed "receipt metadata: commit the fallback selection" (Runner.evaluate opening intake)
-  expect "the in-progress row carries the selected method and reason"
-    (bound.input.receipts.map fun entry => (entry.row, entry.metadata)) [(.inProgress, fallbackMetadata)]
-  let prior ← prefixState "receipt metadata: fallback after Enter" fallbackExec 7
-  let record ← fixtureItem fallbackExec.turns 7
+  let opening ← prefixState "receipt metadata: native opening" nativeSubmission 2
+  let intake ← fixtureItem nativeSubmission.turns 2
+  let insert ← fixtureItem intake.replies 0
+  let .receipt (.insert identity .immediate metadata) := insert.request
+    | throw <| IO.userError "native fixture requires an immediate insertion"
+  rejected "dropping the selected method changes the insertion request" opening
+    { intake with replies := [{ insert with request := .receipt (.insert identity .immediate {}) }] }
+  let (bound, _) ← evaluate "receipt metadata: commit the native selection" opening intake
+  expect "the inserted row retains the native method"
+    (bound.input.receipts.map fun entry => (entry.row, entry.metadata)) [(.inProgress, metadata)]
+  let prior ← prefixState "receipt metadata: native submission before record" nativeSubmission 5
+  let record ← fixtureItem nativeSubmission.turns 5
   let recordReply ← fixtureItem record.replies 0
-  rejected "dropping the fallback completion reason changes the correlated request" prior
-    { record with replies := [{ recordReply with request := .receipt (.record identity .accepted changed) }] }
-  let (accepted, effects) ← succeed "receipt metadata: confirmed fallback result" (Runner.evaluate prior record)
+  rejected "dropping the selected method changes the accepted record request" prior
+    { record with replies := [{ recordReply with request := .receipt (.record identity .accepted {}) }] }
+  let (accepted, effects) ← evaluate "receipt metadata: confirmed native result" prior record
   let row ← fixtureItem accepted.input.receipts 0
-  expect "the terminal row retains method, fallback reason and absent immediate deferral" (row.row, row.metadata)
-    (.accepted, fallbackMetadata)
+  expect "the terminal row retains the native method and absent immediate deferral"
+    (row.row, row.metadata) (.accepted, metadata)
   expect "the result publishes the same durable selection" (publications effects)
-    [.inputResult row.key .accepted none fallbackMetadata]
+    [.inputResult row.key .accepted none metadata]
 
 private def checkSupersedingMenu : IO Unit := do
-  let branch := identityReuse .held
+  let branch ← menuRequeue
   let before ← prefixState "superseding menu: reserved profile" branch 3
   let row ← fixtureItem before.input.receipts 0
-  let writeTurn ← fixtureItem branch.turns 3
-  let menu ← fixtureItem fallbackBeforeEscape.turns 2
-  let writeReply ← fixtureItem writeTurn.replies 0
-  let metadata : ReceiptMetadata := { deferred := some (menu.wallStamp, "interaction_open") }
+  let turn ← fixtureItem branch.turns 3
+  let metadata : ReceiptMetadata := { deferred := some (turn.wallStamp, "interaction_open") }
   let requeue := Request.receipt (.record row.identity .ready metadata)
-  let turn := { writeTurn with
-    ptyReads := menu.ptyReads
-    drainedAt := menu.drainedAt
-    replies := [⟨writeReply.id, requeue, .storage .committed⟩] }
   let (next, effects) ← evaluate "superseding menu" before turn
   expect "superseding menu: requeue the same receipt" (requests effects) [requeue]
   expect "superseding menu: ready row" (rows next) [.ready]
@@ -243,7 +228,7 @@ private def checkLostRecord (label : String) (branch : Branch) (expected : Input
     expect s!"{label}: unavailable reread remains pending" (publications unavailable, headFenced pending) ([], false)
     let (resolved, confirmed) ← succeed label (Runner.evaluate pending
       (reread pending (last.now + 2) (.receipt (some (identity, durable)) durableMetadata)))
-    let reason := if expected == .uncertain then some "interaction_open" else none
+    let reason := durableMetadata.stopCause.map Events.StopCause.text
     expect s!"{label}: confirm only the committed selected outcome" (publications confirmed)
       (if committed then [.inputResult original.key durable reason durableMetadata] else [])
     expect s!"{label}: reread leaves the durable row unchanged" (rows resolved) [durable]
@@ -480,22 +465,6 @@ private def checkCliReconciliation : IO Unit := do
     let .error cause := Events.validateRead damaged cancellationContext retained
       | throw <| IO.userError "retained manual cancellation accepted missing or blank reconciliation evidence"
     require "manual cancellation error names the invalid evidence field" (cause.contains "evidence_ref")
-
-private def observedFrame (state : State) (turn : Turn) (now : Nat) (frame : List UInt8) : Turn :=
-  let (terminal, _) := Terminal.feed state.terminal ⟨frame.toArray⟩
-  { turn with
-    now, ptyReads := [frame], replies := []
-    drainedAt := some (Terminal.snapshot terminal).screenSeq
-    drainAcquiredAt := some now
-    drain := some (DrainInput.quiescent now) }
-
-private def quietTurn (state : State) (now : Nat) (stamp : String) : Turn :=
-  { now, owner := .verified state.scenario.owner, wallStamp := stamp, paneLocked := true,
-    drainedAt := some (Terminal.snapshot state.terminal).screenSeq,
-    drainAcquiredAt := some now, drain := some (DrainInput.quiescent now) }
-
-private def respond (state : State) (turn : Turn) (request : Request) (response : Response) : Turn :=
-  { turn with replies := [⟨⟨state.requestChannel, state.occurrence⟩, request, response⟩] }
 
 private def queueSweep (state : State) (stamp : String) (active : Bool)
     (committed : Except Housekeeping.ReadFailure Unit := .ok ()) : Housekeeping.Evidence :=
@@ -765,40 +734,38 @@ private def queryResult (label : String) (state : State) (receipt : Receipt) (no
   | _ => pure ()
   return result
 
-private def checkFallbackSubmittedQuery : IO Unit := do
-  let submitted ← prefixState "fallback Enter was accepted" fallbackExec 7
+private def checkNativeSubmittedQuery : IO Unit := do
+  let submitted ← prefixState "native Enter was accepted" nativeSubmission 5
   let receipt ← fixtureItem submitted.input.receipts 0
-  expect "fallback query fixture retains the selected in-progress receipt"
-    (receipt.row, receipt.metadata) (.inProgress, fallbackMetadata)
-  let queried ← queryResult "fallback after complete Enter" submitted receipt 1504 receipt.metadata
+  expect "native query fixture retains the selected in-progress receipt"
+    (receipt.row, receipt.metadata) (.inProgress, { method := some .profile })
+  let queried ← queryResult "native after complete Enter" submitted receipt 1004 receipt.metadata
   let .present actual stage _ := queried
-    | throw <| IO.userError s!"expected the in-progress fallback receipt, got {repr queried}"
-  expect "query returns the same durable fallback receipt" actual receipt
-  expect "accepted fallback Enter is observable before accepted bookkeeping" stage .submitted
-  let record ← fixtureItem fallbackExec.turns 7
+    | throw <| IO.userError s!"expected the in-progress native receipt, got {repr queried}"
+  expect "query returns the same durable native receipt" actual receipt
+  expect "accepted native Enter is observable before accepted bookkeeping" stage .submitted
+  let record ← fixtureItem nativeSubmission.turns 5
   let (failed, _) ← evaluate "accepted bookkeeping fails after complete Enter" submitted
     (withResponse record (.storage .failed))
-  let afterFailure ← queryResult "fallback after a failed accepted record" failed receipt 1504 receipt.metadata
+  let afterFailure ← queryResult "native after a failed accepted record" failed receipt (record.now + 1) receipt.metadata
   let .present actual stage _ := afterFailure
-    | throw <| IO.userError s!"expected the retained fallback receipt after bookkeeping failure, got {repr afterFailure}"
+    | throw <| IO.userError s!"expected the retained native receipt after bookkeeping failure, got {repr afterFailure}"
   expect "failed accepted bookkeeping preserves the same in-progress receipt" actual receipt
   expect "failed accepted bookkeeping preserves the submitted stage" stage .submitted
 
 private def checkMalformedReceiptQuery : IO Unit := do
-  let accepted ← prefixState "accepted fallback metadata" fallbackExec 8
+  let accepted ← prefixState "accepted native metadata" nativeSubmission 6
   let receipt ← fixtureItem accepted.input.receipts 0
-  let valid ← queryResult "exact fallback metadata" accepted receipt 1504 receipt.metadata
+  let valid ← queryResult "exact native metadata" accepted receipt 1054 receipt.metadata
   let .present actual .submitted _ := valid
-    | throw <| IO.userError s!"expected the valid accepted fallback receipt, got {repr valid}"
+    | throw <| IO.userError s!"expected the valid accepted native receipt, got {repr valid}"
   expect "valid query returns the exact accepted receipt" actual receipt
   for (label, metadata) in [
       ("missing committed metadata", {}),
-      ("wrong fallback reason", { receipt.metadata with reason := some "another_reason" }),
-      ("profile with a fallback reason", { receipt.metadata with method := some .profile }),
-      ("well-formed profile replaces retained fallback", { method := some .profile }),
-      ("fabricated deferral on immediate fallback", { receipt.metadata with deferred := some ("stamp", "earlier_input") }),
+      ("unexpected delivery reason", { receipt.metadata with reason := some "another_reason" }),
+      ("fabricated deferral on immediate submission", { receipt.metadata with deferred := some ("stamp", "earlier_input") }),
       ("accepted row with a stop cause", { receipt.metadata with stopCause := some .writeFailed })] do
-    let result ← queryResult label accepted receipt 1504 metadata
+    let result ← queryResult label accepted receipt 1054 metadata
     let .rejected _ := result
       | throw <| IO.userError s!"{label}: expected durable receipt rejection, got {repr result}"
   let queued ← prefixState "retained deferral metadata" commonQueue 1
@@ -811,7 +778,8 @@ private def checkMalformedReceiptQuery : IO Unit := do
       | throw <| IO.userError s!"{label}: expected durable receipt rejection, got {repr result}"
 
 private def checkOtherRunUnresolved : IO Unit := do
-  let old ← prefixState "old run has an uncertain receipt" fallbackInterrupted 5
+  let branch ← interruptedNative
+  let old ← prefixState "old run has an uncertain receipt" branch branch.turns.length
   let previous ← fixtureItem old.input.receipts 0
   let owner := { old.scenario.owner with runId := 4, epoch := 5, process := ⟨8, "replacement"⟩ }
   let replacement := { old.scenario with owner, invocation := 2 }
@@ -905,9 +873,7 @@ private def checkSupersedingBeginReread (committed : Bool) : IO Unit := do
   let before ← prefixState "deferred begin needs an exact reread" branch 5
   let old ← fixtureItem before.input.entries 0
   let template ← fixtureItem branch.turns 5
-  let menuTurn ← fixtureItem fallbackBeforeEscape.turns 2
-  let menu ← fixtureItem menuTurn.ptyReads 0
-  let turn := { observedFrame before template 5 menu with drainedAt := none, replies := template.replies }
+  let turn := { observedFrame before template 5 menuFrame with drainedAt := none, replies := template.replies }
   let (next, effects) ← evaluate "exact deferred begin reread under a superseding menu" before turn
   let entry ← fixtureItem next.input.entries 0
   let expected := if committed then Input.Row.inProgress else .ready
@@ -929,10 +895,8 @@ private def checkRestoredBudget : IO Unit := do
   let branch := recoveredBegin true
   let armed ← prefixState "confirmed deferred begin before the first write" branch 6
   let original ← fixtureItem armed.input.entries 0
-  let menuTurn ← fixtureItem fallbackBeforeEscape.turns 2
-  let menu ← fixtureItem menuTurn.ptyReads 0
-  let stamp := menuTurn.wallStamp
-  let blocked := observedFrame armed (quietTurn armed 6 stamp) 6 menu
+  let stamp := (← fixtureItem branch.turns 5).wallStamp
+  let blocked := observedFrame armed (quietTurn armed 6 stamp) 6 menuFrame
   let (restoring, effects) ← evaluate "superseding menu after begin confirmation" armed blocked
   expect "pre-write restore preparation sends no input" (requests effects) []
   let metadata := { original.metadata with method := none, reason := none }
@@ -953,31 +917,27 @@ private def checkRestoredBudget : IO Unit := do
     (ready.input.fifo, original.payload, .ready, metadata, [])
   expect "confirmed restore resets the elapsed attempt budget" retained.deferredAttemptStarted false
 
-private def checkDeferredFallbackMetadata : IO Unit := do
-  let opening ← fixtureItem fallbackExec.turns 0
-  let capability ← fixtureItem fallbackExec.turns 1
-  let empty ← fixtureItem opening.ptyReads 0
-  let ready ← prefixState "fallback deferred by an intervening interaction" fallbackBeforeEscape 3
-  let receipt ← fixtureItem ready.input.receipts 0
-  let stamp := opening.wallStamp
-  let beginTurn := { observedFrame ready (quietTurn ready 3 stamp) 3 empty with
-    nativeCapability := capability.nativeCapability }
-  let (pending, _) ← evaluate "return to the editor after the menu" ready beginTurn
-  let metadata := { fallbackMetadata with deferred := some (stamp, "interaction_open") }
-  let turn := { quietTurn pending 4 stamp with nativeCapability := capability.nativeCapability }
-  let request := Request.receipt (.deferred receipt.identity .beginAttempt metadata)
+private def checkDeferredMetadata : IO Unit := do
+  let branch := recoveredBegin true
+  let pending ← prefixState "deferred begin retains the original deferral" branch 3
+  let turn ← fixtureItem branch.turns 3
+  let reply ← fixtureItem turn.replies 0
+  let .receipt (.deferred identity .beginAttempt metadata) := reply.request
+    | throw <| IO.userError "expected a deferred native begin request"
+  let changed := { metadata with deferred := none }
   rejected "deferred begin must conserve the original deferral pair" pending
-    (respond pending turn (.receipt (.deferred receipt.identity .beginAttempt fallbackMetadata)) (.storage .committed))
-  let (begun, effects) ← evaluate "commit the deferred fallback selection" pending
-    (respond pending turn request (.storage .committed))
-  expect "fallback begin retains its original deferral and records the selected method"
-    begun.input.receipts [{ receipt with row := .inProgress, metadata }]
+    (respond pending turn (.receipt (.deferred identity .beginAttempt changed)) (.storage .committed))
+  let (begun, effects) ← evaluate "commit the deferred native selection" pending
+    (withResponse turn (.storage .committed))
+  let row ← fixtureItem begun.input.receipts 0
+  expect "native begin retains its original deferral and records the selected method"
+    (row.identity, row.row, row.metadata) (identity, .inProgress, metadata)
   expect "the begin transaction gives no immediate PTY bytes" (writes effects) []
 
 private def checkRunnerReconciliation : IO Unit := do
-  let opened ← fixtureItem fallbackExec.turns 0
+  let opened ← fixtureItem nativeSubmission.turns 0
   let empty ← fixtureItem opened.ptyReads 0
-  let proposed ← fixtureItem fallbackExec.turns 1
+  let proposed ← fixtureItem nativeSubmission.turns 2
   let original ← fixtureItem proposed.submissions 0
   let later ← fixtureItem commonQueue.turns 1
   let following ← fixtureItem later.submissions 0
@@ -985,7 +945,7 @@ private def checkRunnerReconciliation : IO Unit := do
   let .receipt (.insert identity ..) := insertion.request
     | throw <| IO.userError "queued follower fixture requires an insertion"
   let stamp := later.wallStamp
-  let active ← prefixState "reconciliation with an active fallback writer" fallbackExec 3
+  let active ← prefixState "reconciliation with an active native writer" nativeSubmission 4
   let live ← fixtureItem active.input.receipts 0
   let activeControl := ReceiptControl.reconcile live.key live.identity .inProgress .notSubmitted
     "reviewed native pane" 5003
@@ -996,7 +956,8 @@ private def checkRunnerReconciliation : IO Unit := do
   let busy := "reconciliation requires no active input writer"
   expect "the live runner reports its active writer via the control result"
     (controlResults effects, diagnostics effects) ([(live.key, .rejected busy)], [busy])
-  let uncertain ← prefixState "reconciliation: stopped fallback" fallbackInterrupted fallbackInterrupted.turns.length
+  let branch ← interruptedNative
+  let uncertain ← prefixState "reconciliation: stopped native writer" branch branch.turns.length
   let target ← fixtureItem uncertain.input.receipts 0
   let follower := { identity with createdAt := 600 }
   let followerKey : OperationKey := ⟨target.key.database, follower.run, follower.key⟩
@@ -1142,12 +1103,12 @@ private def checkOrderlyShutdown : IO Unit := do
   expect "unverified ownership grants no receipt transaction or PTY write"
     (requests effects, publications effects, writes effects) ([], [], [])
   require "unverified ownership cannot report successful cleanup" (unverified.status != .completed 0)
-  let possible ← prefixState "shutdown after a positive fallback Escape" fallbackExec 3
+  let possible ← prefixState "shutdown after a positive native literal" nativeSubmission 4
   let receipt ← fixtureItem possible.input.receipts 0
   let uncertainMetadata := { receipt.metadata with stopCause := some Events.StopCause.runnerStopped }
   let record := Request.receipt (.record receipt.identity .uncertain uncertainMetadata)
   let (finished, effects) ← evaluate "shutdown after possible I/O" possible
-    (respond possible shutdown record (.storage .committed))
+    (respond possible { shutdown with now := 4 } record (.storage .committed))
   expect "shutdown preserves uncertainty after a possible effect" finished.input.receipts
     [{ receipt with row := .uncertain, metadata := uncertainMetadata }]
   expect "possible I/O shutdown records and publishes without a further PTY write"
@@ -1272,29 +1233,28 @@ private def checkVerifiedCommitCutoff : IO Unit := do
 
 #eval checkVerifiedCommitCutoff
 
-#eval checkFallbackBudget
 #eval checkReceiptMetadata
 #eval checkSupersedingMenu
 #eval checkBeginRereads
 #eval checkFinalizationFailure
 #eval checkFinalizationRetry
 #eval checkLostRecord "accepted record lost reply" (identityReuse .held) .accepted
-#eval checkLostRecord "uncertain record lost reply" fallbackInterrupted .uncertain
+#eval do checkLostRecord "uncertain record lost reply" (← interruptedNative) .uncertain
 #eval checkFatalDrain
 #eval checkIntake
 #eval checkCliReconciliation
-#eval checkDeferredFallbackMetadata
+#eval checkDeferredMetadata
 #eval checkRunnerReconciliation
 #eval checkQueuedReconciliation
 #eval checkOrderlyShutdown
 #eval checkPendingBeginShutdown false
 #eval checkPendingBeginShutdown true
 #eval checkMeasuredInteraction
-#eval checkFallbackSubmittedQuery
+#eval checkNativeSubmittedQuery
 #eval checkMalformedReceiptQuery
 #eval checkOtherRunUnresolved
 #eval checkLostQueuedReceipt "lost deferred insertion" commonQueue 0
-#eval checkLostQueuedReceipt "lost zero-byte requeue" fallbackBeforeEscape 2
+#eval do checkLostQueuedReceipt "lost zero-byte requeue" (← menuRequeue) 3
 #eval checkSupersedingBeginReread false
 #eval checkSupersedingBeginReread true
 #eval checkRestoredBudget

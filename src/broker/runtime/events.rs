@@ -8,7 +8,7 @@ use serde_json::json;
 
 const EVIDENCE_FIELDS: [&str; 4] = ["backend", "native_version", "rule_id", "screen_seq"];
 
-/// The metadata evidence of an observation: its identity fields and their digest.
+#[cfg(test)]
 pub(crate) fn metadata_evidence(raw: &Value) -> Result<Value, CafleetError> {
     let raw = raw
         .as_object()
@@ -20,8 +20,27 @@ pub(crate) fn metadata_evidence(raw: &Value) -> Result<Value, CafleetError> {
             .ok_or_else(|| invalid(key, "required evidence field"))?;
         fields.insert(key.into(), value.clone());
     }
-    validate_identity_fields(&fields)?;
-    let mut evidence = Value::Object(fields);
+    screen_evidence_value(Value::Object(fields))
+}
+
+pub(crate) fn screen_evidence(
+    backend: &str,
+    native_version: Option<&str>,
+    rule_id: &str,
+    screen_seq: u64,
+) -> Result<Value, CafleetError> {
+    screen_evidence_value(json!({
+        "backend": backend, "native_version": native_version,
+        "rule_id": rule_id, "screen_seq": screen_seq,
+    }))
+}
+
+fn screen_evidence_value(mut evidence: Value) -> Result<Value, CafleetError> {
+    validate_identity_fields(
+        evidence
+            .as_object()
+            .expect("evidence identity is an object"),
+    )?;
     let canonical = crate::digest::canonical_json_in_place(&mut evidence);
     evidence["evidence_digest"] = Value::String(crate::digest::sha256_hex(canonical.as_bytes()));
     Ok(evidence)
@@ -33,10 +52,12 @@ pub(crate) fn run_evidence(
     rule_id: &str,
     screen_seq: u64,
 ) -> Result<Value, CafleetError> {
-    metadata_evidence(&json!({
-        "backend":run.backend,"native_version":run.native_version,
-        "rule_id":rule_id,"screen_seq":screen_seq,
-    }))
+    screen_evidence(
+        &run.backend,
+        run.native_version.as_deref(),
+        rule_id,
+        screen_seq,
+    )
 }
 
 pub(crate) fn validate_evidence(value: &Value) -> Result<(), CafleetError> {
@@ -52,9 +73,13 @@ pub(crate) fn validate_evidence(value: &Value) -> Result<(), CafleetError> {
         "evidence_json",
         "metadata evidence has exactly its identity fields and digest",
     )?;
-    let expected = metadata_evidence(value)?;
+    let mut identity = object.clone();
+    let digest = identity
+        .remove("evidence_digest")
+        .expect("digest field is present");
+    let expected = screen_evidence_value(Value::Object(identity))?;
     require(
-        object["evidence_digest"] == expected["evidence_digest"],
+        digest == expected["evidence_digest"],
         "evidence_digest",
         "evidence digest mismatch",
     )
@@ -170,6 +195,14 @@ pub(crate) fn get_event(
     conn: &Connection,
     event_id: i64,
 ) -> Result<RuntimeEventView, CafleetError> {
+    verify_event(conn, event_id, None)
+}
+
+fn verify_event(
+    conn: &Connection,
+    event_id: i64,
+    selected: Option<&crate::broker::MessageRecord>,
+) -> Result<RuntimeEventView, CafleetError> {
     let event = conn
         .query_row(
             "SELECT * FROM member_runtime_events WHERE event_id=?1",
@@ -226,16 +259,71 @@ pub(crate) fn get_event(
         let message_id = event
             .message_id
             .expect("the notification-state CHECK pairs an inbox event with its message");
-        let message = crate::broker::messaging::get_message(conn, message_id)?;
+        let message = match selected {
+            Some(message) => std::borrow::Cow::Borrowed(message),
+            None => std::borrow::Cow::Owned(crate::broker::get_message(conn, message_id)?),
+        };
         require(
-            message.from_member_id == view.run.run.member_id
+            message.message_id == message_id
+                && message.from_member_id == view.run.run.member_id
                 && message.to_member_id == view.run.run.director_member_id
                 && message.text == serialized_payload,
             "message_id",
             "event/message association mismatch",
         )?;
+    } else {
+        require(
+            selected.is_none(),
+            "message_id",
+            "only inbox events bind a message",
+        )?;
     }
     Ok(view)
+}
+
+pub(crate) fn event_reference(
+    tx: &rusqlite::Transaction<'_>,
+    message: &crate::broker::MessageRecord,
+) -> Result<Option<String>, CafleetError> {
+    let Some(event_id) = tx
+        .query_row(
+            "SELECT event_id FROM member_runtime_events WHERE message_id=?1",
+            [message.message_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let view = verify_event(tx, event_id, Some(message))?;
+    let run = view.run.run;
+    require(
+        database_identity(tx)? == run.database_identity_json,
+        "member_runs.database_identity_json",
+        "event run belongs to a different database",
+    )?;
+    require(
+        [
+            event_id,
+            run.run_id,
+            run.member_id,
+            run.fleet_id,
+            run.director_member_id,
+        ]
+        .into_iter()
+        .all(|id| id > 0),
+        "event_id",
+        "runtime event reference requires positive identifiers",
+    )?;
+    Ok(Some(format!(
+        r#"{{"event_id":{},"run_id":{},"member_id":{},"fleet_id":{},"director_member_id":{},"kind":{}}}"#,
+        event_id,
+        run.run_id,
+        run.member_id,
+        run.fleet_id,
+        run.director_member_id,
+        json!(view.event.kind),
+    )))
 }
 
 const DELIVERY_RESULT_STAGES: [&str; 4] = ["zero_bytes", "partial", "submitted", "unknown"];
@@ -570,10 +658,7 @@ fn validate_cause(transition: &ObservedTransition) -> Result<(), CafleetError> {
     let kind = RuntimeCauseKind::try_from(kind)?;
     let compatible = matches!(
         (transition.kind, kind),
-        (
-            RuntimeEventKind::CoverageUnknown,
-            RuntimeCauseKind::CoverageUnknown
-        ) | (RuntimeEventKind::RunnerExited, RuntimeCauseKind::NativeExit)
+        (RuntimeEventKind::RunnerExited, RuntimeCauseKind::NativeExit)
             | (
                 RuntimeEventKind::RunnerLost,
                 RuntimeCauseKind::MonitorLost | RuntimeCauseKind::RuntimePathMissing
@@ -601,9 +686,7 @@ fn validate_cause(transition: &ObservedTransition) -> Result<(), CafleetError> {
         | RuntimeCauseKind::ObserverError => {
             &["kind", "gap_count", "gap_started_at", "gap_ended_at"]
         }
-        RuntimeCauseKind::CoverageUnknown
-        | RuntimeCauseKind::MonitorLost
-        | RuntimeCauseKind::RuntimePathMissing => &["kind"],
+        RuntimeCauseKind::MonitorLost | RuntimeCauseKind::RuntimePathMissing => &["kind"],
         RuntimeCauseKind::EventRejected => unreachable!("validated by validate_rejection_cause"),
     };
     require(
@@ -915,7 +998,7 @@ fn payload(
         "kind":transition.kind.as_str(),"interaction_id":interaction_id,
         "classification":transition.classification.map(|class| class.as_str()),
         "observed_at":transition.observed_at,"source":source(transition.kind),
-        "decision_outcome":"unknown","evidence":transition.evidence_json,
+        "evidence":transition.evidence_json,
     });
     if let Some(reason) = transition.close_reason {
         payload["close_reason"] = json!(reason.as_str());
@@ -1305,7 +1388,7 @@ mod tests {
                 "event_id":event.event_id, "run_id":owner.run_id, "event_seq":seq,
                 "member_id":fixture.member, "fleet_id":fixture.fleet, "director_member_id":fixture.director,
                 "kind":"interaction_opened", "interaction_id":interaction, "classification":name,
-                "observed_at":NOW, "source":"runner_screen", "decision_outcome":"unknown",
+                "observed_at":NOW, "source":"runner_screen",
                 "evidence":{
                     "backend":"codex","native_version":"0.163.0","rule_id":"native-tool-permission",
                     "screen_seq":120,"evidence_digest":"caf206a6862b6350e3f5043024efc403d5b35246bfd688feacc4a59eadbead29"
@@ -1524,8 +1607,8 @@ mod tests {
         assert_eq!(live(&mut fixture, &exit).unwrap(), (first, false));
         let next = ObservedTransition {
             event_seq: 2,
-            kind: RuntimeEventKind::CoverageUnknown,
-            cause_json: Some(json!({"kind":"coverage_unknown"})),
+            kind: RuntimeEventKind::RunnerDegraded,
+            cause_json: Some(json!({"kind":"observer_error"})),
             ..exit
         };
         let before = durable_state(&fixture.conn);
@@ -1680,26 +1763,18 @@ mod tests {
         for (timing, deferred, settle_first) in cases {
             let mut fixture = Fixture::new();
             let owner = fixture.activate();
-            let (id, method, reason, stage, stop) = if deferred {
+            let (id, stage, stop) = if deferred {
                 let prior = fixture.input(&owner, "deferred", InputKind::Prompt);
                 let id = prior.input_id;
                 let conn = &mut fixture.conn;
                 requeue_zero_byte_immediate(conn, &owner, &prior, "composer_busy").unwrap();
-                let method = DeliveryMethod::Fallback;
-                let reason = Some("submission_plan_unavailable");
-                begin_deferred_attempt(conn, &owner, id, method, reason).unwrap();
+                begin_deferred_attempt(conn, &owner, id).unwrap();
                 let stop = StopCause::ShortWrite;
                 record_input_uncertain(conn, &owner, id, stop).unwrap();
-                (id, method, reason, "partial", stop)
+                (id, "partial", stop)
             } else {
                 let id = fixture.stopped(&owner, "immediate", InputKind::Prompt);
-                (
-                    id,
-                    DeliveryMethod::Profile,
-                    None,
-                    "unknown",
-                    StopCause::WriteFailed,
-                )
+                (id, "unknown", StopCause::WriteFailed)
             };
             let mut result = ObservedTransition {
                 cause_json: Some(input_delivery_result_cause(id, stage, Some(stop))),
@@ -1734,7 +1809,7 @@ mod tests {
             assert_eq!(payload["input_id"], id, "{timing}");
             assert_eq!(
                 payload["delivery"],
-                json!({"status":"uncertain","method":method.as_str(),"reason":reason}),
+                json!({"status":"uncertain","method":"profile","reason":null}),
                 "{timing}"
             );
             assert_key_order(&payload["delivery"], &["status", "method", "reason"]);

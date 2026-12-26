@@ -3,28 +3,21 @@ use super::geometry::ComposerGeometry;
 use super::native_match::NativeMatch;
 use super::terminal::{AnswerPlan, ComposerOperation, ComposerPlan, DirectorPty};
 use super::{CodingAgent, claude, codex, opencode};
-use crate::broker::runtime::Coverage;
 use crate::error::Result;
 use crate::runtime::ScreenSnapshot;
 
 impl CodingAgent {
-    pub(crate) fn detection_coverage(self) -> Coverage {
-        match self {
-            Self::Claude | Self::Codex | Self::Opencode => Coverage::Tested,
-        }
-    }
-
-    pub(crate) fn composer_minimum(self) -> Option<(u16, u16)> {
+    pub(crate) fn composer_minimum(self) -> (u16, u16) {
         let geometry = self.native_composer_geometry();
-        Some((geometry.min_rows, geometry.min_columns))
+        (geometry.min_rows, geometry.min_columns)
     }
 
-    pub(crate) fn composer_plan(self, operation: ComposerOperation) -> Option<ComposerPlan> {
-        Some(match self {
+    pub(crate) fn composer_plan(self, operation: ComposerOperation) -> ComposerPlan {
+        match self {
             Self::Claude => claude::composer_plan(operation),
             Self::Codex => codex::composer_plan(operation),
             Self::Opencode => opencode::composer_plan(operation),
-        })
+        }
     }
 
     pub(crate) fn director_minimum_version(self) -> &'static semver::Version {

@@ -434,6 +434,8 @@ The [ordinary input dispatch](#member-prompt) covers both prompts and native exe
 
 #### Push notifications
 
+The inbox retains the full event. The PTY carries its identifiers and kind in one notification. Verify the envelope and the original database association through `event show --json` before using the durable action. Ordinary messages retain their usual fitting rules, including text identical to an event.
+
 - Envelope and message identity — [`Agent.parseEnvelope`](lean/Spec/Agent.lean)
 - Body and multipart syntax — [`Agent.parsePreview`](lean/Spec/Agent.lean)
 
@@ -832,19 +834,15 @@ The [submission plans](#measured-submission-plans-and-settle-intervals) and [mes
 - Message and operational fields across inbox preparation — [`Runner.InboxFields`](lean/Spec/Runner/Message/LineageInbox.lean)
 - A running prepared inbox has a running predecessor — [`Runner.InboxFields.running`](lean/Spec/Runner/Message/LineageInbox.lean)
 - Recipient preservation when a notification write resolves — [`Runner.Message.Targets.resolveNotificationLocal`](lean/Spec/Runner/Message/TargetsNotification.lean)
-- Queue, profile and fallback selection — [`Runner.Delivery.select`](lean/Spec/Runner/Delivery.lean)
+- Queue and native plan selection — [`Runner.Delivery.select`](lean/Spec/Runner/Delivery.lean)
 - Correlated stage step and finite replay — [`Runner.Delivery.step`](lean/Spec/Runner/Delivery.lean)
-- Delivery selection and stage controls — [`Runner.Delivery.Witness.check`](lean/Spec/Runner/Delivery.lean)
 
 ##### Runner-owned deferred delivery
 
 A queued reply describes admission even if the receipt has since advanced. Keep the original literal and its FIFO position across an uncertain commit. Resolve ownership and the operation key in a fresh read transaction. Block later automatic input until the outcome is known. Only a fresh eligible turn can write.
 
 - Durable admission recovery, queue position and ownership conflicts — [`Input.resolveDeferredAdmission`](lean/Spec/Input.lean)
-- Menu detection and receipt requeue before Escape — [`Runner.DeferredWitness.fallbackBeforeEscape`](lean/Spec/Runner/Deferred.lean)
 - Ordinary write accounting transitions — [`Runner.InputService.AccountingEdit`](lean/Spec/Runner/InputService.lean)
-- Menu detection after Escape and durable uncertain result — [`Runner.DeferredWitness.fallbackInterrupted`](lean/Spec/Runner/Deferred.lean)
-- Escape, literal, submit and committed accepted receipt for one exec attempt — [`Runner.DeferredWitness.fallbackExec`](lean/Spec/Runner/Deferred.lean)
 - Independent successor observations — [`Runner.DeferredWitness.check`](lean/Spec/Runner/Deferred.lean)
 - Executable deferred witness checks — [`Runner.DeferredWitness.checkAll`](lean/Spec/Runner/Deferred.lean)
 
@@ -882,11 +880,13 @@ A queued reply describes admission even if the receipt has since advanced. Keep 
 - Literal reply preservation — [`Runner.resolve_literal_coherent`](lean/Spec/Runner/Coherence.lean)
 - Reachable reservation coherence — [`Runner.Reachable.reservation_coherent`](lean/Spec/Runner/Coherence.lean)
 - Inbox and occupied-slot deadlines — [`Runner.schedule`](lean/Spec/Runner/Timing.lean)
-- Multipart fitting — [`Runner.planNotification`](lean/Spec/Runner/Notification.lean)
+- Bound event reference and ordinary multipart fitting — [`Runner.planNotification`](lean/Spec/Runner/Notification.lean)
 - Literal request from the saved offset — [`Runner.ActiveWrite.request`](lean/Spec/Runner/Write.lean)
-- Notification placement and fit at the native caret — [`Runner.Editor.Inspection.notificationInsertion`](lean/Spec/Runner/Editor.lean)
+- Notification admission and fit in verified empty chat — [`Runner.Editor.Inspection.notificationInsertion`](lean/Spec/Runner/Editor.lean)
 
 ###### Notification submission and release
+
+Require the staged literal or its verified paste representation before automatic Enter. An editor-affecting input or confirmed content conflict revokes that authority for the part. After submission, wait for fresh verified empty chat before advancing.
 
 - Resume after observing fresh child output — [`Runner.resizeOutputCurrent_after_child`](lean/Spec/Runner/Resize.lean)
 
@@ -945,9 +945,8 @@ A queued reply describes admission even if the receipt has since advanced. Keep 
 - Event verification required for inherited response authority — [`Agent.State.inheritedAuthority`](lean/Spec/Agent.lean)
 - Current inspection and response binding — [`Agent.inspectionBinding`](lean/Spec/Agent.lean)
 
-#### Coverage and latency
+#### Delivery latency
 
-- Effective detection coverage — [`Lifecycle.coverage`](lean/Spec/Lifecycle.lean)
 - Stable observation to commit target — [`Lifecycle.promptToCommitTargetMs`](lean/Spec/Lifecycle.lean)
 - Director inbox delivery attempt target — [`Lifecycle.commitToAttemptTargetMs`](lean/Spec/Lifecycle.lean)
 

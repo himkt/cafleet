@@ -149,7 +149,7 @@ private def uncertainInput : Events.InputRow :=
     "operation", "prompt", String.ofList (List.replicate 64 'a'), reviewTime.stamp, reviewTime.stamp, none⟩
 
 private def historicalHost (row : Events.InputRow) : Cli.CommonHost := {
-  release := ⟨"0.42.1", ByteArray.empty, .ok [], .ok [], .ok [], []⟩
+  release := ⟨"0.43.0", ByteArray.empty, .ok [], .ok [], .ok [], []⟩
   wallTime := reviewTime
   canonicalExecutable := "/bin/cafleet"
   stdoutWrites := [.written]

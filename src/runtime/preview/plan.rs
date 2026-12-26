@@ -28,17 +28,9 @@ impl<F: Fn(&str) -> bool> Fit<'_, F> {
             && (self.framing != LiteralFraming::Plain || (self.plain_allowed)(text))
     }
 
-    pub(super) fn insertion(&self, literal: &str) -> Option<String> {
+    pub(super) fn insertion<'a>(&self, literal: &'a str) -> Option<&'a str> {
         let insert = self.inspection.insertion(literal, self.framing)?;
-        self.allowed(&insert).then_some(insert)
-    }
-
-    fn accepts(&self, literal: &str, first: bool) -> bool {
-        if first {
-            self.insertion(literal).is_some()
-        } else {
-            self.allowed(literal) && self.inspection.projected_insertion(literal, self.framing)
-        }
+        self.allowed(insert).then_some(insert)
     }
 }
 
@@ -69,8 +61,14 @@ impl HeadPlan {
     }
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct PlanningInput {
+    pub(super) message: MessageRecord,
+    pub(super) reference: Option<String>,
+}
+
 pub(in crate::runtime) struct Planning {
-    text: String,
+    pub(super) input: PlanningInput,
     trailing: usize,
     folded_at: usize,
     plan: HeadPlan,
@@ -93,20 +91,16 @@ pub(super) enum PlanningResult {
 
 impl Planning {
     pub(super) fn new(
-        message: MessageRecord,
+        input: PlanningInput,
         inspection: &ComposerInspection,
         framing: LiteralFraming,
         activity: Activity,
     ) -> Self {
-        let MessageRecord {
-            message_id,
-            from_member_id,
-            text,
-            ..
-        } = message;
+        let message_id = input.message.message_id;
+        let from_member_id = input.message.from_member_id;
         Self {
-            trailing: text.len(),
-            text,
+            trailing: input.message.text.len(),
+            input,
             folded_at: 0,
             plan: HeadPlan {
                 id: message_id,
@@ -134,10 +128,6 @@ impl Planning {
             checked_body: false,
             ready: false,
         }
-    }
-
-    pub(super) fn id(&self) -> i64 {
-        self.plan.id
     }
 
     pub(super) fn matches(
@@ -171,6 +161,16 @@ impl Planning {
         if self.ready {
             return PlanningResult::Ready;
         }
+        if let Some(reference) = &self.input.reference {
+            let literal = format!("{} | body: {reference}", self.plan.envelope);
+            if fit.insertion(&literal).is_none() {
+                return PlanningResult::TooSmall;
+            }
+            self.plan.folded.clone_from(reference);
+            self.plan.parts.push(0..reference.len());
+            self.ready = true;
+            return PlanningResult::Ready;
+        }
         if !self.fold() {
             return PlanningResult::Pending;
         }
@@ -178,7 +178,7 @@ impl Planning {
             self.checked_body = true;
             if self.plan.folded.chars().take(SCALAR_LIMIT + 1).count() <= SCALAR_LIMIT {
                 let literal = format!("{} | body: {}", self.plan.envelope, self.plan.folded);
-                if fit.accepts(&literal, true) {
+                if fit.insertion(&literal).is_some() {
                     self.plan.parts.push(0..self.plan.folded.len());
                     self.ready = true;
                     return PlanningResult::Ready;
@@ -198,7 +198,7 @@ impl Planning {
                     self.ready = true;
                     return PlanningResult::Ready;
                 }
-                if !fit.accepts(&self.plan.literal(self.validated), self.validated == 0) {
+                if fit.insertion(&self.plan.literal(self.validated)).is_none() {
                     return PlanningResult::TooSmall;
                 }
                 self.validated += 1;
@@ -227,7 +227,10 @@ impl Planning {
                 return PlanningResult::TooSmall;
             }
             let payload = &self.plan.folded[start..end];
-            if fit.accepts(&self.plan.part(index, payload, &total), index == 1) {
+            if fit
+                .insertion(&self.plan.part(index, payload, &total))
+                .is_some()
+            {
                 self.plan.parts.push(start..end);
                 self.candidate_end = None;
             } else {
@@ -247,7 +250,7 @@ impl Planning {
     fn fold(&mut self) -> bool {
         if self.folded_at == 0 {
             let mut examined = 0;
-            for ch in self.text[..self.trailing].chars().rev() {
+            for ch in self.input.message.text[..self.trailing].chars().rev() {
                 if !ch.is_whitespace() {
                     break;
                 }
@@ -260,7 +263,7 @@ impl Planning {
             }
         }
         let start = self.folded_at;
-        let mut chars = self.text[start..].char_indices().peekable();
+        let mut chars = self.input.message.text[start..].char_indices().peekable();
         while let Some((offset, ch)) = chars.next() {
             let index = start + offset;
             self.folded_at = index + ch.len_utf8();
@@ -288,7 +291,7 @@ impl Planning {
                 break;
             }
         }
-        self.folded_at == self.text.len()
+        self.folded_at == self.input.message.text.len()
     }
 }
 

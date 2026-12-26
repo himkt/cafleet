@@ -21,6 +21,7 @@ private def checkInheritedAuthority : IO Unit := do
   let director : Agent.Director := ⟨11, 3, database⟩
   let token := String.ofList (List.replicate 64 'a')
   let inspect := ["cafleet", "permission", "inspect", "3", "--event-id", "27", "--from-member-id", "11", "--json"]
+  let reference := r#"{"event_id":27,"run_id":9,"member_id":8,"fleet_id":3,"director_member_id":11,"kind":"interaction_opened"}"#
   let event := r#"{"event_id":27,"run_id":9,"kind":"interaction_opened","member_id":8,"fleet_id":3,"director_member_id":11,"interaction_id":3,"classification":"permission_request","director_action":{"kind":"review_permission_request","inspect_argv":["cafleet","permission","inspect","3","--event-id","27","--from-member-id","11","--json"]}}"#
   let eventShow := "{\"event\":" ++ event ++
     r#","message_id":42,"notification_state":"inbox","run":{"run_id":9,"owner_epoch":4,"current_interaction_id":3,"status":"running"},"interaction":{"interaction_id":3,"run_id":9,"classification":"permission_request","closed_at":null}}"#
@@ -37,7 +38,7 @@ private def checkInheritedAuthority : IO Unit := do
     approvalMode := .auto "local approval mode"
     inspection := some inspection
     operationObservations := [⟨binding, 8, .authorizedCapture "capture-1" 55, facts⟩] }
-  let preview := "[cafleet #42 from #8] resume your work if something was running | body: " ++ event
+  let preview := "[cafleet #42 from #8] resume your work if something was running | body: " ++ reference
   let turn := Conformance.Turn.agent 102 (.advance key approval) host
   let some [_, verified] := Conformance.agentTrace {}
     [.agent 100 (.preview (some director) database preview 100) host, .agent 101 (.verify key) host]
@@ -53,6 +54,13 @@ private def checkInheritedAuthority : IO Unit := do
     "--expected-run-id", "9", "--expected-owner-epoch", "4", "--request-token", token,
     "--decision", "allow", "--json"]
   expect "the event-show-backed decision produces its exact response command" (responseCommands [authorized]) [response]
+  let moved := eventShow.replace "\"message_id\":42" "\"message_id\":43"
+  let movedHost := { host with
+    reply := fun request => if request == expectedShow then .process 0 moved ""
+      else .unavailable "unexpected event show" }
+  let rechecked := Agent.receive verified.successor (.advance key approval) movedHost
+  expect "inherited authority rechecks the compact receipt association before responding"
+    (responseCommands [rechecked]) []
   let forgedEvent : Agent.VerifiedEvent := {
     proposal := actual.proposal, kind := "permission_requested", run := 9, ownerEpoch := 4
     interaction := some 3, stage := some .permission, inspectArgv := inspect }
@@ -146,7 +154,7 @@ private def checkCommitBusyEvidence : IO Unit := do
 private def checkExactDiagnosticEvidence : IO Unit := do
   let host : Cli.HostEvidence := {
     common := {
-      release := ⟨"0.42.1", ByteArray.empty, .ok [], .ok [], .ok [], []⟩
+      release := ⟨"0.43.0", ByteArray.empty, .ok [], .ok [], .ok [], []⟩
       wallTime := ⟨2026, 2, 3, 1, 2, 0, 0⟩
       canonicalExecutable := "/bin/cafleet" }
     setup := {}, messages := {}, control := {}, fleet := {}, member := {}
@@ -161,7 +169,7 @@ private def checkExactDiagnosticEvidence : IO Unit := do
   succeed "invalid subcommand precedes version"
     (Evidence.checkCliBytes (argv ++ ["--version".toUTF8]) host actual)
   let host := { host with common.stdoutWrites := [.written] }
-  let version : Evidence.CliBytes := ⟨0, "cafleet 0.42.1\n".toUTF8, ByteArray.empty⟩
+  let version : Evidence.CliBytes := ⟨0, "cafleet 0.43.0\n".toUTF8, ByteArray.empty⟩
   succeed "version precedes an unused invalid argument"
     (Evidence.checkCliBytes ["--version".toUTF8, raw] host version)
   for (label, changed) in [
@@ -196,6 +204,8 @@ private def checkRuntimeEvidence : IO Unit := do
     ⟨replay, commitBusyEvidence, ⟨1, 0⟩, .untouchedDraft, 0, 0⟩
   if (Evidence.checkBusyReconciliation missingRuntime).isOk then
     throw <| IO.userError "transaction evidence cannot stand in for the missing runtime retry observations"
+  succeed "submitted intermediate replays the frozen continuation after settlement"
+    Evidence.checkSubmittedIntermediate
 
 #eval checkRuntimeEvidence
 

@@ -166,7 +166,7 @@ private theorem noEnter_lineage (safe : MessageLineage state) :
 private theorem retryEnter_lineage (safe : MessageLineage state) :
     MessageLineage { state with enter := state.enter.bind (fun authority =>
       if authority.zeroAttempts ≥ 1 then none
-      else some { authority with zeroAttempts := authority.zeroAttempts + 1, quiet := none }) } := by
+      else some { authority with zeroAttempts := authority.zeroAttempts + 1 }) } := by
   refine { safe with enterSeen := ?_ }
   intro next present
   change (state.enter.bind _) = some next at present
@@ -330,20 +330,11 @@ theorem serviceEnter_lineage (safe : MessageLineage state) (turn : Turn) (due : 
       MessageLineage (resolveEnter sent.state turn sent.id write result) :=
     resolveEnter_lineage (sent authority installed)
       (requestKey_reply safe (safe.submitSeen installed) turn due) turn result
-  have quiet (authority : EnterAuthority) (installed : state.enter = some authority)
-      (evidence : Option (QuietDraft × Nat)) :
-      MessageLineage { state with enter := some { authority with quiet := evidence } } := by
-    refine { safe with enterSeen := ?_ }
-    intro next present
-    change some { authority with quiet := evidence } = some next at present
-    cases present
-    exact safe.enterSeen authority installed
   unfold serviceEnter
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   repeat' first
     | exact safe
     | exact noEnter_lineage safe
-    | (apply quiet; assumption)
     | (apply sent; assumption)
     | (apply submitted; assumption)
     | split

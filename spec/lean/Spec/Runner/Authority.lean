@@ -321,11 +321,7 @@ private theorem completeNonordinary (safe : Nonordinary state) :
     Nonordinary (completeNotification state turn active part).1 := by
   unfold completeNotification
   let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
-  let sender := (state.queued.find? (·.id == part.message)).map (·.sender)
-  let enter := sender.map fun sender =>
-    {part, sender, attempt := active.write.attempt,
-      literalBoundary := (snapshot state).screenSeq,
-      bracketed := active.write.literal.bracketed : EnterAuthority}
+  let enter := notificationEnterAuthority state active part
   let installed := journal state
     {state with pending := some pending, notification := none, occupied := some {part}, enter}
     turn (.complete pending)
@@ -470,9 +466,7 @@ private theorem advanceNonordinary {active : Notification} (safe : Nonordinary s
   split
   · exact fenceNonordinary (state := state) (owner := state.scenario.owner) safe
   ·
-    let echoed := (Editor.inspect state.scenario.backend state.scenario.role active.initialFrame).continuationPrefix
-      (inspectEditor state) active.insertion active.echoed
-      (active.write.offset - if active.write.literal.bracketed then pasteOpen.length else 0)
+    let echoed := active.echoedPrefix state
     have echoedWrite {next : Notification} (observed :
         echoed.bind (fun count => some {active with echoed := count}) = some next) :
         next.write = active.write := by

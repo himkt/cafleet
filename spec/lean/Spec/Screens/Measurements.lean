@@ -199,7 +199,7 @@ def shortestNotification : String := "[cafleet #1 from #1] resume your work if s
         require ((← verifiedEmpty capture role) &&
           !fits backend capture shortestNotification) "geometry_hold requires an empty non-fitting editor"
         let recipient := submissionPlan backend role .prompt
-        match selectStages (some recipient) .prompt shortestNotification true
+        match selectStages recipient shortestNotification true
             (notificationFitFor backend capture.screen role shortestNotification) true with
         | .error .composerTooSmall => pure ()
         | _ => throw "geometry_hold requires composer_too_small from staged message selection"
@@ -224,12 +224,12 @@ private def sampleComplete (plan : Plan) (samples : List Sample) : Bool :=
   literals.any (fun (_, rows) => rows == 1) && literals.any (fun (_, rows) => rows > 1) &&
     literals.any maximum
 
-private def bracketedSample (plan : Plan) (operation : Operation) (text : String) : Bool :=
+private def bracketedSample (plan : Plan) (text : String) : Bool :=
   match text.dropPrefix? plan.operationPrefix with
   | none => false
   | some body =>
-    match selectStages (some plan) operation body.toString false none false,
-        selectStages (some plan) operation body.toString true none false with
+    match selectStages plan body.toString false none false,
+        selectStages plan body.toString true none false with
     | .error .plainLimitExceeded, .ok staged =>
       staged.framing == .bracketedPaste &&
         staged.literal.data == (plan.operationPrefix.toUTF8 ++ pasteOpen ++ body.toString.toUTF8 ++ pasteClose).data
@@ -248,7 +248,7 @@ private def samples (captures : List Captured) (operation : Operation) (mux : Mu
     require (sampleComplete plan memberSamples) "one-row, wrapped and maximum literals are required"
     if plan.framing == .bracketedPaste then
       require (memberSamples.any (fun sample => match sample.claim with
-        | .unsubmitted text => bracketedSample plan operation text
+        | .unsubmitted text => bracketedSample plan text
         | _ => false)) "bracketed paste requires an above-limit retained literal"
     for capture in captures do
       require (capture.claims.any (fun record => record.operation == operation))

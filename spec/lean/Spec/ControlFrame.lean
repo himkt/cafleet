@@ -380,7 +380,7 @@ private def deliveryProjection (value : Value) : Except String DeliveryProjectio
   ordered entries ["status", "method", "reason"]
   let state ← read entries "status" (choose ["submitted", "queued", "held", "uncertain", "not_submitted",
     "not_applicable"])
-  let method ← read entries "method" (nullable (choose ["profile", "fallback"]))
+  let method ← read entries "method" (nullable (choose ["profile"]))
   let reason ← read entries "reason" (nullable text)
   return ⟨state, method, reason⟩
 

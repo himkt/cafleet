@@ -1,5 +1,5 @@
 import Spec.Cli
-import Spec.Runner.Checked
+import Spec.Runner.Multipart
 
 namespace Evidence
 
@@ -143,11 +143,44 @@ private def journalDelta (turn : Runner.Planning.Execution) : List Runner.Messag
 private def writesDelta (turn : Runner.Planning.Execution) : List Runner.WriteRecord :=
   turn.after.writes.drop turn.before.writes.length
 
-private def automaticMessageWrite : Runner.Effect → Bool
-  | .request _ (.ptyWrite write) => match write.target with
-    | .message _ => write.stage == .literal || write.stage == .submit
-    | _ => false
-  | _ => false
+private def rolledBackBusy : Runner.AccountingObservation :=
+  .failure .commit .busy false (.succeeded true)
+
+private structure RetryTurn where
+  due : Bool
+  pendingBefore : Bool
+  pendingAfter : Bool
+  accounts : List (Queue.Reservation × String × Nat × Runner.AccountingObservation)
+  automaticWrite : Bool
+
+private def checkRetries (reservation : Queue.Reservation) (completedAt : String)
+    (waiting : List RetryTurn) (settled : RetryTurn) (before after : List Storage.MessageRow) :
+    Except String Unit := do
+  unless (waiting.filter (·.due)).length ≥ 2 && settled.due do
+    throw "expected repeated regular retries and settlement at a regular deadline"
+  for turn in waiting ++ [settled] do
+    unless turn.pendingBefore && !turn.automaticWrite do
+      throw "pending reconciliation changed authority or emitted duplicate message bytes"
+    let result := if turn.pendingAfter then rolledBackBusy else .committed true
+    let expected := if turn.due then [(reservation, completedAt, 0, result)] else []
+    unless turn.accounts == expected do
+      throw "retry changed the pending account, zero wait, or due outcome"
+  unless waiting.all (·.pendingAfter) && !settled.pendingAfter do
+    throw "settlement must commit the pending account exactly once"
+  let updated ← (Queue.complete before reservation completedAt).mapError reprStr
+  unless updated == after do throw "committed row or original completion timestamp differs"
+
+private def runnerRetry (pending : Runner.Accounting) (turn : Runner.Planning.Execution) :
+    Except String RetryTurn := do
+  let accounts ← (accountRequests turn).mapM fun (id, account, waitMs) => do
+    let some ⟨_, _, .accounting result⟩ := turn.turn.replies.find?
+        (fun reply => reply.id == id && reply.request == .account account waitMs) |
+      throw "retry is missing its accounting reply"
+    unless account.owner == pending.owner do throw "retry changed accounting ownership"
+    return (account.reservation, account.completedAt, waitMs, result)
+  unless turn.after.pending.all (· == pending) do throw "retry replaced pending accounting"
+  return ⟨(Runner.entryDue turn.before turn.turn).regular, turn.before.pending == some pending,
+    turn.after.pending.isSome, accounts, turn.effects.any Runner.WriteBoundary.notificationEffect⟩
 
 private def messageLiteral (part : Runner.MessagePart) : Runner.WriteRecord → Bool
   | record => record.request.target == .message part && record.request.stage == .literal
@@ -184,34 +217,12 @@ def checkBusyReconciliation (evidence : BusyReconciliation) : Except String Unit
   unless !(acceptedBytes literal).isEmpty && Runner.countAttempts (· == .message part) literal == 1 do
     throw "busy commit must follow one accepted message literal"
   let waiting := (replayed.drop (evidence.busyTurn + 1)).take (evidence.releaseTurn - evidence.busyTurn - 1)
-  let mut dueTurns := 0
-  for turn in waiting do
-    unless turn.before.pending == some pending && turn.after.pending == some pending &&
-        !(turn.effects.any automaticMessageWrite) do
-      throw "pending reconciliation changed authority or emitted duplicate message bytes"
-    let due := (Runner.entryDue turn.before turn.turn).regular
-    let accounts := accountRequests turn
-    if due then
-      let [(id, retry, 0)] := accounts | throw "regular pending turn must have one zero-wait account"
-      unless retry == pending &&
-          turn.turn.replies.contains ⟨id, .account pending 0, .accounting transaction.commit⟩ do
-        throw "pending retry did not account for the same completed part while the reader held the database"
-      dueTurns := dueTurns + 1
-    else unless accounts.isEmpty do throw "accounting ran before the regular deadline"
-  unless dueTurns > 1 do throw "missing repeated regular zero-wait retries"
-  unless released.before.pending == some pending &&
-      (Runner.entryDue released.before released.turn).regular do
-    throw "reader release did not resume the pending accounting at a regular deadline"
-  let [(afterRelease, settled, 0)] := accountRequests released |
-    throw "reader release must lead to one zero-wait accounting request"
-  unless settled == pending &&
-      released.turn.replies.contains ⟨afterRelease, .account pending 0, .accounting (.committed true)⟩ do
-    throw "reader release did not confirm the original accounting request"
   let finalJournal := replayed.flatMap journalDelta
   let [committed] := finalJournal.filter (·.action == .account pending (.accounting (.committed true))) |
     throw "completed part must be accounted exactly once"
-  let updated ← (Queue.complete committed.beforeRows pending.reservation pending.completedAt).mapError reprStr
-  unless updated == committed.afterRows do throw "committed row or original completion timestamp differs"
+  unless (journalDelta released).any (·.action == committed.action) do throw "account settlement occurred outside the release turn"
+  checkRetries pending.reservation pending.completedAt (← waiting.mapM (runnerRetry pending))
+    (← runnerRetry pending released) committed.beforeRows committed.afterRows
   let forwarded := manualBytes waiting
   match evidence.branch with
   | .untouchedDraft =>
@@ -222,8 +233,14 @@ def checkBusyReconciliation (evidence : BusyReconciliation) : Except String Unit
       throw "multipart replay requires an actual manual Enter while its intermediate part is pending"
     let some row := rolledBack.beforeRows.find? (·.id == pending.reservation.id) |
       throw "multipart replay is missing the reserved row"
-    unless waiting.any (fun turn => turn.after.outer.verifiedSubmit.isSome &&
-        (Runner.inspectEditor turn.after).header row.id row.sender == .matching) do
+    let header := s!"[cafleet #{row.id} from #{row.sender}]"
+    unless waiting.any (fun turn =>
+      let editor := Runner.inspectEditor turn.after
+      let first := editor.editor.bind (Detector.extract editor.backend editor.screen)
+      turn.after.outer.verifiedSubmit.isSome && editor.verifiedChat &&
+        match first.bind (fun content => content.visibleItems.head?) with
+        | some (Detector.TextItem.text text) => text == header || text.startsWith (header ++ " ")
+        | _ => false) do
       throw "matching header was not witnessed after verified manual submission"
     let some firstPlan := busy.after.frozen | throw "multipart replay did not retain its plan while busy"
     unless released.after.frozen.any (fun frozen => frozen.plan == firstPlan.plan) do
@@ -232,6 +249,15 @@ def checkBusyReconciliation (evidence : BusyReconciliation) : Except String Unit
     let afterReleaseWrites := (replayed.drop evidence.releaseTurn).flatMap writesDelta
     unless !(acceptedBytes (afterReleaseWrites.filter (messageLiteral nextPart))).isEmpty do
       throw "verified clearance did not resume the frozen multipart continuation"
+
+def checkSubmittedIntermediate : Except String Unit := do
+  let fixture := Runner.Multipart.scenarioCase true
+  let (registrations, turns) ← Runner.Multipart.submittedIntermediate
+  let childBytes := fixture.observation.visible.writes.flatMap (·.request.bytes)
+  let runtime : RuntimeComparison := ⟨fixture.scenario, registrations, turns, fixture.observation, childBytes⟩
+  let transaction : CommitBusy := ⟨fixture.scenario.owner.database, true, true, 1, 2,
+    0, 1, 2, 3, 4, 5, 6, 1, rolledBackBusy⟩
+  checkBusyReconciliation ⟨runtime, transaction, ⟨1, 2⟩, .submittedIntermediate, 0, 6⟩
 
 structure Occurrence where
   monotonicMs : Nat
@@ -335,16 +361,19 @@ private def checkLiteralAttempts (literal : List UInt8) (writes : List BusyWrite
       throw "literal write attempt differs from the next frozen byte prefix"
     remaining := remaining.drop count
 
-private def checkAccount (lower : Occurrence) (upper : Option Occurrence)
-    (unlock : Occurrence) (commits : Bool) (attempt : AccountAttempt) : Except String Unit := do
+private def observedAccount (lower : Occurrence) (upper : Option Occurrence)
+    (unlock : Occurrence) (attempt : AccountAttempt) :
+    Except String (Queue.Reservation × String × Nat × Runner.AccountingObservation) := do
   let positions := attempt.phases.map Prod.fst
   unless ordered positions && positions.all (fun occurred => lower.before occurred && upper.all occurred.before) do
     throw "accounting phases are outside their observed runner turn or out of order"
-  unless attempt.phases.map Prod.snd == (if commits then [.begin 0, .update 1, .committed]
-    else [.begin 0, .update 1, .commitBusy false, .rollback true]) do
-    throw "accounting did not use a zero-wait update and the required commit or rollback outcome"
+  let (waitMs, result, commits) ← match attempt.phases.map Prod.snd with
+    | [.begin waitMs, .update 1, .committed] => pure (waitMs, Runner.AccountingObservation.committed true, true)
+    | [.begin waitMs, .update 1, .commitBusy false, .rollback true] => pure (waitMs, rolledBackBusy, false)
+    | _ => throw "accounting phases must show one update and a confirmed commit or rollback"
   unless positions.all (if commits then unlock.before else (·.before unlock)) do
     throw "accounting phases disagree with reader unlock chronology"
+  return (attempt.reservation, attempt.completedAt, waitMs, result)
 
 private def checkBusyTrace (trace : BusyTrace) : Except String Unit := do
   unless trace.fileBacked && ["delete", "truncate", "persist"].contains trace.journalMode &&
@@ -358,8 +387,6 @@ private def checkBusyTrace (trace : BusyTrace) : Except String Unit := do
     ⟨before.recipient, before.id, before.previewTotal, before.previewWritten, reservedAt⟩
   let some reservedTime := Timestamp.parse reservedAt | throw "invalid reservation timestamp"
   let some completeTime := Timestamp.parse trace.completedAt | throw "invalid original completion timestamp"
-  let expected ← (Queue.complete [before] reservation trace.completedAt).mapError reprStr
-  unless expected == [trace.durableAfter] do throw "independently read settled row differs"
   let firstIndex := trace.turns.findIdx (fun turn => !turn.accounts.isEmpty)
   let some first := trace.turns[firstIndex]? | throw "missing initial busy commit"
   let writes := trace.turns.flatMap (·.attempts)
@@ -375,8 +402,10 @@ private def checkBusyTrace (trace : BusyTrace) : Except String Unit := do
   let some attemptTime := Timestamp.parse firstAccount.attemptedAt | throw "invalid original PTY attempt timestamp"
   unless reservedTime < attemptTime && attemptTime < completeTime do
     throw "PTY attempt timestamp must fall between reservation and completion"
-  checkAccount first.occurred (trace.turns[firstIndex + 1]?.map (·.occurred))
-    trace.readerUnlocked false firstAccount
+  let initialAccount ← observedAccount first.occurred (trace.turns[firstIndex + 1]?.map (·.occurred))
+    trace.readerUnlocked firstAccount
+  unless initialAccount == (reservation, trace.completedAt, 0, rolledBackBusy) do
+    throw "initial accounting must show a zero-wait busy commit and rollback"
   unless firstAccount.phases.any (fun (occurred, phase) =>
       phase == .commitBusy false && trace.readerLocked.before occurred) do
     throw "reader did not hold its transaction at the initial busy commit"
@@ -386,29 +415,25 @@ private def checkBusyTrace (trace : BusyTrace) : Except String Unit := do
   let some settled := later[settleIndex]? | throw "missing first due turn after reader unlock"
   let waiting := later.take settleIndex
   let resumed := later.drop (settleIndex + 1)
-  let mut lockedRetries := 0
+  let mut retries : Array RetryTurn := #[]
   let mut nextDeadline := first.regularDeadline
   if nextDeadline ≤ first.occurred.monotonicMs then
     nextDeadline := first.occurred.monotonicMs + 250
   for (turn, index) in (waiting ++ [settled]).zipIdx do
     let next := later[index + 1]?.map (·.occurred)
-    let final := index == settleIndex
-    unless turn.regularDeadline == nextDeadline && turn.pendingBefore &&
-        turn.pendingAfter == !final do
+    unless turn.regularDeadline == nextDeadline do
       throw "retry changed the regular deadline or pending accounting"
-    if turn.regularDeadline ≤ turn.occurred.monotonicMs then
-      let [attempt] := turn.accounts | throw "due retry requires one accounting attempt"
-      unless attempt.reservation == reservation && attempt.completedAt == trace.completedAt do
-        throw "retry changed the pending reservation or original completion timestamp"
+    let due := nextDeadline ≤ turn.occurred.monotonicMs
+    let accounts ← turn.accounts.mapM fun attempt => do
       unless attempt.attemptedAt == firstAccount.attemptedAt do
         throw "retry changed the original PTY attempt timestamp"
-      checkAccount turn.occurred next trace.readerUnlocked final attempt
-      if !final then lockedRetries := lockedRetries + 1
-      nextDeadline := turn.occurred.monotonicMs + 250
-    else unless turn.accounts.isEmpty do throw "non-due turn attempted accounting"
-  unless lockedRetries ≥ 2 && settled.attempts.isEmpty &&
-      waiting.all (fun turn => turn.attempts.all (·.kind == .human)) do
-    throw "busy retries or accounting-only settlement issued unexpected PTY writes"
+      observedAccount turn.occurred next trace.readerUnlocked attempt
+    if due then nextDeadline := turn.occurred.monotonicMs + 250
+    retries := retries.push ⟨due, turn.pendingBefore, turn.pendingAfter, accounts,
+      turn.attempts.any (·.kind != .human)⟩
+  let some settlement := retries.back? | throw "missing settlement after busy retries"
+  checkRetries reservation trace.completedAt retries.toList.dropLast settlement [before] [trace.durableAfter]
+  unless settled.attempts.isEmpty do throw "accounting-only settlement issued a PTY write"
   unless resumed.all (fun turn => turn.accounts.all (·.reservation != reservation)) do
     throw "original pending account was settled more than once"
   let manual := waiting.flatMap (·.attempts)

@@ -3,14 +3,12 @@ use super::transport::{DrainedInput, PreviewReadiness};
 use super::{ByteInput, ProgrammaticWrite};
 use super::{PtyIo, Result, ScreenSnapshot, Transport, ensure, error, io_error, nap_until};
 use crate::coding_agent::detector::NotificationText;
-use crate::coding_agent::terminal::LiteralFraming;
+use crate::coding_agent::terminal::{CompareOutcome, LiteralFraming};
 use crate::error::CafleetError;
 use cafleet_terminal::input::{PASTE_END, PASTE_START};
 use rusqlite::Connection;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-const LONG_QUIET: Duration = Duration::from_secs(600);
 
 pub(super) fn notification_header(message_id: i64, sender_id: i64) -> String {
     format!("[cafleet #{message_id} from #{sender_id}]")
@@ -37,26 +35,6 @@ impl Activity {
     }
 }
 
-#[derive(PartialEq, Eq)]
-struct Cursor {
-    rows: u16,
-    cols: u16,
-    position: (u16, u16),
-    alternate: Option<bool>,
-}
-
-enum Candidate {
-    LeadingHeader,
-    OtherText,
-    Empty,
-}
-
-struct Quiet {
-    cursor: Cursor,
-    editor: NotificationText,
-    since: Instant,
-}
-
 enum SlotPhase {
     AwaitingEnter,
     AwaitingClearance { submit_boundary: Option<u64> },
@@ -74,8 +52,8 @@ pub(super) enum SubmissionOutcome {
 }
 
 pub(super) enum WrittenPart {
-    Committed,
-    AwaitingAccounting,
+    Committed(String),
+    AwaitingAccounting(String),
     Disarmed,
 }
 
@@ -118,18 +96,17 @@ impl WriteEvidence {
 struct Staged {
     message_id: i64,
     part_index: usize,
-    sender_id: i64,
+    header: String,
+    literal: Option<String>,
     framing: LiteralFraming,
     phase: SlotPhase,
     awaiting_accounting: bool,
     qualified_clearance: bool,
-    original_submit: u64,
     chat_proof: Option<Arc<()>>,
     payload_boundary: u64,
     verified_submit: u64,
-    activity: Activity,
+    editor_generation: u64,
     observation_gap_count: Option<u64>,
-    quiet: Option<Quiet>,
     attempts: u8,
 }
 
@@ -139,39 +116,15 @@ impl Staged {
             self.phase = SlotPhase::AwaitingClearance {
                 submit_boundary: None,
             };
+            self.literal = None;
         }
-        self.quiet = None;
     }
 
     fn submitted(&mut self, boundary: u64) {
         self.phase = SlotPhase::AwaitingClearance {
             submit_boundary: Some(boundary),
         };
-        self.quiet = None;
-    }
-
-    fn candidate(&self, screen_seq: u64, editor: &NotificationText) -> Option<Candidate> {
-        if screen_seq <= self.payload_boundary {
-            return None;
-        }
-        match self.phase {
-            SlotPhase::AwaitingEnter if !editor.text.is_empty() => {
-                let header = notification_header(self.message_id, self.sender_id);
-                if editor.text.starts_with(&header) {
-                    Some(Candidate::LeadingHeader)
-                } else if editor.complete || !header.starts_with(&editor.text) {
-                    Some(Candidate::OtherText)
-                } else {
-                    None
-                }
-            }
-            SlotPhase::AwaitingClearance {
-                submit_boundary: Some(boundary),
-            } if screen_seq > boundary && editor.complete && editor.text.is_empty() => {
-                Some(Candidate::Empty)
-            }
-            _ => None,
-        }
+        self.literal = None;
     }
 }
 
@@ -235,6 +188,7 @@ impl SubmissionController {
         sender_id: i64,
         transport: &Transport,
         framing: LiteralFraming,
+        literal: &str,
     ) {
         self.occupy(
             WriteEvidence::capture(
@@ -246,7 +200,7 @@ impl SubmissionController {
                 Some(transport.screen_seq()),
             ),
             transport,
-            WrittenPart::Committed,
+            WrittenPart::Committed(literal.to_owned()),
         );
     }
 
@@ -278,27 +232,33 @@ impl SubmissionController {
             transport.verify_preview_chat(sequence, &proof);
             proof
         });
+        let awaiting_accounting = matches!(state, WrittenPart::AwaitingAccounting(_));
+        let literal = match state {
+            WrittenPart::Committed(literal) | WrittenPart::AwaitingAccounting(literal) => {
+                Some(literal)
+            }
+            WrittenPart::Disarmed => None,
+        };
         self.staged = Some(Staged {
             message_id: evidence.message_id,
             part_index: evidence.part_index,
-            sender_id: evidence.sender_id,
+            header: notification_header(evidence.message_id, evidence.sender_id),
             framing: evidence.framing,
-            phase: if matches!(state, WrittenPart::Committed) {
+            phase: if literal.is_some() {
                 SlotPhase::AwaitingEnter
             } else {
                 SlotPhase::AwaitingClearance {
                     submit_boundary: None,
                 }
             },
-            awaiting_accounting: matches!(state, WrittenPart::AwaitingAccounting),
+            literal,
+            awaiting_accounting,
             qualified_clearance: false,
-            original_submit: evidence.activity.submit,
             chat_proof,
             payload_boundary: evidence.payload_boundary,
             verified_submit: evidence.activity.submit,
-            activity: evidence.activity,
+            editor_generation: evidence.activity.editor,
             observation_gap_count: None,
-            quiet: None,
             attempts: 0,
         });
     }
@@ -315,10 +275,8 @@ impl SubmissionController {
             .expect("accounting requires an occupied part");
         assert!(draft.awaiting_accounting);
         draft.awaiting_accounting = false;
-        if matches!(resolution, AccountingResolution::Committed)
-            && draft.activity.submit == draft.original_submit
-        {
-            draft.phase = SlotPhase::AwaitingEnter;
+        if matches!(resolution, AccountingResolution::Fenced) {
+            draft.disarm();
         }
     }
 
@@ -339,9 +297,8 @@ impl SubmissionController {
         }
     }
 
-    pub(super) fn reset_quiet(&mut self) {
+    pub(super) fn invalidate_chat(&mut self) {
         if let Some(draft) = self.staged.as_mut() {
-            draft.quiet = None;
             draft.chat_proof = None;
         }
     }
@@ -353,7 +310,7 @@ impl SubmissionController {
                 .replace(count)
                 .is_some_and(|previous| previous != count)
         {
-            self.reset_quiet();
+            self.invalidate_chat();
         }
     }
 
@@ -361,31 +318,22 @@ impl SubmissionController {
         let Some(draft) = self.staged.as_mut() else {
             return;
         };
-        let activity = Activity::read(transport);
-        if draft.activity != activity {
-            draft.quiet = None;
-            if draft.activity.submit != activity.submit {
-                draft.phase = SlotPhase::AwaitingClearance {
-                    submit_boundary: None,
-                };
-            }
-            draft.activity = activity;
+        let editor_generation = transport.editor_input_generation();
+        if draft.editor_generation != editor_generation {
+            draft.disarm();
+            draft.editor_generation = editor_generation;
         }
         if let Some((submit, boundary)) = transport.verified_manual_submit()
-            && submit == activity.submit
+            && submit == transport.manual_submit_generation()
             && submit > draft.verified_submit
         {
             draft.verified_submit = submit;
             draft.submitted(boundary);
         }
-        if transport.manual_input_pending() || !transport.preview_screen_current() {
-            draft.quiet = None;
-        }
         if !transport.observation_complete()
             || (draft.framing == LiteralFraming::BracketedPaste && !transport.bracketed_paste())
         {
             draft.chat_proof = None;
-            draft.quiet = None;
         }
     }
 
@@ -394,9 +342,12 @@ impl SubmissionController {
             .staged
             .as_mut()
             .expect("Enter requires a staged message");
-        assert!(matches!(draft.phase, SlotPhase::AwaitingEnter) && draft.attempts < 2);
+        assert!(
+            matches!(draft.phase, SlotPhase::AwaitingEnter)
+                && !draft.awaiting_accounting
+                && draft.attempts < 2
+        );
         draft.attempts += 1;
-        draft.quiet = None;
         if !proven_unwritten {
             draft.submitted(transport.screen_seq());
         } else if draft.attempts == 2 {
@@ -406,10 +357,10 @@ impl SubmissionController {
 
     pub(super) fn observe(
         &mut self,
-        now: Instant,
         transport: &Transport,
         screen: &ScreenSnapshot,
         editor: Option<&NotificationText>,
+        comparison: CompareOutcome,
     ) -> bool {
         self.track(transport);
         let Some(draft) = self.staged.as_mut() else {
@@ -420,57 +371,38 @@ impl SubmissionController {
         }
         let Some(editor) = editor.filter(|_| {
             transport.preview_screen_current()
+                && screen.screen_seq == transport.screen_seq()
                 && transport.observation_complete()
+                && screen.cursor.is_some()
                 && (draft.framing != LiteralFraming::BracketedPaste || transport.bracketed_paste())
         }) else {
             draft.chat_proof = None;
-            draft.quiet = None;
-            return false;
-        };
-        let Some(position) = screen.cursor else {
-            draft.chat_proof = None;
-            draft.quiet = None;
             return false;
         };
         let chat_proof = draft.chat_proof.get_or_insert_with(|| Arc::new(()));
         transport.verify_preview_chat(screen.screen_seq, chat_proof);
-        match draft.candidate(screen.screen_seq, editor) {
-            Some(Candidate::LeadingHeader) => {
-                draft.quiet = None;
-                return true;
-            }
-            Some(Candidate::Empty) => {
-                if draft.awaiting_accounting {
-                    draft.qualified_clearance = true;
-                } else {
-                    self.staged = None;
+        match draft.phase {
+            SlotPhase::AwaitingEnter if screen.screen_seq > draft.payload_boundary => {
+                if !editor.text.is_empty()
+                    && (comparison == CompareOutcome::Contradicts
+                        || editor.complete && comparison == CompareOutcome::TrailingNewline)
+                {
+                    draft.disarm();
                 }
-                return false;
+                !draft.awaiting_accounting
+                    && matches!(draft.phase, SlotPhase::AwaitingEnter)
+                    && editor.text.starts_with(&draft.header)
+                    && comparison == CompareOutcome::Complete
             }
-            Some(Candidate::OtherText) => {}
-            None => {
-                draft.quiet = None;
-                return false;
+            SlotPhase::AwaitingClearance {
+                submit_boundary: Some(boundary),
+            } if screen.screen_seq > boundary && editor.complete && editor.text.is_empty() => {
+                draft.qualified_clearance = true;
+                self.release_saved_clearance();
+                false
             }
+            _ => false,
         }
-        let cursor = Cursor {
-            rows: screen.rows,
-            cols: screen.cols,
-            position,
-            alternate: screen.alternate_screen,
-        };
-        if let Some(quiet) = &draft.quiet
-            && quiet.cursor == cursor
-            && quiet.editor == *editor
-        {
-            return now.duration_since(quiet.since) >= LONG_QUIET;
-        }
-        draft.quiet = Some(Quiet {
-            cursor,
-            editor: editor.clone(),
-            since: now,
-        });
-        false
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -484,11 +416,18 @@ impl SubmissionController {
         valid: &mut impl FnMut(&Connection) -> Result<bool>,
         blocked: &impl Fn() -> bool,
     ) -> Result<SubmissionOutcome> {
+        let comparison = self
+            .staged
+            .as_ref()
+            .and_then(|draft| draft.literal.as_deref())
+            .map_or(CompareOutcome::Unreadable, |literal| {
+                preview.inspection.compare_notification(literal)
+            });
         let enter = self.observe(
-            io.clock.now(),
             io.transport,
             &preview.screen,
             preview.inspection.notification(),
+            comparison,
         );
         if !self.busy() {
             return Ok(SubmissionOutcome::Released);
@@ -498,7 +437,7 @@ impl SubmissionController {
         }
         let pane = turn.try_pane()?;
         if turn.pane.is_some() && pane.is_none() {
-            self.reset_quiet();
+            self.invalidate_chat();
             return Ok(SubmissionOutcome::Enter(DeliveryReport::held("pane_busy")));
         }
         let report = preview_transaction(conn, turn.deadline, valid, |tx| {
@@ -510,7 +449,7 @@ impl SubmissionController {
                 )
                 || blocked()
             {
-                self.reset_quiet();
+                self.track(io.transport);
                 return Ok(DeliveryReport::held("draining"));
             }
             let write =
@@ -593,23 +532,20 @@ pub(super) fn close_paste(
 mod tests {
     use super::*;
     use crate::coding_agent::detector::NotificationText;
+    use crate::coding_agent::terminal::CompareOutcome;
     use crate::runtime::transport::test_support::{FakeDisplay, FakeInput, FakePty, Observer};
     use crate::runtime::{TerminalSize, TransportLimits, test_support::virtual_clock};
-    use crate::time::Clock;
-    use std::sync::Arc;
 
     const LITERAL: &str =
         "[cafleet #42 from #2] resume your work if something was running | body: hello";
 
     struct Editor {
-        clock: Arc<crate::time::test_support::TestClock>,
         io: Transport,
         marker: Marker,
     }
 
     impl Editor {
         fn new() -> Self {
-            let clock = virtual_clock();
             let io = Transport::new(
                 TerminalSize { rows: 20, cols: 80 },
                 TransportLimits {
@@ -617,11 +553,10 @@ mod tests {
                     display_bytes: 1024,
                     bytes_per_tick: 128,
                 },
-                clock.clone(),
+                virtual_clock(),
             )
             .unwrap();
             Self {
-                clock,
                 io,
                 marker: Marker::new(),
             }
@@ -632,7 +567,8 @@ mod tests {
         }
 
         fn stage(&mut self) {
-            self.marker.stage(42, 2, &self.io, LiteralFraming::Plain);
+            self.marker
+                .stage(42, 2, &self.io, LiteralFraming::Plain, LITERAL);
         }
 
         fn resize(&mut self, cols: u16) {
@@ -652,83 +588,56 @@ mod tests {
                 .unwrap();
         }
 
-        fn observe(&mut self, text: Option<&str>, millis: u64) -> bool {
+        fn observe(&mut self, text: Option<&str>) -> bool {
+            let comparison = match text {
+                Some(LITERAL) => CompareOutcome::Complete,
+                Some(_) => CompareOutcome::Contradicts,
+                None => CompareOutcome::Unreadable,
+            };
             let text = text.map(NotificationText::for_test);
-            self.observe_notification(text.as_ref(), millis)
+            self.observe_notification(text.as_ref(), comparison)
         }
 
-        fn observe_notification(&mut self, text: Option<&NotificationText>, millis: u64) -> bool {
-            self.clock.advance(Duration::from_millis(millis));
+        fn observe_notification(
+            &mut self,
+            text: Option<&NotificationText>,
+            comparison: CompareOutcome,
+        ) -> bool {
             self.marker
-                .observe(self.clock.now(), &self.io, &self.io.snapshot(), text)
+                .observe(&self.io, &self.io.snapshot(), text, comparison)
         }
     }
 
     #[test]
-    fn only_a_visible_leading_header_allows_immediate_submit() {
-        let cases = [
-            ("leading header", "[cafleet #42 from #2] short", true),
-            ("clipped header", "[cafleet #42 from #2", false),
-        ];
-        for (name, prefix, ready) in cases {
-            let mut editor = Editor::new();
-            editor.stage();
-            editor.paint();
-            let mut text = NotificationText::for_test(prefix);
-            text.complete = false;
-            assert_eq!(editor.observe_notification(Some(&text), 0), ready, "{name}");
-            if !ready {
-                assert!(!editor.observe_notification(Some(&text), 600_001), "{name}");
-                assert!(editor.marker.busy(), "{name}");
-            }
-        }
+    fn partial_repaint_holds_and_a_same_header_conflict_disarms() {
+        let mut editor = Editor::new();
+        editor.stage();
+        editor.paint();
+        let mut partial = NotificationText::for_test("[cafleet #42 from #2]");
+        partial.complete = false;
+        assert!(!editor.observe_notification(Some(&partial), CompareOutcome::Partial));
+        editor.paint();
+        assert!(editor.observe(Some(LITERAL)));
+        editor.paint();
+        partial.text.push_str(" edited");
+        assert!(!editor.observe_notification(Some(&partial), CompareOutcome::Contradicts));
+        editor.paint();
+        assert!(!editor.observe(Some(LITERAL)));
+        assert!(editor.marker.busy());
     }
 
     #[test]
-    fn human_input_restarts_the_quiet_period_for_a_different_sender() {
-        let draft = Some("[cafleet #42 from #3]");
-        let cases = [("key", b"x".as_slice()), ("pointer", b"\x1b[<35;4;5M")];
-        for (name, input) in cases {
-            let mut editor = Editor::new();
-            editor.stage();
-            editor.paint();
-            assert!(!editor.observe(draft, 0), "{name}");
-            assert!(!editor.observe(draft, 599_999), "{name}");
-            let mut pty = FakePty::new(b"", 128);
-            editor.forward(input, &mut pty);
-            assert_eq!(pty.written, input, "{name}");
-            editor.paint();
-            assert!(!editor.observe(draft, 1), "{name}");
-            assert!(!editor.observe(draft, 599_999), "{name}");
-            assert!(editor.observe(draft, 1), "{name}");
-        }
-    }
-
-    #[test]
-    fn zero_byte_enter_retries_once_using_the_current_editor_rule() {
-        for (name, retry_draft, quiet_ms) in [
-            ("same header and frame", LITERAL, 0),
-            ("replacement draft", "different draft", 600_000),
-        ] {
-            let mut editor = Editor::new();
-            editor.stage();
-            editor.paint();
-            assert!(editor.observe(Some(LITERAL), 0), "{name}");
+    fn zero_byte_enter_allows_one_retry_with_the_same_literal() {
+        let mut editor = Editor::new();
+        editor.stage();
+        editor.paint();
+        for _ in 0..2 {
+            assert!(editor.observe(Some(LITERAL)));
             editor.marker.attempt(&editor.io, true);
-            if quiet_ms == 0 {
-                assert!(editor.observe(Some(retry_draft), 50), "{name}");
-            } else {
-                editor.paint();
-                assert!(!editor.observe(Some(retry_draft), 50), "{name}");
-                assert!(!editor.observe(Some(retry_draft), quiet_ms - 1), "{name}");
-                assert!(editor.observe(Some(retry_draft), 1), "{name}");
-            }
-            editor.marker.attempt(&editor.io, true);
-            editor.paint();
-            assert!(!editor.observe(Some(LITERAL), 50), "{name}");
-            assert!(!editor.observe(Some(""), 50), "{name}");
-            assert!(editor.marker.busy(), "{name}");
         }
+        editor.paint();
+        assert!(!editor.observe(Some(LITERAL)));
+        assert!(editor.marker.busy());
     }
 
     #[test]
@@ -739,17 +648,17 @@ mod tests {
             .marker
             .hold_possible_write(42, 2, &editor.io, LiteralFraming::Plain, None);
         editor.paint();
-        assert!(!editor.observe(Some(LITERAL), 600_001));
+        assert!(!editor.observe(Some(LITERAL)));
         editor.paint();
-        assert!(!editor.observe(Some(""), 600_001));
+        assert!(!editor.observe(Some("")));
         assert!(editor.marker.busy());
 
         editor.forward(b"\r", &mut FakePty::new(b"", 128));
         assert_eq!(editor.io.manual_submit_generation(), 1);
-        assert!(!editor.observe(Some(""), 600_001));
+        assert!(!editor.observe(Some("")));
         assert!(editor.marker.busy());
         editor.paint();
-        assert!(!editor.observe(Some(""), 0));
+        assert!(!editor.observe(Some("")));
         assert!(!editor.marker.busy());
     }
 
@@ -758,23 +667,23 @@ mod tests {
         let mut editor = Editor::new();
         editor.stage();
         editor.paint();
-        assert!(editor.observe(Some(LITERAL), 0));
+        assert!(editor.observe(Some(LITERAL)));
         editor.marker.attempt(&editor.io, false);
         editor.resize(65);
-        assert!(!editor.observe(Some(""), 2000));
+        assert!(!editor.observe(Some("")));
         assert!(editor.marker.busy());
         editor.paint();
         let mut clipped_empty = NotificationText::for_test("");
         clipped_empty.complete = false;
-        assert!(!editor.observe_notification(Some(&clipped_empty), 0));
-        assert!(!editor.observe(None, 0));
-        assert!(!editor.observe(Some(LITERAL), 0));
+        assert!(!editor.observe_notification(Some(&clipped_empty), CompareOutcome::Unreadable));
+        assert!(!editor.observe(None));
+        assert!(!editor.observe(Some(LITERAL)));
         assert!(editor.marker.busy());
         editor.paint();
-        assert!(!editor.observe(Some(""), 0));
+        assert!(!editor.observe(Some("")));
         assert!(!editor.marker.busy());
         editor.paint();
-        assert!(!editor.observe(Some(LITERAL), 2000));
+        assert!(!editor.observe(Some(LITERAL)));
     }
 
     #[test]
@@ -788,7 +697,7 @@ mod tests {
             editor.io.set_preview_submit(b"xyx");
             editor.stage();
             editor.paint();
-            assert!(!editor.observe(Some(""), 0), "{name}");
+            assert!(!editor.observe(Some("")), "{name}");
             let verified_seq = editor.io.screen_seq();
             editor.forward(b"x", &mut pty);
             assert_eq!(pty.written, b"x", "{name}");
@@ -814,14 +723,14 @@ mod tests {
                 editor.resize(65);
             }
             editor.paint();
-            assert!(!editor.observe(None, 0), "{name}");
+            assert!(!editor.observe(None), "{name}");
             assert_eq!(
                 editor.io.verified_manual_submit(),
                 (!resize_before_last_byte).then_some((1, verified_seq)),
                 "{name}"
             );
             editor.paint();
-            assert!(!editor.observe(Some(""), 0), "{name}");
+            assert!(!editor.observe(Some("")), "{name}");
             assert_eq!(editor.marker.busy(), resize_before_last_byte, "{name}");
         }
     }

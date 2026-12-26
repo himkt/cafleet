@@ -31,8 +31,6 @@ impl InputOperation {
     }
 }
 
-const FALLBACK_REASONS: [&str; 1] = ["submission_plan_unavailable"];
-
 fn delivery_projection(input: &InputOperation) -> Result<DeliveryProjection, CafleetError> {
     let unknown = || {
         invalid(
@@ -43,32 +41,20 @@ fn delivery_projection(input: &InputOperation) -> Result<DeliveryProjection, Caf
     let method = input.delivery_method;
     let recorded = || match method {
         Some(DeliveryMethod::Profile) if input.delivery_reason.is_none() => Ok(None),
-        Some(DeliveryMethod::Fallback)
-            if input
-                .delivery_reason
-                .as_deref()
-                .is_some_and(|reason| FALLBACK_REASONS.contains(&reason)) =>
-        {
-            Ok(input.delivery_reason.clone())
-        }
         _ => Err(unknown()),
     };
     let (status, reason) = match (input.state, input.disposition) {
-        (InputState::Ready, _) if input.deferred_at.is_some() => {
-            require(
-                method.is_none() && input.delivery_reason.is_none(),
-                "member_input_operations.delivery_method",
-                "a queued input has no selected method",
-            )?;
-            (DeliveryStatus::Queued, input.defer_reason.clone())
-        }
         (InputState::Ready, _) => {
             require(
                 method.is_none() && input.delivery_reason.is_none(),
                 "member_input_operations.delivery_method",
                 "a ready input has no selected method",
             )?;
-            (DeliveryStatus::Held, Some("zero_bytes_ready".to_owned()))
+            if input.deferred_at.is_some() {
+                (DeliveryStatus::Queued, input.defer_reason.clone())
+            } else {
+                (DeliveryStatus::Held, Some("zero_bytes_ready".to_owned()))
+            }
         }
         (InputState::InProgress | InputState::Uncertain, _)
         | (InputState::Settled, Some(InputDisposition::AbandonedUncertain)) => {
@@ -130,25 +116,9 @@ pub(crate) fn input_payload_digest(run_id: i64, input: &crate::runtime::SubmitIn
     crate::digest::sha256_hex(crate::digest::canonical_json_in_place(&mut payload).as_bytes())
 }
 
-/// How a new ordinary receipt is reserved: the delivery selected before its first byte, or a
-/// zero-byte queue admission with its defer reason.
-#[derive(Clone, Copy)]
-pub(crate) struct NewReservation<'a> {
-    pub(crate) selection: Option<(DeliveryMethod, Option<&'a str>)>,
-    pub(crate) defer_reason: Option<&'a str>,
-}
-
-#[cfg(test)]
-impl NewReservation<'_> {
-    pub(crate) const PLAIN: Self = Self {
-        selection: Some((DeliveryMethod::Profile, None)),
-        defer_reason: None,
-    };
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum DeferredChange {
-    Begin(DeliveryMethod, Option<&'static str>),
+    Begin,
     Requeue,
     Settle(&'static str),
 }
@@ -158,10 +128,9 @@ impl DeferredChange {
         let mut expected = prior.clone();
         expected.updated_at.clone_from(&current.updated_at);
         match self {
-            Self::Begin(method, reason) => {
+            Self::Begin => {
                 expected.state = InputState::InProgress;
-                expected.delivery_method = Some(method);
-                expected.delivery_reason = reason.map(str::to_owned);
+                expected.delivery_method = Some(DeliveryMethod::Profile);
             }
             Self::Requeue => {
                 expected.state = InputState::Ready;
@@ -195,9 +164,7 @@ impl DeferredChange {
                 return Ok(current);
             }
             match self {
-                Self::Begin(method, reason) => {
-                    begin_deferred_attempt_in_transaction(conn, &current, method, reason)
-                }
+                Self::Begin => begin_deferred_attempt_in_transaction(conn, &current),
                 Self::Requeue => record_input_state_in_transaction(
                     conn,
                     &current,
@@ -217,20 +184,16 @@ pub(crate) fn begin_deferred_attempt(
     conn: &mut Connection,
     owner: &RunOwner,
     input_id: i64,
-    method: DeliveryMethod,
-    reason: Option<&str>,
 ) -> Result<InputOperation, CafleetError> {
     owned_transaction(conn, owner, |conn, run| {
         let input = owned_input(conn, run, input_id)?;
-        begin_deferred_attempt_in_transaction(conn, &input, method, reason)
+        begin_deferred_attempt_in_transaction(conn, &input)
     })
 }
 
 fn begin_deferred_attempt_in_transaction(
     conn: &Connection,
     input: &InputOperation,
-    method: DeliveryMethod,
-    reason: Option<&str>,
 ) -> Result<InputOperation, CafleetError> {
     require(
         input.state == InputState::Ready && input.deferred_at.is_some(),
@@ -240,8 +203,8 @@ fn begin_deferred_attempt_in_transaction(
     update_input(
         conn,
         input.input_id,
-        "UPDATE member_input_operations SET state='in_progress',updated_at=?1,delivery_method=?2,delivery_reason=?3 WHERE input_id=?4 AND state='ready'",
-        params![now_stamp(), method.as_str(), reason, input.input_id],
+        "UPDATE member_input_operations SET state='in_progress',updated_at=?1,delivery_method='profile' WHERE input_id=?2 AND state='ready'",
+        params![now_stamp(), input.input_id],
         CAS_FAILED,
     )
 }
@@ -534,7 +497,7 @@ pub(crate) fn reserve_input_with_provenance(
     conn: &mut Connection,
     owner: &RunOwner,
     new: &NewInput,
-    reservation: NewReservation<'_>,
+    defer_reason: Option<&str>,
 ) -> Result<InputReservation, CafleetError> {
     nonblank(&new.operation_key, "operation_key")?;
     hex(&new.payload_digest, 64, "payload_digest")?;
@@ -554,22 +517,13 @@ pub(crate) fn reserve_input_with_provenance(
         )?;
         require_capacity(conn, run.run_id)?;
         let now = now_stamp();
-        let selection = reservation.selection;
-        let deferred = reservation
-            .defer_reason
-            .map(|reason| (now.as_str(), reason));
-        require(
-            selection.is_none() || deferred.is_none(),
-            "delivery_method",
-            "a queued input selects its method when its attempt starts",
-        )?;
+        let method = defer_reason.is_none().then_some(DeliveryMethod::Profile);
         conn.execute(
-            "INSERT INTO member_input_operations(run_id,operation_key,kind,payload_digest,state,created_at,updated_at,delivery_method,delivery_reason,deferred_at,defer_reason)
-             VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8,?9,?10)",
+            "INSERT INTO member_input_operations(run_id,operation_key,kind,payload_digest,state,created_at,updated_at,delivery_method,deferred_at,defer_reason)
+             VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8,?9)",
             params![run.run_id,new.operation_key,new.kind.as_str(),new.payload_digest,
-                if deferred.is_some() { "ready" } else { "in_progress" },now,
-                selection.map(|(method, _)| method.as_str()),selection.and_then(|(_, reason)| reason),
-                deferred.map(|(at, _)| at),deferred.map(|(_, reason)| reason)],
+                if defer_reason.is_some() { "ready" } else { "in_progress" }, now,
+                method.map(|m| m.as_str()), defer_reason.map(|_| &now), defer_reason],
         )?;
         get_input(conn, conn.last_insert_rowid()).map(InputReservation::Inserted)
     })
@@ -846,13 +800,11 @@ mod tests {
     fn deferred_reconciliation_preserves_the_original_stop_for_replay() {
         let mut fixture = Fixture::new();
         let owner = fixture.activate();
-        let prior = fixture.input(&owner, "fallback", InputKind::Exec);
+        let prior = fixture.input(&owner, "profile", InputKind::Exec);
         let id = prior.input_id;
         let conn = &mut fixture.conn;
         requeue_zero_byte_immediate(conn, &owner, &prior, "interaction_open").unwrap();
-        let reason = Some("submission_plan_unavailable");
-        let method = DeliveryMethod::Fallback;
-        begin_deferred_attempt(conn, &owner, id, method, reason).unwrap();
+        begin_deferred_attempt(conn, &owner, id).unwrap();
         record_input_uncertain(conn, &owner, id, StopCause::ShortWrite).unwrap();
         let mut reconcile = |state, evidence: &str| {
             settle_input(
@@ -875,7 +827,11 @@ mod tests {
         assert_eq!(input.stop_cause, Some(StopCause::ShortWrite));
         assert_eq!(
             input.delivery(),
-            projection(DeliveryStatus::NotSubmitted, Some(method), reason)
+            projection(
+                DeliveryStatus::NotSubmitted,
+                Some(DeliveryMethod::Profile),
+                None
+            )
         );
         assert_eq!(
             unpublished_delivery_results(&reader, owner.run_id).unwrap(),

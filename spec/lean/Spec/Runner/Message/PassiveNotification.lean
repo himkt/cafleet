@@ -135,9 +135,7 @@ theorem advanceNotification_passive (safe : Passive recipient state)
     · exact ⟨safe⟩
   split
   · exact ⟨journal_passive (fenced_passive safe) rfl⟩
-  · let echoed := (Editor.inspect state.scenario.backend state.scenario.role active.initialFrame).continuationPrefix
-        (inspectEditor state) active.insertion active.echoed
-        (active.write.offset - if active.write.literal.bracketed then pasteOpen.length else 0)
+  · let echoed := active.echoedPrefix state
     have echoedReservation {next : Notification} (observed :
         echoed.bind (fun count => some { active with echoed := count }) = some next) :
         next.reservation = active.reservation := by

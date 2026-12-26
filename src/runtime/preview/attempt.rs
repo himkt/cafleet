@@ -32,7 +32,7 @@ enum WriteStep {
 pub(super) struct LiteralAttempt<'a> {
     frame: Vec<u8>,
     paste_open: usize,
-    insertion: String,
+    pub(super) insertion: String,
     initial: &'a Preview,
     activity: Activity,
     framing: LiteralFraming,
@@ -101,20 +101,7 @@ impl<'a> LiteralAttempt<'a> {
             return false;
         };
         self.verified_chat = screen.screen_seq;
-        let editor = self
-            .initial
-            .inspection
-            .notification()
-            .expect("attempt began in verified chat");
-        let caret = editor.caret.expect("original draft has an admitted caret");
-        let (before, after) = editor.text.split_at(caret);
-        let Some(echo) = current
-            .text
-            .strip_prefix(before)
-            .and_then(|text| text.strip_suffix(after))
-        else {
-            return false;
-        };
+        let echo = &current.text;
         let accepted = self
             .offset
             .saturating_sub(self.paste_open)
@@ -122,7 +109,7 @@ impl<'a> LiteralAttempt<'a> {
         if echo.len() < self.echoed
             || echo.len() > accepted
             || !self.insertion.starts_with(echo)
-            || current.caret != Some(caret + echo.len())
+            || current.caret != Some(echo.len())
         {
             return false;
         }

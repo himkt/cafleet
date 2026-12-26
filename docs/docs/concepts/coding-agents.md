@@ -43,7 +43,7 @@ See [launch policy](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#laun
 
 [Member eligibility](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#role-requirements) requires automatic detection and request-bound allow and deny for every default-mode approval form within documented layouts. The Director handles recognized forms as [runtime events](members.md#consume-a-runtime-event). Answer clipped or unrecognized forms in the member pane.
 
-Member behavior follows the backend across native versions, even if the version probe fails. Detection, answering and composer support are independent. With `coverage=unknown`, use manual input and check [prompt and command fallback](members.md#explicit-prompts-and-commands).
+Each backend defines detection, minimum editor dimensions and submission plans for prompts and commands. These remain available if the native version probe fails. A small or unreadable editor holds delivery.
 
 ## cafleet usage from a member pane
 
@@ -61,9 +61,9 @@ Before each spawn, the Director resolves the member's backend and model from the
 
 Name a model, a backend or both. A bare Claude or GPT reference selects Claude Code or Codex on any fleet. A provider-prefixed reference such as `opencode/glm-5.3`, naming OpenCode, or a bare name only OpenCode offers that uniquely matches a catalog ID selects OpenCode; an OpenCode model named without a provider uses the Go form when your providers offer it, otherwise the Console form. The Director asks you to resolve an unknown, ambiguous or mismatched reference, a missing suitable model or an OpenCode model your providers do not offer.
 
-Explicit backend, model and effort values are overrides. Only the exact phrase `cost efficiency mode` in your originating request activates cheapest-capable selection for ordinary members: the Director chooses a backend, then compares models within it, preferring models in your OpenCode Go subscription as effectively free. Otherwise ordinary members use the backend's other-member default; reviewers use their role defaults, including supported effort levels. The catalog is refreshed at least every 30 days through the model-refresh workflow; a stale catalog disables cost efficiency mode until a refreshed release ships. Prices are planning estimates and classes reviewed judgments, not invoice guarantees or provider benchmark claims.
+Explicit backend, model and effort settings take precedence over role defaults. The bundled `cafleet-model-policy` skill applies cost ranking to ordinary members without a pinned model only when your original request contains `cost efficiency mode`. It uses a catalog reviewed within 30 days. Prices are estimates.
 
-Evidence of insufficient capability can trigger a replacement with a strictly stronger model on the same backend, a bounded number of times per task; a user-pinned model requires your decision first.
+You can invoke the same skill separately to replace a member after a demonstrated capability failure. A pinned model or effort requires your decision before replacement.
 
 `cafleet member create --model <string>` forwards the value to the backend's model flag; omitted, the binary's default applies. Claude and Codex pass any value through and let the binary reject unknown models, so a new model needs no CAFleet release. OpenCode requires `<provider-id>/<model-id>`, checked at creation ([model selection contract](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#model-selection)).
 

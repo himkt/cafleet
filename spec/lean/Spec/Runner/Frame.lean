@@ -79,9 +79,7 @@ private theorem accountJournal_stable (state : State) (turn : Turn) (pending : A
 theorem completeNotification_stable (state : State) (turn : Turn) (active : Notification)
     (part : MessagePart) : Stable state (completeNotification state turn active part).1 := by
   let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
-  let enter := ((state.queued.find? (·.id == part.message)).map (·.sender)).map fun sender =>
-    { part, sender, attempt := active.write.attempt, literalBoundary := (snapshot state).screenSeq,
-      bracketed := active.write.literal.bracketed : EnterAuthority }
+  let enter := notificationEnterAuthority state active part
   let installed := journal state
     { state with pending := some pending, notification := none, occupied := some { part }, enter }
     turn (.complete pending)

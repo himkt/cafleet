@@ -124,7 +124,7 @@ Each failure exits 1; only a member that cannot be ended leaves earlier members 
 [cafleet #ID from #SENDER] resume your work if something was running | part: CHUNK [i/n]
 ```
 
-The first form carries the complete rendered body. Newlines display as `⏎`, tabs as `␉`, other C0/DEL controls as `\xNN` and trailing whitespace as visible escapes. Each insertion includes at most 512 Unicode scalars counting the prefix, draft separators and numbering. CAFleet splits the rendered text into smaller parts to fit the live editor and framing limits. Numbers start at 1 and repeat the same total. If the smallest part or the next fixed part cannot fit, enlarge the pane.
+The first form carries the complete rendered body. Newlines display as `⏎`, tabs as `␉`, other C0/DEL controls as `\xNN` and trailing whitespace as visible escapes. Each insertion includes at most 512 Unicode scalars counting the prefix and numbering. CAFleet splits the rendered text into smaller parts to fit the live editor and framing limits. Numbers start at 1 and repeat the same total. If the smallest part or the next fixed part cannot fit, enlarge the pane.
 
 ### Director previews
 
@@ -132,9 +132,9 @@ The [launched](#launch) Director checks for pending messages oldest first every 
 
 ### Automatic submission
 
-Both roles stage one notification at a time in verified chat. In a draft, CAFleet inserts at the native caret with a space on each side that borders text on the same line. With a committed pending write, a matching leading message and sender header qualifies for Enter on the first eligible inspection of fresh, verified chat, even with a clipped or changed tail. Other verified nonempty chat with a known, different start qualifies after ten unchanged minutes. Empty, unreadable or blocked chat holds Enter. Input activity, visible edits and real size changes reset the ten-minute interval. A proven zero-byte Enter allows one retry under the current editor rule, on the next eligible inspection for a matching header or after a new ten-minute interval for other text.
+Both roles stage one part at a time in fresh, verified empty chat. After the completed write is recorded, Enter requires a fresh match for that part, including its leading IDs and logical text or recognized paste representation. A resize requires fresh output. A proven zero-byte Enter permits one retry under the same checks.
 
-Automatic Enter submits the whole editor, including any draft or replacement text. Keep unfinished or private text outside the editor until you intend to submit it. Follow [Director wake](director.md#director-wake) for release and recovery.
+Typing, paste, editor-affecting pointer input or a confirmed text conflict disarms automatic Enter for that part, even if the original returns. Follow [Director wake](director.md#director-wake) for manual recovery.
 
 After a qualifying submit, the first eligible inspection that sees fresh, verified empty chat releases the slot. CAFleet can stage the next part on that turn, or select a new message after the final part clears. If admission is held or the queue is empty, the next opportunity is the regular inbox check.
 
@@ -260,7 +260,7 @@ Keys accept printable ASCII U+0021–U+007E, `Space`, `Escape`, `Enter`, `Tab`, 
 
 ### Runtime presentation
 
-Create and show include `member_id,name,registered_at,placement,runtime`; show adds `description,status,kind`. `runtime` is null for the root Director. Runtime fields cover identity (`run_id,resolved_mode,owner_epoch`), state (`status,last_health_at,coverage,current_interaction_id`), ownership (`owner_kind,owner_pid,owner_start_identity,runner_pid,runner_start_identity,child_pid,child_start_identity`) and `unresolved_input_ids` in ascending input-ID order. The list includes `ready` only when `deferred_at` is set and the runner owns the queued input. It also includes `in_progress` and `uncertain`, which need Director reconciliation, and `accepted`, which remains listed until settlement and requires no Director action. Only member show's probe keys establish live health.
+Create and show include `member_id,name,registered_at,placement,runtime`; show adds `description,status,kind`. `runtime` is null for the root Director. Runtime fields cover identity (`run_id,resolved_mode,owner_epoch`), state (`status,last_health_at,current_interaction_id`), ownership (`owner_kind,owner_pid,owner_start_identity,runner_pid,runner_start_identity,child_pid,child_start_identity`) and `unresolved_input_ids` in ascending input-ID order. The list includes `ready` only when `deferred_at` is set and the runner owns the queued input. It also includes `in_progress` and `uncertain`, which need Director reconciliation, and `accepted`, which remains listed until settlement and requires no Director action. Only member show's probe keys establish live health.
 
 Member show appends, after `child_start_identity`:
 
@@ -271,7 +271,7 @@ Member show appends, after `child_start_identity`:
 | `observation_error` | The probe failure message when `failed`, otherwise null |
 | `diagnostics` | The run's latest 5 runner diagnostics, newest first, each `source,message,first_at,last_at,count` |
 
-`eligibility` is `composer_empty` or `hold:<reason>` (`candidate`, `interaction`, `unknown`, `geometry`, `observer_unavailable`, `gap`); `hold:geometry` is an unrecognized screen in a pane below the backend's minimum size. `geometry` is null without composer geometry, otherwise ordered `rows,columns,min_rows,min_columns,below_minimum` for the live pane; `below_minimum` clears when the pane grows. `degraded` holds generated input for an observer fault, open gap or writer error. Only a writer error sets `writer_diagnostic`. Pending transitions alone can also cause `hold:gap`. The text runtime line appends ` observation=STATE` (the eligibility; `pending` without an observation, `unavailable` when failed, `-` when skipped), then ` degraded` when degraded and ` geometry=ROWSxCOLUMNS below_minimum` when below the minimum: `Runtime: run=37 mode=auto status=running coverage=tested observation=hold:gap degraded`.
+`eligibility` is `composer_empty` or `hold:<reason>` (`candidate`, `interaction`, `unknown`, `geometry`, `observer_unavailable`, `gap`); `hold:geometry` is an unrecognized screen in a pane below the backend's minimum size. `geometry` is null without composer geometry, otherwise ordered `rows,columns,min_rows,min_columns,below_minimum` for the live pane; `below_minimum` clears when the pane grows. `degraded` holds generated input for an observer fault, open gap or writer error. Only a writer error sets `writer_diagnostic`. Pending transitions alone can also cause `hold:gap`. The text runtime line appends ` observation=STATE` (the eligibility; `pending` without an observation, `unavailable` when failed, `-` when skipped), then ` degraded` when degraded and ` geometry=ROWSxCOLUMNS below_minimum` when below the minimum: `Runtime: run=37 mode=auto status=running observation=hold:gap degraded`.
 
 ### Message delivery
 
@@ -286,7 +286,7 @@ The suggested lookup includes `--database-url` for the original non-default data
 
 ### Delivery reporting
 
-Prompt and exec report `delivery` with `status,method,reason`. `method=profile` indicates that delivery used the backend's measured submission plan, which sends the literal and submit key. Without a plan, `fallback` (`submission_plan_unavailable`) sends Escape, the literal (exec includes `! `) and Enter. Escape can interrupt work or dismiss a form, and text can merge with drafts. [Inspect before dispatch](director.md#director-side-dispatch). The method is null before selection.
+Prompt and exec report `delivery` with `status,method,reason`. The method is null before selection and `profile` when the runner selects the backend's measured submission plan.
 
 Verified prompt and exec delivery requires an empty editor. A native suggestion can count as empty. A busy agent with an empty editor can queue submitted text natively behind its turn. Use [Member Press](director.md#member-press) to interrupt. Bracketed paste requires a declared plan and an enabled child. Above the operation's plain limit without paste, the runner refuses before writing or cancels queued work with `plain_limit_exceeded`.
 
@@ -306,9 +306,9 @@ The Director receives one [`input_delivery_result`](#runtime-events) for the fir
 
 ### Runtime events
 
-Event notifications carry the full event JSON to the [Director](director.md#runtime-events). Event kinds are `coverage_unknown,interaction_opened,interaction_closed,input_delivery_result,input_delivery_stalled,runner_degraded,runner_lost,runner_exited`.
+A [Director](director.md#runtime-events) preview uses one `body:` with compact JSON in field order `event_id,run_id,member_id,fleet_id,director_member_id,kind`. Enlarge the pane if it cannot fit. Both `message show` and `event show` retain the full event. Kinds are `interaction_opened,interaction_closed,input_delivery_result,input_delivery_stalled,runner_degraded,runner_lost,runner_exited`.
 
-Identity fields are `event_id,run_id,event_seq,member_id,fleet_id,director_member_id`; context includes `kind,interaction_id,classification,observed_at,source,decision_outcome,evidence`, plus closure `close_reason` or lifecycle `cause`. `director_action` contains `kind,instruction,inspect_argv`; every permission request carries `review_permission_request` and every question `interaction_opened` carries `review_question`, each with its `permission inspect` argv. For a non-default database, every `inspect_argv` ends with `--database-url URL`. Events without a listed action carry null.
+Identity fields are `event_id,run_id,event_seq,member_id,fleet_id,director_member_id`; context includes `kind,interaction_id,classification,observed_at,source,evidence`, plus closure `close_reason` or lifecycle `cause`. `director_action` contains `kind,instruction,inspect_argv`; every permission request carries `review_permission_request` and every question `interaction_opened` carries `review_question`, each with its `permission inspect` argv. For a non-default database, every `inspect_argv` ends with `--database-url URL`. Events without a listed action carry null.
 
 Evidence contains `backend,native_version,rule_id,screen_seq,evidence_digest` and no screen text; read the operation and choices from `member capture`. Payloads are bounded at 16 KiB.
 
