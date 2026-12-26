@@ -307,6 +307,19 @@ private def acceptedBusyBytes (write : BusyWrite) : List UInt8 :=
   | .accepted count => write.bytes.take count
   | _ => []
 
+private def hasBusyHeader (role : Runner.Role) (row : Storage.MessageRow) (screen : String) : Bool :=
+  let prompt := if role == .member then "Synthetic input: " else "› "
+  let expected := s!"{prompt}[cafleet #{row.id} from #{row.sender}] "
+  (screen.splitOn "\n").any (·.startsWith expected)
+
+private def emptyBusyEditor (role : Runner.Role) (screen : String) : Bool :=
+  let lines := (screen.splitOn "\n").filter (!·.trimAscii.isEmpty)
+  match role, lines with
+  | .member, ["Synthetic state", "State end"] => true
+  | .director, [top, "› Ask Codex", bottom, footer] =>
+    !top.isEmpty && top == bottom && top.toList.all (· == '─') && footer.startsWith "  GPT-"
+  | _, _ => false
+
 private def checkLiteralAttempts (literal : List UInt8) (writes : List BusyWrite) :
     Except String Unit := do
   unless !literal.isEmpty && !writes.isEmpty do throw "missing frozen literal or PTY write attempt"
@@ -406,6 +419,7 @@ private def checkBusyTrace (trace : BusyTrace) : Except String Unit := do
     let observed :: _ := painted | throw "missing matching header in the untouched draft"
     unless reservation.written + 1 == reservation.total && manual.isEmpty && after.isEmpty &&
         trace.continuation.isNone &&
+        hasBusyHeader trace.role before observed.editor &&
         painted.all (fun turn => turn.healthy && turn.matchingHeader && turn.editor == observed.editor) do
       throw "untouched final draft or its child bytes changed during accounting"
   | .submittedIntermediate =>
@@ -415,16 +429,27 @@ private def checkBusyTrace (trace : BusyTrace) : Except String Unit := do
       throw "intermediate draft did not receive exactly one manual Enter"
     let entered := waiting.findIdx (fun turn => !turn.attempts.isEmpty)
     let submitted := waiting.findIdx (fun turn =>
-      turn.healthy && turn.matchingHeader && turn.verifiedSubmitSeq.isSome)
+      turn.healthy && turn.matchingHeader && turn.verifiedSubmitSeq.isSome &&
+        hasBusyHeader trace.role before turn.editor)
     let some witnessed := waiting[submitted]? | throw "missing verified submit with matching header"
     let some watermark := witnessed.verifiedSubmitSeq | throw "missing submission watermark"
     let beforeResume := (waiting.drop (submitted + 1)) ++ [settled]
     let next := resumed.findIdx (fun turn => !turn.attempts.isEmpty)
     let some continued := resumed[next]? | throw "missing frozen continuation"
-    unless entered ≤ submitted && watermark ≤ witnessed.screenSeq &&
-        (beforeResume ++ resumed.take next).any (fun turn =>
-          turn.healthy && turn.cleared && !turn.matchingHeader && turn.screenSeq > watermark) do
-      throw "continuation lacks a distinct fresh cleared frame after the submission watermark"
+    unless entered ≤ submitted && watermark ≤ witnessed.screenSeq do
+      throw "verified submission preceded Enter or has a future watermark"
+    let eligible := fun (turn : BusyTurn) => turn.healthy && turn.cleared && !turn.matchingHeader &&
+      turn.screenSeq > watermark && emptyBusyEditor trace.role turn.editor
+    let mut clearance := none
+    let mut invalidatedAt := watermark
+    for turn in beforeResume ++ resumed.take next do
+      if eligible turn then
+        clearance := if invalidatedAt < turn.screenSeq then some turn.screenSeq else none
+      else
+        invalidatedAt := max invalidatedAt turn.screenSeq
+        clearance := none
+    unless clearance.any (· ≤ continued.screenSeq) && eligible continued do
+      throw "continuation requires a fresh empty editor through the write boundary"
     let some continuation := trace.continuation | throw "missing frozen continuation bytes"
     checkLiteralAttempts continuation after
     unless settled.occurred.before continued.occurred do

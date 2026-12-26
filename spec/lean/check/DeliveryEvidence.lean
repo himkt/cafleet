@@ -136,6 +136,11 @@ private def decode (filename contents : String)
   let [line, ""] := contents.splitOn "\n" | throw "expected one complete JSONL record"
   parse filename (← Wire.parse line)
 
+private def expectRejection (result : Except String α) (reason : String) : Except String Unit :=
+  match result with
+  | .error cause => unless cause.endsWith reason do throw s!"expected {reason}, got {cause}"
+  | .ok _ => throw s!"accepted mutation: {reason}"
+
 private def checkMutations (cases : List BusyTrace) : Except String Unit := do
   let some baseline := cases.find? (·.branch == .untouchedDraft) |
     throw "missing untouched draft for paired negative controls"
@@ -165,10 +170,22 @@ private def checkMutations (cases : List BusyTrace) : Except String Unit := do
       (changedAttemptTime, "retry changed the original PTY attempt timestamp")] do
     let suite := cases.map fun evidence =>
       if evidence.comparison == baseline.comparison then { baseline with turns := mutated } else evidence
-    match checkBusyReconciliationSuite suite with
-    | .error cause =>
-      unless cause.endsWith reason do throw s!"expected {reason}, got {cause}"
-    | .ok () => throw s!"accepted mutation: {reason}"
+    expectRejection (checkBusyReconciliationSuite suite) reason
+  let some submitted := cases.find? (fun trace => trace.role == .member && trace.branch == .submittedIntermediate) |
+    throw "missing member submitted-intermediate trace for editor mutations"
+  let continuation := submitted.turns.findIdx (fun turn => !turn.pendingBefore &&
+    turn.attempts.any (·.kind == .literal) && turn.verifiedSubmitSeq.isSome)
+  let some _ := submitted.turns[continuation]? | throw "missing continuation turn for editor mutations"
+  let wrongEditors := submitted.turns.map fun turn => { turn with editor := "draft" }
+  let unhealthyIssue := submitted.turns.modify continuation fun turn => { turn with healthy := false }
+  let invalidatedClearance := submitted.turns.modify (continuation - 2) fun turn => { turn with editor := "draft" }
+  for (mutated, reason) in [
+      (wrongEditors, "missing verified submit with matching header"),
+      (unhealthyIssue, "continuation requires a fresh empty editor through the write boundary"),
+      (invalidatedClearance, "continuation requires a fresh empty editor through the write boundary")] do
+    let suite := cases.map fun evidence =>
+      if evidence.comparison == submitted.comparison then { submitted with turns := mutated } else evidence
+    expectRejection (checkBusyReconciliationSuite suite) reason
 
 private abbrev Coverage := DeliveryComparison × List ComparedObservation
 
@@ -769,6 +786,72 @@ private def checkRequests (role : Runner.Role) (requests : List Request) : Excep
       strictlyOrdered (ordered.map Prod.fst) && nondecreasing (ordered.map Prod.snd) do
     throw "SQLite and runner requests are out of occurrence order"
 
+private def checkNonbusyWrites (scenario : ReconciliationScenario) (writes : List BusyWrite) :
+    Except String Unit := do
+  let mut remaining := []
+  let mut failedRelease := false
+  for (write, index) in writes.zipIdx do
+    match write.kind, write.result with
+    | .literal, .accepted count =>
+      unless count > 0 && (remaining.isEmpty || remaining == write.bytes) do
+        throw "nonbusy literal did not write the next outstanding byte prefix"
+      remaining := write.bytes.drop count
+    | .literal, .noIO =>
+      unless scenario == .failedZeroByteRelease && index == 0 do
+        throw "unexpected zero-I/O nonbusy PTY attempt"
+      failedRelease := true
+    | .human, .accepted 1 | .submit, .accepted 1 =>
+      unless remaining.isEmpty && write.bytes == [13] do
+        throw "nonbusy Enter differs from its verified boundary"
+    | _, _ => throw "unexpected nonbusy PTY attempt outcome"
+  unless remaining.isEmpty && failedRelease == (scenario == .failedZeroByteRelease) do
+    throw "nonbusy write trace omitted a literal suffix or the failed release"
+
+private def expectedDeliveryStates (role : Runner.Role) (scenario : ReconciliationScenario) :
+    Except String (List Storage.Status × Nat × Nat) :=
+  match scenario with
+  | .coincidentDeadlines => .ok (if role == .member then [.sent] else [.sent, .queued], 0, 0)
+  | .firstOccupiedInspection | .draftRelease | .emptyQueueRelease | .laterQueuedRows =>
+    .ok (if role == .member then [.sent, .sent] else [.sent, .sent, .sent], 0, 0)
+  | .resizeInvalidation =>
+    .ok (if role == .member then [.sent, .sent] else [.sent, .queued], 0, 0)
+  | .observationInvalidation =>
+    .ok (if role == .member then [.sent, .queued] else [.sent], 0, 0)
+  | .earlierExplicitPriority =>
+    .ok (if role == .member then [.sent, .sent] else [.sent], 0, 0)
+  | .frozenMultipart | .manualClearanceWithDraftRedraw =>
+    .ok (if role == .member then ([.sent, .sent], 0, 0) else ([.queued], 10, 2))
+  | .visibleHeaderAfterManualEnter =>
+    .ok (if role == .member then ([.queued], 3, 2) else ([.sent, .sent], 0, 0))
+  | .liveProbesWhilePending => .ok (if role == .member then [.queued] else [.queued, .queued], 1, 0)
+  | .permanentAccountingFailure | .ownerMismatch | .reservationMismatch | .failedZeroByteRelease =>
+    .ok ([.queued, .queued], 1, 0)
+  | .liveRetirement | .recoveryRetirement | .busyCommit _ => .error "expected a non-retirement delivery witness"
+
+private def messageHeader (row : Storage.MessageRow) : String :=
+  s!"[cafleet #{row.id} from #{row.sender}]"
+
+private def checkDeliveryRows (role : Runner.Role) (scenario : ReconciliationScenario)
+    (writes : List BusyWrite) (child : List UInt8) (before after : List Storage.MessageRow) : Except String Unit := do
+  let some first := writes.find? (·.kind == .literal) | throw "missing first notification literal"
+  let literal ← Wire.decodeUtf8 ⟨first.bytes.toArray⟩
+  let literal := (literal.dropPrefix "\x1b[200~").toString
+  let [head] := before.filter (fun row => literal.startsWith (messageHeader row ++ " ")) |
+    throw "initial notification does not identify a stored message"
+  unless Messaging.sqlHead head.recipient before == some head do
+    throw "initial notification differs from the queued head"
+  let (states, total, written) ← expectedDeliveryStates role scenario
+  let target := after.filter (·.recipient == head.recipient)
+  let some finalHead := target.find? (·.id == head.id) | throw "missing delivery head in final rows"
+  unless target.map (·.status) == states.map Storage.Status.asText && finalHead.previewTotal == Int.ofNat total &&
+      finalHead.previewWritten == Int.ofNat written &&
+      (target.filter (·.id != head.id)).all (·.previewTotal == 0) do
+    throw "durable rows differ from the scenario's delivery and reservation outcomes"
+  let text ← Wire.decodeUtf8 ⟨child.toArray⟩
+  unless (target.filter (·.status == "sent")).all (fun row => (text.splitOn (messageHeader row)).length > 1) &&
+      (before.filter (·.recipient != head.recipient)).all after.contains do
+    throw "sent rows omit their delivered bytes or unrelated recipients changed"
+
 private def nonbusy (filename : String) (value : Json) : Except String Coverage := do
   closed value ["id", "role", "scenario", "requests", "pty_attempts", "child_bytes_hex",
     "rows_before", "rows_after", "observations"]
@@ -796,6 +879,8 @@ private def nonbusy (filename : String) (value : Json) : Except String Coverage 
     | .accepted count => attempt.bytes.take count
     | _ => []
   unless accepted == child do throw "child bytes differ from actual PTY attempts"
+  let writes := attempts.map Prod.snd
+  checkNonbusyWrites scenario writes
   let before ← atField value "rows_before" (array row)
   let after ← atField value "rows_after" (array row)
   unless rowOrder before && rowOrder after && before.all (fun prior =>
@@ -803,6 +888,8 @@ private def nonbusy (filename : String) (value : Json) : Except String Coverage 
       prior.recipient == current.recipient && prior.createdAt == current.createdAt &&
       prior.text == current.text) do
     throw "durable rows omit, reorder or change an existing message identity"
+  unless [.liveRetirement, .recoveryRetirement].contains scenario do
+    checkDeliveryRows role scenario writes child before after
   let extra := comparison.observables.filter fun field =>
     ![ComparedObservation.orderedRequests, .acceptedChildBytes, .durableRows].contains field
   let fields ← extra.mapM reconciliationField
@@ -845,6 +932,29 @@ private def load (directory : System.FilePath) (parse : String → Json → Exce
     | .error reason => throw <| IO.userError s!"{entry.fileName}: {reason}"
   return cases
 
+private def nonbusyWithControls (filename : String) (value : Json) : Except String Coverage := do
+  let coverage ← nonbusy filename value
+  if coverage.1 == .reconciliation .member .draftRelease then
+    let requests ← atField value "requests" Json.getArr?
+    let attempts ← atField value "pty_attempts" Json.getArr?
+    let extra := Json.mkObj [("target", .str "submit"), ("bytes_hex", .str "0d"),
+      ("accepted", Lean.toJson (0 : Nat)), ("result", .str "no_io"),
+      ("ordinal", Lean.toJson (requests.size + attempts.size))]
+    let extraAttempt := value.setObjVal! "pty_attempts" (.arr (attempts.push extra))
+    expectRejection (nonbusy filename extraAttempt) "unexpected nonbusy PTY attempt outcome"
+    let before ← atField value "rows_before" Json.getArr?
+    let after ← atField value "rows_after" Json.getArr?
+    let reverted ← after.mapM fun row => do
+      if (← row.getObjVal? "status") == .str "sent" then
+        let id ← row.getObjVal? "id"
+        let some prior := before.find? (fun original => (original.getObjVal? "id").toOption == some id) |
+          throw "missing original queued row for mutation"
+        pure prior
+      else pure row
+    let revertedRows := value.setObjVal! "rows_after" (.arr reverted)
+    expectRejection (nonbusy filename revertedRows) "durable rows differ from the scenario's delivery and reservation outcomes"
+  return coverage
+
 private def checked (result : Except String α) : IO α :=
   match result with
   | .ok value => pure value
@@ -859,7 +969,7 @@ def main (args : List String) : IO Unit := do
   let busy :: reconciliationDir :: diagnosticDir :: external := args |
     throw <| IO.userError "expected busy, reconciliation and diagnostic evidence directories"
   let available ← loadBusy busy
-  let reconciliation ← load reconciliationDir nonbusy
+  let reconciliation ← load reconciliationDir nonbusyWithControls
   let diagnostic ← DeliveryDiagnostics.loadLocal diagnosticDir
   let localCases := available ++ reconciliation ++ diagnostic
   match external with
