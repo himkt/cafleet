@@ -24,6 +24,32 @@ private def checkTheorem (name : Name) (statement : Syntax) : Elab.Term.TermElab
     throwError "{name} is missing the spec_entry label"
 
 run_cmd Elab.Command.liftTermElabM do
+  checkTheorem `Runtime.rejectsChangedEffects (← `(
+    ∀ {scenario : Runtime.Scenario} {state : Runtime.State} {turns : List Runtime.Turn}
+      {observed altered : Runtime.Observation},
+      Runtime.Accepts scenario state turns observed →
+      altered.effects ≠ observed.effects → ¬ Runtime.Accepts scenario state turns altered))
+  checkTheorem `Runtime.noTurnsAfterCompletion (← `(
+    ∀ (scenario : Runtime.Scenario) (state : Runtime.State) (result : Runtime.Completion),
+      state.phase = .done result → ∀ (turn : Runtime.Turn) (after : Runtime.State)
+        (effects : List Runtime.Effect), Runtime.step scenario state turn ≠ .ok (after, effects)))
+  checkTheorem `Runner.Checked.run_checked (← `(
+    ∀ {initial final : Runner.Checked.State} {turns : List Runner.Checked.Turn}
+      {effects : List Runner.Effect} {steps : List Runner.Planning.StepView},
+      Runner.Checked.run initial turns = .ok (final, effects, steps) →
+      Runner.Planning.run initial.planning (turns.map Prod.fst) = .ok (final.planning, effects, steps) ∧
+      Runner.WriteBoundary.replay initial.planning.runner initial.ledger turns =
+        .ok ⟨final.planning.runner, effects, final.ledger⟩))
+  checkTheorem `Runner.WriteBoundary.checkTurn_validated (← `(
+    ∀ {ledger : Runner.WriteBoundary.Ledger} {before : Runner.State} {turn : Runner.Turn}
+      {receipts : List Runner.WriteBoundary.Receipt} {checked : Runner.WriteBoundary.CheckedTurn},
+      Runner.WriteBoundary.checkTurn ledger before turn receipts = .ok checked →
+      Runner.step before turn checked.effects checked.state ∧
+        (Runner.WriteBoundary.issued before turn).map Runner.WriteBoundary.Issue.effect =
+          checked.effects.filter Runner.WriteBoundary.notificationEffect ∧
+        Runner.WriteBoundary.ValidatedIssues turn (Runner.WriteBoundary.issued before turn) receipts))
+
+run_cmd Elab.Command.liftTermElabM do
   checkTheorem `Layout.admission (← `(
     ∀ (height count slot : Nat), 0 < count →
       ((count ≤ 8 ∧ height / count ≥ slot) ↔ (count ≤ 8 ∧ count * slot ≤ height))))

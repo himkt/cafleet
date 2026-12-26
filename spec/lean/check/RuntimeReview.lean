@@ -92,6 +92,54 @@ private def checkRuntimeDebounce : IO Unit := do
 #eval checkRuntimeSequence
 #eval checkRuntimeDebounce
 
+private def shutdownStart : Runtime.State :=
+  { durable := reviewRuntime [], phase := .live }
+
+private def shutdownTurns : List Runtime.Turn := [
+  ⟨1, reviewTime.stamp, .stop ⟨.signal, none, [], none, none⟩⟩,
+  ⟨4001, reviewTime.stamp, .service none (some {
+    reap := some (.ok none)
+    close := some (.ok ())
+    flushed := some (.ok 0)
+    joinedAt := some 4001
+    restored := some (.ok ())
+    cleanupCommit := some (.ok ())
+  })⟩]
+
+private def shutdownResult : Runtime.Completion :=
+  .terminated 1 none ["native exit remains unconfirmed"]
+
+private def shutdownVisible : Runtime.Visible :=
+  ⟨reviewRun, [], [], [], [], false, ["native exit remains unconfirmed"], 0, 0, 0, false, none⟩
+
+private def shutdownEffects : List Runtime.Effect := [
+  .holdProgrammaticInput, .waitChildUntil 2001, .closePty, .displayUntil 3001,
+  .stopWriter 4001 4051, .restoreTerminal, .cleanupTransaction 4001, .releaseOwnership,
+  .complete shutdownResult]
+
+private def shutdownObserved : Runtime.Observation :=
+  .completed shutdownEffects shutdownVisible shutdownResult
+
+private theorem shutdownAccepts : Runtime.Accepts attached shutdownStart shutdownTurns shutdownObserved :=
+  ⟨.initial (reviewRuntime []) 0 false [] shutdownStart rfl, rfl⟩
+
+example : Conformance.Accepts (.runtime attached) (.runtime shutdownStart)
+    (shutdownTurns.map Conformance.Turn.runtime) (.runtime shutdownObserved) :=
+  ⟨shutdownTurns, rfl, shutdownAccepts⟩
+
+example : ¬ Conformance.Accepts (.runtime attached) (.runtime shutdownStart)
+    (shutdownTurns.map Conformance.Turn.runtime)
+    (.runtime (.completed shutdownEffects.dropLast shutdownVisible shutdownResult)) := by
+  rintro ⟨turns, equal, accepted⟩
+  have same := List.map_injective (f := Conformance.Turn.runtime) (fun _ _ h =>
+    Conformance.Turn.runtime.inj h) equal
+  subst turns
+  exact Runtime.rejectsChangedEffects shutdownAccepts (by decide) accepted
+
+example : Runtime.runObservation attached shutdownStart
+    (shutdownTurns ++ [⟨4002, reviewTime.stamp, .service none none⟩]) =
+    .error "runtime invocation already completed" := rfl
+
 private def uncertainInput : Events.InputRow :=
   ⟨⟨9, 7, .uncertain, none, some .profile, none, none⟩,
     "operation", "prompt", String.ofList (List.replicate 64 'a'), reviewTime.stamp, reviewTime.stamp, none⟩
