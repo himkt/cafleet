@@ -92,11 +92,20 @@ def Entry.advance (entry : Entry) (transition : Input.Step entry.identity entry.
     (zero : event.attempts = 0 := by rfl) : Entry :=
   entry.advanceGroup transition none zero
 
+inductive AdmissionGate where
+  | unavailable | candidate | visibleInteraction | obscuredInteraction | composerEmpty | geometry | unknown
+  deriving DecidableEq
+
+structure AdmissionRetry where
+  gate : AdmissionGate
+  nextAt : Nat
+
 structure PendingAdmission where
   key : OperationKey
   payload : Submission
   digest : String
   reason : String
+  retry : Option AdmissionRetry := none
 
 structure State where
   entries : List Entry := []
@@ -180,6 +189,18 @@ private def Context.interaction (context : Context) : Delivery.Interaction :=
 private def Context.deliveryInteraction (context : Context) : Delivery.Interaction :=
   let interaction := context.interaction
   if interaction == .clear && context.structuralMenu then .openForm else interaction
+
+private def Context.admissionGate (context : Context) (kind : Input.Kind) : AdmissionGate :=
+  if !context.observerReady then .unavailable else
+  match context.interaction with
+  | .candidate => .candidate
+  | .openForm => .visibleInteraction
+  | .obscured => .obscuredInteraction
+  | .clear =>
+    let geometry := Detector.geometry context.scenario.backend
+    if context.editorEligible kind then .composerEmpty
+    else if context.snapshot.rows < geometry.minRows || context.snapshot.cols < geometry.minCols then .geometry
+    else .unknown
 
 @[spec_entry] def verifyMeasuredInteraction (context : Context) (payload : Submission)
     (verification : Verification) (submittedEpisode : Option Nat) (acquiredAt now : Nat) : Bool := Id.run do
@@ -553,6 +574,9 @@ private def hold (key : OperationKey) (reason : String) : Emission state :=
 
 private def reconcileAdmission (state : State) (context : Context) (turn : Turn)
     (pending : PendingAdmission) : Except String (ChangeSet state) := do
+  let gate := context.admissionGate pending.payload.kind
+  if pending.retry.any (fun retry => retry.gate == gate && turn.now < retry.nextAt) then
+    return .same state
   let exchanged := exchange context turn (.lookupAdmission pending.key)
   let effect := Emission.receipt exchanged.id exchanged.request
   let cleared := {state with pendingAdmission := none}
@@ -571,7 +595,9 @@ private def reconcileAdmission (state : State) (context : Context) (turn : Turn)
     | .receipt (some _) _ => .conflict
     | _ => .unavailable
   match Input.resolveDeferredAdmission .back lookup with
-  | .retain => return .same state [effect]
+  | .retain =>
+    let waiting := {state with pendingAdmission := some {pending with retry := some ⟨gate, turn.now + 100⟩}}
+    return ⟨waiting, .same rfl, [effect], .same rfl rfl⟩
   | .discard => return ⟨cleared, .same rfl, [effect], .same rfl rfl⟩
   | .fence => return fenced
   | .enqueue id position =>
@@ -667,7 +693,7 @@ private def intake (state : State) (context : Context) (turn : Turn)
     let response := exchanged.response
     if response == .processLost then return .same state [effect]
     if response == .noResponse || response == .storage (.lostReply false) then
-      let pending := { state with pendingAdmission := some ⟨key, payload, identity.digest, reason⟩ }
+      let pending := {state with pendingAdmission := some {key, payload, digest := identity.digest, reason}}
       return ⟨pending, .same rfl, [effect, hold key "deferred reservation lookup is pending"], .same rfl rfl⟩
     match transaction response with
     | .committed =>
