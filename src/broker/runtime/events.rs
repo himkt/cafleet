@@ -1594,23 +1594,49 @@ mod tests {
     }
 
     #[test]
-    fn immediate_result_preserves_uncertainty_on_either_side_of_reconciliation() {
-        for timing in ["settle first", "publish first"] {
+    fn stopped_result_preserves_uncertainty_on_either_side_of_reconciliation() {
+        let cases = [
+            ("immediate settle first", false, true),
+            ("immediate publish first", false, false),
+            ("deferred settle first", true, true),
+            ("deferred publish first", true, false),
+        ];
+        for (timing, deferred, settle_first) in cases {
             let mut fixture = Fixture::new();
             let owner = fixture.activate();
-            let id = fixture.stopped(&owner, "immediate", InputKind::Prompt);
-            let mut result = stopped_result(owner.run_id, id);
-            if timing == "settle first" {
+            let (id, method, reason, stage, stop) = if deferred {
+                let id = fixture
+                    .input(&owner, "deferred", InputKind::Prompt)
+                    .input_id;
+                let conn = &mut fixture.conn;
+                requeue_zero_byte_immediate(conn, &owner, id, "composer_busy").unwrap();
+                let method = DeliveryMethod::Fallback;
+                let reason = Some("submission_plan_unavailable");
+                begin_deferred_attempt(conn, &owner, id, method, reason).unwrap();
+                let stop = StopCause::ShortWrite;
+                record_input_uncertain(conn, &owner, id, stop).unwrap();
+                (id, method, reason, "partial", stop)
+            } else {
+                let id = fixture.stopped(&owner, "immediate", InputKind::Prompt);
+                (
+                    id,
+                    DeliveryMethod::Profile,
+                    None,
+                    "unknown",
+                    StopCause::WriteFailed,
+                )
+            };
+            let mut result = ObservedTransition {
+                cause_json: Some(input_delivery_result_cause(id, stage, Some(stop))),
+                ..stopped_result(owner.run_id, id)
+            };
+            if settle_first {
                 fixture.reconcile_submitted(&owner, id);
             }
             let pending = unpublished_delivery_results(&fixture.reopen(), owner.run_id).unwrap();
-            assert_eq!(
-                pending,
-                [(id, "unknown", Some(StopCause::WriteFailed))],
-                "{timing}"
-            );
+            assert_eq!(pending, [(id, "unknown", Some(stop))], "{timing}");
             let first = insert(&mut fixture, &result);
-            if timing == "publish first" {
+            if !settle_first {
                 fixture.reconcile_submitted(&owner, id);
             }
             let reader = fixture.reopen();
@@ -1629,15 +1655,15 @@ mod tests {
             );
             let payload = event.payload_json;
             assert_eq!(payload["source"], "runner_lifecycle", "{timing}");
-            assert_eq!(payload["cause"], json!({"kind":"write_failed"}), "{timing}");
+            assert_eq!(payload["cause"], json!({"kind":stop.as_str()}), "{timing}");
             assert_eq!(payload["input_id"], id, "{timing}");
             assert_eq!(
                 payload["delivery"],
-                json!({"status":"uncertain","method":"profile","reason":null}),
+                json!({"status":"uncertain","method":method.as_str(),"reason":reason}),
                 "{timing}"
             );
             assert_key_order(&payload["delivery"], &["status", "method", "reason"]);
-            assert_eq!(payload["stage"], "unknown", "{timing}");
+            assert_eq!(payload["stage"], stage, "{timing}");
             assert_eq!(
                 payload.get("director_action"),
                 Some(&Value::Null),

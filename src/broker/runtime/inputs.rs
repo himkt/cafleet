@@ -771,7 +771,7 @@ mod tests {
     }
 
     #[test]
-    fn deferred_reconciliation_preserves_the_attempt_and_replays_only_zero_bytes() {
+    fn deferred_reconciliation_preserves_the_original_stop_for_replay() {
         let mut fixture = Fixture::new();
         let owner = fixture.activate();
         let id = fixture.input(&owner, "fallback", InputKind::Exec).input_id;
@@ -806,7 +806,7 @@ mod tests {
         );
         assert_eq!(
             unpublished_delivery_results(&reader, owner.run_id).unwrap(),
-            [(id, "zero_bytes", None)]
+            [(id, "unknown", Some(StopCause::ShortWrite))]
         );
     }
 

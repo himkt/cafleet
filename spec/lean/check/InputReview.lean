@@ -882,6 +882,18 @@ private def checkQueuedReconciliation : IO Unit := do
   expect "queued reconciliation settles the original ready receipt" settled.input.receipts
     [{ head with row := .settled .notSubmitted }, follower]
   expect "queued reconciliation neither publishes a delivery result nor writes" (publications effects, writes effects) ([], [])
+  let stopped := Input.Row.settled .notSubmitted
+  let metadata := { follower.metadata with method := none, reason := some "runner_stopped" }
+  let cancel : Request := .receipt (.deferred follower.identity (.settle .ready) metadata)
+  let shutdown : Turn := {
+    now := 3, owner := turn.owner, wallStamp := stamp
+    shutdown := true, nativeExit := some (.code 0), cleanupComplete := true }
+  let (finished, effects) ← evaluate "shutdown after explicit queue cancellation" settled
+    (respond settled shutdown cancel (.storage .committed))
+  expect "shutdown publishes only the automatically stopped follower" (publications effects)
+    [.inputResult follower.key stopped (some "runner_stopped") metadata]
+  expect "shutdown retains explicit cancellation metadata" finished.input.receipts
+    [{ head with row := stopped }, { follower with row := stopped, metadata := metadata }]
 
 private def checkOrderlyShutdown : IO Unit := do
   let opening ← fixtureItem commonQueue.turns 0
