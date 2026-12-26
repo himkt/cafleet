@@ -18,10 +18,20 @@ jobs:
       contents: write
     outputs:
       version: ${{ steps.draft.outputs.version }}
+      matrix: ${{ steps.targets.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.merge_commit_sha }}
+      - id: targets
+        name: Define release targets and native runners
+        env:
+          matrix: >-
+            {"include":[
+            {"target":"aarch64-apple-darwin","bottle_tag":"arm64_sonoma","runner":"macos-15"},
+            {"target":"x86_64-unknown-linux-musl","bottle_tag":"x86_64_linux","runner":"ubuntu-26.04"},
+            {"target":"aarch64-unknown-linux-musl","bottle_tag":"arm64_linux","runner":"ubuntu-26.04-arm"}]}
+        run: printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
       - id: draft
         name: Create the draft release with generated notes
         run: |
@@ -35,19 +45,14 @@ jobs:
   build:
     needs: create
     strategy:
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            bottle_tag: arm64_sonoma
-          - target: x86_64-unknown-linux-musl
-            bottle_tag: x86_64_linux
-          - target: aarch64-unknown-linux-musl
-            bottle_tag: arm64_linux
+      matrix: ${{ fromJSON(needs.create.outputs.matrix) }}
     runs-on: ubuntu-26.04
     permissions:
-      contents: write
+      contents: read
     env:
       version: ${{ needs.create.outputs.version }}
+      release_target: ${{ matrix.target }}
+      bottle_tag: ${{ matrix.bottle_tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,36 +60,123 @@ jobs:
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           experimental: true
-      - run: rustup target add ${{ matrix.target }}
-      - name: Install cargo-zigbuild
-        run: pipx install cargo-zigbuild
-      - name: Build the release binary (zig-linked cross-compile)
-        run: cargo zigbuild --release --target ${{ matrix.target }}
-      - name: Package and upload the release archive and bottle
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Provision cross tools and locked release dependencies
+        shell: bash
         run: |
-          release_dir="target/${{ matrix.target }}/release"
-          archive="cafleet-v${version}-${{ matrix.target }}.tar.gz"
-          tar -czf "$archive" -C "$release_dir" cafleet
-          gh release upload "$version" "$archive" --clobber
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          rustup target add "$release_target"
+          cargo install cargo-zigbuild --locked --root "$RUNNER_TEMP/cross-tools"
+          mkdir -p "$RUNNER_TEMP/release-source" "$RUNNER_TEMP/release-cargo"
+          git archive HEAD Cargo.toml Cargo.lock build.rs src crates spec/schema.sql \
+            assets/skills assets/presets assets/extensions | tar -x -C "$RUNNER_TEMP/release-source"
+          CARGO_HOME="$RUNNER_TEMP/release-cargo" cargo fetch --locked --target "$release_target" \
+            --manifest-path "$RUNNER_TEMP/release-source/Cargo.toml"
+      - name: Build the staged release offline
+        shell: bash
+        run: |
+          rust_root="$(dirname "$(dirname "$(rustup which cargo)")")"
+          zig_root="$(dirname "$(realpath "$(mise which zig)")")"
+          sudo bwrap --unshare-net --unshare-pid --unshare-ipc --unshare-uts --clearenv \
+            --ro-bind /usr /usr --symlink usr/bin /bin \
+            --ro-bind /lib /lib --ro-bind /lib64 /lib64 \
+            --ro-bind /etc/alternatives /etc/alternatives \
+            --proc /proc --dev /dev --tmpfs /tmp --dir /home/build \
+            --ro-bind "$rust_root" /tools/rust --ro-bind "$zig_root" /tools/zig \
+            --ro-bind "$RUNNER_TEMP/cross-tools" /tools/cross \
+            --bind "$RUNNER_TEMP/release-cargo" /cargo \
+            --bind "$RUNNER_TEMP/release-source" /source \
+            --setenv HOME /home/build --setenv CARGO_HOME /cargo \
+            --setenv PATH /tools/rust/bin:/tools/zig:/tools/cross/bin:/usr/bin \
+            --chdir /source /usr/bin/bash -ec '
+              for tool in lean lake mise rustup; do
+                if command -v "$tool"; then
+                  printf "Unexpected tool in the release build: %s\n" "$tool" >&2
+                  exit 1
+                fi
+              done
+              exec cargo zigbuild --release --locked --offline --target "$1"
+            ' bash "$release_target"
+      - id: package
+        name: Package the release archive and bottle
+        env:
+          binary: ${{ runner.temp }}/release-source/target/${{ matrix.target }}/release/cafleet
+        shell: bash
+        run: |
+          mkdir -p packages
+          archive="packages/cafleet-v${version}-${release_target}.tar.gz"
+          bottle="packages/cafleet-${version}.${bottle_tag}.bottle.tar.gz"
+          install -D -m 0755 "$binary" "$RUNNER_TEMP/archive/cafleet"
+          install -D -m 0755 "$binary" "$RUNNER_TEMP/keg/cafleet/$version/bin/cafleet"
+          tar -czf "$archive" -C "$RUNNER_TEMP/archive" cafleet
+          tar -czf "$bottle" -C "$RUNNER_TEMP/keg" cafleet
+          printf 'binary=%s\narchive=%s\nbottle=%s\n' "$binary" "$archive" "$bottle" >> "$GITHUB_OUTPUT"
+      - name: Verify both packages against the build
+        env:
+          binary: ${{ steps.package.outputs.binary }}
+          archive: ${{ steps.package.outputs.archive }}
+          bottle: ${{ steps.package.outputs.bottle }}
+        run: >-
+          python3 .github/scripts/verify_release_packages.py
+          "$release_target" "$bottle_tag" "$version" "$binary" "$archive" "$bottle"
+      - name: Exercise release package rejection
+        env:
+          binary: ${{ steps.package.outputs.binary }}
+          archive: ${{ steps.package.outputs.archive }}
+          bottle: ${{ steps.package.outputs.bottle }}
+        run: >-
+          python3 .github/scripts/test_release_packages.py .github/scripts/verify_release_packages.py
+          "$release_target" "$bottle_tag" "$version" "$binary" "$archive" "$bottle"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: packages-${{ matrix.target }}
+          path: packages/*.tar.gz
+          if-no-files-found: error
 
-          bottle="cafleet-${version}.${{ matrix.bottle_tag }}.bottle.tar.gz"
-          mkdir -p "keg/cafleet/${version}/bin"
-          cp "$release_dir/cafleet" "keg/cafleet/${version}/bin/cafleet"
-          tar -czf "$bottle" -C keg cafleet
-          gh release upload "$version" "$bottle" --clobber
+  verify:
+    needs: [create, build]
+    strategy:
+      matrix: ${{ fromJSON(needs.create.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    permissions: {}
+    env:
+      version: ${{ needs.create.outputs.version }}
+      release_target: ${{ matrix.target }}
+      bottle_tag: ${{ matrix.bottle_tag }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: packages-${{ matrix.target }}
+          path: packages
+      - name: Run the packaged executable on its target
+        shell: bash
+        run: |
+          test -f "packages/cafleet-${version}.${bottle_tag}.bottle.tar.gz"
+          scratch="$(mktemp -d)"
+          trap 'rm -rf "$scratch"' EXIT
+          tar -xzf "packages/cafleet-v${version}-${release_target}.tar.gz" -C "$scratch" cafleet
+          "$scratch/cafleet" --version > "$scratch/actual" 2> "$scratch/stderr"
+          test ! -s "$scratch/stderr"
+          printf 'cafleet %s\n' "$version" > "$scratch/expected"
+          cmp "$scratch/expected" "$scratch/actual"
 
   publish:
     needs:
       - create
-      - build
+      - verify
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Publish the release
-        run: gh release edit "$version" --draft=false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: packages-*
+          path: packages
+      - name: Upload the checked packages and publish the release
+        shell: bash
+        run: |
+          gh release upload "$version" packages/*/*.tar.gz --clobber
+          gh release edit "$version" --draft=false
         env:
           version: ${{ needs.create.outputs.version }}
           GH_REPO: ${{ github.repository }}
