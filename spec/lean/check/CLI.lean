@@ -587,6 +587,46 @@ private def readEvidence (file : System.FilePath) : IO String := do
     | throw <| IO.userError s!"{file}: invalid UTF-8"
   return source
 
+private def replayCaptureWrites (source : String) : Except String Nat := do
+  let records ← (← Json.parse source).getArr?
+  let mut seen := []
+  for record in records do
+    unless (← record.getObj?).size == 8 do throw "unexpected capture write record fields"
+    let fault ← field record "fault" Json.getStr?
+    if seen.contains fault then throw s!"duplicate capture write fault {fault}"
+    let detail ← field record "detail" Json.getStr?
+    let writer ← match fault with
+      | "broken-pipe" => pure Formatting.WriteResult.brokenPipe
+      | "other" => pure (.failed detail)
+      | _ => throw s!"unknown capture write fault {fault}"
+    let bytes (name : String) := field record name (fun value => value.getStr?.bind decodeHex)
+    let evidence : Evidence.CliWriterObservation := {
+      attempted := ← bytes "attempted"
+      acceptedCount := ← field record "accepted_count" Json.getNat?
+      remaining := ← bytes "remaining"
+      writer
+      observed := ⟨← field record "status" Json.getNat?, ← bytes "accepted", ← bytes "stderr"⟩
+    }
+    unless evidence.acceptedCount > 0 && !evidence.remaining.isEmpty do
+      throw s!"{fault}: expected a partial write before suffix failure"
+    let rendered := Formatting.Result.capture (Formatting.stripAnsi "old\r\x1b[31m雪\x1b[0m\nold\r緑")
+    let check := Evidence.checkCliWriter rendered 0 ""
+    check evidence |>.mapError (fun cause => s!"{fault}: {cause}")
+    let accepted := evidence.observed.stdout
+    let changedPrefix := (ByteArray.empty.push 0) ++ accepted.extract 1 accepted.size
+    requireRejection s!"{fault}: changed accepted prefix" (check {
+      evidence with observed := { evidence.observed with stdout := changedPrefix } })
+    seen := fault :: seen
+  unless seen.length == 2 do throw "expected broken-pipe and other capture write cases"
+  return seen.length
+
+private def runCaptureWrites : IO Unit := do
+  let some directory ← IO.getEnv "CAFLEET_ADAPTER_EVIDENCE" | return
+  let file := System.FilePath.join directory "capture-writes.json"
+  match replayCaptureWrites (← readEvidence file) with
+  | .error cause => throw <| IO.userError s!"{file}: {cause}"
+  | .ok count => IO.println s!"Replayed {count} CLI capture write cases"
+
 private def runSlice (file : String) : IO Unit := do
   let source ← readEvidence file
   let checked : Except String Unit := do
@@ -619,3 +659,4 @@ def main (args : List String) : IO Unit := do
     | .error cause => throw <| IO.userError s!"{dispatchFile}: {cause}"
     | .ok count => IO.println s!"Replayed {count} CLI dispatch cases"
   | _ => throw <| IO.userError "usage: lean --run check/CLI.lean EVIDENCE [PARSER_EVIDENCE [DISPATCH_EVIDENCE]]"
+  runCaptureWrites

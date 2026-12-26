@@ -59,6 +59,7 @@ if [ "$usage_mode" != index ]; then
     cli::tests::cli_dispatch_driver
   cargo test --locked --bin cafleet -- --ignored diagnostic_output_evidence
   cargo test --locked --bin cafleet -- --exact \
+    cli::member::tests::only_a_broken_pipe_ends_capture_successfully_on_write_failure \
     multiplexer::tmux::tests::capture_discards_the_ansi_blank_tail_before_slicing_rows \
     multiplexer::tmux::tests::window_reads_target_concrete_ids_and_preserve_name_bytes \
     multiplexer::tmux::tests::close_pane_closes_only_and_restoration_equalizes_the_requested_window_later \

@@ -63,6 +63,30 @@ def checkCliExchange (evidence : CliComparison) : Except String Unit := do
     | _ => none
   unless requests == evidence.requests do throw "ordered CLI host requests or arguments differ"
 
+structure CliWriterObservation where
+  attempted : ByteArray
+  acceptedCount : Nat
+  remaining : ByteArray
+  writer : Formatting.WriteResult
+  observed : CliBytes
+
+@[spec_entry] def checkCliWriter (result : Formatting.Result) (status : Nat) (diagnostics : String)
+    (evidence : CliWriterObservation) : Except String Unit := do
+  let bytes ← Formatting.render result
+  unless evidence.attempted.data == bytes.data do throw "attempted CLI output bytes differ"
+  let count := evidence.acceptedCount
+  unless count ≤ bytes.size do throw "CLI writer accepted more bytes than attempted"
+  unless evidence.observed.stdout.data == (bytes.extract 0 count).data do
+    throw "accepted CLI output prefix differs"
+  unless evidence.remaining.data == (bytes.extract count bytes.size).data do
+    throw "remaining CLI output suffix differs"
+  if let .written := evidence.writer then
+    unless count == bytes.size do throw "successful CLI write left bytes unwritten"
+  let completion := Formatting.finish status diagnostics evidence.writer
+  unless evidence.observed.exitCode == completion.exitCode do throw "CLI writer exit status differs"
+  unless evidence.observed.stderr.data == completion.stderr.toUTF8.data do
+    throw "CLI writer stderr bytes differ"
+
 inductive RetryBranch where
   | untouchedDraft
   | submittedIntermediate

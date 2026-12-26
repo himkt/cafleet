@@ -230,7 +230,7 @@ private def rowOrder (rows : List Storage.MessageRow) : Bool :=
   rows.all (fun row => row.id > 0 && row.sender > 0 && row.recipient > 0) &&
     (rows.zip rows.tail).all fun (first, second) => first.id < second.id
 
-private def checkRetirement (takeover : Bool) (observed : Json) (after : List Storage.MessageRow) :
+private def checkRetirement (takeover : Bool) (observed : Json) (before after : List Storage.MessageRow) :
     Except String Unit := do
   closed observed ["reserved_at", "attempted_at", "status_timestamp", "rows_at_retirement"] ["created_at"]
   let rows ← atField observed "rows_at_retirement" (array row)
@@ -251,7 +251,11 @@ private def checkRetirement (takeover : Bool) (observed : Json) (after : List St
     unless created == .str reserved.createdAt do throw "retired message creation time differs"
   let reservation : Queue.Reservation :=
     ⟨reserved.recipient, reserved.id, reserved.previewTotal, reserved.previewWritten, reservedAt⟩
-  (Queue.checkProgress reservation false).mapError (·.message)
+  let expectedRows ← if before.any (Queue.matchesReservation reservation) then pure before
+    else (Queue.reserve before reservation).mapError (·.message)
+  unless rows == expectedRows do
+    throw "retirement snapshot omits or changes rows beyond the observed reservation"
+  (Queue.validate rows reservation).mapError (·.message)
   let attempt := attemptedAt.map fun stamp => (⟨reservation, stamp⟩ : Queue.Attempt)
   let (expected, retiredId) ← (Queue.retire rows reserved.recipient attempt).mapError (·.message)
   unless retiredId == some reserved.id && statusAt == attemptedAt.getD reservedAt &&
@@ -814,7 +818,7 @@ private def nonbusy (filename : String) (value : Json) : Except String Coverage 
     checkTransactions role scenario phases hostRequests attempts after
   match scenario with
   | .liveRetirement | .recoveryRetirement =>
-    checkRetirement (scenario == .recoveryRetirement) (← observed.getObjVal? "retirement_timestamps") after
+    checkRetirement (scenario == .recoveryRetirement) (← observed.getObjVal? "retirement_timestamps") before after
   | .resizeInvalidation =>
     checkResize role (← observed.getObjVal? "pane_resize") (← observed.getObjVal? "editor_frame")
   | .laterQueuedRows => checkLaterRows role (← observed.getObjVal? "later_row_identity") before after

@@ -2650,21 +2650,71 @@ exec /bin/sleep 8"#,
 
     #[test]
     fn only_a_broken_pipe_ends_capture_successfully_on_write_failure() {
-        struct Fail(io::ErrorKind);
+        use crate::digest::hex;
+        use serde_json::json;
+
+        const DETAIL: &str = "output unavailable";
+
+        struct Fail {
+            error: io::ErrorKind,
+            attempts: Vec<Vec<u8>>,
+            accepted: Vec<u8>,
+        }
+
         impl Write for Fail {
-            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-                Err(io::Error::new(self.0, "output unavailable"))
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.attempts.push(bytes.to_vec());
+                if self.attempts.len() == 1 {
+                    self.accepted.push(bytes[0]);
+                    return Ok(1);
+                }
+                Err(io::Error::new(self.error, DETAIL))
             }
             fn flush(&mut self) -> io::Result<()> {
-                Ok(())
+                panic!("capture flushed after a failed write")
             }
         }
-        let send = |kind| write_member_capture(&mut Fail(kind), capture(false), true, now);
-        send(io::ErrorKind::BrokenPipe).unwrap();
-        assert_eq!(
-            send(io::ErrorKind::Other).unwrap_err().message(),
-            "failed to write output: output unavailable"
-        );
+
+        let expected = "雪\n緑".as_bytes();
+        let mut records = Vec::new();
+        for (fault, error, expected_status, expected_stderr) in [
+            ("broken-pipe", io::ErrorKind::BrokenPipe, 0, ""),
+            (
+                "other",
+                io::ErrorKind::Other,
+                1,
+                "Error: failed to write output: output unavailable\n",
+            ),
+        ] {
+            let mut out = Fail {
+                error,
+                attempts: Vec::new(),
+                accepted: Vec::new(),
+            };
+            let (status, stderr) = match write_member_capture(&mut out, capture(false), false, now)
+            {
+                Ok(()) => (0, String::new()),
+                Err(error) => (error.exit_code(), format!("Error: {}\n", error.message())),
+            };
+            assert_eq!(out.attempts, [expected, &expected[1..]], "{fault}");
+            assert_eq!(out.accepted, expected[..1], "{fault}");
+            assert_eq!(status, expected_status, "{fault}");
+            assert_eq!(stderr, expected_stderr, "{fault}");
+            records.push(json!({
+                "attempted": hex(&out.attempts[0]),
+                "accepted_count": out.accepted.len(),
+                "accepted": hex(&out.accepted),
+                "remaining": hex(&out.attempts[1]),
+                "fault": fault,
+                "detail": DETAIL,
+                "status": status,
+                "stderr": hex(stderr.as_bytes()),
+            }));
+        }
+        if let Some(directory) = std::env::var_os("CAFLEET_ADAPTER_EVIDENCE") {
+            let path = std::path::Path::new(&directory).join("capture-writes.json");
+            serde_json::to_writer(std::fs::File::create(path).unwrap(), &records).unwrap();
+        }
     }
 
     #[test]
