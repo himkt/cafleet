@@ -201,7 +201,8 @@ private def checkDirectorRetirement : IO Unit := do
   let delete : Cli.Fleet.DeleteEvidence := {
     canonicalDatabase := canonical, now := 0, signalMask := ⟨0, []⟩, maskSetup := .ok ()
     rounds := [⟨.unchanged, [⟨pane.filename, 0, .held 10, none⟩]⟩]
-    layoutLock := [⟨layout.filename, 0, .held 11, none⟩], cleanup := [], finalCommit := .ok () }
+    layoutLock := [⟨layout.filename, 0, .held 11, none⟩], preflight := .ok ()
+    cleanup := [], finalCommit := .ok () }
   let args := ["fleet", "delete", "1", "--json"]
   let failedDelete := invoke args { input with fleet := { delete := some {
     delete with finalCommit := .error "injected fleet finalization failure" } } }
@@ -216,8 +217,28 @@ private def checkDirectorRetirement : IO Unit := do
   expectExact "fleet delete: committed retirement detaches the Director and preserves the successor"
     (commits deleted, deleted.storage.sessions.map (·.fleet), deleted.storage.messages)
     (["fleet deregistration"], [none], [retired reserved, successor])
+  let noWorkers := invoke args { input with fleet := { delete := some {
+    delete with preflight := .error "multiplexer executable missing" } } }
+  expectExact "fleet delete: no concrete workers need multiplexer preflight"
+    (noWorkers.exitCode, noWorkers.missingEvidence, commits noWorkers,
+      (requests noWorkers).any (·.1 == "preflight fleet multiplexer"))
+    (0, none, ["fleet deregistration"], false)
+  let refreshed := { rows with placements := [{ placement with windowName := some "renamed" }] }
+  let staleRetry (atMs : Nat) : Cli.Fleet.DeleteEvidence := { delete with
+    rounds := [⟨.fresh refreshed [], [⟨pane.filename, 0, .held 10, none⟩]⟩,
+      ⟨.unchanged, [⟨pane.filename, atMs, .held 12, none⟩]⟩]
+    layoutLock := [⟨layout.filename, atMs, .held 11, none⟩] }
+  let retried := invoke args { input with fleet := { delete := some (staleRetry 50) } }
+  expectExact "fleet delete: a stale acquired identity releases its lock before retrying at 50 ms"
+    (retried.exitCode, retried.missingEvidence, commits retried,
+      (requests retried).filter (fun entry => entry.1 == "wait for fleet placement retry"))
+    (0, none, ["fleet deregistration"], [("wait for fleet placement retry", ["50"])])
+  let early := invoke args { input with fleet := { delete := some (staleRetry 49) } }
+  expectExact "fleet delete: a premature stale retry issues no second flock and commits nothing"
+    (early.completeEvidence, (requests early).countP (·.1 == "flock lock descriptor"), commits early)
+    (false, 1, [])
   let worker : Storage.PlacementRow :=
-    { placement with member := 3, windowId := some "@2", paneId := some "%6" }
+    { placement with member := 3, server := "/worker-mux", windowId := some "@2", paneId := some "%6" }
   let workerRows := { rows with placements := [placement, worker] }
   let late := invoke args { input with fleet := { delete := some {
     delete with finalRead := .fresh workerRows [] } } }
@@ -242,6 +263,16 @@ private def checkDirectorRetirement : IO Unit := do
     rounds := [⟨.unchanged, locks.mergeSort (fun a b => a.path ≤ b.path)⟩]
     cleanup := [(3, cleanup)], finalCommit := .error "injected fleet finalization failure" }
   let workerInput := { input with common := { input.common with rows := workerRows } }
+  let missing := invoke args { workerInput with fleet := { delete := some {
+    deleteWithWorker with preflight := .error "multiplexer executable missing" } } }
+  failWithoutOutput "fleet delete: preflight failure stops before worker cleanup"
+    "multiplexer executable missing" missing
+  expectExact "fleet delete: preflight fails once on the Director server before shutdown, recovery or effects"
+    ((requests missing).filter (fun entry => [
+      "preflight fleet multiplexer", "revalidate member before cleanup", "request runner shutdown",
+      "recover member run", "multiplexer command"
+      ].contains entry.1), commits missing, missing.storage.placements, missing.storage.messages)
+    ([("preflight fleet multiplexer", ["1", "tmux", "/tmux"])], [], workerRows.placements, rows.messages)
   let additionalRows := { workerRows with
     members := workerRows.members ++ [⟨4, 1, "late", "", stamp.stamp, "active"⟩]
     placements := workerRows.placements ++ [{ worker with member := 4, paneId := some "%7" }] }
@@ -264,6 +295,47 @@ private def checkDirectorRetirement : IO Unit := do
     (["member deregistration"], ["active", "deregistered"], [some "%5"])
   expectExact "fleet delete: rollback preserves the Director binding and pending messages"
     (partiallyDeleted.storage.sessions.map (·.fleet), partiallyDeleted.storage.messages) ([some 1], rows.messages)
+  expectExact "fleet delete: one preflight pins the Director server for worker close and layout restoration"
+    ((requests partiallyDeleted).filter (fun entry =>
+      entry.1 == "preflight fleet multiplexer" || entry.1 == "multiplexer command"))
+    [("preflight fleet multiplexer", ["1", "tmux", "/tmux"]),
+      ("multiplexer command", closeArgv), ("multiplexer command", restoreArgv)]
+  let failedRestore : Multiplexer.HostObservation :=
+    ⟨⟨restoreArgv, some 5000, true⟩, 0, .aggregate (.binaryNotFound "restore executable missing")⟩
+  let warned := invoke args { workerInput with fleet := { delete := some {
+    deleteWithWorker with cleanup := [(3, { cleanup with restore := [failedRestore] })] } } }
+  expectExact "fleet delete: partial failure emits the restoration warning after restoring the signal mask"
+    (warned.exitCode, warned.missingEvidence, commits warned, warned.effects.filterMap fun effect =>
+      match effect with
+      | .request "restore termination signal mask" _ => some "restore mask"
+      | .stderr bytes =>
+        let output := String.fromUTF8Lossy bytes
+        if output.startsWith "Member 3 was deregistered; optional layout restoration failed:" then some "warning"
+        else if output.startsWith "Error: injected fleet finalization failure" then some "finalization error"
+        else none
+      | _ => none)
+    (1, none, ["member deregistration"], ["restore mask", "warning", "finalization error"])
+  let [first, second] := locks.mergeSort (fun a b => a.path ≤ b.path)
+    | throw <| IO.userError "fleet delete: expected two pane locks"
+  let busyLocks : List Cli.Fleet.LockObservation := [first,
+    ⟨second.path, 4950, .busy, some 13⟩, ⟨second.path, 5000, .busy, some 14⟩]
+  let interrupted := invoke args { workerInput with fleet := { delete := some {
+    deleteWithWorker with deferredSignals := [.term], rounds := [⟨.unchanged, busyLocks⟩] } } }
+  expectExact "fleet delete: SIGTERM waits while acquiring the second pane lock"
+    (interrupted.exitCode, interrupted.missingEvidence, interrupted.stdout.data, commits interrupted)
+    (143, none, #[], [])
+  let .held firstFd := first.result | throw <| IO.userError "fleet delete: expected a held pane lock"
+  expectExact "fleet delete: close failed acquisitions and the first pane lock before restoring SIGTERM"
+    ((requests interrupted).filter (fun entry => ["defer termination signals", "flock lock descriptor",
+      "wait for pane lock retry", "close lock descriptor", "restore termination signal mask",
+      "deliver deferred signal"].contains entry.1))
+    [("defer termination signals", ["SIGINT", "SIGTERM", "SIGHUP"]),
+      ("flock lock descriptor", [first.path, "exclusive", "nonblocking"]),
+      ("flock lock descriptor", [second.path, "exclusive", "nonblocking"]),
+      ("close lock descriptor", [second.path, "13"]), ("wait for pane lock retry", ["5000"]),
+      ("flock lock descriptor", [second.path, "exclusive", "nonblocking"]),
+      ("close lock descriptor", [second.path, "14"]), ("close lock descriptor", [first.path, toString firstFd]),
+      ("restore termination signal mask", []), ("deliver deferred signal", ["SIGTERM"])]
 
 #eval checkDirectorRetirement
 

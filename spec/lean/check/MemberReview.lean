@@ -368,8 +368,11 @@ private def deleteRuntime (status : Lifecycle.RunStatus) : List Events.State :=
   [⟨unrelated, [], [], [], []⟩, ⟨selected, [], [], [], []⟩]
 
 private def runDelete (observed : Cli.Member.DeleteEvidence)
-    (runtime : List Events.State := deleteRuntime .prepared) : Cli.Transition :=
-  let selected := host recordedFleet { delete := fun _ => some observed }
+    (runtime : List Events.State := deleteRuntime .prepared)
+    (termination : Cli.Member.DeleteTermination := {}) : Cli.Transition :=
+  let selected := host recordedFleet {
+    delete := fun _ => some observed
+    deleteTermination := fun _ => termination }
   run ["delete", "2"] { selected with
     common := { selected.common with runtime } }
 
@@ -381,7 +384,7 @@ private def deleteEvidence (retryMs : Nat) (pending : Bool := false) (layoutWait
     { recordedFleet with placements := [directorPlacement, pendingPlacement] }
   let retries : List Cli.Member.LockAttempt := [⟨0, .ok false⟩, ⟨retryMs, .ok true⟩]
   let pendingRead : Cli.Member.TeardownRead := .fresh pendingRows (deleteRuntime .prepared)
-  { paneLocks := if pending then retries ++ [⟨retryMs, .ok true⟩] else retries
+  { paneLocks := if pending then retries ++ [⟨retryMs + 50, .ok true⟩] else retries
     rechecks := if pending then [(1, pendingRead), (2, .unchanged)] else [(1, .unchanged)]
     times, layoutLock := .ok layoutWait, ownerProcess := .ok (.live runner)
     shutdown := shutdownEvidence .complete (retryMs + layoutWait) (5000 + layoutWait)
@@ -464,16 +467,36 @@ private def checkDeleteRunIdentity : IO Unit := do
     expect s!"delete: replacement {label} remains the selected durable run"
       (result.runtime.findSome? (fun state => if state.run.memberId == 2 then some state.run.owner.runId else none))
       (some 9)
-  let retried := runDelete { base with
-    paneLocks := [⟨0, .ok true⟩, ⟨0, .ok true⟩], rechecks := [(0, fresh), (1, .unchanged)]
+  let staleRetry (atMs : Nat) : Cli.Member.DeleteEvidence := { base with
+    paneLocks := [⟨0, .ok true⟩, ⟨atMs, .ok true⟩], rechecks := [(0, fresh), (1, .unchanged)]
     recovery := .ok (.recovered .unchanged) }
+  let retried := runDelete (staleRetry 50)
   complete "delete: reload a replacement after acquiring the original pane lock" retried 0
   let operations := (requests retried).map Prod.fst
-  expect "delete: retry a changed run on the same pane immediately, then close it once"
-    (operations.countP (· == "try pane input lock"), operations.contains "wait for member deletion retry",
-      operations.countP (· == "close member pane")) (2, false, 1)
+  expect "delete: close the replacement pane after a 50 ms retry"
+    ((requests retried).filter (fun request => request.1 == "try pane input lock"),
+      operations.countP (· == "close member pane"))
+    ([("try pane input lock", ["%2", "0", "5000"]),
+      ("try pane input lock", ["%2", "50", "5000"])], 1)
   expect "delete: terminal replacement deregisters without shutdown"
     (operations.contains "shutdown member runtime", commits retried) (false, ["deregister member"])
+  let early := runDelete (staleRetry 49)
+  require "delete: stale acquired identity rejects a retry at 49 ms" (!early.completeEvidence)
+  expect "delete: premature stale retry takes no second lock and commits nothing"
+    ((requests early).countP (·.1 == "try pane input lock"), commits early) (1, [])
+  let terminated := runDelete (staleRetry 50) (deleteRuntime .prepared) { deferredSignals := [.term] }
+  complete "delete: SIGTERM waits for the single stale-retry span" terminated 143
+  expect "delete: release the stale lock, wait, then release the layout and replacement locks before SIGTERM"
+    ((requests terminated).map Prod.fst |>.filter (fun name => [
+      "defer termination signals", "try pane input lock", "release pane input lock",
+      "wait for member deletion retry", "release fleet layout lock", "restore termination signal mask",
+      "deliver deferred signal"].contains name))
+    ["defer termination signals", "try pane input lock", "release pane input lock",
+      "wait for member deletion retry", "try pane input lock", "release fleet layout lock",
+      "release pane input lock", "restore termination signal mask", "deliver deferred signal"]
+  expect "delete: SIGTERM is delivered after durable deregistration and before success output"
+    (commits terminated, stdout terminated, (requests terminated).filter (·.1 == "deliver deferred signal"))
+    (["deregister member"], "", [("deliver deferred signal", ["SIGTERM"])])
 
 private def checkDeleteIncompleteShutdown : IO Unit := do
   let result := runDelete (deleteEvidence 50)
