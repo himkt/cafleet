@@ -202,33 +202,24 @@ fn install_file_extension(
             .map_err(|error| extension_failure(&target, error))?;
         installed.push(target);
     }
-    write_executable_record_with(&extension.dir.join(extension.record), operations)?;
-    Ok(installed)
-}
-
-#[cfg(test)]
-fn write_executable_record(record: &Path) -> Result<(), CafleetError> {
-    write_executable_record_with(
-        record,
-        &mut AssetOperations {
-            write: &mut |path, bytes| std::fs::write(path, bytes),
-            remove: &mut remove_existing_target,
-        },
-    )
-}
-
-fn write_executable_record_with(
-    record: &Path,
-    operations: &mut AssetOperations<'_>,
-) -> Result<(), CafleetError> {
+    let record = extension.dir.join(extension.record);
     let running = std::env::current_exe()
         .and_then(|path| path.canonicalize())
         .map_err(|error| {
             extension_failure(
-                record,
+                &record,
                 format!("cannot resolve the running cafleet: {error}"),
             )
         })?;
+    write_executable_record(&record, &running, operations)?;
+    Ok(installed)
+}
+
+fn write_executable_record(
+    record: &Path,
+    running: &Path,
+    operations: &mut AssetOperations<'_>,
+) -> Result<(), CafleetError> {
     let running = running
         .to_str()
         .ok_or_else(|| extension_failure(record, "the running cafleet path is not valid UTF-8"))?;
@@ -306,68 +297,33 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
 
-    const EXECUTABLE_RECORD: &str = "CAFLEET_TEST_EXECUTABLE_RECORD";
-
-    #[test]
-    #[ignore = "owned executable-record subprocess entry"]
-    fn executable_record_child() {
-        let record = std::env::var_os(EXECUTABLE_RECORD).unwrap();
-        if let Err(error) = write_executable_record(Path::new(&record)) {
-            eprintln!("Error: {error}");
-            std::process::exit(error.exit_code());
-        }
-        std::process::exit(0);
-    }
-
     #[test]
     fn executable_record_preserves_the_previous_value_when_the_path_cannot_round_trip() {
         use std::os::unix::ffi::OsStrExt;
 
         let dir = tempfile::tempdir().unwrap();
         let record = dir.path().join("cafleet.executable");
-        let mut copied = dir.path().join("child");
-        fs::copy(std::env::current_exe().unwrap(), &copied).unwrap();
-        fs::write(
-            &record,
-            format!("{}\n", std::env::current_exe().unwrap().display()),
-        )
-        .unwrap();
-        let cases: &[(&str, &[u8], bool)] = &[
-            #[cfg(not(target_os = "macos"))]
-            ("invalid UTF-8", b"cafleet-\xff", false),
-            ("carriage return", b"cafleet\rchild", false),
-            ("line feed", b"cafleet\nchild", false),
-            ("trailing space", b"cafleet ", false),
-            (
-                "trailing Unicode whitespace",
-                "cafleet\u{00a0}".as_bytes(),
-                false,
-            ),
-            ("internal space and UTF-8", "cafleet 測試".as_bytes(), true),
+        let mut operations = AssetOperations {
+            write: &mut |path, bytes| fs::write(path, bytes),
+            remove: &mut remove_existing_target,
+        };
+        let valid = Path::new("/opt/cafleet 測試");
+        write_executable_record(&record, valid, &mut operations).unwrap();
+        let expected = "/opt/cafleet 測試\n".as_bytes();
+        assert_eq!(fs::read(&record).unwrap(), expected);
+
+        let invalid: &[&[u8]] = &[
+            b"/opt/cafleet-\xff",
+            b"/opt/ca\rfleet",
+            b"/opt/ca\nfleet",
+            b"/opt/cafleet ",
+            "/opt/cafleet\u{00a0}".as_bytes(),
         ];
-        for &(label, name, valid) in cases {
-            let before = fs::read(&record).unwrap();
-            let path = dir.path().join(std::ffi::OsStr::from_bytes(name));
-            fs::rename(&copied, &path).unwrap();
-            copied = path.canonicalize().unwrap();
-            let output = crate::cli::test_support::run_test_child(
-                std::process::Command::new(&copied).env(EXECUTABLE_RECORD, &record),
-                test_path!(executable_record_child),
-            );
-            if valid {
-                assert_eq!(output.status.code(), Some(0), "{label}: {output:?}");
-                assert_eq!(
-                    fs::read_to_string(&record).unwrap(),
-                    format!("{}\n", copied.to_str().unwrap()),
-                    "{label}"
-                );
-                assert_eq!(executable_record_problem(&record), None, "{label}");
-            } else {
-                assert_eq!(output.status.code(), Some(1), "{label}: {output:?}");
-                let stderr = String::from_utf8(output.stderr).unwrap();
-                assert!(stderr.contains("cafleet.executable"), "{label}: {stderr}");
-                assert_eq!(fs::read(&record).unwrap(), before, "{label}");
-            }
+        for bytes in invalid {
+            let path = Path::new(std::ffi::OsStr::from_bytes(bytes));
+            let error = write_executable_record(&record, path, &mut operations).unwrap_err();
+            assert!(error.to_string().contains("cafleet.executable"), "{error}");
+            assert_eq!(fs::read(&record).unwrap(), expected, "{path:?}");
         }
     }
 
