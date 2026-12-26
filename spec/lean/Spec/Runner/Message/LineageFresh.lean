@@ -85,12 +85,15 @@ theorem MessageFresh.same {before after : State} (fresh : MessageFresh before)
   · rw [channel]
     exact Nat.le_trans fresh.channel invocation
 
-theorem MessageFresh.request {preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)}
+private theorem MessageFresh.requestWithDue
+    {preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)}
     (fresh : MessageFresh state)
     (attempt : ∀ write part, operation = .ptyWrite write → write.target = .message part →
-      write.attempt ≤ state.occurrence) (due : Due := ⟨false, false⟩) :
+      write.attempt ≤ state.occurrence) (due : Due) :
     MessageFresh (request state turn operation preview (due := due)).state := by
-  refine ⟨fresh.writes.request, ?_, ?_, ?_, ?_, fresh.channel⟩
+  have ordered : MessageWriteOrder (request state turn operation preview (due := due)).state :=
+    fresh.writes.transport rfl (.inr (.inr ⟨rfl, Nat.lt_succ_self _⟩))
+  refine ⟨ordered, ?_, ?_, ?_, ?_, fresh.channel⟩
   · intro id write part member target
     let response := (turn.replies.find? (fun entry => entry.id == state.nextId &&
       entry.request == operation)).elim Response.noResponse (·.response)
@@ -115,6 +118,13 @@ theorem MessageFresh.request {preview : Option (ValidatedPreview state.scenario.
     exact Nat.le_trans (fresh.closing closing found) (Nat.le_succ _)
   · intro enter found
     exact Nat.le_trans (fresh.enter enter found) (Nat.le_succ _)
+
+theorem MessageFresh.request {preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)}
+    (fresh : MessageFresh state)
+    (attempt : ∀ write part, operation = .ptyWrite write → write.target = .message part →
+      write.attempt ≤ state.occurrence) :
+    MessageFresh (request state turn operation preview).state :=
+  fresh.requestWithDue attempt ⟨false, false⟩
 
 theorem MessageFresh.record {id : RequestId} (fresh : MessageFresh state)
     (issued : ∀ part, write.target = .message part →
@@ -941,7 +951,7 @@ theorem MessageFresh.serviceEnter (fresh : MessageFresh state) :
     let submit := (Detector.submissionPlan state.scenario.backend role .prompt).submit
     let write : WriteRequest := ⟨.message authority.part, .submit, authority.attempt, 0, submit⟩
     let sent := Runner.request state turn (.ptyWrite write) (due := due)
-    have sentFresh : MessageFresh sent.state := fresh.request (due := due) (by
+    have sentFresh : MessageFresh sent.state := fresh.requestWithDue (due := due) (by
       intro candidate _ issued _
       have same := Request.ptyWrite.inj issued
       subst candidate

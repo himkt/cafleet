@@ -49,8 +49,8 @@ theorem createdLocal (result : create scenario = .ok state) : At key state := by
       cases result
       exact emptyLocal rfl rfl rfl rfl rfl rfl rfl
 
-theorem requestLocal {preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)}
-    (safe : At key state) (permitted : RequestLocal key operation) (due : Due := ⟨false, false⟩) :
+theorem requestLocalWithDue {preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)}
+    (safe : At key state) (permitted : RequestLocal key operation) (due : Due) :
     At key (request state turn operation preview (due := due)).state := by
   refine ⟨?_, safe.closing, safe.notification, safe.enter, safe.occupied, safe.writes, safe.frozen⟩
   let reply := (turn.replies.find? (fun entry => entry.id == state.nextId &&
@@ -64,6 +64,11 @@ theorem requestLocal {preview : Option (ValidatedPreview state.scenario.owner tu
     · exact safe.awaiting entry old
     · exact permitted
   · exact safe.awaiting
+
+theorem requestLocal {preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)}
+    (safe : At key state) (permitted : RequestLocal key operation) :
+    At key (request state turn operation preview).state :=
+  requestLocalWithDue safe permitted ⟨false, false⟩
 
 theorem recordWriteLocal {id : RequestId} (safe : At key state) (target : TargetLocal key write.target) :
     At key (recordWrite state id write result).1 := by
