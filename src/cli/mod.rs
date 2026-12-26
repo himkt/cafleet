@@ -310,6 +310,12 @@ fn dispatch(settings: &Settings, command: Command) -> Result<(), CafleetError> {
     }
 }
 
+pub(crate) fn database_option(database_url: Option<&str>) -> String {
+    database_url.map_or_else(String::new, |url| {
+        format!(" --database-url {}", shell_word(url))
+    })
+}
+
 fn shell_word(value: &str) -> Cow<'_, str> {
     let safe = |c: char| c.is_ascii_alphanumeric() || "_./:~@%+=,-".contains(c);
     if value.chars().all(safe) {

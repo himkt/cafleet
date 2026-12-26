@@ -35,6 +35,7 @@ use crate::time::Deadline;
 use clap::Subcommand;
 use rusqlite::Connection;
 use serde_json::Value;
+use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -166,6 +167,8 @@ pub(crate) fn create_with(
     table: &dyn ProcessTable,
 ) -> Result<CreatedFleet, CafleetError> {
     let ancestry = caller::walk(table);
+    #[cfg(test)]
+    tests::trace_create_ancestry(&ancestry, table.own_pid());
     let registration = Registration::discover(conn, &ancestry, table, request.agent)?;
     let session = &registration.session;
     let backend = MuxBackend::parse(&session.backend)?;
@@ -292,6 +295,10 @@ pub(crate) fn deletion_placements(
 pub(crate) const PENDING_PANE_STATUS: &str = "(pending — no pane)";
 
 pub(crate) trait DeletionHost {
+    fn preflight(&mut self, _conn: &Connection, _fleet_id: i64) -> Result<(), CafleetError> {
+        Ok(())
+    }
+
     fn recover(
         &mut self,
         conn: &mut Connection,
@@ -362,37 +369,35 @@ impl<M: std::ops::Deref<Target: Multiplexer>> DeletionHost for MultiplexerDeleti
 }
 
 struct NativeFleetDeletionHost {
-    /// Read before deletion removes the placement rows; its error surfaces only when a pane
-    /// actually needs the multiplexer.
-    director: Result<Placement, CafleetError>,
     host: Option<MultiplexerDeletionHost<Box<dyn Multiplexer>>>,
 }
 
 impl NativeFleetDeletionHost {
-    fn host(&mut self) -> Result<&mut MultiplexerDeletionHost<Box<dyn Multiplexer>>, CafleetError> {
-        if self.host.is_none() {
-            let director = self.director.as_ref().map_err(Clone::clone)?;
-            let mux = crate::runtime::mux_for_placement(director, None)?;
-            self.host = Some(MultiplexerDeletionHost::new(mux));
-        }
-        Ok(self
-            .host
+    fn host(&mut self) -> &mut MultiplexerDeletionHost<Box<dyn Multiplexer>> {
+        self.host
             .as_mut()
-            .expect("the multiplexer was resolved above"))
+            .expect("pane deletion completed multiplexer preflight")
     }
 }
 
 impl DeletionHost for NativeFleetDeletionHost {
+    fn preflight(&mut self, conn: &Connection, fleet_id: i64) -> Result<(), CafleetError> {
+        let director = broker::director_placement(conn, fleet_id)?;
+        let mux = crate::runtime::mux_for_placement(&director, None)?;
+        self.host = Some(MultiplexerDeletionHost::new(mux));
+        Ok(())
+    }
+
     fn close_pane(
         &mut self,
         placement: &Placement,
         deadline: Deadline,
     ) -> Result<(), CafleetError> {
-        self.host()?.close_pane(placement, deadline)
+        self.host().close_pane(placement, deadline)
     }
 
     fn restore_layout(&mut self) -> Result<(), CafleetError> {
-        self.host()?.restore_layout()
+        self.host().restore_layout()
     }
 }
 
@@ -438,7 +443,7 @@ pub(crate) fn end_member(
     host: &mut impl DeletionHost,
     deadline: Deadline,
     scope: &mut dyn FnMut(&Connection) -> Result<(), CafleetError>,
-) -> Result<String, CafleetError> {
+) -> Result<(String, Option<String>), CafleetError> {
     use crate::broker::runtime::CleanupState;
     let member_id = snapshot.member_id;
     let placement = snapshot.placement.clone();
@@ -510,13 +515,13 @@ pub(crate) fn end_member(
             error.message()
         ))
     })?;
-    if let Err(error) = host.restore_layout() {
-        eprintln!(
+    let warning = host.restore_layout().err().map(|error| {
+        format!(
             "Member {member_id} was deregistered; optional layout restoration failed: {}",
             error.message()
-        );
-    }
-    Ok(format!("{pane_id} (killed)"))
+        )
+    });
+    Ok((format!("{pane_id} (killed)"), warning))
 }
 
 /// Acquires the fleet layout lock for a deletion of `subject` ("member" or "fleet"), moving the
@@ -556,10 +561,7 @@ pub(crate) fn delete_fleet(
         settings,
         fleet_id,
         deadline,
-        &mut NativeFleetDeletionHost {
-            director: broker::director_placement(conn, fleet_id),
-            host: None,
-        },
+        &mut NativeFleetDeletionHost { host: None },
     )
 }
 
@@ -588,10 +590,41 @@ pub(crate) fn delete_fleet_with_layout_wait(
     layout_wait: std::time::Duration,
     host: &mut impl DeletionHost,
 ) -> Result<DeletedFleet, CafleetError> {
-    with_database_budget(conn, deadline, |conn| {
-        crate::broker::require_fleet(conn, fleet_id)?;
-        Ok(())
+    let mut warnings = Vec::new();
+    let result = delete_fleet_guarded(
+        conn,
+        settings,
+        fleet_id,
+        deadline,
+        layout_wait,
+        host,
+        &mut warnings,
+    );
+    for warning in warnings {
+        let _ = writeln!(std::io::stderr().lock(), "{warning}");
+    }
+    result
+}
+
+fn delete_fleet_guarded(
+    conn: &mut Connection,
+    settings: &Settings,
+    fleet_id: i64,
+    deadline: Deadline,
+    layout_wait: std::time::Duration,
+    host: &mut impl DeletionHost,
+    warnings: &mut Vec<String>,
+) -> Result<DeletedFleet, CafleetError> {
+    let fleet = with_database_budget(conn, deadline, |conn| {
+        crate::broker::require_fleet(conn, fleet_id)
     })?;
+    if fleet.deleted_at.is_some() {
+        return Ok(DeletedFleet {
+            fleet_id,
+            deregistered_count: 0,
+            members: Vec::new(),
+        });
+    }
     let changed_error = || {
         CafleetError::App(format!(
             "fleet {fleet_id} placement or runtime ownership changed during cleanup; fleet was not deleted."
@@ -632,6 +665,14 @@ pub(crate) fn delete_fleet_with_layout_wait(
         acquire_deletion_layout(settings, fleet_id, deadline, layout_wait, "fleet")?;
     let mut remaining = std::mem::take(&mut locked.snapshot);
     let mut members = std::mem::take(&mut locked.value);
+    if !members.is_empty() {
+        with_database_budget(conn, deadline, |conn| {
+            if !same_placements(&deletion_placements(conn, settings, fleet_id)?, &remaining) {
+                return Err(changed_error());
+            }
+            host.preflight(conn, fleet_id)
+        })?;
+    }
     let mut ended = Vec::new();
     for member in &mut members {
         let member_id = member.member_id;
@@ -649,7 +690,8 @@ pub(crate) fn delete_fleet_with_layout_wait(
         match end_member(
             conn, settings, member, held, &layout, host, deadline, &mut scope,
         ) {
-            Ok(pane_status) => {
+            Ok((pane_status, warning)) => {
+                warnings.extend(warning);
                 ended.push(DeletedMember {
                     member_id,
                     pane_status,
@@ -675,7 +717,9 @@ pub(crate) fn delete_fleet_with_layout_wait(
     drop(layout);
     drop(locked);
     if let Some(message_id) = retired {
-        eprintln!("Director message {message_id}: preview delivery uncertain after fleet deletion");
+        warnings.push(format!(
+            "Director message {message_id}: preview delivery uncertain after fleet deletion"
+        ));
     }
     let deregistered_count = deregistered_count + ended.len();
     ended.extend(unplaced);
@@ -912,7 +956,26 @@ mod tests {
             }
             let until = deadline.instant();
             let mut host = RecoveryHost::new(until);
-            let completion = recover(conn, settings, run, placement, until, held, &mut host)?;
+            let retry_until = until.min(Instant::now() + Duration::from_secs(1));
+            let completion = loop {
+                let completion = recover(conn, settings, run, placement, until, held, &mut host)?;
+                if self.fault != Fault::RefuseShutdown
+                    || completion.report.outcome
+                        != crate::runtime::RecoveryOutcome::LiveOrUnreachable
+                {
+                    break completion;
+                }
+                assert_eq!(
+                    completion.run, *run,
+                    "transient fixture lock changed durable state"
+                );
+                assert!(
+                    Instant::now() < retry_until,
+                    "fixture run lock stayed held: {:?}",
+                    completion.report
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            };
             match self.fault {
                 Fault::AfterRecovery => bump_epoch(conn, run.run_id),
                 Fault::Publish => {
