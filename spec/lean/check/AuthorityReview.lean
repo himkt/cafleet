@@ -153,13 +153,21 @@ private def checkExactDiagnosticEvidence : IO Unit := do
     doctor := {
       mux := ⟨[], .complete, .ok "", .ok (), .ok none, .ok false, .ok none⟩
       databaseIdentity := .error "doctor is not used by this invocation" } }
-  let argv := [ByteArray.mk #[255]]
-  let actual : Evidence.CliBytes := ⟨2, ByteArray.empty, "error: invalid UTF-8 in command-line argument\n".toUTF8⟩
-  succeed "invalid UTF-8 has exact diagnostic bytes" (Evidence.checkCliBytes argv host actual)
+  let raw := ByteArray.mk #[255]
+  let argv := [raw]
+  let diagnostic := "error: unrecognized subcommand '�'\n\nUsage: cafleet [OPTIONS] <COMMAND>\n"
+  let actual : Evidence.CliBytes := ⟨2, ByteArray.empty, diagnostic.toUTF8⟩
+  succeed "invalid subcommand renders the original subject lossily" (Evidence.checkCliBytes argv host actual)
+  succeed "invalid subcommand precedes version"
+    (Evidence.checkCliBytes (argv ++ ["--version".toUTF8]) host actual)
+  let host := { host with common.stdoutWrites := [.written] }
+  let version : Evidence.CliBytes := ⟨0, "cafleet 0.42.1\n".toUTF8, ByteArray.empty⟩
+  succeed "version precedes an unused invalid argument"
+    (Evidence.checkCliBytes ["--version".toUTF8, raw] host version)
   for (label, changed) in [
       ("different status", { actual with exitCode := 1 }),
       ("unexpected stdout", { actual with stdout := "unexpected".toUTF8 }),
-      ("missing final newline", { actual with stderr := "error: invalid UTF-8 in command-line argument".toUTF8 })] do
+      ("missing final newline", { actual with stderr := (diagnostic.dropEnd 1).toString.toUTF8 })] do
     if (Evidence.checkCliBytes argv host changed).isOk then
       throw <| IO.userError s!"{label}: inexact diagnostic evidence was accepted"
 

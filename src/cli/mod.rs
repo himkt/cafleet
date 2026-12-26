@@ -690,6 +690,613 @@ mod tests {
         assert_eq!(crate::broker::get_message(&reopened, 7).unwrap(), before);
     }
 
+    mod parser_conformance {
+        use super::*;
+        use clap::{Arg, ArgAction, ArgMatches, CommandFactory};
+        use serde_json::{Map, json};
+        use std::any::TypeId;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        use std::path::PathBuf;
+        use std::process::Command as Process;
+
+        fn argument_name(arg: &Arg) -> String {
+            if let Some(long) = arg.get_long() {
+                return format!("--{long}");
+            }
+            let names = arg.get_value_names().expect("named positional value");
+            assert_eq!(names.len(), 1, "positional argument {}", arg.get_id());
+            format!("<{}>", names[0])
+        }
+
+        fn inventory(command: &clap::Command, path: Vec<String>, output: &mut Vec<Value>) {
+            let arguments: Vec<_> = command.get_arguments().map(|arg| {
+                let count = arg.get_num_args().expect("built Clap command tree");
+                let upper = (count.max_values() != usize::MAX).then(|| count.max_values());
+                let conflicts: Vec<_> = command.get_arg_conflicts_with(arg).iter()
+                    .map(|other| argument_name(other)).collect();
+                let choices: Vec<_> = arg.get_possible_values().into_iter()
+                    .map(|choice| choice.get_name().to_owned()).collect();
+                json!({ "name": argument_name(arg), "short": arg.get_short(),
+                    "index": arg.get_index(), "minimum": count.min_values(), "maximum": upper,
+                    "required": arg.is_required_set(), "append": matches!(arg.get_action(), ArgAction::Append),
+                    "last": arg.is_last_set(), "global": arg.is_global_set(), "conflicts": conflicts,
+                    "choices": choices })
+            }).collect();
+            let groups: Vec<_> = command
+                .get_groups()
+                .filter_map(|group| {
+                    let mut copy = group.clone();
+                    let multiple = copy.is_multiple();
+                    if multiple && !group.is_required_set() {
+                        return None;
+                    }
+                    let arguments: Vec<_> = group
+                        .get_args()
+                        .map(|id| {
+                            let arg = command
+                                .get_arguments()
+                                .find(|argument| argument.get_id() == id)
+                                .expect("Clap group member is an argument");
+                            argument_name(arg)
+                        })
+                        .collect();
+                    Some(
+                        json!({ "arguments": arguments, "required": group.is_required_set(),
+                    "multiple": multiple }),
+                    )
+                })
+                .collect();
+            let leaf = command
+                .get_subcommands()
+                .all(|child| child.get_name() == "help");
+            output.push(
+                json!({"path": path, "hidden": command.is_hide_set(), "leaf": leaf,
+                "arguments": arguments, "groups": groups}),
+            );
+            for child in command
+                .get_subcommands()
+                .filter(|child| child.get_name() != "help")
+            {
+                let mut child_path = path.clone();
+                child_path.push(child.get_name().to_owned());
+                inventory(child, child_path, output);
+            }
+        }
+
+        fn parsed_arguments(
+            root: &clap::Command,
+            matches: &ArgMatches,
+        ) -> (Vec<String>, Map<String, Value>) {
+            let mut path = Vec::new();
+            let mut command = root;
+            let mut values = matches;
+            while let Some((name, child)) = values.subcommand() {
+                path.push(name.to_owned());
+                command = command
+                    .find_subcommand(name)
+                    .expect("parsed command in Clap tree");
+                values = child;
+            }
+            let mut arguments = Map::new();
+            for arg in command.get_arguments() {
+                let id = arg.get_id().as_str();
+                if arg.is_global_set()
+                    || matches!(arg.get_action(), ArgAction::Help | ArgAction::Version)
+                {
+                    continue;
+                }
+                let kind = arg.get_value_parser().type_id();
+                let parsed = if kind == TypeId::of::<bool>() {
+                    values.get_flag(id).then(|| vec![json!(true)])
+                } else if kind == TypeId::of::<i64>() {
+                    values
+                        .get_many::<i64>(id)
+                        .map(|items| items.map(|item| json!(item)).collect())
+                } else if kind == TypeId::of::<PathBuf>() {
+                    values.get_many::<PathBuf>(id).map(|items| {
+                        items.map(|item|
+                        json!({"bytes": crate::digest::hex(item.as_os_str().as_bytes())})).collect()
+                    })
+                } else {
+                    values.get_raw(id).map(|items| {
+                        items
+                            .map(|item| json!(item.to_str().expect("typed textual argument")))
+                            .collect()
+                    })
+                };
+                if let Some(parsed) = parsed {
+                    arguments.insert(argument_name(arg), Value::Array(parsed));
+                }
+            }
+            (path, arguments)
+        }
+
+        #[test]
+        #[ignore = "isolated CLI subprocess for raw parser exits"]
+        fn render_early_exit() {
+            let args: Vec<Vec<u8>> = serde_json::from_str(
+                &std::env::var("CAFLEET_TEST_PARSE_ARGV").expect("raw parser argv"),
+            )
+            .unwrap();
+            let args = std::iter::once(OsString::from("cafleet"))
+                .chain(args.into_iter().map(OsString::from_vec));
+            println!("{CLI_START}");
+            let result = run_args(args);
+            panic!("parser subprocess expected an early exit, got {result:?}");
+        }
+
+        fn rendered_path(
+            root: &clap::Command,
+            stdout: &[u8],
+            stderr: &[u8],
+        ) -> Option<Vec<String>> {
+            let streams = [stdout, stderr].map(String::from_utf8_lossy);
+            let usage = streams
+                .iter()
+                .flat_map(|stream| stream.lines())
+                .find_map(|line| line.trim().strip_prefix("Usage: cafleet"))?;
+            let mut path = Vec::new();
+            let mut command = root;
+            for token in usage.split_whitespace() {
+                let Some(child) = command.find_subcommand(token) else {
+                    break;
+                };
+                path.push(token.to_owned());
+                command = child;
+            }
+            Some(path)
+        }
+
+        fn early_exit(root: &clap::Command, argv: &[OsString], error: clap::Error) -> Value {
+            let raw: Vec<_> = argv.iter().map(|arg| arg.as_bytes()).collect();
+            let fixture = tempfile::tempdir().unwrap();
+            let home = fixture.path().join("home");
+            let trace = fixture.path().join("sql");
+            std::fs::create_dir(&home).unwrap();
+            std::fs::File::create(&trace).unwrap();
+            let output = run_test_child(
+                Process::new(std::env::current_exe().unwrap())
+                    .env_clear()
+                    .env("HOME", &home)
+                    .env("PATH", &home)
+                    .env("CAFLEET_TEST_SQL_TRACE", &trace)
+                    .env(
+                        "CAFLEET_TEST_PARSE_ARGV",
+                        serde_json::to_string(&raw).unwrap(),
+                    ),
+                test_path!(render_early_exit),
+            );
+            let home_entries = home
+                .read_dir()
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .len();
+            let sql_bytes = std::fs::metadata(&trace).unwrap().len();
+            assert_eq!(home_entries, 0, "{argv:?}: early exit wrote to HOME");
+            assert_eq!(sql_bytes, 0, "{argv:?}: early exit ran SQL");
+            let marker = format!("{CLI_START}\n");
+            let start = output
+                .stdout
+                .windows(marker.len())
+                .position(|window| window == marker.as_bytes())
+                .unwrap_or_else(|| panic!("parser child output missing marker: {output:?}"));
+            let fields: Map<String, Value> = error
+                .context()
+                .filter_map(|(kind, value)| {
+                    let value = match value {
+                        ContextValue::String(value) => json!(value),
+                        ContextValue::Strings(values) => json!(values),
+                        _ => return None,
+                    };
+                    Some((format!("{kind:?}"), value))
+                })
+                .collect();
+            let stdout = &output.stdout[start + marker.len()..];
+            json!({"tag": "early", "category": format!("{:?}", error.kind()), "fields": fields,
+                "path": rendered_path(root, stdout, &output.stderr),
+                "effects": {"home_entries": home_entries, "sql_bytes": sql_bytes},
+                "status": output.status.code().expect("parser subprocess exited normally"),
+                "stdout": crate::digest::hex(stdout),
+                "stderr": crate::digest::hex(&output.stderr)})
+        }
+
+        fn record_case(
+            output: &mut std::fs::File,
+            root: &clap::Command,
+            id: &str,
+            argv: Vec<OsString>,
+        ) {
+            let args = std::iter::once(OsString::from("cafleet")).chain(argv.iter().cloned());
+            let result = match CliArgs::try_parse_from(args.clone()) {
+                Ok(cli) => {
+                    let matches = root.clone().try_get_matches_from(args).unwrap();
+                    let (path, arguments) = parsed_arguments(root, &matches);
+                    json!({"tag": "parsed", "path": path, "database": cli.database_url,
+                        "arguments": arguments})
+                }
+                Err(error) => early_exit(root, &argv, error),
+            };
+            let argv: Vec<_> = argv
+                .iter()
+                .map(|arg| crate::digest::hex(arg.as_bytes()))
+                .collect();
+            writeln!(
+                output,
+                "{}",
+                json!({"id": id, "argv": argv, "result": result})
+            )
+            .unwrap();
+        }
+
+        #[test]
+        #[ignore = "writes Clap inventory and parser observations for Lean"]
+        fn parser_conformance_driver() {
+            let destination =
+                std::env::var_os("CAFLEET_CLI_PARSER_EVIDENCE").expect("CLI parser evidence path");
+            let mut root = CliArgs::command();
+            root.build();
+            let mut paths = Vec::new();
+            inventory(&root, Vec::new(), &mut paths);
+            let mut output = std::fs::File::create(destination).unwrap();
+            writeln!(
+                output,
+                "{}",
+                json!({"inventory": paths, "version": VERSION})
+            )
+            .unwrap();
+            for node in paths {
+                let path: Vec<String> = serde_json::from_value(node["path"].clone()).unwrap();
+                for (kind, token) in [("help", "--help"), ("unknown", "--cafleet-unknown-option")] {
+                    let id = format!("{kind}:{}", path.join("/"));
+                    let mut argv: Vec<_> = path.iter().map(OsString::from).collect();
+                    argv.push(token.into());
+                    record_case(&mut output, &root, &id, argv);
+                }
+            }
+            let token = "1".repeat(64);
+            for (id, args) in [
+                (
+                    "parse:launch",
+                    vec!["launch", "--", "cafleet-test", "", "--literal"],
+                ),
+                (
+                    "parse:__member-run",
+                    vec!["__member-run", "--descriptor", "/tmp/fixture"],
+                ),
+                (
+                    "parse:setup",
+                    vec!["setup", "--coding-agent", "codex", "claude"],
+                ),
+                ("parse:doctor", vec!["doctor", "--json"]),
+                (
+                    "parse:fleet/create",
+                    vec![
+                        "fleet",
+                        "create",
+                        "--coding-agent",
+                        "codex",
+                        "--name",
+                        "fleet",
+                    ],
+                ),
+                (
+                    "parse:fleet/list",
+                    vec![
+                        "--database-url=root",
+                        "fleet",
+                        "--database-url=group",
+                        "list",
+                        "--database-url=leaf",
+                    ],
+                ),
+                ("parse:fleet/show", vec!["fleet", "show", "+7"]),
+                ("parse:fleet/delete", vec!["fleet", "delete", "7"]),
+                (
+                    "parse:member/create",
+                    vec![
+                        "member",
+                        "create",
+                        "--fleet-id",
+                        "1",
+                        "--name",
+                        "worker",
+                        "--description",
+                        "",
+                        "--file",
+                        "-",
+                    ],
+                ),
+                ("parse:member/delete", vec!["member", "delete", "2"]),
+                ("parse:member/show", vec!["member", "show", "2"]),
+                ("parse:member/list", vec!["member", "list", "1"]),
+                (
+                    "parse:member/prompt",
+                    vec!["member", "prompt", "2", "--from-member-id=1", "prompt"],
+                ),
+                (
+                    "parse:member/exec",
+                    vec!["member", "exec", "2", "--from-member-id=1", "ls"],
+                ),
+                (
+                    "parse:member/press",
+                    vec![
+                        "member",
+                        "press",
+                        "2",
+                        "--from-member-id=1",
+                        "Escape",
+                        "Enter",
+                    ],
+                ),
+                (
+                    "parse:member/capture",
+                    vec!["member", "capture", "2", "--ansi"],
+                ),
+                (
+                    "parse:message/send",
+                    vec![
+                        "message",
+                        "send",
+                        "--from-member-id=1",
+                        "--to-member-id=2",
+                        "body",
+                    ],
+                ),
+                ("parse:message/show", vec!["message", "show", "7", "--json"]),
+                ("parse:event/show", vec!["event", "show", "2"]),
+                ("parse:input/show", vec!["input", "show", "2"]),
+                (
+                    "parse:input/reconcile",
+                    vec![
+                        "input",
+                        "reconcile",
+                        "2",
+                        "--from-member-id=1",
+                        "--disposition=submitted",
+                        "--evidence-ref=review",
+                    ],
+                ),
+                (
+                    "parse:permission/inspect",
+                    vec![
+                        "permission",
+                        "inspect",
+                        "2",
+                        "--event-id=1",
+                        "--from-member-id=1",
+                    ],
+                ),
+                (
+                    "parse:permission/respond",
+                    vec![
+                        "permission",
+                        "respond",
+                        "2",
+                        "--event-id=1",
+                        "--from-member-id=1",
+                        "--expected-run-id=1",
+                        "--expected-owner-epoch=1",
+                        "--request-token",
+                        &token,
+                        "--decision=allow",
+                    ],
+                ),
+                (
+                    "edge:attached-repeat",
+                    vec!["setup", "--coding-agent=codex", "claude", "--help"],
+                ),
+                (
+                    "edge:detached-repeat",
+                    vec!["setup", "--coding-agent", "codex", "claude", "--help"],
+                ),
+                (
+                    "edge:conflict",
+                    vec![
+                        "message",
+                        "send",
+                        "--from-member-id=1",
+                        "--to-member-id=2",
+                        "body",
+                        "--file=-",
+                    ],
+                ),
+                ("edge:required", vec!["message", "show"]),
+                ("edge:version-first", vec!["-Vh"]),
+                ("edge:help-first", vec!["-hV"]),
+                ("edge:help-repeat", vec!["-hh"]),
+                ("edge:group-help", vec!["member", "-hV"]),
+                ("edge:help-command", vec!["help", "help"]),
+                ("edge:help-value", vec!["--help=1"]),
+                ("edge:root-empty", vec![]),
+                ("edge:group-empty", vec!["member"]),
+            ] {
+                record_case(
+                    &mut output,
+                    &root,
+                    id,
+                    args.into_iter().map(OsString::from).collect(),
+                );
+            }
+            let invalid = OsString::from_vec(vec![0x80]);
+            for (id, args) in [
+                ("edge:invalid-only", vec![invalid.clone()]),
+                (
+                    "edge:invalid-value",
+                    vec!["message".into(), "show".into(), invalid.clone()],
+                ),
+                (
+                    "edge:invalid-before-version",
+                    vec![invalid.clone(), "--version".into()],
+                ),
+                (
+                    "edge:invalid-after-version",
+                    vec!["--version".into(), invalid.clone()],
+                ),
+                (
+                    "edge:descriptor-bytes",
+                    vec!["__member-run".into(), "--descriptor".into(), invalid],
+                ),
+            ] {
+                record_case(&mut output, &root, id, args);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "writes dispatch observations for the Lean CLI replay"]
+    fn cli_dispatch_driver() {
+        use crate::db::test_support::{initialized_file_conn, table_snapshot};
+        use crate::digest::{hex, sha256_hex};
+        use serde_json::json;
+
+        let destination =
+            std::env::var_os("CAFLEET_DISPATCH_EVIDENCE").expect("dispatch evidence path");
+        let mut evidence = std::fs::File::create(destination).unwrap();
+        let token = "a".repeat(64);
+        let respond = format!(
+            "permission respond 9 --event-id 9 --from-member-id 3 --expected-run-id 8 \
+             --expected-owner-epoch 1 --request-token {token} --decision allow"
+        );
+        for (id, line) in [
+            ("launch", "launch -- child"),
+            ("__member-run", "__member-run --descriptor relative"),
+            ("setup", "setup --coding-agent codex"),
+            ("doctor", "doctor --json"),
+            (
+                "fleet/create",
+                "fleet create --name proof --coding-agent codex",
+            ),
+            ("fleet/list", "fleet list --json"),
+            ("fleet/show", "fleet show 1 --json"),
+            ("fleet/delete", "fleet delete 1 --json"),
+            (
+                "member/create",
+                "member create --fleet-id 1 --name proof --description proof --coding-agent codex --permission-mode fixture-invalid body",
+            ),
+            ("member/delete", "member delete 9"),
+            ("member/show", "member show 9"),
+            ("member/list", "member list 1 --json"),
+            ("member/prompt", "member prompt 1 --from-member-id 1 proof"),
+            ("member/exec", "member exec 1 --from-member-id 1 proof"),
+            ("member/press", "member press 9 --from-member-id 3 Enter"),
+            ("member/capture", "member capture 1 --lines 1"),
+            (
+                "message/send",
+                "message send --from-member-id 1 --to-member-id 2 proof",
+            ),
+            ("event/show", "event show 9"),
+            ("input/show", "input show 9"),
+            (
+                "input/reconcile",
+                "input reconcile 9 --from-member-id 3 --disposition submitted --evidence-ref proof",
+            ),
+            (
+                "permission/inspect",
+                "permission inspect 9 --event-id 9 --from-member-id 3",
+            ),
+            ("permission/respond", &respond),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut conn = initialized_file_conn(&dir);
+            if id == "setup" {
+                assert_eq!(conn.execute(
+                    "UPDATE cafleet_database SET cafleet_version='fixture-legacy' WHERE singleton_id=1",
+                    [],
+                ).unwrap(), 1);
+            }
+            if matches!(
+                id,
+                "fleet/show"
+                    | "fleet/delete"
+                    | "member/create"
+                    | "member/list"
+                    | "member/prompt"
+                    | "member/exec"
+                    | "member/capture"
+            ) {
+                assert_eq!(
+                    crate::broker::fleets::test_support::create_fleet_fixture(&mut conn, "proof"),
+                    (1, 1)
+                );
+                conn.execute_batch(
+                    "UPDATE fleets SET created_at='2026-02-03T01:02:00+00:00';
+                     UPDATE members SET registered_at='2026-02-03T01:02:00+00:00';
+                     UPDATE member_placements SET created_at='2026-02-03T01:02:00+00:00';",
+                )
+                .unwrap();
+            }
+            if id == "fleet/delete" {
+                conn.execute_batch(
+                    "UPDATE fleets SET deleted_at='2026-02-03T01:02:00+00:00';
+                     UPDATE members SET status='deregistered';
+                     DELETE FROM member_placements;",
+                )
+                .unwrap();
+            }
+            let path = std::path::Path::new(conn.path().unwrap()).to_owned();
+            let baseline = table_snapshot(&conn, |_| true);
+            let before = sha256_hex(format!("{baseline:?}").as_bytes());
+            drop(conn);
+            let settings = Settings::for_database(&path);
+            let trace = dir.path().join("dispatch-sql");
+            let args = words(line);
+            let argv: Vec<_> = ["--database-url", settings.database_url.as_str()]
+                .into_iter()
+                .chain(args.iter().copied())
+                .collect();
+            assert!(
+                parse_cli(&argv).is_ok(),
+                "{id}: dispatch requires an accepted invocation"
+            );
+            std::fs::write(&trace, "").unwrap();
+            let ancestry = dir.path().join("create-ancestry.json");
+            let mut environment = vec![("CAFLEET_TEST_SQL_TRACE", trace.to_str().unwrap())];
+            if id == "doctor" {
+                environment.push(("HOME", "/cafleet-conformance-home"));
+            }
+            if id == "fleet/create" {
+                environment.push(("CAFLEET_TEST_CREATE_ANCESTRY", ancestry.to_str().unwrap()));
+            }
+            let executables = if id == "member/capture" {
+                &[(
+                    "tmux",
+                    r#"printf '%s\n' tmux "$@" >> "$CAFLEET_TEST_PANE_LOG"
+printf 'first\nlast\n'"#,
+                )][..]
+            } else {
+                &[]
+            };
+            let (output, pane_log) = isolated_cli_with(&settings, &args, executables, &environment);
+            if id != "member/capture" {
+                assert!(pane_log.is_empty(), "{id}: {pane_log}");
+            }
+            let sql = std::fs::read_to_string(&trace).unwrap();
+            let reopened = rusqlite::Connection::open(&path).unwrap();
+            let after = table_snapshot(&reopened, |_| true);
+            assert_eq!(after, baseline, "{id}: durable rows");
+            let mut record = json!({
+                "id": id,
+                "argv": argv.iter().map(|arg| hex(arg.as_bytes())).collect::<Vec<_>>(),
+                "status": output.status.code().expect("CLI child terminated normally"),
+                "stdout": hex(&output.stdout),
+                "stderr": hex(&output.stderr),
+                "sql": sql.lines().collect::<Vec<_>>(),
+                "rows_before": before,
+                "rows_after": sha256_hex(format!("{after:?}").as_bytes()),
+                "version": VERSION,
+            });
+            if id == "fleet/create" {
+                let raw = std::fs::read(ancestry).expect("fleet create recorded its process walk");
+                record["ancestry"] = serde_json::from_slice(&raw).unwrap();
+            }
+            if id == "member/capture" {
+                record["mux_argv"] = json!(pane_log.lines().collect::<Vec<_>>());
+            }
+            writeln!(evidence, "{record}").unwrap();
+        }
+    }
+
     #[test]
     fn ordinary_dispatch_preserves_prior_version_wal_with_older_reader() {
         let fixture = crate::db::test_support::PriorVersionWal::new();
