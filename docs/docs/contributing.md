@@ -47,6 +47,8 @@ Change observable behavior in the owning module under `spec/lean/Spec/` and conn
 
 State required theorem obligations with independent propositions in the verifier and review the `#print axioms` output when adding a result. Run `mise //:proof` locally and in CI on Linux and macOS. The task runs the pinned Lean and Lake in a temporary copy of the specification, builds the `Spec` library with warnings treated as errors and runs `spec/lean/check/Verify.lean`. The verifier checks guide names and defining modules, required theorem kinds and full types, and transitive axiom dependencies against `propext`, `Classical.choice` and `Quot.sound`.
 
+The proof task derives scalar widths and presentation changes from the locked `unicode-width` library before building Lean. The terminal model uses at most two cells per scalar. When updating the library, run both `mise //:proof` and `mise //:test` to check the model and cursor movement in the parser.
+
 The proof task also replays the ordered terminal vectors and every native screen, including uncited recordings. Keep fixture expectations independent of the observations the checker computes. Run `mise //:test` for independent Rust replay and use observable Rust outcomes to check correspondence whenever a decision, guard or observation changes. The [safety proofs](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#safety-proofs) identify the guarantees to compare.
 
 | Model and contract | What to verify in Rust |
