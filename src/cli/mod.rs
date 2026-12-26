@@ -599,6 +599,92 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "writes Rust observations for the Lean CLI replay"]
+    fn cli_conformance_driver() {
+        use serde_json::json;
+        use std::os::unix::ffi::OsStrExt;
+
+        let destination = std::env::var_os("CAFLEET_CLI_EVIDENCE").expect("CLI evidence path");
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = crate::db::test_support::initialized_file_conn(&dir);
+        let (fleet, from) =
+            crate::broker::fleets::test_support::create_fleet_fixture(&mut conn, "cli-proof");
+        let to = crate::broker::members::test_support::register(&mut conn, fleet, "reader", None);
+        assert_eq!((from, to), (1, 2));
+        let stamp = "2026-02-03T01:02:00+00:00";
+        conn.execute(
+            "INSERT INTO messages (message_id, from_member_id, to_member_id, created_at,
+                status_state, status_timestamp, text) VALUES (7, 1, 2, ?1, 'queued', ?1, 'paired CLI evidence')",
+            [stamp],
+        ).unwrap();
+        let path = std::path::Path::new(conn.path().unwrap()).to_owned();
+        let before = crate::broker::get_message(&conn, 7).unwrap();
+        drop(conn);
+        let settings = Settings::for_database(&path);
+        let trace = dir.path().join("cli-sql");
+        let mut evidence = std::fs::File::create(destination).unwrap();
+        for (id, args) in [
+            ("message-show-missing", &["message", "show"][..]),
+            ("message-show-row", &["message", "show", "7", "--json"][..]),
+        ] {
+            let argv: Vec<_> = ["--database-url", &settings.database_url]
+                .into_iter()
+                .chain(args.iter().copied())
+                .map(OsString::from)
+                .collect();
+            let parser = match CliArgs::try_parse_from(
+                std::iter::once(OsString::from("cafleet")).chain(argv.iter().cloned()),
+            ) {
+                Ok(CliArgs {
+                    database_url,
+                    command: Command::Message(message::MessageCommand::Show { message_id, json }),
+                }) => {
+                    json!({"tag": "parsed", "path": ["message", "show"], "database": database_url,
+                        "arguments": {"<MESSAGE_ID>": [message_id], "--json": [json]}})
+                }
+                Err(error) => {
+                    let Some(ContextValue::Strings(fields)) = error.get(ContextKind::InvalidArg)
+                    else {
+                        panic!("{id}: missing Clap diagnostic fields: {error:?}");
+                    };
+                    json!({"tag": "early", "category": format!("{:?}", error.kind()),
+                        "path": ["message", "show"], "fields": fields})
+                }
+                Ok(_) => panic!("{id}: unexpected parsed command"),
+            };
+            std::fs::write(&trace, "").unwrap();
+            let (output, pane_log) = isolated_cli_with(
+                &settings,
+                args,
+                &[],
+                &[("CAFLEET_TEST_SQL_TRACE", trace.to_str().unwrap())],
+            );
+            assert!(pane_log.is_empty(), "{id}: {pane_log}");
+            let sql = std::fs::read_to_string(&trace).unwrap();
+            if parser["tag"] == "early" {
+                assert!(sql.is_empty(), "{id}: early exit touched SQLite: {sql}");
+            }
+            let message_queries: Vec<_> = sql
+                .lines()
+                .filter(|line| line.contains(" FROM messages "))
+                .collect();
+            let record = json!({
+                "id": id,
+                "argv": argv.iter().map(|arg| crate::digest::hex(arg.as_bytes())).collect::<Vec<_>>(),
+                "result": parser,
+                "status": output.status.code().expect("CLI child terminated normally"),
+                "stdout": crate::digest::hex(&output.stdout),
+                "stderr": crate::digest::hex(&output.stderr),
+                "message_queries": message_queries,
+                "version": VERSION,
+            });
+            writeln!(evidence, "{record}").unwrap();
+        }
+        let reopened = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(crate::broker::get_message(&reopened, 7).unwrap(), before);
+    }
+
+    #[test]
     fn ordinary_dispatch_preserves_prior_version_wal_with_older_reader() {
         let fixture = crate::db::test_support::PriorVersionWal::new();
         let settings = Settings::for_database(&fixture.path);

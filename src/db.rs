@@ -86,6 +86,8 @@ fn connect_with_flags(
     let path = database_path(database_url)?;
     let conn = Connection::open_with_flags(&*plain_filename(path), flags)
         .map_err(|e| CafleetError::App(format!("failed to open database at '{path}': {e}")))?;
+    #[cfg(test)]
+    let conn = test_support::trace_cli_connection(conn);
     conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")
         .map_err(|e| CafleetError::App(format!("failed to apply connection PRAGMAs: {e}")))?;
     Ok(conn)
@@ -596,6 +598,25 @@ fn scoped_database_budget<T>(
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    pub(super) fn trace_cli_connection(mut conn: rusqlite::Connection) -> rusqlite::Connection {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::io::Write;
+
+        if let Some(path) = std::env::var_os("CAFLEET_TEST_SQL_TRACE") {
+            let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            conn.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(stmt, _) = event {
+                        writeln!(file, "{}", stmt.expanded_sql().expect("expanded SQL")).unwrap();
+                    }
+                }),
+            )
+            .unwrap();
+        }
+        conn
+    }
+
     type BusyObserver = Option<Box<dyn FnOnce()>>;
 
     thread_local! {
@@ -902,7 +923,7 @@ mod tests {
             let before = bytes();
             let state = classify_existing_schema(&url, Deadline::new());
             assert!(bytes() == before, "{name}: preflight");
-            let error = initialize(&mut connect(&url).unwrap(), &url).unwrap_err();
+            let error = initialize(&mut connect(&url).unwrap(), &url).expect_err(name);
             assert!(bytes() == before, "{name}: initialization");
             for failure in [state.require_current().unwrap_err(), error] {
                 if name == "malformed" {
