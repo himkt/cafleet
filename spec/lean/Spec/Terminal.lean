@@ -244,7 +244,7 @@ private def eraseDisplay (state : State) (mode : Nat) : State :=
   | 0 => eraseLine ((List.range' (cursor.row + 1) (state.rows - cursor.row - 1)).foldl clear state) 0
   | 1 => eraseLine ((List.range cursor.row).foldl clear state) 1
   | 2 => (List.range state.rows).foldl clear state
-  | 3 => { state with scrolled := 0 }
+  | 3 => if state.usingAlternate then state else { state with scrolled := 0 }
   | _ => state
 
 private def shiftCells (state : State) (count : Nat) (insert : Bool) : State :=
