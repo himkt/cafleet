@@ -263,7 +263,59 @@ mod tests {
     #[test]
     fn placement_decoding_names_invalid_utf8_text_fields() {
         let mut conn = initialized_memory_conn();
-        for field in ["backend", "coding_agent"] {
+        let read = |conn: &rusqlite::Connection, member| {
+            conn.query_row(
+                &format!("SELECT {PLACEMENT_COLUMNS} FROM member_placements p WHERE member_id=?1"),
+                [member],
+                |row| Placement::from_row(row, 0),
+            )
+            .map_err(CafleetError::from)
+        };
+        let (_, control) = create_fleet_fixture(&mut conn, "decode controls");
+        conn.execute(
+            "UPDATE member_placements SET mux_session='session-λ', mux_window_id='@4',
+             mux_window_name='window-λ', mux_pane_id='%5', mux_server='/tmp/server-λ'
+             WHERE member_id=?1",
+            [control],
+        )
+        .unwrap();
+        let mut expected = read(&conn, control).unwrap();
+        assert_eq!(
+            (
+                expected.mux_session.as_str(),
+                expected.mux_window_id.as_deref(),
+                expected.mux_window_name.as_deref(),
+                expected.mux_pane_id.as_deref(),
+                expected.mux_server.as_str(),
+            ),
+            (
+                "session-λ",
+                Some("@4"),
+                Some("window-λ"),
+                Some("%5"),
+                "/tmp/server-λ",
+            )
+        );
+        conn.execute(
+            "UPDATE member_placements SET mux_window_id=NULL, mux_window_name=NULL,
+             mux_pane_id=NULL WHERE member_id=?1",
+            [control],
+        )
+        .unwrap();
+        expected.mux_window_id = None;
+        expected.mux_window_name = None;
+        expected.mux_pane_id = None;
+        assert_eq!(read(&conn, control).unwrap(), expected);
+
+        for field in [
+            "backend",
+            "coding_agent",
+            "mux_session",
+            "mux_window_id",
+            "mux_window_name",
+            "mux_pane_id",
+            "mux_server",
+        ] {
             let (_, member) = create_fleet_fixture(&mut conn, field);
             conn.execute(
                 &format!(
@@ -272,16 +324,7 @@ mod tests {
                 [member],
             )
             .unwrap();
-            let error = conn
-                .query_row(
-                    &format!(
-                        "SELECT {PLACEMENT_COLUMNS} FROM member_placements p WHERE member_id=?1"
-                    ),
-                    [member],
-                    |row| Placement::from_row(row, 0),
-                )
-                .map_err(CafleetError::from)
-                .unwrap_err();
+            let error = read(&conn, member).unwrap_err();
             let expected = format!("member_placements.{field}");
             assert!(
                 matches!(&error, CafleetError::InvalidStoredValue { field, .. } if field == &expected),
