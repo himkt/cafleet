@@ -44,9 +44,10 @@ response to it. Provider behavior and model quality are outside the measurement.
    the case journals, ANSI frames and timestamped Member PTY traces. Report
    the first unverified checkpoint per failed case. Treat raw data as private.
 4. Reconcile the live scope with every citation subject. Check editor admission,
-   pre-Enter text, submitted literals and restored idle state. Exercise prompt
-   and native exec independently. Check Member and Director inbox boundaries,
-   including reassembly one scalar above the measured limit. For each supported
+   empty-only staging, exact pre-Enter text, edit disarm, manual submit and fresh
+   clearance. Compare each compact event reference with its full inbox row.
+   Exercise prompt and native exec independently. Check Member and Director inbox
+   boundaries and reassembly one scalar above the measured limit. For each supported
    question and permission layout, compare the visible form, durable opening,
    associated inbox message and inspection. Exercise allow and deny on separate
    requests and verify the specific result, file effect, closure and queued

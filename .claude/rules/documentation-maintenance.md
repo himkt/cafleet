@@ -103,7 +103,7 @@ Use the raw `<code>` entity form above for literal pipes, as established by rend
 
 Write CAFleet base instructions so they read the same on every backend: family `SKILL.md` files, workflow bodies, roles, and shared reference pages prescribe neutral behavior and point to the relevant runtime overlay.
 
-Use the [Template](#template) for each backend in [coding-agents.md](../../assets/skills/cafleet/coding-agents.md). Link shared supervision and [model selection](../../assets/skills/cafleet/director.md#model-selection) to their owners.
+Use the [Template](#template) for each backend in [coding-agents.md](../../assets/skills/cafleet/coding-agents.md). Link shared supervision and [model selection](../../assets/skills/cafleet/director.md#model-selection) to their owners. Keep rate comparisons and ranked replacement in [cafleet-model-policy](../../assets/skills/cafleet-model-policy/SKILL.md).
 
 Only [cafleet-model-list-refresh](../skills/cafleet-model-list-refresh/SKILL.md) updates catalogs, provenance and context notes, canonical Role defaults and the shared freshness date. Refresh model data from official sources at least every 30 days. Preserve that date during structural edits.
 
@@ -127,7 +127,7 @@ Set `{reviewer_model}` and `{other_model}` to catalog tokens or aliases. A backe
 
 #### Model catalog
 
-List exact spawn tokens, valid aliases, reviewed most-to-least capability ordering, classes, and standard provider USD/MTok input/output prices. Include relevant context windows and availability constraints, required prefixes and official pricing/availability/configuration sources. Follow the [refresh policy](#coding-agent-overlay) and [Director policy](../../assets/skills/cafleet/director.md#model-selection). A backend without a maintained catalog states "No maintained catalog", its `--model` pass-through rule and the source of the operator's configured default instead.
+List exact spawn tokens, valid aliases, reviewed most-to-least capability ordering, classes, and standard provider USD/MTok input/output prices. Include relevant context windows and availability constraints, required prefixes and official pricing/availability/configuration sources. Follow the [refresh policy](#coding-agent-overlay) and [ranking policy](../../assets/skills/cafleet-model-policy/SKILL.md). A backend without a maintained catalog states "No maintained catalog", its `--model` pass-through rule and the source of the operator's configured default instead.
 
 #### Note → applies at
 
