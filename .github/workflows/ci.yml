@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   check:
     name: ${{ matrix.task }} (${{ matrix.runner }})
@@ -15,16 +18,12 @@ jobs:
       matrix:
         task: [lint, test, typecheck]
         runner: [ubuntu-latest, macos-15]
-        include:
-          - task: proof
-            runner: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           experimental: true
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: matrix.task != 'proof'
         with:
           path: |
             ~/.cargo/registry
@@ -38,3 +37,81 @@ jobs:
         run: mise //:test
         env:
           CARGO_PROFILE_TEST_OPT_LEVEL: "1"
+
+  delivery:
+    name: Native and prior-release delivery evidence
+    runs-on: macos-15
+    outputs:
+      expected: ${{ steps.inputs.outputs.expected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          experimental: true
+      - name: Build the native candidate
+        run: mise //:build -- --locked --bin cafleet
+      - id: inputs
+        name: Pin the candidate and latest earlier stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          expected="$(mise exec python@3.14 -- python3 -B .github/scripts/prepare_external_delivery.py \
+            --repo "$GITHUB_REPOSITORY" --manifest Cargo.toml --candidate target/release/cafleet \
+            --prior-archive "$RUNNER_TEMP/prior-cafleet.tar.gz")"
+          printf 'expected=%s\n' "$expected" >> "$GITHUB_OUTPUT"
+      - name: Collect native macOS and prior-release traces
+        env:
+          CANDIDATE_VERSION: ${{ fromJSON(steps.inputs.outputs.expected).candidate.version }}
+          CANDIDATE_SHA256: ${{ fromJSON(steps.inputs.outputs.expected).candidate.sha256 }}
+          PRIOR_TAG: ${{ fromJSON(steps.inputs.outputs.expected).prior.tag }}
+          PRIOR_TARGET: ${{ fromJSON(steps.inputs.outputs.expected).prior.target }}
+          PRIOR_ARCHIVE_SHA256: ${{ fromJSON(steps.inputs.outputs.expected).prior.archive_sha256 }}
+          PRIOR_SHA256: ${{ fromJSON(steps.inputs.outputs.expected).prior.sha256 }}
+        shell: bash
+        run: |
+          mise exec python@3.14 -- python3 -B .github/scripts/collect_external_delivery.py \
+            --candidate target/release/cafleet --candidate-version "$CANDIDATE_VERSION" \
+            --candidate-sha256 "$CANDIDATE_SHA256" --prior-archive "$RUNNER_TEMP/prior-cafleet.tar.gz" \
+            --prior-tag "$PRIOR_TAG" --prior-target "$PRIOR_TARGET" \
+            --prior-archive-sha256 "$PRIOR_ARCHIVE_SHA256" --prior-sha256 "$PRIOR_SHA256" \
+            --output "$RUNNER_TEMP/external-delivery.jsonl" \
+            --expected-output "$RUNNER_TEMP/collector-inputs.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: external-delivery
+          path: ${{ runner.temp }}/external-delivery.jsonl
+          if-no-files-found: error
+
+  proof:
+    name: proof (ubuntu-latest)
+    needs: delivery
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require native delivery evidence
+        env:
+          DELIVERY_RESULT: ${{ needs.delivery.result }}
+        run: test "$DELIVERY_RESULT" = success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          experimental: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: external-delivery
+          path: ${{ runner.temp }}/external-delivery
+      - name: Verify complete delivery evidence and proofs
+        env:
+          EXPECTED_DELIVERY: ${{ needs.delivery.outputs.expected }}
+          CAFLEET_EXTERNAL_DELIVERY_EVIDENCE: ${{ runner.temp }}/external-delivery/external-delivery.jsonl
+          CAFLEET_EXTERNAL_DELIVERY_EXPECTED: ${{ runner.temp }}/expected-delivery.json
+        shell: bash
+        run: |
+          test -s "$CAFLEET_EXTERNAL_DELIVERY_EVIDENCE"
+          printf '%s\n' "${EXPECTED_DELIVERY:?}" > "$CAFLEET_EXTERNAL_DELIVERY_EXPECTED"
+          mise //:proof
