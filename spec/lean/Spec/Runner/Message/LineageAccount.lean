@@ -231,7 +231,7 @@ theorem journalAccount_messageLineage (state : State) (turn : Turn) (pending : A
   have seen : state.previewSeen part state.requestChannel active.write.attempt = true := by
     rw [← partMatches, ← lineage.activeEffect active present]
     exact effective
-  let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.wallStamp⟩
+  let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
   let occupied : Occupied := { part }
   let sender := (state.queued.find? (·.id == part.message)).map (·.sender)
   let enter := sender.map fun id =>

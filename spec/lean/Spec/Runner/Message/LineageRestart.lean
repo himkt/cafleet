@@ -12,8 +12,8 @@ private theorem cleared_lineage {before after : State}
     (progress : before.nextId = after.nextId ∨ before.nextId.precedes after.nextId) :
     MessageLineage after := by
   constructor <;> first
-    | exact lineage.writeOrder.transport writes progress
-    | simp [awaiting, frozen, pending, notification, closing, enter]
+    | exact lineage.messageWriteOrder.transport writes progress
+    | simp [AwaitingMessageOrder, awaiting, frozen, pending, notification, closing, enter]
 
 @[spec_entry] theorem finishProcessLoss_lineage (state : State) (turn : Turn)
     (lineage : MessageLineage state) : MessageLineage (finishProcessLoss state turn) := by

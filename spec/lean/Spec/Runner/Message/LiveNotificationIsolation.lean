@@ -82,7 +82,7 @@ private theorem literalRequest_notificationIsolated (state : State) (turn : Turn
       (preview : ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)
       (sameWrite : echoed.write = active.write) (issued : echoed.write.request turn.now = some write) :
       let stamped := if echoed.attemptedAt.isSome then echoed
-        else { echoed with attemptedAt := some turn.wallStamp }
+        else { echoed with attemptedAt := some turn.previewAttemptStamp }
       let evidence := stamped.attemptedAt.map fun stamp => (⟨stamped.reservation, stamp⟩ : Queue.Attempt)
       let issuing := { state with notification := some stamped, attemptEvidence := evidence }
       let sent := request issuing turn (.ptyWrite write) (some preview)
@@ -204,3 +204,5 @@ private theorem startPart_notificationIsolated (state : State) (turn : Turn) (fr
       | split
 
 end Runner
+
+attribute [guide_entry] Runner.resolveNotificationWrite_notificationIsolated

@@ -58,6 +58,7 @@ structure Work where
   foldedBytes : Nat := 0
   checkedBody : Bool := false
   fitChecks : Nat := 0
+  fitCutoff : Bool := false
   deriving DecidableEq, Repr
 
 structure StepView where
@@ -81,13 +82,12 @@ private def locateTrailing (progress : Progress) : Progress × Nat := Id.run do
     if boundary.byteIdx == 0 then
       return ({ progress with trailing := boundary, trailingLocated := true }, examined)
     let previous := boundary.prev progress.text
-    let size := boundary.byteIdx - previous.byteIdx
-    if examined + size > foldBudget then break
-    examined := examined + size
     if !whitespace (previous.get progress.text) then
       return ({ progress with trailing := boundary, trailingLocated := true }, examined)
+    examined := examined + (boundary.byteIdx - previous.byteIdx)
     boundary := previous
-  return ({ progress with trailing := boundary, trailingLocated := boundary.byteIdx == 0 }, examined)
+    if examined ≥ foldBudget then break
+  return ({ progress with trailing := boundary }, examined)
 
 private def foldBatch (progress : Progress) : Progress × Nat := Id.run do
   let mut cursor := progress.foldedAt
@@ -98,13 +98,13 @@ private def foldBatch (progress : Progress) : Progress × Nat := Id.run do
     let next := cursor.next progress.text
     let after := if cursor.get progress.text == '\r' && next.get? progress.text == some '\n' then
         next.next progress.text else next
-    if after.byteIdx - progress.foldedAt.byteIdx > foldBudget then break
     let token := cursor.extract progress.text after
     let rendered := if cursor.byteIdx ≥ progress.trailing.byteIdx then foldNotification token
       else ((foldNotification (token ++ "x")).dropEnd 1).toString
     folded := folded ++ rendered
     scalars := scalars + rendered.length
     cursor := after
+    if cursor.byteIdx - progress.foldedAt.byteIdx ≥ foldBudget then break
   return ({ progress with foldedAt := cursor, folded, foldedScalars := scalars },
     cursor.byteIdx - progress.foldedAt.byteIdx)
 
@@ -134,9 +134,10 @@ private def savePlan (progress : Progress) : Result :=
   .ready { progress with ready := some plan } plan
 
 private def fitBatch (editor : Editor.Inspection) (initial : Progress)
-    (initialWork : Work) : Result × Work := Id.run do
+    (initialWork : Work) (clock : Option PlanningClock) : Result × Work := Id.run do
   let mut progress := initial
   let mut work := initialWork
+  let samples := clock.map fun clock => (clock.deadline, clock.fitSamples.toArray)
   if !progress.checkedBody then
     progress := { progress with checkedBody := true }
     if progress.foldedScalars ≤ scalarLimit then
@@ -144,6 +145,9 @@ private def fitBatch (editor : Editor.Inspection) (initial : Progress)
       if fit editor true (envelope progress ++ " | body: " ++ progress.folded) then
         return (savePlan { progress with parts := #[progress.folded] }, work)
   for _ in [0:fitBudget] do
+    if let some (deadline, times) := samples then
+      if !(times[work.fitChecks]?.any (· < deadline)) then
+        return (.pending progress, { work with fitCutoff := true })
     work := { work with fitChecks := work.fitChecks + 1 }
     if progress.start.byteIdx == progress.folded.utf8ByteSize then
       if progress.parts.size < 2 then return (.held, work)
@@ -180,7 +184,8 @@ private def fitBatch (editor : Editor.Inspection) (initial : Progress)
           progress := { progress with candidateEnd := some (last.prev progress.folded) }
   return (.pending progress, work)
 
-private def advance (editor : Editor.Inspection) (progress : Progress) : Result × Work :=
+private def advance (editor : Editor.Inspection) (progress : Progress)
+    (clock : Option PlanningClock) : Result × Work :=
   match progress.ready with
   | some plan => (.ready progress plan, {})
   | none =>
@@ -190,7 +195,7 @@ private def advance (editor : Editor.Inspection) (progress : Progress) : Result 
       let (folded, foldedBytes) := foldBatch located
       let work : Work := { trailingBytes, foldedBytes }
       if folded.foldedAt.byteIdx != folded.text.utf8ByteSize then (.pending folded, work)
-      else fitBatch editor folded work
+      else fitBatch editor folded work clock
 
 private def head (state : Runner.State) : Option Storage.MessageRow := do
   let id ← Messaging.select state.scenario.recipient state.queued
@@ -260,7 +265,7 @@ private def propose (planning : State) (turn : Turn) : Proposal := Id.run do
   let progress := match retained with
     | some progress => progress
     | none => { anchor, text := row.text, trailing := ⟨row.text.utf8ByteSize⟩ }
-  let (outcome, work) := advance prepared.editor progress
+  let (outcome, work) := advance prepared.editor progress turn.planningClock
   let resumed := retained.isSome
   match outcome with
   | .pending progress => return ⟨some progress, { decision := .yielded, work, resumed }, admission⟩
@@ -286,7 +291,7 @@ private def confirm (proposal : Proposal) (turn : Turn)
     return (proposal.tentative, proposal.view.decision)
   let some insertion := (candidate.literal 0).bind editor.notificationInsertion |
     throw "validated plan lost its first-part fit"
-  let reservation : Queue.Reservation := ⟨row.recipient, row.id, candidate.parts.length, 0, turn.wallStamp⟩
+  let reservation : Queue.Reservation := ⟨row.recipient, row.id, candidate.parts.length, 0, turn.previewReservationStamp⟩
   let expectedReserve := .request before.nextId (.reserve before.scenario.owner reservation)
   unless !hasReservation || effects.contains expectedReserve do
     throw "runner reservation differs from the validated plan"
@@ -302,10 +307,21 @@ private def confirm (proposal : Proposal) (turn : Turn)
     else proposal.tentative
   return (retained, if writes.isEmpty then .held else .admitted)
 
+private def orderedClockSamples (previous : Nat) : List Nat → Bool
+  | [] => true
+  | next :: rest => previous ≤ next && orderedClockSamples next rest
+
+private def validClock (turn : Turn) (work : Work) : Bool :=
+  turn.planningClock.all fun clock =>
+    clock.fitSamples.length == work.fitChecks + (if work.fitCutoff then 1 else 0) &&
+      orderedClockSamples turn.now clock.fitSamples
+
 @[spec_entry] def evaluate (state : State) (turn : Runner.Turn) : Except String (State × StepView) := do
   let proposal := propose state turn
-  unless turn.planningPending == (proposal.view.decision == .yielded) do
-    throw "planning yield differs from the bounded planner"
+  let clockValid := validClock turn proposal.view.work
+  unless clockValid && turn.planningPending == (proposal.view.decision == .yielded) do
+    throw (if clockValid then "planning yield differs from the bounded planner"
+      else "planning clock samples differ from the observed fit iterations")
   let result ← Runner.evaluate state.runner turn
   let (progress, decision) ← confirm proposal turn result
   return (⟨result.1, progress⟩, { proposal.view with decision, effects := result.2 })
@@ -332,6 +348,39 @@ theorem evaluate_runner {state next : State} {turn : Runner.Turn} {step : StepVi
     let (next, step) ← evaluate state turn
     let (last, effects, steps) ← run next rest
     return (last, step.effects ++ effects, step :: steps)
+
+structure Execution where
+  before : Runner.State
+  turn : Runner.Turn
+  after : Runner.State
+  effects : List Effect
+
+def runWithTrace (state : State) :
+    List (Runner.Turn × α) → Except String ((State × List Effect × List StepView) × List (Execution × α))
+  | [] => .ok ((state, [], []), [])
+  | (turn, evidence) :: rest => do
+    let (next, step) ← evaluate state turn
+    let ((last, effects, steps), trace) ← runWithTrace next rest
+    let execution := ⟨state.runner, turn, next.runner, step.effects⟩
+    return ((last, step.effects ++ effects, step :: steps), (execution, evidence) :: trace)
+
+theorem runWithTrace_plan (state : State) (turns : List (Runner.Turn × α)) :
+    (runWithTrace state turns).map Prod.fst = run state (turns.map Prod.fst) := by
+  induction turns generalizing state with
+  | nil => rfl
+  | cons head tail ih =>
+    obtain ⟨turn, evidence⟩ := head
+    cases evaluated : evaluate state turn with
+    | error cause => simp [runWithTrace, run, evaluated, Bind.bind, Except.bind, Except.map]
+    | ok step =>
+      obtain ⟨after, view⟩ := step
+      simp only [runWithTrace, run, List.map_cons, evaluated, Bind.bind, Except.bind]
+      rw [← ih after]
+      cases runWithTrace after tail with
+      | error cause => rfl
+      | ok more =>
+        obtain ⟨⟨final, effects, steps⟩, trace⟩ := more
+        rfl
 
 @[spec_entry] def replayFrom (initial : State) (turns : List Runner.Turn) :
     Except String (Runner.Observation × List StepView) := do
@@ -455,3 +504,6 @@ theorem evaluate_runner {state next : State} {turn : Runner.Turn} {step : StepVi
   simp [Runner.check, same, traced, visible, status, Bind.bind, Except.bind, Pure.pure, Except.pure]
 
 end Runner.Planning
+
+attribute [guide_entry] Runner.Planning.run Runner.Planning.run_runner Runner.Planning.Reachable
+  Runner.Planning.checkStrict Runner.Planning.evaluate Runner.Planning.Trace

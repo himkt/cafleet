@@ -58,7 +58,7 @@ namespace Runner
         · rename_i plan planned
           split
           · rename_i insertion inserted
-            let reservation : Queue.Reservation := ⟨row.recipient, row.id, plan.parts.length, 0, turn.wallStamp⟩
+            let reservation : Queue.Reservation := ⟨row.recipient, row.id, plan.parts.length, 0, turn.previewReservationStamp⟩
             let sent := request state turn (.reserve state.scenario.owner reservation)
             have issued : projection.Advance state sent.state := by
               apply MessageProjection.Advance.unrelated (writes := [])

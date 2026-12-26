@@ -105,6 +105,7 @@ structure Shutdown where
   ptyClosed : Bool := false
   outputEnded : Bool := false
   writerJoined : Bool := false
+  receiptCommit : Option (Except String Unit) := none
   deriving Repr
 
 structure Recovering where
@@ -220,6 +221,7 @@ structure RecoveryEvidence where
   completedAt : Nat
   endedWall : String
   outcome : Except String Unit
+  recheckedPath : Option Lifecycle.RuntimePathEvidence := none
 
 inductive Action where
   | creation (observed : CreationTurn)
@@ -752,7 +754,7 @@ private def recordNativeExit (state : State) (native : Lifecycle.NativeExit) (wa
     return ({next with writer, screen := {next.screen with pending := []}}, [])
   flushScreenTransitions {next with screen := {next.screen with pending}}
 
-private def stopStart (state : State) (report : StopEvidence) (wall : String) :
+private def stopStart (state : State) (report : StopEvidence) :
     Except String (State × List Effect) := do
   check (report.reason != .nativeExit || report.native.isSome) "native exit remains unconfirmed"
   check (report.reason != .outerEof || state.outer.eof) "outer terminal is still open"
@@ -761,18 +763,23 @@ private def stopStart (state : State) (report : StopEvidence) (wall : String) :
   let (signals, diagnostics) ← signalAll report.descendants false
   let cleanup : Shutdown := ⟨report.reason, state.now, deadlines, report.native,
     report.descendants.map ProcessObservation.expected, report.runnerDiagnostic.toList ++ diagnostics,
-    false, false, false⟩
+    false, false, false, report.receiptCommit⟩
   let next := {state with phase := .shuttingDown cleanup}
-  let mut effects := [Effect.holdProgrammaticInput] ++ signals ++ [.waitChildUntil deadlines.child]
-  let mut next := next
+  return (next, [Effect.holdProgrammaticInput] ++ signals ++ [.waitChildUntil deadlines.child])
+
+private def finishStoppedInputs (state : State) (cleanup : Shutdown) (wall : String) :
+    Except String (State × Shutdown × List Effect) := do
+  let mut effects := []
+  let mut next := state
+  let mut progress := cleanup
   let ready := (activeReceipts next).any (fun input =>
     input.runId == state.durable.run.owner.runId && input.state == .ready && input.deferred.isSome)
-  check (ready == report.receiptCommit.isSome) "shutdown receipt transaction observation mismatch"
-  if let some commit := report.receiptCommit then
-    effects := effects ++ [.cancelQueuedInputs deadlines.storage]
+  check (ready == cleanup.receiptCommit.isSome) "shutdown receipt transaction observation mismatch"
+  if let some commit := cleanup.receiptCommit then
+    effects := effects ++ [.cancelQueuedInputs cleanup.deadlines.storage]
     let reasons := diagnosticResult commit
-    next := {next with phase := .shuttingDown {cleanup with errors := cleanup.errors ++ reasons}}
-  if report.receiptCommit.any (fun result => match result with | .ok () => true | .error _ => false) then
+    progress := {cleanup with errors := cleanup.errors ++ reasons}
+  if cleanup.receiptCommit.any (fun result => match result with | .ok () => true | .error _ => false) then
     let runId := next.durable.run.owner.runId
     let inputs := next.durable.inputs.map fun input =>
       let r := input.receipt
@@ -792,11 +799,22 @@ private def stopStart (state : State) (report : StopEvidence) (wall : String) :
       else none
     next := {next with durable := {next.durable with inputs}}
     effects := effects ++ receiptEffects
-  if let some native := report.native then
-    let (after, emitted) ← recordNativeExit next native wall
-    next := after
-    effects := effects ++ emitted
-  return (next, effects)
+  if !cleanup.receiptCommit.any (fun result => match result with | .ok () => false | .error _ => true) then
+    if let some native := cleanup.native then
+      let (after, emitted) ← recordNativeExit next native wall
+      next := after
+      effects := effects ++ emitted
+  return (next, progress, effects)
+
+private def durableNativeExit (state : State) (native : Lifecycle.NativeExit) : Bool :=
+  let run := state.durable.run
+  run.status == .exited && state.durable.events.any fun row =>
+    let event := row.original
+    event.runId == run.owner.runId && event.body == nativeExitBody native &&
+      run.endedAt == some event.observedAt &&
+      match event.body with
+      | .exited code _ => run.exitCode == code
+      | _ => false
 
 private def noteReap (cleanup : Shutdown) (result : Except String (Option Lifecycle.NativeExit)) :
     Shutdown :=
@@ -829,11 +847,6 @@ private def shutdownStep (state : State) (entered : Shutdown) (observed : Shutdo
       ptyClosed := true
     }
     effects := effects ++ issued ++ [.closePty, .displayUntil cleanup.deadlines.display]
-    if entered.native.isNone then
-      if let some native := cleanup.native then
-        let (after, emitted) ← recordNativeExit next native wall
-        next := after
-        effects := effects ++ emitted
   else
     check (observed.reap.isNone && observed.close.isNone && observed.survivors.isEmpty)
       "child cleanup observation has no due operation"
@@ -851,6 +864,11 @@ private def shutdownStep (state : State) (entered : Shutdown) (observed : Shutdo
         effects := effects ++ [.displayTruncated dropped, .diagnostic detail]
     next := {next with display := []}
     cleanup := {cleanup with outputEnded := true}
+    if state.now < cleanup.deadlines.storage then
+      let (after, progress, emitted) ← finishStoppedInputs next cleanup wall
+      next := after
+      cleanup := progress
+      effects := effects ++ emitted
   else check observed.flushed.isNone "display flush result has no due operation"
   if !cleanup.writerJoined && state.now >= cleanup.deadlines.storage then
     let some joinedAt := observed.joinedAt | throw "storage cutoff requires a writer join observation"
@@ -872,8 +890,13 @@ private def shutdownStep (state : State) (entered : Shutdown) (observed : Shutdo
   if cleanup.ptyClosed && cleanup.outputEnded && cleanup.writerJoined then
     let some restored := observed.restored | throw "shutdown lacks terminal restoration evidence"
     let some commit := observed.cleanupCommit | throw "shutdown lacks cleanup storage response"
-    let nativeError := if cleanup.native.isNone then ["native exit remains unconfirmed"] else []
-    let reasons := cleanup.errors ++ diagnosticResult restored ++ nativeError
+    let baseReasons := cleanup.errors ++ diagnosticResult restored
+    let nativeError := match cleanup.native with
+      | none => ["native exit remains unconfirmed"]
+      | some native =>
+        if !baseReasons.isEmpty || durableNativeExit next native then []
+        else ["started child has no matching durable exit evidence"]
+    let reasons := baseReasons ++ nativeError
     let recorded := match commit with
       | .ok () => {next with cleanupComplete := reasons.isEmpty, cleanupDiagnostics := reasons}
       | .error _ => next
@@ -932,6 +955,9 @@ private def recoverStart (state : State) (report : RecoveryEvidence) (callerDead
     | .ok () =>
       let ctx := {report.context with receipts := activeReceipts state}
       if action == .databaseOnlyTakeover then
+        if report.recheckedPath != some report.path then
+          return finish {state with now := report.completedAt} .liveOrUnreachable
+            [probe, .recoveryTransaction bound]
         match Events.databaseOnlyRecovery state.durable ctx observed report.nextOwner
           state.originalRecoveryStatus report.writes report.endedWall with
         | .error cause => return done cause
@@ -1070,7 +1096,7 @@ private def applyTurn (scenario : Scenario) (state : State) (turn : Turn) :
     let (observed, effects) ← idleObservation state turn.wall
     let (after, written) ← serviceWriter observed worker none turn.wall
     return (after, effects ++ written)
-  | .live, .stop snapshot => stopStart state snapshot turn.wall
+  | .live, .stop snapshot => stopStart state snapshot
   | .live, .ownerLost observed | .shuttingDown _, .ownerLost observed =>
     check (Lifecycle.verifiedTerminated state.durable.run.owner.process observed)
       "recorded runtime owner remains live or unreachable"
@@ -1160,3 +1186,6 @@ attribute [spec_entry] initial visible step runObservation Reachable Accepts
   rejectsChangedEffects noTurnsAfterCompletion
 
 end Runtime
+
+attribute [guide_entry] Runtime.initial Runtime.step Runtime.visible Runtime.runObservation
+  Runtime.Reachable Runtime.Accepts Runtime.rejectsChangedEffects Runtime.noTurnsAfterCompletion

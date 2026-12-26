@@ -204,7 +204,7 @@ theorem completeNotification_advance (projection : MessageProjection) (state : S
     (covered : ∀ row ∈ Messaging.sqlQueue active.reservation.recipient state.queued,
       row.createdAt ∈ projection.creationTimestamps) :
     projection.Advance state (completeNotification state turn active part).1 := by
-  let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.wallStamp⟩
+  let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
   let occupied : Occupied := { part }
   let sender := (state.queued.find? (·.id == part.message)).map (·.sender)
   let enter := sender.map fun id =>
@@ -219,7 +219,7 @@ theorem completeNotification_advance (projection : MessageProjection) (state : S
   let observation : Messaging.Observation := ⟨owner, true, true, false, false⟩
   have owns : observation.owns owner := ⟨rfl, rfl, rfl⟩
   have completed := MessageMove.complete projection.key projection.creationTimestamps projection.creationShift
-    projection.reservationTime owner active.reservation observation (projection.completionTime turn.wallStamp)
+    projection.reservationTime owner active.reservation observation (projection.completionTime turn.previewCompletionStamp)
     (records := state.writes) recipient owns (state.queueSnapshot active.reservation.recipient) covered validated
   have advance : projection.Advance state installed := by
     apply journal_advance projection state next turn (.complete pending) .unchanged rfl

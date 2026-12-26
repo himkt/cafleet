@@ -318,13 +318,14 @@ theorem complete_margin (active : ActiveWrite) (now : Nat) (keys : List UInt8)
 
 theorem bare_corroboration (cutoff first submittedSeq outputSeq : Nat)
     (beforeCutoff : first + 50 < cutoff) (fresh : submittedSeq < outputSeq) :
-    let saved : Verification := ⟨cutoff, submittedSeq, some first⟩
+    let saved : Verification := { cutoff, submittedSeq, firstBare := some first }
     verifySubmit saved (first + 49) (first + 49) outputSeq .bare = .wait saved ∧
     verifySubmit saved (first + 50) (first + 50) outputSeq .bare = .accepted ∧
     verifySubmit saved (first + 49) (first + 49) outputSeq .retained =
       .wait { saved with firstBare := none } := by
   have before49 : ¬ cutoff ≤ first + 49 := by omega
-  simp [verifySubmit, before49, Nat.not_le.mpr beforeCutoff, Nat.not_le.mpr fresh] <;> omega
+  simp [verifySubmit, Verification.clearBare, Detector.corroborateBare,
+    before49, Nat.not_le.mpr beforeCutoff, Nat.not_le.mpr fresh] <;> omega
 
 theorem acquired_before_cutoff (verification : Verification) (acquiredAt outputSeq : Nat)
     (_acquired : acquiredAt < verification.cutoff) (comparison : ComposerComparison) :
@@ -336,3 +337,7 @@ attribute [spec_entry] scenarioCase caseMatrix checkCases start_reachable checke
   bare_corroboration acquired_before_cutoff
 
 end Runner.VerifiedSubmit
+
+attribute [guide_entry] Runner.VerifiedSubmit.checked_no_second_enter
+  Runner.VerifiedSubmit.checkCases Runner.VerifiedSubmit.checked_accepts
+  Runner.VerifiedSubmit.bare_corroboration Runner.VerifiedSubmit.acquired_before_cutoff

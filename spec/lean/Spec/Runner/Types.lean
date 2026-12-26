@@ -331,6 +331,15 @@ inductive Effect where
   | exit (status : Int)
   deriving DecidableEq, Repr
 
+structure PlanningClock where
+  deadline : Nat
+  fitSamples : List Nat
+
+structure PreviewWallStamps where
+  reservation : String
+  attempt : String
+  completion : String
+
 structure Turn where
   now : Nat
   service : Bool := true
@@ -343,14 +352,18 @@ structure Turn where
   outerReads : List (List UInt8) := []
   inserts : List Storage.MessageRow := []
   wallStamp : String
+  previewWallStamps : Option PreviewWallStamps := none
   paneLocked : Bool := false
   paneBusy : Bool := false
   drainedAt : Option Nat := none
   drainAcquiredAt : Option Nat := none
+  observationGaps : Nat := 0
+  submissionCommitAt : Option Nat := none
   drain : Option DrainInput := none
   resizePending : Bool := false
   resize : Option (Nat × Nat) := none
   planningPending : Bool := false
+  planningClock : Option PlanningClock := none
   reopen : Option Scenario := none
   submissions : List Submission := []
   receiptControl : Option ReceiptControl := none
@@ -359,10 +372,22 @@ structure Turn where
   directorStatus : Option DirectorHost := none
   replies : List Reply := []
 
+def Turn.previewReservationStamp (turn : Turn) : String :=
+  (turn.previewWallStamps.map (·.reservation)).getD turn.wallStamp
+
+def Turn.previewAttemptStamp (turn : Turn) : String :=
+  (turn.previewWallStamps.map (·.attempt)).getD turn.wallStamp
+
+def Turn.previewCompletionStamp (turn : Turn) : String :=
+  (turn.previewWallStamps.map (·.completion)).getD turn.wallStamp
+
 attribute [spec_entry] Scenario RecipientKey OperationKey MessagePart WriteRequest WriteResult
   ReceiptMetadata Receipt Receipt.eventReceipt ReceiptRequest Accounting Request RequestId Response Effect
   ReceiptControl ReceiptControlResult
-  DrainInput DrainInput.quiescent DirectorHost NativeCapability Turn
+  DrainInput DrainInput.quiescent DirectorHost NativeCapability PreviewWallStamps Turn
+  Turn.previewReservationStamp Turn.previewAttemptStamp Turn.previewCompletionStamp
   AccountingObservation.classify Response.accountingDecision
 
 end Runner
+
+attribute [guide_entry] Runner.ReceiptControl Runner.ReceiptControlResult Runner.Receipt

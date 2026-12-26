@@ -41,7 +41,7 @@ private theorem advanceLocal {active : Notification} (safe : At key state)
         subst next
         rfl
     have stampedWrite (next : Notification) :
-        (if next.attemptedAt.isSome then next else {next with attemptedAt := some turn.wallStamp}).write =
+        (if next.attemptedAt.isSome then next else {next with attemptedAt := some turn.previewAttemptStamp}).write =
           next.write := by
       split <;> rfl
     have targetSafe {next : Notification} (same : next.write = active.write) :

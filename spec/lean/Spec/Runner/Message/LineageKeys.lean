@@ -51,6 +51,7 @@ private theorem MessageLineage.previewAttempt_le {state : State} (safe : Message
     (seen : state.previewSeen part state.requestChannel attempt = true) : attempt ≤ state.occurrence := by
   obtain ⟨record, member, target, channel, sameAttempt⟩ := previewSeen_history seen
   obtain ⟨attemptBound, earlier⟩ := safe.messageWriteOrder record member part target
+  simp only [RequestId.precedes, State.nextId] at earlier
   rw [channel] at earlier
   rcases earlier with impossible | prior
   · exact False.elim (Nat.lt_irrefl _ impossible)
@@ -258,13 +259,13 @@ theorem abandonKey_lineage {id : RequestId} (safe : MessageLineage state)
     (valid : KeyReplyLineage state id write) (notLiteral : write.stage ≠ .literal) (turn : Turn) :
     MessageLineage (abandonOutstandingStep turn state (id, .ptyWrite write)) := by
   let logged := recordWrite state id write .possibleIO
-  have quiet : (write.stage == .literal) = false :=
-    Bool.eq_false_iff.mpr (fun stage => notLiteral (beq_iff_eq.mp stage))
   have recorded := recordKey_lineage safe valid .possibleIO
   have journaled : MessageLineage (journal state logged.1 turn (.write logged.2)) :=
     { recorded with frozenValid := recorded.frozenValid }
   cases target : write.target with
-  | message part => simpa [abandonOutstandingStep, target, quiet] using journaled
+  | message part =>
+    rw [abandonOutstandingStep_message_key turn state id write target notLiteral]
+    exact journaled
   | ordinary | human | permission => simpa only [abandonOutstandingStep, target] using recorded
 
 private theorem closer_request_fields {closing : Closing} {now : Nat} {write : WriteRequest}
@@ -376,3 +377,5 @@ attribute [spec_entry] messageAttemptSeen_append_existing KeyReplyLineage KeyRep
   resolveClosing_lineage_advance resolveEnter_lineage_advance serviceClosing_lineage_advance serviceEnter_lineage_advance
 
 end Runner
+
+attribute [guide_entry] Runner.KeyReplyLineage.project

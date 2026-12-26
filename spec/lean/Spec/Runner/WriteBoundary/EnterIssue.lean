@@ -7,15 +7,18 @@ private def issueFor (state : State) (due : Due) : Effect → Option Issue
     if notificationEffect effect then some ⟨state, due, id, write⟩ else none
   | _ => none
 
+def enterIssuesFromEffects (state : State) (due : Due) (effects : List Effect) : List Issue :=
+  effects.filterMap (issueFor state due)
+
 @[spec_entry] def enterIssue (state : State) (turn : Turn) (due : Due) (editor : Editor.Inspection) :
     List Issue :=
-  (serviceEnter state turn due editor).2.1.filterMap (issueFor state due)
+  enterIssuesFromEffects state due (serviceEnter state turn due editor).2.1
 
 @[spec_entry] theorem enterIssue_effects (state : State) (turn : Turn) (due : Due)
     (editor : Editor.Inspection) :
     (enterIssue state turn due editor).map Issue.effect =
       (serviceEnter state turn due editor).2.1.filter notificationEffect := by
-  unfold enterIssue
+  unfold enterIssue enterIssuesFromEffects
   induction (serviceEnter state turn due editor).2.1 with
   | nil => rfl
   | cons effect remaining ih =>

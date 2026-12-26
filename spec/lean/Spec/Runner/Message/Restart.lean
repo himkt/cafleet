@@ -349,11 +349,11 @@ theorem reopen_advance (projection : MessageProjection) (state : State) (turn : 
       simp [sameOwner, Id.run]
       split
       · rename_i queued id fresh committed created
-        have stored : Queue.retire base.queued base.scenario.recipient state.attemptEvidence = .ok (queued, id) := by
+        have stored : Queue.retire base.queued base.scenario.recipient none = .ok (queued, id) := by
           simpa [base, abandonOutstanding_queued, baseScenario] using committed
         let old := { base with
           queued := queued
-          queueSnapshot := fun recipient => Queue.retire_preserves_snapshot state.attemptEvidence
+          queueSnapshot := fun recipient => Queue.retire_preserves_snapshot none
             (state.queueSnapshot recipient) committed
           status := .completed 1
           notification := none
@@ -364,7 +364,7 @@ theorem reopen_advance (projection : MessageProjection) (state : State) (turn : 
         have down : old.messagePhase = .down := rfl
         have advanced : projection.Advance base retired :=
           retiredJournal_advance projection base old turn (.retired stored) baseDatabase rfl rfl rfl
-            down (Or.inr ⟨state.attemptEvidence, id, stored, Or.inr gone⟩)
+            down (Or.inr ⟨none, id, stored, Or.inr gone⟩)
         let next := { retired with
           scenario
           terminal := fresh.terminal

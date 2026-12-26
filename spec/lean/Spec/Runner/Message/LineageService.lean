@@ -89,7 +89,7 @@ private theorem finishProcessLoss_messageLineage (state : State) (turn : Turn)
   have recorded := abandonOutstanding_lineage state turn safe
   constructor <;> first
     | exact recorded.messageWriteOrder
-    | simp [finishProcessLoss, journalCrash, journal, abandonOutstanding_awaiting]
+    | simp [AwaitingMessageOrder, finishProcessLoss, journalCrash, journal, abandonOutstanding_awaiting]
 
 theorem finishPrepared_messageLineage (before state : State) (turn : Turn) (drainedAtDecision : Bool)
     (safe : MessageLineage state) : MessageLineage (finishPrepared before state turn drainedAtDecision).1 := by

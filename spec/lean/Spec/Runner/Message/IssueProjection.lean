@@ -71,7 +71,7 @@ namespace Runner
   let preview : ValidatedPreview state.scenario.owner turn.owner turn.paneLocked :=
     ⟨active.reservation, state.queued, state.queueSnapshot, validated, verified, locked⟩
   let stamped := if checkedActive.attemptedAt.isSome then checkedActive
-    else { checkedActive with attemptedAt := some turn.wallStamp }
+    else { checkedActive with attemptedAt := some turn.previewAttemptStamp }
   let attemptEvidence := stamped.attemptedAt.map fun attemptedAt =>
     (⟨stamped.reservation, attemptedAt⟩ : Queue.Attempt)
   let issuing := { state with notification := some stamped, attemptEvidence }

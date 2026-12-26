@@ -195,17 +195,8 @@ theorem closeRequestLocal {closer : Closing} (safe : TargetLocal key closer.targ
 
 theorem literalRequestLocal {active : ActiveWrite} (safe : TargetLocal key active.target)
     (selected : active.request now = some write) : RequestLocal key (.ptyWrite write) := by
-  let cutoff := match active.target with
-    | .ordinary .. => literalCutoff active.deadline
-    | _ => active.deadline
-  change (if now < cutoff && active.offset < active.literal.bytes.length then
-    some ⟨active.target, .literal, active.attempt, active.offset, active.literal.bytes.drop active.offset⟩
-    else none) = some write at selected
-  split at selected
-  · simp only [Option.some.injEq] at selected
-    subst write
-    exact safe
-  · contradiction
+  change TargetLocal key write.target
+  rwa [(ActiveWrite.request_matches selected).1]
 
 private theorem closeAdvanceLocal {closer next : Closing}
     (safe : TargetLocal key closer.target)

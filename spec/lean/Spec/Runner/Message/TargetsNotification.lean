@@ -5,7 +5,7 @@ namespace Runner.Message.Targets
 theorem completeLocal {active : Notification} {part : MessagePart} {state : State}
     {key : RecipientKey} {turn : Turn} (safe : At key state) (recipient : part.recipient = key) :
     At key (completeNotification state turn active part).1 := by
-  let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.wallStamp⟩
+  let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
   let sender := (state.queued.find? (·.id == part.message)).map (·.sender)
   let enter := sender.map fun sender =>
     {part, sender, attempt := active.write.attempt, literalBoundary := (snapshot state).screenSeq,
@@ -181,3 +181,5 @@ theorem resolveNotificationLocal {key : RecipientKey} {state : State} {turn : Tu
 attribute [spec_entry] completeLocal stopLocal resolveNotificationLocal
 
 end Runner.Message.Targets
+
+attribute [guide_entry] Runner.Message.Targets.resolveNotificationLocal

@@ -139,6 +139,7 @@ structure Context where
   acquiredAt : Option Nat := none
   drainedChildOutput : Bool := false
   observerReady : Bool := true
+  bareEditor : Option BareEditor := none
   activeEpisode : Option Nat := none
   measuredInteraction : Option (Nat × String) := none
   retainedInteraction : Delivery.Interaction := .clear
@@ -1422,18 +1423,25 @@ private def serviceWriting (state : State) (context : Context) (turn : Turn) (en
   if entry.submitted then
     if let some verification := entry.verification then
       if verification.cutoff ≤ turn.now then return stop "submit_unconfirmed"
+      if turn.resizePending then
+        return keep { entry with verification := some verification.clearBare } rfl rfl rfl rfl rfl
       let some acquiredAt := context.acquiredAt
-        | return keep { entry with verification := some { verification with firstBare := none } } rfl rfl rfl rfl rfl
-      if !context.drain turn || !context.drainedChildOutput || acquiredAt > turn.now then
-        return keep { entry with verification := some { verification with firstBare := none } } rfl rfl rfl rfl rfl
+        | return .same state
+      if !context.drain turn then return .same state
+      if !context.drainedChildOutput || !context.observerReady || acquiredAt > turn.now then
+        return keep { entry with verification := some verification.clearBare } rfl rfl rfl rfl rfl
       let outcome := if verifyMeasuredInteraction context entry.payload verification entry.submittedEpisode acquiredAt turn.now then
         .accepted
-        else if context.interaction != .clear then .wait { verification with firstBare := none }
-        else verifySubmit verification acquiredAt turn.now context.snapshot.screenSeq (context.comparison entry.payload)
+        else if context.interaction != .clear then .wait verification.clearBare
+        else verifySubmit verification acquiredAt turn.now context.snapshot.screenSeq
+          (context.comparison entry.payload) context.bareEditor
       match outcome with
       | .wait next => return keep { entry with verification := some next } rfl rfl rfl rfl rfl
       | .submitUnconfirmed => return stop "submit_unconfirmed"
-      | .accepted => pure ()
+      | .accepted =>
+        let commitAt := turn.submissionCommitAt.getD turn.now
+        if commitAt < turn.now then throw "submission commit sample precedes evaluation"
+        if verification.cutoff ≤ commitAt then return .same state
     return recordSubmit state context turn entry stored deadline offset source
   let verified := (entry.profile.map (·.verified)).getD (context.verifiedComposer entry.payload.kind)
   let interruption := context.interaction.reason.orElse fun _ =>
@@ -1486,7 +1494,8 @@ private def serviceWriting (state : State) (context : Context) (turn : Turn) (en
           if literalDone then
             if count = request.bytes.length then
               let verification := if verified then
-                some ⟨verificationCutoff turn.now deadline, context.snapshot.screenSeq, none⟩
+                some { cutoff := verificationCutoff turn.now deadline
+                       submittedSeq := context.snapshot.screenSeq }
                 else none
               let next := { edit.next with
                 submitted := true
@@ -1970,3 +1979,7 @@ attribute [spec_entry] Entry.receipt State.receipts State.authorizes retire reti
 #print axioms service_settled_no_write
 
 end Runner.InputService
+
+attribute [guide_entry] Runner.InputService.verifyMeasuredInteraction
+  Runner.InputService.settlementCheck Runner.InputService.retire Runner.InputService.AccountingEdit
+  Runner.Housekeeping.bookkeepingDeadline Runner.Housekeeping.immediateFailure

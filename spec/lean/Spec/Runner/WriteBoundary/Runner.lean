@@ -2,93 +2,19 @@ import Spec.Runner.WriteBoundary.EnterIssue
 
 namespace Runner.WriteBoundary
 
-def literalIssue (state : State) (turn : Turn) (due : Due) (active : Notification)
-    (echoChecked : Bool) : List Issue := Id.run do
-  let outstanding := state.awaiting.any fun entry => match entry.2 with
-    | .ptyWrite prior => prior.target == active.write.target
-    | _ => false
-  if outstanding || !state.owns turn || !state.directorBound ||
-      !turn.paneLocked || !requestDrainReady state turn then return []
-  let .ok () := Queue.validate state.queued active.reservation | return []
-  let observed := if echoChecked then some active else do
-    let original := Editor.inspect state.scenario.backend state.scenario.role active.initialFrame
-    let echoed ← original.continuationPrefix (inspectEditor state) active.insertion
-      active.echoed (active.write.offset - if active.write.literal.bracketed then pasteOpen.length else 0)
-    return { active with echoed }
-  let some checked := observed | return []
-  let some write := checked.write.request turn.now | return []
-  let stamped := if checked.attemptedAt.isSome then checked else { checked with attemptedAt := some turn.wallStamp }
-  let attemptEvidence := stamped.attemptedAt.map fun time => (⟨stamped.reservation, time⟩ : Queue.Attempt)
-  let issuing := { state with notification := some stamped, attemptEvidence }
-  return [⟨issuing, due, issuing.nextId, write⟩]
-
-private def partIssue (state : State) (turn : Turn) (due : Due) (frozen : FrozenNotification)
-    (insertion : String) : List Issue :=
-  let reservation := frozen.reservation
-  let part : MessagePart := ⟨⟨state.scenario.owner.database, reservation.recipient⟩,
-    reservation.id, (reservation.written + 1).toNat⟩
-  let frame := snapshot state
-  let literal := Literal.pin frame (state.scenario.backend == .codex) insertion
-  let active : Notification := ⟨reservation,
-    { target := .message part, attempt := state.occurrence, literal, deadline := turn.now + 200 },
-    frame, insertion, 0, false, none⟩
-  literalIssue { state with notification := some active } turn due active true
-
-private def startIssue (state : State) (turn : Turn) (due : Due) (editor : Editor.Inspection) : List Issue := Id.run do
-  if !state.owns turn || !state.directorBound || !turn.paneLocked || !requestDrainReady state turn then return []
-  if state.scenario.role == .director && state.scenario.backend == .codex && !editor.frame.bracketedPaste then
-    return []
-  if let some frozen := state.frozen then
-    let some literal := frozen.plan.literal frozen.reservation.written.toNat | return []
-    let some insertion := editor.notificationInsertion literal | return []
-    return partIssue state turn due frozen insertion
-  let some id := Messaging.select state.scenario.recipient state.queued | return []
-  let some row := state.queued.find? (fun row => row.id == id && row.recipient == state.scenario.recipient) | return []
-  let some plan := freshNotificationPlan row turn editor | return []
-  let some insertion := (plan.literal 0).bind editor.notificationInsertion | return []
-  let reservation : Queue.Reservation := ⟨row.recipient, row.id, plan.parts.length, 0, turn.wallStamp⟩
-  match committed : Queue.reserve state.queued reservation with
-  | .error _ => return []
-  | .ok rows =>
-    let sent := request state turn (.reserve state.scenario.owner reservation)
-    match sent.response with
-    | .storage .committed =>
-      have durable : TransactionResult.committed.didCommit = true := rfl
-      have rowEffect : MessageRows sent.state.queued (.reserve reservation .committed) rows := by
-        change MessageRows state.queued (.reserve reservation .committed) rows
-        exact .reserved durable committed
-      let frozen : FrozenNotification := ⟨reservation, plan⟩
-      let next := { sent.state with
-        queued := rows
-        frozen := some frozen
-        queueSnapshot := fun key => Queue.reserve_preserves_snapshot reservation (state.queueSnapshot key) committed }
-      return partIssue (journal sent.state next turn (.reserve reservation .committed) rowEffect) turn due frozen insertion
-    | _ => return []
-
-private def inboxIssues (prepared : PreparedInbox) (turn : Turn) : List Issue := Id.run do
-  let ⟨state, _, due, editor, released, _⟩ := prepared
-  if state.transportStopped || state.processLost || state.pending.isSome || state.status != .running || !turn.service ||
-      state.closing.isSome || state.fenced || turn.receiptControl.isSome || ordinaryBlocksPreview state then return []
-  let (entered, _, consumesTurn) := serviceEnter state turn due editor
-  let submit := enterIssue state turn due editor
-  if consumesTurn then return submit
-  let notificationOwns := entered.notification.isSome || entered.occupied.isSome || entered.frozen.isSome
-  let ordinary := (serviceOrdinary entered turn editor notificationOwns).1
-  if ordinary.processLost || ordinaryBlocksPreview ordinary then return submit
-  if let some active := ordinary.notification then return submit ++ literalIssue ordinary turn due active false
-  if ordinary.occupied.isNone && ordinary.ordinaryBarrier.isNone && (due.regular || released) &&
-      (ordinary.frozen.isSome || !ordinaryOwns ordinary) then
-    return submit ++ startIssue ordinary turn due editor
-  return submit
+private def observedIssues (state : State) (effects : List Effect) : List Issue :=
+  effects.filterMap fun
+    | effect@(.request id (.ptyWrite write)) => do
+      guard (notificationEffect effect)
+      let (_, _, checkpoint) ← state.notificationCheckpoints.find? fun (candidate, emitted, _) =>
+        candidate == id && emitted == write
+      let due := { regular := false, occupied := write.stage == .submit }
+      return ⟨checkpoint, due, id, write⟩
+    | _ => none
 
 def issued (before : State) (turn : Turn) : List Issue :=
-  let transported := (prepareTransport before turn).1
-  if transported.processLost || turn.shutdown then []
-  else
-    let prepared := prepareInbox transported turn
-    match if prepared.state.processLost then none else accountingRequest before turn (entryDue before turn) with
-    | some (.account ..) => []
-    | _ => inboxIssues prepared turn
+  let (state, effects) := service before turn
+  observedIssues state effects
 
 structure Registration where
   owner : Lifecycle.Ownership
@@ -168,12 +94,16 @@ structure CheckedTurn where
   effects : List Effect
   ledger : Ledger
 
-def checkTurn (ledger : Ledger) (before : State) (turn : Turn) (receipts : List Receipt) : Except String CheckedTurn := do
-  let (state, effects) ← Runner.evaluate before turn
-  let issues := issued before turn
+def checkEvaluated (ledger : Ledger) (turn : Turn) (receipts : List Receipt)
+    (state : State) (effects : List Effect) : Except String CheckedTurn := do
+  let issues := observedIssues state effects
   unless issues.map Issue.effect == effects.filter notificationEffect do throw "notification issuance checkpoints differ from actual effects"
   let ledger ← checkIssues turn ledger issues receipts
   return ⟨state, effects, ledger⟩
+
+def checkTurn (ledger : Ledger) (before : State) (turn : Turn) (receipts : List Receipt) : Except String CheckedTurn := do
+  let (state, effects) ← Runner.evaluate before turn
+  checkEvaluated ledger turn receipts state effects
 
 theorem checkTurn_validated {ledger : Ledger} {before : State} {turn : Turn} {receipts : List Receipt} {checked : CheckedTurn}
     (accepted : checkTurn ledger before turn receipts = .ok checked) :
@@ -185,11 +115,12 @@ theorem checkTurn_validated {ledger : Ledger} {before : State} {turn : Turn} {re
   | error cause => simp [observed, Bind.bind, Except.bind] at accepted
   | ok pair =>
     obtain ⟨state, effects⟩ := pair
-    simp only [observed, Bind.bind, Except.bind] at accepted
+    simp only [observed, Bind.bind, Except.bind, checkEvaluated] at accepted
     split at accepted
     · split at accepted
       · contradiction
       · cases accepted
+        simp only [issued, Runner.evaluate_service observed]
         exact ⟨observed, beq_iff_eq.mp (by assumption), checkIssues_validated (by assumption)⟩
     · contradiction
 
@@ -228,7 +159,10 @@ theorem replay_trace {start : State} {ledger : Ledger} {turns : List (Turn × Li
         unfold Runner.Trace at later ⊢
         simp only [List.map_cons, Runner.run, first, later, Bind.bind, Except.bind, Pure.pure, Except.pure]
 
-attribute [spec_entry] Registration AttemptKey Ledger Ledger.openFor CheckedTurn literalIssue issued validateIssue
+attribute [spec_entry] Registration AttemptKey Ledger Ledger.openFor CheckedTurn issued validateIssue
   ValidatedIssues checkTurn checkTurn_validated checkTurn_step replay replay_trace
 
 end Runner.WriteBoundary
+
+attribute [guide_entry] Runner.WriteBoundary.checkTurn Runner.WriteBoundary.checkTurn_validated
+  Runner.WriteBoundary.replay

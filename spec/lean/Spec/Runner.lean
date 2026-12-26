@@ -168,6 +168,7 @@ structure State where
   writes : List WriteRecord := []
   awaiting : List (RequestId × Request) := []
   requestAuthorities : List (RequestId × RequestAuthority) := []
+  notificationCheckpoints : List (RequestId × WriteRequest × State) := []
   requestChannel : Nat
   occurrence : Nat := 0
   fenced : Bool := false
@@ -373,6 +374,11 @@ structure Exchange where
   effect : Effect
   response : Response
 
+private def notificationCheckpointRequired (write : WriteRequest) : Bool :=
+  match write.target, write.stage with
+  | .message _, .literal | .message _, .submit => true
+  | _, _ => false
+
 def request (state : State) (turn : Turn) (operation : Request)
     (preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked) := none) : Exchange :=
   let id := state.nextId
@@ -387,11 +393,18 @@ def request (state : State) (turn : Turn) (operation : Request)
     | .ptyWrite _ => state.requestAuthorities ++ [(id,
         ⟨state.scenario.owner, turn.owner, turn.paneLocked, turn.now, state.drainProof.map (·.acquiredAt), preview⟩)]
     | _ => state.requestAuthorities
+  let notificationCheckpoints := match operation with
+    | .ptyWrite write =>
+      if notificationCheckpointRequired write then
+        (id, write, { state with notificationCheckpoints := [] }) :: state.notificationCheckpoints
+      else state.notificationCheckpoints
+    | _ => state.notificationCheckpoints
   ⟨{ state with
       occurrence := state.occurrence + 1
       awaiting
       drainProof
       requestAuthorities
+      notificationCheckpoints
       processLost := state.processLost || response == .processLost }, id,
     .request id operation, response⟩
 
@@ -761,7 +774,7 @@ def forwardHuman (state : State) (turn : Turn) : State × List Effect := Id.run 
 
 def completeNotification (state : State) (turn : Turn) (active : Notification)
     (part : MessagePart) : State × List Effect :=
-  let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.wallStamp⟩
+  let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
   let occupied : Occupied := { part }
   let sender := (state.queued.find? (·.id == part.message)).map (·.sender)
   let enter := sender.map fun sender =>
@@ -915,7 +928,7 @@ def advanceNotification (state : State) (turn : Turn) (active : Notification)
       let some active := checked | return stopNotification state turn active false
       let some write := active.write.request turn.now | return stopNotification state turn active false
       let active := if active.attemptedAt.isSome then active
-        else { active with attemptedAt := some turn.wallStamp }
+        else { active with attemptedAt := some turn.previewAttemptStamp }
       let attemptEvidence := active.attemptedAt.map fun attemptedAt =>
         (⟨active.reservation, attemptedAt⟩ : Queue.Attempt)
       let sent := request { state with notification := some active, attemptEvidence } turn (.ptyWrite write) (some preview)
@@ -957,7 +970,7 @@ def startNotification (state : State) (turn : Turn) (editor : Editor.Inspection)
     return (state, [.diagnostic "selected preview head is absent from its snapshot"])
   let some plan := freshNotificationPlan row turn editor | return (state, [])
   let some insertion := (plan.literal 0).bind editor.notificationInsertion | return (state, [])
-  let reservation : Queue.Reservation := ⟨row.recipient, row.id, plan.parts.length, 0, turn.wallStamp⟩
+  let reservation : Queue.Reservation := ⟨row.recipient, row.id, plan.parts.length, 0, turn.previewReservationStamp⟩
   match committed : Queue.reserve state.queued reservation with
   | .error _ => return (state, [])
   | .ok nextRows =>
@@ -1417,10 +1430,10 @@ def reopen (state : State) (turn : Turn) : State × List Effect := Id.run do
         let next := restartCompleted retired scenario
         return (journal retired next turn .restart, [])
     return (journal state (restartCompleted state scenario) turn .restart, [])
-  let retired := Queue.retire state.queued state.scenario.recipient state.attemptEvidence
+  let retired := Queue.retire state.queued state.scenario.recipient none
   match committed : retired, create scenario with
   | .ok (queued, _), .ok fresh =>
-    have snapshot := fun key => Queue.retire_preserves_snapshot state.attemptEvidence (state.queueSnapshot key) committed
+    have snapshot := fun key => Queue.retire_preserves_snapshot none (state.queueSnapshot key) committed
     have rowEffect : MessageRows (abandonOutstanding state turn).queued .retire queued := by
       rw [abandonOutstanding_queued]
       exact .retired committed
@@ -1518,6 +1531,9 @@ def ordinaryContext (state : State) (turn : Turn) (editor : Editor.Inspection)
     fatalDrain := state.fatalDrain
     observerReady := state.drainProof.all (fun proof => !proof.health.degraded) &&
       state.drainState.all (fun drain => !drain.parserFenced && drain.observationRemainder.isNone)
+    bareEditor := editor.editor.map fun region =>
+      ⟨state.resizeSeq, turn.observationGaps, frame.rows, frame.cols, editor.screen.painted,
+        region.layout, region.top, region.bottom⟩
     notificationOccupied := notificationOwns
     synchronized
     acquiredAt := if synchronized then state.drainProof.map (·.acquiredAt) else none
@@ -1724,10 +1740,6 @@ def serviceMandatory (prepared : PreparedInbox) (turn : Turn) (pending : Account
     (applyAccounting_rowEffect sent.state pending sent.response)
   let ordinary := serviceOrdinary state turn prepared.editor true
   (ordinary.1, sent.effect :: (accounted.2 ++ ordinary.2))
-
-theorem serviceMandatory_request (prepared : PreparedInbox) (turn : Turn) (pending : Accounting) :
-    .request prepared.state.nextId (.account pending 0) ∈ (serviceMandatory prepared turn pending).2 := by
-  exact List.mem_cons_self
 
 def isZeroWaitAccounting : Effect → Bool
   | .request _ (.account _ 0) => true
@@ -2002,39 +2014,26 @@ def Admissible (state : State) (turn : Turn) : Prop := admissible state turn = t
 def evaluate (state : State) (turn : Turn) : Except String (State × List Effect) :=
   if admissible state turn then .ok (service state turn) else .error "inadmissible runner turn"
 
+private def evaluateOnce (state : State) (turn : Turn) : Except String (State × List Effect) :=
+  if entryAdmissible state turn then
+    let served := service state turn
+    if correlatedResponses state served.2 turn then .ok served else .error "inadmissible runner turn"
+  else .error "inadmissible runner turn"
+
+@[csimp] theorem evaluate_eq_evaluateOnce : @evaluate = @evaluateOnce := by
+  funext state turn
+  cases entry : entryAdmissible state turn <;>
+    simp [evaluate, admissible, evaluateOnce, entry]
+
+theorem evaluate_service {before after : State} {turn : Turn} {effects : List Effect}
+    (accepted : evaluate before turn = .ok (after, effects)) :
+    service before turn = (after, effects) := by
+  by_cases valid : admissible before turn = true
+  · simpa only [evaluate, valid, ite_true, Except.ok.injEq] using accepted
+  · simp [evaluate, valid] at accepted
+
 def step (state : State) (turn : Turn) (effects : List Effect) (next : State) : Prop :=
   evaluate state turn = .ok (next, effects)
-
-theorem pending_accounting_evaluate (state : State) (turn : Turn) (pending : Accounting)
-    (waiting : state.pending = some pending) (regular : (entryDue state turn).regular = true)
-    (owner : turn.owner = .verified state.scenario.owner)
-    (original : pending.owner = state.scenario.owner) (live : state.fenced = false)
-    (active : state.status = .running) (running : turn.shutdown = false)
-    (transportLive : (prepareTransport state turn).1.processLost = false)
-    (inboxLive : (prepareInbox (prepareTransport state turn).1 turn).state.processLost = false)
-    (advanced : step state turn effects next) :
-    ∃ id, Effect.request id (.account pending 0) ∈ effects := by
-  have required : accountingRequest state turn (entryDue state turn) = some (.account pending 0) := by
-    simp [accountingRequest, waiting, regular, owner, original, live, active, running, State.owns]
-  let transported := prepareTransport state turn
-  let prepared := prepareInbox transported.1 turn
-  let worked := serviceMandatory prepared turn pending
-  let published := finishPrepared state worked.1 turn prepared.drainReady
-  have serviced : service state turn =
-      (published.1, transported.2 ++ prepared.effects ++ worked.2 ++ published.2) := by
-    simp [service, running, required, transportLive, inboxLive, transported, prepared, worked, published]
-  unfold step evaluate at advanced
-  by_cases valid : admissible state turn = true
-  · have exactResult : service state turn = (next, effects) := by
-      rw [valid] at advanced
-      exact Except.ok.inj advanced
-    rw [serviced] at exactResult
-    have sameEffects : transported.2 ++ prepared.effects ++ worked.2 ++ published.2 = effects :=
-      congrArg (fun pair : State × List Effect => pair.2) exactResult
-    refine ⟨prepared.state.nextId, ?_⟩
-    rw [← sameEffects]
-    exact List.mem_append_left _ (List.mem_append_right _ (serviceMandatory_request prepared turn pending))
-  · simp [valid] at advanced
 
 theorem pending_accounting_exact (state : State) (turn : Turn) (pending : Accounting)
     (waiting : state.pending = some pending) (regular : (entryDue state turn).regular = true)
@@ -2074,6 +2073,22 @@ theorem pending_accounting_exact (state : State) (turn : Turn) (pending : Accoun
       List.nil_append, List.append_nil]
     simpa using serviceMandatory_single_request prepared turn pending
   · simp [valid] at advanced
+
+theorem pending_accounting_evaluate (state : State) (turn : Turn) (pending : Accounting)
+    (waiting : state.pending = some pending) (regular : (entryDue state turn).regular = true)
+    (owner : turn.owner = .verified state.scenario.owner)
+    (original : pending.owner = state.scenario.owner) (live : state.fenced = false)
+    (active : state.status = .running) (running : turn.shutdown = false)
+    (transportLive : (prepareTransport state turn).1.processLost = false)
+    (inboxLive : (prepareInbox (prepareTransport state turn).1 turn).state.processLost = false)
+    (advanced : step state turn effects next) :
+    ∃ id, Effect.request id (.account pending 0) ∈ effects := by
+  obtain ⟨id, exactEffects⟩ := pending_accounting_exact state turn pending waiting regular owner
+    original live active running transportLive inboxLive advanced
+  have selected : Effect.request id (.account pending 0) ∈ effects.filter isZeroWaitAccounting := by
+    rw [exactEffects]
+    exact List.mem_cons_self
+  exact ⟨id, (List.mem_filter.mp selected).1⟩
 
 def run (state : State) : List Turn → Except String (State × List Effect)
   | [] => .ok (state, [])
@@ -2303,3 +2318,7 @@ attribute [spec_entry] State Observation create entryAdmissible correlatedRespon
   Witness.withoutAccounting Witness.pendingAccounting_start
 
 end Runner
+
+attribute [guide_entry] Runner.entryAdmissible Runner.intakeObserved Runner.correlatedResponses
+  Runner.pending_accounting_exact Runner.pending_accounting_evaluate Runner.accountingRequest
+  Runner.applyAccounting Runner.Reachable
