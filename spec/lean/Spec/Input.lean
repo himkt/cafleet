@@ -33,6 +33,27 @@ inductive Path where
   | immediate | deferred
   deriving DecidableEq, Repr
 
+inductive QueuePosition where
+  | front | back
+  deriving DecidableEq, Repr
+
+inductive DeferredAdmissionLookup where
+  | unavailable | absent | conflict
+  | ready (inputId : Nat)
+  deriving DecidableEq, Repr
+
+inductive DeferredAdmissionResolution where
+  | retain | discard | fence
+  | enqueue (inputId : Nat) (position : QueuePosition)
+  deriving DecidableEq, Repr
+
+def resolveDeferredAdmission (position : QueuePosition) :
+    DeferredAdmissionLookup → DeferredAdmissionResolution
+  | .unavailable => .retain
+  | .absent => .discard
+  | .conflict => .fence
+  | .ready inputId => .enqueue inputId position
+
 inductive Source where
   | ready | inProgress
   deriving DecidableEq, Repr
@@ -475,7 +496,7 @@ theorem interruptedWrite (i : Identity) :
     exact .cons (.retire locked (.inl rfl)) (.cons (.repeatReconcile rfl) .nil)
   · exact .cons .crash (.cons (.existing rfl (by intro h; cases h)) .nil)
 
-attribute [spec_entry] Trace atMostOneAttempt settledContinuation lostImmediateAck
+attribute [spec_entry] resolveDeferredAdmission Trace atMostOneAttempt settledContinuation lostImmediateAck
   lostBeginBeforeExpiry lostBeginAtExpiry lostSourceBeforeExpiry lostSourceAtExpiry
   zeroByteRetry interruptedWrite Step.cancelPendingBegin Step.releaseImmediate
 
@@ -490,3 +511,5 @@ attribute [spec_entry] Trace atMostOneAttempt settledContinuation lostImmediateA
 #print axioms interruptedWrite
 
 end Input
+
+attribute [guide_entry] Input.resolveDeferredAdmission Input.Trace Input.atMostOneAttempt Input.settledContinuation

@@ -217,6 +217,46 @@ private def checkReadyDispatchUsesLiveReply : IO Unit := do
   expect "live revalidation preserves the original zero-byte row"
     (committedReceipt result, result.runtime.flatMap (·.inputs)) (false, [ready])
 
+private def checkLiveReconciliationEvidenceLength : IO Unit := do
+  let (prior, _) ← uncertainDispatch
+  let id := prior.receipt.id
+  let stamp := "2026-02-03T01:02:01+00:00"
+  let pane : Storage.Pane := ⟨"@1", "review", "%1"⟩
+  let placement : Storage.Placement :=
+    ⟨2, "review", "/a", "tmux", "codex", wallTime.stamp, 1, .left, some pane⟩
+  let lock : Multiplexer.Lock.FileIdentity := ⟨7, 8, true, false⟩
+  let observed (time : Nat) (row : Events.InputRow) : Control.ReconciliationSnapshot :=
+    ⟨time, owner.database, activeRun, placement, row, 9, lock, lock, owner.lock⟩
+  let max := String.ofList (List.replicate 1024 'é')
+  let cases := [("interior LF", "two\nlines", 9, false),
+    ("2048 UTF-8 bytes", max, 2048, true), ("2049 UTF-8 bytes", max ++ "x", 2049, false)]
+  for (label, reference, byteCount, valid) in cases do
+    expect label reference.utf8ByteSize byteCount
+    let committed := { prior with
+      receipt := { prior.receipt with state := .settledNotSubmitted }
+      updatedAt := stamp, evidenceRef := some reference }
+    let live : Control.ReconciliationEvidence := {
+      now := 10, deadline := 5010, paneLocks := [(11, .held 9)], afterLock := .ok (observed 12 prior),
+      ownerSync := .ok (13, owner), beforeQuery := .ok (observed 14 prior), query := .ok (15, id),
+      afterQuery := .ok (observed 16 prior),
+      beforeSettlement := .ok (observed 16 prior), activeWriter := false, attemptLeasedOrAvailable := false,
+      commit := .ok (), settledReply := .ok (17, id), afterCommit := .ok (observed 18 committed),
+      retire := .ok (19, id), afterRetire := .ok (observed 20 committed) }
+    let (result, durable) := (Control.reconcileInput { reconcile := [(id, live)] }
+      prior "not-submitted" reference stamp).run.run
+      { storage := baseHost.rows, runtime := [⟨activeRun, [], [], [], [prior]⟩] }
+    if valid then
+      let .ok settled := result | throw <| IO.userError s!"{label}: expected live settlement"
+      expect label (settled, durable.runtime.flatMap (·.inputs)) (committed, [committed])
+      let operations := durable.effects.filterMap fun
+        | .request operation _ => some operation
+        | _ => none
+      expect s!"{label}: read through the live owner" (operations.contains "query runner receipt") true
+    else
+      let .error failure := result | throw <| IO.userError s!"{label}: invalid live reference accepted"
+      expect s!"{label}: fail before lock and preserve receipt"
+        (failure.exitCode, durable.effects.length, durable.runtime.flatMap (·.inputs)) (2, 0, [prior])
+
 private def terminatedRun (host : CommonHost) : CommonHost :=
   { host with runtime := host.runtime.map fun state =>
     { state with run := { state.run with status := .exited, endedAt := some wallTime.stamp, exitCode := some 0 } } }
@@ -378,6 +418,79 @@ private def checkCaptureServer : IO Unit := do
     (mismatched.exitCode != 0 || mismatched.missingEvidence.isSome, mismatched.stdout.isEmpty,
       (requests mismatched).any (·.1 == "capture pane")) (true, true, false)
 
+private def checkHiddenRunnerHandshake : IO Unit := do
+  let creator : Lifecycle.Ownership :=
+    { owner with epoch := 1, kind := .creator, process := ⟨4, "creator"⟩ }
+  let paths ← succeed "allocated runner paths" (Lifecycle.runtimePaths owner.database owner.runId)
+  let startup : Lifecycle.StartupBinding := ⟨owner, 17, "%1"⟩
+  let child : Lifecycle.ProcessIdentity := ⟨6, "child"⟩
+  let endedAt := "2026-02-03T01:02:01+00:00"
+  let worker := activeRun.memberId
+  let database : DatabaseEvidence := {
+    path := "/cafleet.db", preflight := selectedFile, opened := selectedFile, initialized := selectedFile }
+  let host := { baseHost with
+    database := [database]
+    rows := { baseHost.rows with
+      placements := baseHost.rows.placements.map fun placement =>
+        if placement.member == Int.ofNat worker then
+          { placement with windowId := none, windowName := none, paneId := none }
+        else placement
+      runs := [⟨Int.ofNat worker, generation, creator.process.started, [.text "registered"]⟩] }
+    runtime := [⟨{ activeRun with owner := creator, status := .starting }, [], [], [], []⟩] }
+  let evidence : Control.MemberRunEvidence := {
+    descriptorOwner := creator, selectedDatabase := owner.database, descriptorPath := paths.descriptor
+    actualBytes := 200, byteLimit := 1024, descriptorIsPrivateRegular := true
+    pinnedDirectoryAndLock := true, creatorProcess := .live creator.process
+    originalLockAcquired := true, runnerProcess := owner.process, platform := .linux
+    childArgv := ["/bin/codex"], childCwd := "/", childEnvironment := []
+    startTick := 0, startup, handshake := [], nativeExit := some (.code 0), cleanupComplete := true }
+  let invoke handshake := call host { runner := some { evidence with handshake } }
+    ["--database-url", "sqlite:////cafleet.db", "__member-run", "--descriptor", paths.descriptor]
+  let prepare : Nat × Lifecycle.StartupEvidence := (1, .prepare startup (.ok ()))
+  let publish : Nat × Lifecycle.StartupEvidence := (2, .publish "@1" "review" startup.pane 1)
+  let published := [prepare, publish]
+  let recordedChild (result : Transition) :=
+    result.storage.runs.map fun run => match run.payload.reverse with
+      | .text identity :: .integer pid :: .text "started" :: _ => some (pid, identity)
+      | _ => none
+  let result ← invoke (published ++ [(3, .start startup), (4, .disconnect endedAt),
+    (5, .spawn child), (6, .running child), (7, .started startup child)])
+  expect "hidden runner exits after committing the running transition" (result.exitCode, result.missingEvidence,
+    result.runtime.map (fun state => state.run.status == .running)) (0, none, [true])
+  expect "hidden runner persists the child PID and identity" (recordedChild result) [some (6, "child")]
+  let startupOperations := ["consume pinned launch descriptor", "send prepared", "spawn native child", "send started"]
+  expect "hidden runner consumes the descriptor during Prepare"
+    (((requests result).map Prod.fst).filter startupOperations.contains) startupOperations
+  let unconsumed ← invoke [(1, .prepare startup (.error "injected Prepare unlink failure"))]
+  expect "failed Prepare consumption prevents replies, publication and child spawn"
+    (unconsumed.exitCode, unconsumed.missingEvidence,
+      ((requests unconsumed).map Prod.fst).filter startupOperations.contains,
+      unconsumed.storage.placements.findSome? (·.paneId.filter (· == startup.pane)))
+    (1, none, ["consume pinned launch descriptor"], none)
+  let gone ← invoke (published ++ [(3, .disconnect endedAt)])
+  expect "creator disconnect before Start exits and records the failure time"
+    (gone.exitCode, gone.missingEvidence, gone.runtime.map (fun state => (state.run.status == .failed, state.run.endedAt)))
+    (1, none, [(true, some endedAt)])
+  expect "creator disconnect before Start preserves the placement without spawning"
+    (gone.storage.placements.findSome? (·.paneId.filter (· == startup.pane)),
+      ((requests gone).map Prod.fst).contains "spawn native child") (some "%1", false)
+  expect "creator disconnect before Start persists no child identity" (recordedChild gone) [none]
+  for (label, altered) in [
+      ("connection", { startup with connection := 18 }), ("pane", { startup with pane := "%9" }),
+      ("epoch", { startup with owner := { owner with epoch := 3 } })] do
+    let rejected ← invoke (published ++ [(3, .start altered), (4, .disconnect endedAt)])
+    expect s!"hidden runner rejects a different Start {label} before spawning"
+      (rejected.exitCode, rejected.missingEvidence, rejected.runtime.map (fun state => state.run.status == .failed),
+        ((requests rejected).map Prod.fst).filter (fun name => name == "reject runner start" || name == "spawn native child"))
+      (1, none, [true], ["reject runner start"])
+  let badChild := { child with pid := 10 }
+  let rejected ← invoke (published ++ [(3, .start startup), (4, .spawn child), (5, .running child),
+    (6, .started startup badChild)])
+  expect "hidden runner refuses a Started reply that disagrees with the committed child"
+    (rejected.exitCode, rejected.missingEvidence, ((requests rejected).map Prod.fst).contains "send started")
+    (1, none, false)
+  expect "child mismatch retains the committed child identity" (recordedChild rejected) [some (6, "child")]
+
 private structure PermissionFixture where
   host : CommonHost
   event : Control.EventRead
@@ -491,6 +604,11 @@ private def checkPermissionVisibility : IO Unit := do
     screen := Detector.Screen.fromSnapshot snapshot 120 (some snapshot.cursor) (some snapshot.alternateScreen)
     episode := (Detector.observeFrame .codex .member fixture.frame.episode 100 snapshot).1
     turn := 3 }
+  let stale := { facts with frame := obscured, drain := permissionDrain obscured }
+  let atRepaint := { facts.metadata with screenSeq := UInt64.ofNat snapshot.screenSeq }
+  let preimage ← succeed "repainted permission evidence preimage" (Events.evidencePreimage atRepaint)
+  let digest ← succeed "repainted permission evidence digest" (Digest.sha256 preimage.toUTF8)
+  let current := { stale with metadata := { atRepaint with digest } }
   for json in [false, true] do
     let live ← permission fixture facts false json
     let text ← inspectionText live json
@@ -498,7 +616,7 @@ private def checkPermissionVisibility : IO Unit := do
       (live.exitCode, live.missingEvidence, text.contains fixture.token,
         text.contains (if json then "\"visibility\":\"visible\"" else "visibility=visible"))
       (0, none, true, true)
-    let hidden ← permission fixture { facts with frame := obscured, drain := permissionDrain obscured } false json
+    let hidden ← permission fixture current false json
     let text ← inspectionText hidden json
     expect "obscured inspection reports no tested token or answers"
       (hidden.exitCode, hidden.missingEvidence, text.contains fixture.token,
@@ -509,6 +627,12 @@ private def checkPermissionVisibility : IO Unit := do
       (permissionLockTrace live, permissionLockTrace hidden)
       (["acquire permission pane input lock", "release permission pane input lock"],
         ["acquire permission pane input lock", "release permission pane input lock"])
+    let rejected ← permission fixture stale false json
+    let diagnostic ← utf8 rejected.stderr
+    expect "an older valid digest supplies no current inspection output"
+      (rejected.exitCode, rejected.stdout.isEmpty, diagnostic.contains "current inspection observation unavailable",
+        permissionWrites rejected)
+      (1, true, true, [])
 
 private def checkPermissionClock : IO Unit := do
   let fixture ← permissionFixture
@@ -549,6 +673,7 @@ private def checkPermissionLock : IO Unit := do
 #eval checkRetainedDispatchReplay
 #eval checkRetainedDispatchConflict
 #eval checkReadyDispatchUsesLiveReply
+#eval checkLiveReconciliationEvidenceLength
 #eval checkTerminalHistoricalDispatch
 #eval checkTerminalAcceptedDispatch
 #eval checkTerminalChangedLiteral
@@ -557,6 +682,7 @@ private def checkPermissionLock : IO Unit := do
 #eval checkDegradedDispatch
 #eval checkDispatchRunBinding
 #eval checkCaptureServer
+#eval checkHiddenRunnerHandshake
 #eval checkPermissionVisibility
 #eval checkPermissionClock
 #eval checkPermissionLock

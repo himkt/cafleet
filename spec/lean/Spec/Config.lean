@@ -35,7 +35,9 @@ def readVariable (environment : Environment) (name : String) : Except String (Op
 
 def home (environment : Environment) : Except String String := do
   match ← readVariable environment "HOME" with
-  | some directory => pure directory
+  | some directory =>
+    if directory.startsWith "/" then pure directory
+    else throw s!"HOME must be an absolute path (got '{directory}')"
   | none => throw "HOME is not set"
 
 def joinPath (directory relative : String) : String :=
@@ -181,3 +183,8 @@ attribute [spec_entry] readVariable resolveBackend memberEnvironment selectDatab
   cleanupComplete
 
 end Config
+
+attribute [guide_entry] Config.readVariable Config.resolveBackend Config.memberEnvironment
+  Config.selectDatabase Config.databasePath Config.sqliteFilename Config.defaultPath
+  Config.operationServer Config.remaining Config.boundedWait Config.remaining_at_deadline
+  Config.boundedWait_le_limit Config.cleanupComplete

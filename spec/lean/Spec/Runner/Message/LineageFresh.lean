@@ -3,17 +3,6 @@ import Spec.Runner.Frame
 
 namespace Runner
 
-def MessageWriteOrder (state : State) : Prop :=
-  ∀ record ∈ state.writes, ∀ part, record.request.target = .message part →
-    record.request.attempt ≤ record.requestId.occurrence ∧ record.requestId.precedes state.nextId
-
-def AwaitingMessageOrder (state : State) : Prop :=
-  ∀ id write part, (id, Request.ptyWrite write) ∈ state.awaiting → write.target = .message part →
-    write.attempt ≤ id.occurrence ∧ id.invocation = state.requestChannel ∧ id.occurrence < state.occurrence
-
-theorem MessageLineage.writeOrder (lineage : MessageLineage state) : MessageWriteOrder state :=
-  lineage.messageWriteOrder
-
 theorem MessageWriteOrder.transport {before after : State} (ordered : MessageWriteOrder before)
     (writes : after.writes = before.writes)
     (progress : before.nextId = after.nextId ∨ before.nextId.precedes after.nextId) :
@@ -96,12 +85,15 @@ theorem MessageFresh.same {before after : State} (fresh : MessageFresh before)
   · rw [channel]
     exact Nat.le_trans fresh.channel invocation
 
-theorem MessageFresh.request {preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)}
+private theorem MessageFresh.requestWithDue
+    {preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)}
     (fresh : MessageFresh state)
     (attempt : ∀ write part, operation = .ptyWrite write → write.target = .message part →
-      write.attempt ≤ state.occurrence) :
-    MessageFresh (request state turn operation preview).state := by
-  refine ⟨fresh.writes.request, ?_, ?_, ?_, ?_, fresh.channel⟩
+      write.attempt ≤ state.occurrence) (due : Due) :
+    MessageFresh (request state turn operation preview (due := due)).state := by
+  have ordered : MessageWriteOrder (request state turn operation preview (due := due)).state :=
+    fresh.writes.transport rfl (.inr (.inr ⟨rfl, Nat.lt_succ_self _⟩))
+  refine ⟨ordered, ?_, ?_, ?_, ?_, fresh.channel⟩
   · intro id write part member target
     let response := (turn.replies.find? (fun entry => entry.id == state.nextId &&
       entry.request == operation)).elim Response.noResponse (·.response)
@@ -126,6 +118,13 @@ theorem MessageFresh.request {preview : Option (ValidatedPreview state.scenario.
     exact Nat.le_trans (fresh.closing closing found) (Nat.le_succ _)
   · intro enter found
     exact Nat.le_trans (fresh.enter enter found) (Nat.le_succ _)
+
+theorem MessageFresh.request {preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)}
+    (fresh : MessageFresh state)
+    (attempt : ∀ write part, operation = .ptyWrite write → write.target = .message part →
+      write.attempt ≤ state.occurrence) :
+    MessageFresh (request state turn operation preview).state :=
+  fresh.requestWithDue attempt ⟨false, false⟩
 
 theorem MessageFresh.record {id : RequestId} (fresh : MessageFresh state)
     (issued : ∀ part, write.target = .message part →
@@ -173,16 +172,7 @@ theorem MessageFresh.requestLiteral {active : ActiveWrite} {write : WriteRequest
   intro candidate _ issued _
   have same : write = candidate := Request.ptyWrite.inj issued
   subst candidate
-  let cutoff := match active.target with
-    | .ordinary .. => literalCutoff active.deadline
-    | _ => active.deadline
-  change (if turn.now < cutoff && active.offset < active.literal.bytes.length then
-    some ⟨active.target, .literal, active.attempt, active.offset, active.literal.bytes.drop active.offset⟩
-    else none) = some write at selected
-  split at selected
-  · cases selected
-    exact attempt
-  · contradiction
+  rwa [(ActiveWrite.request_matches selected).2.2.1]
 
 theorem MessageFresh.requestClosing {closing : Closing} {write : WriteRequest}
     (fresh : MessageFresh state) (attempt : closing.attempt ≤ state.occurrence)
@@ -422,7 +412,7 @@ private theorem accountFresh (fresh : MessageFresh state) :
 theorem MessageFresh.completeNotification {active : Notification} (fresh : MessageFresh state)
     (attempt : active.write.attempt ≤ state.occurrence) :
     MessageFresh (Runner.completeNotification state turn active part).1 := by
-  let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.wallStamp⟩
+  let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
   let sender := (state.queued.find? (·.id == part.message)).map (·.sender)
   let enter := sender.map fun sender =>
     {part, sender, attempt := active.write.attempt, literalBoundary := (snapshot state).screenSeq,
@@ -778,18 +768,6 @@ theorem MessageFresh.prepareInbox (fresh : MessageFresh state) :
     then {inspected with ordinaryBarrier := none} else inspected)
   split <;> exact inspectedFresh.same rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
 
-private theorem literalRequestAttempt {active : ActiveWrite} {write : WriteRequest}
-    (selected : active.request now = some write) : write.attempt = active.attempt := by
-  let cutoff := match active.target with
-    | .ordinary .. => literalCutoff active.deadline
-    | _ => active.deadline
-  change (if now < cutoff && active.offset < active.literal.bytes.length then
-    some ⟨active.target, .literal, active.attempt, active.offset, active.literal.bytes.drop active.offset⟩
-    else none) = some write at selected
-  split at selected
-  · cases selected; rfl
-  · contradiction
-
 set_option maxHeartbeats 1200000 in
 theorem MessageFresh.advanceNotification {active : Notification} (fresh : MessageFresh state)
     (bound : active.write.attempt ≤ state.occurrence) :
@@ -804,7 +782,7 @@ theorem MessageFresh.advanceNotification {active : Notification} (fresh : Messag
     | none => rw [found] at accepted; cases accepted
     | some value => rw [found] at accepted; cases accepted; exact bound
   let updated (observed : Notification) :=
-    if observed.attemptedAt.isSome then observed else {observed with attemptedAt := some turn.wallStamp}
+    if observed.attemptedAt.isSome then observed else {observed with attemptedAt := some turn.previewAttemptStamp}
   let staged (observed : Notification) :=
     let attemptEvidence := (updated observed).attemptedAt.map fun attemptedAt =>
       (⟨(updated observed).reservation, attemptedAt⟩ : Queue.Attempt)
@@ -831,9 +809,9 @@ theorem MessageFresh.advanceNotification {active : Notification} (fresh : Messag
       intro candidate _ requested _
       have same := Request.ptyWrite.inj requested
       subst candidate
-      exact Nat.le_trans (Nat.le_of_eq (literalRequestAttempt selected)) originalBound)
+      exact Nat.le_trans (Nat.le_of_eq (ActiveWrite.request_matches selected).2.2.1) originalBound)
     have ordered : write.attempt ≤ sent.id.occurrence ∧ sent.id.precedes sent.state.nextId :=
-      ⟨Nat.le_trans (Nat.le_of_eq (literalRequestAttempt selected)) originalBound,
+      ⟨Nat.le_trans (Nat.le_of_eq (ActiveWrite.request_matches selected).2.2.1) originalBound,
         .inr ⟨rfl, Nat.lt_succ_self _⟩⟩
     have abandoned := (abandonStepFresh (turn := turn) (entry := (sent.id, .ptyWrite write)) sentFresh (by
       intro id candidate part issued _
@@ -972,8 +950,8 @@ theorem MessageFresh.serviceEnter (fresh : MessageFresh state) :
     let role := if state.scenario.role == .member then Detector.Role.member else .director
     let submit := (Detector.submissionPlan state.scenario.backend role .prompt).submit
     let write : WriteRequest := ⟨.message authority.part, .submit, authority.attempt, 0, submit⟩
-    let sent := Runner.request state turn (.ptyWrite write)
-    have sentFresh : MessageFresh sent.state := fresh.request (by
+    let sent := Runner.request state turn (.ptyWrite write) (due := due)
+    have sentFresh : MessageFresh sent.state := fresh.requestWithDue (due := due) (by
       intro candidate _ issued _
       have same := Request.ptyWrite.inj issued
       subst candidate
@@ -1130,12 +1108,7 @@ theorem step_messageFresh {before after : State} {turn : Turn} {effects : List E
     exact target ▸ fresh.service admitted
   · simp [step, evaluate, allowed] at advanced
 
-theorem Reachable.messageFresh (reached : Reachable turns effects state) : MessageFresh state := by
-  induction reached with
-  | initial created => exact MessageFresh.created created
-  | extend _ advanced ih => exact step_messageFresh ih advanced
-
-attribute [spec_entry] MessageWriteOrder MessageWriteOrder.freshPreview MessageFresh.stagePreview MessageFresh.reopen
-  MessageFresh.prepareTransport MessageFresh.prepareInbox step_messageFresh Reachable.messageFresh
+attribute [spec_entry] MessageWriteOrder.freshPreview MessageFresh.stagePreview MessageFresh.reopen
+  MessageFresh.prepareTransport MessageFresh.prepareInbox step_messageFresh
 
 end Runner

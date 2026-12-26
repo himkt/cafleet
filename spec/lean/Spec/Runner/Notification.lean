@@ -107,3 +107,5 @@ def planNotification (row : Storage.MessageRow) (first later : String → Bool) 
 attribute [spec_entry] foldNotification notificationEnvelope NotificationPlan.literal planNotification
 
 end Runner
+
+attribute [guide_entry] Runner.planNotification

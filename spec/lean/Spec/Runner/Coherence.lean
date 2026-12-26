@@ -108,7 +108,7 @@ private theorem ReservationCoherent.pendingOfActive {state : State} (consistent 
   unfold completeNotification
   dsimp only
   split
-  · let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.wallStamp⟩
+  · let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
     let occupied : Occupied := { part }
     let enter := ((state.queued.find? (·.id == part.message)).map (·.sender)).map fun sender =>
       { part
@@ -238,7 +238,7 @@ set_option maxHeartbeats 2000000 in
       ReservationCoherent (match updated.write.request turn.now with
         | some write =>
           let stamped := if updated.attemptedAt.isSome then updated
-            else { updated with attemptedAt := some turn.wallStamp }
+            else { updated with attemptedAt := some turn.previewAttemptStamp }
           let evidence := stamped.attemptedAt.map fun attemptedAt =>
             (⟨stamped.reservation, attemptedAt⟩ : Queue.Attempt)
           let sent := request { state with notification := some stamped, attemptEvidence := evidence }
@@ -254,7 +254,7 @@ set_option maxHeartbeats 2000000 in
     split
     next write issued =>
       let stamped := if updated.attemptedAt.isSome then updated
-        else { updated with attemptedAt := some turn.wallStamp }
+        else { updated with attemptedAt := some turn.previewAttemptStamp }
       have sameStamp : frozen.reservation = stamped.reservation := by
         unfold stamped
         split <;> exact matching
@@ -790,3 +790,5 @@ private theorem finish_prepared_coherent (before state : State) (turn : Turn) (d
     · simp [step, evaluate, allowed] at advanced
 
 end Runner
+
+attribute [guide_entry] Runner.resolve_literal_coherent Runner.Reachable.reservation_coherent

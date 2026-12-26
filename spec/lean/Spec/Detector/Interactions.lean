@@ -317,15 +317,17 @@ private def opencodeChoiceFocus (screen : Screen) (row : Nat) (text : String) : 
 
 private def opencodePermission (screen : Screen) (lines : Array LogicalLine) (compact : Bool) : Option RuleMatch := do
   guard (screen.alternate != some true)
+  guard (!compact || screen.painted ≥ 36)
   let margin := if compact then "" else "  "
   let controls := if compact then "pgup/pgdn scroll" else "⇆ select  enter confirm  esc reject"
   let id := if compact then "opencode-shell-permission-compact" else "opencode-shell-permission"
   matchRegion .opencode screen lines id (· == margin ++ "△ Permission required")
     (·.endsWith controls) 24 false (fun top rows => do
       let heading := margin ++ (if compact then "# Shell command" else " # Shell command")
-      let boxStart ← unique? (rows.filter (·.startsWith heading))
+      let boxStart :: boxedRows := rows.dropWhile (!·.startsWith heading) | none
+      guard ((rows.filter (·.startsWith heading)).length == 1)
       guard ((removeBox boxStart).any (· == heading))
-      let command :: after := rows.dropWhile (!·.startsWith (margin ++ "$ ")) | none
+      let command :: after := boxedRows.dropWhile (fun text => text.trimAscii.toString == "█") | none
       let first ← stripStart command (margin ++ "$ ") >>= removeBox
       guard (!first.isEmpty && !first.toList.head?.any whitespace)
       let tail := after.takeWhile fun s =>
@@ -347,6 +349,7 @@ private def opencodePermission (screen : Screen) (lines : Array LogicalLine) (co
 
 private def opencodeContinuation (screen : Screen) (lines : Array LogicalLine) (compact : Bool) : Option RuleMatch := do
   guard (screen.alternate != some true)
+  guard (!compact || screen.painted ≥ 36)
   let margin := if compact then "" else "  "
   let heading := margin ++ "△ Reject permission"
   let prompt := margin ++ "Tell OpenCode what to do differently"
@@ -372,3 +375,5 @@ def interactionMatches (backend : Backend) (screen : Screen) : List RuleMatch :=
 attribute [spec_entry] interactionMatches
 
 end Detector
+
+attribute [guide_entry] Detector.interactionMatches

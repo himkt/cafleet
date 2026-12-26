@@ -152,7 +152,7 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
         · rename_i plan planned
           split
           · rename_i insertion inserted
-            let reservation : Queue.Reservation := ⟨row.recipient, row.id, plan.parts.length, 0, turn.wallStamp⟩
+            let reservation : Queue.Reservation := ⟨row.recipient, row.id, plan.parts.length, 0, turn.previewReservationStamp⟩
             let sent := request state turn (.reserve state.scenario.owner reservation)
             have issued := requestReserve_messageLineage state turn reservation lineage
             split
@@ -229,7 +229,7 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
         · rename_i plan planned
           split
           · rename_i insertion inserted
-            let reservation : Queue.Reservation := ⟨row.recipient, row.id, plan.parts.length, 0, turn.wallStamp⟩
+            let reservation : Queue.Reservation := ⟨row.recipient, row.id, plan.parts.length, 0, turn.previewReservationStamp⟩
             let sent := request state turn (.reserve state.scenario.owner reservation)
             have issued : MessageLineage sent.state ∧ projection.Advance state sent.state :=
               ⟨requestReserve_messageLineage state turn reservation lineage, .frame projection rfl rfl rfl rfl rfl⟩
@@ -295,3 +295,5 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
     · exact unchanged
 
 end Runner
+
+attribute [guide_entry] Runner.startNotification_messageLineage

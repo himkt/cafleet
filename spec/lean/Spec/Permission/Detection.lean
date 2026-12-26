@@ -298,3 +298,7 @@ def replay (expected : Association) (actions : List Action) :
 attribute [spec_entry] registeredPlan validatePlan derive validateObservation step replay
 
 end Permission.Detection
+
+attribute [guide_entry] Permission.Detection.registeredPlan Permission.Detection.validatePlan
+  Permission.Detection.derive Permission.Detection.validateObservation Permission.Detection.step
+  Permission.Detection.replay

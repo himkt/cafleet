@@ -119,6 +119,70 @@ private def codexWarning (screen : Screen) (row : Nat) : Bool :=
   let text := screen.at row
   contains text "⚠ " && contains text " warning" && contains text "f2 to" && inlineBold screen row "f2"
 
+private def digits (text : String) : Bool :=
+  !text.isEmpty && text.toList.all Char.isDigit
+
+private def counter (text : String) : Bool :=
+  match text.toList.getLast? with
+  | some suffix =>
+    if ['K', 'M', 'B', 'T'].contains suffix then
+      match (text.dropEnd 1).toString.splitOn "." with
+      | [whole] => digits whole
+      | [whole, fraction] => digits whole && digits fraction && fraction.length ≤ 2
+      | _ => false
+    else digits text
+  | none => false
+
+private def durationPart (text : String) (unit : Char) : Bool :=
+  text.toList.getLast? == some unit && digits (text.dropEnd 1).toString
+
+private def goalDuration (text : String) : Bool :=
+  match text.splitOn " " with
+  | [single] => ['s', 'm', 'h'].any (durationPart single)
+  | [hours, minutes] => durationPart hours 'h' && durationPart minutes 'm'
+  | [days, hours, minutes] =>
+    durationPart days 'd' && durationPart hours 'h' && durationPart minutes 'm'
+  | _ => false
+
+private def goalLabel (label : String) (title : String) (units : String → Bool) : Bool :=
+  label == title || ((stripStart label (title ++ " (")).any fun details =>
+    details.endsWith ")" && (let body := (details.dropEnd 1).toString
+      goalDuration body || units body))
+
+private def goalCounter (label : String) : Bool :=
+  goalLabel label "Pursuing goal" (fun body =>
+    match body.splitOn " / " with
+    | [used, total] => counter used && counter total
+    | _ => false) ||
+  goalLabel label "Goal achieved" (fun body =>
+    body.endsWith " tokens" && counter (body.dropEnd " tokens".length).toString)
+
+private def contextCounter (label : String) : Bool :=
+  if label.endsWith "% context left" then
+    let used := (label.dropEnd "% context left".length).toString
+    used.toNat?.any (fun count => count ≤ 100 && toString count == used)
+  else label.endsWith " used" && counter (label.dropEnd " used".length).toString
+
+private def codexRightSlot (screen : Screen) (row : Nat) (text label : String) : Bool :=
+  let width := displayWidth text
+  let inset := screen.painted - width
+  let contextInset := inset ≤ 1 || (screen.cursor.isNone && screen.alternate.isNone)
+  let start := (text.dropEnd label.length).toString
+  let secondary := screen.foreground row 5
+  let styled := fun before field foreground =>
+    screen.span row before field (fun style => style.foreground == foreground &&
+      style.background == .null && !style.bold && !style.faint && !style.inverse)
+  let styledGoal := fun goal =>
+    goalCounter goal && styled start goal (screen.foreground row (displayWidth start))
+  width ≤ screen.painted && inset ≤ 2 &&
+    (if contextCounter label then contextInset && styled start label secondary
+    else match label.splitOn " · " with
+      | [goal, context] =>
+        contextInset && contextCounter context && styledGoal goal &&
+          styled (start ++ goal) (" · " ++ context) secondary
+      | [goal] => inset ≤ 1 && styledGoal goal
+      | _ => false)
+
 private def codexQueue (screen : Screen) (row : Nat) : Option Bool := do
   let text := rowText screen row
   let token ← (text.trimAscii.toString.splitOn " ").head?
@@ -128,8 +192,8 @@ private def codexQueue (screen : Screen) (row : Nat) : Option Bool := do
       let style := screen.style row column
       style.bold && !style.faint && !style.inverse) &&
     (suffix.isEmpty || (suffix.startsWith " " &&
-      (codexWarning screen row || (displayWidth text + 2 ≥ screen.painted &&
-       (["Pursuing goal", "Goal achieved", "% context left", " used"].any (contains suffix ·))))))
+      (let label := String.ofList (suffix.toList.dropWhile (· == ' '))
+       (label.startsWith "⚠ " && codexWarning screen row) || codexRightSlot screen row text label)))
 
 private def codexFooter (screen : Screen) (start : Nat) (shell : Bool) : Bool := Id.run do
   let mut items := false
@@ -415,3 +479,6 @@ attribute [spec_entry] inspectEditor rawTextEditor rawEmptyMatches rawMatchRegio
   distinctTrailingSpaces
 
 end Detector
+
+attribute [guide_entry] Detector.inspectEditor Detector.bareCertified Detector.editorSuggestion
+  Detector.distinctTrailingSpaces Detector.rawTextEditor Detector.rawMatchRegions

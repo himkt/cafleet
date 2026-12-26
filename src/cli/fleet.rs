@@ -35,6 +35,7 @@ use crate::time::Deadline;
 use clap::Subcommand;
 use rusqlite::Connection;
 use serde_json::Value;
+use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -166,6 +167,8 @@ pub(crate) fn create_with(
     table: &dyn ProcessTable,
 ) -> Result<CreatedFleet, CafleetError> {
     let ancestry = caller::walk(table);
+    #[cfg(test)]
+    tests::trace_create_ancestry(&ancestry, table);
     let registration = Registration::discover(conn, &ancestry, table, request.agent)?;
     let session = &registration.session;
     let backend = MuxBackend::parse(&session.backend)?;
@@ -292,6 +295,10 @@ pub(crate) fn deletion_placements(
 pub(crate) const PENDING_PANE_STATUS: &str = "(pending — no pane)";
 
 pub(crate) trait DeletionHost {
+    fn preflight(&mut self, _conn: &Connection, _fleet_id: i64) -> Result<(), CafleetError> {
+        Ok(())
+    }
+
     fn recover(
         &mut self,
         conn: &mut Connection,
@@ -362,37 +369,35 @@ impl<M: std::ops::Deref<Target: Multiplexer>> DeletionHost for MultiplexerDeleti
 }
 
 struct NativeFleetDeletionHost {
-    /// Read before deletion removes the placement rows; its error surfaces only when a pane
-    /// actually needs the multiplexer.
-    director: Result<Placement, CafleetError>,
     host: Option<MultiplexerDeletionHost<Box<dyn Multiplexer>>>,
 }
 
 impl NativeFleetDeletionHost {
-    fn host(&mut self) -> Result<&mut MultiplexerDeletionHost<Box<dyn Multiplexer>>, CafleetError> {
-        if self.host.is_none() {
-            let director = self.director.as_ref().map_err(Clone::clone)?;
-            let mux = crate::runtime::mux_for_placement(director, None)?;
-            self.host = Some(MultiplexerDeletionHost::new(mux));
-        }
-        Ok(self
-            .host
+    fn host(&mut self) -> &mut MultiplexerDeletionHost<Box<dyn Multiplexer>> {
+        self.host
             .as_mut()
-            .expect("the multiplexer was resolved above"))
+            .expect("pane deletion completed multiplexer preflight")
     }
 }
 
 impl DeletionHost for NativeFleetDeletionHost {
+    fn preflight(&mut self, conn: &Connection, fleet_id: i64) -> Result<(), CafleetError> {
+        let director = broker::director_placement(conn, fleet_id)?;
+        let mux = crate::runtime::mux_for_placement(&director, None)?;
+        self.host = Some(MultiplexerDeletionHost::new(mux));
+        Ok(())
+    }
+
     fn close_pane(
         &mut self,
         placement: &Placement,
         deadline: Deadline,
     ) -> Result<(), CafleetError> {
-        self.host()?.close_pane(placement, deadline)
+        self.host().close_pane(placement, deadline)
     }
 
     fn restore_layout(&mut self) -> Result<(), CafleetError> {
-        self.host()?.restore_layout()
+        self.host().restore_layout()
     }
 }
 
@@ -438,7 +443,7 @@ pub(crate) fn end_member(
     host: &mut impl DeletionHost,
     deadline: Deadline,
     scope: &mut dyn FnMut(&Connection) -> Result<(), CafleetError>,
-) -> Result<String, CafleetError> {
+) -> Result<(String, Option<String>), CafleetError> {
     use crate::broker::runtime::CleanupState;
     let member_id = snapshot.member_id;
     let placement = snapshot.placement.clone();
@@ -510,13 +515,13 @@ pub(crate) fn end_member(
             error.message()
         ))
     })?;
-    if let Err(error) = host.restore_layout() {
-        eprintln!(
+    let warning = host.restore_layout().err().map(|error| {
+        format!(
             "Member {member_id} was deregistered; optional layout restoration failed: {}",
             error.message()
-        );
-    }
-    Ok(format!("{pane_id} (killed)"))
+        )
+    });
+    Ok((format!("{pane_id} (killed)"), warning))
 }
 
 /// Acquires the fleet layout lock for a deletion of `subject` ("member" or "fleet"), moving the
@@ -556,10 +561,7 @@ pub(crate) fn delete_fleet(
         settings,
         fleet_id,
         deadline,
-        &mut NativeFleetDeletionHost {
-            director: broker::director_placement(conn, fleet_id),
-            host: None,
-        },
+        &mut NativeFleetDeletionHost { host: None },
     )
 }
 
@@ -588,10 +590,41 @@ pub(crate) fn delete_fleet_with_layout_wait(
     layout_wait: std::time::Duration,
     host: &mut impl DeletionHost,
 ) -> Result<DeletedFleet, CafleetError> {
-    with_database_budget(conn, deadline, |conn| {
-        crate::broker::require_fleet(conn, fleet_id)?;
-        Ok(())
+    let mut warnings = Vec::new();
+    let result = delete_fleet_guarded(
+        conn,
+        settings,
+        fleet_id,
+        deadline,
+        layout_wait,
+        host,
+        &mut warnings,
+    );
+    for warning in warnings {
+        let _ = writeln!(std::io::stderr().lock(), "{warning}");
+    }
+    result
+}
+
+fn delete_fleet_guarded(
+    conn: &mut Connection,
+    settings: &Settings,
+    fleet_id: i64,
+    deadline: Deadline,
+    layout_wait: std::time::Duration,
+    host: &mut impl DeletionHost,
+    warnings: &mut Vec<String>,
+) -> Result<DeletedFleet, CafleetError> {
+    let fleet = with_database_budget(conn, deadline, |conn| {
+        crate::broker::require_fleet(conn, fleet_id)
     })?;
+    if fleet.deleted_at.is_some() {
+        return Ok(DeletedFleet {
+            fleet_id,
+            deregistered_count: 0,
+            members: Vec::new(),
+        });
+    }
     let changed_error = || {
         CafleetError::App(format!(
             "fleet {fleet_id} placement or runtime ownership changed during cleanup; fleet was not deleted."
@@ -632,6 +665,14 @@ pub(crate) fn delete_fleet_with_layout_wait(
         acquire_deletion_layout(settings, fleet_id, deadline, layout_wait, "fleet")?;
     let mut remaining = std::mem::take(&mut locked.snapshot);
     let mut members = std::mem::take(&mut locked.value);
+    if !members.is_empty() {
+        with_database_budget(conn, deadline, |conn| {
+            if !same_placements(&deletion_placements(conn, settings, fleet_id)?, &remaining) {
+                return Err(changed_error());
+            }
+            host.preflight(conn, fleet_id)
+        })?;
+    }
     let mut ended = Vec::new();
     for member in &mut members {
         let member_id = member.member_id;
@@ -649,7 +690,8 @@ pub(crate) fn delete_fleet_with_layout_wait(
         match end_member(
             conn, settings, member, held, &layout, host, deadline, &mut scope,
         ) {
-            Ok(pane_status) => {
+            Ok((pane_status, warning)) => {
+                warnings.extend(warning);
                 ended.push(DeletedMember {
                     member_id,
                     pane_status,
@@ -675,7 +717,9 @@ pub(crate) fn delete_fleet_with_layout_wait(
     drop(layout);
     drop(locked);
     if let Some(message_id) = retired {
-        eprintln!("Director message {message_id}: preview delivery uncertain after fleet deletion");
+        warnings.push(format!(
+            "Director message {message_id}: preview delivery uncertain after fleet deletion"
+        ));
     }
     let deregistered_count = deregistered_count + ended.len();
     ended.extend(unplaced);
@@ -737,6 +781,51 @@ fn unplaced_member_outcomes(
 
 #[cfg(test)]
 mod tests {
+    pub(super) fn trace_create_ancestry(
+        ancestry: &crate::multiplexer::caller::Ancestry,
+        table: &dyn ProcessTable,
+    ) {
+        use crate::multiplexer::caller::WalkEnd;
+        use serde_json::json;
+
+        let Some(path) = std::env::var_os("CAFLEET_TEST_CREATE_ANCESTRY") else {
+            return;
+        };
+        let end = match &ancestry.end {
+            WalkEnd::Complete => json!({"tag": "complete"}),
+            WalkEnd::Unreadable { cause } => json!({"tag": "unreadable", "cause": cause}),
+            WalkEnd::Stopped { pid } => json!({"tag": "stopped", "pid": pid}),
+        };
+        // Record the discovery branch without retaining host process arguments.
+        let mut candidate = "none";
+        if matches!(ancestry.end, WalkEnd::Complete) {
+            for (pid, argv) in ancestry.entries.iter().skip(1) {
+                candidate = match table.is_wrapper(*pid, argv) {
+                    Ok(false) => continue,
+                    Ok(true) => panic!("dispatch fixture must run outside its own launch session"),
+                    Err(CafleetError::App(message))
+                        if message == "cannot identify ancestor CAFleet command" =>
+                    {
+                        "invalid-command"
+                    }
+                    Err(CafleetError::App(message))
+                        if message
+                            == "ancestor cafleet launch uses another executable; select the launching binary" =>
+                    {
+                        "foreign-launch"
+                    }
+                    Err(_) => panic!("unexpected ancestry candidate read failure"),
+                };
+                break;
+            }
+        }
+        std::fs::write(
+            path,
+            json!({"pid": table.own_pid(), "end": end, "candidate": candidate}).to_string(),
+        )
+        .unwrap();
+    }
+
     use super::*;
     use crate::broker::fleets::test_support::create_fleet_fixture;
     use crate::broker::members::test_support::register;
@@ -760,6 +849,37 @@ mod tests {
         (dir, conn)
     }
 
+    #[test]
+    fn fleet_reads_reject_a_committed_null_director_before_emitting_output() {
+        let (_dir, mut conn) = database();
+        let (corrupt, _) = create_fleet_fixture(&mut conn, "corrupt");
+        let (valid, _) = create_fleet_fixture(&mut conn, "valid");
+        conn.execute(
+            "UPDATE fleets SET director_member_id=NULL WHERE fleet_id=?1",
+            [corrupt],
+        )
+        .unwrap();
+        let settings = Settings::for_database(std::path::Path::new(conn.path().unwrap()));
+        let id = corrupt.to_string();
+        for mut args in [vec!["fleet", "show", id.as_str()], vec!["fleet", "list"]] {
+            for json in [false, true] {
+                if json {
+                    args.push("--json");
+                }
+                let (output, _) =
+                    crate::cli::test_support::isolated_cli_with(&settings, &args, &[], &[]);
+                assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+                assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+                let stderr = String::from_utf8(output.stderr).unwrap();
+                assert!(
+                    stderr.contains("invalid stored value for fleets.director_member_id"),
+                    "{args:?}: {stderr}"
+                );
+            }
+        }
+        assert!(broker::get_fleet(&conn, valid).unwrap().is_some());
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Fault {
         Clean,
@@ -769,6 +889,7 @@ mod tests {
         BeforeRecovery,
         AfterRecovery,
         AfterClose,
+        ReplacementAtClose,
         Publish,
     }
 
@@ -778,6 +899,7 @@ mod tests {
         calls: Vec<&'static str>,
         owners: Vec<(i64, i64)>,
         panes: Vec<String>,
+        restorations: usize,
         adjusted: Option<Instant>,
     }
 
@@ -789,6 +911,7 @@ mod tests {
                 calls: vec![],
                 owners: vec![],
                 panes: vec![],
+                restorations: 0,
                 adjusted: None,
             }
         }
@@ -853,7 +976,26 @@ mod tests {
             }
             let until = deadline.instant();
             let mut host = RecoveryHost::new(until);
-            let completion = recover(conn, settings, run, placement, until, held, &mut host)?;
+            let retry_until = until.min(Instant::now() + Duration::from_secs(1));
+            let completion = loop {
+                let completion = recover(conn, settings, run, placement, until, held, &mut host)?;
+                if self.fault != Fault::RefuseShutdown
+                    || completion.report.outcome
+                        != crate::runtime::RecoveryOutcome::LiveOrUnreachable
+                {
+                    break completion;
+                }
+                assert_eq!(
+                    completion.run, *run,
+                    "transient fixture lock changed durable state"
+                );
+                assert!(
+                    Instant::now() < retry_until,
+                    "fixture run lock stayed held: {:?}",
+                    completion.report
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            };
             match self.fault {
                 Fault::AfterRecovery => bump_epoch(conn, run.run_id),
                 Fault::Publish => {
@@ -878,10 +1020,19 @@ mod tests {
                 let conn = crate::db::connect(&self.settings.database_url).unwrap();
                 bump_epoch(&conn, self.owners[0].0);
             }
+            if self.fault == Fault::ReplacementAtClose {
+                let mut conn = crate::db::connect(&self.settings.database_url)?;
+                let old = get_run(&conn, self.owners[0].0)?;
+                let mut spec =
+                    Runs::spec(&conn, old.fleet_id, old.director_member_id, old.member_id);
+                spec.launch_nonce = "b".repeat(64);
+                create_run(&mut conn, &spec)?;
+            }
             Ok(())
         }
 
         fn restore_layout(&mut self) -> AppResult<()> {
+            self.restorations += 1;
             Ok(())
         }
     }
@@ -913,6 +1064,88 @@ mod tests {
         assert_eq!(rows(&conn), deleted);
         let retained = broker::get_message(&conn, message.message_id).unwrap();
         assert_eq!(retained, message);
+    }
+
+    #[test]
+    fn fleet_finalization_rolls_back_the_bound_head_and_preserves_earlier_worker_cleanup() {
+        let (_dir, mut conn) = database();
+        let launch = crate::runtime::director_session::test_support::Launch::new(&conn);
+        let binding = launch.bind(&mut conn);
+        let fleet = binding.fleet_id;
+        let director = binding.director_id;
+        let worker = register(&mut conn, fleet, "worker", Some("%6"));
+        let head = broker::send_message(&mut conn, director, director, "head").unwrap();
+        let next = broker::send_message(&mut conn, director, director, "next").unwrap();
+        let reserved = "2026-12-19T00:00:01+00:00";
+        conn.execute(
+            "UPDATE messages SET preview_total=2,preview_written=1,preview_reserved_at=?1 WHERE message_id=?2",
+            rusqlite::params![reserved, head.message_id],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_fleet_finalization BEFORE UPDATE OF deleted_at ON fleets
+             BEGIN SELECT RAISE(ABORT, 'injected fleet finalization failure'); END;",
+        )
+        .unwrap();
+        let path = std::path::Path::new(conn.path().unwrap());
+        let settings = Settings::for_database(path);
+        let reader = Connection::open(path).unwrap();
+        let messages = || table_rows(&reader, "SELECT * FROM messages ORDER BY message_id");
+        let before = messages();
+        let delete = |conn: &mut Connection, host: &mut Host, warnings: &mut Vec<String>| {
+            delete_fleet_guarded(
+                conn,
+                &settings,
+                fleet,
+                Deadline::until(Instant::now() + Duration::from_secs(2)),
+                crate::pane_lock::LAYOUT_LOCK_WAIT,
+                host,
+                warnings,
+            )
+        };
+        let mut warnings = Vec::new();
+        let error = delete(
+            &mut conn,
+            &mut Host::new(&settings, Fault::Clean),
+            &mut warnings,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .message()
+                .contains("injected fleet finalization failure")
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(launch.session.binding(&reader).unwrap(), Some(binding));
+        assert_eq!(messages(), before);
+        assert_eq!(
+            broker::member_fleet_status(&reader, worker).unwrap(),
+            Some((fleet, broker::MemberStatus::Deregistered))
+        );
+        assert!(broker::require_live_fleet(&reader, fleet).is_ok());
+
+        conn.execute_batch("DROP TRIGGER reject_fleet_finalization")
+            .unwrap();
+        let mut retry = Host::new(&settings, Fault::Clean);
+        delete(&mut conn, &mut retry, &mut warnings).unwrap();
+        assert!(retry.panes.is_empty());
+        assert_eq!(
+            warnings,
+            [format!(
+                "Director message {}: preview delivery uncertain after fleet deletion",
+                head.message_id
+            )]
+        );
+        assert!(launch.session.binding(&reader).unwrap().is_none());
+        let mut expected = head;
+        expected.status = broker::MessageStatus::Uncertain;
+        expected.status_timestamp = reserved.into();
+        assert_eq!(
+            broker::get_message(&reader, expected.message_id).unwrap(),
+            expected
+        );
+        assert_eq!(broker::get_message(&reader, next.message_id).unwrap(), next);
+        assert!(table_rows(&reader, "SELECT message_id FROM messages WHERE preview_total != 0 OR preview_written != 0 OR preview_reserved_at IS NOT NULL").is_empty());
     }
 
     #[test]
@@ -949,6 +1182,45 @@ mod tests {
         assert_eq!(deleted.deregistered_count, 4);
         let pending = deleted.members.iter().find(|m| m.member_id == pending);
         assert_eq!(pending.unwrap().pane_status, "(pending — no pane)");
+    }
+
+    #[test]
+    fn missing_fleet_multiplexer_precedes_recovery_and_allows_registry_only_deletion() {
+        let mut case = Case::new();
+        let run = case.fixture.run.clone();
+        case.release();
+        let before = rows(&case.fixture.conn);
+        let fleet_id = run.fleet_id.to_string();
+        let args = ["fleet", "delete", &fleet_id, "--json"];
+        let (output, _) =
+            crate::cli::test_support::isolated_cli_with(&case.settings, &args, &[], &[]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("tmux binary not found"), "{stderr}");
+        assert_eq!(rows(&case.fixture.conn), before);
+        assert_eq!(get_run(&case.fixture.conn, run.run_id).unwrap(), run);
+
+        let (_dir, mut conn) = database();
+        let (fleet, _) = create_fleet_fixture(&mut conn, "no-close");
+        let pending = register(&mut conn, fleet, "pending", None);
+        let settings = Settings::for_database(std::path::Path::new(conn.path().unwrap()));
+        let fleet_id = fleet.to_string();
+        let args = ["fleet", "delete", &fleet_id, "--json"];
+        let (output, _) = crate::cli::test_support::isolated_cli_with(&settings, &args, &[], &[]);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["deregistered_count"], 2);
+        assert!(
+            broker::require_fleet(&conn, fleet)
+                .unwrap()
+                .deleted_at
+                .is_some()
+        );
+        assert_eq!(
+            broker::member_fleet_status(&conn, pending).unwrap(),
+            Some((fleet, broker::MemberStatus::Deregistered))
+        );
     }
 
     #[test]
@@ -1090,6 +1362,40 @@ mod tests {
         assert_ne!(new.run_id, f.run.run_id);
         assert_eq!(host.owners, [(new.run_id, new.owner_epoch)]);
         assert_eq!(host.calls, ["shutdown", "recover", "close"]);
+    }
+
+    #[test]
+    fn fleet_deletion_keeps_registry_and_skips_restore_after_a_close_races_replacement() {
+        let mut case = Case::new();
+        case.release();
+        let old = case.fixture.run.clone();
+        let conn = &mut case.fixture.conn;
+        let other = register(conn, old.fleet_id, "other", Option::None);
+        let original = active_member(conn, old.member_id).unwrap();
+        let pane = original.placement.mux_pane_id.clone().unwrap();
+        let mut host = Host::new(&case.settings, Fault::ReplacementAtClose);
+
+        let failure = host.delete(conn, old.fleet_id).unwrap_err();
+        let message = failure.message();
+        assert!(
+            message.contains(&format!("pane {pane} was closed, but deregister failed")),
+            "{message}"
+        );
+        assert!(
+            message.contains("runtime ownership changed after pane close"),
+            "{message}"
+        );
+        assert_eq!(host.calls, ["shutdown", "recover", "close"]);
+        assert_eq!(host.panes, [pane]);
+        assert_eq!(host.restorations, 0);
+
+        let current = active_member(conn, old.member_id).unwrap();
+        assert_eq!(current.placement, original.placement);
+        let replacement = current.runtime.unwrap().run;
+        assert_ne!(replacement.run_id, old.run_id);
+        assert_eq!(replacement.launch_nonce, "b".repeat(64));
+        assert!(active_member(conn, other).is_ok());
+        assert!(broker::get_fleet(conn, old.fleet_id).unwrap().is_some());
     }
 
     #[test]

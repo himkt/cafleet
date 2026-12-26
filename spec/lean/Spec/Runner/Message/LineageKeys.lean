@@ -51,6 +51,7 @@ private theorem MessageLineage.previewAttempt_le {state : State} (safe : Message
     (seen : state.previewSeen part state.requestChannel attempt = true) : attempt ≤ state.occurrence := by
   obtain ⟨record, member, target, channel, sameAttempt⟩ := previewSeen_history seen
   obtain ⟨attemptBound, earlier⟩ := safe.messageWriteOrder record member part target
+  simp only [RequestId.precedes, State.nextId] at earlier
   rw [channel] at earlier
   rcases earlier with impossible | prior
   · exact False.elim (Nat.lt_irrefl _ impossible)
@@ -191,8 +192,9 @@ private theorem requestKey_lineage (safe : MessageLineage state)
     (stage : write.stage = .closePaste ∨ write.stage = .submit)
     (seen : ∀ part, write.target = .message part →
       state.previewSeen part state.requestChannel write.attempt = true)
-    (turn : Turn) : MessageLineage (request state turn (.ptyWrite write)).state := by
-  let sent := request state turn (.ptyWrite write)
+    (turn : Turn) (due : Due := ⟨false, false⟩) :
+    MessageLineage (request state turn (.ptyWrite write) (due := due)).state := by
+  let sent := request state turn (.ptyWrite write) (due := due)
   have source {id pending} (member : (id, Request.ptyWrite pending) ∈ sent.state.awaiting) :
       (id, Request.ptyWrite pending) ∈ state.awaiting ∨ id = state.nextId ∧ pending = write := by
     change _ ∈ (if sent.response == .outstanding then state.awaiting ++ [(state.nextId, .ptyWrite write)]
@@ -248,9 +250,10 @@ private theorem requestKey_lineage (safe : MessageLineage state)
 
 private theorem requestKey_reply (safe : MessageLineage state)
     (seen : ∀ part, write.target = .message part →
-      state.previewSeen part state.requestChannel write.attempt = true) (turn : Turn) :
-    KeyReplyLineage (request state turn (.ptyWrite write)).state
-      (request state turn (.ptyWrite write)).id write := by
+      state.previewSeen part state.requestChannel write.attempt = true) (turn : Turn)
+    (due : Due := ⟨false, false⟩) :
+    KeyReplyLineage (request state turn (.ptyWrite write) (due := due)).state
+      (request state turn (.ptyWrite write) (due := due)).id write := by
   exact ⟨seen, fun part target => ⟨safe.previewAttempt_le (seen part target),
     .inr ⟨rfl, Nat.lt_succ_self _⟩⟩⟩
 
@@ -258,13 +261,13 @@ theorem abandonKey_lineage {id : RequestId} (safe : MessageLineage state)
     (valid : KeyReplyLineage state id write) (notLiteral : write.stage ≠ .literal) (turn : Turn) :
     MessageLineage (abandonOutstandingStep turn state (id, .ptyWrite write)) := by
   let logged := recordWrite state id write .possibleIO
-  have quiet : (write.stage == .literal) = false :=
-    Bool.eq_false_iff.mpr (fun stage => notLiteral (beq_iff_eq.mp stage))
   have recorded := recordKey_lineage safe valid .possibleIO
   have journaled : MessageLineage (journal state logged.1 turn (.write logged.2)) :=
     { recorded with frozenValid := recorded.frozenValid }
   cases target : write.target with
-  | message part => simpa [abandonOutstandingStep, target, quiet] using journaled
+  | message part =>
+    rw [abandonOutstandingStep_message_key turn state id write target notLiteral]
+    exact journaled
   | ordinary | human | permission => simpa only [abandonOutstandingStep, target] using recorded
 
 private theorem closer_request_fields {closing : Closing} {now : Nat} {write : WriteRequest}
@@ -319,13 +322,14 @@ theorem serviceClosing_lineage (safe : MessageLineage state) (turn : Turn) :
 theorem serviceEnter_lineage (safe : MessageLineage state) (turn : Turn) (due : Due)
     (editor : Editor.Inspection) : MessageLineage (serviceEnter state turn due editor).1 := by
   have sent (authority : EnterAuthority) (installed : state.enter = some authority) :
-      MessageLineage (request state turn (.ptyWrite (enterProjectionRequest state authority))).state :=
-    requestKey_lineage safe (.inr rfl) (safe.submitSeen installed) turn
+      MessageLineage (request state turn (.ptyWrite (enterProjectionRequest state authority)) (due := due)).state :=
+    requestKey_lineage safe (.inr rfl) (safe.submitSeen installed) turn due
   have submitted (authority : EnterAuthority) (installed : state.enter = some authority) (result : WriteResult) :
       let write := enterProjectionRequest state authority
-      let sent := request state turn (.ptyWrite write)
+      let sent := request state turn (.ptyWrite write) (due := due)
       MessageLineage (resolveEnter sent.state turn sent.id write result) :=
-    resolveEnter_lineage (sent authority installed) (requestKey_reply safe (safe.submitSeen installed) turn) turn result
+    resolveEnter_lineage (sent authority installed)
+      (requestKey_reply safe (safe.submitSeen installed) turn due) turn result
   have quiet (authority : EnterAuthority) (installed : state.enter = some authority)
       (evidence : Option (QuietDraft × Nat)) :
       MessageLineage { state with enter := some { authority with quiet := evidence } } := by
@@ -376,3 +380,5 @@ attribute [spec_entry] messageAttemptSeen_append_existing KeyReplyLineage KeyRep
   resolveClosing_lineage_advance resolveEnter_lineage_advance serviceClosing_lineage_advance serviceEnter_lineage_advance
 
 end Runner
+
+attribute [guide_entry] Runner.KeyReplyLineage.project

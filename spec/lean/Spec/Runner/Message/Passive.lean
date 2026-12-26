@@ -197,11 +197,11 @@ theorem completeNotification_passive (safe : Passive recipient state)
     Passive recipient (completeNotification state turn active part).1 := by
   have installed (enter : Option EnterAuthority) :
       Passive recipient (journal state { state with
-        pending := some ⟨state.scenario.owner, active.reservation, turn.wallStamp⟩
+        pending := some ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
         notification := none
         occupied := some { part }
         enter }
-        turn (.complete ⟨state.scenario.owner, active.reservation, turn.wallStamp⟩)) := by
+        turn (.complete ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩)) := by
     apply journal_passive
     · refine ⟨safe.active, ?_, by simp, safe.frozen, safe.rows, safe.valid⟩
       intro p member

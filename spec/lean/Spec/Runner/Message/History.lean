@@ -8,7 +8,9 @@ namespace Runner
 def MessageProjection.forHistory (key : RecipientKey) (turns : List Turn) (state : State) :
     MessageProjection :=
   let owners := state.messages.flatMap (fun entry => [entry.owner, entry.afterOwner])
-  let wallTimes := turns.map (·.wallStamp)
+  let wallTimes := turns.flatMap fun turn =>
+    turn.wallStamp :: (turn.previewWallStamps.toList.flatMap fun stamps =>
+      [stamps.reservation, stamps.attempt, stamps.completion])
   { key, creationTimestamps := recipientTimestamps key.recipient turns
     creationShift := 0
     ownerGenerations := owners ++ [state.scenario.owner]
@@ -31,6 +33,10 @@ theorem Reachable.lineage (history : Reachable turns effects state) :
   | initial created => exact ⟨create_messageLineage created, MessageFresh.created created⟩
   | extend prior transition previous =>
     exact prior.step_lineage transition previous.1 previous.2
+
+@[spec_entry, guide_entry] theorem Reachable.messageFresh (reached : Reachable turns effects state) :
+    MessageFresh state :=
+  reached.lineage.2
 
 theorem Reachable.message_advance (projection : MessageProjection)
     (history : Reachable turns effects before) (transition : step before turn emitted after)
@@ -101,3 +107,7 @@ attribute [spec_entry] MessageProjection.forHistory Reachable.step_lineage Reach
 #print axioms message_attempt_bound
 
 end Runner
+
+attribute [guide_entry] Runner.Reachable.lineage Runner.message_projection
+  Runner.Reachable.step_lineage Runner.MessageProjection.forHistory Runner.Reachable.projected
+  Runner.message_attempt_bound

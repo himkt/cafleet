@@ -14,6 +14,7 @@ use crate::runtime::transport::TransportProgress;
 use crate::runtime::*;
 use cafleet_terminal::attached::{self, AttachedTerminal};
 use rusqlite::Connection;
+use rusqlite::OptionalExtension;
 use rusqlite::params;
 use std::collections::VecDeque;
 use std::io::ErrorKind;
@@ -279,6 +280,10 @@ struct LiveShutdown<'a> {
     controller: &'a mut ObservationController,
     clock: &'a dyn crate::time::Clock,
     coordinator: Option<&'a mut InputCoordinator>,
+    conn: &'a mut Connection,
+    lock: &'a RunLock,
+    owner: &'a RunOwner,
+    degraded: bool,
 }
 impl LiveShutdown<'_> {
     fn poll_shutdown(&mut self) -> Result<ObservationStatus> {
@@ -293,8 +298,61 @@ impl LiveShutdown<'_> {
         #[cfg(not(test))]
         self.controller.poll(&snapshot, self.writer, self.clock)
     }
-    fn send_exit(&mut self) -> Result<()> {
-        if let Some(exit) = self.pty.try_wait()? {
+    fn finish_bookkeeping(&mut self, deadline: Instant, native: Option<ChildExit>) -> Result<()> {
+        check_deadline(self.clock.now(), deadline)?;
+        let fenced = if let Some(coordinator) = self.coordinator.as_mut() {
+            let fenced = coordinator.fence(self.conn, deadline);
+            coordinator.finish_pending_attempt();
+            fenced
+                .map(drop)
+                .map_err(|cause| cause.with_diagnostic("input fence"))
+        } else {
+            Ok(())
+        };
+        if !self.conn.is_autocommit() {
+            return CafleetError::merge_cleanup(
+                fenced,
+                Err(error(
+                    "shutdown storage requires autocommit on the runner connection",
+                )),
+            );
+        }
+        if self
+            .coordinator
+            .as_ref()
+            .is_some_and(|coordinator| coordinator.queue_resolution_failed())
+        {
+            return fenced;
+        }
+        let degraded = if self.degraded {
+            with_database_deadline(self.conn, deadline, |conn| {
+                self.lock.validate(conn, self.owner)?;
+                conn.execute(
+                    "UPDATE member_runs SET status='degraded',last_health_at=?1
+                     WHERE run_id=?2 AND owner_epoch=?3 AND status='running' AND child_pid IS NOT NULL",
+                    params![self.clock.wall_stamp(), self.owner.run_id, self.owner.owner_epoch],
+                )?;
+                Ok(())
+            })
+            .map_err(|cause| cause.with_diagnostic("degraded status"))
+        } else {
+            Ok(())
+        };
+        let published = if let Some(coordinator) = self.coordinator.as_ref() {
+            enqueue_stopped_results(
+                self.conn,
+                self.owner.run_id,
+                self.controller,
+                coordinator,
+                deadline,
+            )
+            .map_err(|cause| cause.with_diagnostic("result publication"))
+        } else {
+            Ok(())
+        };
+        CafleetError::merge_cleanup(CafleetError::merge_cleanup(fenced, degraded), published)?;
+        check_deadline(self.clock.now(), deadline)?;
+        if let Some(exit) = native {
             self.controller.child_exited(
                 exit,
                 &self.transport.snapshot(),
@@ -310,6 +368,10 @@ impl ShutdownHost for LiveShutdown<'_> {
         self.clock
     }
     fn gate_programmatic_input(&mut self) {
+        self.transport.invalidate_input_drain();
+        if let Some(coordinator) = self.coordinator.as_mut() {
+            coordinator.gate_shutdown();
+        }
         self.writer.set_deadline(self.deadlines.storage_deadline());
         #[cfg(test)]
         self.controller
@@ -341,7 +403,7 @@ impl ShutdownHost for LiveShutdown<'_> {
                 None => tick(self.transport)?,
             };
             self.poll_shutdown()?;
-            self.send_exit()?;
+            self.pty.try_wait()?;
             if !self.pty.survivors()? && progress.child_eof {
                 break;
             }
@@ -354,29 +416,27 @@ impl ShutdownHost for LiveShutdown<'_> {
     }
     fn close_pty(&mut self) -> Result<()> {
         self.pty.close()?;
-        while self.clock.now() < self.deadlines.storage_deadline() {
-            if (self.pty.try_wait()?.is_some() || !self.pty.has_child()) && !self.pty.survivors()? {
-                break;
-            }
-            nap_until(self.clock, self.deadlines.storage_deadline());
-        }
-        self.send_exit()?;
         ensure(
             self.transport.pending_input_bytes() == 0,
             "human input tail remains undelivered after native termination",
-        )?;
-        ensure(
-            !self.pty.survivors()?,
-            "owned descendants remain unconfirmed",
         )
     }
     fn flush_display_until(&mut self, deadline: Instant) -> Result<u64> {
         let (_, mut output) = self.terminal.endpoints().map_err(io_error)?;
-        while self.transport.pending_display_bytes() > 0 && self.clock.now() < deadline {
+        while self.clock.now() < deadline {
             self.transport.flush_display(&mut output)?;
+            let reaped = self.pty.try_wait()?.is_some() || !self.pty.has_child();
+            if reaped && !self.pty.survivors()? && self.transport.pending_display_bytes() == 0 {
+                break;
+            }
             nap_until(self.clock, deadline);
         }
-        Ok(self.transport.discard_display_tail() as u64)
+        let dropped = self.transport.discard_display_tail();
+        ensure(
+            !self.pty.survivors()?,
+            "owned descendants remain unconfirmed",
+        )?;
+        Ok(dropped as u64)
     }
     fn final_native_exit(&mut self) -> Result<Option<ChildExit>> {
         self.pty.try_wait()
@@ -384,27 +444,38 @@ impl ShutdownHost for LiveShutdown<'_> {
     fn native_was_spawned(&self) -> bool {
         self.pty.has_child()
     }
-    fn finish_events_until(&mut self, deadline: Instant) -> Result<(u64, u64)> {
-        self.send_exit()?;
-        if self
-            .deadlines
-            .remaining_storage_at(self.clock.now())
-            .is_zero()
-        {
-            return Err(crate::error::CafleetError::DeadlineExceeded);
-        }
-        while self.controller.has_pending() && self.clock.now() < deadline {
-            self.poll_shutdown()?;
-            nap_until(self.clock, deadline);
-        }
+    fn finish_events_until(
+        &mut self,
+        deadline: Instant,
+        native: Option<ChildExit>,
+    ) -> Result<(u64, u64)> {
+        let bookkeeping = (|| {
+            self.finish_bookkeeping(deadline, native)?;
+            while self.controller.has_pending() && self.clock.now() < deadline {
+                self.poll_shutdown()?;
+                nap_until(self.clock, deadline);
+            }
+            Ok::<(), CafleetError>(())
+        })();
         let (pending, gap) = self.writer.finish(deadline);
-        Ok((
+        let counts = (
             pending
                 .checked_add(self.controller.pending_transition_count())
                 .ok_or_else(|| error("pending event count overflow"))?,
             gap.checked_add(self.controller.unsaved_gap_count())
                 .ok_or_else(|| error("unsaved observation count overflow"))?,
-        ))
+        );
+        bookkeeping.map_err(|cause| {
+            let (pending, gap) = counts;
+            if pending > 0 || gap > 0 {
+                cause.with_diagnostic(format!(
+                    "pending events={pending} unsaved observation gap={gap}"
+                ))
+            } else {
+                cause
+            }
+        })?;
+        Ok(counts)
     }
     fn restore_terminal(&mut self) -> Result<()> {
         self.terminal.restore().map_err(io_error)
@@ -630,35 +701,10 @@ pub(crate) fn run_service(
         Ok(deadlines) => deadlines,
         Err(cause) => {
             let deadlines = shutdown_deadlines();
-            let mut message = cause.message().into_owned();
-            if started {
-                let degraded = with_database_deadline(
-                    &mut conn,
-                    deadlines.storage_deadline(),
-                    |conn| {
-                        lock.validate(conn, &owner)?;
-                        conn.execute("UPDATE member_runs SET status='degraded',last_health_at=?1 WHERE run_id=?2 AND owner_epoch=?3 AND status='running' AND child_pid IS NOT NULL",params![clock.wall_stamp(),run.run_id,owner.owner_epoch])?;
-                        Ok(())
-                    },
-                );
-                if let Err(cause) = degraded {
-                    message.push_str(&format!("; degraded status: {}", cause.message()));
-                }
-            }
-            failure = Some(message);
+            failure = Some(cause.message().into_owned());
             deadlines
         }
     };
-    if let Some(coordinator) = coordinator.as_mut() {
-        finish_stopped_inputs(
-            coordinator,
-            &mut conn,
-            run.run_id,
-            &controller,
-            deadlines.storage_deadline(),
-            &mut failure,
-        );
-    }
     let deadlines = pty.begin_shutdown(deadlines);
     let mut live = LiveShutdown {
         pty: &mut pty,
@@ -669,6 +715,10 @@ pub(crate) fn run_service(
         controller: &mut controller,
         clock: clock.as_ref(),
         coordinator: coordinator.as_mut(),
+        conn: &mut conn,
+        lock: &lock,
+        owner: &owner,
+        degraded: started && failure.is_some(),
     };
     let mut outcome = shutdown(&mut live, deadlines, native_exit);
     if let Some(cause) = failure {
@@ -681,11 +731,24 @@ pub(crate) fn run_service(
         outcome.fail(cause);
     }
     let diagnostics_at = clock.wall_stamp();
+    let mut shutdown_echoes: Vec<_> = outcome
+        .diagnostics
+        .iter()
+        .map(|message| diagnostic_text(message))
+        .collect();
     let (mut diagnostics, dropped) =
-        shutdown_diagnostics(&services.diagnostics, &outcome, &diagnostics_at);
+        shutdown_diagnostics(&services.diagnostics, &shutdown_echoes, &diagnostics_at);
     let persisted = with_database_deadline(&mut conn, deadlines.storage_deadline(), |conn| {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         lock.validate(&tx, &owner)?;
+        if pty.has_child() && outcome.cleanup_state == CleanupState::Complete {
+            let current = storage::get_run(&tx, run.run_id)?;
+            if !matches_durable_exit(&tx, &current, outcome.native_exit)? {
+                let message = "started child has no matching durable exit evidence";
+                shutdown_echoes.push(diagnostic_text(message));
+                outcome.fail(message);
+            }
+        }
         let evidence = match coordinator.as_ref() {
             Some(coordinator) => coordinator.preview_retirement(&tx)?,
             None => None,
@@ -703,13 +766,17 @@ pub(crate) fn run_service(
                 count: 1,
             });
         }
-        tx.execute("UPDATE member_runs SET cleanup_state=?1,cleanup_diagnostics_json=?2,last_health_at=?3,status=CASE WHEN child_pid IS NULL THEN 'failed' ELSE status END,ended_at=CASE WHEN child_pid IS NULL THEN ?3 ELSE ended_at END WHERE run_id=?4 AND owner_epoch=?5",params![outcome.cleanup_state.as_str(),serde_json::to_string(&outcome.diagnostics).map_err(io_error)?,clock.wall_stamp(),run.run_id,owner.owner_epoch])?;
+        let changed = tx.execute("UPDATE member_runs SET cleanup_state=?1,cleanup_diagnostics_json=?2,last_health_at=?3,status=CASE WHEN child_pid IS NULL THEN 'failed' ELSE status END,ended_at=CASE WHEN child_pid IS NULL THEN ?3 ELSE ended_at END WHERE run_id=?4 AND owner_epoch=?5",params![outcome.cleanup_state.as_str(),serde_json::to_string(&outcome.diagnostics).map_err(io_error)?,clock.wall_stamp(),run.run_id,owner.owner_epoch])?;
+        ensure(changed == 1, "cleanup lost runtime ownership")?;
         storage::write_runner_diagnostics(&tx, run.run_id, &diagnostics, dropped, &diagnostics_at)?;
+        check_deadline(clock.now(), deadlines.storage_deadline())?;
         tx.commit()?;
         Ok(())
     });
     if let Err(cause) = persisted {
-        outcome.fail(format!("cleanup evidence pending: {cause}"));
+        let message = format!("cleanup evidence pending: {cause}");
+        shutdown_echoes.push(diagnostic_text(&message));
+        outcome.fail(message);
     }
     if let Some(id) = shutdown_client
         && let Some(client) = clients.iter_mut().find(|client| client.id == id)
@@ -723,8 +790,10 @@ pub(crate) fn run_service(
             clock.sleep(Duration::from_millis(1));
         }
     }
-    for diagnostic in &outcome.diagnostics {
-        eprintln!("member runtime: {diagnostic}");
+    for message in shutdown_echoes {
+        services
+            .diagnostics
+            .echo(RunnerDiagnosticSource::Shutdown, message);
     }
     if let Some(payload) = unwind {
         std::panic::resume_unwind(payload);
@@ -736,6 +805,37 @@ pub(crate) fn run_service(
         outcome.native_exit,
         outcome.cleanup_state == CleanupState::Complete,
     )
+}
+
+fn matches_durable_exit(
+    conn: &Connection,
+    run: &RunRecord,
+    exit: Option<ChildExit>,
+) -> Result<bool> {
+    let Some(exit) = exit else {
+        return Ok(false);
+    };
+    if run.status != RunStatus::Exited || run.child_pid.is_none() {
+        return Ok(false);
+    }
+    let event_id = conn
+        .query_row(
+            "SELECT event_id FROM member_runtime_events
+             WHERE run_id=?1 AND kind IN ('runner_exited','runner_lost')
+             ORDER BY event_seq DESC LIMIT 1",
+            [run.run_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(event_id) = event_id else {
+        return Ok(false);
+    };
+    let event = storage::get_event(conn, event_id)?.event;
+    let cause = exit.cause();
+    Ok(event.kind == RuntimeEventKind::RunnerExited
+        && event.payload_json.get("cause") == Some(&cause)
+        && run.ended_at.as_ref() == Some(&event.observed_at)
+        && run.exit_code == cause["exit_code"].as_i64())
 }
 
 fn started(coordinator: &mut Option<InputCoordinator>) -> &mut InputCoordinator {
@@ -1135,9 +1235,8 @@ impl RunnerLoop<'_> {
             terminate: self.terminate,
             resize: self.resize,
             native_exit: &mut self.native_exit,
-            run_id: self.run.run_id,
         };
-        if let Some(deadlines) = io.observe_exit(coordinator, self.conn)? {
+        if let Some(deadlines) = io.observe_exit()? {
             return Ok(ControlFlow::Break(deadlines));
         }
         match self
@@ -1164,26 +1263,21 @@ impl RunnerLoop<'_> {
 /// `shutdown` entry per outcome diagnostic, with the buffer's dropped count.
 fn shutdown_diagnostics(
     diagnostics: &crate::runtime::diagnostics::RunnerDiagnostics,
-    outcome: &ShutdownOutcome,
+    messages: &[String],
     at: &str,
 ) -> (Vec<RunnerDiagnosticEntry>, u64) {
     let (mut entries, dropped) = diagnostics.drain();
-    entries.extend(
-        outcome
-            .diagnostics
-            .iter()
-            .map(|diagnostic| RunnerDiagnosticEntry {
-                source: RunnerDiagnosticSource::Shutdown,
-                message: diagnostic_text(diagnostic),
-                first_at: at.to_owned(),
-                last_at: at.to_owned(),
-                count: 1,
-            }),
-    );
+    entries.extend(messages.iter().map(|diagnostic| RunnerDiagnosticEntry {
+        source: RunnerDiagnosticSource::Shutdown,
+        message: diagnostic.clone(),
+        first_at: at.to_owned(),
+        last_at: at.to_owned(),
+        count: 1,
+    }));
     (entries, dropped)
 }
 
-/// The in-flight immediate input attempt that later turns drive to its reply.
+/// The in-flight client request that later turns drive to its reply.
 struct PendingAttempt {
     id: u64,
     deadline: Instant,
@@ -1193,7 +1287,7 @@ struct PendingAttempt {
 pub(crate) enum InputTurnOutcome {
     Continue,
     Shutdown(ShutdownDeadlines),
-    /// A control client's completed immediate attempt and its reply.
+    /// A control client's completed request and its reply.
     Reply {
         client: u64,
         result: Result<InputControlReply>,
@@ -1204,6 +1298,7 @@ pub(crate) enum InputTurnOutcome {
 pub(crate) trait InputTurnIo {
     fn clock(&self) -> &dyn crate::time::Clock;
     fn controller(&self) -> &ObservationController;
+    fn result_writer_failure(&self, input_id: i64) -> Option<&'static str>;
     fn quiesce(
         &mut self,
         coordinator: &mut InputCoordinator,
@@ -1229,15 +1324,11 @@ pub(crate) trait InputTurnIo {
     /// The deadlines of the shutdown a termination request starts.
     fn shutdown_deadlines(&self) -> ShutdownDeadlines;
     /// Records an observed native exit and returns the shutdown it starts.
-    fn observe_exit(
-        &mut self,
-        coordinator: &mut InputCoordinator,
-        conn: &mut Connection,
-    ) -> Result<Option<ShutdownDeadlines>>;
+    fn observe_exit(&mut self) -> Result<Option<ShutdownDeadlines>>;
 }
 
 /// The runner's input work after each transport turn: queue housekeeping, the in-flight
-/// immediate attempt, deferred retries and message delivery.
+/// client request, deferred retries and message delivery.
 pub(crate) struct InputTurns {
     pending: Option<PendingAttempt>,
     #[cfg(test)]
@@ -1257,7 +1348,7 @@ impl InputTurns {
         }
     }
 
-    /// Holds a client's accepted immediate attempt until a later turn completes it.
+    /// Holds an accepted client request until a later turn completes it.
     pub(crate) fn admit_client(&mut self, id: u64, deadline: Instant) -> Result<()> {
         ensure(
             self.pending.is_none(),
@@ -1293,7 +1384,7 @@ impl InputTurns {
                     if io.terminate_requested() {
                         return Ok(InputTurnOutcome::Shutdown(io.shutdown_deadlines()));
                     }
-                    if let Some(deadlines) = io.observe_exit(coordinator, conn)? {
+                    if let Some(deadlines) = io.observe_exit()? {
                         return Ok(InputTurnOutcome::Shutdown(deadlines));
                     }
                     io.advance_message(coordinator, conn, true, deadline)?;
@@ -1319,7 +1410,7 @@ impl InputTurns {
         Ok(InputTurnOutcome::Continue)
     }
 
-    /// Drives the in-flight immediate input to its client's reply.
+    /// Drives the in-flight input request to its client's reply.
     fn complete_pending_input(
         &mut self,
         coordinator: &mut InputCoordinator,
@@ -1331,6 +1422,14 @@ impl InputTurns {
             .as_ref()
             .expect("an attempt is in flight")
             .deadline;
+        if let Some(input_id) = coordinator.reconciliation_input() {
+            let result = coordinator.continue_reconciliation(
+                conn,
+                deadline,
+                io.result_writer_failure(input_id),
+            );
+            return Ok(self.complete_client(result));
+        }
         let verify_until = coordinator.verification_deadline();
         let drain_until = verify_until.map_or(deadline, |until| deadline.min(until));
         let verification_expired = |now| verify_until.is_some_and(|until| now >= until);
@@ -1347,7 +1446,7 @@ impl InputTurns {
                 if io.terminate_requested() {
                     return Ok(InputTurnOutcome::Shutdown(io.shutdown_deadlines()));
                 }
-                if let Some(deadlines) = io.observe_exit(coordinator, conn)? {
+                if let Some(deadlines) = io.observe_exit()? {
                     return Ok(InputTurnOutcome::Shutdown(deadlines));
                 }
                 if io.resize_requested() {
@@ -1362,11 +1461,18 @@ impl InputTurns {
         }
         coordinator.finish_pending_attempt();
         self.deferred_retry.next_at = None;
+        Ok(self.complete_client(result))
+    }
+
+    fn complete_client(&mut self, result: Result<Option<InputControlReply>>) -> InputTurnOutcome {
+        if matches!(result, Ok(None)) {
+            return InputTurnOutcome::Continue;
+        }
         let attempt = self.pending.take().expect("an attempt is in flight");
-        Ok(InputTurnOutcome::Reply {
+        InputTurnOutcome::Reply {
             client: attempt.id,
             result: result.map(|reply| reply.expect("completed input has a reply")),
-        })
+        }
     }
 
     fn retry_deferred(
@@ -1477,7 +1583,6 @@ struct LoopIo<'a, 'b> {
     terminate: &'a AtomicBool,
     resize: &'a AtomicBool,
     native_exit: &'a mut Option<ChildExit>,
-    run_id: i64,
 }
 
 impl InputTurnIo for LoopIo<'_, '_> {
@@ -1486,6 +1591,9 @@ impl InputTurnIo for LoopIo<'_, '_> {
     }
     fn controller(&self) -> &ObservationController {
         self.native.controller
+    }
+    fn result_writer_failure(&self, input_id: i64) -> Option<&'static str> {
+        self.native.writer.delivery_result_failure(input_id)
     }
     fn quiesce(
         &mut self,
@@ -1545,69 +1653,13 @@ impl InputTurnIo for LoopIo<'_, '_> {
     fn shutdown_deadlines(&self) -> ShutdownDeadlines {
         self.native.shutdown_deadlines()
     }
-    fn observe_exit(
-        &mut self,
-        coordinator: &mut InputCoordinator,
-        conn: &mut Connection,
-    ) -> Result<Option<ShutdownDeadlines>> {
+    fn observe_exit(&mut self) -> Result<Option<ShutdownDeadlines>> {
         let native = &mut *self.native;
         let Some(exit) = native.pty.try_wait()? else {
             return Ok(None);
         };
         *self.native_exit = Some(exit);
-        publish_stopped_results(
-            coordinator,
-            conn,
-            self.run_id,
-            native.controller,
-            native.clock,
-        )?;
-        native.controller.child_exited(
-            exit,
-            &native.transport.snapshot(),
-            native.writer,
-            native.clock,
-        )?;
         Ok(Some(native.shutdown_deadlines()))
-    }
-}
-
-fn publish_stopped_results(
-    coordinator: &mut InputCoordinator,
-    conn: &mut Connection,
-    run_id: i64,
-    controller: &ObservationController,
-    clock: &dyn crate::time::Clock,
-) -> Result<()> {
-    let deadline = clock.now() + Duration::from_secs(1);
-    coordinator.fence(deadline)?;
-    enqueue_stopped_results(conn, run_id, controller, deadline)
-}
-
-fn finish_stopped_inputs(
-    coordinator: &mut InputCoordinator,
-    conn: &mut Connection,
-    run_id: i64,
-    controller: &ObservationController,
-    deadline: Instant,
-    failure: &mut Option<String>,
-) {
-    let fenced = coordinator.fence(deadline);
-    coordinator.finish_pending_attempt();
-    let published = enqueue_stopped_results(conn, run_id, controller, deadline);
-    for (step, result) in [
-        ("input fence", fenced.map(|_| ())),
-        ("result publication", published),
-    ] {
-        if let Err(cause) = result {
-            let message = format!("{step}: {}", cause.message());
-            if let Some(prior) = failure {
-                prior.push_str("; ");
-                prior.push_str(&message);
-            } else {
-                *failure = Some(message);
-            }
-        }
     }
 }
 
@@ -1615,12 +1667,20 @@ fn enqueue_stopped_results(
     conn: &mut Connection,
     run_id: i64,
     controller: &ObservationController,
+    coordinator: &InputCoordinator,
     deadline: Instant,
 ) -> Result<()> {
     let unpublished = with_database_deadline(conn, deadline, |conn| {
         storage::unpublished_delivery_results(conn, run_id)
     })?;
     for (input_id, stage, cause) in unpublished {
+        let stage = if stage == "unknown" {
+            coordinator
+                .retained_delivery_stage(input_id)
+                .map_or(stage, |stage| stage.as_str())
+        } else {
+            stage
+        };
         controller
             .publish_delivery_result(storage::input_delivery_result_cause(input_id, stage, cause));
     }
@@ -1701,6 +1761,29 @@ pub(crate) mod test_support {
     use crate::coding_agent::test_support::{
         BehaviorOverride, ComposerCase, PermissionScenario, PlainLimitCase, SYNTHETIC_VERSION,
     };
+
+    pub(crate) fn full_stderr() -> (UnixStream, Stdio, usize) {
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        writer.set_nonblocking(true).unwrap();
+        let mut filled = 0;
+        loop {
+            match writer.write(&[b'x'; 4096]) {
+                Ok(count) => {
+                    assert!(count > 0);
+                    filled += count;
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => panic!("fill stderr: {error}"),
+            }
+        }
+        assert!(filled > 0);
+        writer.set_nonblocking(false).unwrap();
+        (
+            reader,
+            Stdio::from(std::os::fd::OwnedFd::from(writer)),
+            filled,
+        )
+    }
 
     #[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
     #[serde(rename_all = "snake_case")]
@@ -1799,7 +1882,18 @@ pub(crate) mod test_support {
         }
 
         pub(crate) fn exchange(&mut self, value: &Value) -> std::io::Result<Value> {
-            self.0.write_all(&wire_frame(value))?;
+            let frame = self.exchange_frame(&wire_frame(value))?;
+            let reply: Value = serde_json::from_slice(&frame[4..]).unwrap();
+            assert_eq!(reply["protocol_version"], 1);
+            assert!(
+                reply.get("result").is_some() ^ reply.get("error").is_some(),
+                "{reply}"
+            );
+            Ok(reply)
+        }
+
+        fn exchange_frame(&mut self, request: &[u8]) -> std::io::Result<Vec<u8>> {
+            self.0.write_all(request)?;
             let mut header = [0; 4];
             self.0.read_exact(&mut header)?;
             let length = usize::try_from(u32::from_be_bytes(header)).unwrap();
@@ -1807,15 +1901,10 @@ pub(crate) mod test_support {
                 length > 0 && length <= 65536,
                 "invalid reply length {length}"
             );
-            let mut bytes = vec![0; length];
-            self.0.read_exact(&mut bytes)?;
-            let reply: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(reply["protocol_version"], 1);
-            assert!(
-                reply.get("result").is_some() ^ reply.get("error").is_some(),
-                "{reply}"
-            );
-            Ok(reply)
+            let mut frame = header.to_vec();
+            frame.resize(4 + length, 0);
+            self.0.read_exact(&mut frame[4..])?;
+            Ok(frame)
         }
     }
 
@@ -1839,7 +1928,7 @@ pub(crate) mod test_support {
         clippy::disallowed_methods,
         reason = "the runner test allocates its independent outer terminal"
     )]
-    fn pty_files(rows: u16, cols: u16) -> (File, File) {
+    pub(crate) fn pty_files(rows: u16, cols: u16) -> (File, File) {
         let pair = nix::pty::openpty(
             Some(&nix::pty::Winsize {
                 ws_row: rows,
@@ -1993,6 +2082,22 @@ pub(crate) mod test_support {
             refusal: bool,
             caller_deadline: Option<Instant>,
         ) -> Self {
+            Self::launch_with_stderr(
+                missing_executable,
+                configure,
+                refusal,
+                caller_deadline,
+                Stdio::piped(),
+            )
+        }
+
+        pub(super) fn launch_with_stderr(
+            missing_executable: bool,
+            configure: impl FnOnce(&mut Fixture, &mut SpawnSpec),
+            refusal: bool,
+            caller_deadline: Option<Instant>,
+            stderr: Stdio,
+        ) -> Self {
             let startup_deadline = Instant::now() + Duration::from_secs(10);
             let until =
                 caller_deadline.map_or(startup_deadline, |caller| caller.min(startup_deadline));
@@ -2060,7 +2165,7 @@ pub(crate) mod test_support {
                     )
                     .stdin(Stdio::from(slave.try_clone().unwrap()))
                     .stdout(Stdio::from(slave.try_clone().unwrap()))
-                    .stderr(Stdio::piped())
+                    .stderr(stderr)
                     .spawn()
                     .unwrap(),
             );
@@ -2935,6 +3040,8 @@ pub(crate) mod test_support {
             pub(in crate::runtime) typed: Vec<u8>,
             /// Whether the runner's input coordinator, rather than the human, is writing.
             pub(in crate::runtime) programmatic: bool,
+            pub(in crate::runtime) busy_tape:
+                Option<crate::runtime::preview::test_support::BusyTape>,
         }
 
         impl NativeChild {
@@ -2983,32 +3090,39 @@ pub(crate) mod test_support {
             }
 
             fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                if let Some(before) = self.before_next_write.take() {
-                    before()?;
+                let result = (|| {
+                    if let Some(before) = self.before_next_write.take() {
+                        before()?;
+                    }
+                    if self.refuse_paste_close && bytes == b"\x1b[201~" {
+                        return Ok(0);
+                    }
+                    if self
+                        .write_stop_after
+                        .is_some_and(|offset| self.written.len() >= offset)
+                    {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    let bytes =
+                        &bytes[..self.write_limit.map_or(bytes.len(), |n| n.min(bytes.len()))];
+                    if bytes.is_empty() {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    self.written.extend_from_slice(bytes);
+                    if let Some((submit, screen)) = &self.redraw
+                        && self.written.ends_with(submit)
+                    {
+                        self.typed.clear();
+                        self.screens.chunks.push_back(screen.clone());
+                    } else {
+                        self.echo(bytes);
+                    }
+                    Ok(bytes.len())
+                })();
+                if let Some(tape) = &self.busy_tape {
+                    tape.pty(bytes, &result, !self.programmatic);
                 }
-                if self.refuse_paste_close && bytes == b"\x1b[201~" {
-                    return Ok(0);
-                }
-                if self
-                    .write_stop_after
-                    .is_some_and(|offset| self.written.len() >= offset)
-                {
-                    return Err(io::ErrorKind::WouldBlock.into());
-                }
-                let bytes = &bytes[..self.write_limit.map_or(bytes.len(), |n| n.min(bytes.len()))];
-                if bytes.is_empty() {
-                    return Err(io::ErrorKind::WouldBlock.into());
-                }
-                self.written.extend_from_slice(bytes);
-                if let Some((submit, screen)) = &self.redraw
-                    && self.written.ends_with(submit)
-                {
-                    self.typed.clear();
-                    self.screens.chunks.push_back(screen.clone());
-                } else {
-                    self.echo(bytes);
-                }
-                Ok(bytes.len())
+                result
             }
             fn resize(&mut self, _: TerminalSize) -> Result<()> {
                 Ok(())
@@ -3089,6 +3203,9 @@ pub(crate) mod test_support {
             fn controller(&self) -> &ObservationController {
                 self.controller
             }
+            fn result_writer_failure(&self, input_id: i64) -> Option<&'static str> {
+                self.writer.delivery_result_failure(input_id)
+            }
             fn quiesce(
                 &mut self,
                 coordinator: &mut InputCoordinator,
@@ -3161,11 +3278,7 @@ pub(crate) mod test_support {
             fn shutdown_deadlines(&self) -> ShutdownDeadlines {
                 ShutdownDeadlines::starting_now(self.clock)
             }
-            fn observe_exit(
-                &mut self,
-                _: &mut InputCoordinator,
-                _: &mut rusqlite::Connection,
-            ) -> Result<Option<ShutdownDeadlines>> {
+            fn observe_exit(&mut self) -> Result<Option<ShutdownDeadlines>> {
                 Ok(None)
             }
         }
@@ -3495,7 +3608,7 @@ pub(crate) mod test_support {
                         .unwrap()
                         .placement;
                         self.held_pane = Some(
-                            crate::pane_lock::PaneLock::try_acquire(&url, &placement)
+                            crate::pane_lock::PaneLock::acquire_released(&url, &placement)
                                 .unwrap()
                                 .expect("the member's pane input lock is free"),
                         );
@@ -3523,15 +3636,25 @@ pub(crate) mod test_support {
             }
 
             pub(crate) fn run_for(&mut self, duration: Duration) {
-                let until = self.clock.elapsed() + duration;
+                self.run_until(self.clock.elapsed() + duration, |_| false);
+            }
+
+            pub(in crate::runtime::service) fn run_until(
+                &mut self,
+                until: Duration,
+                done: impl Fn(&Self) -> bool,
+            ) -> bool {
                 for _ in 0..TURN_LIMIT {
+                    if done(self) {
+                        return true;
+                    }
                     if self.clock.elapsed() >= until {
-                        return;
+                        return false;
                     }
                     self.skip_idle_turns(self.clock.now() + (until - self.clock.elapsed()));
                     self.turn();
                 }
-                panic!("{duration:?} of virtual time passes within {TURN_LIMIT} turns");
+                panic!("the scenario reaches {until:?} of virtual time within {TURN_LIMIT} turns");
             }
 
             pub(crate) fn turn(&mut self) {
@@ -3724,6 +3847,110 @@ pub(crate) mod test_support {
                     .collect()
             }
 
+            pub(in crate::runtime::service) fn probe_while_accounting_pending(
+                &mut self,
+            ) -> (Vec<u8>, Vec<u8>) {
+                use crate::runtime::control::test_support::independent_frame;
+                use crate::runtime::service::test_support::{Wire, pty_files};
+                use crate::runtime::service::{NativeIo, RunnerLoop};
+                use cafleet_terminal::attached::AttachedTerminal;
+                use std::os::unix::net::UnixListener;
+                use std::sync::atomic::AtomicBool;
+
+                let run = self.fixture.run.clone();
+                let clock = self.clock.clone();
+                let process = ProcessIdentity::current().unwrap();
+                let lock = self.coordinator.test_run_lock();
+                let descriptor = LaunchDescriptor::new(&run, self.fixture.spec()).unwrap();
+                let listener = UnixListener::bind(&self._artifacts.paths.control_socket).unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let request = independent_frame(
+                    &serde_json::to_vec(&LifecycleRequest::health(&run)).unwrap(),
+                );
+                let replacement = InputCoordinator::new(
+                    &mut self.fixture.conn,
+                    &run,
+                    lock.clone(),
+                    InputServices {
+                        behavior: None,
+                        token_source: Box::new(SystemRequestTokens),
+                        clock: clock.clone(),
+                        stage_settle_override: None,
+                        hooks: crate::runtime::input::test_support::default_input_hooks(),
+                    },
+                    clock.now() + Duration::from_secs(1),
+                )
+                .unwrap();
+                let retained = std::mem::replace(&mut self.coordinator, replacement);
+                let size = TerminalSize { rows: 24, cols: 80 };
+                let (_master, slave) = pty_files(size.rows, size.cols);
+                let mut terminal = AttachedTerminal::new(&slave).unwrap();
+                let mut pty = PtySession::prepare(size, clock.clone()).unwrap();
+                let terminate = AtomicBool::new(false);
+                let resize = AtomicBool::new(false);
+                let mut service = RunnerLoop {
+                    native: NativeIo {
+                        terminal: &mut terminal,
+                        pty: &mut pty,
+                        transport: &mut self.transport,
+                        controller: &mut self.controller,
+                        writer: &self.writer,
+                        clock: clock.as_ref(),
+                    },
+                    conn: &mut self.fixture.conn,
+                    original: &run,
+                    run: run.clone(),
+                    lock: &lock,
+                    artifacts: &self._artifacts,
+                    descriptor: &descriptor,
+                    process: &process,
+                    creator: &process,
+                    listener: &listener,
+                    terminate: &terminate,
+                    resize: &resize,
+                    behavior: None,
+                    clock: clock.clone(),
+                    capture: None,
+                    input_stage_settle_override: None,
+                    handshake_deadline: clock.now(),
+                    clients: Vec::new(),
+                    next_client: 1,
+                    creator_connection: None,
+                    started: true,
+                    coordinator: Some(retained),
+                    turns: InputTurns::new(),
+                    shutdown_client: None,
+                    native_exit: None,
+                };
+                let reply = std::thread::scope(|scope| {
+                    let path = &self._artifacts.paths.control_socket;
+                    let client = scope.spawn(|| {
+                        Wire::connect(path)
+                            .unwrap()
+                            .exchange_frame(&request)
+                            .unwrap()
+                    });
+                    let deadline = Instant::now() + Duration::from_secs(1);
+                    while !client.is_finished() {
+                        assert!(
+                            Instant::now() < deadline,
+                            "Member health request did not return"
+                        );
+                        if service.clients.is_empty() {
+                            service.accept().unwrap();
+                        }
+                        if !service.clients.is_empty() {
+                            assert!(service.serve_client(0).unwrap().is_none());
+                            service.clients[0].flush().unwrap();
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    client.join().unwrap()
+                });
+                self.coordinator = service.coordinator.take().unwrap();
+                (request, reply)
+            }
+
             pub(crate) fn event_kinds(&self) -> Vec<String> {
                 super::observation_services::kinds(&self.fixture.conn, self.fixture.run.run_id)
             }
@@ -3813,6 +4040,62 @@ mod tests {
             }
         }
 
+        #[test]
+        fn hidden_runner_rejects_invalid_spawn_data_before_transferring_ownership() {
+            use crate::runtime::artifacts::DESCRIPTOR_LIMIT;
+
+            let cases = [
+                ("environment key", "invalid native environment override"),
+                (
+                    "descriptor size",
+                    "launch descriptor exceeds private size limit",
+                ),
+            ];
+            for (name, expected) in cases {
+                let mut fixture = crate::runtime::test_support::Fixture::new();
+                let artifacts = fixture.artifacts();
+                let path = &artifacts.paths.descriptor;
+                let mut descriptor = LaunchDescriptor::new(&fixture.run, fixture.spec()).unwrap();
+                artifacts.write_descriptor(&descriptor).unwrap();
+                if name == "environment key" {
+                    descriptor
+                        .spawn
+                        .environment
+                        .push(("A=B".into(), "private-value".into()));
+                    std::fs::write(path, serde_json::to_vec(&descriptor).unwrap()).unwrap();
+                } else {
+                    let mut bytes = std::fs::read(path).unwrap();
+                    bytes.resize(usize::try_from(DESCRIPTOR_LIMIT + 1).unwrap(), b' ');
+                    std::fs::write(path, bytes).unwrap();
+                }
+                let before = storage::get_run(&fixture.conn, fixture.run.run_id).unwrap();
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args(["--exact", service_child_path(), "--nocapture"])
+                    .env_remove(SERVICES_ENV)
+                    .env(DESCRIPTOR_ENV, path)
+                    .env(
+                        DATABASE_ENV,
+                        format!("sqlite:///{}", fixture.conn.path().unwrap()),
+                    );
+                let output = child.output().unwrap();
+                assert_eq!(output.status.code(), Some(1), "{name}");
+                let stderr = String::from_utf8(output.stderr).unwrap();
+                assert_eq!(
+                    stderr,
+                    format!("service child runner failed: {expected}\n"),
+                    "{name}"
+                );
+                assert_eq!(
+                    storage::get_run(&fixture.conn, before.run_id).unwrap(),
+                    before,
+                    "{name}"
+                );
+                assert!(!artifacts.paths.control_socket.exists(), "{name}");
+                assert!(path.is_file(), "{name}");
+            }
+        }
+
         #[cfg(target_os = "macos")]
         #[test]
         fn darwin_child_start_identity_preserves_raw_timeval_precision() {
@@ -3845,10 +4128,27 @@ mod tests {
         #[test]
         fn control_noncreator_start_is_isolated_before_and_after_spawn() {
             let mut fixture = ServiceFixture::new(false);
+            assert!(fixture._artifacts.paths.descriptor.is_file());
+            let transferred = fixture.run();
+            assert_eq!(transferred.owner_epoch, fixture.fixture.run.owner_epoch + 1);
+            assert_eq!(transferred.owner_kind, OwnerKind::Runner);
+            assert_eq!(transferred.child_pid, None);
             fixture.prepare();
+            assert!(!fixture._artifacts.paths.descriptor.exists());
             fixture.publish();
             let mut request = fixture.request("start", fixture.prepared.as_ref().unwrap());
             request["pane_id"] = json!("%9");
+            for (field, stale) in [
+                ("run_id", json!(transferred.run_id + 1)),
+                ("launch_nonce", json!("0".repeat(64))),
+                ("owner_epoch", json!(transferred.owner_epoch - 1)),
+            ] {
+                let mut mismatched = request.clone();
+                mismatched["identity"][field] = stale;
+                let reply = fixture.creator.as_mut().unwrap().exchange(&mismatched);
+                assert_rejected(&reply);
+                assert_eq!(fixture.run().child_pid, None, "{field}");
+            }
             let mut noncreator = fixture.connect("noncreator before start");
             assert_rejected(&noncreator.exchange(&request));
             let health = fixture.control("health");
@@ -3869,6 +4169,13 @@ mod tests {
             let reply = fixture.start().unwrap();
             assert!(reply.get("error").is_none(), "{reply}");
             let started: Started = serde_json::from_value(reply["result"].clone()).unwrap();
+            let running = fixture.run();
+            assert_eq!(running.child_pid, Some(started.child.pid));
+            assert_eq!(
+                running.child_start_identity.as_deref(),
+                Some(started.child.start_identity.as_str())
+            );
+            assert!(running.started_at.is_some());
             fixture.read_until("review-native-ready");
             let mut second = fixture.connect("noncreator after start");
             assert_rejected(&second.exchange(&request));
@@ -3878,15 +4185,72 @@ mod tests {
         }
 
         #[test]
-        fn control_creator_disconnect_before_start_exits_without_spawning() {
-            let mut fixture = ServiceFixture::new(false);
-            fixture.prepare();
-            drop(fixture.creator.take());
-            assert_eq!(fixture.wait().code(), Some(1));
-            let run = storage::get_run(&fixture.fixture.conn, fixture.fixture.run.run_id).unwrap();
-            assert_eq!(run.child_pid, None);
-            assert_eq!(run.status, RunStatus::Failed);
-            assert!(run.ended_at.is_some());
+        fn control_startup_failure_keeps_published_placement_without_a_child() {
+            for (name, wrong_pane) in [("creator disconnect", false), ("wrong pane", true)] {
+                let mut fixture = ServiceFixture::new(false);
+                fixture.prepare();
+                fixture.publish();
+                if wrong_pane {
+                    let mut request = fixture.request("start", fixture.prepared.as_ref().unwrap());
+                    request["pane_id"] = json!("%wrong");
+                    let reply = fixture.creator.as_mut().unwrap().exchange(&request);
+                    assert_rejected(&reply);
+                }
+                drop(fixture.creator.take());
+                assert_eq!(fixture.wait().code(), Some(1), "{name}");
+                let run = fixture.run();
+                assert_eq!(run.child_pid, None, "{name}");
+                assert_eq!(run.status, RunStatus::Failed, "{name}");
+                assert!(run.ended_at.is_some(), "{name}");
+                let placement =
+                    crate::runtime::artifacts::placement_of(&fixture.fixture.conn, run.member_id)
+                        .unwrap()
+                        .expect(name);
+                assert_eq!(placement.mux_pane_id.as_deref(), Some("%9"), "{name}");
+                assert!(
+                    RunLock::acquire_released(&fixture.fixture.conn, &run.owner())
+                        .unwrap()
+                        .is_some(),
+                    "{name}"
+                );
+            }
+        }
+
+        #[test]
+        fn failed_final_cleanup_replies_and_releases_the_run_lock_with_stderr_full() {
+            let (_blocked_reader, stderr, _) = crate::runtime::service::test_support::full_stderr();
+            let mut fixture =
+                ServiceFixture::launch_with_stderr(false, |_, _| {}, false, None, stderr);
+            let started = fixture.start_running();
+            assert_eq!(fixture.health().child, Some(started.child));
+            fixture.fixture.conn.execute_batch(
+                "CREATE TRIGGER reject_final_cleanup BEFORE UPDATE OF cleanup_state ON member_runs
+                 BEGIN SELECT RAISE(ABORT,'fixture final cleanup rejected'); END",
+            ).unwrap();
+            let requested = Instant::now();
+            let request = fixture.request("shutdown", fixture.prepared.as_ref().unwrap());
+            let mut peer = fixture.connect("cleanup failure");
+            peer.0
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let reply = peer.exchange(&request).unwrap();
+            let outcome: ShutdownOutcome = serde_json::from_value(reply["result"].clone()).unwrap();
+            assert_eq!(outcome.cleanup_state, CleanupState::Incomplete, "{reply}");
+            assert!(
+                outcome
+                    .diagnostics
+                    .iter()
+                    .any(|line| line.contains("fixture final cleanup rejected")),
+                "{reply}"
+            );
+            let status = fixture
+                .child
+                .poll_until(requested + Duration::from_secs(5))
+                .unwrap()
+                .expect("runner exits while stderr is still full");
+            assert!(!status.success());
+            let run = fixture.run();
+            assert_ne!(run.cleanup_state, CleanupState::Complete);
             assert!(
                 RunLock::acquire_released(&fixture.fixture.conn, &run.owner())
                     .unwrap()
@@ -4119,12 +4483,185 @@ mod tests {
         }
 
         #[test]
+        fn sqlite_writer_contention_cannot_delay_term_or_the_descendant_cutoff() {
+            use std::fs;
+
+            const NATIVE: &str = r#"
+                trap '' HUP
+                trap 'printf "native drain marker\n"; exit 23' TERM
+                (
+                    trap ': > descendant-term' TERM
+                    : > descendant-ready
+                    while :; do sleep 0.02; done
+                ) &
+                printf '%s\n' "$!" > descendant.pid
+                while [ ! -f descendant-ready ]; do sleep 0.01; done
+                printf 'review-native-ready\n'
+                while [ ! -f exit-now ]; do sleep 0.02; done
+                printf 'native drain marker\n'
+                exit 23
+            "#;
+            for (name, requested) in [("native exit", false), ("termination request", true)] {
+                let mut fixture = ServiceFixture::configured(false, |_, spec| {
+                    spec.argv = vec!["/bin/sh".into(), "-c".into(), NATIVE.into()];
+                });
+                let started = fixture.start_running();
+                fixture.resize(3, 20);
+                let prepare_by = Instant::now() + Duration::from_secs(4);
+                loop {
+                    let observation = fixture.health().observation.unwrap();
+                    if observation.eligibility == InputEligibility::Hold(GateReason::Geometry) {
+                        break;
+                    }
+                    pause(prepare_by);
+                }
+                let queued = request(
+                    &fixture,
+                    "queued",
+                    "blocked by geometry",
+                    InputKind::Prompt,
+                    prepare_by,
+                );
+                let receipt = submit(&fixture, &queued, prepare_by);
+                assert_eq!(receipt.status, SubmissionStatus::Queued, "{name}");
+                assert_eq!(receipt.stage, SubmissionStage::ZeroBytes, "{name}");
+                let pid = fs::read_to_string(fixture.path("descendant.pid"))
+                    .unwrap()
+                    .trim_end()
+                    .parse()
+                    .unwrap();
+                let descendant = ProcessIdentity::read(pid).unwrap().unwrap();
+                assert!(descendant.is_alive().unwrap(), "{name}");
+
+                let writer =
+                    rusqlite::Connection::open(fixture.fixture.conn.path().unwrap()).unwrap();
+                writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+                let start = Instant::now();
+                if requested {
+                    signal_pid(
+                        i64::from(fixture.child.id()),
+                        nix::sys::signal::Signal::SIGTERM,
+                    )
+                    .unwrap();
+                } else {
+                    fs::write(fixture.path("exit-now"), []).unwrap();
+                }
+                fixture.read_until("native drain marker");
+                let term = fixture.path("descendant-term");
+                let term_deadline = start + Duration::from_millis(1500);
+                while !term.exists() {
+                    assert!(Instant::now() < term_deadline, "{name}: TERM was delayed");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let cutoff = start + Duration::from_millis(2750);
+                while descendant.is_alive().unwrap() {
+                    assert!(
+                        Instant::now() < cutoff,
+                        "{name}: descendant survived cutoff"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(!started.child.is_alive().unwrap(), "{name}");
+                writer.execute_batch("ROLLBACK").unwrap();
+
+                assert_eq!(fixture.wait().code(), Some(23), "{name}");
+                assert_eq!(
+                    terminal_state(&fixture._slave),
+                    fixture.initial_terminal_state,
+                    "{name}"
+                );
+                assert!(
+                    Instant::now() < start + Duration::from_millis(4750),
+                    "{name}: shutdown exceeded storage cutoff"
+                );
+            }
+        }
+
+        #[test]
+        fn rejected_native_exit_keeps_cleanup_incomplete_and_preserves_the_rejection() {
+            use crate::db::test_support::FaultPlan;
+
+            const REJECT_EXIT: FaultPlan = FaultPlan::Abort {
+                trigger: "reject_runner_exited",
+                on: "BEFORE INSERT ON member_runtime_events WHEN NEW.kind='runner_exited'",
+                message: "injected native exit rejection",
+            };
+            let mut fixture = ServiceFixture::new(false);
+            fixture.start_running();
+            REJECT_EXIT.arm(&mut fixture.fixture.conn);
+
+            let request = fixture.request("shutdown", fixture.prepared.as_ref().unwrap());
+            let reply = exchange(&fixture, &request, Instant::now() + Duration::from_secs(5));
+            let outcome: ShutdownOutcome = serde_json::from_value(reply["result"].clone()).unwrap();
+            assert_eq!(outcome.native_exit, Some(ChildExit::Signal(15)));
+            assert_eq!(fixture.wait().code(), Some(143));
+            assert_eq!(
+                terminal_state(&fixture._slave),
+                fixture.initial_terminal_state
+            );
+
+            let run = fixture.run();
+            let conn = &fixture.fixture.conn;
+            let kinds: Vec<String> = conn
+                .prepare(
+                    "SELECT kind FROM member_runtime_events
+                     WHERE run_id=?1 AND (kind='runner_exited' OR
+                     json_extract(payload_json,'$.cause.rejected_kind')='runner_exited')
+                     ORDER BY event_seq",
+                )
+                .unwrap()
+                .query_map([run.run_id], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(kinds, ["runner_degraded"]);
+            assert_eq!(
+                outcome.cleanup_state,
+                CleanupState::Incomplete,
+                "{outcome:?}"
+            );
+            assert_eq!(run.cleanup_state, CleanupState::Incomplete, "{run:?}");
+            assert!(!run.is_settled(), "{run:?}");
+        }
+
+        #[test]
         fn shutdown_publishes_queued_results_before_exit() {
             with_configured_input_service(
                 ServiceScenario::DetectingInput,
                 143,
                 |fixture, until| {
                     let id = queue(fixture, until);
+                    let cancelled = submit(
+                        fixture,
+                        &request(fixture, "cancelled", "cancelled", InputKind::Prompt, until),
+                        until,
+                    )
+                    .input_id
+                    .expect("queued cancellation receipt");
+                    let reconcile = json!({
+                        "protocol_version":1,
+                        "kind":"receipt",
+                        "identity":fixture.prepared.as_ref().unwrap(),
+                        "expires_at_mono_ns":expiration(until),
+                        "action":"reconcile",
+                        "input_id":cancelled,
+                        "expected_state":"ready",
+                        "disposition":"not_submitted",
+                        "evidence_ref":"audit:no-start"
+                    });
+                    let reply = exchange(fixture, &reconcile, until);
+                    assert!(reply.get("error").is_none(), "{reply}");
+                    let run = fixture.run();
+                    let conn = &fixture.fixture.conn;
+                    conn.execute(
+                        "INSERT INTO member_input_operations
+                         (run_id,operation_key,kind,payload_digest,state,created_at,updated_at,
+                          disposition,evidence_ref,delivery_method,delivery_reason,deferred_at,defer_reason,stop_cause)
+                         VALUES (?1,'interrupted','prompt',?2,'settled',?3,?3,'not_submitted',
+                          'audit:partial','fallback','submission_plan_unavailable',?3,'interaction_open','short_write')",
+                        rusqlite::params![run.run_id, "d".repeat(64), storage::test_support::NOW],
+                    ).unwrap();
+                    let interrupted = conn.last_insert_rowid();
                     let outcome = super::injected_failures::shutdown_reply(fixture);
                     assert_eq!(
                         outcome.cleanup_state,
@@ -4134,6 +4671,39 @@ mod tests {
                     );
                     assert_eq!(fixture.wait().code(), Some(143));
                     assert_stopped(fixture, id);
+                    let conn = &fixture.fixture.conn;
+                    let results: Vec<(i64, i64)> = conn
+                        .prepare(
+                            "SELECT event_id,json_extract(payload_json,'$.input_id')
+                         FROM member_runtime_events WHERE run_id=?1 AND kind='input_delivery_result'
+                         ORDER BY event_seq",
+                        )
+                        .unwrap()
+                        .query_map([run.run_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                        .unwrap()
+                        .collect::<rusqlite::Result<_>>()
+                        .unwrap();
+                    assert_eq!(results.len(), 2);
+                    let event_id = results
+                        .iter()
+                        .find(|(_, input)| *input == interrupted)
+                        .unwrap()
+                        .0;
+                    let event = storage::get_event(conn, event_id).unwrap().event;
+                    assert_eq!(event.payload_json["stage"], "unknown");
+                    assert_eq!(event.payload_json["cause"], json!({"kind":"short_write"}));
+                    assert_eq!(event.payload_json["delivery"]["status"], "uncertain");
+                    assert_eq!(event.payload_json["delivery"]["method"], "fallback");
+                    let cancelled_row = storage::get_input(conn, cancelled).unwrap();
+                    assert_eq!(
+                        cancelled_row.evidence_ref.as_deref(),
+                        Some("audit:no-start")
+                    );
+                    assert_eq!(
+                        cancelled_row.disposition,
+                        Some(InputDisposition::NotSubmitted)
+                    );
+                    storage::test_support::assert_one_inbox_result(conn, &run, interrupted);
                 },
             );
         }
@@ -4221,7 +4791,7 @@ mod tests {
         }
 
         #[test]
-        fn resize_failure_records_degraded_while_alive_then_restores_the_terminal() {
+        fn resize_failure_preserves_the_native_exit_and_restores_the_terminal() {
             let mut fixture = ServiceFixture::configured(false, |_, spec| {
                 spec.argv[2].insert_str(0, "trap '' TERM; ");
             });
@@ -4231,13 +4801,9 @@ mod tests {
                 fixture.initial_terminal_state
             );
             fixture.resize(0, 0);
-            wait_until(|| fixture.run().status != RunStatus::Running);
-            let during = fixture.run();
-            assert_eq!(during.status, RunStatus::Degraded);
-            assert_eq!(during.child_pid, Some(started.child.pid));
-            assert!(started.child.matches().unwrap());
             assert_eq!(fixture.wait().code(), Some(137));
             let run = fixture.run();
+            assert_eq!(run.child_pid, Some(started.child.pid));
             assert_eq!(run.status, RunStatus::Exited);
             assert_eq!(run.cleanup_state, CleanupState::Incomplete);
             assert!(
@@ -4336,6 +4902,8 @@ mod tests {
         use crate::time::Clock;
         use std::time::Duration;
 
+        use serde_json::{Value, json};
+
         const BODY: &str = "first message";
         const NEXT: &str = "next message";
         const LONG: &str = "日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語\nsecond line \x1b \"quoted\"";
@@ -4357,6 +4925,50 @@ mod tests {
             reassembled
         }
 
+        fn member_trace(
+            runner: &mut Runner,
+            scenario: &'static str,
+            head: &crate::broker::MessageRecord,
+        ) -> Option<crate::runtime::preview::test_support::ReconciliationTrace> {
+            let trace = crate::runtime::preview::test_support::ReconciliationTrace::new(
+                "member",
+                scenario,
+                runner.clock.clone(),
+                &mut runner.fixture.conn,
+                head,
+            );
+            runner.child.busy_tape = trace.as_ref().map(|trace| trace.tape());
+            trace
+        }
+
+        fn frame_evidence(runner: &Runner) -> Value {
+            let screen = runner.transport.snapshot();
+            json!({
+                "screen_seq":screen.screen_seq,
+                "rows":screen.rows,"cols":screen.cols,
+                "painted_cols":screen.painted_cols,
+                "text":screen.view().contents(),
+                "cursor":screen.cursor,
+            })
+        }
+
+        fn staged_with_trace(
+            paint: Paint,
+            scenario: &'static str,
+        ) -> (
+            Runner,
+            Option<crate::runtime::preview::test_support::ReconciliationTrace>,
+        ) {
+            let mut runner = Runner::message_runner(paint);
+            let head = runner.send(BODY);
+            let trace = member_trace(&mut runner, scenario, &head);
+            runner.clock.advance(Duration::from_millis(500));
+            runner.turn();
+            assert_eq!(runner.child.written, runner.message_line(BODY).as_bytes());
+            assert_eq!(runner.message_status(BODY), Sent);
+            (runner, trace)
+        }
+
         fn staged(paint: Paint) -> Runner {
             let mut runner = Runner::message_runner(paint);
             runner.step(Step::Message(BODY));
@@ -4375,12 +4987,22 @@ mod tests {
             ];
             for (name, waiting) in cases {
                 let mut runner = Runner::message_runner(Paint::Empty);
-                runner.step(Step::Message(BODY));
-                let start = runner.clock.now() + Duration::from_millis(500);
-                let tick = |r: &mut Runner, millis| {
+                let head = runner.send(BODY);
+                let mut trace = member_trace(&mut runner, "empty_queue_release", &head);
+                let base = runner.clock.now();
+                let start = base + Duration::from_millis(500);
+                let mut turns = Vec::new();
+                let mut frames = Vec::new();
+                let mut tick = |r: &mut Runner, millis| {
                     r.clock
                         .advance(start + Duration::from_millis(millis) - r.clock.now());
+                    let now = r.clock.now();
+                    let wakes = r.coordinator.preview_wakes(now, true).map(|wake| {
+                        wake.map(|deadline| deadline.saturating_duration_since(base).as_millis())
+                    });
+                    turns.push(json!({"monotonic_ms":now.duration_since(base).as_millis(),"deadline_ms":wakes}));
                     r.turn_before_idle_sleep().unwrap();
+                    frames.push(frame_evidence(r));
                 };
                 tick(&mut runner, 0);
                 tick(&mut runner, 2);
@@ -4408,13 +5030,92 @@ mod tests {
                     "{name}"
                 );
                 assert_eq!(runner.message_status(NEXT), Sent, "{name}");
+                if let Some(trace) = &mut trace {
+                    trace.observe("turn_deadlines", json!(turns));
+                    trace.observe("editor_frame", json!(frames));
+                    if waiting {
+                        trace.finish_as(
+                            "first_occupied_inspection",
+                            &["turn_deadlines", "editor_frame"],
+                            &runner.fixture.conn,
+                            &runner.child.written,
+                        );
+                    } else {
+                        trace.finish(&runner.fixture.conn, &runner.child.written);
+                    }
+                }
             }
+        }
+
+        #[test]
+        fn member_services_coincident_regular_and_occupied_deadlines() {
+            let (mut runner, mut trace) = staged_with_trace(Paint::Empty, "coincident_deadlines");
+            let before = runner.child.written.clone();
+            let initial = frame_evidence(&runner);
+            let origin = runner.clock.now();
+            let regular = runner.coordinator.preview_wakes(origin, true)[0].unwrap();
+            runner
+                .clock
+                .advance(regular - Duration::from_millis(50) - origin);
+            runner.turn_before_idle_sleep().unwrap();
+
+            let now = runner.clock.now();
+            let wakes = runner.coordinator.preview_wakes(now, true);
+            assert_eq!(wakes, [Some(regular), Some(regular)]);
+            runner.clock.advance(regular - now);
+            runner.turn_before_idle_sleep().unwrap();
+            assert_eq!(runner.child.written, before);
+            assert_eq!(runner.message_status(BODY), Sent);
+            if let Some(trace) = &mut trace {
+                let wakes = wakes.map(|wake| wake.map(|at| at.duration_since(origin).as_millis()));
+                trace.observe(
+                    "turn_deadlines",
+                    json!({
+                        "deadline_ms":wakes,
+                        "evaluation_ms":runner.clock.now().duration_since(origin).as_millis(),
+                    }),
+                );
+                trace.observe("editor_frame", json!([initial, frame_evidence(&runner)]));
+                trace.finish(&runner.fixture.conn, &runner.child.written);
+            }
+        }
+
+        #[test]
+        fn member_holds_preview_during_manual_paste_and_after_a_draft_repaint() {
+            let mut runner = Runner::message_runner(Paint::Empty);
+            runner.step(Step::Type(b"\x1b[200~human draft"));
+            runner.step(Step::Message(BODY));
+            runner.run_for(Duration::from_secs(1));
+            assert_eq!(runner.child.written, b"\x1b[200~human draft");
+            assert_eq!(runner.message_status(BODY), Queued);
+
+            runner.step(Step::Type(b"\x1b[201~"));
+            runner
+                .child
+                .draw(crate::coding_agent::test_support::synthetic_composer_echo(
+                    "human draft",
+                ));
+            runner.run_for(Duration::from_secs(1));
+            assert_eq!(runner.child.written, b"\x1b[200~human draft\x1b[201~");
+            assert_eq!(runner.message_status(BODY), Queued);
+
+            runner.step(Step::Type(b"\r"));
+            runner.repaint(Paint::Empty);
+            runner.run_for(Duration::from_secs(1));
+            let manual = b"\x1b[200~human draft\x1b[201~\r";
+            assert_eq!(
+                runner.child.written,
+                [manual.as_slice(), runner.message_line(BODY).as_bytes()].concat()
+            );
+            assert_eq!(runner.message_status(BODY), Sent);
         }
 
         #[test]
         fn member_gives_queued_explicit_input_priority_on_off_cycle_release() {
             const PROMPT: &str = "waiting explicit prompt";
-            let mut runner = staged(Paint::Empty);
+            let (mut runner, mut trace) =
+                staged_with_trace(Paint::Empty, "earlier_explicit_priority");
+            let start = runner.clock.now();
             let literal = runner.message_line(BODY);
             runner.step(Step::Message(NEXT));
             let next = runner.message(NEXT);
@@ -4435,17 +5136,36 @@ mod tests {
             runner.turn();
             assert_eq!(runner.coordinator.staged_message_id(), None);
             assert_eq!(runner.message(NEXT), next);
+            let released = runner.clock.now();
+            let wakes = runner
+                .coordinator
+                .preview_wakes(released, true)
+                .map(|wake| {
+                    wake.map(|deadline| deadline.saturating_duration_since(start).as_millis())
+                });
             runner.run_for(Duration::from_secs(5));
             assert_eq!(
                 runner.child.written,
                 format!("{submitted}{PROMPT}\r{}\r", runner.message_line(NEXT)).as_bytes()
             );
             assert_eq!(runner.message_status(NEXT), Sent);
+            if let Some(trace) = &mut trace {
+                trace.observe(
+                    "turn_deadlines",
+                    json!({
+                        "release_ms":released.duration_since(start).as_millis(),
+                        "preview_wakes_ms":wakes,
+                        "final_ms":runner.clock.now().duration_since(start).as_millis(),
+                    }),
+                );
+                trace.finish(&runner.fixture.conn, &runner.child.written);
+            }
         }
 
         #[test]
         fn member_resize_keeps_a_stably_empty_editor_occupied_until_manual_submit() {
-            let mut runner = staged(Paint::Empty);
+            let (mut runner, mut trace) = staged_with_trace(Paint::Empty, "resize_invalidation");
+            let original = frame_evidence(&runner);
             let literal = runner.message_line(BODY);
             runner.run_for(Duration::from_millis(300));
             runner.resize_editor(145);
@@ -4454,19 +5174,36 @@ mod tests {
             runner.run_for(Duration::from_secs(3));
             assert_eq!(runner.child.written, literal.as_bytes());
             assert_eq!(runner.message_status(NEXT), Queued);
+            let resized = frame_evidence(&runner);
+            let resize_seq = runner.transport.resize_generation();
             runner.step(Step::Type(b"\r"));
             runner.run_for(Duration::from_millis(350));
             let next = runner.message(NEXT);
             let written = format!("{literal}\r{}", runner.message_line(NEXT));
             assert_eq!(next.status, Sent);
             assert_eq!(runner.child.written, written.as_bytes());
+            if let Some(trace) = &mut trace {
+                trace.observe("pane_resize", json!({
+                    "old_cols":original["cols"], "new_cols":resized["cols"], "generation":resize_seq,
+                }));
+                trace.observe(
+                    "editor_frame",
+                    json!([original, resized, frame_evidence(&runner)]),
+                );
+                trace.finish(&runner.fixture.conn, &runner.child.written);
+            }
         }
 
         #[test]
         fn an_owned_multipart_message_precedes_waiting_explicit_input_and_a_backdated_message() {
+            use crate::broker::runtime::{InputState, find_input};
+            use crate::pane_lock::PaneLock;
+
+            const PROMPT_KEY: &str = "prompt:after-owned-multipart";
             const PROMPT: &str = "waiting explicit prompt";
             let mut runner = Runner::message_runner(Paint::Empty);
-            runner.step(Step::Message(LONG));
+            let queued = runner.send(LONG);
+            let mut trace = member_trace(&mut runner, "frozen_multipart", &queued);
             runner.run_for(Duration::from_secs(1));
             let message = runner.message(LONG);
             let first = std::str::from_utf8(&runner.child.written)
@@ -4476,7 +5213,7 @@ mod tests {
             assert_eq!(message.status, Queued);
 
             runner.step(Step::Prompt {
-                key: "prompt:after-owned-multipart",
+                key: PROMPT_KEY,
                 literal: PROMPT,
             });
             runner.step(Step::Message(NEXT));
@@ -4502,18 +5239,66 @@ mod tests {
             assert_eq!(runner.message_status(NEXT), Queued);
 
             runner.repaint(Paint::Whole);
-            runner.run_for(Duration::from_secs(5));
+            let until = runner.clock.elapsed() + Duration::from_secs(5);
+            let prompt_completed = runner.run_until(until, |runner| {
+                find_input(&runner.fixture.conn, runner.fixture.run.run_id, PROMPT_KEY)
+                    .unwrap()
+                    .is_some_and(|receipt| receipt.state == InputState::Accepted)
+            });
+            if prompt_completed {
+                let conn = &runner.fixture.conn;
+                let url = format!("sqlite:///{}", conn.path().unwrap());
+                let placement = crate::runtime::artifacts::placement_of(conn, recipient)
+                    .unwrap()
+                    .unwrap();
+                let pane = PaneLock::acquire_released(&url, &placement)
+                    .unwrap()
+                    .expect("the completed prompt releases its pane lock");
+                pane.release().unwrap();
+                runner.run_until(until, |_| false);
+            }
             let next_literal = runner.message_line(NEXT);
             let expected_tail = format!("{PROMPT}\r{next_literal}\r");
             let writes = std::str::from_utf8(&runner.child.written).unwrap();
-            let parts = writes
-                .strip_suffix(&expected_tail)
-                .expect("explicit input and the next head follow the last part");
+            let parts = writes.strip_suffix(&expected_tail).unwrap_or_else(|| {
+                let tail_start =
+                    writes.floor_char_boundary(writes.len().saturating_sub(expected_tail.len()));
+                panic!(
+                    "explicit input and the next head follow the last part: expected suffix {expected_tail:?}, actual suffix {:?}",
+                    &writes[tail_start..]
+                )
+            });
+            assert!(prompt_completed, "the explicit prompt completed durably");
             assert!(parts.starts_with(&first));
             assert_eq!(
                 reassembled_submissions(parts.as_bytes(), &message),
                 LONG.replace('\n', "⏎").replace('\x1b', "\\x1b")
             );
+            if let Some(trace) = &mut trace {
+                let parts: Vec<_> = parts.strip_suffix('\r').unwrap().split('\r').collect();
+                trace.observe(
+                    "frozen_parts",
+                    json!({"parts":parts,"reserved_total":total,"written_early":written}),
+                );
+                trace.observe("editor_frame", frame_evidence(&runner));
+                let next = runner.message(NEXT);
+                trace.observe("later_row_identity", json!({
+                    "id":next.message_id,"sender":next.from_member_id,"recipient":next.to_member_id,
+                    "created_at":next.created_at,"status_timestamp":next.status_timestamp,"text":next.text,
+                }));
+                trace.finish_as(
+                    "frozen_multipart",
+                    &["frozen_parts", "editor_frame"],
+                    &runner.fixture.conn,
+                    &runner.child.written,
+                );
+                trace.finish_as(
+                    "later_queued_rows",
+                    &["later_row_identity"],
+                    &runner.fixture.conn,
+                    &runner.child.written,
+                );
+            }
             let stored =
                 crate::broker::get_message(&runner.fixture.conn, message.message_id).unwrap();
             assert_eq!(stored.text, LONG);
@@ -4551,6 +5336,14 @@ mod tests {
             runner: &mut Runner,
             message_id: i64,
         ) -> std::rc::Rc<rusqlite::Connection> {
+            hold_traced_reader_at_literal(runner, message_id, None)
+        }
+
+        fn hold_traced_reader_at_literal(
+            runner: &mut Runner,
+            message_id: i64,
+            tape: Option<crate::runtime::preview::test_support::BusyTape>,
+        ) -> std::rc::Rc<rusqlite::Connection> {
             let conn = &runner.fixture.conn;
             let mode: String = conn
                 .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
@@ -4560,15 +5353,292 @@ mod tests {
                 std::rc::Rc::new(rusqlite::Connection::open(conn.path().unwrap()).unwrap());
             reader.busy_timeout(Duration::ZERO).unwrap();
             let during_write = reader.clone();
+            let clock = runner.clock.clone();
             runner.child.before_next_write = Some(Box::new(move || {
                 during_write.execute_batch("BEGIN").unwrap();
                 let (total, written, stamp) = super::progress(&during_write, message_id);
                 assert!(total > 0);
                 assert_eq!(written, 0);
                 assert!(stamp.is_some());
+                if let Some(tape) = tape {
+                    tape.reader_locked();
+                    clock.advance_wall(Duration::from_secs(1));
+                }
                 Ok(())
             }));
             reader
+        }
+
+        #[test]
+        fn member_paired_busy_reconciliation_records_the_native_boundary() {
+            use crate::runtime::preview::test_support::{BusyTrace, advance_wall_on_next_commit};
+
+            for (branch, body, multipart) in [
+                ("untouched_draft", BODY, false),
+                ("submitted_intermediate", LONG, true),
+            ] {
+                let mut runner = Runner::message_runner(Paint::Whole);
+                runner.child.redraw = None;
+                let head = runner.send(body);
+                let id = head.message_id;
+                let mut trace = BusyTrace::new(
+                    "member",
+                    branch,
+                    runner.clock.clone(),
+                    &mut runner.fixture.conn,
+                    &head,
+                );
+                runner.child.busy_tape = Some(trace.tape());
+                let mut visible_trace = if multipart {
+                    crate::runtime::preview::test_support::ReconciliationTrace::share(
+                        "member",
+                        "visible_header_after_manual_enter",
+                        trace.tape(),
+                        &runner.fixture.conn,
+                    )
+                } else {
+                    None
+                };
+                let reader = hold_traced_reader_at_literal(&mut runner, id, Some(trace.tape()));
+                advance_wall_on_next_commit(&mut runner.fixture.conn, runner.clock.clone());
+                let tick = |runner: &mut Runner, trace: &mut BusyTrace, millis| {
+                    runner.clock.advance(Duration::from_millis(millis));
+                    let now = runner.clock.now();
+                    let regular = runner.coordinator.preview_wakes(now, true)[0].unwrap();
+                    let before = runner.coordinator.message_accounting_pending();
+                    let start = trace.begin_turn(now);
+                    runner.turn_before_idle_sleep().unwrap();
+                    let after = runner.coordinator.message_accounting_pending();
+                    if let Some(account) = runner.coordinator.retained_busy_account() {
+                        trace.retain(account);
+                    }
+                    let empty = runner.coordinator.busy_editor_is_empty(&runner.transport);
+                    trace.observe_turn(
+                        start,
+                        now,
+                        regular,
+                        (&runner.transport, empty),
+                        (before, after),
+                        &runner.fixture.conn,
+                    );
+                };
+                tick(&mut runner, &mut trace, 250);
+                assert!(runner.coordinator.message_accounting_pending(), "{branch}");
+                runner
+                    .fixture
+                    .conn
+                    .commit_hook(None::<fn() -> bool>)
+                    .unwrap();
+                let literal = String::from_utf8(runner.child.written.clone()).unwrap();
+                if multipart {
+                    assert_eq!(multipart_payload(&literal, &head).1, 1);
+                } else {
+                    assert_eq!(literal, runner.message_line(BODY));
+                }
+                tick(&mut runner, &mut trace, 0);
+                if multipart {
+                    runner.step(Step::Type(b"\r"));
+                }
+                tick(&mut runner, &mut trace, 50);
+                let pending_bytes = runner.child.written.clone();
+                if multipart {
+                    assert_eq!(pending_bytes, format!("{literal}\r").as_bytes());
+                    runner.repaint(Paint::Whole);
+                    tick(&mut runner, &mut trace, 0);
+                    let header =
+                        crate::runtime::marker::notification_header(id, head.from_member_id);
+                    assert!(
+                        runner
+                            .transport
+                            .snapshot()
+                            .view()
+                            .contents()
+                            .contains(&header)
+                    );
+                    let (generation, watermark) =
+                        runner.transport.verified_manual_submit().unwrap();
+                    if let Some(trace) = &mut visible_trace {
+                        trace.observe(
+                            "manual_submission",
+                            json!({"generation":generation,"watermark":watermark}),
+                        );
+                        trace.observe("editor_frame", frame_evidence(&runner));
+                    }
+                    runner.repaint(Paint::Empty);
+                    tick(&mut runner, &mut trace, 50);
+                    assert!(runner.transport.screen_seq() > watermark);
+                    assert!(
+                        !runner
+                            .transport
+                            .snapshot()
+                            .view()
+                            .contents()
+                            .contains(&header)
+                    );
+                } else {
+                    assert_eq!(pending_bytes, literal.as_bytes());
+                    tick(&mut runner, &mut trace, 50);
+                }
+                tick(&mut runner, &mut trace, 150);
+                tick(&mut runner, &mut trace, 250);
+                assert_eq!(runner.child.written, pending_bytes, "{branch}");
+                assert!(runner.coordinator.message_accounting_pending(), "{branch}");
+                assert_eq!(runner.message(body), head);
+                trace.before_release(&reader);
+                tick(&mut runner, &mut trace, 250);
+                assert!(!runner.coordinator.message_accounting_pending(), "{branch}");
+                assert_eq!(runner.child.written, pending_bytes, "{branch}");
+                trace.after_settlement(&runner.fixture.conn);
+                if multipart {
+                    assert_eq!(super::progress(&runner.fixture.conn, id).1, 1);
+                    for _ in 0..4 {
+                        tick(&mut runner, &mut trace, 50);
+                        if runner.child.written.len() > pending_bytes.len() {
+                            break;
+                        }
+                    }
+                    let continuation =
+                        std::str::from_utf8(&runner.child.written[pending_bytes.len()..]).unwrap();
+                    assert_eq!(multipart_payload(continuation, &head).1, 2);
+                } else {
+                    assert_eq!(runner.message_status(BODY), Sent);
+                }
+                trace.finish(&runner.child.written);
+                if let Some(trace) = visible_trace {
+                    trace.finish(&runner.fixture.conn, &runner.child.written);
+                }
+            }
+        }
+
+        #[test]
+        fn member_observes_live_retirement_and_owner_mismatch() {
+            use crate::broker::runtime::get_run;
+            use crate::runtime::preview::test_support::{
+                ReconciliationTrace, advance_wall_on_next_commit,
+            };
+
+            for (scenario, changed_owner) in [("live_retirement", false), ("owner_mismatch", true)]
+            {
+                let mut runner = Runner::message_runner(Paint::Whole);
+                let head = runner.send(BODY);
+                let later = runner.send(NEXT);
+                let mut trace = member_trace(&mut runner, scenario, &head);
+                let id = head.message_id;
+                let reader = hold_reader_at_literal(&mut runner, id);
+                advance_wall_on_next_commit(&mut runner.fixture.conn, runner.clock.clone());
+                let lock_at_write = runner.child.before_next_write.take().unwrap();
+                let write_clock = runner.clock.clone();
+                let attempted_at = std::rc::Rc::new(std::cell::OnceCell::new());
+                let observed_attempt = attempted_at.clone();
+                runner.child.before_next_write = Some(Box::new(move || {
+                    observed_attempt.set(write_clock.wall_stamp()).unwrap();
+                    lock_at_write()
+                }));
+                runner.clock.advance(Duration::from_millis(250));
+                runner.turn_before_idle_sleep().unwrap();
+                runner
+                    .fixture
+                    .conn
+                    .commit_hook(None::<fn() -> bool>)
+                    .unwrap();
+                assert!(runner.coordinator.message_accounting_pending());
+                let before = runner.fixture.run.clone();
+                let reserved = super::progress(&reader, id);
+                reader.execute_batch("ROLLBACK").unwrap();
+                let reserved_at = reserved.2.as_deref().unwrap();
+                let attempted_at = attempted_at.get().unwrap().as_str();
+                assert!(reserved_at < attempted_at);
+                let rows_at_retirement = ReconciliationTrace::rows(&runner.fixture.conn);
+                if changed_owner {
+                    crate::runtime::recovery::test_support::bump_epoch(
+                        &runner.fixture.conn,
+                        before.run_id,
+                    );
+                    let expected = head.clone();
+                    runner.run_for(Duration::from_millis(500));
+                    assert_eq!(runner.message(BODY), expected);
+                } else {
+                    let tx = runner.fixture.conn.transaction().unwrap();
+                    let evidence = runner.coordinator.preview_retirement(&tx).unwrap();
+                    assert_eq!(evidence.unwrap().attempted_at, attempted_at);
+                    assert_eq!(
+                        crate::broker::retire_preview(&tx, before.member_id, evidence).unwrap(),
+                        Some(id)
+                    );
+                    runner.coordinator.validate_preview_teardown(&tx).unwrap();
+                    tx.commit().unwrap();
+                    let retired = runner.message(BODY);
+                    assert_eq!(retired.status, Uncertain);
+                    assert_eq!(retired.status_timestamp, attempted_at);
+                    assert_eq!(super::progress(&runner.fixture.conn, id), (0, 0, None));
+                }
+                assert_eq!(runner.child.written, runner.message_line(BODY).as_bytes());
+                assert_eq!(runner.message(NEXT), later);
+                if let Some(trace) = &mut trace {
+                    let after = get_run(&runner.fixture.conn, before.run_id).unwrap();
+                    trace.observe(
+                        "original_binding",
+                        json!({
+                            "run_id":before.run_id, "owner_before":before.owner_epoch,
+                            "owner_after":after.owner_epoch, "owner_pid":before.owner_pid,
+                            "database":before.database_identity_json,
+                        }),
+                    );
+                    if changed_owner {
+                        trace.observe("transaction_phases", trace.transaction_phases());
+                    } else {
+                        let retired = runner.message(BODY);
+                        trace.observe("retirement_timestamps", json!({
+                            "reserved_at":reserved_at, "attempted_at":attempted_at,
+                            "status_timestamp":retired.status_timestamp, "rows_at_retirement":rows_at_retirement,
+                        }));
+                    }
+                    trace.finish(&runner.fixture.conn, &runner.child.written);
+                }
+            }
+        }
+
+        #[test]
+        fn member_probes_pending_accounting_without_advancing_the_pty_or_durable_row() {
+            let mut runner = Runner::message_runner(Paint::Whole);
+            let head = runner.send(BODY);
+            let mut trace = member_trace(&mut runner, "live_probes_while_pending", &head);
+            let reader = hold_reader_at_literal(&mut runner, head.message_id);
+            runner.clock.advance(Duration::from_millis(250));
+            runner.turn_before_idle_sleep().unwrap();
+            assert!(runner.coordinator.message_accounting_pending());
+            let bytes = runner.child.written.clone();
+
+            let (request_frame, reply_frame) = runner.probe_while_accounting_pending();
+            let request: Value = serde_json::from_slice(&request_frame[4..]).unwrap();
+            let reply: Value = serde_json::from_slice(&reply_frame[4..]).unwrap();
+            assert_eq!(reply["protocol_version"], 1);
+            assert!(reply.get("error").is_none(), "{reply}");
+            assert_eq!(
+                reply["result"]["message_delivery"]["state"], "accounting_pending",
+                "{reply}"
+            );
+            assert_eq!(
+                reply["result"]["message_delivery"]["message_id"],
+                head.message_id
+            );
+            assert_eq!(runner.child.written, bytes);
+            assert_eq!(runner.message(BODY), head);
+            assert!(runner.coordinator.message_accounting_pending());
+            if let Some(trace) = &mut trace {
+                trace.request("health", request.clone());
+                trace.observe("observation_health", reply["result"]["observation"].clone());
+                trace.observe(
+                    "probe_request_and_reply",
+                    json!({
+                        "request":request, "reply":reply,
+                        "request_hex":crate::digest::hex(&request_frame),
+                        "reply_hex":crate::digest::hex(&reply_frame),
+                    }),
+                );
+                trace.finish(&runner.fixture.conn, &runner.child.written);
+            }
+            reader.execute_batch("ROLLBACK").unwrap();
         }
 
         #[test]
@@ -4644,16 +5714,29 @@ mod tests {
                 let id = head.message_id;
                 let updates = Arc::new(AtomicUsize::new(0));
                 let counts = updates.clone();
+                let reservation_clock = runner.clock.clone();
                 runner
                     .fixture
                     .conn
                     .update_hook(Some(move |_, _: &str, table: &str, row| {
-                        if table == "messages" && row == id {
-                            counts.fetch_add(1, Ordering::SeqCst);
+                        if table == "messages"
+                            && row == id
+                            && counts.fetch_add(1, Ordering::SeqCst) == 0
+                        {
+                            reservation_clock.advance_wall(Duration::from_secs(1));
                         }
                     }))
                     .unwrap();
                 let reader = hold_reader_at_literal(&mut runner, id);
+                let lock_at_write = runner.child.before_next_write.take().unwrap();
+                let write_clock = runner.clock.clone();
+                let attempt_stamp = std::rc::Rc::new(std::cell::OnceCell::new());
+                let observed_attempt = attempt_stamp.clone();
+                runner.child.before_next_write = Some(Box::new(move || {
+                    observed_attempt.set(write_clock.wall_stamp()).unwrap();
+                    write_clock.advance_wall(Duration::from_secs(1));
+                    lock_at_write()
+                }));
                 if manual_submit {
                     runner.child.redraw = None;
                 }
@@ -4667,6 +5750,21 @@ mod tests {
                 assert_eq!(runner.child.written, literal.as_bytes());
                 assert_eq!(updates.load(Ordering::SeqCst), 2, "reserve and account");
                 let reserved = super::progress(&reader, id);
+                let reserved_at = reserved.2.as_deref().unwrap();
+                let attempted_at = attempt_stamp.get().unwrap().as_str();
+                assert!(reserved_at < attempted_at && attempted_at < completed_at.as_str());
+                let retained_attempt = runner
+                    .coordinator
+                    .preview_retirement(&runner.fixture.conn)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(retained_attempt.attempted_at, attempted_at);
+                let (account, _, _) = runner.coordinator.retained_busy_account().unwrap();
+                assert_eq!(account["reserved_at"].as_str(), Some(reserved_at));
+                assert_eq!(
+                    account["completed_at"].as_str(),
+                    Some(completed_at.as_str())
+                );
                 assert_eq!(super::progress(&runner.fixture.conn, id), reserved);
                 assert!(runner.fixture.conn.is_autocommit());
                 assert_eq!(runner.message(BODY), head);
@@ -4708,6 +5806,7 @@ mod tests {
                 tick(&mut runner, 249);
                 assert_eq!(runner.message(BODY), head);
                 tick(&mut runner, 1);
+                assert_ne!(runner.clock.wall_stamp(), completed_at);
                 let mut sent = head;
                 sent.status = Sent;
                 sent.status_timestamp = completed_at;
@@ -4730,6 +5829,11 @@ mod tests {
                 let mut runner = Runner::message_runner(Paint::Empty);
                 let head = runner.send(LONG);
                 let next = runner.send(NEXT);
+                let mut trace = if admits {
+                    None
+                } else {
+                    member_trace(&mut runner, "manual_clearance_with_draft_redraw", &head)
+                };
                 let id = head.message_id;
                 let reader = hold_reader_at_literal(&mut runner, id);
                 runner.clock.advance(Duration::from_millis(250));
@@ -4747,9 +5851,15 @@ mod tests {
                 assert_eq!(runner.child.written, format!("{first}\r").as_bytes());
                 assert_eq!(runner.message(LONG), head);
                 assert_eq!(super::progress(&runner.fixture.conn, id), reserved);
+                let visible_after_enter = frame_evidence(&runner);
+                let verified_submit = runner.transport.verified_manual_submit();
+                assert!(verified_submit.is_some());
 
+                let origin = runner.clock.now();
+                let before_wakes = runner.coordinator.preview_wakes(origin, true);
                 runner.child.draw(synthetic_draft(draft));
                 runner.run_for(Duration::from_millis(120));
+                let draft_redraw = frame_evidence(&runner);
                 let submitted = format!("{first}\r");
                 assert_eq!(runner.child.written, submitted.as_bytes(), "{draft}");
                 assert_eq!(
@@ -4781,6 +5891,8 @@ mod tests {
                 }
                 assert_eq!(runner.child.written, submitted.as_bytes(), "{draft}");
                 assert_eq!(runner.coordinator.staged_message_id(), None, "{draft}");
+                let released_at = runner.clock.now();
+                let after_wakes = runner.coordinator.preview_wakes(released_at, true);
                 assert_eq!(runner.message(LONG), head, "{draft}");
                 assert_eq!(
                     super::progress(&runner.fixture.conn, id),
@@ -4803,6 +5915,39 @@ mod tests {
                 );
                 assert_eq!(runner.message_status(LONG), Sent);
                 assert_eq!(super::progress(&runner.fixture.conn, id), (0, 0, None));
+                if let Some(trace) = &mut trace {
+                    trace.observe("manual_submission", json!({
+                        "verified_submit":verified_submit, "submitted_bytes_hex":crate::digest::hex(submitted.as_bytes()),
+                    }));
+                    trace.observe(
+                        "editor_frame",
+                        json!([visible_after_enter, draft_redraw, frame_evidence(&runner)]),
+                    );
+                    trace.finish_as(
+                        "manual_clearance_with_draft_redraw",
+                        &["manual_submission", "editor_frame"],
+                        &runner.fixture.conn,
+                        &runner.child.written,
+                    );
+                    let relative = |wakes: [Option<std::time::Instant>; 2]| {
+                        wakes.map(|wake| {
+                            wake.map(|at| at.saturating_duration_since(origin).as_millis())
+                        })
+                    };
+                    trace.observe(
+                        "turn_deadlines",
+                        json!({
+                            "before_ms":relative(before_wakes),"after_ms":relative(after_wakes),
+                            "released_ms":released_at.duration_since(origin).as_millis(),
+                        }),
+                    );
+                    trace.finish_as(
+                        "draft_release",
+                        &["turn_deadlines", "editor_frame"],
+                        &runner.fixture.conn,
+                        &runner.child.written,
+                    );
+                }
             }
         }
 
@@ -4839,11 +5984,15 @@ mod tests {
 
         #[test]
         fn a_dialog_enter_after_a_skipped_inspection_keeps_the_next_message_queued() {
-            let mut runner = staged(Paint::Empty);
+            let (mut runner, mut trace) =
+                staged_with_trace(Paint::Empty, "observation_invalidation");
+            let previous = frame_evidence(&runner);
             let literal = runner.message_line(BODY);
             runner.step(Step::HoldPane);
             runner.step(Step::Screen("codex-0.167.0-allow-pre-stage-tmux-120-1"));
             runner.run_for(Duration::from_millis(200));
+            let invalid = frame_evidence(&runner);
+            let health = runner.controller.status();
             runner.step(Step::Type(b"\r"));
             runner.run_for(Duration::from_millis(200));
             runner.clear_synthetic_screen();
@@ -4853,6 +6002,22 @@ mod tests {
             assert_eq!(runner.child.written, format!("{literal}\r").as_bytes());
             assert_eq!(runner.message_status(BODY), Sent);
             assert_eq!(runner.message_status(NEXT), Queued);
+            if let Some(trace) = &mut trace {
+                trace.observe(
+                    "editor_frame",
+                    json!([previous, invalid, frame_evidence(&runner)]),
+                );
+                trace.observe(
+                    "observation_health",
+                    json!({
+                        "visibility":format!("{:?}",health.visibility),
+                        "eligibility":format!("{:?}",health.eligibility),
+                        "retained_draft":health.retained_draft,
+                        "gap_count":runner.controller.gap_count(),
+                    }),
+                );
+                trace.finish(&runner.fixture.conn, &runner.child.written);
+            }
         }
 
         #[test]
@@ -4889,8 +6054,8 @@ mod tests {
                  BEGIN SELECT RAISE(ABORT, 'cannot record sent'); END;",
                 )
                 .unwrap();
-            runner.step(Step::Message(BODY));
-            let queued = runner.message(BODY);
+            let queued = runner.send(BODY);
+            let mut trace = member_trace(&mut runner, "permanent_accounting_failure", &queued);
             runner.run_for(Duration::from_secs(3));
             let literal = runner.message_line(BODY);
             assert_eq!(runner.child.written, literal.as_bytes());
@@ -4909,6 +6074,10 @@ mod tests {
             assert_eq!(runner.child.written, literal.as_bytes());
             assert_eq!(runner.message(BODY), queued);
             assert_eq!(runner.message_status(NEXT), Queued);
+            if let Some(trace) = &mut trace {
+                trace.observe("transaction_phases", trace.transaction_phases());
+                trace.finish(&runner.fixture.conn, &runner.child.written);
+            }
         }
 
         #[test]
@@ -4923,9 +6092,15 @@ mod tests {
                 let head = runner.send(BODY);
                 let next = runner.send(NEXT);
                 let id = head.message_id;
+                let mut trace = if failure == "reservation timestamp mismatch" {
+                    member_trace(&mut runner, "reservation_mismatch", &head)
+                } else {
+                    None
+                };
                 let reader = hold_reader_at_literal(&mut runner, id);
                 runner.clock.advance(Duration::from_millis(250));
                 runner.turn_before_idle_sleep().unwrap();
+                let initial = super::progress(&runner.fixture.conn, id);
                 let literal = runner.message_line(BODY);
                 runner.turn_before_idle_sleep().unwrap();
                 runner.step(Step::Type(b"\r"));
@@ -4989,6 +6164,14 @@ mod tests {
                 );
                 assert_eq!(runner.message(BODY), head, "{failure}");
                 assert_eq!(runner.message(NEXT), next, "{failure}");
+                if let Some(trace) = &mut trace {
+                    trace.observe("original_binding", json!({
+                        "run_id":runner.fixture.run.run_id,"owner_epoch":runner.fixture.run.owner_epoch,
+                        "message_id":id,"retained":initial,"attempted_against":reservation,
+                    }));
+                    trace.observe("transaction_phases", trace.transaction_phases());
+                    trace.finish(&runner.fixture.conn, &runner.child.written);
+                }
             }
         }
 
@@ -4998,6 +6181,7 @@ mod tests {
             let mut runner = Runner::message_runner(Paint::Whole);
             let head = runner.send(BODY);
             let next = runner.send(NEXT);
+            let mut trace = member_trace(&mut runner, "failed_zero_byte_release", &head);
             runner
                 .fixture
                 .conn
@@ -5031,6 +6215,10 @@ mod tests {
                 super::progress(&runner.fixture.conn, head.message_id),
                 reservation
             );
+            if let Some(trace) = &mut trace {
+                trace.observe("transaction_phases", trace.transaction_phases());
+                trace.finish(&runner.fixture.conn, &runner.child.written);
+            }
         }
 
         #[test]

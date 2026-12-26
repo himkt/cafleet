@@ -49,9 +49,9 @@ theorem createdLocal (result : create scenario = .ok state) : At key state := by
       cases result
       exact emptyLocal rfl rfl rfl rfl rfl rfl rfl
 
-theorem requestLocal {preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)}
-    (safe : At key state) (permitted : RequestLocal key operation) :
-    At key (request state turn operation preview).state := by
+theorem requestLocalWithDue {preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)}
+    (safe : At key state) (permitted : RequestLocal key operation) (due : Due) :
+    At key (request state turn operation preview (due := due)).state := by
   refine ⟨?_, safe.closing, safe.notification, safe.enter, safe.occupied, safe.writes, safe.frozen⟩
   let reply := (turn.replies.find? (fun entry => entry.id == state.nextId &&
     entry.request == operation)).elim Response.noResponse (·.response)
@@ -64,6 +64,11 @@ theorem requestLocal {preview : Option (ValidatedPreview state.scenario.owner tu
     · exact safe.awaiting entry old
     · exact permitted
   · exact safe.awaiting
+
+theorem requestLocal {preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)}
+    (safe : At key state) (permitted : RequestLocal key operation) :
+    At key (request state turn operation preview).state :=
+  requestLocalWithDue safe permitted ⟨false, false⟩
 
 theorem recordWriteLocal {id : RequestId} (safe : At key state) (target : TargetLocal key write.target) :
     At key (recordWrite state id write result).1 := by
@@ -195,17 +200,8 @@ theorem closeRequestLocal {closer : Closing} (safe : TargetLocal key closer.targ
 
 theorem literalRequestLocal {active : ActiveWrite} (safe : TargetLocal key active.target)
     (selected : active.request now = some write) : RequestLocal key (.ptyWrite write) := by
-  let cutoff := match active.target with
-    | .ordinary .. => literalCutoff active.deadline
-    | _ => active.deadline
-  change (if now < cutoff && active.offset < active.literal.bytes.length then
-    some ⟨active.target, .literal, active.attempt, active.offset, active.literal.bytes.drop active.offset⟩
-    else none) = some write at selected
-  split at selected
-  · simp only [Option.some.injEq] at selected
-    subst write
-    exact safe
-  · contradiction
+  change TargetLocal key write.target
+  rwa [(ActiveWrite.request_matches selected).1]
 
 private theorem closeAdvanceLocal {closer next : Closing}
     (safe : TargetLocal key closer.target)

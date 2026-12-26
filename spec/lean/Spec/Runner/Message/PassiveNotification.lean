@@ -148,7 +148,7 @@ theorem advanceNotification_passive (safe : Passive recipient state)
         subst next
         rfl
     have stampedReservation (next : Notification) :
-        (if next.attemptedAt.isSome then next else { next with attemptedAt := some turn.wallStamp }).reservation =
+        (if next.attemptedAt.isSome then next else { next with attemptedAt := some turn.previewAttemptStamp }).reservation =
           next.reservation := by
       split <;> rfl
     have other {next : Notification} (same : next.reservation = active.reservation) :
@@ -222,7 +222,7 @@ theorem startNotification_passive (safe : Passive recipient state) :
       · rename_i plan planned
         split
         · rename_i insertion inserted
-          let reservation : Queue.Reservation := ⟨row.recipient, row.id, plan.parts.length, 0, turn.wallStamp⟩
+          let reservation : Queue.Reservation := ⟨row.recipient, row.id, plan.parts.length, 0, turn.previewReservationStamp⟩
           let frozen : FrozenNotification := ⟨reservation, plan⟩
           have different : reservation.recipient ≠ recipient := by
             simpa only [reservation, rowRecipient] using safe.active
@@ -256,3 +256,5 @@ attribute [spec_entry] stopNotification_passive resolveNotificationWrite_passive
   advanceNotification_passive startNotification_passive
 
 end Runner.Passive
+
+attribute [guide_entry] Runner.Passive.resolveNotificationWrite_passive

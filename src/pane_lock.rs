@@ -255,8 +255,8 @@ impl LockedMember {
 pub(crate) struct LockedDeletion<S, T> {
     pub(crate) snapshot: S,
     pub(crate) value: T,
-    _span: crate::time::DeferTermination,
     guards: Vec<PaneLock>,
+    _span: crate::time::DeferTermination,
 }
 
 pub(crate) fn pane_lock_for<'a>(
@@ -300,6 +300,7 @@ pub(crate) fn lock_deletion<S, T>(
     mut revalidate: impl FnMut(&mut Connection, &S) -> Result<Option<T>, CafleetError>,
     busy: impl Fn(i64) -> CafleetError,
 ) -> Result<LockedDeletion<S, T>, CafleetError> {
+    let span = crate::time::DeferTermination::begin()?;
     loop {
         let (snapshot, targets) = with_database_budget(conn, deadline, &mut load)?;
         let mut targets = targets
@@ -320,7 +321,6 @@ pub(crate) fn lock_deletion<S, T>(
                 .ok_or_else(|| busy(member_id))?;
             guards.push(guard);
         }
-        let span = crate::time::DeferTermination::begin()?;
         let value = with_database_budget(conn, deadline, |conn| revalidate(conn, &snapshot))?;
         if let Some(value) = value {
             return Ok(LockedDeletion {
@@ -330,9 +330,8 @@ pub(crate) fn lock_deletion<S, T>(
                 guards,
             });
         }
-        drop(span);
         drop(guards);
-        deadline.remaining()?;
+        std::thread::sleep(deadline.remaining()?.min(Duration::from_millis(50)));
     }
 }
 
@@ -345,11 +344,13 @@ pub(crate) fn lock_member_with_reservation(
     deadline: Deadline,
 ) -> Result<Option<LockedMember>, CafleetError> {
     let placement = &member.placement;
-    let Some(guard) = PaneLock::acquire_within(
-        &settings.database_url,
-        placement,
-        deadline.reserving(PRESS_LOCK_RESERVE),
-    )
+    let lock_deadline = deadline.reserving(PRESS_LOCK_RESERVE);
+    let Some(guard) = retry_until(lock_deadline, || {
+        if lock_deadline.remaining().is_err() {
+            return Ok(None);
+        }
+        PaneLock::try_acquire(&settings.database_url, placement)
+    })
     .map_err(member_pane_input_error(member.member_id))?
     else {
         return Ok(None);
@@ -557,6 +558,102 @@ mod tests {
         drop(locked);
         assert!(PaneLock::acquire_released(url, &low).unwrap().is_some());
         assert!(PaneLock::acquire_released(url, &high).unwrap().is_some());
+    }
+
+    #[test]
+    #[ignore = "owned deletion lock signal subprocess"]
+    fn deletion_signal_child() {
+        use nix::sys::pthread::pthread_kill;
+        use nix::sys::signal::{SigSet, Signal};
+        use std::os::unix::thread::JoinHandleExt;
+
+        let mut f = LockFixture::new();
+        let url = f.settings.database_url.clone();
+        let mut panes = [f.member.placement.clone(), f.member.placement.clone()];
+        panes[1].mux_pane_id = Some("%99".into());
+        panes.sort_by_key(|pane| lock_path(&url, pane).unwrap());
+        let [first, second] = panes;
+        let held = PaneLock::try_acquire(&url, &second).unwrap().unwrap();
+        let deadline = Deadline::new();
+        let first_target = first.clone();
+        let deletion = std::thread::spawn(move || {
+            let mut termination = SigSet::empty();
+            termination.add(Signal::SIGTERM);
+            termination.thread_unblock().unwrap();
+            let locked = lock_deletion(
+                &mut f.conn,
+                &f.settings,
+                deadline,
+                |_| Ok(((), vec![(1, first_target.clone()), (2, second.clone())])),
+                |_, _| Ok(Some(())),
+                |id| panic!("pane {id} stayed busy"),
+            )
+            .unwrap();
+            assert_eq!(locked.guards.len(), 2);
+            println!("deletion acquired both locks after SIGTERM");
+            drop(locked);
+            panic!("deletion returned with SIGTERM pending");
+        });
+        loop {
+            let probe = PaneLock::try_acquire(&url, &first).unwrap();
+            if probe.is_none() {
+                break;
+            }
+            drop(probe);
+            deadline.remaining().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pthread_kill(deletion.as_pthread_t(), Signal::SIGTERM).unwrap();
+        held.release().unwrap();
+        deletion.join().unwrap();
+    }
+
+    #[test]
+    fn deletion_defers_termination_while_waiting_for_a_second_pane_lock() {
+        let child = crate::cli::test_support::run_test_child(
+            &mut Command::new(std::env::current_exe().unwrap()),
+            test_path!(deletion_signal_child),
+        );
+        assert_eq!(child.status.signal(), Some(nix::libc::SIGTERM), "{child:?}");
+        let stdout = String::from_utf8(child.stdout).unwrap();
+        assert!(
+            stdout.contains("deletion acquired both locks after SIGTERM"),
+            "{stdout}"
+        );
+    }
+
+    #[test]
+    fn press_reservation_skips_lock_acquisition_when_only_the_reserved_second_remains() {
+        let mut f = LockFixture::new();
+        let path = lock_path(&f.settings.database_url, &f.member.placement).unwrap();
+        let at_bound = Instant::now() + Duration::from_secs(1);
+        let result = lock_member_with_reservation(
+            &mut f.conn,
+            &f.settings,
+            &f.member,
+            Deadline::until(at_bound),
+        )
+        .unwrap();
+        assert!(result.is_none());
+        let attempted_at_bound = path.parent().unwrap().exists();
+        assert!(!attempted_at_bound, "a lock was attempted");
+
+        let before_bound = Instant::now() + Duration::from_millis(1500);
+        let result = lock_member_with_reservation(
+            &mut f.conn,
+            &f.settings,
+            &f.member,
+            Deadline::until(before_bound),
+        )
+        .unwrap();
+        assert!(result.is_some());
+        assert!(path.is_file());
+        crate::multiplexer::test_support::record_adapter_case(
+            "press-bound",
+            serde_json::json!({
+                "attempted_at_bound": attempted_at_bound, "acquired_below_bound": result.is_some(),
+            }),
+        );
     }
 
     #[test]

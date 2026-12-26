@@ -54,7 +54,8 @@ private theorem InboxStable.trans (first : InboxStable before middle) (second : 
 private theorem enter_stable (state : State) (turn : Turn) (due : Due) (editor : Editor.Inspection) :
     InboxStable state (serviceEnter state turn due editor).1 := by
   have resolved (id : RequestId) (write : WriteRequest) (result : WriteResult) :
-      InboxStable state (resolveEnter (request state turn (.ptyWrite write)).state turn id write result) := by
+      InboxStable state
+        (resolveEnter (request state turn (.ptyWrite write) (due := due)).state turn id write result) := by
     unfold resolveEnter
     dsimp only
     split <;> exact ⟨rfl, rfl, rfl, rfl⟩

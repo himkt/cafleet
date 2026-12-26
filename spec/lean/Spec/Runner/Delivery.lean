@@ -372,3 +372,5 @@ attribute [spec_entry] productionCapability fallbackProgram select Program.minim
   Witness.fallback_settles Witness.fallback_rechecks Witness.fallback_blocks_first_escape Witness.check
 
 end Runner.Delivery
+
+attribute [guide_entry] Runner.Delivery.select Runner.Delivery.step Runner.Delivery.Witness.check

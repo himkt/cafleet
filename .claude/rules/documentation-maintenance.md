@@ -26,7 +26,7 @@ Use the `update-readme` skill to reconcile the specification with the shipped CL
 | [`spec/schema.sql`](../../spec/schema.sql) | Executable SQLite DDL and physical constraints. |
 | [`spec/terminal-vectors.json`](../../spec/terminal-vectors.json) and `assets/conformance/screens/` | Ordered terminal examples and native observations. Lean owns how to validate, replay and compare them. |
 
-Link public declarations by fully qualified name in the guide and apply `[spec_entry]` in their defining modules. When a sentence would change which executions conform, express that constraint in its Lean owner and link the declaration from the guide. Follow the [proof and runtime checks](../../docs/docs/contributing.md#proofs-and-runtime-evidence) before completing a contract change.
+Apply `[spec_entry]` to checked declarations in their defining modules. Apply `[guide_entry]` to public starting points among them and link each once by fully qualified name in the guide. When a sentence would change which executions conform, express the constraint in its Lean owner and connect it to the public entry. Follow the [proof and runtime checks](../../docs/docs/contributing.md#proofs-and-runtime-evidence) before completing a contract change.
 
 ## Audiences and paths
 

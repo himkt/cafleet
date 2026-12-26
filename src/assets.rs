@@ -2,7 +2,7 @@ use crate::coding_agent::CodingAgent;
 use crate::config::EnvLookup;
 use crate::config::opencode_skills_base;
 use crate::error::CafleetError;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -88,6 +88,26 @@ pub(crate) fn install_agent(
     paths: &AgentPaths,
     out: &mut dyn Write,
 ) -> Result<(), CafleetError> {
+    install_agent_with(
+        agent,
+        paths,
+        out,
+        |path, bytes| std::fs::write(path, bytes),
+        remove_existing_target,
+    )
+}
+
+fn install_agent_with(
+    agent: CodingAgent,
+    paths: &AgentPaths,
+    out: &mut dyn Write,
+    mut write: impl FnMut(&Path, &[u8]) -> io::Result<()>,
+    mut remove: impl FnMut(&Path) -> io::Result<()>,
+) -> Result<(), CafleetError> {
+    let mut operations = AssetOperations {
+        write: &mut write,
+        remove: &mut remove,
+    };
     let version = crate::cli::VERSION;
     let mut report = |line: String| crate::cli::output_result(writeln!(out, "{line}"));
     let fail = |error: std::io::Error| {
@@ -109,12 +129,12 @@ pub(crate) fn install_agent(
     );
     for skill in &roots {
         let prefix = format!("{skill}/");
-        remove_existing_target(&paths.skills_dir.join(skill)).map_err(fail)?;
+        (operations.remove)(&paths.skills_dir.join(skill)).map_err(fail)?;
         for (path, bytes) in SKILLS.iter().filter(|(path, _)| path.starts_with(&prefix)) {
             let target = paths.skills_dir.join(path);
             std::fs::create_dir_all(target.parent().expect("skill file has a parent"))
                 .map_err(fail)?;
-            std::fs::write(target, bytes).map_err(fail)?;
+            (operations.write)(&target, bytes).map_err(fail)?;
         }
     }
     report(format!(
@@ -125,7 +145,7 @@ pub(crate) fn install_agent(
     ))?;
     for (source, target) in &paths.presets {
         let bytes = preset(source).expect("embedded preset exists");
-        replace_owned_file(target, bytes).map_err(|error| {
+        operations.replace(target, bytes).map_err(|error| {
             CafleetError::App(format!(
                 "failed to install preset into {}: {error}",
                 target.display()
@@ -138,7 +158,7 @@ pub(crate) fn install_agent(
         ))?;
     }
     if let Some(extension) = &paths.extension {
-        for target in install_file_extension(extension)? {
+        for target in install_file_extension(extension, &mut operations)? {
             report(format!(
                 "{}: installed extension (v{version}) -> {}",
                 agent.name(),
@@ -149,10 +169,17 @@ pub(crate) fn install_agent(
     Ok(())
 }
 
-fn replace_owned_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::create_dir_all(target.parent().expect("owned file has a parent"))?;
-    remove_existing_target(target)?;
-    std::fs::write(target, bytes)
+struct AssetOperations<'a> {
+    write: &'a mut dyn FnMut(&Path, &[u8]) -> io::Result<()>,
+    remove: &'a mut dyn FnMut(&Path) -> io::Result<()>,
+}
+
+impl AssetOperations<'_> {
+    fn replace(&mut self, target: &Path, bytes: &[u8]) -> io::Result<()> {
+        std::fs::create_dir_all(target.parent().expect("owned file has a parent"))?;
+        (self.remove)(target)?;
+        (self.write)(target, bytes)
+    }
 }
 
 fn extension_failure(target: &Path, cause: impl std::fmt::Display) -> CafleetError {
@@ -163,29 +190,51 @@ fn extension_failure(target: &Path, cause: impl std::fmt::Display) -> CafleetErr
 }
 
 /// Writes each embedded extension file, then the executable record, and returns the files.
-fn install_file_extension(extension: &FileExtension) -> Result<Vec<PathBuf>, CafleetError> {
+fn install_file_extension(
+    extension: &FileExtension,
+    operations: &mut AssetOperations<'_>,
+) -> Result<Vec<PathBuf>, CafleetError> {
     let mut installed = Vec::new();
     for (relative, bytes) in embedded_extension(extension.prefix) {
         let target = extension.dir.join(relative);
-        replace_owned_file(&target, bytes).map_err(|error| extension_failure(&target, error))?;
+        operations
+            .replace(&target, bytes)
+            .map_err(|error| extension_failure(&target, error))?;
         installed.push(target);
     }
-    write_executable_record(&extension.dir.join(extension.record))?;
-    Ok(installed)
-}
-
-fn write_executable_record(record: &Path) -> Result<(), CafleetError> {
+    let record = extension.dir.join(extension.record);
     let running = std::env::current_exe()
         .and_then(|path| path.canonicalize())
         .map_err(|error| {
             extension_failure(
-                record,
+                &record,
                 format!("cannot resolve the running cafleet: {error}"),
             )
         })?;
-    let fail = |error: std::io::Error| extension_failure(record, error);
-    remove_existing_target(record).map_err(fail)?;
-    std::fs::write(record, format!("{}\n", running.display())).map_err(fail)
+    write_executable_record(&record, &running, operations)?;
+    Ok(installed)
+}
+
+fn write_executable_record(
+    record: &Path,
+    running: &Path,
+    operations: &mut AssetOperations<'_>,
+) -> Result<(), CafleetError> {
+    let running = running
+        .to_str()
+        .ok_or_else(|| extension_failure(record, "the running cafleet path is not valid UTF-8"))?;
+    if running.contains(['\r', '\n'])
+        || running.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}') != running
+    {
+        return Err(extension_failure(
+            record,
+            "the running cafleet path cannot round-trip as a single-line executable record",
+        ));
+    }
+    let contents = format!("{running}\n");
+    let fail = |error: io::Error| extension_failure(record, error);
+    (operations.remove)(record).map_err(fail)?;
+    (operations.write)(record, contents.as_bytes()).map_err(fail)
 }
 
 /// Why an installed executable record is unusable, or `None` when it names an executable file.
@@ -247,6 +296,123 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn executable_record_preserves_the_previous_value_when_the_path_cannot_round_trip() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("cafleet.executable");
+        let mut operations = AssetOperations {
+            write: &mut |path, bytes| fs::write(path, bytes),
+            remove: &mut remove_existing_target,
+        };
+        let valid = Path::new("/opt/cafleet 測試");
+        write_executable_record(&record, valid, &mut operations).unwrap();
+        let expected = "/opt/cafleet 測試\n".as_bytes();
+        assert_eq!(fs::read(&record).unwrap(), expected);
+
+        let invalid: &[&[u8]] = &[
+            b"/opt/cafleet-\xff",
+            b"/opt/ca\rfleet",
+            b"/opt/ca\nfleet",
+            b"/opt/cafleet ",
+            "/opt/cafleet\u{00a0}".as_bytes(),
+        ];
+        for bytes in invalid {
+            let path = Path::new(std::ffi::OsStr::from_bytes(bytes));
+            let error = write_executable_record(&record, path, &mut operations).unwrap_err();
+            assert!(error.to_string().contains("cafleet.executable"), "{error}");
+            assert_eq!(fs::read(&record).unwrap(), expected, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn extension_installation_preserves_the_completed_prefix_and_can_retry_partial_effects() {
+        for (case, partial_write) in [("write", true), ("remove", false)] {
+            let home = tempfile::tempdir().unwrap();
+            let db = crate::db::test_support::initialized_file_conn(&home);
+            let agent = CodingAgent::Opencode;
+            let paths = agent_paths(&|_| Ok(None), home.path(), agent).unwrap();
+            let extension = paths.extension.as_ref().unwrap();
+            let target = extension.dir.join("cafleet.ts");
+            let removed = target.join("removed");
+            let remaining = target.join("remaining");
+            let outside = extension.dir.join("operator-plugin");
+            let record = extension.dir.join(extension.record);
+            fs::create_dir_all(&target).unwrap();
+            for path in [&removed, &remaining, &outside, &record] {
+                fs::write(path, b"original").unwrap();
+            }
+            let bytes = embedded_extension(extension.prefix)
+                .into_iter()
+                .find_map(|(name, bytes)| (name == "cafleet.ts").then_some(bytes))
+                .unwrap();
+            let mut output = Vec::new();
+            let error = install_agent_with(
+                agent,
+                &paths,
+                &mut output,
+                |path, bytes| {
+                    if partial_write && path == target {
+                        fs::write(path, &bytes[..4])?;
+                        return Err(std::io::Error::other("fault after writing prefix"));
+                    }
+                    fs::write(path, bytes)
+                },
+                |path| {
+                    if !partial_write && path == target {
+                        fs::remove_file(&removed)?;
+                        return Err(std::io::Error::other("fault after removing one child"));
+                    }
+                    remove_existing_target(path)
+                },
+            )
+            .unwrap_err();
+            assert!(
+                error.message().contains(target.to_str().unwrap()),
+                "{case}: {error}"
+            );
+            assert!(error.message().contains("fault after"), "{case}: {error}");
+            let output = String::from_utf8(output).unwrap();
+            assert_eq!(
+                output.lines().count(),
+                1 + paths.presets.len(),
+                "{case}: {output}"
+            );
+            for (source, path) in &paths.presets {
+                assert_eq!(fs::read(path).unwrap(), preset(source).unwrap(), "{case}");
+            }
+            if partial_write {
+                assert_eq!(fs::read(&target).unwrap(), &bytes[..4], "{case}");
+            } else {
+                assert!(!removed.exists(), "{case}");
+                assert_eq!(fs::read(remaining).unwrap(), b"original", "{case}");
+            }
+            assert_eq!(fs::read(&record).unwrap(), b"original", "{case}");
+            let reader = rusqlite::Connection::open(db.path().unwrap()).unwrap();
+            assert_eq!(
+                reader
+                    .query_row("SELECT cafleet_version FROM cafleet_database", [], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .unwrap(),
+                crate::cli::VERSION,
+                "{case}"
+            );
+            let mut retry = Vec::new();
+            install_agent(agent, &paths, &mut retry).unwrap();
+            assert_eq!(fs::read(target).unwrap(), bytes, "{case}");
+            assert_eq!(executable_record_problem(&record), None, "{case}");
+            assert_eq!(fs::read(outside).unwrap(), b"original", "{case}");
+            assert!(
+                String::from_utf8(retry)
+                    .unwrap()
+                    .contains("installed extension"),
+                "{case}"
+            );
+        }
+    }
 
     #[test]
     fn installation_replaces_owned_symlinks_and_embeds_bytes_at_selected_paths() {
@@ -386,6 +552,7 @@ async function host(storage = new Map()) {
     if (Object.hasOwn(faults, key)) {
       const error = faults[key]
       delete faults[key]
+      if (typeof error === "function") return error()
       throw error
     }
   }
@@ -401,7 +568,9 @@ async function host(storage = new Map()) {
       },
       set(key, value) {
         if (key === goalKey && value.status === "paused") inject("pause")
+        if (key === goalKey && value.status === "active") inject("activeBefore")
         storage.set(key, structuredClone(value))
+        if (key === goalKey && value.status === "active") inject("activeAfter")
       },
       remove: key => storage.delete(key),
     },
@@ -409,6 +578,7 @@ async function host(storage = new Map()) {
       instructions: { entry: {
         put({ key, value }) {
           inject("put")
+          if (value.startsWith("CAFleet goal (paused)")) inject("putPaused")
           entries.set(key, value)
         },
         remove: ({ key }) => entries.delete(key),
@@ -460,17 +630,59 @@ async function host(storage = new Map()) {
   }
 }
 
+function checkPersisted(diagnostic, goal) {
+  const serialized = goal === undefined ? "null" : JSON.stringify(goal)
+  assert.ok(diagnostic.mock.calls.some(({ arguments: args }) => {
+    const lines = args.join(" ")
+    return lines.includes("persisted status for session goal-session:") && lines.includes(serialized)
+  }), serialized)
+}
+
+for (const action of ["set", "resume"]) {
+  for (const fault of ["activeBefore", "activeAfter", "put"]) {
+    test(`${action} recovers from ${fault} at the activation boundary`, async t => {
+      const h = await host()
+      if (action === "resume") {
+        await h.command("retained objective")
+        await h.command("pause")
+      }
+      const previous = h.goal()
+      const issued = h.storage.get("goal-generation/goal-session") ?? 0
+      const queued = h.items.length
+      const diagnostic = t.mock.method(console, "error", () => {})
+      const failure = Error(`${fault} failed`)
+      h.faults[fault] = failure
+      await assert.rejects(h.command(action === "resume" ? "resume" : "new objective"), observed => observed === failure)
+      const expected = fault === "activeBefore" ? previous : {
+        objective: previous?.objective ?? "new objective",
+        status: "paused", generation: issued + 2, continuations: 1, idle_streak: 0,
+      }
+      assert.deepEqual(h.goal(), expected)
+      checkPersisted(diagnostic, expected)
+      if (expected) assert.match(h.entries.get("cafleet-goal"), /CAFleet goal \(paused\)/)
+      await h.emit("session.execution.succeeded")
+      assert.equal(h.items.length, queued)
+      assert.deepEqual(h.goal(), expected)
+    })
+  }
+}
+
 test("a lost queue acknowledgement fences the accepted turn even after resume", async () => {
   const h = await host()
   h.faults.after = Error("acknowledgement lost")
   await assert.rejects(h.command("original objective"), /acknowledgement lost/)
   const paused = h.goal()
   const stale = h.items[0]
+  const unidentified = { ...stale, metadata: undefined }
   assert.equal(paused.status, "paused")
   assert.ok(paused.generation > stale.metadata.cafleetGoalGeneration)
   assert.equal(paused.objective, "original objective")
   assert.match(h.entries.get("cafleet-goal"), /paused.*original objective/)
   assert.equal(await h.inContext(stale), 0)
+  assert.equal(await h.inContext(unidentified), 0)
+  await h.deliver()
+  await h.emit("session.execution.succeeded")
+  assert.equal(h.items.length, 1)
   await h.command("resume")
   const recovered = h.goal()
   assert.equal(recovered.status, "active")
@@ -480,6 +692,7 @@ test("a lost queue acknowledgement fences the accepted turn even after resume", 
   assert.equal(h.items[1].metadata.cafleetGoalGeneration, recovered.generation)
   assert.equal(await h.inContext(h.items[1]), 1)
   assert.equal(await h.inContext(stale), 0)
+  assert.equal(await h.inContext(unidentified), 1)
 })
 
 test("a failed pause reports its cause without hiding the queue failure", async t => {
@@ -495,18 +708,45 @@ test("a failed pause reports its cause without hiding the queue failure", async 
   assert.equal(h.storage.get("goal-generation/goal-session"), 2)
   assert.match(h.entries.get("cafleet-goal"), /active.*objective/)
   assert.deepEqual(h.items, [])
+  checkPersisted(diagnostic, h.goal())
+  await h.emit("session.execution.succeeded")
+  assert.equal(h.goal().continuations, 2)
+  assert.equal(h.items[0].metadata.cafleetGoalGeneration, h.goal().generation)
 })
 
-test("instruction entry failure retains the stored goal without enqueuing a continuation", async () => {
+test("a failed pause instruction reports an already persisted pause", async t => {
   const h = await host()
-  const error = Error("instruction entry failed")
-  h.faults.put = error
+  const diagnostic = t.mock.method(console, "error", () => {})
+  const error = Error("queue rejected")
+  h.faults.before = error
+  h.faults.putPaused = Error("pause instruction failed")
   await assert.rejects(h.command("new objective"), observed => observed === error)
   assert.deepEqual(h.goal(), {
-    objective: "new objective", status: "active", generation: 1, continuations: 1, idle_streak: 0,
+    objective: "new objective", status: "paused", generation: 2, continuations: 1, idle_streak: 0,
   })
-  assert.equal(h.entries.size, 0)
+  checkPersisted(diagnostic, h.goal())
+  assert.ok(diagnostic.mock.calls.some(({ arguments: args }) => args.join(" ").includes("pause instruction failed")))
+  await h.emit("session.execution.succeeded")
   assert.deepEqual(h.items, [])
+})
+
+test("failed activation leaves a superseding active generation eligible on the next event", async t => {
+  const h = await host()
+  const diagnostic = t.mock.method(console, "error", () => {})
+  const error = Error("queue rejected after supersession")
+  const newer = { objective: "newer goal", status: "active", generation: 2, continuations: 4, idle_streak: 1 }
+  h.faults.before = () => {
+    h.storage.set("goal/goal-session", newer)
+    h.storage.set("goal-generation/goal-session", newer.generation)
+    throw error
+  }
+  await assert.rejects(h.command("superseded objective"), observed => observed === error)
+  assert.deepEqual(h.goal(), newer)
+  checkPersisted(diagnostic, newer)
+  await h.emit("session.execution.succeeded")
+  assert.deepEqual(h.goal(), { ...newer, continuations: 5 })
+  assert.equal(h.items[0].metadata.cafleetGoalGeneration, newer.generation)
+  assert.match(h.items[0].text, /newer goal/)
 })
 
 for (const fault of ["read", "put"]) {

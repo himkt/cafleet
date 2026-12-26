@@ -365,6 +365,8 @@ private def candidate (human child : Option Read) : Machine Unit := do
   else if human == some .wouldBlock && child == some .wouldBlock && state.outer.retained.isEmpty &&
       state.deferredChild.isEmpty && state.display.length < work.config.displayCapacity then
     if OuterInput.hasPendingPrefix state.outer then finish (.pending "terminal reply pending")
+    else if OuterInput.manualPending state.outer state.childOutputSeq then
+      finish (.pending "outer input pending")
     else if !observationComplete state then finish (.pending "observation incomplete")
     else
       let response ← next .health
@@ -447,7 +449,8 @@ def validate (config : Config) (state : State) (proof : Proof) (consumer : Outer
   if (consumer == .verified || consumer == .permission) && state.outer.pointerGeneration != proof.pointerGeneration then
     throw "input drain pointer binding changed"
   OuterInput.validateQuiescence state.outer
-  if !observationComplete state || state.childEof || !state.deferredChild.isEmpty ||
+  if OuterInput.manualPending state.outer state.childOutputSeq ||
+      !observationComplete state || state.childEof || !state.deferredChild.isEmpty ||
       state.display.length ≥ config.displayCapacity then throw "input transport is no longer quiescent"
   if proof.health.degraded || proof.health.pendingCount != 0 || proof.health.diagnostic.isSome then
     throw "observation drain is not healthy"
@@ -480,3 +483,5 @@ def combineAuthority (progress : Result) (keyboard pointer : Except String Unit)
 attribute [spec_entry] quota roundLimit run invalidate take validate authorizeComposer activity combineAuthority
 
 end Drain
+
+attribute [guide_entry] Drain.runObserved Drain.run Drain.validate

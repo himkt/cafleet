@@ -15,6 +15,14 @@ structure LiteralPin (active : Notification) (write : WriteRequest) : Prop where
   offset : write.offset = active.write.offset
   bytes : write.bytes = active.write.literal.bytes.drop active.write.offset
 
+@[spec_entry, guide_entry] def MessageWriteOrder (state : State) : Prop :=
+  ∀ record ∈ state.writes, ∀ part, record.request.target = .message part →
+    record.request.attempt ≤ record.requestId.occurrence ∧ record.requestId.precedes state.nextId
+
+def AwaitingMessageOrder (state : State) : Prop :=
+  ∀ id write part, (id, Request.ptyWrite write) ∈ state.awaiting → write.target = .message part →
+    write.attempt ≤ id.occurrence ∧ id.invocation = state.requestChannel ∧ id.occurrence < state.occurrence
+
 @[spec_entry] structure MessageLineage (state : State) : Prop where
   frozenValid : ∀ frozen, state.frozen = some frozen →
     frozen.reservation.recipient = state.scenario.recipient ∧ Queue.validate state.queued frozen.reservation = .ok ()
@@ -34,19 +42,14 @@ structure LiteralPin (active : Notification) (write : WriteRequest) : Prop where
   closingSeen : ∀ closing part, state.closing = some closing → closing.target = .message part →
     state.previewSeen part state.requestChannel closing.attempt = true
   enterSeen : ∀ enter, state.enter = some enter → state.previewSeen enter.part state.requestChannel enter.attempt = true
-  awaitingOrder : ∀ id write part, (id, Request.ptyWrite write) ∈ state.awaiting →
-    write.target = .message part → write.attempt ≤ id.occurrence ∧
-      id.invocation = state.requestChannel ∧ id.occurrence < state.occurrence
+  awaitingOrder : AwaitingMessageOrder state
   awaitingStage : ∀ id write part, (id, Request.ptyWrite write) ∈ state.awaiting →
     write.target = .message part → write.stage = .literal ∨ write.stage = .closePaste ∨ write.stage = .submit
   singleLiteral : ∀ id first otherId other firstPart otherPart,
     (id, Request.ptyWrite first) ∈ state.awaiting → (otherId, Request.ptyWrite other) ∈ state.awaiting →
     first.target = .message firstPart → other.target = .message otherPart →
     first.stage = .literal → other.stage = .literal → id = otherId ∧ first = other
-  messageWriteOrder : ∀ record ∈ state.writes, ∀ part, record.request.target = .message part →
-    record.request.attempt ≤ record.requestId.occurrence ∧
-    (record.requestId.invocation < state.requestChannel ∨
-      record.requestId.invocation = state.requestChannel ∧ record.requestId.occurrence < state.occurrence)
+  messageWriteOrder : MessageWriteOrder state
 
 structure LineageFrame (before after : State) : Prop where
   owner : after.scenario.owner = before.scenario.owner
@@ -120,8 +123,8 @@ theorem MessageLineage.reframe {before after : State} (lineage : MessageLineage 
     rw [addedWrites, List.mem_append] at member
     rcases member with earlier | appended
     · obtain ⟨attempt, channel | ⟨channel, id⟩⟩ := lineage.messageWriteOrder record earlier target addressed
-      · exact ⟨attempt, Or.inl (by simpa only [frame.channel] using channel)⟩
-      · exact ⟨attempt, Or.inr ⟨by simpa only [frame.channel] using channel,
+      · exact ⟨attempt, Or.inl (by simpa only [State.nextId, frame.channel] using channel)⟩
+      · exact ⟨attempt, Or.inr ⟨by simpa only [State.nextId, frame.channel] using channel,
           Nat.lt_of_lt_of_le id frame.occurrence⟩⟩
     · exact False.elim (unrelated record appended target addressed)
 
@@ -158,9 +161,11 @@ theorem create_messageLineage {scenario : Scenario} {state : State} (created : c
     | ok configured =>
       rw [terminal, outer] at created
       cases created
-      constructor <;> simp
+      constructor <;> simp [AwaitingMessageOrder, MessageWriteOrder]
 
 attribute [spec_entry] State.previewPart State.previewSeen LiteralPin LineageFrame MessageLineage.reframe
   MessageLineage.filterAwaiting create_messageLineage
 
 end Runner
+
+attribute [guide_entry] Runner.LiteralPin Runner.MessageLineage

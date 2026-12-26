@@ -140,7 +140,7 @@ theorem notificationEdit_messageLineage (state : State) (active edited : Notific
     let preview : ValidatedPreview state.scenario.owner turn.owner turn.paneLocked :=
       ⟨active.reservation, state.queued, state.queueSnapshot, validated, verified, locked⟩
     let stamped := if checkedActive.attemptedAt.isSome then checkedActive
-      else { checkedActive with attemptedAt := some turn.wallStamp }
+      else { checkedActive with attemptedAt := some turn.previewAttemptStamp }
     let attemptEvidence := stamped.attemptedAt.map fun attemptedAt =>
       (⟨stamped.reservation, attemptedAt⟩ : Queue.Attempt)
     let issuing := { state with notification := some stamped, attemptEvidence }
@@ -222,6 +222,7 @@ theorem notificationEdit_messageLineage (state : State) (active edited : Notific
     apply messageAttemptSeen_fresh
     intro prior member target sameChannel
     obtain ⟨within, past⟩ := lineage.messageWriteOrder prior member (state.previewPart reservation) target
+    simp only [RequestId.precedes, State.nextId] at past
     change prior.requestId.invocation = state.requestChannel at sameChannel
     change prior.request.attempt < state.occurrence
     omega

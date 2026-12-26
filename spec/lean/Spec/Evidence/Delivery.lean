@@ -38,16 +38,17 @@ structure CliBytes where
   stdout : ByteArray
   stderr : ByteArray
 
-private def compareCliBytes (actual : Cli.Transition) (expected : CliBytes) : Except String Unit := do
-  if let some missing := actual.missingEvidence then
-    throw ("missing CLI evidence: " ++ missing)
-  unless actual.exitCode == expected.exitCode do throw "CLI exit code differs"
-  unless actual.stdout.data == expected.stdout.data do throw "CLI stdout bytes differ"
-  unless actual.stderr.data == expected.stderr.data do throw "CLI stderr bytes differ"
+private def compareCliBytes (argv : List ByteArray) (host : Cli.HostEvidence)
+    (expected : CliBytes) : Except String Cli.Transition :=
+  Cli.compareOutput argv host {
+    exitCode := expected.exitCode
+    stdout := expected.stdout
+    stderr := expected.stderr
+  }
 
 def checkCliBytes (argv : List ByteArray) (host : Cli.HostEvidence)
     (expected : CliBytes) : Except String Unit :=
-  compareCliBytes (Cli.runBytes argv host) expected
+  (compareCliBytes argv host expected).map fun _ => ()
 
 structure CliComparison where
   argv : List ByteArray
@@ -56,12 +57,35 @@ structure CliComparison where
   requests : List (String × List String)
 
 def checkCliExchange (evidence : CliComparison) : Except String Unit := do
-  let actual := Cli.runBytes evidence.argv evidence.host
-  compareCliBytes actual evidence.expected
+  let actual ← compareCliBytes evidence.argv evidence.host evidence.expected
   let requests := actual.effects.filterMap fun
     | .request operation arguments => some (operation, arguments)
     | _ => none
   unless requests == evidence.requests do throw "ordered CLI host requests or arguments differ"
+
+structure CliWriterObservation where
+  attempted : ByteArray
+  acceptedCount : Nat
+  remaining : ByteArray
+  writer : Formatting.WriteResult
+  observed : CliBytes
+
+@[spec_entry] def checkCliWriter (result : Formatting.Result) (status : Nat) (diagnostics : String)
+    (evidence : CliWriterObservation) : Except String Unit := do
+  let bytes ← Formatting.render result
+  unless evidence.attempted.data == bytes.data do throw "attempted CLI output bytes differ"
+  let count := evidence.acceptedCount
+  unless count ≤ bytes.size do throw "CLI writer accepted more bytes than attempted"
+  unless evidence.observed.stdout.data == (bytes.extract 0 count).data do
+    throw "accepted CLI output prefix differs"
+  unless evidence.remaining.data == (bytes.extract count bytes.size).data do
+    throw "remaining CLI output suffix differs"
+  if let .written := evidence.writer then
+    unless count == bytes.size do throw "successful CLI write left bytes unwritten"
+  let completion := Formatting.finish status diagnostics evidence.writer
+  unless evidence.observed.exitCode == completion.exitCode do throw "CLI writer exit status differs"
+  unless evidence.observed.stderr.data == completion.stderr.toUTF8.data do
+    throw "CLI writer stderr bytes differ"
 
 inductive RetryBranch where
   | untouchedDraft
@@ -85,11 +109,19 @@ private def initialRunner (evidence : RuntimeComparison) : Except String Runner.
   let state ← Runner.create evidence.scenario
   return Runner.Checked.start state evidence.registrations
 
-def checkRuntime (evidence : RuntimeComparison) : Except String Unit := do
+private def checkRuntimeTrace (evidence : RuntimeComparison) :
+    Except String (List Runner.Planning.Execution) := do
   let initial ← initialRunner evidence
-  Runner.Checked.check evidence.scenario initial evidence.turns evidence.outcome
+  let ((final, effects, _), trace) ← Runner.Checked.runWithTrace initial evidence.turns
+  let runner := final.planning.runner
+  let actual : Runner.Observation := ⟨effects, runner.visible, runner.status⟩
+  unless actual == evidence.outcome do throw "runner observation differs from checked execution"
   unless acceptedBytes evidence.outcome.visible.writes == evidence.childBytes do
     throw "accepted child bytes differ from the checked writes"
+  return trace
+
+def checkRuntime (evidence : RuntimeComparison) : Except String Unit :=
+  (checkRuntimeTrace evidence).map fun _ => ()
 
 structure BusyReconciliation where
   runtime : RuntimeComparison
@@ -99,31 +131,16 @@ structure BusyReconciliation where
   busyTurn : Nat
   releaseTurn : Nat
 
-private structure RuntimeTurn where
-  before : Runner.State
-  turn : Runner.Turn
-  after : Runner.State
-  effects : List Runner.Effect
-
-private def replayTurns (initial : Runner.Checked.State) (turns : List Runner.Checked.Turn) :
-    Except String (List RuntimeTurn) := do
-  let mut state := initial
-  let mut replayed := #[]
-  for turn in turns do
-    let (next, effects, _) ← Runner.Checked.run state [turn]
-    replayed := replayed.push ⟨state.planning.runner, turn.1, next.planning.runner, effects⟩
-    state := next
-  return replayed.toList
-
-private def accountRequests (turn : RuntimeTurn) : List (Runner.RequestId × Runner.Accounting × Nat) :=
+private def accountRequests (turn : Runner.Planning.Execution) :
+    List (Runner.RequestId × Runner.Accounting × Nat) :=
   turn.effects.filterMap fun
     | .request id (.account pending waitMs) => some (id, pending, waitMs)
     | _ => none
 
-private def journalDelta (turn : RuntimeTurn) : List Runner.MessageMicrostep :=
+private def journalDelta (turn : Runner.Planning.Execution) : List Runner.MessageMicrostep :=
   turn.after.messages.drop turn.before.messages.length
 
-private def writesDelta (turn : RuntimeTurn) : List Runner.WriteRecord :=
+private def writesDelta (turn : Runner.Planning.Execution) : List Runner.WriteRecord :=
   turn.after.writes.drop turn.before.writes.length
 
 private def automaticMessageWrite : Runner.Effect → Bool
@@ -135,7 +152,7 @@ private def automaticMessageWrite : Runner.Effect → Bool
 private def messageLiteral (part : Runner.MessagePart) : Runner.WriteRecord → Bool
   | record => record.request.target == .message part && record.request.stage == .literal
 
-private def manualBytes (turns : List RuntimeTurn) : List UInt8 :=
+private def manualBytes (turns : List Runner.Planning.Execution) : List UInt8 :=
   acceptedBytes <| turns.flatMap fun turn =>
     (writesDelta turn).filter fun record => record.request.target == .human
 
@@ -143,10 +160,9 @@ def checkBusyReconciliation (evidence : BusyReconciliation) : Except String Unit
   let runtime := evidence.runtime
   let transaction := evidence.transaction
   checkCommitBusy transaction
-  checkRuntime runtime
+  let replayed ← checkRuntimeTrace runtime
   unless runtime.scenario.owner.database == transaction.database do
     throw "commit observation refers to a different runner database"
-  let replayed ← replayTurns (← initialRunner runtime) runtime.turns
   let some busy := replayed[evidence.busyTurn]? | throw "missing busy commit turn"
   let some released := replayed[evidence.releaseTurn]? | throw "missing first turn after reader release"
   unless evidence.busyTurn + 1 < evidence.releaseTurn do throw "missing pending retry interval"
@@ -217,12 +233,227 @@ def checkBusyReconciliation (evidence : BusyReconciliation) : Except String Unit
     unless !(acceptedBytes (afterReleaseWrites.filter (messageLiteral nextPart))).isEmpty do
       throw "verified clearance did not resume the frozen multipart continuation"
 
-def checkBusyReconciliationSuite (cases : List BusyReconciliation) : Except String Unit := do
-  for role in [Runner.Role.member, .director] do
-    for branch in [RetryBranch.untouchedDraft, .submittedIntermediate] do
-      let [evidence] := cases.filter (fun entry => entry.runtime.scenario.role == role && entry.branch == branch) |
-        throw s!"expected exactly one busy reconciliation replay for {repr role}, {repr branch}"
-      checkBusyReconciliation evidence
+structure Occurrence where
+  monotonicMs : Nat
+  ordinal : Nat
+  deriving DecidableEq, Repr
+
+private def Occurrence.before (first second : Occurrence) : Bool :=
+  first.ordinal < second.ordinal && first.monotonicMs ≤ second.monotonicMs
+
+inductive AccountingPhase where
+  | begin (waitMs : Nat)
+  | update (rows : Nat)
+  | commitBusy (autocommit : Bool)
+  | rollback (autocommit : Bool)
+  | committed
+  deriving DecidableEq, Repr
+
+structure AccountAttempt where
+  reservation : Queue.Reservation
+  attemptedAt : String
+  completedAt : String
+  phases : List (Occurrence × AccountingPhase)
+  deriving DecidableEq, Repr
+
+inductive BusyWriteKind where
+  | human | literal | submit
+  deriving DecidableEq, Repr
+
+structure BusyWrite where
+  kind : BusyWriteKind
+  bytes : List UInt8
+  result : Runner.WriteResult
+  deriving DecidableEq, Repr
+
+structure BusyTurn where
+  occurred : Occurrence
+  regularDeadline : Nat
+  pendingBefore : Bool
+  pendingAfter : Bool
+  screenSeq : Nat
+  editor : String
+  matchingHeader : Bool
+  verifiedSubmitSeq : Option Nat
+  cleared : Bool
+  healthy : Bool
+  attempts : List BusyWrite
+  accounts : List AccountAttempt
+  deriving DecidableEq, Repr
+
+structure BusyTrace where
+  role : Runner.Role
+  branch : RetryBranch
+  fileBacked : Bool
+  journalMode : String
+  writer : Nat
+  reader : Nat
+  readerLocked : Occurrence
+  readerUnlocked : Occurrence
+  durableBefore : Storage.MessageRow
+  durableAfter : Storage.MessageRow
+  completedAt : String
+  turns : List BusyTurn
+  childBytes : List UInt8
+  initial : List UInt8
+  continuation : Option (List UInt8)
+  deriving DecidableEq, Repr
+
+private def ordered (positions : List Occurrence) : Bool :=
+  (positions.zip positions.tail).all fun (first, second) => first.before second
+
+private def acceptedBusyBytes (write : BusyWrite) : List UInt8 :=
+  match write.result with
+  | .accepted count => write.bytes.take count
+  | _ => []
+
+private def hasBusyHeader (role : Runner.Role) (row : Storage.MessageRow) (screen : String) : Bool :=
+  let prompt := if role == .member then "Synthetic input: " else "› "
+  let expected := s!"{prompt}[cafleet #{row.id} from #{row.sender}] "
+  (screen.splitOn "\n").any (·.startsWith expected)
+
+private def emptyBusyEditor (role : Runner.Role) (screen : String) : Bool :=
+  let lines := (screen.splitOn "\n").filter (!·.trimAscii.isEmpty)
+  match role, lines with
+  | .member, ["Synthetic state", "State end"] => true
+  | .director, [top, "› Ask Codex", bottom, footer] =>
+    !top.isEmpty && top == bottom && top.toList.all (· == '─') && footer.startsWith "  GPT-"
+  | _, _ => false
+
+private def checkLiteralAttempts (literal : List UInt8) (writes : List BusyWrite) :
+    Except String Unit := do
+  unless !literal.isEmpty && !writes.isEmpty do throw "missing frozen literal or PTY write attempt"
+  let accepted := writes.flatMap acceptedBusyBytes
+  let framed := Detector.pasteOpen.data.toList ++ literal ++ Detector.pasteClose.data.toList
+  unless accepted == literal || accepted == framed do
+    throw "accepted PTY prefixes differ from the frozen literal or its paste framing"
+  let mut remaining := accepted
+  for write in writes do
+    let .accepted count := write.result | throw "literal attempt made no progress"
+    unless write.kind == .literal && count > 0 && count ≤ write.bytes.length &&
+        write.bytes == remaining.take write.bytes.length do
+      throw "literal write attempt differs from the next frozen byte prefix"
+    remaining := remaining.drop count
+
+private def checkAccount (lower : Occurrence) (upper : Option Occurrence)
+    (unlock : Occurrence) (commits : Bool) (attempt : AccountAttempt) : Except String Unit := do
+  let positions := attempt.phases.map Prod.fst
+  unless ordered positions && positions.all (fun occurred => lower.before occurred && upper.all occurred.before) do
+    throw "accounting phases are outside their observed runner turn or out of order"
+  unless attempt.phases.map Prod.snd == (if commits then [.begin 0, .update 1, .committed]
+    else [.begin 0, .update 1, .commitBusy false, .rollback true]) do
+    throw "accounting did not use a zero-wait update and the required commit or rollback outcome"
+  unless positions.all (if commits then unlock.before else (·.before unlock)) do
+    throw "accounting phases disagree with reader unlock chronology"
+
+private def checkBusyTrace (trace : BusyTrace) : Except String Unit := do
+  unless trace.fileBacked && ["delete", "truncate", "persist"].contains trace.journalMode &&
+      trace.writer != trace.reader do
+    throw "busy-commit trace requires separate connections to a file-backed rollback journal"
+  unless trace.readerLocked.before trace.readerUnlocked && ordered (trace.turns.map (·.occurred)) do
+    throw "runner turns or reader events are out of occurrence order"
+  let before := trace.durableBefore
+  let some reservedAt := before.previewReservedAt | throw "missing durable reservation timestamp"
+  let reservation : Queue.Reservation :=
+    ⟨before.recipient, before.id, before.previewTotal, before.previewWritten, reservedAt⟩
+  let some reservedTime := Timestamp.parse reservedAt | throw "invalid reservation timestamp"
+  let some completeTime := Timestamp.parse trace.completedAt | throw "invalid original completion timestamp"
+  let expected ← (Queue.complete [before] reservation trace.completedAt).mapError reprStr
+  unless expected == [trace.durableAfter] do throw "independently read settled row differs"
+  let firstIndex := trace.turns.findIdx (fun turn => !turn.accounts.isEmpty)
+  let some first := trace.turns[firstIndex]? | throw "missing initial busy commit"
+  let writes := trace.turns.flatMap (·.attempts)
+  unless writes.flatMap acceptedBusyBytes == trace.childBytes do
+    throw "accepted child bytes differ from recorded PTY attempts"
+  let initial := (trace.turns.take (firstIndex + 1)).flatMap (·.attempts)
+  checkLiteralAttempts trace.initial initial
+  unless first.pendingAfter do
+    throw "initial literal did not enter accounting pending under the reader lock"
+  let [firstAccount] := first.accounts | throw "initial busy turn must issue one account"
+  unless firstAccount.reservation == reservation && firstAccount.completedAt == trace.completedAt do
+    throw "initial account differs from the durable reservation or original completion timestamp"
+  let some attemptTime := Timestamp.parse firstAccount.attemptedAt | throw "invalid original PTY attempt timestamp"
+  unless reservedTime < attemptTime && attemptTime < completeTime do
+    throw "PTY attempt timestamp must fall between reservation and completion"
+  checkAccount first.occurred (trace.turns[firstIndex + 1]?.map (·.occurred))
+    trace.readerUnlocked false firstAccount
+  unless firstAccount.phases.any (fun (occurred, phase) =>
+      phase == .commitBusy false && trace.readerLocked.before occurred) do
+    throw "reader did not hold its transaction at the initial busy commit"
+  let later := trace.turns.drop (firstIndex + 1)
+  let settleIndex := later.findIdx (fun turn =>
+    trace.readerUnlocked.before turn.occurred && turn.regularDeadline ≤ turn.occurred.monotonicMs)
+  let some settled := later[settleIndex]? | throw "missing first due turn after reader unlock"
+  let waiting := later.take settleIndex
+  let resumed := later.drop (settleIndex + 1)
+  let mut lockedRetries := 0
+  let mut nextDeadline := first.regularDeadline
+  if nextDeadline ≤ first.occurred.monotonicMs then
+    nextDeadline := first.occurred.monotonicMs + 250
+  for (turn, index) in (waiting ++ [settled]).zipIdx do
+    let next := later[index + 1]?.map (·.occurred)
+    let final := index == settleIndex
+    unless turn.regularDeadline == nextDeadline && turn.pendingBefore &&
+        turn.pendingAfter == !final do
+      throw "retry changed the regular deadline or pending accounting"
+    if turn.regularDeadline ≤ turn.occurred.monotonicMs then
+      let [attempt] := turn.accounts | throw "due retry requires one accounting attempt"
+      unless attempt.reservation == reservation && attempt.completedAt == trace.completedAt do
+        throw "retry changed the pending reservation or original completion timestamp"
+      unless attempt.attemptedAt == firstAccount.attemptedAt do
+        throw "retry changed the original PTY attempt timestamp"
+      checkAccount turn.occurred next trace.readerUnlocked final attempt
+      if !final then lockedRetries := lockedRetries + 1
+      nextDeadline := turn.occurred.monotonicMs + 250
+    else unless turn.accounts.isEmpty do throw "non-due turn attempted accounting"
+  unless lockedRetries ≥ 2 && settled.attempts.isEmpty &&
+      waiting.all (fun turn => turn.attempts.all (·.kind == .human)) do
+    throw "busy retries or accounting-only settlement issued unexpected PTY writes"
+  unless resumed.all (fun turn => turn.accounts.all (·.reservation != reservation)) do
+    throw "original pending account was settled more than once"
+  let manual := waiting.flatMap (·.attempts)
+  let after := resumed.flatMap (·.attempts)
+  match trace.branch with
+  | .untouchedDraft =>
+    let painted := (waiting ++ [settled]).dropWhile (!·.matchingHeader)
+    let observed :: _ := painted | throw "missing matching header in the untouched draft"
+    unless reservation.written + 1 == reservation.total && manual.isEmpty && after.isEmpty &&
+        trace.continuation.isNone &&
+        hasBusyHeader trace.role before observed.editor &&
+        painted.all (fun turn => turn.healthy && turn.matchingHeader && turn.editor == observed.editor) do
+      throw "untouched final draft or its child bytes changed during accounting"
+  | .submittedIntermediate =>
+    let [enter] := manual | throw "expected one manual Enter PTY attempt"
+    unless reservation.written + 1 < reservation.total && enter.bytes == [13] &&
+        enter.result == .accepted 1 do
+      throw "intermediate draft did not receive exactly one manual Enter"
+    let entered := waiting.findIdx (fun turn => !turn.attempts.isEmpty)
+    let submitted := waiting.findIdx (fun turn =>
+      turn.healthy && turn.matchingHeader && turn.verifiedSubmitSeq.isSome &&
+        hasBusyHeader trace.role before turn.editor)
+    let some witnessed := waiting[submitted]? | throw "missing verified submit with matching header"
+    let some watermark := witnessed.verifiedSubmitSeq | throw "missing submission watermark"
+    let beforeResume := (waiting.drop (submitted + 1)) ++ [settled]
+    let next := resumed.findIdx (fun turn => !turn.attempts.isEmpty)
+    let some continued := resumed[next]? | throw "missing frozen continuation"
+    unless entered ≤ submitted && watermark ≤ witnessed.screenSeq do
+      throw "verified submission preceded Enter or has a future watermark"
+    let eligible := fun (turn : BusyTurn) => turn.healthy && turn.cleared && !turn.matchingHeader &&
+      turn.screenSeq > watermark && emptyBusyEditor trace.role turn.editor
+    let mut clearance := none
+    let mut invalidatedAt := watermark
+    for turn in beforeResume ++ resumed.take next do
+      if eligible turn then
+        clearance := if invalidatedAt < turn.screenSeq then some turn.screenSeq else none
+      else
+        invalidatedAt := max invalidatedAt turn.screenSeq
+        clearance := none
+    unless clearance.any (· ≤ continued.screenSeq) && eligible continued do
+      throw "continuation requires a fresh empty editor through the write boundary"
+    let some continuation := trace.continuation | throw "missing frozen continuation bytes"
+    checkLiteralAttempts continuation after
+    unless settled.occurred.before continued.occurred do
+      throw "continuation did not resume its frozen bytes on a later turn"
 
 inductive OutputFormat where
   | text | json
@@ -326,9 +557,51 @@ def requiredDeliveryComparisons : List DeliveryComparison :=
     .newReleaseAccepts .fenced] : List DiagnosticScenario).map DeliveryComparison.diagnosticExchange
   runtime ++ output ++ [.diagnosticOutput .director .json .rootRuntimeNull] ++ exchange
 
+private def checkDeliveryInventory (expected : List DeliveryComparison)
+    (checked : List (DeliveryComparison × List ComparedObservation)) : Except String Unit := do
+  for (comparison, fields) in checked do
+    unless expected.contains comparison do throw s!"unexpected delivery comparison {repr comparison}"
+    unless fields.length == fields.eraseDups.length &&
+        fields.all comparison.observables.contains &&
+        comparison.observables.all fields.contains do
+      throw s!"delivery observation fields differ for {repr comparison}"
+  for comparison in expected do
+    unless (checked.filter (·.1 == comparison)).length == 1 do
+      throw s!"expected exactly one checked delivery comparison for {repr comparison}"
+
+def DeliveryComparison.requiresExternal : DeliveryComparison → Bool
+  | .diagnosticExchange .defaultMacOSContendedDatabase
+  | .diagnosticExchange .priorReleaseGuard
+  | .diagnosticExchange .priorReleaseDoctor
+  | .diagnosticExchange .priorReleaseSetup
+  | .diagnosticExchange (.newReleaseAccepts _) => true
+  | _ => false
+
+def checkLocalDeliveryComparisons
+    (checked : List (DeliveryComparison × List ComparedObservation)) : Except String Unit :=
+  checkDeliveryInventory (requiredDeliveryComparisons.filter (!·.requiresExternal)) checked
+
+def BusyTrace.comparison (trace : BusyTrace) : DeliveryComparison :=
+  .reconciliation trace.role (.busyCommit trace.branch)
+
+def checkBusyReconciliationSuite (cases : List BusyTrace) : Except String Unit := do
+  let expected := requiredDeliveryComparisons.filter fun
+    | .reconciliation _ (.busyCommit _) => true
+    | _ => false
+  let checked ← cases.mapM fun trace => do
+    let comparison := trace.comparison
+    (checkBusyTrace trace).mapError fun cause => s!"{repr comparison}: {cause}"
+    return (comparison, comparison.observables)
+  checkDeliveryInventory expected checked
+
 attribute [spec_entry] CommitBusy checkCommitBusy CliBytes checkCliBytes CliComparison checkCliExchange RetryBranch RuntimeComparison
   checkRuntime BusyReconciliation checkBusyReconciliation checkBusyReconciliationSuite
   OutputFormat ExceptionalDelivery ReconciliationScenario DiagnosticScenario DeliveryComparison ComparedObservation
   DeliveryComparison.observables requiredDeliveryComparisons
+  DeliveryComparison.requiresExternal checkLocalDeliveryComparisons
 
 end Evidence
+
+attribute [guide_entry] Evidence.requiredDeliveryComparisons Evidence.checkCliBytes
+  Evidence.checkCliExchange Evidence.checkRuntime Evidence.checkCommitBusy
+  Evidence.checkBusyReconciliation Evidence.checkBusyReconciliationSuite

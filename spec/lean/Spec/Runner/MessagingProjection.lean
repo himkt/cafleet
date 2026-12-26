@@ -956,3 +956,11 @@ attribute [spec_entry] messageTarget firstMessageEffect messageAttemptSeen messa
 #print axioms at_most_one_message_attempt
 
 end Runner
+
+attribute [guide_entry] Runner.messageAttemptSeen Runner.MessageView.ofRows
+  Runner.MessageProjection.view Runner.messaging_projection Runner.messaging_attempt_count
+  Runner.at_most_one_message_attempt Runner.MessageMove.account Runner.MessageMove.release
+  Runner.MessageMove Runner.MessageMove.reserve Runner.MessageMove.writeFirst
+  Runner.MessageMove.retire Runner.MessageProjection.Advance.frame Runner.MessageSegment
+  Runner.MessageJournal.appendSegment Runner.MessageProjection.Advance
+  Runner.MessageProjection.reachable_of_advance Runner.MessageJournal

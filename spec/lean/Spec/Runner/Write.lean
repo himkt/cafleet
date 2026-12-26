@@ -31,6 +31,14 @@ def ActiveWrite.request (active : ActiveWrite) (now : Nat) : Option WriteRequest
     some ⟨active.target, .literal, active.attempt, active.offset, active.literal.bytes.drop active.offset⟩
   else none
 
+theorem ActiveWrite.request_matches {active : ActiveWrite} {now : Nat} {write : WriteRequest}
+    (issued : active.request now = some write) :
+    write.target = active.target ∧ write.stage = .literal ∧ write.attempt = active.attempt ∧
+      write.offset = active.offset ∧ write.bytes = active.literal.bytes.drop active.offset := by
+  cases target : active.target <;> simp only [ActiveWrite.request, target] at issued <;> split at issued
+  all_goals simp only [Option.some.injEq, reduceCtorEq] at issued
+  all_goals rw [← issued]; exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+
 inductive WriteAdvance where
   | pending (active : ActiveWrite) | complete (active : ActiveWrite) | stopped (unknown : Bool)
   deriving DecidableEq, Repr
@@ -123,3 +131,6 @@ attribute [spec_entry] Literal.pin ActiveWrite.request ActiveWrite.advance close
   Closing.request Closing.advance WriteRecord.possiblyEffective countAttempts
 
 end Runner
+
+attribute [guide_entry] Runner.ActiveWrite.request Runner.WriteRecord.possiblyEffective
+  Runner.countAttempts

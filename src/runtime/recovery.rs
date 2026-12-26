@@ -12,6 +12,8 @@ use serde_json::json;
 use std::sync::Arc;
 use std::time::Instant;
 
+use super::artifacts::{RecoveryArtifactLoss, RecoveryLock, recovery_paths};
+
 #[derive(Debug)]
 pub(crate) enum ProcessEvidence {
     Alive,
@@ -280,12 +282,15 @@ fn recover_snapshot(
     if run.is_settled() {
         return completion(run, RecoveryOutcome::Recovered);
     }
-    let owned = with_database_deadline(conn, until, |conn| RunLock::acquire(conn, &run.owner()));
-    let (lock, path_failure) = match owned {
-        Ok(Some(lock)) => (Some(Arc::new(lock)), None),
-        Ok(None) => return completion(run, RecoveryOutcome::LiveOrUnreachable),
-        Err(cause) => (None, Some(cause.message().into_owned())),
-    };
+    if run.owner_kind == OwnerKind::Creator {
+        return completion(run, RecoveryOutcome::LiveOrUnreachable);
+    }
+    let owned = with_database_deadline(conn, until, |conn| {
+        RunLock::acquire_for_recovery(conn, &run.owner())
+    })?;
+    if matches!(owned, RecoveryLock::Held) {
+        return completion(run, RecoveryOutcome::LiveOrUnreachable);
+    }
     let process = run.owner_process();
     let owner = host.process_evidence(&process, until)?;
     let health = host.health(&run, until)?;
@@ -299,10 +304,7 @@ fn recover_snapshot(
             false
         }
     };
-    if !matches!(owner, ProcessEvidence::Terminated)
-        || run.owner_kind == OwnerKind::Creator
-        || health_live
-    {
+    if !matches!(owner, ProcessEvidence::Terminated) || health_live {
         return completion(run, RecoveryOutcome::LiveOrUnreachable);
     }
     check_deadline(host.clock().now(), until)?;
@@ -313,10 +315,13 @@ fn recover_snapshot(
         check_pane()?;
         check_snapshot(conn, &run, pinned.as_ref())
     };
-    if path_failure.is_some() {
-        return reconcile_missing_runtime(conn, &process, until, recheck, &*host.clock());
-    }
-    let lock = lock.expect("verified ordinary recovery lock");
+    let lock = match owned {
+        RecoveryLock::Acquired(lock) => Arc::new(lock),
+        RecoveryLock::Held => unreachable!("a held lock defers recovery"),
+        RecoveryLock::ArtifactLoss(loss) => {
+            return reconcile_missing_runtime(conn, &process, loss, until, recheck, &*host.clock());
+        }
+    };
     let current = lock.transfer_to_reconciler_checked(
         conn,
         &run,
@@ -401,6 +406,7 @@ fn delivery_result_transition(
 fn reconcile_missing_runtime(
     conn: &mut Connection,
     process: &ProcessIdentity,
+    loss: RecoveryArtifactLoss,
     until: Instant,
     check: impl FnOnce(&Connection) -> Result<RunRecord>,
     clock: &dyn crate::time::Clock,
@@ -412,6 +418,9 @@ fn reconcile_missing_runtime(
             check_deadline(clock.now(), until)?;
             tx.commit()?;
             return completion(current, RecoveryOutcome::Recovered);
+        }
+        if !matches!(recovery_paths(&tx, &current)?, Err(rechecked) if rechecked == loss) {
+            return completion(current, RecoveryOutcome::LiveOrUnreachable);
         }
         let established = terminal_outcome(&tx, &current)?;
         let run = advance_recovery_owner(&tx, &current, process)?;
@@ -938,51 +947,120 @@ mod tests {
             self.seed(opening(self.fixture.run.run_id, 1, 1, metadata()))
         }
 
-        fn refuse_commit(&mut self) {
+        fn recover_after_release(&mut self) -> Result<RecoveryReport> {
             let before = rows(&self.fixture.conn);
-            self.fixture.conn.commit_hook(Some(|| true)).unwrap();
-            self.recover(&mut new_host()).unwrap_err();
+            let retry_by = Instant::now() + PaneLock::RELEASED_LOCK_GRACE;
+            loop {
+                match self.recover(&mut new_host()) {
+                    Ok(report) if report.outcome == LiveOrUnreachable => {
+                        assert_eq!(rows(&self.fixture.conn), before);
+                        assert!(Instant::now() < retry_by, "recovery lock stayed held");
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    outcome => return outcome,
+                }
+            }
+        }
+
+        fn refuse_commit(&mut self) {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let before = rows(&self.fixture.conn);
+            let refused = Arc::new(AtomicUsize::new(0));
+            let hook = refused.clone();
+            self.fixture
+                .conn
+                .commit_hook(Some(move || {
+                    hook.fetch_add(1, Ordering::SeqCst);
+                    true
+                }))
+                .unwrap();
+            let outcome = self.recover_after_release();
             self.fixture.conn.commit_hook(None::<fn() -> bool>).unwrap();
+            outcome.unwrap_err();
+            assert_eq!(refused.load(Ordering::SeqCst), 1);
             assert_eq!(rows(&self.fixture.conn), before);
         }
     }
 
     #[test]
     fn only_committed_exclusive_takeover_retires_the_reserved_head() {
+        use crate::runtime::preview::test_support::ReconciliationTrace;
+
         let mut case = Case::new();
         let run = case.fixture.run.clone();
         let conn = &mut case.fixture.conn;
         let send = |conn: &mut Connection, text| {
             broker::send_message(conn, run.director_member_id, run.member_id, text).unwrap()
         };
-        let head = send(conn, "first").message_id;
+        let mut expected_head = send(conn, "first");
+        let head = expected_head.message_id;
         let next = send(conn, "next");
         let tx = conn.transaction().unwrap();
-        broker::PreviewReservation {
+        let reservation = broker::PreviewReservation {
             recipient: run.member_id,
             message_id: head,
             total: 2,
             written: 0,
-        }
-        .reserve(&tx, NOW)
-        .unwrap();
+        };
+        reservation.reserve(&tx, NOW).unwrap();
+        reservation
+            .complete(&tx, NOW, "2026-10-26T20:00:02.000000+00:00")
+            .unwrap();
         tx.commit().unwrap();
 
+        let reader = Connection::open(conn.path().unwrap()).unwrap();
+        let counters = || {
+            reader
+                .query_row(
+                    "SELECT preview_total,preview_written,preview_reserved_at FROM messages WHERE message_id=?1",
+                    [head],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<String>>(2)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(counters(), (2, 1, Some(NOW.into())));
         let before = rows(conn);
-        let report = case.recover(&mut new_host()).unwrap();
+        let (mut host, clock) = timed_host();
+        let mut trace =
+            ReconciliationTrace::new("member", "recovery_retirement", clock, conn, &expected_head);
+        let report = case.recover(&mut host).unwrap();
         assert_eq!(report.outcome, LiveOrUnreachable);
         assert_eq!(rows(&case.fixture.conn), before);
         case.release();
         case.refuse_commit();
+        assert_eq!(rows(&reader), before);
         case.verify_release();
-        let report = case.recover(&mut new_host()).unwrap();
+        let reserved_at = counters().2.unwrap();
+        let rows_at_retirement = ReconciliationTrace::rows(&reader);
+        let report = case.recover_after_release().unwrap();
         assert_eq!(report.outcome, Recovered);
-        let conn = &case.fixture.conn;
-        let retired = broker::get_message(conn, head).unwrap();
-        assert_eq!(retired.status, broker::MessageStatus::Uncertain);
-        assert_eq!(retired.status_timestamp, NOW);
+        if let Some(trace) = &mut trace {
+            let after_run = storage::get_run(&reader, run.run_id).unwrap();
+            let after_message = broker::get_message(&reader, head).unwrap();
+            trace.observe(
+                "original_binding",
+                json!({
+                    "run_id":run.run_id,"database":run.database_identity_json,
+                    "owner_before":run.owner_epoch,"owner_after":after_run.owner_epoch,
+                    "owner_pid":run.owner_pid,"message_id":head,
+                }),
+            );
+            trace.observe(
+                "retirement_timestamps",
+                json!({
+                    "reserved_at":reserved_at, "attempted_at":null,
+                    "status_timestamp":after_message.status_timestamp, "rows_at_retirement":rows_at_retirement,
+                }),
+            );
+            trace.finish(&case.fixture.conn, b"");
+        }
+        expected_head.status = broker::MessageStatus::Uncertain;
+        expected_head.status_timestamp = NOW.into();
+        assert_eq!(broker::get_message(&reader, head).unwrap(), expected_head);
+        assert_eq!(counters(), (0, 0, None));
         assert_eq!(
-            broker::oldest_queued_message(conn, run.member_id).unwrap(),
+            broker::oldest_queued_message(&reader, run.member_id).unwrap(),
             Some(next)
         );
     }
@@ -1056,18 +1134,55 @@ mod tests {
     }
 
     #[test]
-    fn result_replay_recovers_one_receipt_and_its_inbox_message() {
+    fn result_replay_preserves_first_outcomes_and_inbox_identity_across_takeover() {
         for path in ["retained", "missing"] {
             let mut case = Case::new();
             let queued = deferred_receipt(&case, "prompt:queued", None);
             let stopped = deferred_receipt(&case, "prompt:stopped", Some("runner_stopped"));
             let published = deferred_receipt(&case, "prompt:published", Some("runner_stopped"));
+            let silent = deferred_receipt(&case, "prompt:silent", None);
+            let attempted = deferred_receipt(&case, "prompt:attempted", None);
+            let owner = case.fixture.run.owner();
+            let conn = &mut case.fixture.conn;
+            let settle = storage::test_support::settle_input;
+            settle(
+                conn,
+                &owner,
+                silent,
+                InputState::Ready,
+                NotSubmitted,
+                "audit:cancelled",
+            )
+            .unwrap();
+            let reason = "submission_plan_unavailable";
+            storage::begin_deferred_attempt(
+                conn,
+                &owner,
+                attempted,
+                DeliveryMethod::Fallback,
+                Some(reason),
+            )
+            .unwrap();
+            storage::record_input_uncertain(conn, &owner, attempted, StopCause::ShortWrite)
+                .unwrap();
+            let reconciled = settle(
+                conn,
+                &owner,
+                attempted,
+                InputState::Uncertain,
+                NotSubmitted,
+                "audit:short-write",
+            )
+            .unwrap();
             persist_result(
-                &mut case.fixture.conn,
+                conn,
                 &case.fixture.run,
                 1,
                 storage::input_delivery_result_cause(published, "zero_bytes", None),
             );
+            let original = events(&case).pop().unwrap().event;
+            let message_id = original.message_id.unwrap();
+            let original_message = broker::get_message(&case.fixture.conn, message_id).unwrap();
             if path == "missing" {
                 case.remove_lock();
                 case.refuse_commit();
@@ -1093,11 +1208,204 @@ mod tests {
                     Some("runner_stopped"),
                     "{path}"
                 );
-                for id in [queued, stopped, published] {
+                for id in [queued, stopped, published, attempted] {
                     assert_one_inbox_result(conn, &case.fixture.run, id);
                 }
+                let replayed: Vec<_> = events(&case)
+                    .into_iter()
+                    .map(|view| view.event)
+                    .filter(|event| event.kind == RuntimeEventKind::InputDeliveryResult)
+                    .collect();
+                assert_eq!(replayed.len(), 4, "{path}");
+                assert_eq!(replayed[0], original, "{path}");
+                assert_eq!(
+                    broker::get_message(conn, message_id).unwrap(),
+                    original_message,
+                    "{path}"
+                );
+                let result = replayed
+                    .iter()
+                    .find(|event| event.payload_json["input_id"] == attempted)
+                    .expect(path);
+                assert_eq!(result.payload_json["stage"], "unknown", "{path}");
+                assert_eq!(
+                    result.payload_json["cause"],
+                    json!({"kind":"short_write"}),
+                    "{path}"
+                );
+                assert_eq!(
+                    result.payload_json["delivery"],
+                    json!({"status":"uncertain","method":"fallback","reason":reason}),
+                    "{path}"
+                );
+                assert_eq!(
+                    storage::get_input(conn, attempted).unwrap(),
+                    reconciled,
+                    "{path}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn held_lock_defers_but_verified_replacement_permits_database_only_recovery() {
+        let mut case = described_run();
+        let before = rows(&case.fixture.conn);
+        let mut host = new_host();
+        assert_eq!(case.recover(&mut host).unwrap().outcome, LiveOrUnreachable);
+        assert_eq!(rows(&case.fixture.conn), before);
+        assert!(host.cleanup.is_none());
+
+        case.release();
+        let lock = case.artifacts.paths.owner_lock.clone();
+        let original = lock.with_extension("saved");
+        fs::rename(&lock, &original).unwrap();
+        let mut replacement = super::super::artifacts::open_private(&lock, true).unwrap();
+        use std::io::Write;
+        replacement.write_all(b"replacement lock bytes").unwrap();
+        let descriptor = case.artifacts.paths.descriptor.clone();
+        let bytes = fs::read(&descriptor).unwrap();
+
+        let report = case.recover(&mut host).unwrap();
+        assert_eq!(report.outcome, Recovered);
+        assert_eq!(report.status, RunStatus::Lost);
+        assert!(host.cleanup.is_none());
+        assert_eq!(fs::read(&descriptor).unwrap(), bytes);
+        assert_eq!(fs::read(&lock).unwrap(), b"replacement lock bytes");
+        case.refresh();
+        assert!(case.fixture.run.is_settled());
+        let before = rows(&case.fixture.conn);
+        assert_eq!(case.recover(&mut new_host()).unwrap().outcome, Recovered);
+        assert_eq!(rows(&case.fixture.conn), before);
+    }
+
+    #[test]
+    fn unsafe_owner_lock_leaves_recovery_pending_until_repaired() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        for defect in ["inaccessible file", "symlink"] {
+            let mut case = Case::new();
+            case.open_interaction();
+            case.release();
+            let lock = case.artifacts.paths.owner_lock.clone();
+            let original = lock.with_extension("saved");
+            if defect == "symlink" {
+                fs::rename(&lock, &original).unwrap();
+                symlink(&original, &lock).unwrap();
+            } else {
+                fs::set_permissions(&lock, fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            let before = rows(&case.fixture.conn);
+            let mut host = new_host();
+            let result = case.recover(&mut host);
+            if defect == "symlink" {
+                fs::remove_file(&lock).unwrap();
+                fs::rename(&original, &lock).unwrap();
+            } else {
+                fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            assert!(result.is_err(), "{defect}: {result:?}");
+            assert_eq!(rows(&case.fixture.conn), before, "{defect}");
+            assert!(host.cleanup.is_none(), "{defect}");
+
+            let mut host = new_host();
+            let report = case.recover(&mut host).unwrap();
+            assert_eq!(report.outcome, Recovered, "{defect}");
+            assert!(host.cleanup.is_some(), "{defect}");
+            case.refresh();
+            assert!(case.fixture.run.is_settled(), "{defect}");
+            let before = rows(&case.fixture.conn);
+            assert_eq!(
+                case.recover(&mut new_host()).unwrap().outcome,
+                Recovered,
+                "{defect}"
+            );
+            assert_eq!(rows(&case.fixture.conn), before, "{defect}");
+        }
+    }
+
+    #[test]
+    fn lock_acquisition_database_failure_leaves_the_original_owner_and_events() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut case = Case::new();
+        case.open_interaction();
+        case.release();
+        let before = rows(&case.fixture.conn);
+        let mut host = new_host();
+        let snapshot = snapshot(
+            &mut case.fixture.conn,
+            case.fixture.run.member_id,
+            host.deadline,
+            &host,
+        )
+        .unwrap();
+        let reads = std::sync::Arc::new(AtomicUsize::new(0));
+        let acquired = reads.clone();
+        case.fixture
+            .conn
+            .authorizer(Some(move |context: AuthContext<'_>| match context.action {
+                AuthAction::Read {
+                    table_name: "runtime_database_identity",
+                    column_name: "instance_id",
+                } if acquired.fetch_add(1, Ordering::Relaxed) == 1 => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))
+            .unwrap();
+        let result = recover_snapshot(
+            &mut case.fixture.conn,
+            &case.settings,
+            snapshot,
+            None,
+            &mut host,
+        );
+        case.fixture
+            .conn
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .unwrap();
+        assert!(reads.load(Ordering::Relaxed) >= 2);
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(rows(&case.fixture.conn), before);
+        assert!(host.cleanup.is_none());
+        assert_eq!(case.recover(&mut new_host()).unwrap().outcome, Recovered);
+    }
+
+    #[test]
+    fn lock_evidence_is_rechecked_before_database_only_takeover() {
+        let mut case = Case::new();
+        let lock = case.artifacts.paths.owner_lock.clone();
+        let saved = lock.with_extension("saved");
+        case.release();
+        fs::rename(&lock, &saved).unwrap();
+        let before = rows(&case.fixture.conn);
+
+        let mut host = new_host();
+        host.action = Box::new(move |boundary, _| {
+            if matches!(boundary, RecoveryBoundary::BeforeTakeover) {
+                fs::rename(&saved, &lock).unwrap();
+            }
+        });
+        let result = case.recover(&mut host);
+        assert!(
+            !matches!(&result, Ok(report) if report.outcome != LiveOrUnreachable),
+            "{result:?}"
+        );
+        assert_eq!(rows(&case.fixture.conn), before);
+        assert!(host.cleanup.is_none());
+
+        let mut host = new_host();
+        let report = case.recover(&mut host).unwrap();
+        assert_eq!(report.outcome, Recovered);
+        assert!(host.cleanup.is_some());
+        case.refresh();
+        assert_eq!(
+            events(&case)
+                .iter()
+                .filter(|entry| entry.event.kind == RuntimeEventKind::RunnerLost)
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -1243,8 +1551,7 @@ mod tests {
         let epoch = case.fixture.run.owner_epoch;
         let lost = events(&case)[0].event.clone();
         assert_eq!(lost.kind, RuntimeEventKind::RunnerLost);
-        case.verify_release();
-        let report = case.recover(&mut new_host()).unwrap();
+        let report = case.recover_after_release().unwrap();
         case.refresh();
         assert_eq!(report.outcome, Recovered);
         assert_eq!(case.fixture.run.owner_epoch, epoch + 1);

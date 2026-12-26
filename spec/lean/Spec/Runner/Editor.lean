@@ -328,3 +328,7 @@ attribute [spec_entry] renderLiteral inspect Inspection.verifiedChat Inspection.
   Inspection.compareWithVisibility Inspection.compare
 
 end Runner.Editor
+
+attribute [guide_entry] Runner.Editor.inspect Runner.Editor.renderLiteral
+  Runner.Editor.Inspection.compare Runner.Editor.Inspection.compareWithVisibility
+  Runner.Editor.Inspection.notificationInsertion Runner.Editor.Inspection.cleared

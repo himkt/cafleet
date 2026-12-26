@@ -209,17 +209,8 @@ private theorem requestCloseNonordinary {closer : Closing} (safe : NonordinaryTa
 
 private theorem requestLiteralNonordinary {active : ActiveWrite} (safe : NonordinaryTarget active.target)
     (selected : active.request now = some write) : NonordinaryRequest (.ptyWrite write) := by
-  let cutoff := match active.target with
-    | .ordinary .. => literalCutoff active.deadline
-    | _ => active.deadline
-  change (if now < cutoff && active.offset < active.literal.bytes.length then
-    some ⟨active.target, .literal, active.attempt, active.offset, active.literal.bytes.drop active.offset⟩
-    else none) = some write at selected
-  split at selected
-  · simp only [Option.some.injEq] at selected
-    subst write
-    exact safe
-  · contradiction
+  change NonordinaryTarget write.target
+  rwa [(ActiveWrite.request_matches selected).1]
 
 private theorem closeAdvanceNonordinary {closer next : Closing}
     (safe : NonordinaryTarget closer.target)
@@ -329,7 +320,7 @@ theorem prepareInboxNonordinary (safe : Nonordinary state) :
 private theorem completeNonordinary (safe : Nonordinary state) :
     Nonordinary (completeNotification state turn active part).1 := by
   unfold completeNotification
-  let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.wallStamp⟩
+  let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
   let sender := (state.queued.find? (·.id == part.message)).map (·.sender)
   let enter := sender.map fun sender =>
     {part, sender, attempt := active.write.attempt,
@@ -492,7 +483,7 @@ private theorem advanceNonordinary {active : Notification} (safe : Nonordinary s
         subst next
         rfl
     have stampedWrite (next : Notification) :
-        (if next.attemptedAt.isSome then next else {next with attemptedAt := some turn.wallStamp}).write =
+        (if next.attemptedAt.isSome then next else {next with attemptedAt := some turn.previewAttemptStamp}).write =
           next.write := by
       split <;> rfl
     have targetSafe {next : Notification} (same : next.write = active.write) :

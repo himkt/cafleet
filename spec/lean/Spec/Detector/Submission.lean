@@ -107,14 +107,16 @@ structure Verification where
   accepted : Bool := false
   deriving BEq, Repr
 
+def corroborateBare (clearedAt : Option Nat) (evaluatedAt : Nat) : Verification :=
+  let first := clearedAt.getD evaluatedAt
+  ⟨some first, first + 50 ≤ evaluatedAt⟩
+
 def verifySubmission (cutoff : Nat) (state : Verification) (sample : VerificationSample) : Verification :=
   if state.accepted then state
   else if !sample.healthy || !sample.afterSubmitOutput || sample.acquiredAt > sample.evaluatedAt ||
       sample.evaluatedAt ≥ cutoff || sample.acquiredAt ≥ cutoff || sample.retention != .clear then {}
   else if sample.newMeasuredInteraction || (!sample.blocking && sample.suggestion) then ⟨none, true⟩
-  else if sample.bare && !sample.blocking then
-    let first := state.clearedAt.getD sample.evaluatedAt
-    ⟨some first, first + 50 ≤ sample.evaluatedAt⟩
+  else if sample.bare && !sample.blocking then corroborateBare state.clearedAt sample.evaluatedAt
   else {}
 
 theorem submit_at_reserve (now : Nat) : maySubmit now (now + 2250) true true = true := by
@@ -129,3 +131,6 @@ attribute [spec_entry] selectStages explicitFit notificationFitFor notificationF
   verifySubmission submit_at_reserve submit_below_reserve
 
 end Detector
+
+attribute [guide_entry] Detector.explicitFit Detector.notificationFit Detector.selectStages
+  Detector.verifySubmission

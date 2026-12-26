@@ -72,33 +72,63 @@ def requireDirector (inv : Invocation) : Execution Unit := do
     throw (Failure.app
       s!"'cafleet {command}' is a Director-only command and member {director} is not the root Director of fleet {fleet}; send the request to your Director.")
 
-def prepareInvocation (host : CommonHost) (inv : Invocation) : Execution Invocation := do
+inductive PreparedInvocation where
+  | launch (inv : Invocation)
+  | press (inv : Invocation) (keys : List Multiplexer.Key)
+  | database (inv : Invocation) (selected : Config.Settings)
+
+def prepareDispatch (host : CommonHost) (inv : Invocation) : Execution PreparedInvocation := do
   if inv.command == .launch then
     if (← inv.requiredText "<COMMAND>").isEmpty then
       throw (Failure.usage "cafleet launch requires a command after --")
-    return inv
+    return .launch inv
   let selected ← settings host inv
-  if inv.command == .memberPress then
-    let _ ← liftExcept ((Multiplexer.parseKeys (inv.texts "<KEY>")).mapError Failure.usage)
-  if inv.command == .doctor || inv.command == .setup || inv.command == .memberRun then return inv
+  let pressKeys ← if inv.command == .memberPress then
+    some <$> liftExcept ((Multiplexer.parseKeys (inv.texts "<KEY>")).mapError Failure.usage)
+    else pure none
+  if inv.command == .doctor || inv.command == .setup || inv.command == .memberRun then
+    return .database inv selected
   openInvocation host inv selected
   requireDirector inv
+  if let some keys := pressKeys then return .press inv keys
   if inv.command == .memberExec then
     let body ← resolveExec host inv
     let args := inv.arguments.filter fun (name, _) => name != "--file" && name != "<COMMAND>"
-    return { inv with arguments := args ++ [("<COMMAND>", .text body)] }
-  return inv
+    return .database { inv with arguments := args ++ [("<COMMAND>", .text body)] } selected
+  return .database inv selected
+
+def prepareInvocation (host : CommonHost) (inv : Invocation) : Execution Invocation := do
+  match ← prepareDispatch host inv with
+  | .launch inv | .press inv _ | .database inv _ => pure inv
+
+inductive MessageStatementFailure where
+  | rolledBack (cause : Broker.Error)
+  | active (cause : Broker.Error) (cleanup : Except Broker.Error Unit)
 
 structure MessageEvidence where
   beginWrite : Option (Except Broker.Error Unit) := none
   commit : Option Broker.CommitObservation := none
+  statement : Option (Except MessageStatementFailure Unit) := none
 
 private def messageRow (row : Storage.Message) : Formatting.Message :=
   ⟨row.id, row.sender, row.recipient, row.createdAt, row.status.asText, row.statusTimestamp, row.text⟩
 
-@[spec_entry] def readPublicMessage (host : CommonHost) (inv : Invocation)
+private def requireMessageStatement (evidence : MessageEvidence) : Execution Unit := do
+  let some statement := evidence.statement |
+    throw (Failure.missingEvidence "message write statement result")
+  match statement with
+  | .ok () => pure ()
+  | .error (.rolledBack cause) => throw (brokerFailure cause)
+  | .error (.active cause cleanup) =>
+    request "roll back SQLite transaction" []
+    match cleanup with
+    | .ok () => throw (brokerFailure cause)
+    | .error cleanupCause =>
+      modify fun state => { state with messageRollbackUnconfirmed := true }
+      throw (Failure.app s!"{brokerDetail cause}\nfailed to roll back message transaction: {brokerDetail cleanupCause}")
+
+private def readPublicMessageSelected (host : CommonHost) (selected : Config.Settings)
     (rows : Storage.Rows) (id : Int) : Execution Storage.Message := do
-  let selected ← appResult (Config.selectDatabase host.environment host.release.version inv.databaseUrl)
   let path ← appResult (Storage.databasePath selected.databaseURL)
   let database ← databaseEvidence host path
   match database.messageReads.filter (fun entry => entry.1 == id) with
@@ -108,7 +138,13 @@ private def messageRow (row : Storage.Message) : Formatting.Message :=
     storageResult (Storage.decodeMessageRead id columns)
   | _ => throw (Failure.missingEvidence s!"ambiguous database read for message {id}")
 
-def messageCommand (host : CommonHost) (evidence : MessageEvidence) (inv : Invocation) :
+@[spec_entry] def readPublicMessage (host : CommonHost) (inv : Invocation)
+    (rows : Storage.Rows) (id : Int) : Execution Storage.Message := do
+  let selected ← appResult (Config.selectDatabase host.environment host.release.version inv.databaseUrl)
+  readPublicMessageSelected host selected rows id
+
+private def messageCommandWithRead (host : CommonHost) (evidence : MessageEvidence) (inv : Invocation)
+    (readMessage : Storage.Rows → Int → Execution Storage.Message) :
     Execution Nat := do
   let db := (← get).storage
   let json := inv.flag "--json"
@@ -116,7 +152,7 @@ def messageCommand (host : CommonHost) (evidence : MessageEvidence) (inv : Invoc
   | .messageShow =>
     let id ← inv.requiredInteger "<MESSAGE_ID>"
     request "read message" [toString id]
-    let row ← readPublicMessage host inv db id
+    let row ← readMessage db id
     emit host (Formatting.message (messageRow row) json)
     return 0
   | .messageSend =>
@@ -131,6 +167,7 @@ def messageCommand (host : CommonHost) (evidence : MessageEvidence) (inv : Invoc
     | .error cause => pure (Broker.finish db (.error cause) .confirmed)
     | .ok () => do
       request "validate and insert message" [toString sender, toString recipient, body]
+      requireMessageStatement evidence
       let candidate := Broker.send db sender recipient body stamp
       match candidate with
       | .error cause =>
@@ -149,6 +186,14 @@ def messageCommand (host : CommonHost) (evidence : MessageEvidence) (inv : Invoc
     emit host (Formatting.sentMessage (messageRow row) json)
     return 0
   | _ => throw (Failure.missingEvidence "message command routing")
+
+def messageCommand (host : CommonHost) (evidence : MessageEvidence) (inv : Invocation) :
+    Execution Nat :=
+  messageCommandWithRead host evidence inv (readPublicMessage host inv)
+
+def messageCommandSelected (host : CommonHost) (evidence : MessageEvidence) (inv : Invocation)
+    (selected : Config.Settings) : Execution Nat :=
+  messageCommandWithRead host evidence inv (readPublicMessageSelected host selected)
 
 structure SetupEvidence where
   fault : Option Release.SetupFault := none
@@ -184,6 +229,7 @@ private def setupBackend (value : String) : Execution Config.Backend :=
       phase init.applySchema
       request "insert database version" [absolute, "1", version]
       phase init.insertVersion
+      request "validate setup candidate" [absolute]
       storageResult (Storage.requireCurrent path version observed.initialized)
       request "commit setup transaction" [absolute]
       phase init.commit
@@ -196,7 +242,6 @@ private def setupBackend (value : String) : Execution Config.Backend :=
     modify fun state => { state with initializedDatabase := some (absolute, observed.initialized) }
   else
     request "roll back setup transaction" [absolute]
-  request "revalidate database schema" [absolute]
   return applied
 
 private def setupParent (path : String) : Option String := do
@@ -209,10 +254,11 @@ private def setupParent (path : String) : Option String := do
   else
     some parent
 
-def setupCommand (host : CommonHost) (evidence : SetupEvidence) (inv : Invocation) :
+def setupCommandSelected (host : CommonHost) (evidence : SetupEvidence) (inv : Invocation)
+    (database : Config.Settings) :
     Execution Nat := do
   let version := host.release.version
-  let database ← appResult (Config.selectDatabase host.environment version inv.databaseUrl)
+  let _ ← appResult (Config.home host.environment)
   let path ← appResult (Storage.databasePath database.databaseURL)
   let observed ← databaseEvidence host path
   let absolute := host.resolvePath path
@@ -229,21 +275,34 @@ def setupCommand (host : CommonHost) (evidence : SetupEvidence) (inv : Invocatio
     | .empty => initializeSetup absolute path version observed
     | .absent => throw (storageFailure .missingDatabase)
     | .incompatible => throw (storageFailure (.incompatible path))
+  request "revalidate database schema" [absolute]
+  let some live := observed.liveRead |
+    throw (Failure.missingEvidence "setup database live read")
+  storageResult (Storage.requireCurrent path version live)
   let embedded ← appResult (Release.embed host.release)
   let selected ← (inv.texts "--coding-agent").mapM setupBackend
-  if let some ⟨_, .stdout _, _⟩ := evidence.fault then
-    throw (Failure.missingEvidence "setup stdout outcome in CommonHost.stdoutWrites")
+  if let some fault := evidence.fault then
+    if let .stdout _ := fault.effect then
+      throw (Failure.missingEvidence "setup stdout outcome in CommonHost.stdoutWrites")
   let executable := match host.executableResolutionError with
     | none => .ok host.canonicalExecutable
     | some cause => .error cause
-  let plan := Release.setupPlan host.release embedded
-    ⟨host.environment, inv.databaseUrl, selected, executable⟩ initialized evidence.fault evidence.initialTargets
+  let plan := Release.setupPlanWithSelection host.release embedded
+    ⟨host.environment, inv.databaseUrl, selected, executable⟩ (.ok database) initialized
+    evidence.fault evidence.initialTargets
+  if evidence.fault.isSome && !plan.faultApplied then
+    throw (Failure.missingEvidence "valid setup fault at the requested filesystem operation")
   for effect in plan.effects do
     match effect with
     | .stdout text => emitBytes host text.toUTF8
     | action => record (.setup action)
   if let some cause := plan.error then throw (Failure.app cause)
   return 0
+
+def setupCommand (host : CommonHost) (evidence : SetupEvidence) (inv : Invocation) :
+    Execution Nat := do
+  let database ← appResult (Config.selectDatabase host.environment host.release.version inv.databaseUrl)
+  setupCommandSelected host evidence inv database
 
 def rejectSyntax (host : CommonHost) (diagnostic : Diagnostic) : Execution Nat := do
   match diagnostic with
@@ -265,3 +324,6 @@ attribute [spec_entry] settings openInvocation requireDirector prepareInvocation
   setupCommand rejectSyntax
 
 end Cli
+
+attribute [guide_entry] Cli.settings Cli.rejectSyntax Cli.requireDirector Cli.prepareInvocation
+  Cli.setupCommand Cli.openInvocation Cli.initializeSetup Cli.messageCommand Cli.readPublicMessage

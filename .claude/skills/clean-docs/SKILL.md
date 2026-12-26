@@ -71,7 +71,7 @@ Read the rest of each profile. These prose exceptions leave
 
 | Surface | In scope | Untouchable |
 |---|---|---|
-| `docs/`, `README.md`, `spec/SPEC.md`, skills, rules | prose structure and wording | specification guide headings and declaration links, exact literals and command examples, IMPORTANT / lossless-rule lines, backend-neutral base/overlay separation |
+| `docs/`, `README.md`, `spec/SPEC.md`, skills, rules | prose structure and wording | specification guide headings and links to `[guide_entry]` declarations, exact literals and command examples, IMPORTANT / lossless-rule lines, backend-neutral base/overlay separation |
 | source code | comments, docstrings, affirmative-workflow P4 fallback sites | flags, options, columns, code paths, log/user-facing/error strings |
 | tests | comments, docstrings, sentinel framing | all logic, assertions, fixtures, parametrizations, names |
 

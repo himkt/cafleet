@@ -264,28 +264,93 @@ pub(crate) fn has_unresolved_ordinary_attempt(
 pub(crate) fn requeue_zero_byte_immediate(
     conn: &mut Connection,
     owner: &RunOwner,
-    input_id: i64,
+    prior: &InputOperation,
     defer_reason: &str,
 ) -> Result<InputOperation, CafleetError> {
     owned_transaction(conn, owner, |conn, run| {
-        let input = owned_input(conn, run, input_id)?;
+        let input = owned_input(conn, run, prior.input_id)?;
         require(
-            input.state == InputState::InProgress && input.deferred_at.is_none(),
+            input == *prior && input.state == InputState::InProgress && input.deferred_at.is_none(),
             "member_input_operations.state",
-            "only an immediate ordinary attempt returns to the queue",
+            "the pinned immediate ordinary attempt must remain unchanged before requeue",
         )?;
         let now = now_stamp();
         update_input(
             conn,
-            input_id,
+            input.input_id,
             "UPDATE member_input_operations SET state='ready',updated_at=?1,delivery_method=NULL,delivery_reason=NULL,deferred_at=?1,defer_reason=?2 WHERE input_id=?3 AND state='in_progress'",
-            params![now, defer_reason, input_id],
+            params![now, defer_reason, input.input_id],
             CAS_FAILED,
         )
     })
 }
 
 pub(crate) type UnpublishedDeliveryResult = (i64, &'static str, Option<StopCause>);
+
+pub(crate) struct FirstDeliveryResult {
+    pub(crate) delivery: DeliveryProjection,
+    pub(crate) stage: &'static str,
+    pub(crate) cause: Option<StopCause>,
+}
+
+pub(crate) fn first_delivery_result(
+    input: &InputOperation,
+    stage: Option<&'static str>,
+) -> Result<Option<FirstDeliveryResult>, CafleetError> {
+    validate_input_fields(input)?;
+    let method = input.delivery_method;
+    let reason = input.delivery_reason.clone();
+    let observed_stage = stage.unwrap_or("unknown");
+    let (status, stage) = if input.stop_cause.is_some() {
+        require(
+            method.is_some(),
+            "delivery_method",
+            "a stopped attempt retains its selection",
+        )?;
+        (DeliveryStatus::Uncertain, observed_stage)
+    } else if input.deferred_at.is_none() || input.state == InputState::Ready {
+        return Ok(None);
+    } else {
+        match (input.state, input.disposition, method) {
+            (InputState::Settled, Some(InputDisposition::NotSubmitted), None) => {
+                if reason.is_none() {
+                    require(
+                        input
+                            .evidence_ref
+                            .as_ref()
+                            .is_some_and(|evidence| !evidence.trim().is_empty()),
+                        "evidence_ref",
+                        "an explicitly cancelled queue entry requires reconciliation evidence",
+                    )?;
+                    return Ok(None);
+                }
+                require(
+                    input.evidence_ref.is_none(),
+                    "evidence_ref",
+                    "automatic cancellation has a delivery reason",
+                )?;
+                (DeliveryStatus::NotSubmitted, "zero_bytes")
+            }
+            (InputState::Accepted, _, _)
+            | (InputState::Settled, Some(InputDisposition::Submitted), _) => {
+                (DeliveryStatus::Submitted, "submitted")
+            }
+            (InputState::Settled, Some(InputDisposition::NotSubmitted), Some(_)) => {
+                (DeliveryStatus::NotSubmitted, observed_stage)
+            }
+            _ => (DeliveryStatus::Uncertain, observed_stage),
+        }
+    };
+    Ok(Some(FirstDeliveryResult {
+        delivery: DeliveryProjection {
+            status,
+            method,
+            reason,
+        },
+        stage,
+        cause: input.stop_cause,
+    }))
+}
 
 pub(crate) fn unpublished_delivery_results(
     conn: &Connection,
@@ -309,23 +374,9 @@ pub(crate) fn unpublished_delivery_results(
     let mut results = Vec::new();
     for input_id in ids {
         let input = get_input(conn, input_id)?;
-        if input.deferred_at.is_none() && input.stop_cause.is_some() {
-            results.push((input_id, "unknown", input.stop_cause));
-            continue;
+        if let Some(result) = first_delivery_result(&input, None)? {
+            results.push((input_id, result.stage, result.cause));
         }
-        let delivery = input.delivery();
-        let stage = match delivery.status {
-            DeliveryStatus::Submitted => "submitted",
-            DeliveryStatus::NotSubmitted => "zero_bytes",
-            DeliveryStatus::Uncertain => "unknown",
-            DeliveryStatus::Queued | DeliveryStatus::Held | DeliveryStatus::NotApplicable => {
-                continue;
-            }
-        };
-        let stop_cause = input
-            .stop_cause
-            .filter(|_| delivery.status == DeliveryStatus::Uncertain);
-        results.push((input_id, stage, stop_cause));
     }
     Ok(results)
 }
@@ -652,7 +703,23 @@ pub(super) fn settle_input_in_transaction(
         "member_input_operations.state",
         "input state changed",
     )?;
+    if needs_submitted_result(&input, disposition) {
+        require(
+            submitted_result_committed(conn, &input)?,
+            "input_id",
+            "the first submitted delivery result must be committed before reconciliation",
+        )?;
+    }
     settle(conn, input_id, expected, disposition, Some(evidence_ref))
+}
+
+pub(crate) fn needs_submitted_result(
+    input: &InputOperation,
+    disposition: InputDisposition,
+) -> bool {
+    input.deferred_at.is_some()
+        && input.state == InputState::Accepted
+        && disposition != InputDisposition::Submitted
 }
 
 fn settle(
@@ -704,6 +771,11 @@ pub(crate) fn settle_owned_input_in_transaction(
         "input settlement requires an active ownership transaction",
     )?;
     let run = validate_owner(conn, owner)?;
+    require(
+        owned_input(conn, &run, expected_input.input_id)? == *expected_input,
+        "input_id",
+        "the pinned input must remain unchanged before reconciliation",
+    )?;
     settle_input_in_transaction(
         conn,
         &run,
@@ -771,12 +843,13 @@ mod tests {
     }
 
     #[test]
-    fn deferred_reconciliation_preserves_the_attempt_and_replays_only_zero_bytes() {
+    fn deferred_reconciliation_preserves_the_original_stop_for_replay() {
         let mut fixture = Fixture::new();
         let owner = fixture.activate();
-        let id = fixture.input(&owner, "fallback", InputKind::Exec).input_id;
+        let prior = fixture.input(&owner, "fallback", InputKind::Exec);
+        let id = prior.input_id;
         let conn = &mut fixture.conn;
-        requeue_zero_byte_immediate(conn, &owner, id, "interaction_open").unwrap();
+        requeue_zero_byte_immediate(conn, &owner, &prior, "interaction_open").unwrap();
         let reason = Some("submission_plan_unavailable");
         let method = DeliveryMethod::Fallback;
         begin_deferred_attempt(conn, &owner, id, method, reason).unwrap();
@@ -806,7 +879,7 @@ mod tests {
         );
         assert_eq!(
             unpublished_delivery_results(&reader, owner.run_id).unwrap(),
-            [(id, "zero_bytes", None)]
+            [(id, "unknown", Some(StopCause::ShortWrite))]
         );
     }
 
@@ -866,9 +939,11 @@ mod tests {
             held.delivery(),
             projection(DeliveryStatus::Held, None, Some("zero_bytes_ready"))
         );
-        let id = fixture.input(&owner, "queue", InputKind::Prompt).input_id;
+        let prior = fixture.input(&owner, "queue", InputKind::Prompt);
+        let id = prior.input_id;
         let reason = "interaction_open";
-        let queued = requeue_zero_byte_immediate(&mut fixture.conn, &owner, id, reason).unwrap();
+        let queued =
+            requeue_zero_byte_immediate(&mut fixture.conn, &owner, &prior, reason).unwrap();
         assert_eq!(
             queued.delivery(),
             projection(DeliveryStatus::Queued, None, Some(reason))

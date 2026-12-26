@@ -2,10 +2,10 @@ use crate::assets::agent_paths;
 use crate::assets::install_agent;
 use crate::broker::fleets::visit_live_director_placements;
 use crate::broker::runtime::RunRecord;
+use crate::cli::database_option;
 use crate::cli::delivery::{Delivery, Source};
 use crate::cli::member::ObservationProbe;
 use crate::cli::member::probe_observation;
-use crate::cli::shell_word;
 use crate::coding_agent::CodingAgent;
 use crate::coding_agent::SpawnProbe;
 use crate::config::EnvLookup;
@@ -45,12 +45,21 @@ pub(crate) struct SetupArgs {
 }
 
 pub(crate) fn run(settings: &Settings, args: SetupArgs) -> Result<(), CafleetError> {
-    prepare_database(settings)?;
     let home = crate::config::home_dir()?;
+    prepare_database(settings)?;
     install_selected(&args.coding_agent, &crate::config::process_env, &home)
 }
 
 fn prepare_database(settings: &Settings) -> Result<(), CafleetError> {
+    prepare_database_with(settings, |live| {
+        db::classify_selected_schema(live, &settings.database_url).require_current()
+    })
+}
+
+fn prepare_database_with(
+    settings: &Settings,
+    validate_live: impl FnOnce(&rusqlite::Connection) -> Result<(), CafleetError>,
+) -> Result<(), CafleetError> {
     let path = crate::db::database_path(&settings.database_url)?;
     let db_file = Path::new(path);
     if let Some(parent) = db_file.parent().filter(|path| !path.as_os_str().is_empty()) {
@@ -65,20 +74,17 @@ fn prepare_database(settings: &Settings) -> Result<(), CafleetError> {
         _ => preflight.require_current()?,
     }
     let mut conn = crate::db::connect(&settings.database_url)?;
-    let schema = crate::db::classify_selected_schema(&conn, &settings.database_url);
-    match schema {
-        SchemaState::Missing => {
-            crate::db::initialize(&mut conn, &settings.database_url)?;
-            crate::db::classify_selected_schema(&conn, &settings.database_url).require_current()?;
-            crate::cli::write_output(&format!("Initialized database at {}.", db_file.display()))?;
-        }
-        SchemaState::Current => crate::cli::write_output(&format!(
-            "Database already initialized at {}.",
-            db_file.display()
-        ))?,
-        _ => schema.require_current()?,
-    }
-    Ok(())
+    let outcome = match db::classify_selected_schema(&conn, &settings.database_url) {
+        SchemaState::Missing => db::initialize(&mut conn, &settings.database_url)?,
+        SchemaState::Current => db::Initialization::AlreadyCurrent,
+        schema => return schema.require_current(),
+    };
+    validate_live(&conn)?;
+    let prefix = match outcome {
+        db::Initialization::Applied => "Initialized database at",
+        db::Initialization::AlreadyCurrent => "Database already initialized at",
+    };
+    crate::cli::write_output(&format!("{prefix} {}.", db_file.display()))
 }
 
 fn install_selected(
@@ -1052,9 +1058,7 @@ fn gap_age(since: &str, now: Timestamp) -> Duration {
 }
 
 fn recovery_hint(member_id: i64, database_url: Option<&str>) -> String {
-    let suffix = database_url.map_or_else(String::new, |url| {
-        format!(" --database-url {}", shell_word(url))
-    });
+    let suffix = database_option(database_url);
     format!(
         "inspect with `cafleet member show {member_id} --json{suffix}`; if it does not recover, run `cafleet member delete {member_id}{suffix}` and create a replacement member"
     )
@@ -1418,6 +1422,21 @@ mod tests {
     }
 
     #[test]
+    fn setup_rejects_invalid_home_before_initializing_an_explicit_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("new");
+        let settings = Settings::for_database(&parent.join("registry.db"));
+        for home in ["", "relative"] {
+            let (output, _) = isolated_cli_with(&settings, &["setup"], &[], &[("HOME", home)]);
+            assert_eq!(output.status.code(), Some(1), "HOME={home:?}: {output:?}");
+            assert!(output.stdout.is_empty(), "HOME={home:?}: {output:?}");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(stderr.contains("HOME must be an absolute path"), "{stderr}");
+            assert!(!parent.exists(), "HOME={home:?}");
+        }
+    }
+
+    #[test]
     fn setup_preserves_completed_steps_and_skips_unselected_configuration_on_retry() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("registry.db");
@@ -1454,6 +1473,64 @@ mod tests {
         assert_eq!(output.matches("claude: installed ").count(), 1);
         assert_eq!(fs::read(skill).unwrap(), original);
         assert!(!dir.path().join(".config/opencode").exists());
+    }
+
+    const SETUP_MARKER: &str = "setup output begins";
+    const SETUP_DATABASE_PATH: &str = "CAFLEET_TEST_SETUP_DATABASE_PATH";
+
+    #[test]
+    #[ignore = "owned setup live-read subprocess entry"]
+    fn setup_live_read_child() {
+        let path = std::env::var_os(SETUP_DATABASE_PATH).unwrap();
+        let settings = Settings::for_database(Path::new(&path));
+        println!("{SETUP_MARKER}");
+        let error = prepare_database_with(&settings, |conn| {
+            assert!(conn.is_autocommit());
+            let reader = rusqlite::Connection::open(&path).unwrap();
+            assert_eq!(
+                db::test_support::table_rows(&reader, "SELECT * FROM cafleet_database").len(),
+                1
+            );
+            Err(CafleetError::App(
+                "database error: live setup read failed".into(),
+            ))
+        })
+        .unwrap_err();
+        eprintln!("Error: {error}");
+        std::process::exit(error.exit_code());
+    }
+
+    #[test]
+    fn setup_reports_live_read_failure_without_printing_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.db");
+        for outcome in ["applied", "already current"] {
+            let output = run_test_child(
+                Command::new(std::env::current_exe().unwrap()).env(SETUP_DATABASE_PATH, &path),
+                test_path!(setup_live_read_child),
+            );
+            assert_eq!(output.status.code(), Some(1), "{outcome}: {output:?}");
+            assert_eq!(
+                output.stderr, b"Error: database error: live setup read failed\n",
+                "{outcome}"
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(
+                stdout.split_once(&format!("{SETUP_MARKER}\n")).unwrap().1,
+                "",
+                "{outcome}"
+            );
+        }
+        let retry = setup(&path, &["setup", "--coding-agent", "claude"], false);
+        assert!(retry.status.success(), "{retry:?}");
+        assert!(
+            String::from_utf8(retry.stdout)
+                .unwrap()
+                .starts_with(&format!(
+                    "Database already initialized at {}.\n",
+                    path.display()
+                ))
+        );
     }
 
     const DOCTOR_DB: &str = "CAFLEET_TEST_DOCTOR_DB";
@@ -1767,6 +1844,58 @@ esac"#,
             );
             assert_eq!(terminal, expected_terminal_report(&checks, false), "{case}");
         }
+    }
+
+    #[test]
+    fn doctor_round_trips_the_database_path_and_probes_path_entries_as_os_strings() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let original = installed(home.path());
+        let path = original.with_file_name("team\nregistry.db");
+        fs::rename(&original, &path).unwrap();
+        let bin = home.path().join("bin");
+        let raw_bin = home
+            .path()
+            .join(OsString::from_vec(b"native-\xff".to_vec()));
+        let version = match fs::create_dir(&raw_bin) {
+            Ok(()) => {
+                executable_stub(
+                    &raw_bin,
+                    "codex",
+                    "test \"$1\" = '--version' || exit 2\necho 0.177.5",
+                );
+                "0.177.5"
+            }
+            Err(error) if error.raw_os_error() == Some(nix::libc::EILSEQ) => "0.177.4",
+            Err(error) => panic!("create native executable directory: {error}"),
+        };
+        let search_path = std::env::join_paths([raw_bin, bin]).unwrap();
+        let run = |format| {
+            let mut command = doctor_command(&path, format, None);
+            command.env("PATH", &search_path);
+            let output = run_test_child(&mut command, test_path!(doctor_child));
+            doctor_output(output, 0, "LF database path and native PATH")
+        };
+        let checks: Vec<Value> = serde_json::from_str(&run(DoctorFormat::Json)).unwrap();
+        let detail = |name| {
+            checks.iter().find(|check| check["name"] == name).unwrap()["detail"]
+                .as_str()
+                .unwrap()
+        };
+        let expected = format!("cafleet {} at {}", crate::cli::VERSION, path.display());
+        assert_eq!(detail("database"), expected);
+        assert_eq!(
+            detail("codex.version"),
+            format!("{version} supports Director PTY delivery")
+        );
+        let text = run(DoctorFormat::Text);
+        assert!(
+            text.lines()
+                .any(|line| line == format!("ok database: {}", expected.replace('\n', "\\n")))
+        );
+        assert!(!text.contains("team\nregistry.db"));
     }
 
     #[test]
@@ -2089,6 +2218,45 @@ esac"#,
             checks[1].detail.contains("geometry=unavailable"),
             "{checks:?}"
         );
+    }
+
+    #[test]
+    fn doctor_uses_the_latest_run_before_filtering_terminal_members() {
+        use crate::broker::runtime::test_support::{Fixture as Runs, create_run};
+
+        let home = tempfile::tempdir().unwrap();
+        let path = installed(home.path());
+        let settings = Settings::for_database(&path);
+        let mut conn = crate::db::connect(&settings.database_url).unwrap();
+        let (fleet, director) =
+            crate::broker::fleets::test_support::create_fleet_fixture(&mut conn, "doctor-runs");
+        let register = crate::broker::members::test_support::register;
+        let worker = register(&mut conn, fleet, "worker", Some("%2"));
+        let pending = register(&mut conn, fleet, "pending", None);
+        let mut spec = Runs::spec(&conn, fleet, director, worker);
+        let prior = create_run(&mut conn, &spec).unwrap();
+        let fail = "UPDATE member_runs SET status='failed' WHERE run_id=?1";
+        conn.execute(fail, [prior.run_id]).unwrap();
+        spec.launch_nonce = "b".repeat(64);
+        spec.runtime_path.push_str("-new");
+        let current = create_run(&mut conn, &spec).unwrap();
+        conn.execute(fail, [current.run_id]).unwrap();
+        conn.execute(
+            "UPDATE member_runs SET status='starting' WHERE run_id=?1",
+            [prior.run_id],
+        )
+        .unwrap();
+
+        let checks = rows(&path, 0);
+        for member in [worker, pending] {
+            let prefix = format!("member.{member}.");
+            assert!(
+                checks
+                    .iter()
+                    .all(|check| !check["name"].as_str().unwrap().starts_with(&prefix)),
+                "{checks:?}"
+            );
+        }
     }
 
     #[test]

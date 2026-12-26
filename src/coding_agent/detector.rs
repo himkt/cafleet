@@ -2354,6 +2354,7 @@ mod tests {
 
         #[test]
         fn migrated_screens_replay_every_recorded_entry_point() {
+            let mut replayed = Vec::new();
             for (backend, file) in bundled_corpus() {
                 for (id, screen) in file["screens"].as_object().unwrap() {
                     let context = format!("{} / {id}", backend.name());
@@ -2366,7 +2367,13 @@ mod tests {
                     {
                         panic!("{context}: {field} differs");
                     }
+                    replayed.push(id);
                 }
+            }
+            if let Some(destination) = std::env::var_os("CAFLEET_NATIVE_SCREEN_IDS") {
+                replayed.sort_unstable();
+                std::fs::write(destination, serde_json::to_vec(&replayed).unwrap())
+                    .expect("write replayed native screen IDs");
             }
         }
 
@@ -2558,6 +2565,55 @@ mod tests {
                 validate_citations(&files),
                 Err(format!("codex: missing required citation {subject}")),
             );
+        }
+
+        #[test]
+        fn editor_footer_and_permission_box_mutations_revoke_recorded_evidence() {
+            let cases = [
+                (
+                    "codex-0.171.0-preview-stalls-goal-staged-tmux-120-1",
+                    43,
+                    "(0s)",
+                    "(0x)",
+                    "codex-composer-text",
+                    None,
+                ),
+                (
+                    "opencode-2.2.7-allow-pre-stage-tmux-120-1",
+                    23,
+                    "█",
+                    "X",
+                    "opencode-shell-permission",
+                    Some("opencode-shell-allow-once"),
+                ),
+            ];
+            for (id, row, old, new, rule, answer) in cases {
+                let (backend, file) = bundled_file(id);
+                let original = &file["screens"][id];
+                let mut changed = original.clone();
+                let line = original["lines"][row].as_str().unwrap();
+                let replacement = line.replace(old, new);
+                assert_ne!(replacement, line, "{id}");
+                changed["lines"][row] = Value::String(replacement);
+
+                for (label, screen, expected) in
+                    [("original", original, true), ("mutated", &changed, false)]
+                {
+                    let observed = expected_observation(backend, screen).unwrap();
+                    assert_eq!(
+                        observed["observe"]["rule_id"] == rule,
+                        expected,
+                        "{id}: {label}"
+                    );
+                    if let Some(answer) = answer {
+                        assert_eq!(
+                            observed["answers"].get(answer).is_some(),
+                            expected,
+                            "{id}: {label}"
+                        );
+                    }
+                }
+            }
         }
 
         #[test]

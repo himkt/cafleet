@@ -255,3 +255,6 @@ attribute [spec_entry] beforeSubmit prefixCase commonStart scenarioCase verifyBe
   verifyRelease accepted accepted_successor successor
 
 end Runner.Multipart
+
+attribute [guide_entry] Runner.Multipart.accepted_successor Runner.Multipart.verifyBeforeSubmit
+  Runner.Multipart.verify Runner.Multipart.verifyRelease

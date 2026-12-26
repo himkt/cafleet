@@ -211,14 +211,6 @@ theorem foldl_lateReply_unawaited (turn : Turn) (allow : Bool) (replies : List R
     simpa only [List.foldl_cons, lateReply_unawaited initial.1 turn reply allow (fresh reply (by simp)),
       List.append_nil] using ih (fun later member => fresh later (by simp [member]))
 
-theorem ActiveWrite.request_matches {active : ActiveWrite} {now : Nat} {write : WriteRequest}
-    (issued : active.request now = some write) :
-    write.target = active.target ∧ write.stage = .literal ∧ write.attempt = active.attempt ∧
-      write.offset = active.offset ∧ write.bytes = active.literal.bytes.drop active.offset := by
-  cases target : active.target <;> simp only [ActiveWrite.request, target] at issued <;> split at issued
-  all_goals simp only [Option.some.injEq, reduceCtorEq] at issued
-  all_goals rw [← issued]; exact ⟨rfl, rfl, rfl, rfl, rfl⟩
-
 theorem request_outstanding_literal (state : State) (turn : Turn) (write : WriteRequest)
     (active : Notification)
     (checked : ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)
@@ -270,7 +262,7 @@ theorem advanceNotification_issued (state : State) (turn : Turn) (active : Notif
     let preview : ValidatedPreview state.scenario.owner turn.owner turn.paneLocked :=
       ⟨active.reservation, state.queued, state.queueSnapshot, validated, verified, locked⟩
     let stamped := if checkedActive.attemptedAt.isSome then checkedActive
-      else { checkedActive with attemptedAt := some turn.wallStamp }
+      else { checkedActive with attemptedAt := some turn.previewAttemptStamp }
     let attemptEvidence := stamped.attemptedAt.map fun attemptedAt =>
       (⟨stamped.reservation, attemptedAt⟩ : Queue.Attempt)
     let issuing := { state with notification := some stamped, attemptEvidence }
@@ -406,3 +398,5 @@ theorem messageAttemptSeen_fresh (part : MessagePart) (writes : List WriteRecord
   exact (Nat.ne_of_lt older) (congrArg Prod.snd identity)
 
 end Runner
+
+attribute [guide_entry] Runner.State.literalAuthority

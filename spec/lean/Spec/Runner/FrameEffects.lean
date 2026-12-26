@@ -251,7 +251,7 @@ private theorem completeNotification_ordinary (state : State) (turn : Turn)
   unfold completeNotification
   dsimp only
   split
-  · let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.wallStamp⟩
+  · let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
     apply accountExchange_ordinary _ turn pending
   · exact ⟨rfl, rfl⟩
 

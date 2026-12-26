@@ -228,7 +228,11 @@ impl ComposerGeometry {
             match self.fit_wrap {
                 TextWrap::Char => line.chars().for_each(|scalar| rows.fill(width(scalar))),
                 TextWrap::Word => {
-                    for (index, word) in line.split(' ').enumerate() {
+                    let body = line.trim_start_matches(' ');
+                    for _ in body.len()..line.len() {
+                        rows.fill(1);
+                    }
+                    for (index, word) in body.split(' ').enumerate() {
                         rows.place_word(word, index > 0, self.carried_space);
                     }
                 }
@@ -319,6 +323,39 @@ mod tests {
             let zero = geometry.visible_text_rows(rows, Headroom::Zero);
             let reserved = geometry.visible_text_rows(rows, Headroom::Transient);
             assert_eq!((zero, reserved), (visible, transient), "{name}");
+        }
+    }
+
+    #[test]
+    fn word_fit_counts_indentation_at_each_hard_line_boundary() {
+        let geometry = claude::composer_geometry();
+        for (name, literal, available, needed) in [
+            ("first line fits", "    a", 1, 1),
+            ("first line overflows", "     a", 1, 2),
+            ("later line fits", "a\n    b", 2, 2),
+            ("later line overflows", "a\n     b", 2, 3),
+            ("spaces fill a row", "     ", 1, 1),
+            ("spaces cross a row", "      ", 1, 2),
+        ] {
+            let composer = super::LiveComposer {
+                rows: 24,
+                cols: 9,
+                geometry: geometry.clone(),
+                wrap: geometry.fit_wrap,
+                measured_reserved_rows: None,
+                wrap_margin_columns: 0,
+                visible_rows_cap: Some(available),
+            };
+            assert_eq!(
+                geometry.fit_rows(literal, composer.cols, LiteralFraming::Plain),
+                Some(needed),
+                "{name}"
+            );
+            assert_eq!(
+                composer.fits(literal, LiteralFraming::Plain, Headroom::Zero),
+                needed <= usize::from(available),
+                "{name}"
+            );
         }
     }
 

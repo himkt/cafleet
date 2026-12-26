@@ -69,6 +69,7 @@ private theorem stop_frame {before after : State} (lineage : MessageLineage befo
       (awaiting otherId other otherMem) firstTarget otherTarget firstStage otherStage
   · intro record member part target
     rw [writes] at member
+    simp only [RequestId.precedes, State.nextId]
     rw [channel]
     obtain ⟨attempt, previous | current⟩ := lineage.messageWriteOrder record member part target
     · exact ⟨attempt, .inl previous⟩
@@ -417,7 +418,7 @@ theorem abandonOutstanding_lineage (state : State) (turn : Turn) (lineage : Mess
     backed with
     awaitingLiteral := by simp
     awaitingKey := by simp
-    awaitingOrder := by simp
+    awaitingOrder := by simp [AwaitingMessageOrder]
     awaitingStage := by simp
     singleLiteral := by simp }
 

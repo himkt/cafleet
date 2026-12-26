@@ -340,7 +340,7 @@ private theorem advanceNotificationCovered (state : State) (turn : Turn) (active
       ScopedCoverage scope timestamps (match updated.write.request turn.now with
         | some write =>
           let stamped := if updated.attemptedAt.isSome then updated
-            else { updated with attemptedAt := some turn.wallStamp }
+            else { updated with attemptedAt := some turn.previewAttemptStamp }
           let evidence := stamped.attemptedAt.map fun attemptedAt =>
             (⟨stamped.reservation, attemptedAt⟩ : Queue.Attempt)
           let sent := request { state with notification := some stamped, attemptEvidence := evidence }
@@ -356,7 +356,7 @@ private theorem advanceNotificationCovered (state : State) (turn : Turn) (active
     split
     next write issued =>
       let stamped := if updated.attemptedAt.isSome then updated
-        else { updated with attemptedAt := some turn.wallStamp }
+        else { updated with attemptedAt := some turn.previewAttemptStamp }
       let evidence := stamped.attemptedAt.map fun attemptedAt =>
         (⟨stamped.reservation, attemptedAt⟩ : Queue.Attempt)
       let sent := request { state with notification := some stamped, attemptEvidence := evidence }
@@ -856,3 +856,6 @@ private theorem reachableScopedCovered (reached : Reachable turns effects state)
   reached.queued_createdAt_mem_append suffix row (List.mem_filter.mp member).1
 
 end Runner
+
+attribute [guide_entry] Runner.Reachable.raw_recipient_covered
+  Runner.Reachable.sqlQueue_createdAt_mem_append

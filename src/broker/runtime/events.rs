@@ -240,33 +240,70 @@ pub(crate) fn get_event(
 
 const DELIVERY_RESULT_STAGES: [&str; 4] = ["zero_bytes", "partial", "submitted", "unknown"];
 
-fn result_delivery(
+fn result_receipt(
     conn: &Connection,
     run_id: i64,
     input_id: i64,
     field: &str,
-) -> Result<(InputOperation, DeliveryProjection), CafleetError> {
+) -> Result<InputOperation, CafleetError> {
     let input = get_input(conn, input_id)?;
     require(
         input.run_id == run_id && (input.deferred_at.is_some() || input.stop_cause.is_some()),
         field,
         "delivery results describe this run's deferred or stopped ordinary inputs",
     )?;
-    let mut delivery = input.delivery();
-    if input.deferred_at.is_none() && input.stop_cause.is_some() {
-        delivery.status = DeliveryStatus::Uncertain;
-    }
-    Ok((input, delivery))
+    Ok(input)
 }
 
-fn result_stop_cause(input: &InputOperation, status: DeliveryStatus) -> Option<StopCause> {
-    input
-        .stop_cause
-        .filter(|_| status == DeliveryStatus::Uncertain)
+fn result_stage(record: &Value) -> Result<&'static str, CafleetError> {
+    DELIVERY_RESULT_STAGES
+        .into_iter()
+        .find(|stage| record["stage"].as_str() == Some(*stage))
+        .ok_or_else(|| invalid("payload_json.stage", "delivery result stage required"))
 }
 
-/// The delivery fields a stored result publishes, checked against its input receipt: an uncertain
-/// result keeps the method it published even after the receipt settles.
+fn submitted_selection(input: &InputOperation, published: &DeliveryProjection) -> bool {
+    input.deferred_at.is_some()
+        && input.stop_cause.is_none()
+        && input.delivery_method.is_some()
+        && published.status == DeliveryStatus::Submitted
+        && published.method == input.delivery_method
+        && published.reason == input.delivery_reason
+}
+
+pub(crate) fn submitted_result_committed(
+    conn: &Connection,
+    input: &InputOperation,
+) -> Result<bool, CafleetError> {
+    let first: Option<i64> = conn
+        .query_row(
+            "SELECT event_id FROM member_runtime_events
+         WHERE run_id=?1 AND kind='input_delivery_result'
+           AND json_extract(payload_json,'$.input_id')=?2
+         ORDER BY event_seq LIMIT 1",
+            params![input.run_id, input.input_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(event_id) = first else {
+        return Ok(false);
+    };
+    let event = get_event(conn, event_id)?.event;
+    let fields = published_delivery(conn, &event)?;
+    require(
+        fields.input_id == Some(input.input_id)
+            && fields.stage == "submitted"
+            && fields.cause.is_none()
+            && fields
+                .delivery
+                .as_ref()
+                .is_some_and(|delivery| submitted_selection(input, delivery)),
+        "payload_json.delivery",
+        "the first result must record the submitted attempt before reconciliation",
+    )?;
+    Ok(true)
+}
+
 fn published_delivery(
     conn: &Connection,
     event: &RuntimeEventRecord,
@@ -278,20 +315,32 @@ fn published_delivery(
     let input_id = payload["input_id"]
         .as_i64()
         .ok_or_else(|| invalid("payload_json.input_id", "input identity required"))?;
-    let (input, delivery) = result_delivery(conn, event.run_id, input_id, "payload_json.input_id")?;
+    let input = result_receipt(conn, event.run_id, input_id, "payload_json.input_id")?;
     let published: DeliveryProjection = serde_json::from_value(payload["delivery"].clone())
         .map_err(|_| invalid("payload_json.delivery", "delivery projection required"))?;
-    let consistent = if published.status == DeliveryStatus::Uncertain {
-        delivery.status != DeliveryStatus::Queued
-            && delivery.status != DeliveryStatus::Held
-            && delivery.method == published.method
-            && delivery.reason == published.reason
-    } else {
-        matches!(
-            published.status,
-            DeliveryStatus::Submitted | DeliveryStatus::NotSubmitted
-        ) && published == delivery
+    let stage = result_stage(payload)?;
+    let cause = match published.status {
+        DeliveryStatus::Uncertain => input.stop_cause,
+        _ => None,
     };
+    let consistent = first_delivery_result(&input, Some(stage))?.is_some_and(|result| {
+        result.delivery == published && result.stage == stage && result.cause == cause
+    }) || (stage == "submitted"
+        && input.state == InputState::Settled
+        && input
+            .evidence_ref
+            .as_ref()
+            .is_some_and(|evidence| !evidence.trim().is_empty())
+        && submitted_selection(&input, &published))
+        || (published.status == DeliveryStatus::Uncertain
+            && input.deferred_at.is_some()
+            && input.state != InputState::Ready
+            && input.delivery_method.is_some()
+            && published.method == input.delivery_method
+            && published.reason == input.delivery_reason)
+        || (published.status == DeliveryStatus::NotSubmitted
+            && stage == "zero_bytes"
+            && published == input.delivery());
     require(
         consistent,
         "payload_json.delivery",
@@ -300,7 +349,7 @@ fn published_delivery(
     Ok(DeliveryFields {
         input_id: Some(input_id),
         blocked_by_input_id: None,
-        cause: result_stop_cause(&input, published.status),
+        cause,
         action: Value::Null,
         waiting_since: None,
         archive: None,
@@ -1008,18 +1057,44 @@ pub(crate) fn persist_transition_in_transaction(
             .cause_json
             .as_ref()
             .expect("validated delivery results carry their record");
-        duplicate = duplicated_delivery(conn, run, transition.kind, record)?.is_some();
+        let existing = duplicated_delivery(conn, run, transition.kind, record)?;
+        duplicate = existing.is_some();
         if transition.kind == RuntimeEventKind::InputDeliveryStalled {
             Some(stalled_delivery(conn, run, record, false)?)
         } else {
             let input_id = record["input_id"]
                 .as_i64()
                 .expect("a validated delivery result names its input");
-            let (input, delivery) = result_delivery(conn, run.run_id, input_id, "input_id")?;
+            let stage = result_stage(record)?;
+            let (delivery, cause) = if let Some(event_id) = existing {
+                let fields = published_delivery(conn, &get_event(conn, event_id)?.event)?;
+                (
+                    fields
+                        .delivery
+                        .expect("a published result has delivery fields"),
+                    fields.cause,
+                )
+            } else {
+                let input = result_receipt(conn, run.run_id, input_id, "input_id")?;
+                let result = first_delivery_result(&input, Some(stage))?.ok_or_else(|| {
+                    invalid("input_id", "the input has no publishable first result")
+                })?;
+                require(
+                    result.stage == stage,
+                    "cause_json.stage",
+                    "delivery result stage does not match the first result",
+                )?;
+                (result.delivery, result.cause)
+            };
+            require(
+                record["cause"] == cause.map_or(Value::Null, stop_cause_payload),
+                "cause_json.cause",
+                "delivery result cause does not match the first result",
+            )?;
             Some(DeliveryFields {
                 input_id: Some(input_id),
                 blocked_by_input_id: None,
-                cause: result_stop_cause(&input, delivery.status),
+                cause,
                 action: Value::Null,
                 waiting_since: None,
                 archive: None,
@@ -1538,9 +1613,10 @@ mod tests {
         let mut fixture = Fixture::new();
         let owner = fixture.activate();
         let mut queue = |key| {
-            let id = fixture.input(&owner, key, InputKind::Prompt).input_id;
-            requeue_zero_byte_immediate(&mut fixture.conn, &owner, id, "earlier_input").unwrap();
-            id
+            let prior = fixture.input(&owner, key, InputKind::Prompt);
+            requeue_zero_byte_immediate(&mut fixture.conn, &owner, &prior, "earlier_input")
+                .unwrap()
+                .input_id
         };
         let head = queue("published");
         let stale = queue("stale");
@@ -1594,23 +1670,48 @@ mod tests {
     }
 
     #[test]
-    fn immediate_result_preserves_uncertainty_on_either_side_of_reconciliation() {
-        for timing in ["settle first", "publish first"] {
+    fn stopped_result_preserves_uncertainty_on_either_side_of_reconciliation() {
+        let cases = [
+            ("immediate settle first", false, true),
+            ("immediate publish first", false, false),
+            ("deferred settle first", true, true),
+            ("deferred publish first", true, false),
+        ];
+        for (timing, deferred, settle_first) in cases {
             let mut fixture = Fixture::new();
             let owner = fixture.activate();
-            let id = fixture.stopped(&owner, "immediate", InputKind::Prompt);
-            let mut result = stopped_result(owner.run_id, id);
-            if timing == "settle first" {
+            let (id, method, reason, stage, stop) = if deferred {
+                let prior = fixture.input(&owner, "deferred", InputKind::Prompt);
+                let id = prior.input_id;
+                let conn = &mut fixture.conn;
+                requeue_zero_byte_immediate(conn, &owner, &prior, "composer_busy").unwrap();
+                let method = DeliveryMethod::Fallback;
+                let reason = Some("submission_plan_unavailable");
+                begin_deferred_attempt(conn, &owner, id, method, reason).unwrap();
+                let stop = StopCause::ShortWrite;
+                record_input_uncertain(conn, &owner, id, stop).unwrap();
+                (id, method, reason, "partial", stop)
+            } else {
+                let id = fixture.stopped(&owner, "immediate", InputKind::Prompt);
+                (
+                    id,
+                    DeliveryMethod::Profile,
+                    None,
+                    "unknown",
+                    StopCause::WriteFailed,
+                )
+            };
+            let mut result = ObservedTransition {
+                cause_json: Some(input_delivery_result_cause(id, stage, Some(stop))),
+                ..stopped_result(owner.run_id, id)
+            };
+            if settle_first {
                 fixture.reconcile_submitted(&owner, id);
             }
             let pending = unpublished_delivery_results(&fixture.reopen(), owner.run_id).unwrap();
-            assert_eq!(
-                pending,
-                [(id, "unknown", Some(StopCause::WriteFailed))],
-                "{timing}"
-            );
+            assert_eq!(pending, [(id, "unknown", Some(stop))], "{timing}");
             let first = insert(&mut fixture, &result);
-            if timing == "publish first" {
+            if !settle_first {
                 fixture.reconcile_submitted(&owner, id);
             }
             let reader = fixture.reopen();
@@ -1629,15 +1730,15 @@ mod tests {
             );
             let payload = event.payload_json;
             assert_eq!(payload["source"], "runner_lifecycle", "{timing}");
-            assert_eq!(payload["cause"], json!({"kind":"write_failed"}), "{timing}");
+            assert_eq!(payload["cause"], json!({"kind":stop.as_str()}), "{timing}");
             assert_eq!(payload["input_id"], id, "{timing}");
             assert_eq!(
                 payload["delivery"],
-                json!({"status":"uncertain","method":"profile","reason":null}),
+                json!({"status":"uncertain","method":method.as_str(),"reason":reason}),
                 "{timing}"
             );
             assert_key_order(&payload["delivery"], &["status", "method", "reason"]);
-            assert_eq!(payload["stage"], "unknown", "{timing}");
+            assert_eq!(payload["stage"], stage, "{timing}");
             assert_eq!(
                 payload.get("director_action"),
                 Some(&Value::Null),
@@ -1656,6 +1757,60 @@ mod tests {
             result.event_seq = 2;
             assert_silent(&mut fixture, &result, ArchiveReason::DuplicateDelivery);
         }
+    }
+
+    #[test]
+    fn historical_result_keeps_its_original_owner_and_receipt_after_later_activity() {
+        let mut fixture = Fixture::new();
+        let owner = fixture.activate();
+        let old = fixture.stopped(&owner, "historical", InputKind::Prompt);
+        let original = insert(&mut fixture, &stopped_result(owner.run_id, old));
+        let message_id = original.message_id.unwrap();
+        let original_message = crate::broker::get_message(&fixture.conn, message_id).unwrap();
+
+        fixture.reconcile_submitted(&owner, old);
+        let later = opening(owner.run_id, 2, 1, metadata());
+        insert(&mut fixture, &later);
+        let newer = fixture.stopped(&owner, "current", InputKind::Exec);
+        let reader = fixture.reopen();
+        assert_eq!(
+            first_uncertain_ordinary_input(&reader, owner.run_id).unwrap(),
+            Some(newer)
+        );
+        let historical = get_event(&reader, original.event_id).unwrap();
+        assert_eq!(historical.event, original);
+        assert!(historical.interaction.is_none());
+        assert_eq!(
+            crate::broker::get_message(&reader, message_id).unwrap(),
+            original_message
+        );
+
+        let (_, foreign) =
+            crate::broker::fleets::test_support::create_fleet_fixture(&mut fixture.conn, "foreign");
+        fixture
+            .conn
+            .execute(
+                "UPDATE messages SET to_member_id=?1 WHERE message_id=?2",
+                params![foreign, message_id],
+            )
+            .unwrap();
+        let failure =
+            get_event(&reader, original.event_id).expect_err("mismatched notification owner");
+        assert!(
+            failure
+                .message()
+                .contains("event/message association mismatch")
+        );
+        fixture
+            .conn
+            .execute(
+                "DELETE FROM member_input_operations WHERE input_id=?1",
+                [old],
+            )
+            .unwrap();
+        let missing =
+            get_event(&reader, original.event_id).expect_err("missing historical receipt");
+        assert_eq!(missing.message(), format!("Input {old} not found"));
     }
 
     #[test]

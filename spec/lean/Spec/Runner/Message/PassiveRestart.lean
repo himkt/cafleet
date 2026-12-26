@@ -101,7 +101,7 @@ private theorem restartCompleted_passive {scenario : Scenario}
         · change scenario.recipient ≠ recipient
           rw [sameRecipient]
           exact safe.active
-        · have kept := Queue.retire_preserves_other state.attemptEvidence (state.queueSnapshot recipient)
+        · have kept := Queue.retire_preserves_other none (state.queueSnapshot recipient)
             safe.active committed
           simp only [journal, passiveRows, List.filterMap_append, List.filterMap_cons, messageMicrostep,
             passiveInsert, List.filterMap_nil, List.append_nil]

@@ -146,3 +146,8 @@ attribute [spec_entry] path openFlags checkAttempt checkBinding releaseFailure m
   waitBound onBusy deletionLockOrder deletionDeadline enterSpan deliverSignal leaveSpan
 
 end Multiplexer.Lock
+
+attribute [guide_entry] Multiplexer.Lock.path Multiplexer.Lock.openFlags
+  Multiplexer.Lock.checkAttempt Multiplexer.Lock.checkBinding Multiplexer.Lock.releaseFailure
+  Multiplexer.Lock.memberError Multiplexer.Lock.waitBound Multiplexer.Lock.enterSpan
+  Multiplexer.Lock.deliverSignal Multiplexer.Lock.leaveSpan

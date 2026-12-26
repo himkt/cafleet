@@ -25,7 +25,7 @@ def notificationTargetFree (state : State) (active : Notification) : Bool :=
       checked.reservation = active.reservation → checked.write = active.write → checked.effective = active.effective →
       checked.attemptedAt = active.attemptedAt → notificationTargetFree state active = true →
       checked.write.request turn.now = some write → preview.reservation = active.reservation → preview.rows = state.queued →
-      let stamped := if checked.attemptedAt.isSome then checked else { checked with attemptedAt := some turn.wallStamp }
+      let stamped := if checked.attemptedAt.isSome then checked else { checked with attemptedAt := some turn.previewAttemptStamp }
       let attemptEvidence := stamped.attemptedAt.map fun time => (⟨stamped.reservation, time⟩ : Queue.Attempt)
       let sent := request { state with notification := some stamped, attemptEvidence } turn (.ptyWrite write) (some preview)
       motive (if sent.response == .processLost then

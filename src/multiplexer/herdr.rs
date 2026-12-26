@@ -211,7 +211,7 @@ impl Multiplexer for HerdrMultiplexer {
 
     fn pane_context(&self, pane: &str) -> Result<Option<MultiplexerContext>, MultiplexerError> {
         self.pane_read(&["herdr", "pane", "current", "--pane", pane])?
-            .map(|result| current_context(&result))
+            .map(|result| current_context(&result, pane))
             .transpose()
     }
 
@@ -302,7 +302,7 @@ impl Multiplexer for HerdrMultiplexer {
         Ok(spawned)
     }
 
-    fn read_pane(&self, pane_id: &str, fetch_depth: i64) -> Result<String, MultiplexerError> {
+    fn read_pane(&self, pane_id: &str, fetch_depth: u64) -> Result<String, MultiplexerError> {
         self.core.run(&self.core.argv(&[
             "herdr",
             "pane",
@@ -534,10 +534,14 @@ impl HerdrMultiplexer {
     }
 
     fn equalize_columns(&self, panes: &[Value], splits: &[Value]) -> Result<(), MultiplexerError> {
+        let mut plan = Vec::new();
         for column in group_columns(panes)? {
             if column.len() >= 2 {
-                self.equalize_column(&column, splits)?;
+                self.plan_equalize_column(&column, splits, &mut plan)?;
             }
+        }
+        for argv in plan {
+            self.core.run(&argv)?;
         }
         Ok(())
     }
@@ -546,7 +550,12 @@ impl HerdrMultiplexer {
     /// and width: split_k separates pane_k from the subtree below it, so equal heights ⇔ split_k
     /// has ratio 1/(N-k). `resize --amount` is a signed delta on a split's ratio, so each split is
     /// driven to its target by one arithmetic resize.
-    fn equalize_column(&self, column: &[&Value], splits: &[Value]) -> Result<(), MultiplexerError> {
+    fn plan_equalize_column(
+        &self,
+        column: &[&Value],
+        splits: &[Value],
+        plan: &mut Vec<Vec<String>>,
+    ) -> Result<(), MultiplexerError> {
         let n = column.len();
         let col_x = f64_field(&column[0]["rect"], "pane layout", "x")?;
         let col_width = f64_field(&column[0]["rect"], "pane layout", "width")?;
@@ -575,7 +584,7 @@ impl HerdrMultiplexer {
                 (column[i + 1], "up", -delta)
             };
             let pane_id = str_field(pane, "pane layout", "pane_id")?;
-            self.core.run(&self.core.argv(&[
+            plan.push(self.core.argv(&[
                 "herdr",
                 "pane",
                 "resize",
@@ -585,7 +594,7 @@ impl HerdrMultiplexer {
                 direction,
                 "--amount",
                 &amount.to_string(),
-            ]))?;
+            ]));
         }
         Ok(())
     }
@@ -629,12 +638,30 @@ impl HerdrMultiplexer {
     }
 }
 
-fn current_context(result: &Value) -> Result<MultiplexerContext, MultiplexerError> {
+fn current_context(
+    result: &Value,
+    requested: &str,
+) -> Result<MultiplexerContext, MultiplexerError> {
     let pane = &result["pane"];
+    let identity = |key| {
+        let value = str_field(pane, "pane current", key)?;
+        if value.trim().is_empty() {
+            return Err(MultiplexerError::new(format!(
+                "pane current returned blank {key}"
+            )));
+        }
+        Ok(value.to_owned())
+    };
+    let pane_id = identity("pane_id")?;
+    if pane_id != requested {
+        return Err(MultiplexerError::new(
+            "pane current returned a different pane ID",
+        ));
+    }
     Ok(MultiplexerContext {
-        session: str_field(pane, "pane current", "workspace_id")?.to_string(),
-        window_id: str_field(pane, "pane current", "tab_id")?.to_string(),
-        pane_id: str_field(pane, "pane current", "pane_id")?.to_string(),
+        session: identity("workspace_id")?,
+        window_id: identity("tab_id")?,
+        pane_id,
     })
 }
 
@@ -718,14 +745,49 @@ mod tests {
     #[test]
     fn capture_keeps_crlf_but_discards_blank_rows_at_the_end() {
         let (runner, mux) = fixture();
-        runner.respond(Ok("old\r\nprompt\r\nstatus\r\n\r\n \r\n".into()));
-        assert_eq!(mux.capture_pane("p", 2).unwrap(), "prompt\r\nstatus\r");
+        let raw = "old\r\nprompt\r\nstatus\r\n\r\n \r\n";
+        for (lines, expected) in [
+            (2, "prompt\r\nstatus\r"),
+            (i64::MAX, "old\r\nprompt\r\nstatus\r"),
+        ] {
+            runner.respond(Ok(raw.into()));
+            let captured = mux.capture_pane("p", lines).unwrap();
+            assert_eq!(captured, expected, "{lines}");
+            if lines == i64::MAX {
+                crate::multiplexer::test_support::record_adapter_case(
+                    "herdr-capture",
+                    json!({
+                        "raw": raw, "argv": runner.run_argvs().last().unwrap(), "output": captured,
+                    }),
+                );
+            }
+        }
         assert_eq!(
             runner.run_argvs(),
-            [herdr(
-                "pane read p --format ansi --source recent-unwrapped --lines 1002"
-            )]
+            [
+                herdr("pane read p --format ansi --source recent-unwrapped --lines 1002"),
+                herdr(
+                    "pane read p --format ansi --source recent-unwrapped --lines 9223372036854776807"
+                ),
+            ]
         );
+    }
+
+    #[test]
+    fn pane_context_requires_matching_nonblank_identity() {
+        let (runner, mux) = fixture();
+        let cases = [
+            ("workspace_id", json!(" \t")),
+            ("tab_id", json!("")),
+            ("pane_id", json!(" ")),
+            ("pane_id", json!("w1:p3")),
+        ];
+        for (field, value) in cases {
+            let mut pane = json!({"workspace_id":"main","tab_id":TAB,"pane_id":"w1:p2"});
+            pane[field] = value.clone();
+            runner.respond(reply(json!({"pane":pane})));
+            assert!(mux.pane_context("w1:p2").is_err(), "{field}: {value}");
+        }
     }
 
     #[test]
@@ -828,6 +890,45 @@ mod tests {
                 herdr("pane resize --pane c --direction down --amount 0.25"),
             ]
         );
+    }
+
+    #[test]
+    fn equalization_validates_the_entire_plan_before_attempting_resizes() {
+        let panes = vec![pane("a", 0, 0), pane("b", 0, 20), pane("c", 0, 40)];
+        let first = json!({"direction":"down","rect":{"x":0,"y":0,"width":60},"ratio":0.25});
+        let second = json!({"direction":"down","rect":{"x":0,"y":20,"width":60}});
+        let mut recordings = Vec::new();
+        for (case, ratio, host_failure, expected) in [
+            ("missing later ratio", None, false, vec![]),
+            (
+                "second resize fails",
+                Some(0.25),
+                true,
+                vec![
+                    herdr("pane resize --pane a --direction down --amount 0.0833"),
+                    herdr("pane resize --pane b --direction down --amount 0.25"),
+                ],
+            ),
+        ] {
+            let (runner, mux) = fixture();
+            let mut second = second.clone();
+            if let Some(ratio) = ratio {
+                second["ratio"] = json!(ratio);
+            }
+            runner.succeed(1);
+            if host_failure {
+                runner.respond(failed("resize_failed"));
+            }
+            let splits = [first.clone(), second];
+            let error = mux.equalize_columns(&panes, &splits).unwrap_err();
+            assert_eq!(runner.run_argvs(), expected, "{case}: {error}");
+            recordings.push(json!({
+                "raw": layout(panes.clone(), splits.to_vec()).unwrap(),
+                "argv": runner.run_argvs(),
+                "host_error": host_failure.then(|| herdr_error_stderr("resize_failed")),
+            }));
+        }
+        crate::multiplexer::test_support::record_adapter_case("herdr-resize", json!(recordings));
     }
 
     #[test]
@@ -982,6 +1083,34 @@ mod tests {
         assert_eq!(
             runner.run_argvs()[2..],
             [herdr("pane run new run"), herdr("pane close new")]
+        );
+    }
+
+    #[test]
+    fn failed_run_with_a_closed_pane_retains_the_restoration_diagnostic() {
+        let (runner, mux) = fixture();
+        split(&runner, vec![pane("a", 0, 0), pane("b", 0, 20)]);
+        runner.respond(failed("run_denied"));
+        runner.succeed(1);
+        runner.respond(failed("restore_denied"));
+        let error = spawn(&mux, column(Left, "")).unwrap_err();
+        assert!(error.to_string().contains("run_denied"), "{error}");
+        assert!(
+            matches!(
+                error.pane_cleanup(),
+                Some(PaneCleanup::ClosedWithRestorationFailure { pane_id, error })
+                    if pane_id == "new" && error.contains("restore_denied")
+            ),
+            "{:?}",
+            error.pane_cleanup()
+        );
+        assert_eq!(
+            runner.run_argvs()[2..],
+            [
+                herdr("pane run new run"),
+                herdr("pane close new"),
+                herdr("pane list"),
+            ]
         );
     }
 

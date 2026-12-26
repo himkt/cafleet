@@ -165,13 +165,17 @@ theorem serviceEnterLocal (safe : At key state) : At key (serviceEnter state tur
   split
   · rename_i authority present
     have recipient := safe.enter authority present
+    have sent {write : WriteRequest} (target : write.target = .message authority.part) :
+        At key (request state turn (.ptyWrite write) (due := due)).state := by
+      apply requestLocalWithDue (turn := turn) (operation := .ptyWrite write) (preview := none) safe _ due
+      simpa only [RequestLocal, TargetLocal, target] using recipient
     repeat' first
       | exact safe
       | exact withNoEnter (state := state) safe
       | exact withEnter (state := state) safe recipient
-      | exact requestLocal (state := state) safe recipient
+      | exact sent rfl
       | (apply resolveEnterLocal
-         · exact requestLocal (state := state) safe recipient
+         · exact sent rfl
          · exact recipient)
       | split
   · exact safe

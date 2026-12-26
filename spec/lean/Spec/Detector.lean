@@ -199,3 +199,7 @@ attribute [spec_entry] selectRaw answerMatches stageGateMatches observeScreen ob
 attribute [spec_entry] inspectFrame observeFrame recheckDue measuredInteraction
 
 end Detector
+
+attribute [guide_entry] Detector.inspectFrame Detector.observeFrame Detector.recheckDue
+  Detector.measuredInteraction Detector.selectRaw Detector.observe Detector.observeScreen
+  Detector.answerMatches Detector.observeEpisode Detector.closeEpisode

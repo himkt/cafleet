@@ -27,8 +27,9 @@ private theorem Quiet.journal {state after source : State} {effects : List Effec
 
 private theorem Quiet.request (state : State) (turn : Turn) (operation : Request)
     (legal : NonordinaryRequest operation)
-    (preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked) := none) :
-    let sent := Runner.request state turn operation preview
+    (preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked) := none)
+    (due : Due := ⟨false, false⟩) :
+    let sent := Runner.request state turn operation preview (due := due)
     Quiet state (sent.state, [sent.effect]) :=
   ⟨Stable.same rfl rfl rfl, rfl, request_ordinary_empty (state := state) (turn := turn) legal⟩
 
@@ -170,19 +171,6 @@ private theorem resolved_quiet (state : State) (turn : Turn) (active : Notificat
     · exact (stop_quiet _ _ _ _).requests
     · exact (stop_quiet _ _ _ _).requests
 
-private theorem activeRequest_target (supplied : ActiveWrite.request active now = some write) :
-    write.target = active.target := by
-  let cutoff := match active.target with
-    | .ordinary .. => literalCutoff active.deadline
-    | _ => active.deadline
-  change (if now < cutoff && active.offset < active.literal.bytes.length then
-    some ⟨active.target, .literal, active.attempt, active.offset, active.literal.bytes.drop active.offset⟩
-    else none) = some write at supplied
-  split at supplied
-  · cases supplied
-    rfl
-  · contradiction
-
 private theorem Quiet.rebase {state middle : State} {result : State × List Effect}
     (following : Quiet middle result)
     (messages : middle.messages = state.messages) (writes : middle.writes = state.writes)
@@ -235,7 +223,7 @@ private theorem advance_quiet (state : State) (turn : Turn) (active : Notificati
     have permitted {next : Notification} {write : WriteRequest}
         (same : next.write = active.write) (issued : next.write.request turn.now = some write) :
         NonordinaryTarget write.target := by
-      rwa [activeRequest_target issued, same]
+      rwa [(ActiveWrite.request_matches issued).1, same]
     repeat' first
       | exact stop_quiet _ _ _ _
       | (apply Quiet.rebase (Quiet.request _ _ (.ptyWrite _) (by
@@ -307,8 +295,8 @@ private theorem enter_quiet (state : State) (turn : Turn) (due : Due) (editor : 
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   repeat' first
     | exact Quiet.same rfl rfl rfl rfl
-    | exact Quiet.request _ _ (.ptyWrite ⟨.message _, _, _, _, _⟩) trivial
-    | exact (Quiet.request _ _ (.ptyWrite ⟨.message _, _, _, _, _⟩) trivial).append
+    | exact Quiet.request _ _ (.ptyWrite ⟨.message _, _, _, _, _⟩) trivial (due := due)
+    | exact (Quiet.request _ _ (.ptyWrite ⟨.message _, _, _, _, _⟩) trivial (due := due)).append
         (enterResult_quiet _ _ _ _ _ trivial)
     | split
 
@@ -557,3 +545,6 @@ attribute [spec_entry] InputFactor EndFactor serviceMandatory_factor serviceInbo
   evaluationInput EvaluationFactor service_factor evaluate_factor
 
 end Runner.Frame
+
+attribute [guide_entry] Runner.Frame.InputFactor Runner.Frame.EndFactor Runner.Frame.evaluationInput
+  Runner.Frame.service_factor Runner.Frame.evaluate_factor

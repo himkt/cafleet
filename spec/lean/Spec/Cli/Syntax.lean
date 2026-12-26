@@ -87,6 +87,15 @@ def Command.all : List Command :=
    .memberPress, .memberCapture, .messageSend, .messageShow, .eventShow, .inputShow,
    .inputReconcile, .permissionInspect, .permissionRespond]
 
+theorem Command.all_exhaustive (command : Command) : command ∈ all := by
+  cases command <;> decide
+
+theorem Command.all_nodup : all.Nodup := by decide
+
+theorem Command.path_injective {left right : Command} (same : left.path = right.path) :
+    left = right := by
+  cases left <;> cases right <;> simp_all [path]
+
 inductive ArgumentKind where
   | flag | text | integer | positive | nonblank | choiceId | requestToken
   | choices (values : List String)
@@ -177,3 +186,7 @@ attribute [spec_entry] DatabaseOptions.select DatabaseOptions.add
   database_duplicate_rejected Command.syntax Command.path
 
 end Cli
+
+attribute [guide_entry] Cli.Command.path Cli.Command.syntax Cli.DatabaseOptions.select
+  Cli.DatabaseOptions.add Cli.database_leaf_precedence Cli.database_group_precedence
+  Cli.database_root_precedence Cli.database_duplicate_rejected

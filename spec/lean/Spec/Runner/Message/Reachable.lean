@@ -352,3 +352,5 @@ attribute [spec_entry] serviceOrdinary_advance forwardHuman_advance prepareInbox
   Reachable.message_projection_of_step
 
 end Runner
+
+attribute [guide_entry] Runner.Reachable.message_projection_of_step

@@ -639,3 +639,7 @@ attribute [spec_entry] parseEnvelope parsePreview brokerVerb authorizeCommand in
   observedOperation Effect.commandInvocation receive
 
 end Agent
+
+attribute [guide_entry] Agent.parseEnvelope Agent.parsePreview Agent.inboxRecipient
+  Agent.observedOperation Agent.receive Agent.State.inheritedAuthority Agent.inspectionBinding
+  Agent.authorizeCommand Agent.Effect.commandInvocation Agent.brokerVerb

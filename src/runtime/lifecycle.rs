@@ -27,6 +27,20 @@ pub(crate) enum ChildExit {
     Signal(i32),
 }
 
+impl ChildExit {
+    pub(super) fn cause(self) -> serde_json::Value {
+        let (exit_code, exit_signal) = match self {
+            Self::Code(code) => (Some(code), None),
+            Self::Signal(signal) => (None, Some(signal)),
+        };
+        serde_json::json!({
+            "kind": RuntimeCauseKind::NativeExit.as_str(),
+            "exit_code": exit_code,
+            "exit_signal": exit_signal,
+        })
+    }
+}
+
 /// The shutdown boundaries two, three and four units after `start`, each clipped to `limit`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ShutdownDeadlines {
@@ -64,9 +78,6 @@ impl ShutdownDeadlines {
     }
     pub(crate) fn storage_deadline(&self) -> Instant {
         self.boundary(4)
-    }
-    pub(crate) fn remaining_storage_at(&self, now: Instant) -> Duration {
-        self.storage_deadline().saturating_duration_since(now)
     }
 }
 
@@ -156,7 +167,11 @@ pub(crate) trait ShutdownHost {
     fn final_native_exit(&mut self) -> Result<Option<ChildExit>>;
     fn native_was_spawned(&self) -> bool;
     fn flush_display_until(&mut self, deadline: Instant) -> Result<u64>;
-    fn finish_events_until(&mut self, deadline: Instant) -> Result<(u64, u64)>;
+    fn finish_events_until(
+        &mut self,
+        deadline: Instant,
+        native: Option<ChildExit>,
+    ) -> Result<(u64, u64)>;
     fn restore_terminal(&mut self) -> Result<()>;
 }
 
@@ -186,20 +201,20 @@ pub(crate) fn shutdown(
     reconcile_exit(&mut outcome, drained, "conflicting native exit status");
     note(&mut outcome.diagnostics, host.kill_verified_survivors());
     note(&mut outcome.diagnostics, host.close_pty());
+    let dropped_display_bytes = note(
+        &mut outcome.diagnostics,
+        host.flush_display_until(deadlines.display_deadline()),
+    )
+    .unwrap_or(0);
     let final_exit = note(&mut outcome.diagnostics, host.final_native_exit()).flatten();
     reconcile_exit(
         &mut outcome,
         final_exit,
         "conflicting final native exit status",
     );
-    let dropped_display_bytes = note(
-        &mut outcome.diagnostics,
-        host.flush_display_until(deadlines.display_deadline()),
-    )
-    .unwrap_or(0);
     let (pending_event_frames, unsaved_observation_gap) = note(
         &mut outcome.diagnostics,
-        host.finish_events_until(deadlines.storage_deadline()),
+        host.finish_events_until(deadlines.storage_deadline(), outcome.native_exit),
     )
     .unwrap_or((0, 0));
     note(&mut outcome.diagnostics, host.restore_terminal());
@@ -256,13 +271,14 @@ pub(crate) struct PendingRegistration {
     pub(crate) paths: RuntimePaths,
 }
 
-pub(super) fn register_pending_run(
+fn register_pending_run(
     conn: &mut Connection,
     member: &PendingMemberSpec,
     settings: &RunSettings,
     deadline: Instant,
-) -> Result<PendingRegistration> {
-    with_database_deadline(conn, deadline, |conn| {
+) -> (Option<PendingRegistration>, Result<()>) {
+    let mut committed = None;
+    let result = with_database_deadline(conn, deadline, |conn| {
         ensure_same_database(conn, &settings.database_identity_json)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let (registered, director_member_id) = broker::members::register_member_rows(
@@ -315,12 +331,14 @@ pub(super) fn register_pending_run(
             "atomic run allocation changed its reserved ID",
         )?;
         tx.commit()?;
-        Ok(PendingRegistration {
+        committed = Some(PendingRegistration {
             member: registered,
             run,
             paths,
-        })
-    })
+        });
+        Ok(())
+    });
+    (committed, result)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -405,6 +423,13 @@ pub(crate) trait LaunchHost {
         clock: ShutdownDeadlines,
     ) -> Result<ShutdownOutcome>;
     fn close_pane(&mut self, pane: &SpawnedPane, deadline: Instant) -> Result<()>;
+    fn restore_layout_after_close(
+        &mut self,
+        _pane: &SpawnedPane,
+        _deadline: Instant,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 pub(crate) struct LaunchOutcome {
     pub(crate) member: RegisteredMember,
@@ -471,7 +496,9 @@ impl PendingGuard<'_> {
             Some(PaneCleanup::Unknown) => {
                 diagnostics.push("pane ID unknown; pane cleanup unconfirmed".into());
             }
-            Some(PaneCleanup::Attempted { error: None, .. }) | None => {}
+            Some(PaneCleanup::ClosedWithRestorationFailure { .. })
+            | Some(PaneCleanup::Attempted { error: None, .. })
+            | None => {}
         }
         if let Err(cause) = pending_failure(
             self.conn,
@@ -480,7 +507,11 @@ impl PendingGuard<'_> {
             &diagnostics,
             self.clock.as_ref(),
         ) {
-            return failure.with_cleanup(cause.message());
+            return failure.with_cleanup(format!(
+                "rolling back pending run {} failed: {}",
+                current.run_id,
+                cause.message()
+            ));
         }
         failure
     }
@@ -507,19 +538,25 @@ pub(crate) fn create_registered(
     host: &mut impl LaunchHost,
     deadline: Instant,
 ) -> Result<LaunchOutcome> {
-    let pending = register_pending_run(conn, member, settings, deadline)?;
+    let (pending, registration) = register_pending_run(conn, member, settings, deadline);
+    let Some(pending) = pending else {
+        return Err(registration.expect_err("successful registration committed a pending run"));
+    };
     let mut guard = PendingGuard {
         conn,
         run: pending.run.clone(),
         armed: true,
         clock: host.clock(),
     };
-    let (artifacts, spawn) = match prepare(guard.conn, &pending) {
+    let preparation = registration
+        .and_then(|()| check_deadline(guard.clock.now(), deadline))
+        .and_then(|()| prepare(guard.conn, &pending));
+    let (artifacts, spawn) = match preparation {
         Ok(value) => value,
         Err(cause) => {
             return Err(guard.rollback(
                 cause,
-                ShutdownDeadlines::starting_now(&*host.clock()),
+                ShutdownDeadlines::starting_now(guard.clock.as_ref()),
                 Vec::new(),
                 None,
             ));
@@ -675,7 +712,7 @@ fn launch_registered(
         artifacts.remove_descriptor()?;
         Ok((current, placement, started))
     }));
-    let (primary, unwind) = match attempt {
+    let (mut primary, unwind) = match attempt {
         Ok(Ok((run, placement, started))) => {
             guard.armed = false;
             return Ok(LaunchOutcome {
@@ -710,9 +747,21 @@ fn launch_registered(
     }
     if let Some(pane) = pane {
         let panicked = "owned pane cleanup panicked; explicit reconciliation required";
-        guarded(&mut notes, panicked, || {
+        let closed = guarded(&mut notes, panicked, || {
             host.close_pane(&pane, deadlines.storage_deadline())
         });
+        if closed.is_some() {
+            let mut restoration = Vec::new();
+            guarded(&mut restoration, "layout restoration panicked", || {
+                host.restore_layout_after_close(&pane, deadlines.storage_deadline())
+            });
+            for diagnostic in restoration {
+                primary = primary.with_cleanup(format!(
+                    "pane {} was closed; layout restoration failed: {diagnostic}",
+                    pane.pane_id
+                ));
+            }
+        }
     }
     let failure = guard.rollback(primary, deadlines, notes, pane_cleanup);
     if let Some(payload) = unwind {
@@ -847,8 +896,15 @@ impl LaunchHost for NativeLaunchHost<'_> {
     fn close_pane(&mut self, pane: &SpawnedPane, deadline: Instant) -> Result<()> {
         self.mux
             .bounded(crate::time::Deadline::until(deadline))
-            .kill_pane(&pane.pane_id, &pane.window_id)
+            .close_pane(&pane.pane_id)
             .map_err(|cause| error(format!("runner pane cleanup failed: {cause}")))
+    }
+
+    fn restore_layout_after_close(&mut self, pane: &SpawnedPane, deadline: Instant) -> Result<()> {
+        self.mux
+            .bounded(crate::time::Deadline::until(deadline))
+            .restore_after_close(&pane.window_id)
+            .map_err(|cause| error(cause.to_string()))
     }
 }
 
@@ -997,16 +1053,101 @@ mod tests {
              BEGIN SELECT RAISE(ABORT,'pending run insert failure'); END",
             )
             .unwrap();
-        let before = table_snapshot(&fixture.conn, |_| true);
+        let mut host = Host::new(&fixture, Launch::FastExit);
+        let before = table_snapshot(&host.conn, |_| true);
         let deadline = virtual_clock().now() + Duration::from_secs(2);
-        let cause = register_pending_run(&mut fixture.conn, &member, &settings, deadline)
-            .err()
-            .expect("rejected run");
+        let cause = create_registered(
+            &mut fixture.conn,
+            &member,
+            &settings,
+            |_, _| panic!("prepare must follow registration"),
+            &mut host,
+            deadline,
+        )
+        .err()
+        .expect("rejected run");
         assert_eq!(
             cause.message(),
             "database error: pending run insert failure"
         );
-        assert_eq!(table_snapshot(&fixture.conn, |_| true), before);
+        assert_eq!(table_snapshot(&host.conn, |_| true), before);
+        assert!(host.calls.is_empty());
+    }
+
+    #[test]
+    fn creation_expiring_after_commit_rolls_back_the_registered_run() {
+        let cases = [("rollback commits", false), ("rollback rejected", true)];
+        for (name, reject_rollback) in cases {
+            let mut fixture = Fixture::new();
+            let mut host = Host::new(&fixture, Launch::FastExit);
+            let (member, settings) = overflow(&fixture);
+            let mode: String = fixture
+                .conn
+                .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode, "wal", "{name}");
+            if reject_rollback {
+                fixture
+                    .conn
+                    .execute_batch(
+                        "CREATE TRIGGER reject_rollback BEFORE UPDATE OF status ON member_runs
+                         WHEN NEW.status='failed'
+                         BEGIN SELECT RAISE(ABORT,'pending run rollback failure'); END",
+                    )
+                    .unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let mut first_commit = true;
+            fixture
+                .conn
+                .wal_hook(Some(move |_: &mut rusqlite::hooks::Wal, _| {
+                    if std::mem::take(&mut first_commit) {
+                        std::thread::sleep(
+                            deadline.saturating_duration_since(Instant::now())
+                                + Duration::from_millis(1),
+                        );
+                    }
+                    Ok(())
+                }))
+                .unwrap();
+            let cause = create_registered(
+                &mut fixture.conn,
+                &member,
+                &settings,
+                |_, _| panic!("{name}: expired registration must skip preparation"),
+                &mut host,
+                deadline,
+            )
+            .err()
+            .expect(name);
+            assert!(host.calls.is_empty(), "{name}");
+            let message = cause.message();
+            let timeout = CafleetError::DeadlineExceeded.message();
+            assert_eq!(message.lines().next(), Some(timeout.as_ref()), "{name}");
+            if reject_rollback {
+                let run_id: i64 = host
+                    .conn
+                    .query_row(
+                        "SELECT run_id FROM member_runs WHERE launch_nonce=?1",
+                        [&settings.launch_nonce],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    message.contains("pending run rollback failure"),
+                    "{name}: {message}"
+                );
+                assert!(
+                    message.contains(&format!("run {run_id}")),
+                    "{name}: {message}"
+                );
+            } else {
+                let run = failed_run(&host.conn, name, CleanupState::Complete);
+                assert!(run.ended_at.is_some(), "{name}");
+                assert_eq!(run.started_at, None, "{name}");
+                assert_eq!(run.child_pid, None, "{name}");
+            }
+        }
     }
 
     fn launch(
@@ -1037,9 +1178,8 @@ mod tests {
         )
     }
 
-    fn failed_run(fixture: &Fixture, name: &str, expected: CleanupState) -> RunRecord {
-        let (id, status, ordinal): (i64, MemberStatus, i64) = fixture
-            .conn
+    fn failed_run(conn: &Connection, name: &str, expected: CleanupState) -> RunRecord {
+        let (id, status, ordinal): (i64, MemberStatus, i64) = conn
             .query_row(
                 "SELECT r.run_id,m.status,f.last_window_ordinal FROM member_runs r
              JOIN members m USING(member_id) JOIN fleets f ON f.fleet_id=r.fleet_id
@@ -1049,12 +1189,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!((status, ordinal), (MemberStatus::Deregistered, 1), "{name}");
-        let run = storage::get_run(&fixture.conn, id).unwrap();
+        let run = storage::get_run(conn, id).unwrap();
         assert_eq!(run.status, RunStatus::Failed, "{name}");
         assert_eq!(run.cleanup_state, expected, "{name}");
         let permissions = run.permission_argv_json.to_string();
         assert!(!permissions.contains("private-assignment"), "{name}");
-        let slot = crate::runtime::artifacts::placement_of(&fixture.conn, run.member_id).unwrap();
+        let slot = crate::runtime::artifacts::placement_of(conn, run.member_id).unwrap();
         assert_eq!(slot, None, "{name}");
         let paths = RuntimePaths::for_run(&run.database_identity_json, id).unwrap();
         assert!(!paths.descriptor.try_exists().unwrap(), "{name}");
@@ -1091,7 +1231,7 @@ mod tests {
             let target = target();
             let mut host = NativeLaunchHost::new(&*mux, &target, "/private-cwd", virtual_clock());
             let failure = launch(&mut fixture, &mut host, false).err().expect(name);
-            let run = failed_run(&fixture, name, state);
+            let run = failed_run(&fixture.conn, name, state);
             let diagnostics = run.cleanup_diagnostics_json.unwrap();
             let calls = runner.run_argvs();
             if pane.trim().is_empty() {
@@ -1129,6 +1269,7 @@ mod tests {
         Rejected,
         WrongChild,
         LostReply,
+        DescriptorChanged,
         PreparePanic,
         SpawnPanic,
     }
@@ -1239,6 +1380,12 @@ mod tests {
             match self.case {
                 Launch::WrongChild => child.pid += 1,
                 Launch::LostReply => return Err(error("lost reply")),
+                Launch::DescriptorChanged => {
+                    let paths = RuntimePaths::for_run(&run.database_identity_json, run.run_id)?;
+                    let original = paths.descriptor.with_extension("original");
+                    std::fs::rename(&paths.descriptor, &original).map_err(io_error)?;
+                    std::fs::copy(&original, &paths.descriptor).map_err(io_error)?;
+                }
                 Launch::SpawnPanic => panic!("spawn unwind"),
                 Launch::FastExit => {
                     let exit = ObservedTransition {
@@ -1281,6 +1428,14 @@ mod tests {
             self.calls.push("shutdown");
             if self.case == Launch::LostReply {
                 return Err(error("shutdown failed"));
+            }
+            if self.case == Launch::DescriptorChanged {
+                let paths = RuntimePaths::for_run(&run.database_identity_json, run.run_id)?;
+                std::fs::rename(
+                    paths.descriptor.with_extension("original"),
+                    &paths.descriptor,
+                )
+                .map_err(io_error)?;
             }
             Ok(ShutdownOutcome::complete(None))
         }
@@ -1325,6 +1480,11 @@ mod tests {
             (Launch::Rejected, "publication rejected", false),
             (Launch::WrongChild, "matching completed native spawn", true),
             (Launch::LostReply, "lost reply", true),
+            (
+                Launch::DescriptorChanged,
+                "descriptor identity changed before unlink",
+                true,
+            ),
         ];
         for (case, primary, started) in cases {
             let mut fixture = Fixture::new();
@@ -1349,7 +1509,7 @@ mod tests {
             } else {
                 (CleanupState::Complete, json!([]))
             };
-            let run = failed_run(&fixture, primary, state);
+            let run = failed_run(&fixture.conn, primary, state);
             assert_eq!(run.cleanup_diagnostics_json, Some(notes), "{case:?}");
             assert_eq!(run.child_pid.is_some(), started, "{case:?}");
         }
@@ -1374,7 +1534,7 @@ mod tests {
             .expect(message);
             assert_eq!(panic.downcast_ref::<&str>(), Some(&message), "{case:?}");
             assert_eq!(host.calls, calls, "{case:?}");
-            failed_run(&fixture, message, CleanupState::Complete);
+            failed_run(&fixture.conn, message, CleanupState::Complete);
         }
     }
 
@@ -1419,7 +1579,11 @@ mod tests {
             self.clock.advance(deadline - self.clock.now());
             Ok(13)
         }
-        fn finish_events_until(&mut self, deadline: Instant) -> Result<(u64, u64)> {
+        fn finish_events_until(
+            &mut self,
+            deadline: Instant,
+            _: Option<ChildExit>,
+        ) -> Result<(u64, u64)> {
             self.deadlines.push(deadline);
             Ok((2, 3))
         }

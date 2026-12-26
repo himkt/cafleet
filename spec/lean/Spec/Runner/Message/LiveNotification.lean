@@ -10,7 +10,7 @@ namespace Runner
   have finishes (echoed : Notification) (write : WriteRequest)
       (preview : ValidatedPreview state.scenario.owner turn.owner turn.paneLocked) :
       let stamped := if echoed.attemptedAt.isSome then echoed
-        else { echoed with attemptedAt := some turn.wallStamp }
+        else { echoed with attemptedAt := some turn.previewAttemptStamp }
       let evidence := stamped.attemptedAt.map fun stamp => (⟨stamped.reservation, stamp⟩ : Queue.Attempt)
       let sent := request { state with notification := some stamped, attemptEvidence := evidence }
         turn (.ptyWrite write) (some preview)

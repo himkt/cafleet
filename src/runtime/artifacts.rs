@@ -155,6 +155,16 @@ pub(super) fn private_metadata(
     directory: bool,
 ) -> Result<fs::Metadata> {
     let meta = fs::symlink_metadata(path).map_err(io_error)?;
+    check_private_metadata(&meta, expected_uid, mode, directory)?;
+    Ok(meta)
+}
+
+fn check_private_metadata(
+    meta: &fs::Metadata,
+    expected_uid: u32,
+    mode: u32,
+    directory: bool,
+) -> Result<()> {
     ensure(
         !meta.file_type().is_symlink()
             && if directory {
@@ -167,8 +177,7 @@ pub(super) fn private_metadata(
     ensure(
         meta.uid() == expected_uid && meta.mode() & 0o777 == mode,
         "runtime artifact ownership or permissions mismatch",
-    )?;
-    Ok(meta)
+    )
 }
 fn validate_private_file(path: &Path, expected_uid: u32, mode: u32) -> Result<()> {
     private_metadata(path, expected_uid, mode, false).map(|_| ())
@@ -277,13 +286,7 @@ pub(super) fn placement_of(
     .map_err(CafleetError::from)
 }
 pub(crate) fn validate_run_paths(conn: &Connection, run: &RunRecord) -> Result<RuntimePaths> {
-    ensure_same_database(conn, &run.database_identity_json)?;
-    let paths = RuntimePaths::for_run(&run.database_identity_json, run.run_id)?;
-    ensure(
-        paths.run_dir == Path::new(&run.runtime_path),
-        "runtime registry path mismatch",
-    )?;
-    paths.namespace().validate(&run.database_identity_json)?;
+    let paths = registered_run_paths(conn, run)?;
     let dir = private_metadata(&paths.run_dir, uid(), 0o700, true)?;
     let lock = private_metadata(&paths.owner_lock, uid(), 0o600, false)?;
     ensure(
@@ -292,6 +295,73 @@ pub(crate) fn validate_run_paths(conn: &Connection, run: &RunRecord) -> Result<R
         "runtime directory or owner lock identity changed; explicit recovery required",
     )?;
     Ok(paths)
+}
+
+fn registered_run_paths(conn: &Connection, run: &RunRecord) -> Result<RuntimePaths> {
+    ensure_same_database(conn, &run.database_identity_json)?;
+    let paths = RuntimePaths::for_run(&run.database_identity_json, run.run_id)?;
+    ensure(
+        paths.run_dir == Path::new(&run.runtime_path),
+        "runtime registry path mismatch",
+    )?;
+    paths.namespace().validate(&run.database_identity_json)?;
+    Ok(paths)
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum RecoveryArtifactLoss {
+    DirectoryMissing,
+    DirectoryReplaced(Value),
+    LockMissing,
+    LockReplaced(Value),
+}
+
+fn recovery_identity(path: &Path, directory: bool) -> Result<Option<Value>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let mode = if directory { 0o700 } else { 0o600 };
+            check_private_metadata(&meta, uid(), mode, directory)?;
+            Ok(Some(identity(&meta)))
+        }
+        Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(cause) => Err(io_error(cause)),
+    }
+}
+
+pub(super) fn recovery_paths(
+    conn: &Connection,
+    run: &RunRecord,
+) -> Result<std::result::Result<RuntimePaths, RecoveryArtifactLoss>> {
+    use RecoveryArtifactLoss::*;
+
+    let paths = registered_run_paths(conn, run)?;
+    let expected_dir = run
+        .runtime_dir_identity_json
+        .as_ref()
+        .ok_or_else(|| error("runtime recovery requires a recorded directory identity"))?;
+    let expected_lock = run
+        .run_lock_identity_json
+        .as_ref()
+        .ok_or_else(|| error("runtime recovery requires a recorded lock identity"))?;
+    let Some(dir) = recovery_identity(&paths.run_dir, true)? else {
+        return Ok(Err(DirectoryMissing));
+    };
+    if dir != *expected_dir {
+        return Ok(Err(DirectoryReplaced(dir)));
+    }
+    let Some(lock) = recovery_identity(&paths.owner_lock, false)? else {
+        return Ok(Err(LockMissing));
+    };
+    if lock != *expected_lock {
+        return Ok(Err(LockReplaced(lock)));
+    }
+    Ok(Ok(paths))
+}
+
+pub(super) enum RecoveryLock {
+    Acquired(RunLock),
+    Held,
+    ArtifactLoss(RecoveryArtifactLoss),
 }
 
 pub(crate) struct RunArtifacts {
@@ -492,10 +562,34 @@ impl RunLock {
             Ok(next)
         })
     }
+    pub(super) fn acquire_for_recovery(
+        conn: &Connection,
+        owner: &RunOwner,
+    ) -> Result<RecoveryLock> {
+        let run = storage::get_run(conn, owner.run_id)?;
+        ensure(run.owner() == *owner, "stale runtime owner")?;
+        let paths = match recovery_paths(conn, &run)? {
+            Ok(paths) => paths,
+            Err(loss) => return Ok(RecoveryLock::ArtifactLoss(loss)),
+        };
+        Ok(match Self::try_acquire_path(conn, owner, &paths)? {
+            Some(lock) => RecoveryLock::Acquired(lock),
+            None => RecoveryLock::Held,
+        })
+    }
+
     pub(crate) fn acquire(conn: &Connection, owner: &RunOwner) -> Result<Option<Self>> {
         let run = storage::get_run(conn, owner.run_id)?;
         ensure(run.owner() == *owner, "stale runtime owner")?;
         let paths = validate_run_paths(conn, &run)?;
+        Self::try_acquire_path(conn, owner, &paths)
+    }
+
+    fn try_acquire_path(
+        conn: &Connection,
+        owner: &RunOwner,
+        paths: &RuntimePaths,
+    ) -> Result<Option<Self>> {
         let file = open_private(&paths.owner_lock, false)?;
         match file.try_lock() {
             Ok(()) => {

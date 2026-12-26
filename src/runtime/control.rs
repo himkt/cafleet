@@ -780,7 +780,7 @@ fn positive_input(submission: &SubmissionResult) -> Result<()> {
     )
 }
 
-fn validate_submission(submission: &SubmissionResult) -> Result<()> {
+pub(super) fn validate_submission(submission: &SubmissionResult) -> Result<()> {
     positive_input(submission)?;
     let queued = submission.status == SubmissionStatus::Queued;
     ensure(
@@ -797,7 +797,41 @@ fn validate_submission(submission: &SubmissionResult) -> Result<()> {
             "queued submission requires zero bytes and a durable input ID",
         )?;
     }
-    Ok(())
+    match submission.status {
+        SubmissionStatus::Rejected => ensure(
+            submission
+                .reason
+                .as_deref()
+                .is_some_and(|reason| !reason.trim().is_empty()),
+            "rejected submission requires a nonblank cause",
+        )?,
+        SubmissionStatus::Accepted => ensure(
+            submission.reason.is_none(),
+            "accepted submission requires an absent cause",
+        )?,
+        _ => {}
+    }
+    if submission.input_id.is_some() {
+        return ensure(
+            submission.delivery.is_some(),
+            "durable submission requires its delivery",
+        );
+    }
+    let rowless = match (submission.status, &submission.delivery) {
+        (SubmissionStatus::Rejected, None) => true,
+        (SubmissionStatus::Held, Some(delivery)) => {
+            delivery.status == DeliveryStatus::Held
+                && delivery.method.is_none()
+                && delivery.reason == submission.reason
+        }
+        _ => false,
+    };
+    ensure(
+        rowless
+            && submission.stage == SubmissionStage::ZeroBytes
+            && submission.output_seq.is_none(),
+        "invalid submission without a durable input ID",
+    )
 }
 
 fn validate_inspection(inspection: &PermissionInspection) -> Result<()> {
@@ -844,7 +878,11 @@ fn validate_inspection(inspection: &PermissionInspection) -> Result<()> {
         "control inspection choices belong only to a question",
     )?;
     crate::broker::runtime::validate_evidence(&inspection.evidence)
-        .map_err(|_| error("invalid control inspection evidence"))
+        .map_err(|_| error("invalid control inspection evidence"))?;
+    ensure(
+        inspection.evidence["screen_seq"].as_u64() == Some(inspection.output_seq),
+        "permission inspection evidence identity mismatch",
+    )
 }
 
 fn validate_order<'a>(values: impl Iterator<Item = &'a str>, domain: &[&str]) -> Result<()> {
@@ -954,18 +992,8 @@ fn validate_binding(reply: &InputControlReply, request: &InputControlRequest) ->
     let matches = match (&request.operation, reply) {
         (
             InputControlOperation::SubmitPrompt(_) | InputControlOperation::SubmitExec(_),
-            InputControlReply::Submission(submission),
-        ) => {
-            submission.delivery.is_some()
-                || submission.status == SubmissionStatus::Rejected
-                    && submission.stage == SubmissionStage::ZeroBytes
-                    && submission.input_id.is_none()
-                    && submission.output_seq.is_none()
-                    && submission
-                        .reason
-                        .as_ref()
-                        .is_some_and(|reason| !reason.trim().is_empty())
-        }
+            InputControlReply::Submission(_),
+        ) => true,
         (
             InputControlOperation::PermissionInspect(input),
             InputControlReply::Inspection(result),
@@ -1300,11 +1328,35 @@ pub(crate) struct HealthSnapshot {
 }
 impl HealthSnapshot {
     pub(crate) fn decode(value: Value, run: &RunRecord) -> Result<Self> {
-        let result = Self::deserialize(&value).map_err(io_error)?;
+        const FIELDS: [&str; 6] = [
+            "identity",
+            "runner",
+            "child",
+            "output_seq",
+            "observation",
+            "message_delivery",
+        ];
+        let invalid = || error("invalid runner health response");
+        let fields = value.as_object().ok_or_else(invalid)?;
+        ensure(
+            fields.keys().map(String::as_str).eq(FIELDS),
+            "invalid runner health response",
+        )?;
+        let result = Self::deserialize(&value).map_err(|_| invalid())?;
         ensure(
             serde_json::to_vec(&result).map_err(io_error)?
                 == serde_json::to_vec(&value).map_err(io_error)?,
-            "health reply requires its ordered fields",
+            "invalid runner health response",
+        )?;
+        storage::validate_identity(&result.identity.database_identity_json)
+            .map_err(|_| invalid())?;
+        ensure(
+            result
+                .identity
+                .database_identity_json
+                .as_object()
+                .is_some_and(|identity| identity.len() == 4),
+            "invalid runner health response",
         )?;
         result.validate(run)?;
         Ok(result)
@@ -1316,7 +1368,9 @@ impl HealthSnapshot {
                 self.child.is_some(),
                 "health observation requires a started child",
             )?;
-            observation.validate()?;
+            observation
+                .validate()
+                .map_err(|_| error("invalid runner health response"))?;
         }
         if let Some(delivery) = self.message_delivery {
             ensure(
@@ -1511,15 +1565,21 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn read_fixture_request(peer: &mut UnixStream) -> Value {
+        let frame = read_fixture_frame(peer);
+        serde_json::from_slice(&frame[4..]).unwrap()
+    }
+
+    pub(crate) fn read_fixture_frame(peer: &mut UnixStream) -> Vec<u8> {
         peer.set_nonblocking(false).unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let mut header = [0; 4];
         peer.read_exact(&mut header).unwrap();
         let length = u32::from_be_bytes(header) as usize;
         assert!((1..=1024).contains(&length));
-        let mut body = vec![0; length];
-        peer.read_exact(&mut body).unwrap();
-        serde_json::from_slice(&body).unwrap()
+        let mut frame = header.to_vec();
+        frame.resize(4 + length, 0);
+        peer.read_exact(&mut frame[4..]).unwrap();
+        frame
     }
 
     pub(crate) fn with_health_reply<T>(
@@ -1527,6 +1587,14 @@ pub(crate) mod test_support {
         delivery: Value,
         check: impl FnOnce(&Fixture) -> T,
     ) -> T {
+        with_recorded_health_reply(fixture, delivery, check).0
+    }
+
+    pub(crate) fn with_recorded_health_reply<T>(
+        fixture: &mut Fixture,
+        delivery: Value,
+        check: impl FnOnce(&Fixture) -> T,
+    ) -> (T, Vec<Value>) {
         let (artifacts, _lock) = activate(fixture);
         let listener = SilentServer::start(&artifacts.paths.control_socket).0;
         let mut snapshot = health(&fixture.run);
@@ -1535,7 +1603,8 @@ pub(crate) mod test_support {
         let expected = serde_json::to_value(LifecycleRequest::health(&fixture.run)).unwrap();
         std::thread::scope(|scope| {
             let (stop, stopped) = std::sync::mpsc::channel::<()>();
-            scope.spawn(move || {
+            let server = scope.spawn(move || {
+                let mut requests = Vec::new();
                 while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
                     stopped.recv_timeout(Duration::from_millis(1))
                 {
@@ -1544,13 +1613,24 @@ pub(crate) mod test_support {
                         Err(error) if error.kind() == ErrorKind::WouldBlock => continue,
                         Err(error) => panic!("health fixture could not accept: {error}"),
                     };
-                    assert_eq!(read_fixture_request(&mut peer), expected);
+                    let start = Instant::now();
+                    let frame = read_fixture_frame(&mut peer);
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&frame[4..]).unwrap(),
+                        expected
+                    );
                     peer.write_all(&reply).unwrap();
+                    requests.push(json!({
+                        "elapsed_ms": start.elapsed().as_millis(),
+                        "request_hex": crate::digest::hex(&frame),
+                        "reply_hex": crate::digest::hex(&reply)
+                    }));
                 }
+                requests
             });
             let result = check(fixture);
             drop(stop);
-            result
+            (result, server.join().unwrap())
         })
     }
 
@@ -1861,11 +1941,60 @@ mod tests {
                 "runner" => value["runner"]["start_identity"] = json!("stale generation"),
                 _ => value["child"]["start_identity"] = json!("stale generation"),
             }
-            assert!(
-                HealthSnapshot::decode(value, &fixture.run).is_err(),
-                "{field}"
-            );
+            let error = HealthSnapshot::decode(value, &fixture.run).unwrap_err();
+            assert_ne!(error.message(), "invalid runner health response", "{field}");
         }
+    }
+
+    #[test]
+    fn health_decode_requires_nullable_keys_and_masks_malformed_wire_values() {
+        let mut fixture = Fixture::new();
+        let (_artifacts, _lock) = activate(&mut fixture);
+        let mut good = health(&fixture.run);
+        good["observation"] = Value::Null;
+        assert!(HealthSnapshot::decode(good.clone(), &fixture.run).is_ok());
+        for key in [
+            "identity",
+            "runner",
+            "child",
+            "output_seq",
+            "observation",
+            "message_delivery",
+        ] {
+            let mut value = good.clone();
+            value.as_object_mut().unwrap().shift_remove(key).unwrap();
+            let error = HealthSnapshot::decode(value, &fixture.run).unwrap_err();
+            assert_eq!(error.message(), "invalid runner health response", "{key}");
+        }
+        let cases = [
+            ("non-object", json!(["private wire value"])),
+            (
+                "runner type",
+                json!({"runner":{"pid":"private wire value","start_identity":"x"}}),
+            ),
+            (
+                "output sequence type",
+                json!({"output_seq":"private wire value"}),
+            ),
+            (
+                "delivery enum",
+                json!({"message_delivery":{"state":"private wire value","message_id":1}}),
+            ),
+        ];
+        for (case, patch) in cases {
+            let value = if let Some(fields) = patch.as_object() {
+                let mut reply = good.clone();
+                reply.as_object_mut().unwrap().extend(fields.clone());
+                reply
+            } else {
+                patch
+            };
+            let error = HealthSnapshot::decode(value, &fixture.run).unwrap_err();
+            assert_eq!(error.message(), "invalid runner health response", "{case}");
+        }
+        let mut childless = good;
+        childless["child"] = Value::Null;
+        assert!(HealthSnapshot::decode(childless, &fixture.run).is_err());
     }
 
     fn identity() -> Value {
@@ -2135,6 +2264,46 @@ mod tests {
         assert!(encode_input_reply(Ok(&actual)).is_err());
         good["error"] = json!("failed");
         assert!(decode_input_reply(&bytes(&good), &request).is_err());
+    }
+
+    #[test]
+    fn ordinary_submission_codec_requires_a_cause_only_for_refusals() {
+        let request = decoded(&prompt());
+        let rejection = json!({
+            "status":"rejected", "input_id":null, "stage":"zero_bytes", "output_seq":null,
+            "reason":"plain_limit", "delivery":null
+        });
+        let acceptance = json!({
+            "status":"accepted", "input_id":8, "stage":"submitted", "output_seq":null,
+            "reason":null, "delivery":{"status":"submitted","method":"profile","reason":null}
+        });
+        for (case, mut submission, reason) in [
+            ("missing rejection cause", rejection.clone(), Value::Null),
+            ("blank rejection cause", rejection.clone(), json!(" \t")),
+            (
+                "acceptance with cause",
+                acceptance.clone(),
+                json!("private wire value"),
+            ),
+        ] {
+            submission["reason"] = reason;
+            let wire = reply(json!({"kind":"submission","submission":submission}));
+            let error = decode_input_reply(&bytes(&wire), &request)
+                .err()
+                .expect(case);
+            assert_private(error);
+            let typed = serde_json::from_value(submission).unwrap();
+            assert!(
+                encode_input_reply(Ok(&InputControlReply::Submission(typed))).is_err(),
+                "{case}"
+            );
+        }
+        for submission in [rejection, acceptance] {
+            check_reply(
+                &request,
+                &reply(json!({"kind":"submission","submission":submission})),
+            );
+        }
     }
 
     #[test]

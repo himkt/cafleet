@@ -16,6 +16,10 @@ use rusqlite::params;
 const DIRECTOR_NAME: &str = "Director";
 const DIRECTOR_DESCRIPTION: &str = "Root Director for this fleet";
 
+fn read_director_id(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<i64> {
+    crate::broker::read_required_identity(row, column, "fleets.director_member_id")
+}
+
 pub(crate) fn get_fleet(
     conn: &Connection,
     fleet_id: i64,
@@ -26,9 +30,7 @@ pub(crate) fn get_fleet(
         |row| Ok(FleetRecord {
             fleet_id: row.get(0)?, name: row.get(1)?, created_at: row.get(2)?,
             deleted_at: row.get(3)?,
-            director_member_id: row
-                .get::<_, Option<i64>>(4)?
-                .expect("a committed fleet records its root Director"),
+            director_member_id: read_director_id(row, 4)?,
         }),
     ).optional().map_err(crate::error::CafleetError::from)
 }
@@ -106,14 +108,22 @@ pub(crate) fn director_placement(
 ) -> Result<Placement, CafleetError> {
     conn.query_row(
         &format!(
-            "SELECT {} FROM fleets f JOIN member_placements p ON p.member_id=f.director_member_id
+            "SELECT f.director_member_id, p.member_id, {} FROM fleets f
+             LEFT JOIN member_placements p ON p.member_id=f.director_member_id
              WHERE f.fleet_id=?1",
             crate::broker::PLACEMENT_COLUMNS
         ),
         [fleet_id],
-        |row| Placement::from_row(row, 0),
+        |row| {
+            read_director_id(row, 0)?;
+            if row.get::<_, Option<i64>>(1)?.is_none() {
+                return Ok(None);
+            }
+            Placement::from_row(row, 2).map(Some)
+        },
     )
     .optional()?
+    .flatten()
     .ok_or_else(|| missing_director_placement(fleet_id))
 }
 
@@ -139,9 +149,7 @@ pub(crate) fn visit_live_director_placements(
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
         let fleet_id = row.get(0)?;
-        let director = row
-            .get::<_, Option<i64>>(1)?
-            .expect("a committed fleet records its root Director");
+        let director = read_director_id(row, 1)?;
         if row.get::<_, Option<MemberStatus>>(2)? != Some(MemberStatus::Active) {
             continue;
         }
@@ -188,9 +196,7 @@ pub(crate) fn list_fleets(conn: &Connection) -> Result<Vec<FleetSummary>, Caflee
             fleet_id: row.get(0)?,
             name: row.get(1)?,
             created_at: row.get(2)?,
-            director_member_id: row
-                .get::<_, Option<i64>>(3)?
-                .expect("a committed fleet records its root Director"),
+            director_member_id: read_director_id(row, 3)?,
             member_count: row.get(4)?,
         })
     })?
@@ -294,6 +300,42 @@ mod tests {
         assert!(error.message().contains("backend"), "{error}");
         assert!(conn.is_autocommit());
         assert_empty_registry(&conn, "readback");
+    }
+
+    #[test]
+    fn placement_decoding_rejects_invalid_backend_names_and_types() {
+        let mut conn = initialized_memory_conn();
+        let cases = [
+            ("backend", "'unknown-multiplexer'"),
+            ("backend", "X'FF'"),
+            ("coding_agent", "'unknown-agent'"),
+            ("coding_agent", "X'FF'"),
+        ];
+        for (field, value) in cases {
+            let (fleet, member) = create_fleet_fixture(&mut conn, field);
+            let original = director_placement(&conn, fleet).unwrap();
+            conn.execute(
+                &format!("UPDATE member_placements SET {field}={value} WHERE member_id=?1"),
+                [member],
+            )
+            .unwrap();
+            let error = director_placement(&conn, fleet).unwrap_err();
+            let expected = format!("invalid stored value for member_placements.{field}");
+            assert!(
+                error.message().contains(&expected),
+                "{field}={value}: {error}"
+            );
+            conn.execute(
+                "UPDATE member_placements SET backend=?1, coding_agent=?2 WHERE member_id=?3",
+                params![original.backend, original.coding_agent, member],
+            )
+            .unwrap();
+            assert_eq!(
+                director_placement(&conn, fleet).unwrap(),
+                original,
+                "{field}={value}"
+            );
+        }
     }
 
     #[test]

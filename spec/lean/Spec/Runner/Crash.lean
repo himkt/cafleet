@@ -279,3 +279,6 @@ attribute [spec_entry] checkMultipart checkTakeover multipart_crash_retirement t
 #print axioms takeover_zero_recorded_parts
 
 end Runner.Crash
+
+attribute [guide_entry] Runner.Crash.multipart_crash_retirement
+  Runner.Crash.takeover_zero_recorded_parts

@@ -64,7 +64,7 @@ set_option maxHeartbeats 3000000 in
       stopNotification_advance projection state turn active false database.symm recipient.symm checkedTarget running
         unfenced idle (by simp [live]) frozenMap validated localCoverage (by simp)⟩
   · intro checked write preview reservation rawWrite effective _ clear requested previewReservation previewRows
-    let stamped := if checked.attemptedAt.isSome then checked else { checked with attemptedAt := some turn.wallStamp }
+    let stamped := if checked.attemptedAt.isSome then checked else { checked with attemptedAt := some turn.previewAttemptStamp }
     let attemptEvidence := stamped.attemptedAt.map fun time => (⟨stamped.reservation, time⟩ : Queue.Attempt)
     let staging := { state with notification := some stamped, attemptEvidence }
     let sent := request staging turn (.ptyWrite write) (some preview)

@@ -122,6 +122,8 @@ inductive Response where
   | process (status : Int) (stdout stderr : String) (processError : Option String)
   | item (id : String)
   | itemAcknowledgementLost (id cause : String)
+  | goalObserved (goal : Option Goal)
+  | goalStoredAcknowledgementLost (cause : String)
   | failed (cause : String)
   | noResponse
   | processLost
@@ -206,8 +208,14 @@ private def updateLocal (session : Session) (f : Local → Local) : Action Unit 
 
 private def readGoal (host : HostEvidence) (session : Session) : Action (Option Goal) := do
   let (storage, key) := goalKey session
-  requireDone host (.readGoal storage key)
-  return lookup (← state).goals (storage, key)
+  match ← query host (.readGoal storage key) with
+  | .done => return lookup (← state).goals (storage, key)
+  | .goalObserved goal =>
+    update fun current => { current with goals := match goal with
+      | some stored => store current.goals (storage, key) stored
+      | none => remove current.goals (storage, key) }
+    return goal
+  | _ => throw "unexpected host response"
 
 def instruction (goal : Goal) : String :=
   "CAFleet goal (" ++ goal.status.text ++ "): " ++ goal.objective ++ "\n" ++
@@ -216,8 +224,12 @@ def instruction (goal : Goal) : String :=
 
 private def writeGoal (host : HostEvidence) (session : Session) (goal : Goal) : Action Unit := do
   let (storage, key) := goalKey session
-  requireDone host (.storeGoal storage key goal)
+  let failure ← match ← query host (.storeGoal storage key goal) with
+    | .done => pure none
+    | .goalStoredAcknowledgementLost cause => pure (some cause)
+    | _ => throw "unexpected host response"
   update fun current => {current with goals := store current.goals (storage, key) goal}
+  if let some cause := failure then throw cause
   let text := instruction goal
   requireDone host (.putInstruction session.server session.id "cafleet-goal" text)
   update fun current =>
@@ -262,21 +274,15 @@ private def notice (host : HostEvidence) (session : Session) (text : String) (re
     Action Unit := do
   discard <| enqueue host (.synthetic session.server session.id (goalPrefix ++ text) "queue" (some resume) [])
 
-private def queueContinuation (host : HostEvidence) (session : Session) (goal : Goal)
-    (fromCommand : Bool) : Action Unit := do
+private def queueContinuation (host : HostEvidence) (session : Session) (goal : Goal) : Action Unit := do
   let next := {goal with continuations := goal.continuations + 1}
   writeGoal host session next
-  try
-    let text := continuationPrefix ++ goal.objective ++ ". " ++
-      "Call cafleet_goal_progress after each step and cafleet_goal_complete when it is achieved."
-    let id ← enqueue host (.synthetic session.server session.id text "queue" none
-      [("cafleetGoalGeneration", goal.generation)])
-    updateLocal session fun current =>
-      {current with generations := store current.generations id goal.generation}
-  catch cause =>
-    if fromCommand then
-      try pause host session next catch error => pauseFailed session error
-    throw cause
+  let text := continuationPrefix ++ goal.objective ++ ". " ++
+    "Call cafleet_goal_progress after each step and cafleet_goal_complete when it is achieved."
+  let id ← enqueue host (.synthetic session.server session.id text "queue" none
+    [("cafleetGoalGeneration", goal.generation)])
+  updateLocal session fun current =>
+    {current with generations := store current.generations id goal.generation}
 
 private def trim (text : String) : String :=
   let whitespace (c : Char) :=
@@ -287,6 +293,19 @@ private def trim (text : String) : String :=
 private def goalContent : Option Goal → String
   | none => "null"
   | some goal => goalJson goal
+
+private def recoverActivation (host : HostEvidence) (session : Session) (generation : Nat) : Action Unit := do
+  let status ← try
+    let mut persisted ← readGoal host session
+    if let some goal := persisted then
+      if goal.status == .active && goal.generation == generation then
+        try pause host session goal catch error => pauseFailed session error
+        persisted ← readGoal host session
+    pure (goalContent persisted)
+  catch cause =>
+    emit (.log (goalPrefix ++ "reading persisted status for session " ++ session.id ++ " failed:") cause)
+    pure "unknown"
+  emit (.log (goalPrefix ++ "persisted status for session " ++ session.id ++ ":") status)
 
 private def requireGoal : Option Goal → Action Goal
   | some goal => pure goal
@@ -307,7 +326,10 @@ private def command (host : HostEvidence) (session : Session) (prompt : Option S
       (requireGoal previous).map Goal.objective
     else pure argument
     let generation ← nextGeneration host session
-    queueContinuation host session ⟨objective, .active, generation, 0, 0⟩ true
+    try queueContinuation host session ⟨objective, .active, generation, 0, 0⟩
+    catch cause =>
+      recoverActivation host session generation
+      throw cause
   return .commandDone
 
 private def parseTool (tool : Tool) (source : String) : Except String (Int × Option String) := do
@@ -408,7 +430,7 @@ private def handleEvent (host : HostEvidence) (session : Session) (event : Event
     | some text =>
       pause host session goal
       notice host session ("paused: " ++ text ++ "; the operator resumes it with /cafleet-goal resume") false
-    | none => queueContinuation host session goal false
+    | none => queueContinuation host session goal
 
 private def runEvent (host : HostEvidence) (session : Session) (event : Event) : Action Outcome := do
   try handleEvent host session event catch error =>
@@ -452,3 +474,6 @@ def step (state : State) (input : Input) (host : HostEvidence) : Transition :=
 attribute [spec_entry] registration goalJson instruction filterContext step
 
 end Extension
+
+attribute [guide_entry] Extension.registration Extension.step Extension.goalJson
+  Extension.instruction Extension.filterContext

@@ -43,9 +43,12 @@ pub(crate) fn connect_read_only(database_url: &str) -> Result<Connection, Caflee
 
 pub(crate) fn database_exists(database_url: &str) -> Result<bool, CafleetError> {
     let path = database_path(database_url)?;
-    std::path::Path::new(path)
-        .try_exists()
-        .map_err(|cause| CafleetError::App(format!("cannot inspect database at '{path}': {cause}")))
+    let result = std::path::Path::new(path).try_exists().map_err(|cause| {
+        CafleetError::App(format!("cannot inspect database at '{path}': {cause}"))
+    });
+    #[cfg(test)]
+    test_support::trace_cli_inspect(path, &result);
+    result
 }
 
 pub(crate) fn invocation_connection(
@@ -86,12 +89,33 @@ fn connect_with_flags(
     let path = database_path(database_url)?;
     let conn = Connection::open_with_flags(&*plain_filename(path), flags)
         .map_err(|e| CafleetError::App(format!("failed to open database at '{path}': {e}")))?;
+    #[cfg(test)]
+    let conn = test_support::trace_cli_connection(conn, path, flags);
     conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")
         .map_err(|e| CafleetError::App(format!("failed to apply connection PRAGMAs: {e}")))?;
     Ok(conn)
 }
 
-pub(crate) fn initialize(conn: &mut Connection, database_url: &str) -> Result<(), CafleetError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Initialization {
+    Applied,
+    AlreadyCurrent,
+}
+
+pub(crate) fn initialize(
+    conn: &mut Connection,
+    database_url: &str,
+) -> Result<Initialization, CafleetError> {
+    initialize_with(conn, database_url, |candidate| {
+        classify_selected_schema(candidate, database_url).require_current()
+    })
+}
+
+fn initialize_with(
+    conn: &mut Connection,
+    database_url: &str,
+    validate: impl FnOnce(&Connection) -> Result<(), CafleetError>,
+) -> Result<Initialization, CafleetError> {
     let failed =
         |e: rusqlite::Error| CafleetError::App(format!("database initialization failed: {e}"));
     let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
@@ -102,7 +126,10 @@ pub(crate) fn initialize(conn: &mut Connection, database_url: &str) -> Result<()
         Err(error) => return Err(failed(error)),
     };
     match classify_schema(&tx)? {
-        Classification::Current => return Ok(()),
+        Classification::Current => {
+            tx.rollback().map_err(failed)?;
+            return Ok(Initialization::AlreadyCurrent);
+        }
         Classification::Incompatible => {
             return Err(incompatible_format(database_path(database_url)?));
         }
@@ -114,7 +141,9 @@ pub(crate) fn initialize(conn: &mut Connection, database_url: &str) -> Result<()
         [crate::cli::VERSION],
     )
     .map_err(failed)?;
-    tx.commit().map_err(failed)
+    validate(&tx)?;
+    tx.commit().map_err(failed)?;
+    Ok(Initialization::Applied)
 }
 
 pub(crate) const APPLICATION_ID: i64 = 1128351299;
@@ -146,7 +175,7 @@ fn application_id(conn: &Connection) -> rusqlite::Result<i64> {
 
 fn has_user_tables(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%')",
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND lower(substr(name, 1, 7)) <> 'sqlite_')",
         [],
         |row| row.get(0),
     )
@@ -190,11 +219,14 @@ fn is_not_a_database(error: &rusqlite::Error) -> bool {
 }
 
 fn classify_schema(conn: &Connection) -> Result<Classification, CafleetError> {
-    match conn.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0)) {
+    let result = match conn.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0)) {
         Ok(_) => classify_readable_schema(conn),
         Err(error) if is_not_a_database(&error) => Ok(Classification::Incompatible),
         Err(error) => Err(error.into()),
-    }
+    };
+    #[cfg(test)]
+    test_support::trace_cli_classification(&result);
+    result
 }
 
 fn classify_readable_schema(conn: &Connection) -> Result<Classification, CafleetError> {
@@ -458,6 +490,8 @@ impl<'a> DatabaseBudget<'a> {
         if budget.cancellation_changed {
             set_cancellation_handler(budget.conn, cancellable)?;
         }
+        #[cfg(test)]
+        test_support::trace_cli_budget("bound", budget.previous_timeout);
         Ok(budget)
     }
 
@@ -487,6 +521,10 @@ impl<'a> DatabaseBudget<'a> {
         } else {
             Ok(())
         };
+        #[cfg(test)]
+        if restored.is_ok() && handler.is_ok() {
+            test_support::trace_cli_budget("restore", self.previous_timeout);
+        }
         CafleetError::merge_cleanup(
             restored.map_err(CafleetError::from),
             handler.map_err(CafleetError::from),
@@ -596,6 +634,90 @@ fn scoped_database_budget<T>(
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    pub(super) fn trace_cli_connection(
+        mut conn: rusqlite::Connection,
+        database: &str,
+        flags: rusqlite::OpenFlags,
+    ) -> rusqlite::Connection {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::io::Write;
+
+        let structured = std::env::var_os("CAFLEET_TEST_DB_TRACE");
+        let legacy = std::env::var_os("CAFLEET_TEST_SQL_TRACE");
+        let records = structured.is_some();
+        if let Some(path) = structured.or(legacy) {
+            let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            if records {
+                use rusqlite::OpenFlags;
+                let mode = if flags.contains(OpenFlags::SQLITE_OPEN_READ_ONLY) {
+                    "read-only existing"
+                } else if flags.contains(OpenFlags::SQLITE_OPEN_CREATE) {
+                    "read-write create"
+                } else {
+                    "read-write existing"
+                };
+                writeln!(file, "{}", serde_json::json!(["open", database, mode])).unwrap();
+            }
+            conn.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(stmt, _) = event {
+                        let sql = stmt.expanded_sql().expect("expanded SQL");
+                        if records {
+                            writeln!(file, "{}", serde_json::json!(["sql", sql])).unwrap();
+                        } else {
+                            writeln!(file, "{sql}").unwrap();
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    fn trace_cli_event(event: impl FnOnce() -> serde_json::Value) {
+        use std::io::Write;
+
+        if let Some(path) = std::env::var_os("CAFLEET_TEST_DB_TRACE") {
+            let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            writeln!(file, "{}", event()).unwrap();
+        }
+    }
+
+    pub(super) fn trace_cli_inspect(path: &str, result: &Result<bool, super::CafleetError>) {
+        trace_cli_event(|| {
+            let outcome = match result {
+                Ok(true) => "present",
+                Ok(false) => "missing",
+                Err(_) => "error",
+            };
+            serde_json::json!(["inspect", path, outcome])
+        });
+    }
+
+    pub(super) fn trace_cli_classification(
+        result: &Result<super::Classification, super::CafleetError>,
+    ) {
+        trace_cli_event(|| {
+            use super::Classification;
+            let outcome = match result {
+                Ok(Classification::Current) => "current",
+                Ok(Classification::Incompatible) => "incompatible",
+                Ok(Classification::Missing) => "missing",
+                Err(_) => "error",
+            };
+            serde_json::json!(["schema", outcome])
+        });
+    }
+
+    pub(super) fn trace_cli_budget(phase: &str, previous_timeout: Option<std::time::Duration>) {
+        trace_cli_event(|| {
+            let timeout = previous_timeout.map(|timeout| timeout.as_millis());
+            serde_json::json!([phase, timeout])
+        });
+    }
+
     type BusyObserver = Option<Box<dyn FnOnce()>>;
 
     thread_local! {
@@ -644,6 +766,42 @@ pub(crate) mod test_support {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap()
+    }
+
+    pub(crate) fn diagnostic_row(
+        conn: &Connection,
+        table: &str,
+        id_column: &str,
+        id: i64,
+    ) -> serde_json::Value {
+        use rusqlite::{OptionalExtension, types::ValueRef};
+        use serde_json::{Value, json};
+
+        let mut statement = conn
+            .prepare(&format!("SELECT * FROM {table} WHERE {id_column}=?1"))
+            .unwrap();
+        let columns = statement
+            .column_names()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        statement
+            .query_row([id], |row| {
+                let mut values = serde_json::Map::new();
+                for (column, name) in columns.iter().enumerate() {
+                    let value = match row.get_ref(column)? {
+                        ValueRef::Null => Value::Null,
+                        ValueRef::Integer(value) => json!(value),
+                        ValueRef::Real(value) => json!(value),
+                        ValueRef::Text(value) => json!(std::str::from_utf8(value).unwrap()),
+                        ValueRef::Blob(value) => json!(crate::digest::hex(value)),
+                    };
+                    values.insert(name.clone(), value);
+                }
+                Ok(Value::Object(values))
+            })
+            .optional()
+            .unwrap()
+            .unwrap_or(Value::Null)
     }
 
     #[derive(Debug, PartialEq)]
@@ -867,7 +1025,9 @@ mod tests {
     fn preflight_and_initialization_preserve_foreign_files_and_error_causes() {
         let cases = [
             ("foreign", true, "PRAGMA application_id=42"),
-            ("unrelated", false, "CREATE TABLE sqlite(x)"),
+            ("sqlite", false, "CREATE TABLE sqlite(x)"),
+            ("sqlitebackup", false, "CREATE TABLE sqlitebackup(x)"),
+            ("SQLITEbackup", false, "CREATE TABLE SQLITEbackup(x)"),
             ("table", true, "DROP TABLE cafleet_database"),
             ("row", true, "DELETE FROM cafleet_database"),
             (
@@ -900,7 +1060,7 @@ mod tests {
             let before = bytes();
             let state = classify_existing_schema(&url, Deadline::new());
             assert!(bytes() == before, "{name}: preflight");
-            let error = initialize(&mut connect(&url).unwrap(), &url).unwrap_err();
+            let error = initialize(&mut connect(&url).unwrap(), &url).expect_err(name);
             assert!(bytes() == before, "{name}: initialization");
             for failure in [state.require_current().unwrap_err(), error] {
                 if name == "malformed" {
@@ -920,6 +1080,43 @@ mod tests {
     }
 
     #[test]
+    fn initialization_accepts_unmarked_schema_with_only_sqlite_sequence() {
+        let mut conn = memory_conn();
+        conn.execute_batch(
+            "CREATE TABLE temporary_user_table(id INTEGER PRIMARY KEY AUTOINCREMENT);
+             DROP TABLE temporary_user_table;",
+        )
+        .unwrap();
+        assert_eq!(
+            rows(&conn, "SELECT name FROM sqlite_schema ORDER BY name"),
+            vec![vec![rusqlite::types::Value::Text("sqlite_sequence".into())]]
+        );
+        assert_eq!(classify_schema(&conn).unwrap(), Classification::Missing);
+        initialize(&mut conn, IN_MEMORY_LABEL).unwrap();
+        assert_eq!(classify_schema(&conn).unwrap(), Classification::Current);
+    }
+
+    #[test]
+    fn conflicting_view_passes_preflight_and_rolls_back_initialization() {
+        let mut conn = memory_conn();
+        conn.execute_batch("CREATE VIEW cafleet_database AS SELECT 1")
+            .unwrap();
+        assert_eq!(classify_schema(&conn).unwrap(), Classification::Missing);
+        let catalog = "SELECT type, name, sql FROM sqlite_schema ORDER BY name";
+        let before = rows(&conn, catalog);
+        let error = initialize(&mut conn, IN_MEMORY_LABEL).unwrap_err();
+        assert!(
+            error
+                .message()
+                .contains("view cafleet_database already exists"),
+            "{error}"
+        );
+        assert!(conn.is_autocommit());
+        assert_eq!(integer(&conn, "PRAGMA application_id"), 0);
+        assert_eq!(rows(&conn, catalog), before);
+    }
+
+    #[test]
     fn concurrent_initialization_of_one_fresh_file_applies_the_schema_once() {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite:///{}", dir.path().join("fresh.db").display());
@@ -928,15 +1125,18 @@ mod tests {
             let initializers = [0, 1].map(|_| {
                 scope.spawn(|| {
                     let mut conn = connect(&url).unwrap();
+                    assert_eq!(classify_schema(&conn).unwrap(), Classification::Missing);
                     barrier.wait();
-                    initialize(&mut conn, &url)
+                    initialize(&mut conn, &url).unwrap()
                 })
             });
             initializers.map(|initializer| initializer.join().unwrap())
         });
-        for (initializer, result) in results.iter().enumerate() {
-            assert!(result.is_ok(), "initializer {initializer}: {result:?}");
-        }
+        assert!(matches!(
+            results,
+            [Initialization::Applied, Initialization::AlreadyCurrent]
+                | [Initialization::AlreadyCurrent, Initialization::Applied]
+        ));
         let conn = connect(&url).unwrap();
         assert_eq!(rows(&conn, "SELECT * FROM cafleet_database").len(), 1);
         classify_selected_schema(&conn, &url)
@@ -945,10 +1145,35 @@ mod tests {
     }
 
     #[test]
+    fn invalid_candidate_rolls_back_identity_schema_and_version_before_retry() {
+        let mut conn = memory_conn();
+        let catalog = "SELECT type, name, sql FROM sqlite_schema ORDER BY name";
+        let before = rows(&conn, catalog);
+        let rejected = initialize_with(&mut conn, IN_MEMORY_LABEL, |candidate| {
+            assert!(!candidate.is_autocommit());
+            assert_eq!(integer(candidate, "PRAGMA application_id"), APPLICATION_ID);
+            assert_eq!(
+                integer(candidate, "SELECT count(*) FROM cafleet_database"),
+                1
+            );
+            Err(CafleetError::App("invalid setup candidate".into()))
+        })
+        .unwrap_err();
+        assert_eq!(rejected.message(), "invalid setup candidate");
+        assert!(conn.is_autocommit());
+        assert_eq!(integer(&conn, "PRAGMA application_id"), 0);
+        assert_eq!(rows(&conn, catalog), before);
+        assert!(matches!(
+            initialize(&mut conn, IN_MEMORY_LABEL).unwrap(),
+            Initialization::Applied
+        ));
+        assert_eq!(integer(&conn, "SELECT count(*) FROM cafleet_database"), 1);
+    }
+
+    #[test]
     fn failed_initialization_rolls_back_identity_and_tables() {
         let mut conn = memory_conn();
-        conn.execute_batch("CREATE VIEW v AS SELECT 1; CREATE TABLE sqliteX(x)")
-            .unwrap();
+        conn.execute_batch("CREATE VIEW v AS SELECT 1").unwrap();
         assert_eq!(classify_schema(&conn).unwrap(), Classification::Missing);
         let before = table_snapshot(&conn, |_| true);
         conn.execute_batch("PRAGMA max_page_count=1").unwrap();

@@ -188,3 +188,5 @@ theorem resolveNotificationWrite_lineage (state : State) (turn : Turn) (active :
 attribute [spec_entry] notificationRecord_lineage resolveNotificationWrite_lineage
 
 end Runner
+
+attribute [guide_entry] Runner.resolveNotificationWrite_lineage

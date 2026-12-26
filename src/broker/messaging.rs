@@ -4,9 +4,13 @@ use crate::broker::MessageStatus;
 use crate::error::CafleetError;
 use crate::time::now_stamp;
 use rusqlite::Connection;
+use rusqlite::Error;
 use rusqlite::OptionalExtension;
+use rusqlite::Row;
 use rusqlite::Transaction;
 use rusqlite::params;
+use rusqlite::types::FromSql;
+use rusqlite::types::Type;
 
 pub(crate) const MESSAGE_COLUMNS: &str =
     "message_id, from_member_id, to_member_id, created_at, status_state, status_timestamp, text";
@@ -201,15 +205,35 @@ pub(crate) fn retire_preview(
         .optional()?)
 }
 
-pub(crate) fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
+fn message_column<T: FromSql>(row: &Row<'_>, column: &str) -> rusqlite::Result<T> {
+    row.get(column).map_err(|error| {
+        let (index, storage_type, description) = match error {
+            Error::Utf8Error(index, _) => (index, Type::Text, "not valid UTF-8"),
+            Error::InvalidColumnType(index, _, storage_type) => {
+                (index, storage_type, "unexpected SQLite value")
+            }
+            other => return other,
+        };
+        Error::FromSqlConversionFailure(
+            index,
+            storage_type,
+            Box::new(CafleetError::InvalidStoredValue {
+                field: format!("messages.{column}"),
+                value: description.into(),
+            }),
+        )
+    })
+}
+
+pub(crate) fn map_message_row(row: &Row<'_>) -> rusqlite::Result<MessageRecord> {
     Ok(MessageRecord {
-        message_id: row.get(0)?,
-        from_member_id: row.get(1)?,
-        to_member_id: row.get(2)?,
-        created_at: row.get(3)?,
-        status: row.get(4)?,
-        status_timestamp: row.get(5)?,
-        text: row.get(6)?,
+        message_id: message_column(row, "message_id")?,
+        from_member_id: message_column(row, "from_member_id")?,
+        to_member_id: message_column(row, "to_member_id")?,
+        created_at: message_column(row, "created_at")?,
+        status: message_column(row, "status_state")?,
+        status_timestamp: message_column(row, "status_timestamp")?,
+        text: message_column(row, "text")?,
     })
 }
 
@@ -240,8 +264,36 @@ pub(crate) fn send_message(
     to_member_id: i64,
     text: &str,
 ) -> Result<MessageRecord, CafleetError> {
+    send_message_with_rollback(
+        conn,
+        from_member_id,
+        to_member_id,
+        text,
+        Transaction::rollback,
+    )
+}
+
+fn send_message_with_rollback<'conn>(
+    conn: &'conn mut Connection,
+    from_member_id: i64,
+    to_member_id: i64,
+    text: &str,
+    rollback: impl FnOnce(Transaction<'conn>) -> rusqlite::Result<()>,
+) -> Result<MessageRecord, CafleetError> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let message = insert_message_validated(&tx, from_member_id, to_member_id, text)?;
+    let message = match insert_message_validated(&tx, from_member_id, to_member_id, text) {
+        Ok(message) => message,
+        Err(cause) if tx.is_autocommit() => return Err(cause),
+        Err(cause) => {
+            return Err(match rollback(tx) {
+                Ok(()) => cause,
+                Err(cleanup) => cause.with_cleanup(format!(
+                    "failed to roll back message transaction: {}",
+                    CafleetError::from(cleanup)
+                )),
+            });
+        }
+    };
     tx.commit()?;
     Ok(message)
 }
@@ -307,6 +359,88 @@ mod tests {
     const RESERVED: &str = "2026-12-19T12:00:00+00:00";
     const WRITTEN: &str = "2026-12-19T12:00:01+00:00";
     const COMPLETED: &str = "2026-12-19T12:00:02+00:00";
+
+    #[test]
+    fn insert_failure_rolls_back_only_when_sqlite_leaves_the_transaction_active() {
+        use crate::db::test_support::table_rows;
+        use rusqlite::types::Value;
+
+        for (action, active, fail_cleanup) in [
+            ("FAIL", true, false),
+            ("ROLLBACK", false, false),
+            ("FAIL", true, true),
+        ] {
+            let case = format!("RAISE({action}), cleanup fault={fail_cleanup}");
+            let dir = tempfile::tempdir().unwrap();
+            let mut conn = initialized_file_conn(&dir);
+            let (_, member) = create_fleet_fixture(&mut conn, "sender");
+            let original = send_message(&mut conn, member, member, "existing message").unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE insert_effects(body TEXT);
+                 CREATE TRIGGER fail_message BEFORE INSERT ON messages BEGIN
+                   INSERT INTO insert_effects VALUES (NEW.text);
+                   SELECT RAISE({action}, 'message insert failed');
+                 END;"
+            ))
+            .unwrap();
+            let reader = Connection::open(conn.path().unwrap()).unwrap();
+            let before = table_rows(&reader, "SELECT * FROM messages ORDER BY message_id");
+            let effects = "SELECT body FROM insert_effects";
+            let pending = vec![vec![Value::Text("new message".into())]];
+            let mut cleanup_observed = false;
+            let error =
+                send_message_with_rollback(&mut conn, member, member, "new message", |mut tx| {
+                    cleanup_observed = true;
+                    assert!(!tx.is_autocommit(), "{case}");
+                    assert_eq!(table_rows(&tx, effects), pending, "{case}");
+                    if fail_cleanup {
+                        tx.set_drop_behavior(rusqlite::DropBehavior::Ignore);
+                        return Err(rusqlite::Error::InvalidParameterName(
+                            "rollback fault".into(),
+                        ));
+                    }
+                    tx.rollback()
+                })
+                .unwrap_err();
+            assert_eq!(cleanup_observed, active, "{case}");
+            assert_eq!(error.exit_code(), 1, "{case}");
+            let diagnostic = error.message();
+            assert!(
+                diagnostic.contains("message insert failed"),
+                "{case}: {diagnostic}"
+            );
+            assert_eq!(
+                diagnostic.contains("rollback fault"),
+                fail_cleanup,
+                "{case}: {diagnostic}"
+            );
+            assert_eq!(conn.is_autocommit(), !fail_cleanup, "{case}");
+            assert_eq!(
+                table_rows(&reader, "SELECT * FROM messages ORDER BY message_id"),
+                before,
+                "{case}"
+            );
+            assert!(table_rows(&reader, effects).is_empty(), "{case}");
+
+            if fail_cleanup {
+                assert_eq!(table_rows(&conn, effects), pending, "{case}");
+                conn.execute_batch("ROLLBACK").unwrap();
+            }
+            assert!(table_rows(&conn, effects).is_empty(), "{case}");
+            conn.execute_batch("DROP TRIGGER fail_message").unwrap();
+            let sent = send_message(&mut conn, member, member, "new message").unwrap();
+            assert_eq!(
+                get_message(&reader, sent.message_id).unwrap(),
+                sent,
+                "{case}"
+            );
+            assert_eq!(
+                get_message(&reader, original.message_id).unwrap(),
+                original,
+                "{case}"
+            );
+        }
+    }
 
     fn counters(conn: &Connection, id: i64) -> (i64, i64, Option<String>) {
         conn.query_row(

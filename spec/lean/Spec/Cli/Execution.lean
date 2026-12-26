@@ -55,6 +55,7 @@ structure DatabaseEvidence where
   liveInspect : Except String Unit := .ok ()
   livePragmas : Except String Unit := .ok ()
   liveElapsedMs : Nat := 0
+  liveRead : Option Storage.FileObservation := none
   initialization : Option DatabaseInitializationEvidence := none
   messageReads : List (Int × Except Storage.Error (Option (List Storage.Value))) := []
 
@@ -92,6 +93,7 @@ structure Transition where
   stdoutAttempts : Nat := 0
   missingEvidence : Option String := none
   initializedDatabase : Option (String × Storage.FileObservation) := none
+  messageRollbackUnconfirmed : Bool := false
 
 def Transition.completeEvidence (transition : Transition) : Bool :=
   transition.missingEvidence.isNone
@@ -277,11 +279,13 @@ private def configureDatabase (path : String) (mode : DatabaseOpenMode)
   else
     return classifyDatabase version observed.opened
 
-def brokerFailure (error : Broker.Error) : Failure :=
+def brokerDetail (error : Broker.Error) : String :=
   match error with
-  | .application detail => Failure.app detail
-  | .storage cause => storageFailure cause
-  | .queue cause => Failure.app s!"queue operation failed: {reprStr cause}"
+  | .application detail => detail
+  | .storage cause => storageDetail cause
+  | .queue cause => s!"queue operation failed: {reprStr cause}"
+
+def brokerFailure (error : Broker.Error) : Failure := Failure.app (brokerDetail error)
 
 def appResult (result : Except String α) : Execution α :=
   liftExcept (result.mapError fun cause => Failure.app cause)
@@ -387,3 +391,7 @@ attribute [spec_entry] emit runExecution Transition.completeEvidence storageFail
   resolveExec validInputLine withTerminationSpan restoreTermination
 
 end Cli
+
+attribute [guide_entry] Cli.Transition.completeEvidence Cli.runExecution Cli.emit Cli.readBody
+  Cli.resolveBody Cli.resolveExec Cli.validInputLine Cli.preflightDatabase Cli.classifyLiveDatabase
+  Cli.storageFailure Cli.withTerminationSpan Cli.restoreTermination

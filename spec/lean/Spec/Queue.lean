@@ -422,3 +422,5 @@ attribute [spec_entry] validate reserve release complete uncertain retire timest
 #print axioms select_ranked_iff
 
 end Queue
+
+attribute [guide_entry] Messaging.sqlHead_agrees Queue.complete Queue.retire

@@ -171,3 +171,5 @@ def evaluate (start : Nat) (deadline cap : Option Nat) (evidence : Evidence) :
 attribute [spec_entry] cleanup evaluate
 
 end Multiplexer.Process
+
+attribute [guide_entry] Multiplexer.Process.cleanup Multiplexer.Process.evaluate

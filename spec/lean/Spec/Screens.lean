@@ -143,7 +143,7 @@ private def checkSubject (backend : Backend) (subject : String) (captures : List
     else
       throw s!"citation has no replay decision: {subject}"
 
-private def checkCorpus (corpus : Corpus) : Except String Nat := do
+private def checkCorpus (corpus : Corpus) : Except String (List String) := do
   let director ← orError (corpus.citations.lookup "director_pty") "missing Director citation index"
   let memberInbox ← orError (corpus.citations.lookup "notification/member") "missing member inbox citation index"
   let directorInbox ← orError (corpus.citations.lookup "notification/director") "missing Director inbox citation index"
@@ -160,7 +160,7 @@ private def checkCorpus (corpus : Corpus) : Except String Nat := do
     (do
       let cited ← ids.mapM (fun id => orError (captures.lookup id) s!"missing replay for {id}")
       checkSubject corpus.backend subject cited).mapError (fun reason => s!"{subject}: {reason}")
-  return captures.length
+  return captures.map Prod.fst
 
 end Evidence.Screens
 
@@ -168,7 +168,7 @@ namespace Evidence
 
 open Screens
 
-@[spec_entry] def checkScreens (files : List (String × String)) : Except String Nat := do
+@[spec_entry] def checkScreenIds (files : List (String × String)) : Except String (List String) := do
   let stems := files.map Prod.fst
   require (distinct stems) "duplicate backend screen file stem"
   for stem in stems do
@@ -178,13 +178,20 @@ open Screens
       let source ← orError (files.lookup backend.name) "missing registered backend file"
       decodeCorpus backend source).mapError (fun reason => s!"{backend.name}.json: {reason}")
   let mut ids := []
-  let mut count := 0
+  let mut passed : Array String := #[]
   for corpus in corpora do
     let name := corpus.backend.name ++ ".json"
     for (id, _) in corpus.screens do
       require (!ids.contains id) s!"{name}: duplicate screen ID {id} across backend files"
       ids := id :: ids
-    count := count + (← (checkCorpus corpus).mapError (fun reason => s!"{name}: {reason}"))
-  return count
+    let replayed ← (checkCorpus corpus).mapError (fun reason => s!"{name}: {reason}")
+    passed := passed ++ replayed.toArray
+  return passed.toList
+
+@[spec_entry] def checkScreens (files : List (String × String)) : Except String Nat :=
+  (checkScreenIds files).map List.length
 
 end Evidence
+
+attribute [guide_entry] Evidence.Screens.decodeCorpus Evidence.checkScreens
+  Evidence.Screens.checkAnswerCitation

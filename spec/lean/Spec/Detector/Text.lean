@@ -76,26 +76,67 @@ private def livePadding (backend : Backend) (screen : Screen) (row : Nat) (paylo
 private def textSegment (items : List TextItem) : List Segment :=
   if items.isEmpty then [] else [.text items]
 
-private def codexSegments (items : List TextItem) : Option (List Segment) := Id.run do
+private def markerLength (text : String) : Option Nat := do
+  let markerStart := "[Pasted Content "
+  let field ← stripStart text markerStart
+  let digits := String.ofList (field.toList.takeWhile Char.isDigit)
+  let count ← digits.toNat?
+  guard (count > 0)
+  let suffix ← stripStart field digits
+  let ending := " chars]"
+  guard (suffix.startsWith ending)
+  return markerStart.length + digits.length + ending.length
+
+private def softTail : List TextItem → String
+  | .rowBreak :: .text next :: rest => next ++ softTail rest
+  | _ => ""
+
+private def joinMarkerRows (needed : Nat) (text : String) :
+    List TextItem → Option (String × List TextItem)
+  | .rowBreak :: .text next :: rest =>
+    if needed ≤ next.length then some (text ++ next, rest)
+    else joinMarkerRows (needed - next.length) (text ++ next) rest
+  | _ => none
+
+private def joinWrappedMarkers (items : List TextItem) : Option (List TextItem) := do
+  let mut remaining := items
+  let mut joined := []
+  for _ in [0:items.length] do
+    let item :: rest := remaining | break
+    remaining := rest
+    if let .text text := item then
+      if let some tail := (text.splitOn "[").getLast? then
+        if tail.length < text.length then
+          let fragment := "[" ++ tail
+          if let some length := markerLength (fragment ++ softTail rest) then
+            if fragment.length < length then
+              let (text, rest) ← joinMarkerRows (length - fragment.length) text rest
+              remaining := .text text :: rest
+              continue
+    joined := item :: joined
+  return joined.reverse
+
+private def codexSegments (items : List TextItem) : Option (List Segment) := do
+  let items ← joinWrappedMarkers items
   let mut pending : List TextItem := []
   let mut segments := []
   for item in items do
     match item with
     | .rowBreak => pending := pending ++ [.rowBreak]
     | .text text =>
-      let first :: parts := text.splitOn "[Pasted " | return none
+      let first :: parts := text.splitOn "[Pasted " | none
       if !first.isEmpty then pending := pending ++ [.text first]
       for part in parts do
-        let some content := stripStart part "Content " | return none
-        let countField :: remainder := content.splitOn " chars]" | return none
-        if remainder.isEmpty then return none
-        let some count := countField.toNat? | return none
-        if count == 0 then return none
+        let content ← stripStart part "Content "
+        let countField :: remainder := content.splitOn " chars]" | none
+        guard (!remainder.isEmpty)
+        let count ← countField.toNat?
+        guard (count > 0)
         segments := segments ++ textSegment pending ++ [.scalars count]
         pending := []
         let tail := String.intercalate " chars]" remainder
         if !tail.isEmpty then pending := [.text tail]
-  return some (segments ++ textSegment pending)
+  return segments ++ textSegment pending
 
 def extract (backend : Backend) (screen : Screen) (editor : Editor) : Option ComposerText := do
   guard (editor.top < editor.bottom)
@@ -183,7 +224,14 @@ def compareLiteral (text : ComposerText) (chunks : List String) (requireVisible 
 private def fitLine (limit : Nat) (line : String) : Nat := Id.run do
   let mut rows := 1
   let mut used := 0
-  for (word, index) in (line.splitOn " ").zipIdx do
+  let indentation := (line.toList.takeWhile (· == ' ')).length
+  for _ in [:indentation] do
+    if used == limit then
+      rows := rows + 1
+      used := 0
+    used := used + 1
+  let body := String.ofList (line.toList.drop indentation)
+  for (word, index) in (body.splitOn " ").zipIdx do
     let cells := displayWidth word
     let separator := if index > 0 && used > 0 then 1 else 0
     if used > 0 && used + separator + cells ≤ limit then
@@ -211,3 +259,5 @@ def requiredRows (backend : Backend) (cols : Nat) (literal : String) : Option Na
 attribute [spec_entry] extract compareLiteral requiredRows
 
 end Detector
+
+attribute [guide_entry] Detector.extract Detector.compareLiteral Detector.requiredRows

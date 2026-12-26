@@ -43,7 +43,28 @@ private def permissionHelp : String :=
     s!"{agent.token}: {String.intercalate ", " ((Backend.choices agent).map Prod.fst)} (default {Backend.defaultMode agent})"
   "Launch-only native permission policy for the resolved backend — " ++ String.intercalate "; " clauses
 
-private def optionSummary (argument : Argument) : String :=
+private def optionMetavar (selected : Option Command) (name : String) : String :=
+  match name with
+  | "--database-url" => "<URL>"
+  | "--descriptor" => "<ABSOLUTE_PATH>"
+  | "--file" => "<PATH>"
+  | "--fleet-id" => "<INT>"
+  | "--permission-mode" => "<MODE>"
+  | "--from-member-id" =>
+    if selected == some .messageSend then "<FROM_MEMBER_ID>" else "<DIRECTOR_MEMBER_ID>"
+  | "--coding-agent" =>
+    if selected == some .setup then "<AGENT>..." else "<CODING_AGENT>"
+  | name => "<" ++ (name.drop 2).toString.toUpper.replace "-" "_" ++ ">"
+
+private def optionSpelling (selected : Option Command) (argument : Argument) : String :=
+  if argument.kind == .flag then argument.name else argument.name ++ " " ++ optionMetavar selected argument.name
+
+private def positionalSpelling (position : Positional) : String :=
+  let name := position.argument.name
+  let label := if position.argument.required then name else "[" ++ ((name.drop 1).dropEnd 1).toString ++ "]"
+  if position.limit == 1 then label else label ++ "..."
+
+private def optionSummary (selected : Option Command) (argument : Argument) : String :=
   let description := match argument.name with
     | "--database-url" => "Select the SQLite database."
     | "--json" => "Output in JSON format."
@@ -72,7 +93,8 @@ private def optionSummary (argument : Argument) : String :=
   let choices := match argument.kind with
     | .choices choices => " [possible values: " ++ String.intercalate ", " choices ++ "]"
     | _ => ""
-  s!"  {argument.name}  {description}{choices}"
+  let spelling := optionSpelling selected argument
+  s!"  {spelling}  {description}{choices}"
 
 private def visibleChildren (path : List String) : List String :=
   (Command.all.filterMap fun cmd =>
@@ -82,17 +104,29 @@ private def visibleChildren (path : List String) : List String :=
 private def launchExample : String :=
   "Example\n  cafleet launch -- codex resume\n  cafleet launch -- codex --no-daemon --model MODEL\n\nDirector delivery can insert a message into a verified chat draft. Automatic Enter submits the whole editor."
 
+private def generatedHelpSummary : String :=
+  "Print this message or the help of the given subcommand(s)"
+
 private def usageLine (path : List String) (selected : Option Command) : String :=
   let commandLine := String.intercalate " " ("cafleet" :: path)
   match selected with
   | some .launch => "cafleet launch [--database-url URL] -- COMMAND [ARG...]"
   | some .memberExec => "cafleet member exec [OPTIONS] <MEMBER_ID> <COMMAND|--file <PATH>>"
   | some cmd =>
-    let positions := cmd.syntax.positions.map (fun (p : Positional) => p.argument.name)
-    String.intercalate " " ([commandLine, "[OPTIONS]"] ++ positions)
+    let required := cmd.syntax.options.filterMap fun argument =>
+      if argument.required then some (optionSpelling selected argument) else none
+    let positions := cmd.syntax.positions.filterMap fun position =>
+      if position.argument.required then some (positionalSpelling position) else none
+    let choice (name : String) :=
+      if name.startsWith "--" then name ++ " " ++ optionMetavar selected name
+      else ((name.drop 1).dropEnd 1).toString
+    let alternative := cmd.syntax.exclusive.map fun (first, second) => s!"<{choice first}|{choice second}>"
+    String.intercalate " " ([commandLine, "[OPTIONS]"] ++ required ++ alternative ++ positions)
   | none => s!"{commandLine} [OPTIONS] <COMMAND>"
 
 def help (path : List String) : String := Id.run do
+  if path.getLast? == some "help" then
+    return s!"{generatedHelpSummary}\n\nUsage: {String.intercalate " " ("cafleet" :: path)} [COMMAND]...\n\nArguments:\n  [COMMAND]...  Print help for the subcommand(s)\n"
   let selected := Command.all.find? (fun cmd => cmd.path == path)
   let summary := selected.map Command.summary |>.getD
     (if path.isEmpty then "CAFleet — CLI for the message broker and member registry."
@@ -105,7 +139,12 @@ def help (path : List String) : String := Id.run do
       let about := (Command.all.find? (fun cmd => cmd.path == path ++ [name])).map Command.summary
       s!"  {name}  {about.getD (groupSummary name)}"
     result := result ++ "\nCommands:\n" ++ String.intercalate "\n" rows ++ "\n"
-  let opts := (⟨"--database-url", .text, false⟩ :: options).map optionSummary
+  if let some cmd := selected then
+    unless cmd.syntax.positions.isEmpty do
+      let rows := if cmd == .launch then ["  <COMMAND>..."] else
+        cmd.syntax.positions.map fun position => "  " ++ positionalSpelling position
+      result := result ++ "\nArguments:\n" ++ String.intercalate "\n" rows ++ "\n"
+  let opts := (⟨"--database-url", .text, false⟩ :: options).map (optionSummary selected)
   let opts := opts ++ ["  -h, --help  Print help."]
   let opts := if path.isEmpty then opts ++ ["  -V, --version  Print version."] else opts
   result := result ++ "\nOptions:\n" ++ String.intercalate "\n" opts ++ "\n"
@@ -123,7 +162,7 @@ private def describes (name : String) (line : String) : Bool :=
   match Backend.words line with
   | first :: tail =>
     if name.startsWith "--" then
-      first.startsWith "-" && (first == name || tail.contains name) && !tail.isEmpty
+      first == name || (first.endsWith "," && tail.head? == some name)
     else first == name && !tail.isEmpty
   | [] => false
 
@@ -133,56 +172,130 @@ private def optionsBlock (lines : List String) (name : String) : String :=
   | first :: rest => String.intercalate " "
       (Backend.words (String.intercalate "\n" (first :: rest.takeWhile (fun line => !optionLine line))))
 
+private def sectionLines (heading : String) (lines : List String) : List String :=
+  ((lines.dropWhile (fun line => Backend.trim line != heading)).drop 1).takeWhile fun line =>
+    line.isEmpty || line.startsWith " "
+
+private def hasOptionValue (name : String) (expected : Option String) (lines : List String) : Bool :=
+  match lines.filter (describes name) with
+  | [line] =>
+    let value := ((Backend.words line).dropWhile (· != name)).drop 1 |>.head?
+    value.filter (·.startsWith "<") == expected
+  | _ => false
+
+private def childRows (lines : List String) : List String :=
+  lines.filterMap fun line =>
+    if line.startsWith "  " && !line.startsWith "   " then (Backend.words line).head?
+    else none
+
+private def argumentRows (lines : List String) : List String :=
+  (sectionLines "Arguments:" lines).filterMap fun line =>
+    (Backend.words line).head?.filter fun name => name.startsWith "<" || name.startsWith "["
+
+private def matchesUsage (lines : List String) (expected : String) : Bool :=
+  let startsUsage (line : String) := (Backend.words line).head? == some "Usage:"
+  match lines.dropWhile (!startsUsage ·) with
+  | usage :: rest =>
+    let continuation := rest.takeWhile fun line => line.startsWith " " && !((Backend.words line).isEmpty)
+    !(rest.any startsUsage) &&
+      (usage :: continuation).flatMap Backend.words == ("Usage:" :: Backend.words expected)
+  | [] => false
+
 def validHelpRendering (path : List String) (rendered : String) : Bool :=
   let selected := Command.all.find? (fun cmd => cmd.path == path)
   let plain := Formatting.stripAnsi rendered
   let lines := plain.splitOn "\n"
-  let described (name : String) := lines.any (describes name)
+  if path.getLast? == some "help" then
+    rendered.endsWith "\n" && lines.any (fun line => Backend.trim line == generatedHelpSummary) &&
+      matchesUsage lines (String.intercalate " " ("cafleet" :: path ++ ["[COMMAND]..."])) &&
+      argumentRows lines == ["[COMMAND]..."]
+  else
+  let options := sectionLines "Options:" lines
+  let arguments := match selected with
+    | some .launch => ["<COMMAND>..."]
+    | some cmd => cmd.syntax.positions.map positionalSpelling
+    | none => []
+  let children := childRows (sectionLines "Commands:" lines)
   let requiredOptions := (selected.map (fun cmd => cmd.syntax.options)).getD []
   let allowedOptions := ["--database-url", "--help"] ++
     (if path.isEmpty then ["--version"] else []) ++ requiredOptions.map (·.name)
-  let documented := (lines.filter optionLine).filterMap fun line =>
+  let documented := (options.filter optionLine).filterMap fun line =>
     (Backend.words line).find? (·.startsWith "--")
   let validOption (argument : Argument) :=
-    let block := optionsBlock lines argument.name
+    let block := optionsBlock options argument.name
     !block.isEmpty &&
+      hasOptionValue argument.name
+        (if argument.kind == .flag then none else some (optionMetavar selected argument.name)) options &&
       (match argument.kind with
        | .choices choices => includes block ("[possible values: " ++ String.intercalate ", " choices ++ "]")
        | _ => true) &&
       (argument.name != "--permission-mode" || includes block permissionHelp)
-  let requiredUsage :=
-    if selected == some .launch || selected == some .memberExec then usageLine path selected
-    else String.intercalate " " ("cafleet" :: path)
   rendered.endsWith "\n" &&
-    lines.any (fun line => (Backend.trim line).toLower.startsWith "usage:" && includes line requiredUsage) &&
-    (visibleChildren path).all described &&
+    matchesUsage lines (usageLine path selected) &&
+    (visibleChildren path).all children.contains &&
+    children.all (fun child => (visibleChildren path).contains child || (selected.isNone && child == "help")) &&
     documented.all allowedOptions.contains &&
-    described "--help" && described "--database-url" &&
-    (!path.isEmpty || (described "--version" && !includes plain "__member-run")) &&
+    hasOptionValue "--help" none options &&
+    hasOptionValue "--database-url" (some (optionMetavar selected "--database-url")) options &&
+    (!path.isEmpty || (hasOptionValue "--version" none options && !includes plain "__member-run")) &&
     requiredOptions.all validOption &&
+    argumentRows lines == arguments &&
     (selected != some .launch || includes plain launchExample)
 
-private def names (diagnostic : Diagnostic) : List String :=
-  let name (label : String) :=
-    if label.startsWith "--" then (Backend.words label).headD label else label
-  match diagnostic with
-  | .help .. | .version => []
-  | .unknownCommand token | .unexpected token => [token]
-  | .missingCommand path => [String.intercalate " " ("cafleet" :: path)]
-  | .missingValue argument => [name argument]
-  | .invalidValue argument value choices => name argument :: value :: choices
-  | .missing arguments => arguments.flatMap fun argument =>
-    if argument.contains '|' then
-      (argument.splitOn "|").map fun part =>
-        if part.startsWith "--" then name part
-        else String.ofList (part.toList.filter (fun c => c != '<' && c != '>'))
-    else [argument]
-  | .conflict first second => [name first, name second]
-
 def Diagnostic.acceptsRendering (diagnostic : Diagnostic) (rendered : String) : Bool :=
-  let headline := (rendered.splitOn "\n").headD ""
-  rendered.endsWith "\n" && headline.startsWith "error: " &&
-    (names diagnostic).all (fun field => field.isEmpty || includes headline field)
+  let lines := (Formatting.stripAnsi rendered).splitOn "\n"
+  let headline := (lines.headD "").trimAscii.toString
+  rendered.endsWith "\n" &&
+    match diagnostic with
+    | .invalidUtf8 => headline == "error: invalid UTF-8 in command-line argument" ||
+        headline == "error: invalid UTF-8 was detected in one or more arguments"
+    | .unexpectedValue name value =>
+      headline == s!"error: unexpected value '{value}' for '{name}' found; no more were expected"
+    | .unknownCommand token => headline.startsWith s!"error: unrecognized subcommand '{token}'"
+    | .unexpected token => headline == s!"error: unexpected argument '{token}' found"
+    | .missingValue name => headline.startsWith s!"error: a value is required for '{name}'"
+    | .invalidValue name value choices =>
+      headline.startsWith s!"error: invalid value '{value}' for '{name}'" &&
+        (choices.isEmpty || includes (String.intercalate " " (Backend.words (String.intercalate " " lines)))
+          ("[possible values: " ++ String.intercalate ", " choices ++ "]") ||
+          includes headline ("(possible values: " ++ String.intercalate ", " choices ++ ")"))
+    | .conflict first second =>
+      let conflicts (a b : String) := headline.startsWith s!"error: the argument '{a}' cannot be used with" &&
+        (includes headline s!"'{b}'" || headline.endsWith (": " ++ b))
+      conflicts first second || conflicts second first ||
+        (first == second && headline == s!"error: the argument '{first}' cannot be used multiple times")
+    | .missing arguments =>
+      let header := "error: the following required arguments were not provided:"
+      if headline == header then
+        let fields := (lines.drop 1).takeWhile fun line =>
+          line.startsWith " " && !(Backend.trim line).isEmpty
+        fields.map Backend.trim == arguments
+      else
+        diagnostic.headline.any fun expected => headline == "error: " ++ expected
+    | .missingCommand path =>
+      let command := String.intercalate " " ("cafleet" :: path)
+      headline.startsWith s!"error: '{command}' requires a subcommand"
+    | .help .. | .version => false
+
+def Diagnostic.validUsage (diagnostic : Diagnostic) (path : List String) (rendered : String) : Bool :=
+  if diagnostic.headline.any (fun text => rendered == Formatting.parseError text) then true
+  else
+    let lines := (Formatting.stripAnsi rendered).splitOn "\n"
+    let commandPrefix := ["Usage:", "cafleet"] ++ path
+    let check (line : String) :=
+      let words := Backend.words line
+      words.take commandPrefix.length == commandPrefix &&
+        ((words.drop commandPrefix.length).head?.all fun word =>
+          word.startsWith "[" || word.startsWith "<" || word.startsWith "-") &&
+        (match diagnostic with
+         | .missing arguments => arguments.all fun name => includes line name
+         | _ => true)
+    if lines.any (fun line => (Backend.words line).head? == some "Usage:") then
+      lines.any check
+    else
+      match diagnostic with
+      | .invalidValue .. | .missingValue .. => true
+      | _ => false
 
 structure Context where
   runId : Option Int := none
@@ -202,3 +315,5 @@ def Context.line (context : Context) : String :=
 attribute [spec_entry] help Context.line
 
 end Cli
+
+attribute [guide_entry] Cli.help Cli.Context.line

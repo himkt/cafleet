@@ -204,3 +204,6 @@ private def cursorSource (value : Json) (rows cols : Nat) :
   omega
 
 end Evidence.Screens
+
+attribute [guide_entry] Evidence.Screens.canonicalVersion Evidence.Screens.decodeRecording
+  Evidence.Screens.pendingWrapCoordinate Evidence.Screens.pendingWrapNotCell

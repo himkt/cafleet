@@ -354,6 +354,8 @@ fn io_progress(result: std::io::Result<usize>) -> Result<Option<usize>> {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
+    use crate::runtime::control::test_support::read_fixture_frame;
+    use serde_json::json;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -375,6 +377,55 @@ pub(crate) mod test_support {
             let result = check();
             drop(stop);
             result
+        })
+    }
+
+    pub(crate) fn with_recorded_status_endpoint<T>(
+        identity: StatusIdentity,
+        delivery: Option<DirectorDelivery>,
+        check: impl FnOnce() -> T,
+    ) -> (T, Vec<Value>) {
+        let endpoint = StatusEndpoint::bind(identity.clone()).unwrap();
+        std::thread::scope(|scope| {
+            let (stop, stopped) = mpsc::channel::<()>();
+            let server = scope.spawn(move || {
+                let mut requests = Vec::new();
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    stopped.recv_timeout(Duration::from_millis(1))
+                {
+                    let (mut peer, _) = match endpoint.listener.accept() {
+                        Ok(connection) => connection,
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => continue,
+                        Err(error) => panic!("accept status fixture peer: {error}"),
+                    };
+                    let start = Instant::now();
+                    let request_frame = read_fixture_frame(&mut peer);
+                    let request: StatusRequest =
+                        serde_json::from_slice(&request_frame[4..]).unwrap();
+                    assert_eq!(request.identity, identity);
+                    let reply = delivery.as_ref().map(|delivery| {
+                        let bytes = frame(&StatusReply {
+                            op: request.op,
+                            identity: request.identity,
+                            delivery_state: delivery.delivery_state,
+                            reason: delivery.reason.clone(),
+                            message_id: delivery.message_id,
+                        })
+                        .unwrap();
+                        peer.write_all(&bytes).unwrap();
+                        crate::digest::hex(&bytes)
+                    });
+                    requests.push(json!({
+                        "elapsed_ms": start.elapsed().as_millis(),
+                        "request_hex": crate::digest::hex(&request_frame),
+                        "reply_hex": reply,
+                    }));
+                }
+                requests
+            });
+            let result = check();
+            drop(stop);
+            (result, server.join().unwrap())
         })
     }
 }
@@ -406,18 +457,21 @@ mod tests {
         json!({"op":"message_delivery_status","identity":identity})
     }
 
-    fn send_frame(peer: &mut UnixStream, bytes: &[u8]) {
-        peer.write_all(&independent_frame(bytes)).unwrap();
+    fn send_frame(peer: &mut UnixStream, bytes: &[u8]) -> Vec<u8> {
+        let frame = independent_frame(bytes);
+        peer.write_all(&frame).unwrap();
+        frame
     }
 
-    fn read_reply(peer: &mut UnixStream) -> Value {
+    fn read_reply(peer: &mut UnixStream) -> Vec<u8> {
         let mut header = [0; 4];
         peer.read_exact(&mut header).unwrap();
         let length = u32::from_be_bytes(header) as usize;
         assert!((1..=8192).contains(&length));
-        let mut body = vec![0; length];
-        peer.read_exact(&mut body).unwrap();
-        serde_json::from_slice(&body).unwrap()
+        let mut frame = header.to_vec();
+        frame.resize(4 + length, 0);
+        peer.read_exact(&mut frame[4..]).unwrap();
+        frame
     }
 
     #[test]
@@ -435,34 +489,51 @@ mod tests {
         let path = socket_path(&identity).unwrap();
         let mut endpoint = StatusEndpoint::bind(identity.clone()).unwrap();
         let clock = TestClock::starting_at(Instant::now());
+        let mut events = Vec::new();
+        let mut observe = |id, tag, bytes: Option<&[u8]>| {
+            events.push(json!({
+                "at_ms": clock.elapsed().as_millis(), "id": id, "tag": tag,
+                "bytes_hex": bytes.map(crate::digest::hex),
+            }));
+        };
         let mut stalled = peer(&path);
+        observe(1, "connect", None);
         stalled.write_all(&[0, 0]).unwrap();
+        observe(1, "send", Some(&[0, 0]));
         endpoint.service(clock.now(), &delivery);
 
         let good = request(&identity);
         let mut first = peer(&path);
+        observe(2, "connect", None);
         let mut second = peer(&path);
-        for stream in [&mut first, &mut second] {
-            send_frame(stream, &serde_json::to_vec(&good).unwrap());
+        observe(3, "connect", None);
+        for (id, stream) in [(2, &mut first), (3, &mut second)] {
+            let bytes = send_frame(stream, &serde_json::to_vec(&good).unwrap());
+            observe(id, "send", Some(&bytes));
         }
         let mut wrong = good.clone();
         wrong["identity"]["native_start_identity"] = json!("stale generation");
         let mut rejected = peer(&path);
-        send_frame(&mut rejected, &serde_json::to_vec(&wrong).unwrap());
+        observe(4, "connect", None);
+        let bytes = send_frame(&mut rejected, &serde_json::to_vec(&wrong).unwrap());
+        observe(4, "send", Some(&bytes));
         for ms in 50..60 {
             clock.set_elapsed(Duration::from_millis(ms));
             endpoint.service(clock.now(), &delivery);
         }
-        for stream in [&mut first, &mut second] {
+        for (id, stream) in [(2, &mut first), (3, &mut second)] {
+            let reply = read_reply(stream);
             assert_eq!(
-                read_reply(stream),
+                serde_json::from_slice::<Value>(&reply[4..]).unwrap(),
                 json!({
                     "op":"message_delivery_status", "identity":identity,
                     "delivery_state":"held", "reason":"accounting_pending", "message_id":87
                 })
             );
+            observe(id, "receive", Some(&reply));
         }
         assert_eq!(rejected.read(&mut [0]).unwrap(), 0);
+        observe(4, "eof", None);
         let mut oversized = peer(&path);
         oversized.write_all(&8193_u32.to_be_bytes()).unwrap();
         for ms in 60..65 {
@@ -475,10 +546,37 @@ mod tests {
             stalled.read(&mut [0]).unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
+        observe(1, "would_block", None);
         stalled.set_nonblocking(false).unwrap();
         clock.set_elapsed(Duration::from_millis(101));
         endpoint.service(clock.now(), &delivery);
         assert_eq!(stalled.read(&mut [0]).unwrap(), 0);
+        observe(1, "eof", None);
+        if let Some(destination) = std::env::var_os("CAFLEET_DIAGNOSTIC_EVIDENCE") {
+            use crate::db::test_support::diagnostic_row;
+
+            let mut output = fs::OpenOptions::new()
+                .append(true)
+                .open(Path::new(&destination).join("exchange.jsonl"))
+                .unwrap();
+            let fleet = diagnostic_row(&conn, "fleets", "fleet_id", identity.fleet_id);
+            let session = diagnostic_row(&conn, "director_sessions", "fleet_id", identity.fleet_id);
+            for (scenario, peers) in [
+                ("concurrent_clients", &[1, 2, 3][..]),
+                ("identity_mismatch", &[4][..]),
+            ] {
+                let observed: Vec<_> = events
+                    .iter()
+                    .filter(|event| peers.contains(&event["id"].as_i64().unwrap()))
+                    .collect();
+                let record = json!({
+                    "scenario":scenario, "fleet":fleet, "director_session":session,
+                    "delivery":{"delivery_state":delivery.delivery_state,"reason":delivery.reason,"message_id":delivery.message_id},
+                    "events":observed,
+                });
+                output.write_all(format!("{record}\n").as_bytes()).unwrap();
+            }
+        }
     }
 
     #[test]

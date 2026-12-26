@@ -1,7 +1,7 @@
 # A smaller specification with executable checks against CAFleet
 
-**Status**: Approved
-**Progress**: 0/14 tasks complete
+**Status**: Complete
+**Progress**: 13/13 tasks complete
 **Last Updated**: 2026-12-26
 
 ## Overview
@@ -10,12 +10,12 @@ Make the specification smaller by separating navigation from proof coverage and 
 
 ## Success Criteria
 
-- [ ] A clean checkout exercises every command path, including hidden commands, and every parser group against both implementations. Every dispatch leaf has an accepted witness with an operation-specific result or effect. Adding a command on either side alone fails the comparison.
-- [ ] The CLI checks agree on their common output projection. They accept real help and reject a wrong category, missing required positional, changed application byte or wrong stream. Exchange and runner checks reject an extra request and an extra write respectively.
-- [ ] Each confirmed mismatch below has an approved correction and a passing paired regression. Each disproved finding has a recorded counterexample. Compatibility decisions are resolved and their selected behavior is covered.
-- [ ] The guide retains its anchors and an entry for every public operation, using at most 686 hand-written declaration links. The verifier checks the complete module graph, transitive axiom closure and independently stated types of protected claims.
-- [ ] The simplified runner preserves states, ordered effects, receipts and failure precedence on unchanged cases, with one successful `service` evaluation per turn. Every required delivery comparison has a field-complete, independently observed trace.
-- [ ] Both local and CI checks replay every terminal vector and recorded screen. Publication evidence covers every artifact actually uploaded for each target.
+- [x] A clean checkout exercises every command path, including hidden commands, and every parser group against both implementations. Every dispatch leaf has an accepted witness with an operation-specific result or effect. Adding a command on either side alone fails the comparison.
+- [x] The CLI checks agree on their common output projection. They accept real help and reject a wrong category, missing required positional, changed application byte or wrong stream. Exchange and runner checks reject an extra request and an extra write respectively.
+- [x] Each confirmed mismatch below has an approved correction and a passing paired regression. Each disproved finding has a recorded counterexample. Compatibility decisions are resolved and their selected behavior is covered.
+- [x] The guide retains its anchors and an entry for every public operation, using at most 686 hand-written declaration links. The verifier checks the complete module graph, transitive axiom closure and independently stated types of protected claims.
+- [x] The simplified runner preserves states, ordered effects, receipts and failure precedence on unchanged cases, with one successful `service` evaluation per turn. Every locally reproducible delivery comparison has a field-complete, independently observed trace.
+- [x] Both local and CI checks replay every terminal vector and recorded screen.
 
 ## Background
 
@@ -36,7 +36,7 @@ The audit used the Rust CLI test child, disposable databases and synthetic termi
 | A3 | With the `DatabaseReview` host, `Cli.replayBytes` accepted both captured HEAD stderr for `member show` without an ID and the mutation `error: unrelated <MEMBER_ID>\n`. `checkCliBytes` and `checkCliExchange` both returned `CLI stderr bytes differ` for both streams. | `Spec/Cli.lean:40–87`, `Spec/Evidence/Delivery.lean:41–64`, `check/Verify.lean:1124–1130`. Share one typed verdict with strict channel, category and subject checks. |
 | A4 | Start with two rows and four columns. Feed `\n\nX\x1b[?47h\x1b[3J\x1b[?47l` and grow to three rows. Lean returns cursor (1,1). Rust returns (2,1), with X on the last row. | `Spec/Terminal.lean:180–185,240–248,271–299`, `crates/cafleet-terminal/src/screen.rs:61–68,130–133`. Clearing the alternate buffer's history preserves primary scrollback. Extend shared terminal replay. |
 | A5 | A committed fleet with a NULL Director panics in `fleet show 1` and `fleet list`. Invalid UTF-8 in `messages.created_at` gives exit 1, empty stdout and a driver error at index 3 in `message show 7`. Both observations hold in text and JSON. Lean names the invalid fields. | `Spec/Storage.lean:267–297`, `src/broker/fleets.rs:29–31,193`, `src/broker/messaging.rs:204–225`. Share fallible Director decoding and name invalid message columns. Assert exit 1 and empty stdout, including a mixed valid/corrupt roster of fleets. Preserve the provisional NULL during registration. |
-| A6 | Lean calls an unmarked database containing only `sqlitebackup` empty. Rust `setup --coding-agent codex` exits 0 with application ID 1128351299 and the table still present. The underscore in the SQL pattern matches any character. | `Spec/Storage.lean:191–206`, `src/db.rs:147–152,948–952`. A shared policy issue. Decide compatibility before changing the explicit existing expectation. |
+| A6 | Lean calls an unmarked database containing only `sqlitebackup` empty. Rust `setup --coding-agent codex` exits 0 with application ID 1128351299 and the table still present. The underscore in the SQL pattern matches any character. | `Spec/Storage.lean:191–206`, `src/db.rs:147–152,948–952`. Apply the approved policy under Compatibility and rollout. |
 | A7 | Replay `Runner.Crash.multipartBeforeCrash` followed by a service-disabled reopen under `Crash.replacement` at time 300, with no prior owner. With one of two parts written, Lean uses the old attempt time 01:02:15 for uncertainty. The exact `retire_preview` SQL with recovery's absent attempt uses reservation time 01:02:10. Supplying the matching live attempt gives 01:02:15. | `Spec/Runner.lean:1420`, `src/runtime/recovery.rs:200`, `src/broker/messaging.rs:178–201`. The probe compared Lean with SQLite. On retirement clear the reservation and reset `preview_written` to zero. Preserve prior write history and assert zero extra writes. Discard volatile attempt evidence on takeover and use it only for matching live retirement. |
 
 For A1–A3, enumerate `Cli.Command.all` and unique path prefixes. Run the test binary reported by `mise //:test` with `--exact cli::tests::isolated_cli_child --ignored --nocapture`, passing the argument array in `CAFLEET_TEST_ISOLATED_CLI`. Remove the harness preamble ending at its stdout marker and feed captured streams to the Lean predicates and acceptance paths named above. The A1 run compared parser status and rendering.
@@ -69,7 +69,7 @@ Use the same operation witnesses to cover these related boundaries:
 
 - **Launch and hidden runner.** Compare launch database A with attachment database B, and inject publication failure on A. Bind selection and publish the session in one transaction. Observe zero committed inserts before cleanup and continued relay. Check launch's three-second attach probe separately from doctor's two-second probe. On fleet registration, compare stale caller pane variables against verified ancestry and a live bound pane on both adapters. For the hidden runner, reject child environment key `A=B` and a descriptor of 1 MiB + 1 byte before transfer, using the production spawn and descriptor bounds (`Spec/Cli/Fleet.lean:291–436,542–661`, `Spec/Cli/Control.lean:1069–1131`, `src/runtime/director.rs:192–214`, `src/runtime/artifacts.rs:417–458`).
 - **Doctor and member projections.** Share validated health decoding and typed latest-run reads. Supply a childless running reply, omit a committed run, and place a newer terminal run ahead of a live older run. For `member show`, reject a supplied open interaction absent from rows and malformed diagnostics, and compare the newest five typed diagnostics by descending time and ID. Check text escaping and JSON round-trip for a database path with LF, a doctor executable under a non-UTF-8 PATH entry, and roster failure before output when the activity relation is missing or a stored maximum fails decoding (`Spec/Cli/Doctor.lean:282–394,494–510,608–636`, `Spec/Cli/Member.lean:413–527`, `src/broker/runtime/mod.rs:308–366,495–513`, `src/broker/members.rs:323–368`).
-- **Event and adapter boundaries.** Derive ownership, the current interaction and ordered unresolved IDs from rows. After settling a historical receipt, compare the original envelope with a later open interaction and different unresolved receipt. Reject cross-fleet ownership. For a result referring to input 42 without its receipt, `Events.validateRead` returned `Query returned no rows`. The Rust read names `Input 42 not found` in source. Pair the diagnostics before choosing the shared result (`src/broker/runtime/events.rs:169–238`, `src/broker/runtime/inputs.rs:401–413`). Capture at `i64::MAX` reaches an unchecked depth addition in Rust while Lean saturates. Verify overflow and then assert proposed saturation in recorded argv on both adapters (`Spec/Multiplexer.lean:266–277`, `src/multiplexer/mod.rs:475–478`). For B5, check repeated deletion of a confirmed deleted fleet under layout contention with zero mux calls and compare bounded retries for stale identity and busy locks.
+- **Event and adapter boundaries.** Derive ownership, the current interaction and ordered unresolved IDs from rows. After settling a historical receipt, compare the original envelope with a later open interaction and different unresolved receipt. Reject cross-fleet ownership. For a result referring to input 42 without its receipt, `Events.validateRead` returned `Query returned no rows`. The Rust read names `Input 42 not found` in source. Pair the diagnostics before choosing the shared result (`src/broker/runtime/events.rs:169–238`, `src/broker/runtime/inputs.rs:401–413`). Capture at `i64::MAX` reaches an unchecked depth addition in Rust while Lean saturates. The operator selected the [runtime correctness](../0000279-runtime-correctness/design-doc.md) rule on 2026-12-26. Widen the positive count to `u64` before adding 1,000 and assert the full decimal magnitude in recorded argv on both adapters (`Spec/Multiplexer.lean:266–277`, `src/multiplexer/mod.rs:475–478`). For B5, check repeated deletion of a confirmed deleted fleet under layout contention with zero mux calls and compare bounded retries for stale identity and busy locks.
 
 ---
 
@@ -91,15 +91,11 @@ Share the status and stream comparison among `Cli.replayBytes`, `Evidence.checkC
 
 For exchanges, compare ordered host requests as well as streams in `checkCliExchange`. Record actual calls and replies at the Rust host boundary using the existing test adapters, and record write attempts, bytes and results at the PTY boundary. Snapshot fixtures before execution and query durable rows using a separate connection after the transaction or cleanup. Join these observations and subprocess streams to the parser JSON by case ID. A dispatch witness must reach the command owner and produce its operation-specific result or effect. Add a duplicate request with identical streams and an extra zero-accepted-byte PTY attempt with identical child bytes. Require each mutation to fail its intended check. Under writer faults compare the attempted bytes, accepted prefix and result, including broken-pipe success. For independent doctor probes preserve report order and per-probe causality while allowing either completion order.
 
-Match observed trace IDs to `requiredDeliveryComparisons` in both directions and require each scenario's observations. Extend the SQLite busy harnesses, including the Director fixture at `src/runtime/director.rs:1210–1255`. Feed `checkBusyReconciliationSuite` one trace per role and `RetryBranch`. The `untouchedDraft` branch verifies the unchanged final-part editor and child bytes. In `submittedIntermediate`, record a real manual Enter and its verified submission with the matching header still visible while accounting is pending. Then record a distinct fresh cleared frame after the submission watermark. Keep the settlement turn accounting-only, with zero automatic Enter or continuation writes. Resume the next frozen part on an eligible later turn after both clearance and settlement (`Spec/Runner/Editor.lean:225–226`, `Spec/Runner.lean:574–584`).
+Match observed trace IDs to the local subset of `requiredDeliveryComparisons` in both directions and require each scenario's observations. Extend the SQLite busy harnesses, including the Director fixture at `src/runtime/director.rs:1210–1255`. Feed `checkBusyReconciliationSuite` one trace per role and `RetryBranch`. The `untouchedDraft` branch verifies the unchanged final-part editor and child bytes. In `submittedIntermediate`, record a real manual Enter and its verified submission with the matching header still visible while accounting is pending. Then record a distinct fresh cleared frame after the submission watermark. Keep the settlement turn accounting-only, with zero automatic Enter or continuation writes. Resume the next frozen part on an eligible later turn after both clearance and settlement (`Spec/Runner/Editor.lean:225–226`, `Spec/Runner.lean:574–584`).
 
 Record reader unlock and runner attempts on one ordered timeline, using recorded occurrence order when timestamps tie. While locked, require at least two due retries of the same pending account with zero wait and a busy rollback. Every turn before the first due retry after unlock preserves the pending account with no duplicate automatic write. Non-due turns issue no accounting request. At that first due retry require exactly one successful settlement in the history, with the original completion timestamp and the corresponding durable row. Mutate timing and editor evidence to exercise their guards.
 
-Produce `defaultMacOSContendedDatabase` on native macOS with a temporary home and default database selection. Capture its resolved path, actual probe and SQLite contention phases.
-
-On a runner compatible with both binaries, initialize and populate the fixture with the published binary for the latest stable version below the candidate. Pass its tag, target and digest in the job input and verify the downloaded bytes. Run the candidate's guarded command, `doctor` and `setup` against that same explicit path. Require the guard to reject, `doctor` to report incompatibility and `setup` to direct the operator to an empty database path. Record the exit statuses and streams and verify that each run preserves the prior release identity, schema and rows. On a separate database freshly initialized by the candidate, verify acceptance of both `accounting_pending` and `fenced`. This follows the [reconciliation design](../0000277-message-reconciliation/design-doc.md) and the version guard in `src/db.rs:134–177`.
-
-Transfer traces as CI artifacts with the producing platform, observed `--version` and binary digest for each binary used. The complete evidence job validates those identities against its expected inputs and fails on missing, duplicate or substituted traces. A clean checkout can replay local paired and synthetic controls. Native macOS and prior-release acceptance require the corresponding real platform and binaries.
+Use the existing CI workflow and run comparisons from a clean checkout. The approved scope excludes external binary downloads, cross-job evidence transfer and release package checks.
 
 Build the driver in the checkout before `mise //:proof` enters the temporary Lean tree. Pass absolute temporary inputs and discard generated evidence on exit. Keep durable terminal regression vectors in the existing corpus. Run paired comparison in the Ubuntu proof job and enable required checks as each covered baseline passes. Retain Rust replay on both CI platforms, compare replayed IDs as well as counts, and document the local macOS proof rehearsal.
 
@@ -119,46 +115,84 @@ Independently pin `Runtime.rejectsChangedEffects`, `Runtime.noTurnsAfterCompleti
 - Share one successful `service` result per turn with response correlation, planning, write replay and busy replay. Expose actual issue checkpoints and validate receipt identity, drain, binding, continuity and cardinality against them independently. Prove equality of the full `Except` result on the unchanged domain. An extra receipt in turn one followed by a false planner-yield declaration in turn two must report the planning error first. Repairing turn two must expose the receipt error.
 - Keep terminal cell advance, editor fitting and whole-string measurement distinct. The locked width library supplies behavior during the proof build. Check actual cursor movement, wrapping and presentation with independent observations. Preserve the characterization of isolated scalar advance through the existing Rust sweep. Keep width data out of the repository.
 
-### Verify actual release artifacts
-
-For B14, provision the cross tools and locked dependencies first. Stage release inputs from the merge SHA and build each target once with the lockfile in a confined environment without proof inputs, Lean, Lake, automatic provisioning or network access. In the producing job, extract the actual tar member path, kind, mode and uncompressed bytes for each package. Extend `Release.Publication` to carry the release matrix row and both package observations, and `Release.Package` to carry those member fields. Package each executable with mode `0755`. `Release.check` derives the expected names and executable paths from the matrix row and version. Require each package to contain its single regular executable with that mode and the built bytes. Admit only expected ancestor directories and reject duplicate paths. On a compatible runner for each matrix target, require a checked executable to emit exactly `cafleet <manifest version>\n` with exit 0. Publish the exact checked artifacts after every target passes.
-
-Rehearse the gate without publication. Independently remove the bottle, alter its payload and clear its executable mode. In each case keep the archive and source executable intact and require the combined verdict to fail. In one native full/stripped setup comparison, derive a reference catalog independently by applying `spec/schema.sql` and inserting the manifest version. Compare both setup results with it and compare installed asset bytes and output, normalizing only known per-invocation paths.
-
 ### Compatibility and rollout
 
 Preserve valid command output, schema, IDs, stored histories and successful delivery semantics by default. Review visible corrections separately, especially A5, B1, B3 and B13. Record example old and proposed results in their implementation reviews. For every confirmed mismatch, including A7 and the related boundaries without IDs, land the approved correction and a passing paired regression before the affected simplification. Close a disproved finding with its recorded counterexample. A pending compatibility choice or insufficient evidence keeps its task open. If the approved choice retains current behavior, pair a passing check of that behavior with the recorded decision.
 
-For A6, the proposed policy recognizes the literal ASCII prefix `sqlite_` case-insensitively. Reject initialization of an unmarked database with any user table and preserve its schema and application ID. Test `SQLITEbackup`, `sqlite` and the internal `sqlite_sequence` as controls. Keep the table-only boundary, including transactional failure on a conflicting view, the WAL preflight guarantees and readability of identified current files. Approve this compatibility change separately before adoption.
+For A6, the operator approved the compatibility change on 2026-12-26. Recognize the literal ASCII prefix `sqlite_` case-insensitively. Reject initialization of an unmarked database with any user table and preserve its schema and application ID. Test `SQLITEbackup`, `sqlite` and the internal `sqlite_sequence` as controls. Keep the table-only boundary, including transactional failure on a conflicting view, the WAL preflight guarantees and readability of identified current files.
 
 Land comparison infrastructure first with passing controls and focused regression checks alongside each correction. Enable required checks once the corresponding baseline passes. Keep each behavior correction independently revertible. Any mismatch in durable rows, write attempts, authority, error precedence or proof obligations blocks the affected simplification.
 
 ---
 
+## Audit dispositions
+
+The references below identify the controls for each correction. The Rust drivers collect their observations before the proof task enters the temporary Lean tree.
+
+| Finding | Decision and distinguishing evidence |
+|---|---|
+| A1 | Accept real help with empty and wrapped option descriptions. `check/CLI.lean` compares the Clap tree with the Lean command inventory, including hidden leaves, at all 30 paths and prefixes. |
+| A2 | Preserve value boundaries, short-option order and raw descriptor bytes. The parser driver distinguishes attached and detached values, invalid bytes and early exits. Early-exit cases observe both an empty home and zero SQL. |
+| A3 | Use one status and stream verdict. The missing-ID comparison rejects an unrelated headline and a changed channel. The successful message read checks an independent row, application bytes and request order, including a redundant request control. The dispatch replay also rejects duplicate reads and reordered doctor queries even when the process status and output stay unchanged. |
+| A4 | Clearing alternate history preserves the primary history. The added vector restores X to the bottom row after growth. `check/Replay.lean` compares ordered vector IDs and unique recording IDs. |
+| A5 | A NULL Director previously panicked. Fleet reads now return exit 1, empty stdout and the invalid field name. Corrupt message timestamps name `messages.created_at` in both modes. Registration may still use a provisional NULL. |
+| A6 | Apply the approved literal prefix rule. The unmarked `sqlitebackup` fixture previously gained an application ID. Setup now refuses it and preserves the table and zero ID. The internal sequence table remains eligible. |
+| A7 | Retire on takeover using reservation time. Use attempt time only with matching live evidence. `checkCrashTimes` and `checkPreviewWallStamps` distinguish the durable reservation, volatile attempt and retained completion while preserving write history. |
+| B1 | Previously both initializing callers could report creation. Only the winner reports initialization. The race, candidate rollback and independent post-commit read probes check the version row and the point at which output and installation become eligible. |
+| B2 | Preserve the failed statement and any cleanup error. SQLite FAIL with a side write and ROLLBACK exercise active and ended transactions. The independent reader and `check/DatabaseReview.lean` distinguish rollback from uncertain cleanup. |
+| B3 | Director exit now retires the reserved head in the session transaction. Deletion reports the retired message ID after commit. The rollback case keeps the session and head, preserves earlier committed cleanup and emits no retirement warning. |
+| B4 | Align creator and hidden-runner authority with transfer, Prepare, descriptor cleanup and Start. `check/MemberReview.lean` and `check/ControlReview.lean` exercise the boundaries against the lifecycle and service fixtures. |
+| B5 | Recheck the selected run and remaining placements. The same-pane replacement after close keeps the registry and skips restoration. A repeated delete previously waited on the layout lock. A native recheck returned zero deregistrations during a one-second hold in 27 ms. |
+| B6 | Validate rejection causes on the wire and against the receipt. The rowless and deferred cases reject malformed replies before formatting or retry. |
+| B7 | Validate the expected epoch before lock acquisition and correlate inspected evidence with the frame sequence. A stale epoch and an older digest-bearing frame cannot authorize an answer. |
+| B8 | Validate the live reference and reread the receipt at the health, query and settlement boundaries. The live Rust fixture accepts 2,048 UTF-8 bytes and rejects an interior LF or 2,049 bytes before locking. |
+| B9 | Measure the interval between evaluations of the same editor. The timing checks distinguish a missing drain, stale output, a resize and a changed region, and require durable confirmation before cutoff. |
+| B10 | Require the footer grammar, contiguous answer controls and a proven soft wrap for a split paste marker. Replay the recorded originals and the changed timer and control glyph in both implementations. |
+| B11 | Charge complete tokens by byte, including CRLF. Check trailing-scan yield, equality at the fit deadline and continuation after an editor change. Every fit attempt needs a clock sample. A turn that yields issues no reservation or write. |
+| B12 | Compare actual tmux row delimiters and mixed endings. Reject the incomplete herdr plan before resizing and preserve the observed prefix on host failure. Both capture adapters record the full depth 9223372036854776807. |
+| B13 | The former final lock attempt at four seconds could consume the reserved second. The press trace permits acquisition immediately before the bound, skips the attempt at equality and checks placement again before a probe. |
+| B14 | Excluded by the scope decision on 2026-12-26. The release workflow stays unchanged. |
+| B15 | Model the completed prefix and residual filesystem effects. The short-write and partial-removal fixtures check untouched neighbors, database initialization and a successful retry against `Release.setupPlan`. |
+
+The related launch checks distinguish the selected database, bound placement and relay session. Doctor and roster checks cover malformed health, missing and newer terminal runs, executable paths and the activity relation. Member and event checks derive interaction and receipt ownership from rows and retain historical output after settlement. The CLI and diagnostic drivers compare rendered text, JSON and database observations at these boundaries.
+
+### Measured coverage on 2026-12-26
+
+The workspace passed `mise //:test` (602 main tests, 17 terminal tests and 3 doctests), `mise //:typecheck`, `mise //:lint` and `mise //docs:build`.
+
+| Check | Audit baseline | Integrated checks |
+|---|---|---|
+| Commands | Six valid dispatch paths, no CLI acceptance consumer | All 23 leaves reach an accepted dispatch. The 100 parser records cover help and rejection at every prefix, a valid parse per leaf and edge inputs. The paired message slice supplies the first dispatch and the missing-argument control. The other 22 include distinct member show, delete and press outcomes. |
+| Output | CLI checks disagreed on diagnostics | The paired checks reject changed application bytes, wrong channels, swapped member outcomes and extra requests. Partial writes split a UTF-8 scalar. Both the broken pipe and ordinary error controls compare the accepted prefix, failed suffix, status and diagnostic. |
+| Guide | 1,372 links in 1,961 lines | All 181 headings stay in order. The guide uses 594 links in 1,193 lines. The generated index retains checked declarations without requiring a public link for each helper. |
+| Terminal and detection | 88 vectors and 792 recordings | 89 ordered vector IDs and 792 unique screen IDs match across Rust and Lean. Reordering the vector manifest fails the comparison. |
+| Runner | Separate scheduling for response correlation, planning, receipt and busy replay | The compiled evaluator shares one successful service result per turn. `evaluate_eq_evaluateOnce` proves the evaluator equality. `Runner.Checked.run_eq_replay` covers the full result, including error precedence. The receipt checker consumes actual issuance checkpoints. Removing a checkpoint fails even with the same child bytes. |
+| Delivery | 68 registered obligations without a consumer | The local checker matches 62 cases against their required observations. Controls reject an extra zero-byte attempt and a one-microsecond change to the original retry timestamp. |
+
 ## Implementation
 
 ### Step 1: Establish the comparison and expand command coverage
 
-- [ ] Implement the minimal A3 verdict and make the paired `message show` slice required, including captured missing-positional stderr, a real dispatch and the mutation controls. <!-- completed: -->
-- [ ] Generalize the verdict to A1–A3 and make full parser parity and one accepted dispatch trace per leaf required. Check zero host effects on early exit. <!-- completed: -->
-- [ ] Reproduce A4–A6 in the shared harnesses. Fix A4 and A5 separately and record the A6 compatibility decision. <!-- completed: -->
+- [x] Implement the minimal A3 verdict and make the paired `message show` slice required, including captured missing-positional stderr, a real dispatch and the mutation controls. <!-- completed: 2026-12-26T18:25 -->
+- [x] Generalize the verdict to A1–A3 and make full parser parity and one accepted dispatch trace per leaf required. Check zero host effects on early exit. <!-- completed: 2026-12-26T18:25 -->
+- [x] Reproduce A4–A6 in the shared harnesses. Fix A4 and A5 separately and record the A6 compatibility decision. <!-- completed: 2026-12-26T17:54 -->
 
 ### Step 2: Protect durable transitions and authority
 
-- [ ] Close B1–B2 and B15 with transaction and filesystem fault injection. Compare the committed prefix and retry results. <!-- completed: -->
-- [ ] Close A7 and B3–B5 at lifecycle and row boundaries, including launch attachment, hidden-runner handshake, changed ownership and rollback. <!-- completed: -->
-- [ ] Close B6–B8 and the doctor, roster, member and event projection findings. Check codec failures, read ordering, durable rows and negative write evidence. <!-- completed: -->
-- [ ] Close B9–B11 and require complete delivery evidence, including native and prior-release traces, the four paired busy cases and a byte-preserving extra PTY attempt. <!-- completed: -->
-- [ ] Close B12–B13 and the capture-depth boundary using recorded command traces for both multiplexer adapters. <!-- completed: -->
+
+- [x] Close B1–B2 and B15 with transaction and filesystem fault injection. Compare the committed prefix and retry results. <!-- completed: 2026-12-26T19:49 -->
+- [x] Close A7 and B3–B5 at lifecycle and row boundaries, including launch attachment, hidden-runner handshake, changed ownership and rollback. <!-- completed: 2026-12-26T19:49 -->
+- [x] Close B6–B8 and the doctor, roster, member and event projection findings. Check codec failures, read ordering, durable rows and negative write evidence. <!-- completed: 2026-12-26T19:49 -->
+- [x] Close B9–B11 and check local delivery evidence, including the four paired busy cases and a byte-preserving extra PTY attempt. <!-- completed: 2026-12-26T19:51 -->
+- [x] Close B12–B13 and the capture-depth boundary using recorded command traces for both multiplexer adapters. <!-- completed: 2026-12-26T19:49 -->
 
 ### Step 3: Simplify the specification under proof
 
-- [ ] Separate public guide links from checked declarations and synchronize the proof task, contributor guide, command and documentation-maintenance rules and existing consumer links. <!-- completed: -->
-- [ ] Add independent Runtime and runner signatures, reachable witnesses and verifier mutation checks. Resolve the toolchain from one pin. <!-- completed: -->
-- [ ] Share invocation preparation and decoding, then consolidate accounting, lineage and request projection proofs. <!-- completed: -->
-- [ ] Implement single-evaluation runner replay and establish state, effect, ledger and competing-error equivalence before removing the parallel paths. <!-- completed: -->
+- [x] Separate public guide links from checked declarations and synchronize the proof task, contributor guide, command and documentation-maintenance rules and existing consumer links. <!-- completed: 2026-12-26T19:51 -->
+- [x] Add independent Runtime and runner signatures, reachable witnesses and verifier mutation checks. Resolve the toolchain from one pin. <!-- completed: 2026-12-26T18:25 -->
+- [x] Share invocation preparation and decoding, then consolidate accounting, lineage and request projection proofs. <!-- completed: 2026-12-26T19:49 -->
+- [x] Implement single-evaluation runner replay and establish state, effect, ledger and competing-error equivalence before removing the parallel paths. <!-- completed: 2026-12-26T19:49 -->
 
 ### Step 4: Verify the delivered result
 
-- [ ] Close B14 with a stripped build and setup rehearsal, a check of `cafleet` in the archive and `cafleet/<version>/bin/cafleet` in the bottle and a changed-payload negative control. <!-- completed: -->
-- [ ] Run `mise //:proof`, `mise //:test`, `mise //:typecheck`, `mise //:lint` and `mise //docs:build`. Compare command coverage, protected signatures, full replay counts, guide size and runner evaluations against the baseline. Publish the disposition of each audit finding with its evidence. <!-- completed: -->
+- [x] Run `mise //:proof`, `mise //:test`, `mise //:typecheck`, `mise //:lint` and `mise //docs:build`. Compare command coverage, protected signatures, full replay counts, guide size and runner evaluations against the baseline. Publish the disposition of each audit finding with its evidence. <!-- completed: 2026-12-26T20:16 -->

@@ -1,4 +1,5 @@
 import Spec.Runner.Types
+import Spec.Detector.Submission
 
 namespace Runner
 
@@ -37,27 +38,43 @@ inductive ComposerComparison where
   | incomplete | complete | retained | suggestion | bare | unreadable
   deriving DecidableEq, Repr
 
+structure BareEditor where
+  resizeSeq : Nat
+  observationGaps : Nat
+  rows : Nat
+  cols : Nat
+  paintedCols : Nat
+  layout : String
+  top : Nat
+  bottom : Nat
+  deriving DecidableEq, Repr
+
 structure Verification where
   cutoff : Nat
   submittedSeq : Nat
   firstBare : Option Nat := none
+  bareEditor : Option BareEditor := none
   deriving DecidableEq, Repr
+
+def Verification.clearBare (verification : Verification) : Verification :=
+  { verification with firstBare := none, bareEditor := none }
 
 inductive SubmitOutcome where
   | wait (verification : Verification) | accepted | submitUnconfirmed
   deriving DecidableEq, Repr
 
 def verifySubmit (verification : Verification) (acquiredAt evaluatedAt outputSeq : Nat)
-    (comparison : ComposerComparison) : SubmitOutcome :=
+    (comparison : ComposerComparison) (editor : Option BareEditor := none) : SubmitOutcome :=
   if verification.cutoff ≤ evaluatedAt then .submitUnconfirmed
-  else if acquiredAt > evaluatedAt || outputSeq ≤ verification.submittedSeq then .wait verification
+  else if acquiredAt > evaluatedAt || outputSeq ≤ verification.submittedSeq then .wait verification.clearBare
   else match comparison with
     | .suggestion => .accepted
     | .bare =>
-      match verification.firstBare with
-      | some first => if first + 50 ≤ acquiredAt then .accepted else .wait verification
-      | none => .wait { verification with firstBare := some acquiredAt }
-    | _ => .wait { verification with firstBare := none }
+      let first := if editor == verification.bareEditor then verification.firstBare else none
+      let evidence := Detector.corroborateBare first evaluatedAt
+      if evidence.accepted then .accepted
+      else .wait { verification with firstBare := evidence.clearedAt, bareEditor := editor }
+    | _ => .wait verification.clearBare
 
 theorem verify_at_cutoff (verification : Verification) (acquiredAt outputSeq : Nat)
     (comparison : ComposerComparison) :
@@ -72,3 +89,5 @@ attribute [spec_entry] schedule attemptDeadline literalCutoff submitHasMargin ve
   verifySubmit verify_at_cutoff submit_margin_boundary
 
 end Runner
+
+attribute [guide_entry] Runner.verifySubmit Runner.schedule

@@ -25,3 +25,5 @@ attribute [spec_entry] check Accepts check_iff_accepts
 #print axioms check_iff_accepts
 
 end Evidence
+
+attribute [guide_entry] Evidence.check_iff_accepts

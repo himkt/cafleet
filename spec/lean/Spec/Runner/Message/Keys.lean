@@ -64,24 +64,38 @@ theorem resolveEnter_advance (projection : MessageProjection) (state : State) (t
   · exact first
 
 private theorem request_advance (projection : MessageProjection) (state : State)
-    (turn : Turn) (operation : Request) :
-    projection.Advance state (request state turn operation).state := by
+    (turn : Turn) (operation : Request) (due : Due := ⟨false, false⟩) :
+    projection.Advance state (request state turn operation (due := due)).state := by
   exact MessageProjection.Advance.frame (projection := projection) rfl rfl rfl rfl rfl
+
+theorem abandonOutstandingStep_message_key (turn : Turn) (state : State) (id : RequestId)
+    (write : WriteRequest) (target : write.target = .message part) (notLiteral : write.stage ≠ .literal) :
+    let logged := recordWrite state id write .possibleIO
+    abandonOutstandingStep turn state (id, .ptyWrite write) = journal state logged.1 turn (.write logged.2) := by
+  let logged := recordWrite state id write .possibleIO
+  have quiet : (write.stage == .literal) = false :=
+    Bool.eq_false_iff.mpr (fun stage => notLiteral (beq_iff_eq.mp stage))
+  have sameNotification : ({ logged.1 with notification := logged.1.notification } : State) = logged.1 := by
+    generalize logged.1 = recordedState
+    cases recordedState
+    rfl
+  simp [abandonOutstandingStep, target, quiet, ← show logged = recordWrite state id write .possibleIO from rfl,
+    sameNotification]
 
 theorem abandonKey_advance (projection : MessageProjection) (state : State) (turn : Turn)
     (id : RequestId) (write : WriteRequest) (notLiteral : write.stage ≠ .literal)
     (first : firstMessageEffect projection.key state.writes ⟨id, write, .possibleIO⟩ = none) :
     projection.Advance state (abandonOutstandingStep turn state (id, .ptyWrite write)) := by
   let logged := recordWrite state id write .possibleIO
-  have quiet : (write.stage == .literal) = false :=
-    Bool.eq_false_iff.mpr (fun stage => notLiteral (beq_iff_eq.mp stage))
   have recorded : projection.Advance state logged.1 := by
     refine ⟨[], by simp [MessageProjection.events, logged, recordWrite], ?_⟩
     exact MessageSegment.empty.next (recordWrite_stutter projection state id write .possibleIO first)
   have journaled : projection.Advance state (journal state logged.1 turn (.write logged.2)) :=
     keyJournal_advance projection state logged.1 turn logged.2 notLiteral rfl rfl rfl rfl rfl first
   cases target : write.target with
-  | message part => simpa [abandonOutstandingStep, target, quiet] using journaled
+  | message part =>
+    rw [abandonOutstandingStep_message_key turn state id write target notLiteral]
+    exact journaled
   | ordinary | human | permission => simpa only [abandonOutstandingStep, target] using recorded
 
 theorem serviceClosing_advance (projection : MessageProjection) (state : State) (turn : Turn)
@@ -143,15 +157,15 @@ theorem serviceEnter_advance (projection : MessageProjection) (state : State) (t
       (completed : writeResult (request state turn (.ptyWrite (enterProjectionRequest state authority))).response =
         some result) :
       let write := enterProjectionRequest state authority
-      let sent := request state turn (.ptyWrite write)
+      let sent := request state turn (.ptyWrite write) (due := due)
       projection.Advance state (resolveEnter sent.state turn sent.id write result) := by
-    apply (request_advance projection state turn _).trans
+    apply (request_advance projection state turn _ due).trans
     exact resolveEnter_advance projection _ turn _ _ result rfl (first authority present result completed)
   unfold serviceEnter
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   repeat' first
     | exact MessageProjection.Advance.frame (projection := projection) rfl rfl rfl rfl rfl
-    | exact request_advance projection state turn _
+    | exact request_advance projection state turn _ due
     | (apply submitted <;> assumption)
     | split
 
@@ -159,3 +173,5 @@ attribute [spec_entry] firstMessageEffect_none_of_seen resolveClosing_advance re
   abandonKey_advance serviceClosing_advance enterProjectionRequest serviceEnter_advance
 
 end Runner
+
+attribute [guide_entry] Runner.resolveClosing_advance

@@ -62,7 +62,12 @@ pub(crate) fn format_member_delete(member_id: i64, pane_status: &str) -> String 
     format!("Member deleted.\n  member_id: {member_id}\n  pane_id:   {pane_status}")
 }
 
-fn with_delivery(mut text: String, input_id: Option<i64>, delivery: &DeliveryProjection) -> String {
+fn with_delivery(
+    mut text: String,
+    input_id: Option<i64>,
+    delivery: &DeliveryProjection,
+    database_url: Option<&str>,
+) -> String {
     text.push_str(&format!(
         "\nDelivery: status={} method={} reason={}",
         delivery.status.as_str(),
@@ -72,8 +77,9 @@ fn with_delivery(mut text: String, input_id: Option<i64>, delivery: &DeliveryPro
     if let Some(id) = input_id {
         text.push_str(&format!("\nInput: {id}"));
         if delivery.status == DeliveryStatus::Queued {
+            let suffix = crate::cli::database_option(database_url);
             text.push_str(&format!(
-                "\nThe member's runner will retry it after the blocking work ends; run cafleet input show {id} --json for its result."
+                "\nThe member's runner will retry it after the blocking work ends; run cafleet input show {id} --json{suffix} for its result."
             ));
         }
     }
@@ -87,13 +93,14 @@ pub(crate) fn format_member_prompt(
     pane: &str,
     input_id: Option<i64>,
     delivery: &DeliveryProjection,
+    database_url: Option<&str>,
 ) -> String {
     let first = if delivery.status == DeliveryStatus::Queued {
         format!("Queued prompt for member {member_id} ({pane}).")
     } else {
         format!("Sent prompt {text:?} to member {name} ({pane}).")
     };
-    with_delivery(first, input_id, delivery)
+    with_delivery(first, input_id, delivery, database_url)
 }
 
 pub(crate) fn format_member_exec(
@@ -101,6 +108,7 @@ pub(crate) fn format_member_exec(
     pane: &str,
     input_id: Option<i64>,
     delivery: &DeliveryProjection,
+    database_url: Option<&str>,
 ) -> String {
     let first = if delivery.status == DeliveryStatus::Queued {
         format!("Queued native command for member {member_id} ({pane}).")
@@ -109,7 +117,7 @@ pub(crate) fn format_member_exec(
             "Dispatched native command to member {member_id} ({pane}). Inspect the pane for its result."
         )
     };
-    with_delivery(first, input_id, delivery)
+    with_delivery(first, input_id, delivery, database_url)
 }
 
 pub(crate) fn format_member_press(value: &crate::runtime::KeyAcknowledgment) -> String {
@@ -343,11 +351,11 @@ mod tests {
         let queued = projection(DeliveryStatus::Queued, None, Some("interaction_open"));
         let retry = "\nDelivery: status=queued method=- reason=interaction_open\nInput: 8\nThe member's runner will retry it after the blocking work ends; run cafleet input show 8 --json for its result.";
         assert_eq!(
-            format_member_prompt(7, "do it", "worker", "%2", Some(8), &queued),
+            format_member_prompt(7, "do it", "worker", "%2", Some(8), &queued, None),
             format!("Queued prompt for member 7 (%2).{retry}")
         );
         assert_eq!(
-            format_member_exec(7, "%2", Some(8), &queued),
+            format_member_exec(7, "%2", Some(8), &queued, None),
             format!("Queued native command for member 7 (%2).{retry}")
         );
     }
@@ -357,7 +365,7 @@ mod tests {
         let sent = projection(DeliveryStatus::Submitted, Some(Profile), None);
         let prompt = "界🦀 \"\\\n\t\x1b\u{200b}e\u{301}";
         assert_eq!(
-            format_member_prompt(7, prompt, "worker", "%2", Some(5), &sent),
+            format_member_prompt(7, prompt, "worker", "%2", Some(5), &sent, None),
             r#"Sent prompt "界🦀 \"\\\n\t\u{1b}\u{200b}e\u{301}" to member worker (%2).
 Delivery: status=submitted method=profile reason=-
 Input: 5"#

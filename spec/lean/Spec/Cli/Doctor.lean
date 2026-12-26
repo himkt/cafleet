@@ -238,6 +238,16 @@ structure MemberRun where
 private def MemberRun.member (run : MemberRun) : Int := run.identity.member
 private def MemberRun.run (entry : MemberRun) : Int := entry.identity.run
 
+def validateRunIntent (fleet : Storage.Fleet) (intent : Storage.RunIntent)
+    (identity : MemberIdentity) (owner : ProcessGeneration) : Except String Unit := do
+  unless identity.member == intent.member && identity.fleet == fleet.id &&
+      identity.director == fleet.director && identity.launchNonce == intent.generation &&
+      identity.run > 0 && owner.pid > 0 && owner.started == intent.owner do
+    throw "selected member run identity changed"
+  if let .text "registered" :: .text database :: _ := intent.payload then
+    unless identity.database.canonicalPath == database do
+      throw "selected member run database changed"
+
 structure DirectorIdentity where
   database : DatabaseIdentity
   session : String
@@ -291,6 +301,8 @@ structure Evidence where
   fileMetadata : List (String × Except String (Option Backend.ExecutableStat)) := []
   symlinkAbsent : List (String × Bool) := []
   versions : List (String × Timed Backend.ProbeResult) := []
+  nativeFileMetadata : List (List UInt8 × Except String (Option Backend.ExecutableStat)) := []
+  nativeVersions : List (List UInt8 × Timed Backend.ProbeResult) := []
 
 private def escapeDatabase (database : Option String) : String :=
   (database.map (fun url => " --database-url " ++ Formatting.shellWord url)).getD ""
@@ -361,10 +373,11 @@ def validateMemberReply (run : MemberRun) (reply : MemberReply) : Except String 
   unless reply.identity == run.identity do
     throw "control run/database/nonce/epoch identity mismatch"
   if let some health := reply.observation then
+    unless reply.child.isSome do throw "health observation requires a started child"
     if let some gap := health.gap then
       unless health.degraded && health.eligibility == "hold:gap" do
         throw "health gap start outside a degraded gap hold"
-      discard ((Storage.parseAgeTimestamp gap).mapError fun _ => s!"invalid health gap start: {gap}")
+      let _ ← (Storage.parseAgeTimestamp gap).mapError (fun _ => "invalid runner health response")
     if health.degraded && health.diagnostic.isNone then
       throw "degraded health omits its diagnostic"
   if let some delivery := reply.exceptional then
@@ -496,16 +509,19 @@ private def selectRuns (rows : Storage.Rows) (raw : List MemberRun) :
   let mut runs := []
   for member in rows.members.mergeSort (fun left right => left.id ≤ right.id) do
     if member.status != "active" then continue
-    let some fleet := rows.fleets.find? (·.id == member.fleet) | continue
-    if fleet.director == some member.id then continue
-    let candidates := raw.filter (·.member == member.id)
-    let some latest := (candidates.mergeSort (fun left right => left.run ≥ right.run)).head?
-      | continue
+    let some fleetRow := rows.fleets.find? (·.id == member.fleet) | continue
+    let fleet ← (Storage.decodeFleet fleetRow).mapError storedDetail
+    if fleet.director == member.id then continue
+    let some intent := rows.latestRunIntent member.id | continue
+    let some latest := (raw.filter (·.member == member.id)).find?
+      (·.identity.launchNonce == intent.generation)
+      | throw "recorded run details are unavailable"
+    validateRunIntent fleet intent latest.identity latest.owner
     validateDatabaseIdentity latest.identity.database
     if ["exited", "failed", "lost"].contains latest.status then continue
     unless ["starting", "prepared", "running", "degraded", "recovering"].contains latest.status do
       throw s!"invalid stored value for member_runs.status: {latest.status}"
-    discard (Backend.stored latest.backend)
+    let _ ← Backend.stored latest.backend
     runs := latest :: runs
   pure runs.reverse
 
@@ -605,7 +621,7 @@ private def configBackend : Backend.Agent → Config.Backend
   | .codex => .codex
   | .opencode => .opencode
 
-private def pathEntries (environment : Config.Environment) : List String :=
+private def pathEntries (environment : Config.Environment) : List ByteArray :=
   match environment.lookup "PATH" with
   | none => []
   | some bytes => Id.run do
@@ -616,15 +632,35 @@ private def pathEntries (environment : Config.Environment) : List String :=
         entries := component :: entries
         component := ByteArray.empty
       else component := component.push byte
-    return (component :: entries).reverse.filterMap String.fromUTF8?
+    return (component :: entries).reverse
 
-private def executableStat (evidence : Evidence) (path : String) : Option Backend.ExecutableStat :=
-  (evidence.fileMetadata.lookup path).bind (fun result => result.toOption.join)
+inductive ExecutablePath where
+  | utf8 (path : String)
+  | native (bytes : List UInt8)
+
+private def ExecutablePath.requestArgument : ExecutablePath → String
+  | .utf8 path => path
+  | .native bytes => "os-path-bytes " ++ reprStr bytes
+
+private def resolveExecutable (evidence : Evidence) (agent : Backend.Agent) (path : List ByteArray) :
+    Option ExecutablePath :=
+  path.findSome? fun entry => do
+    guard (entry.data[0]? == some 47)
+    let directory := if entry.data.back? == some 47 then entry else entry.push 47
+    let candidate := directory ++ agent.token.toUTF8
+    let (path, metadata) := match String.fromUTF8? candidate with
+      | some path => (ExecutablePath.utf8 path, evidence.fileMetadata.lookup path)
+      | none =>
+        let bytes := candidate.data.toList
+        (ExecutablePath.native bytes, evidence.nativeFileMetadata.lookup bytes)
+    let stat ← metadata.bind (fun reading => reading.toOption.join)
+    guard stat.isExecutable
+    return path
 
 structure BackendRead where
   agent : Backend.Agent
   paths : Except String Config.BackendPaths
-  executable : Option String
+  executable : Option ExecutablePath
 
 private def readBackends (host : CommonHost) (evidence : Evidence) : Execution (List BackendRead) := do
   let environment := host.environment
@@ -632,43 +668,29 @@ private def readBackends (host : CommonHost) (evidence : Evidence) : Execution (
   let path := pathEntries environment
   Backend.registry.mapM fun agent => do
     Cli.request "resolve backend executable" [agent.token]
-    let exe := (Backend.resolveExecutable agent path (executableStat evidence)).toOption
+    let exe := resolveExecutable evidence agent path
     pure ⟨agent, home >>= Config.resolveAtHome environment (configBackend agent), exe⟩
 
 private def versionText (version : Backend.Version) : String :=
   s!"{version.major}.{version.minor}.{version.patch}"
 
-private def firstLine (input : String) : Option String :=
-  if input.isEmpty then none
-  else (input.splitOn "\n").head?.map fun head =>
-    if input.contains '\n' && head.endsWith "\r" then (head.dropEnd 1).toString else head
-
-def parseProbe : Backend.ProbeResult → Except String String
-  | .notStarted cause => .error s!"could not start: {cause}"
-  | .runningAtDeadline => .error "did not finish within its deadline"
-  | .pipesOpenAtDeadline => .error "output did not close within its deadline"
-  | .readFailed cause => .error s!"output could not be read: {cause}"
-  | .exited code status stdout stderr => do
-    let bounded := fun (bytes : ByteArray) => bytes.extract 0 (min 4096 bytes.size)
-    if code != 0 then
-      let line := (firstLine (String.fromUTF8Lossy (bounded stderr))).getD ""
-      throw (if (Backend.trim line).isEmpty then s!"exited with {status}"
-        else s!"exited with {status}: {line}")
-    let some text := String.fromUTF8? (bounded stdout) | throw "printed non-UTF-8 output"
-    let some first := firstLine text | throw "printed no output"
-    Backend.versionToken first
+def parseProbe : Backend.ProbeResult → Except String String :=
+  Backend.decodeProbe
 
 private def versionCheck (evidence : Evidence) (backend : BackendRead) : Execution Check := do
   let agent := backend.agent
   let name := agent.token ++ ".version"
   let some executable := backend.executable
     | return ⟨name, .info, "unavailable: executable is absent"⟩
-  Cli.request "probe native version within 2000 ms" (Backend.probeArgv executable)
-  let some probe := evidence.versions.lookup executable
-    | throw (Failure.missingEvidence s!"version probe {executable}")
+  let argument := executable.requestArgument
+  Cli.request "probe native version within 2000 ms" (Backend.probeArgv argument)
+  let probe := match executable with
+    | .utf8 path => evidence.versions.lookup path
+    | .native bytes => evidence.nativeVersions.lookup bytes
+  let some probe := probe | throw (Failure.missingEvidence s!"version probe {argument}")
   if let .exited .. := probe.result then
     unless within probe 2000 do
-      throw (Failure.missingEvidence s!"on-time version probe {executable}")
+      throw (Failure.missingEvidence s!"on-time version probe {argument}")
   let minimum := versionText (Backend.directorMinimum agent)
   return match parseProbe probe.result with
     | .ok version =>
@@ -808,13 +830,17 @@ def gather (host : CommonHost) (evidence : Evidence) (settings : Config.Settings
   let directorReports ← directors.mapM (directorChecks host evidence explicit)
   pure ⟨mux ++ [database], memberReports.flatten ++ directorReports.flatten, backendReports⟩
 
-def execute (host : Cli.CommonHost) (evidence : Evidence) (inv : Cli.Invocation) : Cli.Execution Nat := do
-  let settings ← appResult (Config.selectDatabase host.environment host.release.version inv.databaseUrl)
+def executeSelected (host : Cli.CommonHost) (evidence : Evidence) (inv : Cli.Invocation)
+    (settings : Config.Settings) : Cli.Execution Nat := do
   let report ← gather host evidence settings
   Cli.emit host (render report (inv.flag "--json") host.stdoutTerminal (terminalColor host.environment))
   if report.checks.any (fun check => check.status == .error) then
     throw (Failure.app "doctor found errors")
   pure 0
+
+def execute (host : Cli.CommonHost) (evidence : Evidence) (inv : Cli.Invocation) : Cli.Execution Nat := do
+  let settings ← appResult (Config.selectDatabase host.environment host.release.version inv.databaseUrl)
+  executeSelected host evidence inv settings
 
 theorem sampleFresh_inclusive (now : Int) (stamp : String)
     (h : Storage.parseAgeTimestamp stamp = .ok (now - 5000000000)) :
@@ -832,3 +858,8 @@ attribute [spec_entry] terminalColor render multiplexerChecks gapExpired sampleF
   gather execute
 
 end Cli.Doctor
+
+attribute [guide_entry] Cli.Doctor.execute Cli.Doctor.gather Cli.Doctor.render
+  Cli.Doctor.terminalColor Cli.Doctor.multiplexerChecks Cli.Doctor.backendChecks
+  Cli.Doctor.parseProbe Cli.Doctor.validateMemberReply Cli.Doctor.memberChecks Cli.Doctor.gapExpired
+  Cli.Doctor.directorChecks Cli.Doctor.sampleFresh Cli.Doctor.sampleFresh_inclusive

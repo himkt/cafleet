@@ -880,17 +880,9 @@ impl ObservationController {
         {
             self.terminal_fenced = true;
             let mut update = self.tracker.finish(&exit.at)?;
-            let cause = match exit.exit {
-                ChildExit::Code(code) => {
-                    serde_json::json!({"kind":RuntimeCauseKind::NativeExit.as_str(),"exit_code":code,"exit_signal":null})
-                }
-                ChildExit::Signal(signal) => {
-                    serde_json::json!({"kind":RuntimeCauseKind::NativeExit.as_str(),"exit_code":null,"exit_signal":signal})
-                }
-            };
             update.transitions.push(self.lifecycle(
                 RuntimeEventKind::RunnerExited,
-                cause,
+                exit.exit.cause(),
                 &exit.at,
                 exit.screen_seq,
             )?);
@@ -7804,6 +7796,12 @@ mod tests {
             let mut fixture = ServiceFixture::configured(false, synthetic);
             fixture.start_running();
             let sequence = quiet(&mut fixture, "form-one");
+            wait_until(|| {
+                health(&mut fixture)["observation"]["pending_count"]
+                    .as_u64()
+                    .unwrap()
+                    == 0
+            });
             let after = health(&mut fixture);
             assert_eq!(after["output_seq"], sequence);
             assert_eq!(

@@ -629,38 +629,55 @@ mod tests {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .unwrap();
         reservation.reserve(&tx, reserved_at).unwrap();
+        reservation
+            .complete(&tx, reserved_at, "2026-12-19T00:00:02+00:00")
+            .unwrap();
         tx.commit().unwrap();
+        let reader = Connection::open(conn.path().unwrap()).unwrap();
+        let durable = || crate::db::test_support::table_snapshot(&reader, |_| true);
+        let before = durable();
         conn.execute_batch(
             "CREATE TRIGGER reject_session_remove BEFORE DELETE ON director_sessions
              BEGIN SELECT RAISE(ABORT, 'injected session removal failure'); END;",
         )
         .unwrap();
-        assert!(launch.session.remove(&conn).is_err());
-        assert_eq!(launch.session.binding(&conn).unwrap(), Some(bound.clone()));
-        assert_eq!(broker::get_message(&conn, head.message_id).unwrap(), head);
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .unwrap();
-        reservation.validate(&tx, reserved_at).unwrap();
-        tx.rollback().unwrap();
+        let failure = launch.session.remove(&conn).unwrap_err();
+        assert!(
+            failure
+                .message()
+                .contains("injected session removal failure")
+        );
+        assert_eq!(durable(), before);
+        assert_eq!(
+            launch.session.binding(&reader).unwrap(),
+            Some(bound.clone())
+        );
         conn.execute_batch("DROP TRIGGER reject_session_remove")
             .unwrap();
 
         launch.stop_native();
         launch.session.remove(&conn).unwrap();
-        let sessions: i64 = conn
+        let sessions: i64 = reader
             .query_row("SELECT count(*) FROM director_sessions", [], |row| {
                 row.get(0)
             })
             .unwrap();
         assert_eq!(sessions, 0);
-        let fleet = broker::require_live_fleet(&conn, bound.fleet_id).unwrap();
+        let fleet = broker::require_live_fleet(&reader, bound.fleet_id).unwrap();
         assert_eq!(fleet.director_member_id, director);
-        let settled = broker::get_message(&conn, head.message_id).unwrap();
+        let settled = broker::get_message(&reader, head.message_id).unwrap();
         assert_eq!(settled.status, broker::MessageStatus::Uncertain);
         assert_eq!(settled.status_timestamp, reserved_at);
+        let counters = reader
+            .query_row(
+                "SELECT preview_total,preview_written,preview_reserved_at FROM messages WHERE message_id=?1",
+                [head.message_id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<String>>(2)?)),
+            )
+            .unwrap();
+        assert_eq!(counters, (0, 0, None));
         assert_eq!(
-            broker::oldest_queued_message(&conn, director).unwrap(),
+            broker::oldest_queued_message(&reader, director).unwrap(),
             Some(follow_up)
         );
     }

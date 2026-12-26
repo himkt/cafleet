@@ -135,12 +135,15 @@ structure ExecutableStat where
   mode : Nat
   deriving BEq, Repr
 
+def ExecutableStat.isExecutable (stat : ExecutableStat) : Bool :=
+  stat.regular && (stat.mode &&& 73) != 0
+
 def resolveExecutable (agent : Agent) (path : List String)
     (statFollowingLinks : String → Option ExecutableStat) : Except String String :=
   orError (path.findSome? fun entry =>
     if entry.startsWith "/" then
       let candidate := Config.joinPath entry agent.token
-      (statFollowingLinks candidate).filter (fun info => info.regular && (info.mode &&& 73) != 0)
+      (statFollowingLinks candidate).filter ExecutableStat.isExecutable
         |>.map (fun _ => candidate)
     else none) s!"binary {agent.token} not found on PATH"
 
@@ -282,7 +285,7 @@ def probeBudget (remainingMs : Nat) : Nat := min 2000 remainingMs
 private def firstLine (s : String) : Option String :=
   if s.isEmpty then none
   else (s.splitOn "\n").head?.map fun line =>
-    if line.endsWith "\r" then (line.dropEnd 1).toString else line
+    if s.contains '\n' && line.endsWith "\r" then (line.dropEnd 1).toString else line
 
 def versionToken (line : String) : Except String String :=
   match (words line).filterMap (fun token =>
@@ -292,22 +295,24 @@ def versionToken (line : String) : Except String String :=
   | [] => .error "printed no version token"
   | _ => .error "printed several version tokens"
 
-def interpretProbe (agent : Agent) (observation : ProbeResult) : Except String String :=
-  result.mapError fun detail => s!"Warning: native version unavailable for {agent.token}: {agent.token} --version {detail}."
+def decodeProbe : ProbeResult → Except String String
+  | .notStarted cause => .error s!"could not start: {cause}"
+  | .runningAtDeadline => .error "did not finish within its deadline"
+  | .pipesOpenAtDeadline => .error "output did not close within its deadline"
+  | .readFailed cause => .error s!"output could not be read: {cause}"
+  | .exited code status stdout stderr => do
+    if code != 0 then
+      let line := (firstLine (String.fromUTF8Lossy (capped stderr))).getD ""
+      throw (if (trim line).isEmpty then s!"exited with {status}" else s!"exited with {status}: {line}")
+    let output ← orError (String.fromUTF8? (capped stdout)) "printed non-UTF-8 output"
+    let first ← orError (firstLine output) "printed no output"
+    versionToken first
 where
   capped (bytes : ByteArray) : ByteArray := bytes.extract 0 (min bytes.size 4096)
-  result : Except String String := match observation with
-    | .notStarted cause => .error s!"could not start: {cause}"
-    | .runningAtDeadline => .error "did not finish within its deadline"
-    | .pipesOpenAtDeadline => .error "output did not close within its deadline"
-    | .readFailed cause => .error s!"output could not be read: {cause}"
-    | .exited code status stdout stderr => do
-      if code != 0 then
-        let line := (firstLine (String.fromUTF8Lossy (capped stderr))).map trim |>.getD ""
-        throw (if line.isEmpty then s!"exited with {status}" else s!"exited with {status}: {line}")
-      let output ← orError (String.fromUTF8? (capped stdout)) "printed non-UTF-8 output"
-      let first ← orError (firstLine output) "printed no output"
-      versionToken first
+
+def interpretProbe (agent : Agent) (observation : ProbeResult) : Except String String :=
+  (decodeProbe observation).mapError fun detail =>
+    s!"Warning: native version unavailable for {agent.token}: {agent.token} --version {detail}."
 
 attribute [spec_entry] resolve stored choices policy validateModel effortTokens launchArgv directorArgv
   resolveConfig resolveExecutable available parseVersion Version.precedence supportsDirectorVersion
@@ -404,3 +409,12 @@ attribute [spec_entry] matchingRule memberBrokerCall codexCommand claudeCommand 
 
 
 end Backend
+
+attribute [guide_entry] Backend.memberBrokerCall Backend.resolveConfig Backend.resolve
+  Backend.stored Backend.directorArgv Backend.directorPTYEligible Backend.Version.precedence
+  Backend.supportsDirectorVersion Backend.directorEligible Backend.memberEligible
+  Backend.sharedServer Backend.available Backend.launchArgv Backend.validateModel
+  Backend.effortTokens Backend.claudeCommand Backend.codexCommand Backend.matchingRule
+  Backend.opencodeShell Backend.choices Backend.policy Backend.resolveExecutable
+  Backend.parseVersion Backend.probeArgv Backend.probeBudget Backend.interpretProbe
+  Backend.commandDecision

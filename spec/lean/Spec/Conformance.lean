@@ -201,6 +201,11 @@ def Accepts : Scenario → World → List Turn → Observation → Prop
       agentTrace start turns = some calls
   | _, _, _, _ => False
 
+def checkCliDispatch (argv : List ByteArray) (host : Cli.HostEvidence) (observed : Cli.Transition) :
+    Except String { checked : Cli.Transition // Accepts (.cli argv) (.cli host) [] (.cli checked) } := do
+  let ⟨checked, accepted⟩ ← Cli.checkDispatch argv host observed
+  return ⟨checked, accepted⟩
+
 theorem planning_runner {invocation : Runner.Scenario} {start : Runner.Checked.State}
     {turns : List Turn} {actual : Runner.Observation} {steps : List Runner.Planning.StepView}
     (accepted : Accepts (.planning invocation) (.runner start) turns (.planning actual steps)) :
@@ -256,3 +261,7 @@ attribute [spec_entry] Accepts deliveryTrace operationMatches World.Reachable ex
 #print axioms runner_rejects_changed_effects
 
 end Conformance
+
+attribute [guide_entry] Conformance.operationMatches Conformance.runner_rejects_changed_effects
+  Conformance.runner_check_iff Conformance.Accepts Conformance.World.Reachable
+  Conformance.extensionTrace Conformance.agentTrace

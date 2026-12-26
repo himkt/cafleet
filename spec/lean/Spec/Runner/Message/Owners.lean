@@ -252,3 +252,5 @@ attribute [spec_entry] LocalEntries LocalJournal LocalJournal.append LocalJourna
   LocalJournal.advanceNotification_local LocalJournal.serviceEnter_local
 
 end Runner
+
+attribute [guide_entry] Runner.LocalEntries

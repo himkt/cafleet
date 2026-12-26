@@ -168,3 +168,5 @@ private def decodeNotification (value : Json) : Except String Notification := do
   optionalField value "notification_evidence" decodeNotification
 
 end Evidence.Screens
+
+attribute [guide_entry] Evidence.Screens.decodeClaims Evidence.Screens.decodeNotificationClaim
