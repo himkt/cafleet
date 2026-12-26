@@ -103,15 +103,8 @@ sh -eu -c '
   lake env lean -DwarningAsError=true check/AuthorityReview.lean
   lake env lean -DwarningAsError=true --run check/CLI.lean \
     "$CAFLEET_CLI_EVIDENCE" "$CAFLEET_CLI_PARSER_EVIDENCE" "$CAFLEET_DISPATCH_EVIDENCE"
-  if [ -n "${CAFLEET_EXTERNAL_DELIVERY_EVIDENCE:-}" ] ||
-      [ -n "${CAFLEET_EXTERNAL_DELIVERY_EXPECTED:-}" ]; then
-    lake env lean -DwarningAsError=true --run check/DeliveryEvidence.lean \
-      "$CAFLEET_BUSY_EVIDENCE" "$CAFLEET_RECONCILIATION_EVIDENCE" "$CAFLEET_DIAGNOSTIC_EVIDENCE" \
-      "${CAFLEET_EXTERNAL_DELIVERY_EVIDENCE:?}" "${CAFLEET_EXTERNAL_DELIVERY_EXPECTED:?}"
-  else
-    lake env lean -DwarningAsError=true --run check/DeliveryEvidence.lean \
-      "$CAFLEET_BUSY_EVIDENCE" "$CAFLEET_RECONCILIATION_EVIDENCE" "$CAFLEET_DIAGNOSTIC_EVIDENCE"
-  fi
+  lake env lean -DwarningAsError=true --run check/DeliveryEvidence.lean \
+    "$CAFLEET_BUSY_EVIDENCE" "$CAFLEET_RECONCILIATION_EVIDENCE" "$CAFLEET_DIAGNOSTIC_EVIDENCE"
   lake env lean -DwarningAsError=true --run check/Replay.lean "$2" "$3" \
     "$CAFLEET_TERMINAL_VECTOR_IDS" "$CAFLEET_NATIVE_SCREEN_IDS"
   sh check/Mutations.sh

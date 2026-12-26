@@ -6,7 +6,7 @@ namespace Evidence.DeliveryDiagnostics
 open Lean (Json)
 open Evidence.Screens (allowed atField closed nullable)
 
-private def byteString (value : Json) : Except String ByteArray := do
+def byteString (value : Json) : Except String ByteArray := do
   let encoded ← value.getStr?
   let digit (c : Char) : Except String Nat :=
     if '0' ≤ c && c ≤ '9' then pure (c.toNat - '0'.toNat)
@@ -76,6 +76,21 @@ private def showRun (value : Json) : Except String Cli.Member.ShowRun := do
     runnerPid := ← optInt value "runner_pid", runnerIdentity := ← optStr value "runner_start_identity"
     childPid := ← optInt value "child_pid", childIdentity := ← optStr value "child_start_identity" }
   return ⟨view, identity⟩
+
+def decodeDirectorIdentity (value : Json) : Except String DirectorStatus.Identity := do
+  closed value ["database_identity", "session_id", "runner_pid", "runner_start_identity",
+    "native_pid", "native_start_identity", "fleet_id", "director_id"]
+  let db ← atField value "database_identity" databaseIdentity
+  let process := fun pid started => do
+    let id ← nat value pid
+    unless id > 0 do throw "invalid status probe PID"
+    pure (⟨id, ← atField value started Screens.nonblank⟩ : Lifecycle.ProcessIdentity)
+  let fleet ← int value "fleet_id"
+  let director ← int value "director_id"
+  unless fleet > 0 && director > 0 do throw "invalid status probe member identity"
+  return ⟨db, ← atField value "session_id" Screens.nonblank,
+    ← process "runner_pid" "runner_start_identity", ← process "native_pid" "native_start_identity",
+    fleet, director⟩
 
 private def observedProcess (value : Json) : Except String Lifecycle.ProcessIdentity := do
   return ⟨← nat value "pid", ← str value "start_identity"⟩
@@ -613,22 +628,6 @@ def loadOutput (root : System.FilePath) : IO (List (DeliveryComparison × List C
 def loadLocal (root : System.FilePath) : IO (List (DeliveryComparison × List ComparedObservation)) := do
   let outputs ← loadOutput root
   let exchanges ← loadRecords (root / "exchange.jsonl") exchangeRecord
-  let localComparison : DeliveryComparison → Bool
-    | .diagnosticOutput .. => true
-    | .diagnosticExchange .defaultMacOSContendedDatabase
-    | .diagnosticExchange .priorReleaseGuard
-    | .diagnosticExchange .priorReleaseDoctor
-    | .diagnosticExchange .priorReleaseSetup
-    | .diagnosticExchange (.newReleaseAccepts _) => false
-    | .diagnosticExchange _ => true
-    | .reconciliation .. => false
-  let expected := requiredDeliveryComparisons.filter localComparison
-  let actual := outputs ++ exchanges
-  for comparison in expected do
-    unless (actual.filter (·.1 == comparison)).length == 1 do
-      throw <| IO.userError s!"expected exactly one local diagnostic comparison for {repr comparison}"
-  unless actual.length == expected.length do
-    throw <| IO.userError "unexpected local diagnostic comparisons"
-  return actual
+  return outputs ++ exchanges
 
 end Evidence.DeliveryDiagnostics

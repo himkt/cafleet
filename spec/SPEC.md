@@ -990,7 +990,6 @@ Close the input gate and signal the child before storage work. Keep the child cu
 - Tag and packaged executable bytes — [`Release.packageMatches`](lean/Spec/Release.lean)
 - Build artifact and release-input isolation — [`Release.buildMatches`](lean/Spec/Release.lean)
 - Offline setup evidence and database schema — [`Release.setupMatches`](lean/Spec/Release.lean)
-- Publication checks for the archive, bottle and executable version output — [`Release.checkPublication`](lean/Spec/Release.lean)
 - Release conformance entry point — [`Release.Accepts`](lean/Spec/Release.lean)
 
 ### 7.7 Agent-operation contract — one-shot command isolation

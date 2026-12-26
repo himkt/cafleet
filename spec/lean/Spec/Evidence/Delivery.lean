@@ -569,10 +569,6 @@ private def checkDeliveryInventory (expected : List DeliveryComparison)
     unless (checked.filter (·.1 == comparison)).length == 1 do
       throw s!"expected exactly one checked delivery comparison for {repr comparison}"
 
-def checkRequiredDeliveryComparisons
-    (checked : List (DeliveryComparison × List ComparedObservation)) : Except String Unit :=
-  checkDeliveryInventory requiredDeliveryComparisons checked
-
 def DeliveryComparison.requiresExternal : DeliveryComparison → Bool
   | .diagnosticExchange .defaultMacOSContendedDatabase
   | .diagnosticExchange .priorReleaseGuard
@@ -601,7 +597,7 @@ def checkBusyReconciliationSuite (cases : List BusyTrace) : Except String Unit :
 attribute [spec_entry] CommitBusy checkCommitBusy CliBytes checkCliBytes CliComparison checkCliExchange RetryBranch RuntimeComparison
   checkRuntime BusyReconciliation checkBusyReconciliation checkBusyReconciliationSuite
   OutputFormat ExceptionalDelivery ReconciliationScenario DiagnosticScenario DeliveryComparison ComparedObservation
-  DeliveryComparison.observables requiredDeliveryComparisons checkRequiredDeliveryComparisons
+  DeliveryComparison.observables requiredDeliveryComparisons
   DeliveryComparison.requiresExternal checkLocalDeliveryComparisons
 
 end Evidence

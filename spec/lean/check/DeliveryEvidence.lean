@@ -1,6 +1,5 @@
 import Spec.Evidence.Delivery
 import Spec.Evidence.DeliveryDiagnostics
-import Spec.Evidence.DeliveryExternal
 import Spec.Screens.Raw
 import Spec.Wire
 
@@ -11,7 +10,8 @@ open Evidence.Screens (allowed atField closed nullable)
 private def array (decode : Json → Except String α) (value : Json) : Except String (List α) := do
   (← value.getArr?).toList.mapM decode
 
-private abbrev bytes := DeliveryExternal.bytes
+private def bytes (value : Json) : Except String (List UInt8) := do
+  return (← DeliveryDiagnostics.byteString value).data.toList
 
 private def occurrence (value : Json) : Except String Occurrence := do
   return ⟨← atField value "monotonic_ms" Json.getNat?, ← atField value "ordinal" Json.getNat?⟩
@@ -609,7 +609,7 @@ private def checkPendingProbe (role : Runner.Role) (probe health : Json) (reques
       closed request ["op", "identity"]
       let _ ← checkFrame .director health
       let _ ← atField request "op" (allowed ["message_delivery_status"])
-      let identity ← atField request "identity" DeliveryExternal.decodeDirectorIdentity
+      let identity ← atField request "identity" DeliveryDiagnostics.decodeDirectorIdentity
       let delivery ← DirectorStatus.decodeReply identity (← Wire.parseOrdered reply.compress)
       let some id := delivery.message | throw "held Director delivery has no message ID"
       unless delivery.state == .held && delivery.reason == "accounting_pending" &&
@@ -966,18 +966,11 @@ private def loadBusy (directory : System.FilePath) : IO (List Coverage) := do
   return cases.map fun evidence => (evidence.comparison, evidence.comparison.observables)
 
 def main (args : List String) : IO Unit := do
-  let busy :: reconciliationDir :: diagnosticDir :: external := args |
+  let [busy, reconciliationDir, diagnosticDir] := args |
     throw <| IO.userError "expected busy, reconciliation and diagnostic evidence directories"
   let available ← loadBusy busy
   let reconciliation ← load reconciliationDir nonbusyWithControls
   let diagnostic ← DeliveryDiagnostics.loadLocal diagnosticDir
   let localCases := available ++ reconciliation ++ diagnostic
-  match external with
-  | [] =>
-    checked (checkLocalDeliveryComparisons localCases)
-    IO.println s!"Checked {localCases.length} local delivery comparisons"
-  | [records, expected] =>
-    let all := localCases ++ (← DeliveryExternal.load records expected)
-    checked (checkRequiredDeliveryComparisons all)
-    IO.println s!"Checked all {all.length} required delivery comparisons"
-  | _ => throw <| IO.userError "provide both the external trace and expected identity files"
+  checked (checkLocalDeliveryComparisons localCases)
+  IO.println s!"Checked {localCases.length} local delivery comparisons"

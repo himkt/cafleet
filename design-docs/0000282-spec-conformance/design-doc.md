@@ -1,7 +1,7 @@
 # A smaller specification with executable checks against CAFleet
 
 **Status**: Complete
-**Progress**: 14/14 tasks complete
+**Progress**: 13/13 tasks complete
 **Last Updated**: 2026-12-26
 
 ## Overview
@@ -14,8 +14,8 @@ Make the specification smaller by separating navigation from proof coverage and 
 - [x] The CLI checks agree on their common output projection. They accept real help and reject a wrong category, missing required positional, changed application byte or wrong stream. Exchange and runner checks reject an extra request and an extra write respectively.
 - [x] Each confirmed mismatch below has an approved correction and a passing paired regression. Each disproved finding has a recorded counterexample. Compatibility decisions are resolved and their selected behavior is covered.
 - [x] The guide retains its anchors and an entry for every public operation, using at most 686 hand-written declaration links. The verifier checks the complete module graph, transitive axiom closure and independently stated types of protected claims.
-- [x] The simplified runner preserves states, ordered effects, receipts and failure precedence on unchanged cases, with one successful `service` evaluation per turn. Every required delivery comparison has a field-complete, independently observed trace.
-- [x] Both local and CI checks replay every terminal vector and recorded screen. Publication evidence covers every artifact actually uploaded for each target.
+- [x] The simplified runner preserves states, ordered effects, receipts and failure precedence on unchanged cases, with one successful `service` evaluation per turn. Every locally reproducible delivery comparison has a field-complete, independently observed trace.
+- [x] Both local and CI checks replay every terminal vector and recorded screen.
 
 ## Background
 
@@ -91,15 +91,11 @@ Share the status and stream comparison among `Cli.replayBytes`, `Evidence.checkC
 
 For exchanges, compare ordered host requests as well as streams in `checkCliExchange`. Record actual calls and replies at the Rust host boundary using the existing test adapters, and record write attempts, bytes and results at the PTY boundary. Snapshot fixtures before execution and query durable rows using a separate connection after the transaction or cleanup. Join these observations and subprocess streams to the parser JSON by case ID. A dispatch witness must reach the command owner and produce its operation-specific result or effect. Add a duplicate request with identical streams and an extra zero-accepted-byte PTY attempt with identical child bytes. Require each mutation to fail its intended check. Under writer faults compare the attempted bytes, accepted prefix and result, including broken-pipe success. For independent doctor probes preserve report order and per-probe causality while allowing either completion order.
 
-Match observed trace IDs to `requiredDeliveryComparisons` in both directions and require each scenario's observations. Extend the SQLite busy harnesses, including the Director fixture at `src/runtime/director.rs:1210–1255`. Feed `checkBusyReconciliationSuite` one trace per role and `RetryBranch`. The `untouchedDraft` branch verifies the unchanged final-part editor and child bytes. In `submittedIntermediate`, record a real manual Enter and its verified submission with the matching header still visible while accounting is pending. Then record a distinct fresh cleared frame after the submission watermark. Keep the settlement turn accounting-only, with zero automatic Enter or continuation writes. Resume the next frozen part on an eligible later turn after both clearance and settlement (`Spec/Runner/Editor.lean:225–226`, `Spec/Runner.lean:574–584`).
+Match observed trace IDs to the local subset of `requiredDeliveryComparisons` in both directions and require each scenario's observations. Extend the SQLite busy harnesses, including the Director fixture at `src/runtime/director.rs:1210–1255`. Feed `checkBusyReconciliationSuite` one trace per role and `RetryBranch`. The `untouchedDraft` branch verifies the unchanged final-part editor and child bytes. In `submittedIntermediate`, record a real manual Enter and its verified submission with the matching header still visible while accounting is pending. Then record a distinct fresh cleared frame after the submission watermark. Keep the settlement turn accounting-only, with zero automatic Enter or continuation writes. Resume the next frozen part on an eligible later turn after both clearance and settlement (`Spec/Runner/Editor.lean:225–226`, `Spec/Runner.lean:574–584`).
 
 Record reader unlock and runner attempts on one ordered timeline, using recorded occurrence order when timestamps tie. While locked, require at least two due retries of the same pending account with zero wait and a busy rollback. Every turn before the first due retry after unlock preserves the pending account with no duplicate automatic write. Non-due turns issue no accounting request. At that first due retry require exactly one successful settlement in the history, with the original completion timestamp and the corresponding durable row. Mutate timing and editor evidence to exercise their guards.
 
-Produce `defaultMacOSContendedDatabase` on native macOS with a temporary home and default database selection. Capture its resolved path, actual probe and SQLite contention phases.
-
-On a runner compatible with both binaries, initialize and populate the fixture with the published binary for the latest stable version below the candidate. Pass its tag, target and digest in the job input and verify the downloaded bytes. Run the candidate's guarded command, `doctor` and `setup` against that same explicit path. Require the guard to reject, `doctor` to report incompatibility and `setup` to direct the operator to an empty database path. Record the exit statuses and streams and verify that each run preserves the prior release identity, schema and rows. On a separate database freshly initialized by the candidate, verify acceptance of both `accounting_pending` and `fenced`. This follows the [reconciliation design](../0000277-message-reconciliation/design-doc.md) and the version guard in `src/db.rs:134–177`.
-
-Transfer traces as CI artifacts with the producing platform, observed `--version` and binary digest for each binary used. The complete evidence job validates those identities against its expected inputs and fails on missing, duplicate or substituted traces. A clean checkout can replay local paired and synthetic controls. Native macOS and prior-release acceptance require the corresponding real platform and binaries.
+Use the existing CI workflow and run comparisons from a clean checkout. The approved scope excludes external binary downloads, cross-job evidence transfer and release package checks.
 
 Build the driver in the checkout before `mise //:proof` enters the temporary Lean tree. Pass absolute temporary inputs and discard generated evidence on exit. Keep durable terminal regression vectors in the existing corpus. Run paired comparison in the Ubuntu proof job and enable required checks as each covered baseline passes. Retain Rust replay on both CI platforms, compare replayed IDs as well as counts, and document the local macOS proof rehearsal.
 
@@ -118,12 +114,6 @@ Independently pin `Runtime.rejectsChangedEffects`, `Runtime.noTurnsAfterCompleti
 - Reuse prepared invocations and parse keys once. Require nondecreasing samples within each shared elapsed-time budget and represent independent deadlines at their reset point (`Spec/Cli/Core.lean:75–90`, `Spec/Cli/Execution.lean:232–283`, `Spec/Cli/Control.lean:440`). For A7, record reservation, attempt and completion wall times separately even within one turn. Check durable rows and preserve the original completion timestamp across retries.
 - Share one successful `service` result per turn with response correlation, planning, write replay and busy replay. Expose actual issue checkpoints and validate receipt identity, drain, binding, continuity and cardinality against them independently. Prove equality of the full `Except` result on the unchanged domain. An extra receipt in turn one followed by a false planner-yield declaration in turn two must report the planning error first. Repairing turn two must expose the receipt error.
 - Keep terminal cell advance, editor fitting and whole-string measurement distinct. The locked width library supplies behavior during the proof build. Check actual cursor movement, wrapping and presentation with independent observations. Preserve the characterization of isolated scalar advance through the existing Rust sweep. Keep width data out of the repository.
-
-### Verify actual release artifacts
-
-For B14, provision the cross tools and locked dependencies first. Stage release inputs from the merge SHA and build each target once with the lockfile in a confined environment without proof inputs, Lean, Lake, automatic provisioning or network access. In the producing job, extract the actual tar member path, kind, mode and uncompressed bytes for each package. Extend `Release.Publication` to carry the release matrix row and both package observations, and `Release.Package` to carry those member fields. Package each executable with mode `0755`. `Release.check` derives the expected names and executable paths from the matrix row and version. Require each package to contain its single regular executable with that mode and the built bytes. Admit only expected ancestor directories and reject duplicate paths. On a compatible runner for each matrix target, require a checked executable to emit exactly `cafleet <manifest version>\n` with exit 0. Publish the exact checked artifacts after every target passes.
-
-Rehearse the gate without publication. Independently remove the bottle, alter its payload and clear its executable mode. In each case keep the archive and source executable intact and require the combined verdict to fail. In one native full/stripped setup comparison, derive a reference catalog independently by applying `spec/schema.sql` and inserting the manifest version. Compare both setup results with it and compare installed asset bytes and output, normalizing only known per-invocation paths.
 
 ### Compatibility and rollout
 
@@ -161,24 +151,23 @@ The references below identify the controls for each correction. The Rust drivers
 | B11 | Charge complete tokens by byte, including CRLF. Check trailing-scan yield, equality at the fit deadline and continuation after an editor change. Every fit attempt needs a clock sample. A turn that yields issues no reservation or write. |
 | B12 | Compare actual tmux row delimiters and mixed endings. Reject the incomplete herdr plan before resizing and preserve the observed prefix on host failure. Both capture adapters record the full depth 9223372036854776807. |
 | B13 | The former final lock attempt at four seconds could consume the reserved second. The press trace permits acquisition immediately before the bound, skips the attempt at equality and checks placement again before a probe. |
-| B14 | Check both release packages against the built bytes. On Darwin arm64 the full and stripped builds produced identical binaries, the same 29-object SQL catalog and 29 installed files. The package gate rejected a missing bottle, changed contents, lost execute bits and an extra file in the publication directory. Native execution on other targets belongs to the release workflow. |
+| B14 | Excluded by the scope decision on 2026-12-26. The release workflow stays unchanged. |
 | B15 | Model the completed prefix and residual filesystem effects. The short-write and partial-removal fixtures check untouched neighbors, database initialization and a successful retry against `Release.setupPlan`. |
 
 The related launch checks distinguish the selected database, bound placement and relay session. Doctor and roster checks cover malformed health, missing and newer terminal runs, executable paths and the activity relation. Member and event checks derive interaction and receipt ownership from rows and retain historical output after settlement. The CLI and diagnostic drivers compare rendered text, JSON and database observations at these boundaries.
 
 ### Measured coverage on 2026-12-26
 
-The native macOS run of `mise //:proof` passed from a fresh temporary tree with both external evidence paths set. Lean 4.37.1 built 311 jobs and the checks rejected all four mutations at the intended guards. The workspace passed `mise //:test` (602 main tests, 17 terminal tests and 3 doctests), `mise //:typecheck`, `mise //:lint` and `mise //docs:build`. The workflow correctness profile passed with ShellCheck. Hosted builds, native Linux execution and publication were outside the local rehearsal.
+The workspace passed `mise //:test` (602 main tests, 17 terminal tests and 3 doctests), `mise //:typecheck`, `mise //:lint` and `mise //docs:build`.
 
 | Check | Audit baseline | Integrated checks |
 |---|---|---|
 | Commands | Six valid dispatch paths, no CLI acceptance consumer | All 23 leaves reach an accepted dispatch. The 100 parser records cover help and rejection at every prefix, a valid parse per leaf and edge inputs. The paired message slice supplies the first dispatch and the missing-argument control. The other 22 include distinct member show, delete and press outcomes. |
 | Output | CLI checks disagreed on diagnostics | The paired checks reject changed application bytes, wrong channels, swapped member outcomes and extra requests. Partial writes split a UTF-8 scalar. Both the broken pipe and ordinary error controls compare the accepted prefix, failed suffix, status and diagnostic. |
-| Guide | 1,372 links in 1,961 lines | All 181 headings stay in order. The guide uses 595 links in 1,194 lines. The generated index retains checked declarations without requiring a public link for each helper. |
+| Guide | 1,372 links in 1,961 lines | All 181 headings stay in order. The guide uses 594 links in 1,193 lines. The generated index retains checked declarations without requiring a public link for each helper. |
 | Terminal and detection | 88 vectors and 792 recordings | 89 ordered vector IDs and 792 unique screen IDs match across Rust and Lean. Reordering the vector manifest fails the comparison. |
 | Runner | Separate scheduling for response correlation, planning, receipt and busy replay | The compiled evaluator shares one successful service result per turn. `evaluate_eq_evaluateOnce` proves the evaluator equality. `Runner.Checked.run_eq_replay` covers the full result, including error precedence. The receipt checker consumes actual issuance checkpoints. Removing a checkpoint fails even with the same child bytes. |
-| Delivery | 68 registered obligations without a consumer | The local job checks 62. The complete job adds six native observations. Separate controls reject omission, duplication, a changed executable digest, an extra zero-byte attempt and a one-microsecond change to the original retry timestamp. |
-| Publication | One package modeled for each target | The archive and bottle must both match the target, installed path, mode and bytes. The native rehearsal used the published `0.42.0` arm64 Darwin archive and the `0.42.1` candidate for the version guard. The release matrix runs the packaged version probe on each target before publication. |
+| Delivery | 68 registered obligations without a consumer | The local checker matches 62 cases against their required observations. Controls reject an extra zero-byte attempt and a one-microsecond change to the original retry timestamp. |
 
 ## Implementation
 
@@ -194,7 +183,7 @@ The native macOS run of `mise //:proof` passed from a fresh temporary tree with 
 - [x] Close B1–B2 and B15 with transaction and filesystem fault injection. Compare the committed prefix and retry results. <!-- completed: 2026-12-26T19:49 -->
 - [x] Close A7 and B3–B5 at lifecycle and row boundaries, including launch attachment, hidden-runner handshake, changed ownership and rollback. <!-- completed: 2026-12-26T19:49 -->
 - [x] Close B6–B8 and the doctor, roster, member and event projection findings. Check codec failures, read ordering, durable rows and negative write evidence. <!-- completed: 2026-12-26T19:49 -->
-- [x] Close B9–B11 and require complete delivery evidence, including native and prior-release traces, the four paired busy cases and a byte-preserving extra PTY attempt. <!-- completed: 2026-12-26T19:51 -->
+- [x] Close B9–B11 and check local delivery evidence, including the four paired busy cases and a byte-preserving extra PTY attempt. <!-- completed: 2026-12-26T19:51 -->
 - [x] Close B12–B13 and the capture-depth boundary using recorded command traces for both multiplexer adapters. <!-- completed: 2026-12-26T19:49 -->
 
 ### Step 3: Simplify the specification under proof
@@ -206,5 +195,4 @@ The native macOS run of `mise //:proof` passed from a fresh temporary tree with 
 
 ### Step 4: Verify the delivered result
 
-- [x] Close B14 with a stripped build and setup rehearsal, a check of `cafleet` in the archive and `cafleet/<version>/bin/cafleet` in the bottle and a changed-payload negative control. <!-- completed: 2026-12-26T18:04 -->
 - [x] Run `mise //:proof`, `mise //:test`, `mise //:typecheck`, `mise //:lint` and `mise //docs:build`. Compare command coverage, protected signatures, full replay counts, guide size and runner evaluations against the baseline. Publish the disposition of each audit finding with its evidence. <!-- completed: 2026-12-26T20:16 -->

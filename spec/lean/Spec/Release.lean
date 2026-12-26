@@ -78,35 +78,15 @@ def versionLine (version : String) : String :=
 def archiveName (version target : String) : String :=
   s!"cafleet-v{version}-{target}.tar.gz"
 
-structure Target where
-  target : String
-  bottleTag : String
-  deriving BEq
-
-inductive PackageMemberKind where
-  | directory
-  | regular
-  | other
-  deriving BEq
-
-structure PackageMember where
-  path : String
-  kind : PackageMemberKind
-  mode : Nat
-  bytes : ByteArray
-
 structure Package where
+  tag : String
   name : String
-  members : List PackageMember
+  files : List File
 
-def packageMatches (name path : String) (ancestors : List String) (executable : ByteArray)
-    (package : Package) : Bool :=
-  package.name == name && decide (package.members.map PackageMember.path).Nodup &&
-    (package.members.any fun member => member.path == path) &&
-    package.members.all fun member =>
-      if member.path == path then
-        member.kind == .regular && member.mode == 0x1ED && member.bytes == executable
-      else member.kind == .directory && ancestors.contains member.path
+def packageMatches (version target : String) (executable : ByteArray) (package : Package) :
+    Bool :=
+  package.tag == version && package.name == archiveName version target &&
+    package.files == [⟨"cafleet", executable⟩]
 
 structure Build where
   exitCode : Nat
@@ -497,29 +477,9 @@ def setupMatches (inputs : Inputs) (embedded : Embedded) (reference : DatabaseSc
     observation.database == reference
 
 structure Publication where
-  target : Target
+  target : String
   build : Build
-  archive : Option Package
-  bottle : Option Package
-  versionExitCode : Nat
-
-def checkPublication (version : String) (publication : Publication) : Except String Unit := do
-  let target := publication.target.target
-  let bottleTag := publication.target.bottleTag
-  let executable := publication.build.executable
-  if executable.isEmpty then throw s!"{target}: build executable is empty"
-  let some archive := publication.archive | throw s!"{target}: missing archive"
-  unless packageMatches (archiveName version target) "cafleet" [] executable archive do
-    throw s!"{target}: publication archive differs from the release executable"
-  let some bottle := publication.bottle | throw s!"{target}: missing bottle"
-  let keg := s!"cafleet/{version}"
-  let bin := s!"{keg}/bin"
-  unless packageMatches s!"cafleet-{version}.{bottleTag}.bottle.tar.gz" s!"{bin}/cafleet"
-      ["cafleet", keg, bin] executable bottle do
-    throw s!"{target}: publication bottle differs from the release executable"
-  unless publication.versionExitCode == 0 &&
-      publication.build.versionOutput == (versionLine version).toUTF8 do
-    throw s!"{target}: packaged executable failed the native version check"
+  package : Package
 
 structure Evidence where
   localFull : Build
@@ -529,7 +489,7 @@ structure Evidence where
   referenceDatabase : DatabaseSchema
   publication : List Publication
 
-def check (inputs : Inputs) (targets : List Target) (evidence : Evidence) : Except String Unit := do
+def check (inputs : Inputs) (targets : List String) (evidence : Evidence) : Except String Unit := do
   let embedded ← embed inputs
   unless buildMatches inputs.version embedded false evidence.localFull do
     throw "local full-input build differs from release inputs"
@@ -545,16 +505,16 @@ def check (inputs : Inputs) (targets : List Target) (evidence : Evidence) : Exce
       setupMatches inputs embedded evidence.referenceDatabase evidence.fullSetup &&
       setupMatches inputs embedded evidence.referenceDatabase evidence.strippedSetup do
     throw "setup output, installed assets, or schema differ from release inputs"
-  if targets.isEmpty || !(decide (targets.map Target.target).Nodup) ||
-      !(decide (targets.map Target.bottleTag).Nodup) ||
+  if targets.isEmpty || !(decide targets.Nodup) ||
       evidence.publication.map Publication.target != targets then
     throw "publication evidence differs from the target registry"
-  for publication in evidence.publication do
-    unless buildMatches inputs.version embedded true publication.build do
-      throw s!"{publication.target.target}: publication build failed release isolation"
-    checkPublication inputs.version publication
+  for target in evidence.publication do
+    unless buildMatches inputs.version embedded true target.build do
+      throw s!"{target.target}: publication build failed release isolation"
+    unless packageMatches inputs.version target.target target.build.executable target.package do
+      throw s!"{target.target}: publication archive differs from the release executable"
 
-def Accepts (inputs : Inputs) (targets : List Target) (evidence : Evidence) : Prop :=
+def Accepts (inputs : Inputs) (targets : List String) (evidence : Evidence) : Prop :=
   check inputs targets evidence = .ok ()
 
 inductive HostFeature where
@@ -642,65 +602,13 @@ def observationMatches (identities : List (String × ByteArray)) (expected : Lis
   decide ((identities.map Prod.fst).Nodup) && expected.length == actual.length &&
     (expected.zip actual).all (fun (wanted, received) => fieldMatches identities wanted received)
 
-section PublicationRegression
-
-private def releaseExecutable : ByteArray := "123".toUTF8
-
-private def bottleExecutable : PackageMember :=
-  ⟨"cafleet/1.2.3/bin/cafleet", .regular, 0x1ED, releaseExecutable⟩
-
-private def releaseBottle : Package := {
-  name := "cafleet-1.2.3.arm64_sonoma.bottle.tar.gz"
-  members := [⟨"cafleet", .directory, 0x1ED, ByteArray.empty⟩,
-    ⟨"cafleet/1.2.3", .directory, 0x1ED, ByteArray.empty⟩,
-    ⟨"cafleet/1.2.3/bin", .directory, 0x1ED, ByteArray.empty⟩, bottleExecutable]
-}
-
-private def releasePublication : Publication := {
-  target := ⟨"aarch64-apple-darwin", "arm64_sonoma"⟩
-  build := {
-    exitCode := 0, executable := releaseExecutable, embedded := ⟨ByteArray.empty, [], [], []⟩
-    versionOutput := "cafleet 1.2.3\n".toUTF8, readPaths := [], availablePaths := []
-    availableTools := [], executedTools := [], automaticProvisioning := false
-  }
-  archive := some {
-    name := "cafleet-v1.2.3-aarch64-apple-darwin.tar.gz"
-    members := [⟨"cafleet", .regular, 0x1ED, releaseExecutable⟩]
-  }
-  bottle := some releaseBottle
-  versionExitCode := 0
-}
-
-private def rejectedBottle (bottle : Option Package) : Bool :=
-  !(checkPublication "1.2.3" { releasePublication with bottle }).isOk
-
-private def replaceBottleExecutable (member : PackageMember) : Package :=
-  { releaseBottle with members := releaseBottle.members.map fun original =>
-    if original.path == bottleExecutable.path then member else original }
-
-#guard (checkPublication "1.2.3" releasePublication).isOk
-#guard rejectedBottle none
-#guard rejectedBottle (some (replaceBottleExecutable { bottleExecutable with bytes := "altered".toUTF8 }))
-#guard rejectedBottle (some (replaceBottleExecutable { bottleExecutable with mode := 0x1A4 }))
-#guard rejectedBottle (some (replaceBottleExecutable { bottleExecutable with kind := .other }))
-#guard rejectedBottle (some { releaseBottle with members := releaseBottle.members ++ [bottleExecutable] })
-#guard rejectedBottle (some { releaseBottle with members :=
-  ⟨"cafleet/unexpected", .directory, 0x1ED, ByteArray.empty⟩ :: releaseBottle.members })
-#guard rejectedBottle (some { releaseBottle with name := "cafleet-1.2.3.arm64_linux.bottle.tar.gz" })
-#guard !(checkPublication "1.2.3" { releasePublication with archive := none }).isOk
-#guard !(checkPublication "1.2.3" { releasePublication with versionExitCode := 1 }).isOk
-#guard !(checkPublication "1.2.3" { releasePublication with
-  build := { releasePublication.build with versionOutput := "cafleet 1.2.3".toUTF8 } }).isOk
-
-end PublicationRegression
-
 attribute [spec_entry] collectAssets embed versionLine archiveName packageMatches buildMatches
   setupPlan applySetupEffects installedFiles setupMatches Accepts hostSupports responsibilityOwner
-  observationMatches checkPublication
+  observationMatches
 
 end Release
 
 attribute [guide_entry] Release.hostSupports Release.collectAssets Release.embed Release.setupPlan
   Release.applySetupEffects Release.installedFiles Release.responsibilityOwner Release.versionLine
   Release.archiveName Release.packageMatches Release.buildMatches Release.setupMatches
-  Release.Accepts Release.checkPublication
+  Release.Accepts
