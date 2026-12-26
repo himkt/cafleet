@@ -1226,6 +1226,7 @@ mod tests {
         Rejected,
         WrongChild,
         LostReply,
+        DescriptorChanged,
         PreparePanic,
         SpawnPanic,
     }
@@ -1336,6 +1337,12 @@ mod tests {
             match self.case {
                 Launch::WrongChild => child.pid += 1,
                 Launch::LostReply => return Err(error("lost reply")),
+                Launch::DescriptorChanged => {
+                    let paths = RuntimePaths::for_run(&run.database_identity_json, run.run_id)?;
+                    let original = paths.descriptor.with_extension("original");
+                    std::fs::rename(&paths.descriptor, &original).map_err(io_error)?;
+                    std::fs::copy(&original, &paths.descriptor).map_err(io_error)?;
+                }
                 Launch::SpawnPanic => panic!("spawn unwind"),
                 Launch::FastExit => {
                     let exit = ObservedTransition {
@@ -1378,6 +1385,14 @@ mod tests {
             self.calls.push("shutdown");
             if self.case == Launch::LostReply {
                 return Err(error("shutdown failed"));
+            }
+            if self.case == Launch::DescriptorChanged {
+                let paths = RuntimePaths::for_run(&run.database_identity_json, run.run_id)?;
+                std::fs::rename(
+                    paths.descriptor.with_extension("original"),
+                    &paths.descriptor,
+                )
+                .map_err(io_error)?;
             }
             Ok(ShutdownOutcome::complete(None))
         }
@@ -1422,6 +1437,11 @@ mod tests {
             (Launch::Rejected, "publication rejected", false),
             (Launch::WrongChild, "matching completed native spawn", true),
             (Launch::LostReply, "lost reply", true),
+            (
+                Launch::DescriptorChanged,
+                "descriptor identity changed before unlink",
+                true,
+            ),
         ];
         for (case, primary, started) in cases {
             let mut fixture = Fixture::new();

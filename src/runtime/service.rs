@@ -3884,10 +3884,27 @@ mod tests {
         #[test]
         fn control_noncreator_start_is_isolated_before_and_after_spawn() {
             let mut fixture = ServiceFixture::new(false);
+            assert!(fixture._artifacts.paths.descriptor.is_file());
+            let transferred = fixture.run();
+            assert_eq!(transferred.owner_epoch, fixture.fixture.run.owner_epoch + 1);
+            assert_eq!(transferred.owner_kind, OwnerKind::Runner);
+            assert_eq!(transferred.child_pid, None);
             fixture.prepare();
+            assert!(!fixture._artifacts.paths.descriptor.exists());
             fixture.publish();
             let mut request = fixture.request("start", fixture.prepared.as_ref().unwrap());
             request["pane_id"] = json!("%9");
+            for (field, stale) in [
+                ("run_id", json!(transferred.run_id + 1)),
+                ("launch_nonce", json!("0".repeat(64))),
+                ("owner_epoch", json!(transferred.owner_epoch - 1)),
+            ] {
+                let mut mismatched = request.clone();
+                mismatched["identity"][field] = stale;
+                let reply = fixture.creator.as_mut().unwrap().exchange(&mismatched);
+                assert_rejected(&reply);
+                assert_eq!(fixture.run().child_pid, None, "{field}");
+            }
             let mut noncreator = fixture.connect("noncreator before start");
             assert_rejected(&noncreator.exchange(&request));
             let health = fixture.control("health");
@@ -3908,6 +3925,13 @@ mod tests {
             let reply = fixture.start().unwrap();
             assert!(reply.get("error").is_none(), "{reply}");
             let started: Started = serde_json::from_value(reply["result"].clone()).unwrap();
+            let running = fixture.run();
+            assert_eq!(running.child_pid, Some(started.child.pid));
+            assert_eq!(
+                running.child_start_identity.as_deref(),
+                Some(started.child.start_identity.as_str())
+            );
+            assert!(running.started_at.is_some());
             fixture.read_until("review-native-ready");
             let mut second = fixture.connect("noncreator after start");
             assert_rejected(&second.exchange(&request));
@@ -3917,25 +3941,40 @@ mod tests {
         }
 
         #[test]
-        fn control_creator_disconnect_before_start_exits_without_spawning() {
-            let mut fixture = ServiceFixture::new(false);
-            fixture.prepare();
-            drop(fixture.creator.take());
-            assert_eq!(fixture.wait().code(), Some(1));
-            let run = storage::get_run(&fixture.fixture.conn, fixture.fixture.run.run_id).unwrap();
-            assert_eq!(run.child_pid, None);
-            assert_eq!(run.status, RunStatus::Failed);
-            assert!(run.ended_at.is_some());
-            assert!(
-                RunLock::acquire_released(&fixture.fixture.conn, &run.owner())
-                    .unwrap()
-                    .is_some()
-            );
+        fn control_startup_failure_keeps_published_placement_without_a_child() {
+            for (name, wrong_pane) in [("creator disconnect", false), ("wrong pane", true)] {
+                let mut fixture = ServiceFixture::new(false);
+                fixture.prepare();
+                fixture.publish();
+                if wrong_pane {
+                    let mut request = fixture.request("start", fixture.prepared.as_ref().unwrap());
+                    request["pane_id"] = json!("%wrong");
+                    let reply = fixture.creator.as_mut().unwrap().exchange(&request);
+                    assert_rejected(&reply);
+                }
+                drop(fixture.creator.take());
+                assert_eq!(fixture.wait().code(), Some(1), "{name}");
+                let run = fixture.run();
+                assert_eq!(run.child_pid, None, "{name}");
+                assert_eq!(run.status, RunStatus::Failed, "{name}");
+                assert!(run.ended_at.is_some(), "{name}");
+                let placement =
+                    crate::runtime::artifacts::placement_of(&fixture.fixture.conn, run.member_id)
+                        .unwrap()
+                        .expect(name);
+                assert_eq!(placement.mux_pane_id.as_deref(), Some("%9"), "{name}");
+                assert!(
+                    RunLock::acquire_released(&fixture.fixture.conn, &run.owner())
+                        .unwrap()
+                        .is_some(),
+                    "{name}"
+                );
+            }
         }
 
         #[test]
         fn failed_final_cleanup_replies_and_releases_the_run_lock_with_stderr_full() {
-            let (_blocked_reader, stderr, _) = test_support::full_stderr();
+            let (_blocked_reader, stderr, _) = crate::runtime::service::test_support::full_stderr();
             let mut fixture =
                 ServiceFixture::launch_with_stderr(false, |_, _| {}, false, None, stderr);
             let started = fixture.start_running();
