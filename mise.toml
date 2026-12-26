@@ -35,6 +35,8 @@ run = '''
 set -eu
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
+CAFLEET_PROOF_WIDTHS=$(cargo run --locked --quiet --example terminal_widths)
+export CAFLEET_PROOF_WIDTHS
 mkdir -p "$out/spec/lean"
 cp spec/SPEC.md "$out/spec/"
 cp -R spec/lean/Spec.lean spec/lean/Spec spec/lean/lakefile.toml spec/lean/check "$out/spec/lean/"

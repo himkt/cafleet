@@ -293,13 +293,6 @@ mod tests {
     use crate::Size;
 
     #[test]
-    fn unicode_17_uses_one_cell_for_u18cd6() {
-        let mut model = ScreenModel::new(Size { rows: 1, cols: 4 }).unwrap();
-        model.feed("\u{18cd6}".as_bytes());
-        assert_eq!(model.view().cursor_position(), (0, 1), "U+18CD6");
-    }
-
-    #[test]
     fn fragmented_utf8_and_csi_resume_at_every_byte_boundary() {
         let bytes = "\x1b[2;3H界e\u{301} ✓".as_bytes();
         for split in 0..=bytes.len() {

@@ -2159,6 +2159,25 @@ mod tests {
         }
 
         #[test]
+        fn printable_scalars_advance_by_the_library_width_capped_at_two_cells() {
+            use unicode_width::UnicodeWidthChar;
+
+            let mut terminal = TerminalState::new(TerminalSize { rows: 1, cols: 3 }).unwrap();
+            for glyph in char::MIN..=char::MAX {
+                if glyph.is_control() || glyph == char::REPLACEMENT_CHARACTER {
+                    continue;
+                }
+                let width = glyph.width().expect("printable scalar has a width").min(2);
+                terminal.feed(b"\r").unwrap();
+                terminal
+                    .feed(glyph.encode_utf8(&mut [0; 4]).as_bytes())
+                    .unwrap();
+                let (_, col) = terminal.model.view().cursor_position();
+                assert_eq!(usize::from(col), width, "{glyph:?}");
+            }
+        }
+
+        #[test]
         fn the_screen_model_meets_every_terminal_conformance_vector_of_the_specification() {
             let vectors = spec_vectors();
             let mut ids = BTreeSet::new();
