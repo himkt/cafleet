@@ -121,7 +121,7 @@ private def shutdownObserved : Runtime.Observation :=
   .completed shutdownEffects shutdownVisible shutdownResult
 
 private theorem shutdownAccepts : Runtime.Accepts attached shutdownStart shutdownTurns shutdownObserved :=
-  ⟨.initial (reviewRuntime []) 0 false [] shutdownStart rfl, rfl⟩
+  ⟨.initial (reviewRuntime []) 0 false [] shutdownStart rfl, by cbv⟩
 
 example : Conformance.Accepts (.runtime attached) (.runtime shutdownStart)
     (shutdownTurns.map Conformance.Turn.runtime) (.runtime shutdownObserved) :=
@@ -131,14 +131,18 @@ example : ¬ Conformance.Accepts (.runtime attached) (.runtime shutdownStart)
     (shutdownTurns.map Conformance.Turn.runtime)
     (.runtime (.completed shutdownEffects.dropLast shutdownVisible shutdownResult)) := by
   rintro ⟨turns, equal, accepted⟩
-  have same := List.map_injective (f := Conformance.Turn.runtime) (fun _ _ h =>
-    Conformance.Turn.runtime.inj h) equal
+  let project : Conformance.Turn → Option Runtime.Turn
+    | .runtime turn => some turn
+    | _ => none
+  have same : shutdownTurns = turns := by
+    simpa only [List.filterMap_map, Function.comp_def, project, List.filterMap_some] using
+      congrArg (List.filterMap project) equal
   subst turns
   exact Runtime.rejectsChangedEffects shutdownAccepts (by decide) accepted
 
 example : Runtime.runObservation attached shutdownStart
     (shutdownTurns ++ [⟨4002, reviewTime.stamp, .service none none⟩]) =
-    .error "runtime invocation already completed" := rfl
+    .error "runtime invocation already completed" := by cbv
 
 private def uncertainInput : Events.InputRow :=
   ⟨⟨9, 7, .uncertain, none, some .profile, none, none⟩,

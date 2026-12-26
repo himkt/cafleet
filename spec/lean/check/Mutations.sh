@@ -2,7 +2,7 @@
 set -eu
 
 replace_once() {
-  awk -v needle="$1" -v replacement="$2" '
+  if ! awk -v needle="$1" -v replacement="$2" '
     index($0, needle) {
       start = index($0, needle)
       $0 = substr($0, 1, start - 1) replacement substr($0, start + length(needle))
@@ -10,7 +10,10 @@ replace_once() {
     }
     { print }
     END { if (matches != 1) exit 1 }
-  ' "$3" > "$4"
+  ' "$3" > "$4"; then
+    printf '%s\n' "Expected exactly one mutation site in $3: $1" >&2
+    exit 1
+  fi
 }
 
 expect_guard_failure() {
@@ -36,7 +39,10 @@ mutate() (
   replace_once "$2" "$3" "$backup" "$edited"
   cp "$edited" "$source"
   if [ "$source" != ../SPEC.md ]; then
-    lake build Spec
+    if ! build=$(lake build Spec 2>&1); then
+      printf '%s\n' "$build" >&2
+      exit 1
+    fi
   fi
   expect_guard_failure "$4" "$5"
 )
