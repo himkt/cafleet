@@ -1,6 +1,8 @@
 import Spec.Conformance
 import Spec.Evidence
 import Spec.Evidence.Delivery
+import Spec.Evidence.DeliveryDiagnostics
+import Spec.Evidence.DeliveryExternal
 import Spec.Runner.Crash
 import Spec.Runner.Deferred
 import Spec.Runner.InputProjection

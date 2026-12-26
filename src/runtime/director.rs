@@ -1245,6 +1245,7 @@ exit 23"#,
                 assert!(stamp.is_some());
                 if let Some(tape) = tape {
                     tape.reader_locked();
+                    clock.advance_wall(Duration::from_secs(1));
                 }
                 clock.advance(Duration::from_millis(10));
             }));
@@ -1687,7 +1688,7 @@ exit 23"#,
     #[test]
     fn director_paired_busy_reconciliation_records_the_native_boundary() {
         use crate::runtime::preview::test_support::{
-            BusyTrace, multipart_payload, retained_busy_account,
+            BusyTrace, advance_wall_on_next_commit, multipart_payload, retained_busy_account,
         };
 
         for (branch, multipart) in [("untouched_draft", false), ("submitted_intermediate", true)] {
@@ -1708,6 +1709,7 @@ exit 23"#,
                 );
                 fixture.io.pty.busy_tape = Some(trace.tape());
                 let reader = fixture.hold_traced_reader_at_paste(id, Some(trace.tape()));
+                advance_wall_on_next_commit(&mut fixture.conn, fixture.clock.clone());
                 let tick = |fixture: &mut DeliveryFixture,
                             director: &mut Director,
                             trace: &mut BusyTrace,
@@ -1752,6 +1754,7 @@ exit 23"#,
                     }
                 }
                 assert!(director.delivery.pending(), "{branch}");
+                fixture.conn.commit_hook(None::<fn() -> bool>).unwrap();
                 let framed = String::from_utf8(fixture.io.pty.written.clone()).unwrap();
                 let literal = framed
                     .strip_prefix("\x1b[200~")
@@ -2242,8 +2245,11 @@ exit 23"#,
     #[test]
     fn director_nonbusy_reconciliation_records_status_and_retirement() {
         use crate::broker::MessageStatus::Uncertain;
-        use crate::runtime::director_status::probe;
+        use crate::runtime::control::test_support::{independent_frame, read_fixture_frame};
+        use crate::runtime::director_status::socket_path;
         use crate::runtime::preview::test_support::advance_wall_on_next_commit;
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
 
         for removes_session in [true, false] {
             with_delivery(|fixture, director| {
@@ -2277,20 +2283,38 @@ exit 23"#,
                     if director.status.is_none() {
                         director.status = Some(StatusEndpoint::bind(identity.clone()).unwrap());
                     }
-                    let observed = std::thread::scope(|scope| {
-                        let client = scope.spawn(|| probe(&identity, &crate::time::SystemClock));
+                    let request_body = json!({"identity":identity,"op":"message_delivery_status"});
+                    let request_frame =
+                        independent_frame(&serde_json::to_vec(&request_body).unwrap());
+                    let mut peer = UnixStream::connect(socket_path(&identity).unwrap()).unwrap();
+                    peer.write_all(&request_frame).unwrap();
+                    let request: Value = serde_json::from_slice(&request_frame[4..]).unwrap();
+                    if let Some(trace) = &fixture.trace {
+                        trace.request("message_delivery_status", request.clone());
+                    }
+                    let reply_frame = std::thread::scope(|scope| {
+                        let client = scope.spawn(move || read_fixture_frame(&mut peer));
                         while !client.is_finished() {
                             director.service_status(fixture.clock.now());
                             std::thread::sleep(Duration::from_millis(1));
                         }
-                        client.join().unwrap().unwrap()
+                        client.join().unwrap()
                     });
-                    assert_eq!(observed.reason, "accounting_pending");
-                    assert_eq!(observed.message_id, Some(id));
-                    fixture.observe("probe_request_and_reply", json!({
-                        "request":{"identity":identity,"op":"message_delivery_status"},
-                        "reply":{"state":observed.delivery_state.as_str(),"reason":observed.reason,"message_id":observed.message_id},
-                    }));
+                    let reply: Value = serde_json::from_slice(&reply_frame[4..]).unwrap();
+                    assert_eq!(
+                        reply,
+                        json!({
+                            "op":"message_delivery_status",
+                            "identity":identity,
+                            "delivery_state":"held",
+                            "reason":"accounting_pending",
+                            "message_id":id,
+                        })
+                    );
+                    fixture.observe(
+                        "probe_request_and_reply",
+                        json!({"request":request,"reply":reply}),
+                    );
                     fixture.observe("observation_health", fixture.trace_snapshot(director));
                     fixture.finish_trace_as(
                         "live_probes_while_pending",

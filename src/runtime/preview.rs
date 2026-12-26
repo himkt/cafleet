@@ -862,7 +862,7 @@ pub(crate) mod test_support {
         }
 
         pub(crate) fn reader_locked(&self) {
-            self.push(json!({"kind":"reader_locked"}));
+            self.push(json!({"kind":"reader_locked","wall_at":self.clock.wall_stamp()}));
         }
 
         pub(crate) fn pty(&self, bytes: &[u8], result: &io::Result<usize>, human: bool) {
@@ -1295,6 +1295,16 @@ pub(crate) mod test_support {
                 assert_eq!(self.frozen_initial_hex.as_ref(), Some(&evidence.1));
                 assert_eq!(self.frozen_next_hex, evidence.2);
             } else {
+                let events = self.tape.since(0);
+                let lock = events
+                    .iter()
+                    .find(|event| event["kind"] == "reader_locked")
+                    .expect("reader acquired the lock at the first PTY write");
+                let reserved_at = evidence.0["reserved_at"].as_str().unwrap();
+                let attempted_at = evidence.0["attempted_at"].as_str().unwrap();
+                let completed_at = evidence.0["completed_at"].as_str().unwrap();
+                assert_eq!(lock["wall_at"], attempted_at);
+                assert!(reserved_at < attempted_at && attempted_at < completed_at);
                 self.account = Some(evidence.0);
                 self.frozen_initial_hex = Some(evidence.1);
                 self.frozen_next_hex = evidence.2;
@@ -1406,7 +1416,7 @@ pub(crate) mod test_support {
             json!({
                 "recipient":reservation.recipient, "id":reservation.message_id, "total":reservation.total,
                 "written":reservation.written, "reserved_at":pending.write.evidence.reserved_at,
-                "completed_at":pending.completed_at,
+                "attempted_at":pending.write.evidence.attempted_at, "completed_at":pending.completed_at,
             }),
             initial,
             next,

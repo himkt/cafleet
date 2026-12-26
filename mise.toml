@@ -30,20 +30,66 @@ run = "RUST_TEST_THREADS=${RUST_TEST_THREADS:-$(cpus=$(if [ \"$(uname)\" = Darwi
 description = "Run inline unit tests (positional args forward to the cargo test harness)"
 
 [tasks.proof]
-description = "Build the Lean specification and verify its guide entries and required theorems"
+description = "Check Lean contracts against Rust observations or list checked declarations with index"
+usage = '''
+arg "[mode]" {
+  choices "check" "index"
+  default "check"
+}
+'''
 run = '''
 set -eu
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
+out=$(realpath "$out")
+if [ "$usage_mode" != index ]; then
+  export CAFLEET_CLI_EVIDENCE="$out/cli.jsonl"
+  export CAFLEET_CLI_PARSER_EVIDENCE="$out/parser.jsonl"
+  export CAFLEET_DISPATCH_EVIDENCE="$out/dispatch.jsonl"
+  export CAFLEET_ADAPTER_EVIDENCE="$out/adapters"
+  export CAFLEET_BUSY_EVIDENCE="$out/busy"
+  export CAFLEET_RECONCILIATION_EVIDENCE="$out/reconciliation"
+  export CAFLEET_DIAGNOSTIC_EVIDENCE="$out/diagnostic"
+  export CAFLEET_TERMINAL_VECTOR_IDS="$out/terminal-vector-ids.json"
+  export CAFLEET_NATIVE_SCREEN_IDS="$out/native-screen-ids.json"
+  mkdir "$CAFLEET_ADAPTER_EVIDENCE" "$CAFLEET_BUSY_EVIDENCE" "$CAFLEET_RECONCILIATION_EVIDENCE" "$CAFLEET_DIAGNOSTIC_EVIDENCE"
+  cargo test --locked --bin cafleet -- --ignored --exact \
+    cli::tests::cli_conformance_driver \
+    cli::tests::parser_conformance::parser_conformance_driver \
+    cli::tests::cli_dispatch_driver
+  cargo test --locked --bin cafleet -- --ignored diagnostic_output_evidence
+  cargo test --locked --bin cafleet -- --exact \
+    multiplexer::tmux::tests::capture_discards_the_ansi_blank_tail_before_slicing_rows \
+    multiplexer::tmux::tests::window_reads_target_concrete_ids_and_preserve_name_bytes \
+    multiplexer::tmux::tests::close_pane_closes_only_and_restoration_equalizes_the_requested_window_later \
+    multiplexer::herdr::tests::capture_keeps_crlf_but_discards_blank_rows_at_the_end \
+    multiplexer::herdr::tests::equalization_validates_the_entire_plan_before_attempting_resizes \
+    pane_lock::tests::press_reservation_skips_lock_acquisition_when_only_the_reserved_second_remains
+  cargo test --locked --bin cafleet -- paired_busy_reconciliation \
+    runtime::director::tests::director_ runtime::service::tests::message_delivery:: \
+    runtime::recovery::tests::only_committed_exclusive_takeover_retires_the_reserved_head \
+    concurrent_status_peers_receive_matching_replies_while_a_partial_peer_expires
+  cargo test --locked --bin cafleet -- --ignored diagnostic_lifecycle_
+  cargo test --locked --bin cafleet -- --exact \
+    runtime::transport::tests::spec_terminal_vectors::the_screen_model_meets_every_terminal_conformance_vector_of_the_specification \
+    coding_agent::detector::tests::native_conformance::migrated_screens_replay_every_recorded_entry_point
+  for file in "$CAFLEET_CLI_EVIDENCE" "$CAFLEET_CLI_PARSER_EVIDENCE" "$CAFLEET_DISPATCH_EVIDENCE"; do
+    test -s "$file" || { echo "Missing CLI evidence in $file" >&2; exit 1; }
+  done
+fi
 CAFLEET_PROOF_WIDTHS=$(cargo run --locked --quiet --example terminal_widths)
 export CAFLEET_PROOF_WIDTHS
 mkdir -p "$out/spec/lean"
 cp spec/SPEC.md "$out/spec/"
 cp -R spec/lean/Spec.lean spec/lean/Spec spec/lean/lakefile.toml spec/lean/check "$out/spec/lean/"
 
-mise exec github:leanprover/lean4@4.37.0 -- sh -eu -c '
+sh -eu -c '
   cd -P "$1"
   lake build Spec
+  if [ "$4" = index ]; then
+    lake env lean -DwarningAsError=true check/GuideIndex.lean
+    exit
+  fi
 
   lake env lean -DwarningAsError=true check/Imports.lean
   lake env lean -DwarningAsError=true check/Verify.lean
@@ -54,8 +100,21 @@ mise exec github:leanprover/lean4@4.37.0 -- sh -eu -c '
   lake env lean -DwarningAsError=true check/ControlReview.lean
   lake env lean -DwarningAsError=true check/DatabaseReview.lean
   lake env lean -DwarningAsError=true check/AuthorityReview.lean
-  lake env lean -DwarningAsError=true --run check/Replay.lean "$2" "$3"
-' sh "$out/spec/lean" "$PWD/spec/terminal-vectors.json" "$PWD/assets/conformance/screens"
+  lake env lean -DwarningAsError=true --run check/CLI.lean \
+    "$CAFLEET_CLI_EVIDENCE" "$CAFLEET_CLI_PARSER_EVIDENCE" "$CAFLEET_DISPATCH_EVIDENCE"
+  if [ -n "${CAFLEET_EXTERNAL_DELIVERY_EVIDENCE:-}" ] ||
+      [ -n "${CAFLEET_EXTERNAL_DELIVERY_EXPECTED:-}" ]; then
+    lake env lean -DwarningAsError=true --run check/DeliveryEvidence.lean \
+      "$CAFLEET_BUSY_EVIDENCE" "$CAFLEET_RECONCILIATION_EVIDENCE" "$CAFLEET_DIAGNOSTIC_EVIDENCE" \
+      "${CAFLEET_EXTERNAL_DELIVERY_EVIDENCE:?}" "${CAFLEET_EXTERNAL_DELIVERY_EXPECTED:?}"
+  else
+    lake env lean -DwarningAsError=true --run check/DeliveryEvidence.lean \
+      "$CAFLEET_BUSY_EVIDENCE" "$CAFLEET_RECONCILIATION_EVIDENCE" "$CAFLEET_DIAGNOSTIC_EVIDENCE"
+  fi
+  lake env lean -DwarningAsError=true --run check/Replay.lean "$2" "$3" \
+    "$CAFLEET_TERMINAL_VECTOR_IDS" "$CAFLEET_NATIVE_SCREEN_IDS"
+  sh check/Mutations.sh
+' sh "$out/spec/lean" "$PWD/spec/terminal-vectors.json" "$PWD/assets/conformance/screens" "$usage_mode"
 '''
 
 [tasks.coverage]

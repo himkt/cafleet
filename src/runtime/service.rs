@@ -1882,7 +1882,18 @@ pub(crate) mod test_support {
         }
 
         pub(crate) fn exchange(&mut self, value: &Value) -> std::io::Result<Value> {
-            self.0.write_all(&wire_frame(value))?;
+            let frame = self.exchange_frame(&wire_frame(value))?;
+            let reply: Value = serde_json::from_slice(&frame[4..]).unwrap();
+            assert_eq!(reply["protocol_version"], 1);
+            assert!(
+                reply.get("result").is_some() ^ reply.get("error").is_some(),
+                "{reply}"
+            );
+            Ok(reply)
+        }
+
+        fn exchange_frame(&mut self, request: &[u8]) -> std::io::Result<Vec<u8>> {
+            self.0.write_all(request)?;
             let mut header = [0; 4];
             self.0.read_exact(&mut header)?;
             let length = usize::try_from(u32::from_be_bytes(header)).unwrap();
@@ -1890,15 +1901,10 @@ pub(crate) mod test_support {
                 length > 0 && length <= 65536,
                 "invalid reply length {length}"
             );
-            let mut bytes = vec![0; length];
-            self.0.read_exact(&mut bytes)?;
-            let reply: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(reply["protocol_version"], 1);
-            assert!(
-                reply.get("result").is_some() ^ reply.get("error").is_some(),
-                "{reply}"
-            );
-            Ok(reply)
+            let mut frame = header.to_vec();
+            frame.resize(4 + length, 0);
+            self.0.read_exact(&mut frame[4..])?;
+            Ok(frame)
         }
     }
 
@@ -3833,7 +3839,8 @@ pub(crate) mod test_support {
 
             pub(in crate::runtime::service) fn probe_while_accounting_pending(
                 &mut self,
-            ) -> (serde_json::Value, serde_json::Value) {
+            ) -> (Vec<u8>, Vec<u8>) {
+                use crate::runtime::control::test_support::independent_frame;
                 use crate::runtime::service::test_support::{Wire, pty_files};
                 use crate::runtime::service::{NativeIo, RunnerLoop};
                 use cafleet_terminal::attached::AttachedTerminal;
@@ -3847,7 +3854,9 @@ pub(crate) mod test_support {
                 let descriptor = LaunchDescriptor::new(&run, self.fixture.spec()).unwrap();
                 let listener = UnixListener::bind(&self._artifacts.paths.control_socket).unwrap();
                 listener.set_nonblocking(true).unwrap();
-                let request = serde_json::to_value(LifecycleRequest::health(&run)).unwrap();
+                let request = independent_frame(
+                    &serde_json::to_vec(&LifecycleRequest::health(&run)).unwrap(),
+                );
                 let replacement = InputCoordinator::new(
                     &mut self.fixture.conn,
                     &run,
@@ -3905,8 +3914,12 @@ pub(crate) mod test_support {
                 };
                 let reply = std::thread::scope(|scope| {
                     let path = &self._artifacts.paths.control_socket;
-                    let client =
-                        scope.spawn(|| Wire::connect(path).unwrap().exchange(&request).unwrap());
+                    let client = scope.spawn(|| {
+                        Wire::connect(path)
+                            .unwrap()
+                            .exchange_frame(&request)
+                            .unwrap()
+                    });
                     let deadline = Instant::now() + Duration::from_secs(1);
                     while !client.is_finished() {
                         assert!(
@@ -5303,6 +5316,7 @@ mod tests {
                 std::rc::Rc::new(rusqlite::Connection::open(conn.path().unwrap()).unwrap());
             reader.busy_timeout(Duration::ZERO).unwrap();
             let during_write = reader.clone();
+            let clock = runner.clock.clone();
             runner.child.before_next_write = Some(Box::new(move || {
                 during_write.execute_batch("BEGIN").unwrap();
                 let (total, written, stamp) = super::progress(&during_write, message_id);
@@ -5311,6 +5325,7 @@ mod tests {
                 assert!(stamp.is_some());
                 if let Some(tape) = tape {
                     tape.reader_locked();
+                    clock.advance_wall(Duration::from_secs(1));
                 }
                 Ok(())
             }));
@@ -5319,7 +5334,7 @@ mod tests {
 
         #[test]
         fn member_paired_busy_reconciliation_records_the_native_boundary() {
-            use crate::runtime::preview::test_support::BusyTrace;
+            use crate::runtime::preview::test_support::{BusyTrace, advance_wall_on_next_commit};
 
             for (branch, body, multipart) in [
                 ("untouched_draft", BODY, false),
@@ -5348,6 +5363,7 @@ mod tests {
                     None
                 };
                 let reader = hold_traced_reader_at_literal(&mut runner, id, Some(trace.tape()));
+                advance_wall_on_next_commit(&mut runner.fixture.conn, runner.clock.clone());
                 let tick = |runner: &mut Runner, trace: &mut BusyTrace, millis| {
                     runner.clock.advance(Duration::from_millis(millis));
                     let now = runner.clock.now();
@@ -5371,6 +5387,11 @@ mod tests {
                 };
                 tick(&mut runner, &mut trace, 250);
                 assert!(runner.coordinator.message_accounting_pending(), "{branch}");
+                runner
+                    .fixture
+                    .conn
+                    .commit_hook(None::<fn() -> bool>)
+                    .unwrap();
                 let literal = String::from_utf8(runner.child.written.clone()).unwrap();
                 if multipart {
                     assert_eq!(multipart_payload(&literal, &head).1, 1);
@@ -5551,7 +5572,11 @@ mod tests {
             assert!(runner.coordinator.message_accounting_pending());
             let bytes = runner.child.written.clone();
 
-            let (request, reply) = runner.probe_while_accounting_pending();
+            let (request_frame, reply_frame) = runner.probe_while_accounting_pending();
+            let request: Value = serde_json::from_slice(&request_frame[4..]).unwrap();
+            let reply: Value = serde_json::from_slice(&reply_frame[4..]).unwrap();
+            assert_eq!(reply["protocol_version"], 1);
+            assert!(reply.get("error").is_none(), "{reply}");
             assert_eq!(
                 reply["result"]["message_delivery"]["state"], "accounting_pending",
                 "{reply}"
@@ -5568,7 +5593,11 @@ mod tests {
                 trace.observe("observation_health", reply["result"]["observation"].clone());
                 trace.observe(
                     "probe_request_and_reply",
-                    json!({"request":request,"reply":reply}),
+                    json!({
+                        "request":request, "reply":reply,
+                        "request_hex":crate::digest::hex(&request_frame),
+                        "reply_hex":crate::digest::hex(&reply_frame),
+                    }),
                 );
                 trace.finish(&runner.fixture.conn, &runner.child.written);
             }
