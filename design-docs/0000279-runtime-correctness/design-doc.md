@@ -1,8 +1,8 @@
 # Runtime correctness across input, lifecycle and CLI failures
 
 **Status**: Approved
-**Progress**: 0/12 tasks complete
-**Last Updated**: 2026-12-20
+**Progress**: 12/12 tasks complete
+**Last Updated**: 2026-12-26
 
 ## Overview
 
@@ -23,12 +23,12 @@ The other failure paths below follow from source inspection. In particular, a st
 
 ## Success Criteria
 
-- [ ] Expired creation leaves no unlaunched active member after successful rollback. Each newly committed deferred reservation under a live owner reaches the FIFO exactly once, through timeout and same-key retry.
-- [ ] The CLI accepts a valid queued acknowledgment after dispatch advances. Cancellation and reconciliation produce the specified event and inbox counts, stages and causes through repeated recovery.
-- [ ] Generated input waits for manual paste completion and supported screen evidence. A Director relay reads no keys after it observes child exit.
-- [ ] Contended storage cannot postpone TERM or the child cutoff. Completion requires verified cleanup and durable terminal evidence for a started child. Ambiguous lock failures leave recovery retryable.
-- [ ] Creation output cannot retain the layout lock. Deletion, diagnostics and capture preserve committed outcomes under signal, stream and multiplexer failures.
-- [ ] Recovery commands select the original database. Invalid paths, identities and health frames confer no authority. Failed OpenCode activation reports the actual recovery outcome and spares newer goals.
+- [x] Expired creation leaves no unlaunched active member after successful rollback. Each newly committed deferred reservation under a live owner reaches the FIFO exactly once, through timeout and same-key retry.
+- [x] The CLI accepts a valid queued acknowledgment after dispatch advances. Cancellation and reconciliation produce the specified event and inbox counts, stages and causes through repeated recovery.
+- [x] Generated input waits for manual paste completion and supported screen evidence. A Director relay reads no keys after it observes child exit.
+- [x] Contended storage cannot postpone TERM or the child cutoff. Completion requires verified cleanup and durable terminal evidence for a started child. Ambiguous lock failures leave recovery retryable.
+- [x] Creation output cannot retain the layout lock. Deletion, diagnostics and capture preserve committed outcomes under signal, stream and multiplexer failures.
+- [x] Recovery commands select the original database. Invalid paths, identities and health frames confer no authority. Failed OpenCode activation reports the actual recovery outcome and spares newer goals.
 
 ---
 
@@ -133,36 +133,47 @@ Preserve the §6.7 context rule for continuation messages after the last assista
 
 ---
 
+## Verification on 2026-12-26
+
+The independent runtime check passed 55 targeted cases. The combined workspace run passed 601 CLI and runtime tests, 17 terminal tests and 3 doctests. The evidence producers also ran the ignored command drivers. `mise //:typecheck`, `mise //:lint` and `mise //docs:build` passed.
+
+| Boundary | Observed result |
+|---|---|
+| Registration, input and events | A second SQLite connection confirmed rollback after an expired creation. Queue tests preserved admission order across uncertain commit and retry. Writer and recovery tests preserved the first result and inbox identity. |
+| PTY and shutdown | The live relay left pending keys unread after process exit. A held SQLite writer did not defer the process-group cutoff. Rejected exit writes and changed locks left recovery incomplete. Rust and Lean matched 89 ordered terminal vectors and 792 unique screen IDs. |
+| Commands and agents | Blocked output released the layout lock, including after startup. Invalid HOME produced an error before database creation. Installed OpenCode plugin scenarios covered failed activation, recovery and supersession. A supported Codex Director failed live editor verification and the fleet list remained empty. Registration succeeded after recognition. |
+| Native release | Clean Darwin arm64 builds with and without the conformance inputs produced identical binaries. Both setup runs matched the independently initialized 29-object catalog and 29 installed files after normalizing invocation paths. The compiler dependency lists and binaries excluded the recording and vector inputs. Cargo ran offline in the host sandbox. |
+
 ## Implementation
 
 Extend existing fixtures for each distinct failure. Pair each behavioral change with its specification edit and a failing regression first. Use controlled boundaries and clocks for ordering, reserving real time for OS guarantees.
 
 ### Step 1: Retain committed work
 
-- [ ] Exercise a deadline crossing just after commit and a pre-commit failure in the lifecycle fixture. Guard registration and assert from a second connection that rollback ended the run and member without preparation or spawn. Cover a rollback failure. <!-- completed: -->
-- [ ] Implement the input handoffs and queued reply validation. Force a missing reservation ID, then test confirmed absence, delayed visibility of a commit and unavailable storage through expiry. Verify barrier release or retention, no post-expiry insert and exact child bytes. Exercise both requeue branches, late cancellation, same-key retry, changed digest and dispatch between reply and reread. Compare FIFO order and receipt IDs. <!-- completed: -->
+- [x] Exercise a deadline crossing just after commit and a pre-commit failure in the lifecycle fixture. Guard registration and assert from a second connection that rollback ended the run and member without preparation or spawn. Cover a rollback failure. <!-- completed: 2026-12-26T17:54 -->
+- [x] Implement the input handoffs and queued reply validation. Force a missing reservation ID, then test confirmed absence, delayed visibility of a commit and unavailable storage through expiry. Verify barrier release or retention, no post-expiry insert and exact child bytes. Exercise both requeue branches, late cancellation, same-key retry, changed digest and dispatch between reply and reread. Compare FIFO order and receipt IDs. <!-- completed: 2026-12-26T18:14 -->
 
 ### Step 2: Publish first outcomes consistently
 
-- [ ] Centralize result selection and replace the short-write test expectation. Delay persistence across reconciliation, then check live, shutdown and repeated retained-path and missing-path recovery for silent ready cancellation, automatic cancellation and stopped attempts. Race both conflicting dispositions against an accepted deferred submission with a delayed writer. Verify expiry leaves acceptance intact and successful settlement preserves a readable submitted event. Compare event and inbox rows, archive state, stages, causes and independent receipt evidence. <!-- completed: -->
+- [x] Centralize result selection and replace the short-write test expectation. Delay persistence across reconciliation, then check live, shutdown and repeated retained-path and missing-path recovery for silent ready cancellation, automatic cancellation and stopped attempts. Race both conflicting dispositions against an accepted deferred submission with a delayed writer. Verify expiry leaves acceptance intact and successful settlement preserves a readable submitted event. Compare event and inbox rows, archive state, stages, causes and independent receipt evidence. <!-- completed: 2026-12-26T18:14 -->
 
 ### Step 3: Protect manual input and native decisions
 
-- [ ] Gate drain and write authority on manual input and add output-only Director draining. Extend transport and runner scenarios with split paste markers, expired prefixes, stale proofs, fallback and profile writes, and a complete paste followed by a draft. Assert forwarded bytes and zero premature generated bytes. Exercise a Director child exit with a surviving PTY holder and pending keys. <!-- completed: -->
-- [ ] Enforce both compact width gates and correct word fit. Test painted widths 35 and 36 independently of padded columns, and indented initial and later lines exactly at and one row over the limit. Replay all §9.2 vectors and §9.3 recorded screens, measurements and citations. <!-- completed: -->
+- [x] Gate drain and write authority on manual input and add output-only Director draining. Extend transport and runner scenarios with split paste markers, expired prefixes, stale proofs, fallback and profile writes, and a complete paste followed by a draft. Assert forwarded bytes and zero premature generated bytes. Exercise a Director child exit with a surviving PTY holder and pending keys. <!-- completed: 2026-12-26T18:14 -->
+- [x] Enforce both compact width gates and correct word fit. Test painted widths 35 and 36 independently of padded columns, and indented initial and later lines exactly at and one row over the limit. Replay all §9.2 vectors and §9.3 recorded screens, measurements and citations. <!-- completed: 2026-12-26T18:14 -->
 
 ### Step 4: Bound shutdown and verify recovery
 
-- [ ] Separate shutdown gating, signaling, bookkeeping and publication. Hold a SQLite writer across the child cutoff, exercise normal exit and failure, and verify real process-group signals, PTY drain, terminal restoration, deadlines and result-before-exit ordering when storage succeeds. <!-- completed: -->
-- [ ] Require durable exit evidence and distinguish missing artifacts from lock errors. Inject exit rejection and lock acquisition failures. Check cleanup acknowledgment and committed rows for held, absent, replaced and inaccessible locks, changed ownership and database errors. Verify a later recovery completes exactly once with the required evidence. <!-- completed: -->
+- [x] Separate shutdown gating, signaling, bookkeeping and publication. Hold a SQLite writer across the child cutoff, exercise normal exit and failure, and verify real process-group signals, PTY drain, terminal restoration, deadlines and result-before-exit ordering when storage succeeds. <!-- completed: 2026-12-26T18:14 -->
+- [x] Require durable exit evidence and distinguish missing artifacts from lock errors. Inject exit rejection and lock acquisition failures. Check cleanup acknowledgment and committed rows for held, absent, replaced and inaccessible locks, changed ownership and database errors. Verify a later recovery completes exactly once with the required evidence. <!-- completed: 2026-12-26T18:14 -->
 
 ### Step 5: Preserve command outcomes and identity
 
-- [ ] Correct creation and deletion spans, preflight and compensation. Use real lock contention, signals and blocked stdout plus stand-in multiplexers to check release order, bounded retries, missing executable, no-close deletion and restoration diagnostics. Fail the version probe with blocked stderr on both successful creation and later validation failure. Verify lock and signal release before unblocking stderr, then warning order and exit status. <!-- completed: -->
-- [ ] Isolate stderr and correct capture and database hints. Fail the final cleanup transaction with stderr full and the echo worker blocked. Verify incomplete outcome, bounded exit and run-lock release. Test closed streams, health responsiveness, failing final flush without a newline, maximal capture argv and shell round trips. Compare text, JSON, exit status and durable effects. <!-- completed: -->
-- [ ] Validate HOME, stored identities, herdr replies, health frames and executable records. Check malformed and valid neighbors, including explicit nulls, non-UTF-8 paths and trailing spaces. Assert unchanged targets, bounded errors and absence of unauthorized side effects. <!-- completed: -->
+- [x] Correct creation and deletion spans, preflight and compensation. Use real lock contention, signals and blocked stdout plus stand-in multiplexers to check release order, bounded retries, missing executable, no-close deletion and restoration diagnostics. Fail the version probe with blocked stderr on both successful creation and later validation failure. Verify lock and signal release before unblocking stderr, then warning order and exit status. <!-- completed: 2026-12-26T18:25 -->
+- [x] Isolate stderr and correct capture and database hints. Fail the final cleanup transaction with stderr full and the echo worker blocked. Verify incomplete outcome, bounded exit and run-lock release. Test closed streams, health responsiveness, failing final flush without a newline, maximal capture argv and shell round trips. Compare text, JSON, exit status and durable effects. <!-- completed: 2026-12-26T18:14 -->
+- [x] Validate HOME, stored identities, herdr replies, health frames and executable records. Check malformed and valid neighbors, including explicit nulls, non-UTF-8 paths and trailing spaces. Assert unchanged targets, bounded errors and absence of unauthorized side effects. <!-- completed: 2026-12-26T18:14 -->
 
 ### Step 6: Recover goal activation and verify the release
 
-- [ ] Apply generation-bound recovery to OpenCode activation. Extend the installed-plugin harness in `src/assets.rs` for set and resume failures before and after storage, instruction failure, lost enqueue acknowledgment, supersession and failed pause. Check persisted state and the next event. After a lost acknowledgment, test both an older generation in metadata and absent metadata with no ID mapping. Verify both are filtered while paused and only the unidentified item survives resume. <!-- completed: -->
-- [ ] Reconcile `SPEC.md` §§6–9 and affected operator guidance in `docs/docs/concepts/`, especially `members.md`, `storage.md` and `coding-agents.md`. Run `mise //:test`, `mise //:typecheck`, `mise //:lint` and `mise //docs:build`. Record applicable §9 command, runtime, OS and release evidence. Run `mise //:build` with and without screen fixtures in isolated trees, verify recordings are absent from release dependencies and binaries, and confirm that a supported Director version stays unbound after failed live editor verification. <!-- completed: -->
+- [x] Apply generation-bound recovery to OpenCode activation. Extend the installed-plugin harness in `src/assets.rs` for set and resume failures before and after storage, instruction failure, lost enqueue acknowledgment, supersession and failed pause. Check persisted state and the next event. After a lost acknowledgment, test both an older generation in metadata and absent metadata with no ID mapping. Verify both are filtered while paused and only the unidentified item survives resume. <!-- completed: 2026-12-26T18:14 -->
+- [x] Reconcile `SPEC.md` §§6–9 and affected operator guidance in `docs/docs/concepts/`, especially `members.md`, `storage.md` and `coding-agents.md`. Run `mise //:test`, `mise //:typecheck`, `mise //:lint` and `mise //docs:build`. Record applicable §9 command, runtime, OS and release evidence. Run `mise //:build` with and without screen fixtures in isolated trees, verify recordings are absent from release dependencies and binaries, and confirm that a supported Director version stays unbound after failed live editor verification. <!-- completed: 2026-12-26T19:38 -->

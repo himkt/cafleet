@@ -118,11 +118,15 @@ Follow [Missing replies](#missing-replies) to inspect a message by ID and resolv
 
 For `member prompt` and `member exec`, the runner uses bracketed paste when the plan supports it and the child enables it. Plain framing limits also affect [preview size](#pane-size). Oversized input without safe framing is refused before typing. Without a submission plan, [fallback](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#delivery-method-and-interaction-priority) sends Escape first, which can interrupt work, change a draft or dismiss a form.
 
+Finish any manual paste before expecting a queued command or preview. The runner waits for the closing paste marker and rechecks the editor before generating keys.
+
 On a verified run the runner checks the whole editor before typing and before Enter. Extra text or a blank edit row can withhold Enter with `literal_mismatch`. A key racing the final check can still join submission. A retained literal leaves submission unconfirmed.
+
+A `queued` acknowledgment confirms admission. Delivery can advance before the command prints it. Keep the original `--database-url` when inspecting the receipt or following recovery instructions.
 
 Inspect `cafleet input show INPUT_ID --json` for the [delivery result](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#delivery-reporting) and `stop_cause`. Check `cafleet member show MEMBER_ID --json` for the composer diagnostic and inspect the pane before clearing or submitting leftover text. A manual clear can look like submission.
 
-If a queued attempt expires before typing, it settles as `not_submitted` and the queue resumes. An `uncertain` receipt pauses queued input and previews until the Director uses [input reconciliation](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#runtime-event-and-input-commands) with pane evidence. After a possible prompt or command write, previews also wait for fresh, verified empty chat after that write. Settlement sends no input.
+If a queued attempt expires before typing, it settles as `not_submitted` and the queue resumes. An `uncertain` receipt pauses queued input and previews until the Director uses [input reconciliation](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#runtime-event-and-input-commands) with pane evidence. After a possible prompt or command write, previews also wait for fresh, verified empty chat after that write. Settlement sends no input. `event show` preserves the first published delivery result, while `input show` reports the current disposition and the operator’s evidence. Cancelling a queued input before its first attempt through reconciliation produces no delivery event. If reconciliation times out while waiting for the original submitted result, inspect the receipt again before retrying.
 
 ### Stalled queues
 
