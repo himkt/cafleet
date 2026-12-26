@@ -433,7 +433,8 @@ private def serviceWith (state : State) (input : InputService.State) (now : Nat)
     (owner : Lifecycle.Ownership) (evidence : Option Evidence) :
     Framed input evidence := Id.run do
   let keep := unchanged input evidence
-  if state.fenced || now < state.nextDue then return keep ⟨state, [], none⟩
+  if state.fenced || now < state.nextDue || input.pendingAdmission.isSome || input.admissionFenced then
+    return keep ⟨state, [], none⟩
   let start : Work := ⟨{ state with nextDue := now + 1000 }, [], none⟩
   let entries ← match fifoEntries input with
     | .error cause => return keep { start with failure := some cause }

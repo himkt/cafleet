@@ -325,7 +325,7 @@ def Response.matches (request : Request) (reply : Response) : Bool :=
   | .reserve .., .storage _ | .release .., .storage _ | .uncertain .., .storage _
   | .account .., .accounting _ | .ptyWrite _, .write _
   | .ptyWrite _, .outstanding => true
-  | .receipt (.read ..), .receipt .. => true
+  | .receipt (.read ..), .receipt .. | .receipt (.lookupAdmission ..), .receipt .. => true
   | .receipt (.insert ..), .storage _ | .receipt (.deferred ..), .storage _
   | .receipt (.record ..), .storage _ => true
   | _, _ => false

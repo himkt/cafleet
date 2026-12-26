@@ -92,15 +92,23 @@ def Entry.advance (entry : Entry) (transition : Input.Step entry.identity entry.
     (zero : event.attempts = 0 := by rfl) : Entry :=
   entry.advanceGroup transition none zero
 
+structure PendingAdmission where
+  key : OperationKey
+  payload : Submission
+  digest : String
+  reason : String
+
 structure State where
   entries : List Entry := []
   fifo : List OperationKey := []
   nextInputId : Nat := 1
+  pendingAdmission : Option PendingAdmission := none
+  admissionFenced : Bool := false
 
 def State.receipts (state : State) : List Receipt := state.entries.map Entry.receipt
 
 def State.inputFenced (state : State) : Bool :=
-  state.entries.any fun entry => match entry.current.live with
+  state.admissionFenced || state.entries.any fun entry => match entry.current.live with
     | .fenced => true
     | _ => false
 
@@ -110,7 +118,7 @@ def Entry.finalizing (entry : Entry) : Bool :=
   | _ => false
 
 def State.bookkeepingPending (state : State) : Bool :=
-  state.entries.any fun entry => entry.finalizing || entry.recordRead.isSome
+  state.pendingAdmission.isSome || state.entries.any fun entry => entry.finalizing || entry.recordRead.isSome
 
 private def State.unresolved (state : State) (owner : Lifecycle.Ownership) : Bool :=
   state.entries.any fun entry =>
@@ -360,7 +368,7 @@ def Entry.retire (entry : Entry) : Entry :=
   else entry
 
 def retire (state : State) : State :=
-  { state with entries := state.entries.map Entry.retire, fifo := [] }
+  { state with entries := state.entries.map Entry.retire, fifo := [], pendingAdmission := none }
 
 inductive TableEdit (before after : State) : Prop where
   | same (entries : after.entries = before.entries)
@@ -543,6 +551,49 @@ private def inputResult (entry : Entry) (reason : Option String := none) : Emiss
 private def hold (key : OperationKey) (reason : String) : Emission state :=
   .inputResult key .absent (some reason)
 
+private def reconcileAdmission (state : State) (context : Context) (turn : Turn)
+    (pending : PendingAdmission) : Except String (ChangeSet state) := do
+  let exchanged := exchange context turn (.lookupAdmission pending.key)
+  let effect := Emission.receipt exchanged.id exchanged.request
+  let cleared := {state with pendingAdmission := none}
+  let fenced : ChangeSet state :=
+    ⟨{cleared with admissionFenced := true}, .same rfl,
+      [effect, .diagnostic "deferred reservation lookup conflicts with the pending request"], .same rfl rfl⟩
+  let lookup := match exchanged.response with
+    | .receipt none _ => Input.DeferredAdmissionLookup.absent
+    | .receipt (some (identity, .ready)) metadata =>
+      if identity.digest == pending.digest && identity.inputId > 0 &&
+          !state.entries.any (fun entry => entry.identity.inputId == identity.inputId) &&
+          metadata.deferred.any (fun (_, reason) => reason == pending.reason) &&
+          metadata.method.isNone && metadata.reason.isNone && metadata.stopCause.isNone then
+        .ready identity.inputId
+      else .conflict
+    | .receipt (some _) _ => .conflict
+    | _ => .unavailable
+  match Input.resolveDeferredAdmission .back lookup with
+  | .retain => return .same state [effect]
+  | .discard => return ⟨cleared, .same rfl, [effect], .same rfl rfl⟩
+  | .fence => return fenced
+  | .enqueue id position =>
+    let .receipt (some (observed, .ready)) metadata := exchanged.response
+      | throw "ready admission requires an observed receipt"
+    let target := context.scenario.recipient.toNat
+    let epoch := context.scenario.owner.epoch
+    match checked : preflight pending.key pending.payload target epoch id observed.createdAt state.receipts with
+    | .ok (.new identity) =>
+      if identity != observed then return fenced
+      let fresh : Entry := {
+        key := pending.key, identity, payload := pending.payload, deadline := 0, metadata
+        current := Input.initial identity, history := [], reachable := .nil, groupExact := rfl }
+      let queued := fresh.advance (.enqueue (g := context.check turn state fresh true) rfl)
+      let fifo := match position with
+        | .front => pending.key :: state.fifo
+        | .back => state.fifo ++ [pending.key]
+      return ⟨{cleared with entries := state.entries ++ [queued], fifo, nextInputId := max state.nextInputId (id + 1)},
+        .insert queued pending.payload target epoch id observed.createdAt checked rfl, [effect],
+        .insert queued rfl rfl rfl⟩
+    | _ => return fenced
+
 private def terminalZeroByte (entry : Entry) (reason : String) : Entry :=
   { entry with
     payload := { entry.payload with literal := "" }
@@ -615,6 +666,9 @@ private def intake (state : State) (context : Context) (turn : Turn)
     let effect : Emission state := .receipt exchanged.id exchanged.request
     let response := exchanged.response
     if response == .processLost then return .same state [effect]
+    if response == .noResponse || response == .storage (.lostReply false) then
+      let pending := { state with pendingAdmission := some ⟨key, payload, identity.digest, reason⟩ }
+      return ⟨pending, .same rfl, [effect, hold key "deferred reservation lookup is pending"], .same rfl rfl⟩
     match transaction response with
     | .committed =>
         let inserted := entry.advance (.enqueue (g := check) rfl)
@@ -1784,7 +1838,22 @@ private def serviceRaw (state : State) (context : Context) (turn : Turn) :
     match serviceReceiptControl state context turn control with
     | .ok change => return change
     | .error cause => return .same state [.controlResult control.key (.rejected cause), .diagnostic cause]
+  if state.admissionFenced then
+    if let [payload] := turn.submissions then
+      return .same state [hold (context.key payload) "deferred reservation lookup conflicts with the pending request"]
+    return .same state
   if state.inputFenced then return .same state
+  if let some pending := state.pendingAdmission then
+    match turn.submissions with
+    | [] => return ← reconcileAdmission state context turn pending
+    | [payload] =>
+      let key := context.key payload
+      if key != pending.key then return .same state [hold key "earlier_input"]
+      let digest ← payloadDigest key.run payload.kind payload.literal
+      if payload.kind != pending.payload.kind || digest != pending.digest then
+        return .same state [hold key "conflicting input operation key reuse"]
+      return .same state [hold key "deferred reservation lookup is pending"]
+    | _ => throw "ordinary input service accepts one submission per turn"
   if let some bookkeeping ← serviceBookkeeping state context turn then
     unless turn.submissions.isEmpty do throw "receipt bookkeeping owns this service turn"
     return bookkeeping

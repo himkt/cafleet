@@ -232,6 +232,7 @@ structure NativeCapability where
 
 inductive ReceiptRequest where
   | insert (identity : Input.Identity) (path : Input.Path) (metadata : ReceiptMetadata := {})
+  | lookupAdmission (key : OperationKey)
   | deferred (identity : Input.Identity) (change : Input.Change) (metadata : ReceiptMetadata := {})
       (waitMs : Nat := 0)
   | read (identity : Input.Identity) (waitMs : Nat := 0)
