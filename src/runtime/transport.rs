@@ -2264,6 +2264,7 @@ mod tests {
         fn the_screen_model_meets_every_terminal_conformance_vector_of_the_specification() {
             let vectors = spec_vectors();
             let mut ids = BTreeSet::new();
+            let mut replayed = Vec::with_capacity(vectors.len());
             for (index, vector) in vectors.iter().enumerate() {
                 let id = vector["id"].as_str().unwrap_or_else(|| {
                     panic!(
@@ -2273,6 +2274,11 @@ mod tests {
                 });
                 assert!(ids.insert(id), "{VECTOR_PATH}: duplicate vector ID {id}");
                 run_vector(vector, id);
+                replayed.push(id);
+            }
+            if let Some(destination) = std::env::var_os("CAFLEET_TERMINAL_VECTOR_IDS") {
+                std::fs::write(destination, serde_json::to_vec(&replayed).unwrap())
+                    .expect("write replayed terminal vector IDs");
             }
         }
     }

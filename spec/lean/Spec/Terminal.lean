@@ -632,3 +632,8 @@ attribute [spec_entry] validCell cell validCell_iff cell_at_pending_wrap pending
   logicalLines scalarWidth resize feed feedFinal feedFinal_eq
 
 end Terminal
+
+attribute [guide_entry] Terminal.initial Terminal.feed Terminal.snapshot Terminal.validCell
+  Terminal.cell Terminal.validCell_iff Terminal.feedFinal Terminal.feedFinal_eq Terminal.scalarWidth
+  Terminal.pendingWrap Terminal.pendingWrap_at_last_column Terminal.resize Terminal.rowText
+  Terminal.rowWrapped Terminal.logicalLines

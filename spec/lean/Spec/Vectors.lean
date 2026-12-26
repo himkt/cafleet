@@ -161,18 +161,25 @@ private def replayVector (json : Json) : Except String Unit := do
       throw s!"after step {steps.size}, observations[{observed}]: missing observation {missing}"
   field json "expect" (assertFinal (Terminal.snapshot state))
 
-def checkVectors (source : String) : Except String Nat := do
+def checkVectorIds (source : String) : Except String (List String) := do
   let vectors ← (← Wire.parse source).getArr?
   if vectors.isEmpty then throw "expected a nonempty vector array"
   let mut seen : Std.TreeSet String := {}
+  let mut passed : Array String := #[]
   for index in [:vectors.size] do
     let vector := vectors[index]!
     let id ← atField s!"vector {index + 1}" (field vector "id" Json.getStr?)
     if seen.contains id then throw s!"vector {index + 1} ({id}): duplicate vector ID"
     atField s!"vector {index + 1} ({id})" (replayVector vector)
     seen := seen.insert id
-  return seen.size
+    passed := passed.push id
+  return passed.toList
 
-attribute [spec_entry] checkVectors
+def checkVectors (source : String) : Except String Nat :=
+  (checkVectorIds source).map List.length
+
+attribute [spec_entry] checkVectorIds checkVectors
 
 end Evidence
+
+attribute [guide_entry] Evidence.checkVectors

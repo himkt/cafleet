@@ -2354,6 +2354,7 @@ mod tests {
 
         #[test]
         fn migrated_screens_replay_every_recorded_entry_point() {
+            let mut replayed = Vec::new();
             for (backend, file) in bundled_corpus() {
                 for (id, screen) in file["screens"].as_object().unwrap() {
                     let context = format!("{} / {id}", backend.name());
@@ -2366,7 +2367,13 @@ mod tests {
                     {
                         panic!("{context}: {field} differs");
                     }
+                    replayed.push(id);
                 }
+            }
+            if let Some(destination) = std::env::var_os("CAFLEET_NATIVE_SCREEN_IDS") {
+                replayed.sort_unstable();
+                std::fs::write(destination, serde_json::to_vec(&replayed).unwrap())
+                    .expect("write replayed native screen IDs");
             }
         }
 

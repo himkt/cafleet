@@ -1,4 +1,4 @@
-import Spec
+import Spec.Evidence
 
 open System (FilePath)
 
@@ -20,20 +20,26 @@ private def readScreens (directory : FilePath) : IO (List (String × String)) :=
     return some (stem, source)
   pure files
 
-private def requireReplay (vectorPath screenDirectory : FilePath)
-    (result : Except String (Nat × Nat)) : IO (Nat × Nat) := do
+private def requireReplay (path : FilePath) (result : Except String α) : IO α :=
   match result with
-  | .ok counts => pure counts
-  | .error reason =>
-    for (stage, path) in [("vectors: ", vectorPath), ("screens: ", screenDirectory)] do
-      if reason.startsWith stage then
-        throw <| IO.userError s!"{path}: {(reason.drop stage.length).toString}"
-    throw <| IO.userError s!"Evidence.check returned an unclassified error: {reason}"
+  | .ok value => pure value
+  | .error reason => throw <| IO.userError s!"{path}: {reason}"
 
-private def requireRejection (label : String) (result : Except String Nat) : IO Unit :=
+private def requireRejection [Repr α] (label : String) (result : Except String α) : IO Unit :=
   match result with
   | .error _ => pure ()
-  | .ok count => throw <| IO.userError s!"{label}: expected rejection, replayed {count}"
+  | .ok value => throw <| IO.userError s!"{label}: expected rejection, accepted {repr value}"
+
+private def readReplayIds (path : FilePath) : IO (List String) := do
+  let source ← readUtf8 path
+  requireReplay path (Wire.parse source >>= Lean.fromJson?)
+
+private def compareIds (leanIds rustIds : List String) : Except String Unit := do
+  unless leanIds.length == rustIds.length do
+    throw s!"replay count differs: Lean {leanIds.length}, Rust {rustIds.length}"
+  for ((leanId, rustId), index) in (leanIds.zip rustIds).zipIdx do
+    unless leanId == rustId do
+      throw s!"replayed ID {index + 1} differs: Lean {repr leanId}, Rust {repr rustId}"
 
 private def checkNegativeControls (vectorPath screenDirectory : FilePath) (vectors : String)
     (screens : List (String × String)) : IO Unit := do
@@ -45,6 +51,8 @@ private def checkNegativeControls (vectorPath screenDirectory : FilePath) (vecto
     (Evidence.checkScreens ((stem, source ++ "\n!") :: remaining))
   requireRejection s!"{screenDirectory}: omitted {stem}.json control"
     (Evidence.checkScreens remaining)
+  requireRejection "reordered vector IDs" (compareIds ["first", "second"] ["second", "first"])
+  requireRejection "substituted screen ID at the same count" (compareIds ["screen"] ["other"])
 
 private def checkMutatedScreen (screens : List (String × String)) (backend : Detector.Backend)
     (id : String) (row : Nat) (original replacement rule : String) (answer : Option String) :
@@ -83,12 +91,15 @@ private def checkPairedScreenMutations (screens : List (String × String)) : IO 
   | .error reason => throw <| IO.userError reason
 
 def main (args : List String) : IO Unit := do
-  let [vectorFile, screenDirectory] := args
-    | throw <| IO.userError "usage: lean --run check/Replay.lean VECTOR_FILE SCREEN_DIRECTORY"
+  let [vectorFile, screenDirectory, rustVectorIds, rustScreenIds] := args
+    | throw (IO.userError
+        "usage: lean --run check/Replay.lean VECTOR_FILE SCREEN_DIRECTORY RUST_VECTOR_IDS RUST_SCREEN_IDS")
   let vectors ← readUtf8 vectorFile
+  let vectorIds ← requireReplay vectorFile (Evidence.checkVectorIds vectors)
+  requireReplay rustVectorIds (compareIds vectorIds (← readReplayIds rustVectorIds))
   let screens ← readScreens screenDirectory
-  let (vectorCount, screenCount) ← requireReplay vectorFile screenDirectory
-    (Evidence.check vectors screens)
+  let screenIds ← requireReplay screenDirectory (Evidence.checkScreenIds screens)
+  requireReplay rustScreenIds (compareIds screenIds.mergeSort (← readReplayIds rustScreenIds))
   checkNegativeControls vectorFile screenDirectory vectors screens
   checkPairedScreenMutations screens
-  IO.println s!"Replayed {vectorCount} terminal vectors and {screenCount} native screens"
+  IO.println s!"Matched Rust and Lean replay IDs for {vectorIds.length} terminal vectors and {screenIds.length} native screens"
