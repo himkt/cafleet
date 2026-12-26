@@ -751,7 +751,11 @@ private def checkRequests (role : Runner.Role) (requests : List Request) : Excep
         closed detail (common ++ ["id", "updated_rows"])
         let _ ← positiveField detail "id"
         discard (atField detail "updated_rows" Json.getNat?)
-      | "turn" | "reader_locked" | "reader_unlocked" | "rollback_observed" | "rollback_autocommit" =>
+      | "reader_locked" =>
+        closed detail (common ++ ["wall_at"])
+        let stamp ← atField detail "wall_at" Screens.nonblank
+        unless (Timestamp.parse stamp).isSome do throw "invalid reader lock wall timestamp"
+      | "turn" | "reader_unlocked" | "rollback_observed" | "rollback_autocommit" =>
         closed detail common
       | _ => throw s!"unexpected host request kind {repr kind}"
       let label ← atField detail "kind" Json.getStr?
