@@ -345,14 +345,24 @@ private def checkCliReconciliation : IO Unit := do
     beforeSettlement := .ok (observed 16 row), activeWriter := false, attemptLeasedOrAvailable := false,
     commit := .ok (), settledReply := .ok (17, 1), afterCommit := .ok (observed 18 settled),
     retire := .ok (19, 1), afterRetire := .ok (observed 20 settled) }
-  let call (db : Storage.Rows) (facts : Cli.Control.ReconciliationEvidence) :=
+  let callWithReference (db : Storage.Rows) (facts : Cli.Control.ReconciliationEvidence)
+      (reference : String) :=
     (Cli.Control.reconcileInput { reconcile := [(1, facts)] } row "not-submitted"
-      "reviewed native pane" updatedAt).run.run { storage := db, runtime := [⟨run, [], [], [], [row]⟩] }
+      reference updatedAt).run.run { storage := db, runtime := [⟨run, [], [], [], [row]⟩] }
+  let call db facts := callWithReference db facts "reviewed native pane"
   let (finished, durable) := call storage evidence
   match finished with
   | .ok result => expect "live receipt reconciliation" result settled
   | .error failure => throw <| IO.userError s!"live receipt reconciliation: {failure.diagnostics}"
   expect "successful reconciliation persists the exact settlement" (durable.runtime.flatMap (·.inputs)) [settled]
+  let (repeated, durable) := (Cli.Control.reconcileInput {} settled "not-submitted"
+    "second review" "2026-02-03T01:02:02+00:00").run.run
+    { storage, runtime := [⟨run, [], [], [], [settled]⟩] }
+  match repeated with
+  | .ok result => expect "same-disposition reconciliation returns the existing settlement" result settled
+  | .error failure => throw <| IO.userError s!"same-disposition reconciliation: {failure.diagnostics}"
+  expect "same-disposition reconciliation preserves the row without any host effect"
+    (durable.runtime.flatMap (·.inputs), durable.effects.length) ([settled], 0)
   let deregistered := { storage with members := members.take 1, placements := [] }
   for (label, db, facts, reason) in [
       ("deregistered target", deregistered, evidence,
@@ -370,6 +380,24 @@ private def checkCliReconciliation : IO Unit := do
     expect s!"{label}: preserve the original row" (durable.runtime.flatMap (·.inputs)) [row]
     if label == "deregistered target" then
       expect "deregistered target issues no lock or control requests" durable.effects.length 0
+  let changed := { row with
+    receipt := { row.receipt with state := .settledSubmitted }
+    evidenceRef := some "concurrent" }
+  for (label, facts, healthRequested, queryRequested) in [
+      ("before health", { evidence with afterLock := .ok (observed 12 changed) }, false, false),
+      ("before query", { evidence with beforeQuery := .ok (observed 14 changed) }, true, false),
+      ("before settlement", { evidence with beforeSettlement := .ok (observed 16 changed) }, true, true)] do
+    let (result, durable) := call storage facts
+    let .error failure := result | throw <| IO.userError s!"{label}: changed receipt was reconciled"
+    let reason := if queryRequested then "input state changed" else "settlement CAS failed"
+    expect s!"{label}: compare-and-set error" failure.diagnostics (Formatting.applicationError reason)
+    let requests := durable.effects.filterMap fun
+      | .request operation _ => some operation
+      | _ => none
+    expect s!"{label}: health request boundary" (requests.contains "synchronize input owner") healthRequested
+    expect s!"{label}: receipt query boundary" (requests.contains "query runner receipt") queryRequested
+    expect s!"{label}: no settlement or retirement of the changed receipt"
+      (durable.runtime.flatMap (·.inputs), requests.contains "retire runner receipt") ([row], false)
 
 private def observedFrame (state : State) (turn : Turn) (now : Nat) (frame : List UInt8) : Turn :=
   let (terminal, _) := Terminal.feed state.terminal ⟨frame.toArray⟩
@@ -1049,6 +1077,32 @@ private def checkMeasuredInteraction : IO Unit := do
         (InputService.verifyMeasuredInteraction context suspended.payload verification none next.now next.now) true
       expect "an episode already open at submission cannot confirm"
         (InputService.verifyMeasuredInteraction context suspended.payload verification (some episode) next.now next.now) false
+
+private def checkVerifiedCommitCutoff : IO Unit := do
+  let fixture := Runner.VerifiedSubmit.scenarioCase .prompt .accepted
+  let index := fixture.turns.length - 2
+  let (pending, _) ← succeed "verified submission awaits its corroborating evaluation"
+    (Runner.run fixture.start (fixture.turns.take index))
+  let corroborating ← fixtureItem fixture.turns index
+  let entry ← fixtureItem pending.input.entries 0
+  let some verification := entry.verification
+    | throw <| IO.userError "verified submission requires a cutoff"
+  for (label, commitAt, accepts) in [
+      ("acceptance before cutoff", verification.cutoff - 1, true),
+      ("commit exactly at cutoff", verification.cutoff, false)] do
+    let turn := { corroborating with
+      submissionCommitAt := some commitAt
+      replies := if accepts then corroborating.replies else [] }
+    let (after, emitted) ← evaluate label pending turn
+    let records := (requests emitted).filter fun
+      | .receipt (.record _ .accepted _) => true
+      | _ => false
+    expect s!"{label}: durable receipt" (rows after) [if accepts then .accepted else .inProgress]
+    expect s!"{label}: acceptance storage requests" records.length (if accepts then 1 else 0)
+    expect s!"{label}: acceptance reports" (publications emitted).length (if accepts then 1 else 0)
+    expect s!"{label}: native input is already submitted" (writes emitted) []
+
+#eval checkVerifiedCommitCutoff
 
 #eval checkFallbackBudget
 #eval checkReceiptMetadata

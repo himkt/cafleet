@@ -19,7 +19,6 @@ private def checkTheorem (name : Name) (statement : Syntax) : Elab.Term.TermElab
     throwError "expected a closed proposition for {name}: {expected}"
   unless ← Meta.withTransparency .all (Meta.isDefEq declaration.type expected) do
     throwError "{name} has a different type\nexpected: {expected}\nactual: {declaration.type}"
-  checkAxioms name
   unless (← labelled `spec_entry).contains name do
     throwError "{name} is missing the spec_entry label"
 
@@ -536,7 +535,7 @@ run_cmd Elab.Command.liftTermElabM do
       submitRequest { active with deadline := now + 2249 } now .complete true true keys = none))
   checkTheorem `Runner.VerifiedSubmit.bare_corroboration (← `(
     ∀ (cutoff first submittedSeq outputSeq : Nat), first + 50 < cutoff → submittedSeq < outputSeq →
-      let saved : Verification := ⟨cutoff, submittedSeq, some first⟩
+      let saved : Verification := { cutoff, submittedSeq, firstBare := some first }
       verifySubmit saved (first + 49) (first + 49) outputSeq .bare = .wait saved ∧
       verifySubmit saved (first + 50) (first + 50) outputSeq .bare = .accepted ∧
       verifySubmit saved (first + 49) (first + 49) outputSeq .retained =
@@ -676,7 +675,8 @@ private def checkCrashTimes : IO Unit := do
     | throw <| IO.userError "Runner.Crash: multipart scenario did not initialize"
   let .ok (before, _) := Runner.run start Runner.Crash.multipartBeforeCrash
     | throw <| IO.userError "Runner.Crash: multipart replay did not reach pending accounting"
-  let reopen : Runner.Turn := { now := 300, service := false, owner := .verified Runner.Crash.replacement.owner,
+  let reopen : Runner.Turn := {
+    now := 300, service := false, owner := .verified Runner.Crash.replacement.owner,
     priorOwner := .absent, reopen := some Runner.Crash.replacement, wallStamp := "2026-02-03T01:02:16+00:00" }
   let .ok (after, effects) := Runner.run before [reopen]
     | throw <| IO.userError "Runner.Crash: replacement did not accept the service-disabled reopen"
@@ -1171,6 +1171,186 @@ private def checkCliDiagnostics : IO Unit := do
 
 #eval checkCliDiagnostics
 
+private def adapterField (record : Json) (name : String) (decode : Json → Except String α) : IO α := do
+  match record.getObjVal? name >>= decode with
+  | .ok value => pure value
+  | .error cause => throw <| IO.userError s!"adapter field {name}: {cause}"
+
+private def adapterArray (decode : Json → Except String α) (value : Json) : Except String (List α) := do
+  (← value.getArr?).toList.mapM decode
+
+private def adapterString (record : Json) (name : String) : IO String :=
+  adapterField record name Json.getStr?
+
+private def adapterRead (directory : System.FilePath) (name : String) : IO Json := do
+  let path := directory / (name ++ ".json")
+  match Json.parse (← IO.FS.readFile path) with
+  | .ok value => pure value
+  | .error cause => throw <| IO.userError s!"{path}: {cause}"
+
+private def adapterList (directory : System.FilePath) (name : String) : IO (List Json) := do
+  match (← adapterRead directory name).getArr? with
+  | .ok list => pure list.toList
+  | .error cause => throw <| IO.userError s!"{name}: {cause}"
+
+private def adapterSucceeded (argv : List String) (raw : String) : Multiplexer.HostObservation :=
+  ⟨⟨argv, none, true⟩, 0, .aggregate (.succeeded raw.toUTF8)⟩
+
+private def checkAdapterCapture (directory : System.FilePath) : IO Unit := do
+  let tmux : Multiplexer.Server := ⟨.tmux, "/sock"⟩
+  let herdr : Multiplexer.Server := ⟨.herdr, "work"⟩
+  let maximum : Int := 9223372036854775807
+  for (name, server, pane) in [("tmux-capture", tmux, "%5"), ("herdr-capture", herdr, "p")] do
+    let record ← adapterRead directory name
+    let argv ← adapterField record "argv" (adapterArray Json.getStr?)
+    let raw ← adapterString record "raw"
+    let output ← adapterString record "output"
+    let wall : Storage.WallTime := ⟨2026, 2, 3, 1, 2, 0, 0⟩
+    let backend := if server.kind == .tmux then "tmux" else "herdr"
+    let placement (id : Int) (target : String) : Storage.PlacementRow :=
+      ⟨id, "session", server.selector, backend, "codex", wall.stamp, 0, "left",
+        some "@1", some "capture", some target⟩
+    let rows : Storage.Rows := {
+      fleets := [⟨1, "capture", wall.stamp, none, some 1, 0⟩]
+      members := [⟨1, 1, "Director", "", wall.stamp, "active"⟩, ⟨2, 1, "Worker", "", wall.stamp, "active"⟩]
+      placements := [placement 1 "director", placement 2 pane] }
+    let host : Cli.CommonHost := {
+      release := ⟨"0.42.1", ByteArray.empty, .ok [], .ok [], .ok [], []⟩
+      wallTime := wall, canonicalExecutable := "/bin/cafleet", rows, stdoutWrites := [.written] }
+    let .ok invocation := Cli.parse ["member", "capture", "2", "--lines", toString maximum, "--ansi"]
+      | throw <| IO.userError s!"{name}: invalid maximal-depth capture invocation"
+    let evidence : Cli.Control.Evidence := { capture := [(2, ⟨.ok server, .ok raw⟩)] }
+    let transition := Cli.runExecution host (Cli.Control.captureMember host evidence invocation)
+    let commands := transition.effects.filterMap fun
+      | .request "capture pane" arguments => some arguments
+      | _ => none
+    expectExact s!"{name}: maximal depth command and output"
+      (transition.exitCode, transition.missingEvidence, commands, String.fromUTF8? transition.stdout)
+      (0, none, [argv], some output)
+
+private def checkAdapterTmuxRows (directory : System.FilePath) : IO Unit := do
+  let server : Multiplexer.Server := ⟨.tmux, "/sock"⟩
+  let extra := fun (_ : Char) => false
+  let [separatorFree, emptyName] ← adapterList directory "tmux-window"
+    | throw <| IO.userError "expected the two tmux window name fixtures"
+  for (record, expected) in [(separatorFree, none), (emptyName, some "")] do
+    let raw ← adapterString record "raw"
+    let argv ← adapterField record "argv" (adapterArray Json.getStr?)
+    let output ← adapterField record "output" fun value =>
+      if value == .null then pure none else some <$> value.getStr?
+    expectExact "tmux window query argv" (Multiplexer.windowNameArgs server "@1") argv
+    expectExact s!"tmux window row {repr raw}" (Multiplexer.tmuxWindowName "@1" raw extra).toOption expected
+    expectExact s!"tmux window adapter outcome {repr raw}" output expected
+  let [mixed, malformed] ← adapterList directory "tmux-restore"
+    | throw <| IO.userError "expected mixed-ending and malformed tmux restore fixtures"
+  for (record, expected) in [(mixed, true), (malformed, false)] do
+    let raw ← adapterString record "raw"
+    let argv ← adapterField record "argv" (adapterArray (adapterArray Json.getStr?))
+    let ok ← adapterField record "ok" Json.getBool?
+    let query :: resizes := argv | throw <| IO.userError "tmux restore issued no list request"
+    let observations := adapterSucceeded query raw :: resizes.map (adapterSucceeded · "")
+    match Multiplexer.runOperation 0 observations (Multiplexer.restoreWindow server none "@4" extra) with
+    | .ok (result, trace) =>
+      expectExact s!"tmux restore result {repr raw}" (result.isOk, ok) (expected, expected)
+      expectExact s!"tmux restore attempted argv {repr raw}" (trace.requests.map (·.argv)) argv
+    | .error cause => throw <| IO.userError s!"tmux restore {repr raw}: {cause}"
+
+private def checkAdapterHerdrResize (directory : System.FilePath) : IO Unit := do
+  let server : Multiplexer.Server := ⟨.herdr, "work"⟩
+  let extra := fun (_ : Char) => false
+  let [invalid, hostFailure] ← adapterList directory "herdr-resize"
+    | throw <| IO.userError "expected malformed-plan and partial-failure herdr fixtures"
+  for (record, n) in [(invalid, 0), (hostFailure, 2)] do
+    let raw ← adapterString record "raw"
+    let argv ← adapterField record "argv" (adapterArray (adapterArray Json.getStr?))
+    let hostError ← adapterField record "host_error" fun value =>
+      if value == .null then pure none else some <$> value.getStr?
+    expectExact "herdr resize prefix length" argv.length n
+    let mut observed := [adapterSucceeded ["herdr", "--session", "work", "pane", "list"]
+        "{\"result\":{\"panes\":[{\"pane_id\":\"a\",\"tab_id\":\"tab\"}]}}",
+      adapterSucceeded ["herdr", "--session", "work", "pane", "layout", "--pane", "a"] raw]
+    for (command, index) in argv.zipIdx do
+      let response := match hostError with
+        | some cause => if index + 1 == argv.length then .failed cause.toUTF8 [] else .succeeded ByteArray.empty
+        | none => .succeeded ByteArray.empty
+      observed := observed ++ [⟨⟨command, none, true⟩, 0, .aggregate response⟩]
+    match Multiplexer.runOperation 0 observed (Multiplexer.restoreWindow server none "tab" extra) with
+    | .ok (result, trace) =>
+      expectExact "herdr restore rejected malformed layout or failed command" result.isOk false
+      expectExact "herdr resize attempted prefix" ((trace.requests.drop 2).map (·.argv)) argv
+      match result with
+      | .ok () => throw <| IO.userError "herdr restore unexpectedly succeeded"
+      | .error cause =>
+        if n == 0 then
+          expectExact "herdr malformed later ratio" (cause.started, cause.render.contains "ratio")
+            (false, true)
+        else
+          expectExact "herdr host failure is preserved" (cause.started, cause.render.contains "resize_failed")
+            (true, true)
+    | .error cause => throw <| IO.userError s!"herdr restore: {cause}"
+
+private def checkAdapterPressBound (directory : System.FilePath) : IO Unit := do
+  let recording ← adapterRead directory "press-bound"
+  let below ← adapterField recording "acquired_below_bound" Json.getBool?
+  let equal ← adapterField recording "attempted_at_bound" Json.getBool?
+  let wall : Storage.WallTime := ⟨2026, 2, 3, 1, 2, 0, 0⟩
+  let stamp := "2026-02-03T01:02:00+00:00"
+  let placement (id : Int) (side pane : String) : Storage.PlacementRow :=
+    ⟨id, "session", "/sock", "tmux", "codex", stamp, 0, side, some "@1", some "name", some pane⟩
+  let rows : Storage.Rows := {
+    fleets := [⟨1, "press", stamp, none, some 1, 0⟩]
+    members := [⟨1, 1, "Director", "", stamp, "active"⟩, ⟨2, 1, "Worker", "", stamp, "active"⟩]
+    placements := [placement 1 "left" "%1", placement 2 "right" "%2"] }
+  let .ok (some member) := Broker.getMember rows 2 1
+    | throw <| IO.userError "invalid press fixture member"
+  let host : Cli.CommonHost := {
+    release := ⟨"0.42.1", ByteArray.empty, .ok [], .ok [], .ok [], []⟩
+    wallTime := wall, canonicalExecutable := "/bin/cafleet", rows, stdoutWrites := [.written] }
+  let .ok invocation := Cli.parse ["member", "press", "2", "--from-member-id", "1", "Enter"]
+    | throw <| IO.userError "invalid press fixture argv"
+  let .ok keys := Multiplexer.parseKeys ["Enter"] | throw <| IO.userError "invalid fixture key"
+  let server : Multiplexer.Server := ⟨.tmux, "/sock"⟩
+  let file : Multiplexer.Lock.FileIdentity := ⟨1, 2, true, false⟩
+  let refProbe : Multiplexer.HostObservation :=
+    ⟨⟨Multiplexer.keyTargetArgs server "%2", some 5000, true⟩, 4100,
+      .aggregate (.succeeded "%2|@1|session\n".toUTF8)⟩
+  let refDispatch : Multiplexer.HostObservation :=
+    ⟨⟨Multiplexer.keyArgs server "%2" keys, some 5000, true⟩, 4700, .aggregate (.succeeded ByteArray.empty)⟩
+  let run (now : Nat) (locked : Broker.MemberRecord) :=
+    let evidence : Cli.Control.PressEvidence := {
+      mux := .ok server, canonicalDatabase := .ok "/test.db", now, deadline := 5000, dispatchAt := 4500
+      attempts := [(now, .held 1)], signalMask := ⟨0, []⟩, deferSignals := .ok (), deferredSignals := []
+      afterLock := .ok (now, locked), target := [refProbe], revalidated := .ok member
+      descriptorIdentity := .ok file, namedIdentity := .ok file, release := .ok (), writing := [refDispatch] }
+    Cli.runExecution host (Cli.Control.pressMember host { press := [(2, evidence)] } invocation)
+  let relevant (transition : Cli.Transition) := transition.effects.filterMap fun
+    | .request name _ => if ["acquire pane input lock", "revalidate press member after pane lock",
+        "verify key target", "send pane keys", "release pane input lock"].contains name then some name else none
+    | _ => none
+  for (now, shouldAcquire) in [(3999, below), (4000, equal)] do
+    let transition := run now member
+    expectExact s!"press strict acquisition at {now}" (relevant transition) (if shouldAcquire then
+      ["acquire pane input lock", "revalidate press member after pane lock", "verify key target",
+        "send pane keys", "release pane input lock"] else [])
+    expectExact s!"press verdict at {now}" (transition.exitCode, transition.missingEvidence)
+      (if shouldAcquire then 0 else 1, none)
+  let moved := { member with placement := { member.placement with
+    pane := some ⟨"@1", "name", "%9"⟩ } }
+  let rejected := run 3999 moved
+  expectExact "press checks the acquired placement before probing or dispatching"
+    (rejected.exitCode, rejected.missingEvidence, rejected.stdout.isEmpty, relevant rejected)
+    (1, none, true, ["acquire pane input lock", "revalidate press member after pane lock", "release pane input lock"])
+
+private def checkAdapterEvidence : IO Unit := do
+  let some directory ← IO.getEnv "CAFLEET_ADAPTER_EVIDENCE"
+    | throw <| IO.userError "CAFLEET_ADAPTER_EVIDENCE must name the recorded adapter inputs"
+  checkAdapterCapture directory
+  checkAdapterTmuxRows directory
+  checkAdapterHerdrResize directory
+  checkAdapterPressBound directory
+
+#eval checkAdapterEvidence
+
 private def checkCellBoundaries : IO Unit := do
   let initial ← match Terminal.initial 2 3 with
     | .ok initial => pure initial
@@ -1191,6 +1371,26 @@ private def checkCellBoundaries : IO Unit := do
     (Terminal.pendingWrap 3 1 2) false
 
 #eval checkCellBoundaries
+
+private def checkSplitPasteMarker : IO Unit := do
+  let terminal ← match Terminal.initial 2 80 with
+    | .ok initial => pure initial
+    | .error cause => throw <| IO.userError s!"Terminal.initial: {cause}"
+  let literal := String.ofList (List.replicate 1200 '日')
+  let leadingText := String.ofList (List.replicate 67 'x')
+  let editor : Detector.Editor := ⟨0, 2, "native", none, false, false⟩
+  let check := fun firstRow chunks =>
+    let paint := s!"› {firstRow}\r\n  tent 1200 chars]"
+    let frame := Terminal.snapshot (Terminal.feedFinal terminal paint.toUTF8)
+    let screen := Detector.Screen.fromSnapshot frame 80 none (some false)
+    (Detector.extract .codex screen editor).map fun text =>
+      (Detector.compareLiteral text chunks false, Detector.compareLiteral text chunks true)
+  expectDecision "Codex paste marker crossing a proven soft wrap matches only with inferred text"
+    (check (leadingText ++ "[Pasted Con") [leadingText, literal]) (some (.complete, .unreadable))
+  expectDecision "Codex paste marker fragments across a hard break prove no complete literal"
+    ((check "[Pasted Con" [literal]).any (fun comparison => comparison.1 == .complete)) false
+
+#eval checkSplitPasteMarker
 
 private def checkRawQueue : IO Unit := do
   let later := "2026-01-01T01:00:00+02:00"
@@ -1283,6 +1483,24 @@ private def checkReservedRowBoundaries : IO Unit := do
 
 #eval checkReservedRowBoundaries
 
+private def checkCompactPaintedWidth : IO Unit := do
+  let terminal ← match Terminal.initial 24 80 with
+    | .ok initial => pure initial
+    | .error cause => throw <| IO.userError s!"Terminal.initial: {cause}"
+  for (rule, paint) in [
+      ("opencode-shell-permission-compact",
+        "△ Permission required\r\n# Shell command █\r\n$ true █\r\n \x1b[44mAllow once\x1b[0m   Reject\r\npgup/pgdn scroll"),
+      ("opencode-reject-reason-compact",
+        "△ Reject permission\r\nTell OpenCode what to do differently\r\nenter reject esc back")] do
+    let frame := Terminal.snapshot (Terminal.feedFinal terminal paint.toUTF8)
+    for painted in [36, 35] do
+      let screen := Detector.Screen.fromSnapshot frame painted none (some false)
+      let ruleIds := (Detector.interactionMatches .opencode screen).map (·.rule.id)
+      expectExact s!"{rule} at {painted} painted columns" ruleIds
+        (if painted == 36 then [rule] else [])
+
+#eval checkCompactPaintedWidth
+
 private def checkIndentedWordFit : IO Unit := do
   for (label, literal, rows) in [
       ("first hard line fits", "    a", 1),
@@ -1332,10 +1550,29 @@ private def checkExtension : IO Unit := do
   let fresh := Extension.step {} (.command session (some "finish")) instructionHost
   expectDecision "Extension.step: instruction failure after goal insertion"
     fresh.outcome (.error "instruction unavailable")
-  expectDecision "Extension.step: goal persists when instruction insertion fails"
-    fresh.successor.goals [(key, ⟨"finish", .active, 1, 1, 0⟩)]
+  expectDecision "Extension.step: failed instruction insertion pauses the stored generation and keeps its count"
+    fresh.successor.goals [(key, ⟨"finish", .paused, 2, 1, 0⟩)]
   expectDecision "Extension.step: failed instruction insertion leaves no instruction"
     fresh.successor.instructions []
+  expectDecision "Extension.step: recovery reports the persisted pause even if its instruction fails"
+    fresh.effects.getLast?
+    (some (.log "[cafleet goal] persisted status for session session:"
+      "{\"objective\":\"finish\",\"status\":\"paused\",\"generation\":2,\"continuations\":1,\"idle_streak\":0}"))
+
+  let newer : Extension.Goal := ⟨"new objective", .active, 2, 4, 1⟩
+  let supersededHost : Extension.HostEvidence := fun request occurrence =>
+    match request with
+    | .storeGoal .. => .goalStoredAcknowledgementLost "write acknowledgement lost"
+    | .readGoal .. => if occurrence == 2 then .goalObserved (some newer) else .done
+    | _ => normalHost request occurrence
+  let superseded := Extension.step {} (.command session (some "finish")) supersededHost
+  expectDecision "Extension.step: superseded activation preserves the original failure and the observed newer goal"
+    (superseded.outcome, superseded.successor.goals)
+    (.error "write acknowledgement lost", [(key, newer)])
+  expectDecision "Extension.step: superseded activation reports the independently observed newer generation"
+    superseded.effects.getLast?
+    (some (.log "[cafleet goal] persisted status for session session:"
+      "{\"objective\":\"new objective\",\"status\":\"active\",\"generation\":2,\"continuations\":4,\"idle_streak\":1}"))
 
   let beforeEnqueue : Extension.State :=
     { state with goals := [(key, ⟨"finish", .active, 7, 8, 0⟩)] }
@@ -1533,7 +1770,7 @@ private def checkRunnerTiming : IO Unit := do
   expectDecision "Runner.submitHasMargin: only 2249 ms left" (Runner.submitHasMargin 2751 5000) false
   expectDecision "Runner.verificationCutoff: client expiry clips submit verification"
     (Runner.verificationCutoff 3500 5000) 5000
-  let pending : Runner.Verification := ⟨5000, 10, none⟩
+  let pending : Runner.Verification := { cutoff := 5000, submittedSeq := 10 }
   let clear := { pending with firstBare := some 4905 }
   expectExact "Runner.verifySubmit: first clear observation records the evaluation time"
     (Runner.verifySubmit pending 4900 4905 11 .bare) (.wait clear)
@@ -1545,6 +1782,14 @@ private def checkRunnerTiming : IO Unit := do
     (Runner.verifySubmit clear 4925 4925 12 .retained) (.wait pending)
   expectExact "Runner.verifySubmit: without fresh output the evidence cannot corroborate"
     (Runner.verifySubmit clear 4950 4955 10 .bare) (.wait pending)
+  let editor : Runner.BareEditor := ⟨0, 0, 40, 120, 120, "boxed", 36, 37⟩
+  let moved := { editor with top := 35, bottom := 36 }
+  let initial := { clear with cutoff := 5100, bareEditor := some editor }
+  let restarted := { initial with firstBare := some 4955, bareEditor := some moved }
+  expectExact "Runner.verifySubmit: a changed editable region restarts corroboration"
+    (Runner.verifySubmit initial 4950 4955 12 .bare (some moved)) (.wait restarted)
+  expectExact "Runner.verifySubmit: the new editor confirms after its own full interval"
+    (Runner.verifySubmit restarted 5000 5005 13 .bare (some moved)) .accepted
   expectExact "Runner.verifySubmit: acquired before cutoff, evaluated at cutoff"
     (Runner.verifySubmit clear 4999 5000 12 .bare) .submitUnconfirmed
   expectExact "Runner.verifySubmit: draft retained at cutoff"
@@ -1561,6 +1806,61 @@ private def omitDueAccounting (fixture : Runner.Example) : Runner.Observation :=
   let replies := fixture.turns.getLast?.toList.flatMap (·.replies)
   { fixture.observation with
     effects := fixture.observation.effects.filter (fun effect => !isDueAccountingRequest replies effect) }
+
+private def checkPreviewWallStamps : IO Unit := do
+  let fixture := Runner.Witness.pendingAccounting .member
+  let [opening, submit, clear, due] := fixture.turns
+    | throw <| IO.userError "Runner wall timestamps: expected opening, submit, clearance and retry"
+  let [reserveReply, writeReply, busyReply] := opening.replies
+    | throw <| IO.userError "Runner wall timestamps: opening requires reservation, write and accounting replies"
+  let .reserve owner original := reserveReply.request
+    | throw <| IO.userError "Runner wall timestamps: opening reservation reply is missing"
+  let [settlementReply] := due.replies
+    | throw <| IO.userError "Runner wall timestamps: retry requires one settlement reply"
+  let stamps : Runner.PreviewWallStamps :=
+    ⟨"2026-02-03T01:02:10+00:00", "2026-02-03T01:02:11+00:00", "2026-02-03T01:02:12+00:00"⟩
+  let retryWall := "2026-02-03T01:02:13+00:00"
+  let reservation := { original with reservedAt := stamps.reservation }
+  let reserve := Runner.Request.reserve owner reservation
+  let pending : Runner.Accounting := ⟨owner, reservation, stamps.completion⟩
+  let account := Runner.Request.account pending 0
+  let opening := { opening with
+    previewWallStamps := some stamps
+    replies := [{ reserveReply with request := reserve }, writeReply, { busyReply with request := account }] }
+  let (waiting, effects) ← requireRunner opening fixture.start
+  expectExact "Runner wall timestamps: opening issues the reserved time and original completion time"
+    (effects.filter fun | .request .. => true | _ => false)
+    [.request reserveReply.id reserve, .request writeReply.id writeReply.request, .request busyReply.id account]
+  let attempt : Queue.Attempt := ⟨reservation, stamps.attempt⟩
+  expectExact "Runner wall timestamps: busy accounting retains the reservation, attempt and completion"
+    (waiting.queued.map (·.previewReservedAt), waiting.attemptEvidence, waiting.pending)
+    ([some stamps.reservation], some attempt, some pending)
+  let (beforeRetry, _) ← match Runner.run waiting
+      [{ submit with wallStamp := stamps.completion }, { clear with wallStamp := stamps.completion }] with
+    | .ok result => pure result
+    | .error cause => throw <| IO.userError s!"Runner wall timestamps: accounting prefix: {cause}"
+  let retry := { due with wallStamp := retryWall, replies := [{ settlementReply with request := account }] }
+  let (settled, effects) ← requireRunner retry beforeRetry
+  expectExact "Runner wall timestamps: retry issues only the original accounting request"
+    effects [.request settlementReply.id account]
+  expectExact "Runner wall timestamps: settlement records the original completion and clears the reservation"
+    (settled.queued, settled.pending, settled.writes)
+    (fixture.observation.visible.queued.map (fun row => { row with statusTimestamp := stamps.completion }),
+      none, beforeRetry.writes)
+  let changed := Runner.Request.account { pending with completedAt := retryWall } 0
+  let forged := { retry with replies := [{ settlementReply with request := changed }] }
+  match Runner.evaluate beforeRetry forged with
+  | .error cause =>
+    expectExact "Runner wall timestamps: reject a retry-time completion reply"
+      cause "inadmissible runner turn"
+  | .ok _ => throw <| IO.userError "Runner wall timestamps: accepted a retry-time completion reply"
+where
+  requireRunner (turn : Runner.Turn) (start : Runner.State) : IO (Runner.State × List Runner.Effect) :=
+    match Runner.evaluate start turn with
+    | .ok result => pure result
+    | .error cause => throw <| IO.userError s!"Runner wall timestamps: turn {turn.now}: {cause}"
+
+#eval checkPreviewWallStamps
 
 private def checkPendingAccounting : IO Unit := do
   for role in [Runner.Role.member, .director] do
@@ -1956,13 +2256,71 @@ private def checkPlanningBudgetEdges : IO Unit := do
     expectExact s!"{name}: consumed bytes" (step.work.trailingBytes, step.work.foldedBytes)
       (trailing, folded)
     expectDecision s!"{name}: enters fitting when the body is fully folded"
-      (0 < step.work.fitChecks) (0 < folded)
+      (decide (0 < step.work.fitChecks)) (decide (0 < folded))
     expectExact s!"{name}: yield forwards output alone"
       step.effects (opening.ptyReads.map Runner.Effect.forwardedOutput)
     expectExact s!"{name}: durable head remains queued and unreserved"
       next.runner.visible.queued [{ row with text := body }]
 
 #eval checkPlanningBudgetEdges
+
+private def checkPlanningClockBoundary : IO Unit := do
+  let fixture := Runner.Witness.pendingAccounting .member
+  let some opening := fixture.turns.head?
+    | throw <| IO.userError "Runner.Planning: missing initial editor observation"
+  let some row := opening.inserts.head?
+    | throw <| IO.userError "Runner.Planning: missing queued head"
+  let body := String.ofList (List.replicate 1024 'a')
+  let first := { opening with
+    inserts := [{ row with text := body }]
+    replies := []
+    planningPending := true
+    planningClock := some { deadline := 20, fitSamples := [20] } }
+  let (saved, step) ← match Runner.Planning.evaluate (Runner.Planning.start fixture.start) first with
+    | .ok value => pure value
+    | .error cause => throw <| IO.userError s!"Runner.Planning: fit at equality: {cause}"
+  expectExact "Runner.Planning: equality yields before the first fit iteration"
+    (step.decision, step.work.fitCutoff, step.work.fitChecks) (.yielded, true, 0)
+  expectExact "Runner.Planning: equality emits output with no reservation or literal"
+    step.effects (opening.ptyReads.map Runner.Effect.forwardedOutput)
+
+  let resume := { first with
+    now := 250
+    inserts := []
+    ptyReads := []
+    drainedAt := none
+    drainAcquiredAt := none
+    drain := some (Runner.DrainInput.quiescent 250)
+    planningClock := some { deadline := 251, fitSamples := [250, 251] } }
+  let (_, resumed) ← match Runner.Planning.evaluate saved resume with
+    | .ok value => pure value
+    | .error cause => throw <| IO.userError s!"Runner.Planning: same editor: {cause}"
+  expectExact "Runner.Planning: same editor resumes fitting without folding again"
+    (resumed.resumed, resumed.work.foldedBytes, resumed.work.fitChecks, resumed.work.fitCutoff)
+    (true, 0, 1, true)
+  expectExact "Runner.Planning: continued yield produces no effects" resumed.effects []
+
+  let border := String.ofList (List.replicate 79 '─')
+  let paint := s!"\x1b[?1049h\x1b[?2004h\x1b[2J\x1b[5;1H{border}\r\n\x1b[1m›\x1b[0m \x1b[2mAsk Codex\x1b[0m\r\n{border}\r\n  GPT-6\x1b[6;3H"
+  let changed := { resume with resize := some (8, 79), ptyReads := [paint.toUTF8.data.toList] }
+  let (_, restarted) ← match Runner.Planning.evaluate saved changed with
+    | .ok value => pure value
+    | .error cause => throw <| IO.userError s!"Runner.Planning: changed editor: {cause}"
+  expectExact "Runner.Planning: a changed editor starts folding from the original bytes"
+    (restarted.resumed, restarted.work.foldedBytes, restarted.work.fitChecks, restarted.work.fitCutoff)
+    (false, 1024, 1, true)
+  expectExact "Runner.Planning: changed editor forwards output without reservation or literal"
+    restarted.effects (changed.ptyReads.map Runner.Effect.forwardedOutput)
+
+  let reversed := { resume with
+    planningClock := some { deadline := 251, fitSamples := [250, 249, 251] } }
+  match Runner.Planning.evaluate saved reversed with
+  | .error cause =>
+    expectExact "Runner.Planning rejects a decreasing fit clock"
+      cause "planning clock samples differ from the observed fit iterations"
+  | .ok _ => throw <| IO.userError "Runner.Planning accepted decreasing fit samples"
+
+#eval checkPlanningClockBoundary
 
 private def checkPlanningAccountingPriority : IO Unit := do
   let fixture := Runner.Witness.pendingAccounting .member
@@ -2075,6 +2433,12 @@ private def checkRunnerWriteEvidence : IO Unit := do
   let key : AttemptKey := ⟨1, Crash.firstWrite.target, Crash.firstWrite.attempt⟩
   expectExact "Runner.Checked: the opening literal records one anchor under the pinned registration"
     (final.ledger.registrations, final.ledger.attempts) ([⟨start.scenario.owner, binding⟩], [(key, receipt.anchor)])
+  let withoutCheckpoint := { final.planning.runner with notificationCheckpoints := [] }
+  match checkEvaluated strict.ledger opening [receipt] withoutCheckpoint effects with
+  | .error cause =>
+    expectExact "Runner.WriteBoundary: a valid receipt requires a recorded checkpoint"
+      cause "notification issuance checkpoints differ from actual effects"
+  | .ok _ => throw <| IO.userError "Runner.WriteBoundary: accepted a write without its issuance checkpoint"
   let evidence := receipt.evidence
   let readable := { evidence with readiness := { evidence.readiness with outer := .bytes [13] } }
   for (label, observed, cause) in [
@@ -2727,44 +3091,69 @@ private def parseGuideEntry (line : String) : Option GuideEntry := do
   let path := (destination.dropEnd 1).toString
   pure ⟨declaration, path⟩
 
-private def guideModulePath (moduleName : Name) : String :=
-  "lean/" ++ String.intercalate "/" (moduleName.toString.splitOn ".") ++ ".lean"
-
-private def checkGuide : CoreM Unit := do
-  let guide ← IO.FS.lines "../SPEC.md"
+private def checkDeclarations : CoreM Unit := do
   let entries ← labelled `spec_entry
-  let env ← getEnv
   for name in [`Layout.canAdmit, `Messaging.Select, `Messaging.Reachable, `Input.Trace] do
     unless entries.contains name do
       throwError "{name} is missing the spec_entry label"
+  for name in entries do
+    checkAxioms name
+
+private def commandEntry : Cli.Command → Name
+  | .launch => `Cli.Fleet.launch
+  | .memberRun => `Cli.Control.runMember
+  | .setup => `Cli.setupCommand
+  | .doctor => `Cli.Doctor.execute
+  | .fleetCreate => `Cli.Fleet.create
+  | .fleetList => `Cli.Fleet.listResult
+  | .fleetShow => `Cli.Fleet.showResult
+  | .fleetDelete => `Cli.Fleet.delete
+  | .memberCreate => `Cli.Member.create
+  | .memberDelete => `Cli.Member.delete
+  | .memberShow => `Cli.Member.showMember
+  | .memberList => `Cli.Member.roster
+  | .memberPrompt | .memberExec => `Cli.Control.dispatchMember
+  | .memberPress => `Cli.Control.pressMember
+  | .memberCapture => `Cli.Control.captureMember
+  | .messageSend | .messageShow => `Cli.messageCommand
+  | .eventShow => `Cli.Control.eventPresentation
+  | .inputShow => `Cli.Control.inputPresentation
+  | .inputReconcile => `Cli.Control.reconcileInput
+  | .permissionInspect | .permissionRespond => `Cli.Control.permissionCommand
+
+private def checkGuide : CoreM Unit := do
+  let guide ← IO.FS.lines "../SPEC.md"
+  let publicEntries ← labelled `guide_entry
+  let checkedEntries ← labelled `spec_entry
+  for name in publicEntries do
+    unless checkedEntries.contains name do
+      throwError "{name} is a guide_entry and is missing the spec_entry label"
+  for command in Cli.Command.all do
+    let name := commandEntry command
+    unless publicEntries.contains name do
+      let path := String.intercalate " " command.path
+      throwError "CLI command {path} has no public guide entry at {name}"
+  unless publicEntries.size ≤ 686 do
+    throwError "../SPEC.md: expected at most 686 public entries, found {publicEntries.size}"
   let mut seen : Std.HashSet Name := {}
-  let mut covered : Std.HashSet Name := {}
   for index in [:guide.size] do
     let line := guide[index]!
-    if line.contains " — [`" ||
-        (line.contains "](lean/Spec/" && (line.contains " — " || line.contains "[`")) then
+    if line.contains " — [`" || line.contains "](lean/Spec/" then
       let location := s!"../SPEC.md:{index + 1}"
       let some entry := parseGuideEntry line
         | throwError "{location}: malformed declaration entry: {line}"
-      let some name := entries.find? (·.toString == entry.declaration)
+      let some name := publicEntries.find? (·.toString == entry.declaration)
         | throwError "{location}: unexpected declaration {entry.declaration}"
       if seen.contains name then
         throwError "{location}: duplicate declaration {name}"
-      let some moduleIndex := env.getModuleIdxFor? name
-        | throwError "{location}: missing defining module for {name}"
-      let moduleName := env.header.moduleNames[moduleIndex.toNat]!
-      let expectedPath := guideModulePath moduleName
+      let expectedPath ← Spec.Guide.definingPath name
       unless entry.path == expectedPath do
         throwError "{location}: {name} is defined in {expectedPath}, linked to {entry.path}"
-      checkAxioms name
       seen := seen.insert name
-      covered := covered.insert moduleName
-  for name in entries do
+  for name in publicEntries do
     unless seen.contains name do
       throwError "../SPEC.md: missing labelled declaration {name}"
-  for moduleName in env.header.moduleNames do
-    if (`Spec).isPrefixOf moduleName && moduleName != `Spec && moduleName != `Spec.Guide then
-      unless covered.contains moduleName do
-        throwError "../SPEC.md: behavioral module {moduleName} has no public entries"
 
-run_cmd Elab.Command.liftCoreM checkGuide
+run_cmd Elab.Command.liftCoreM do
+  checkDeclarations
+  checkGuide

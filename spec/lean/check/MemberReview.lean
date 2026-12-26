@@ -151,6 +151,30 @@ private def checkShowMalformedHealth : IO Unit := do
         database := { databaseIdentity with instanceId := "fedcba9876543210fedcba9876543210" } } }
   checkFailedHealth "show: health from another runner generation"
     { goodHealth with runner := { runner with started := "restarted" } }
+  checkFailedHealth "show: a running child cannot disappear from health"
+    { goodHealth with child := none, observation := none, delivery := none }
+
+private def checkShowDiagnostics : IO Unit := do
+  let row (id : Int) (message : String) (second : Nat) : Wire.Value :=
+    let last := { time with second := second }
+    .obj [("diagnostic_id", .num ⟨id, 0⟩), ("source", .str "observation"), ("message", .str message),
+      ("first_at", .str time.stamp), ("last_at", .str last.stamp), ("count", .num ⟨1, 0⟩)]
+  let rows := [row 4 "tie later ID" 5, row 2 "oldest" 1, row 6 "fourth timestamp" 3,
+    row 5 "third timestamp" 4, row 1 "tie earlier ID" 5, row 3 "newest" 6]
+  let result := showMember ["--json"] startedRuntime { diagnostics := .ok rows }
+  complete "show: newest five diagnostics" result 0
+  let output := stdout result
+  let recorded := ((output.splitOn "\"message\":\"").drop 1).filterMap fun tail =>
+    (tail.splitOn "\"").head?
+  expect "show: diagnostic order" recorded
+    ["newest", "tie later ID", "tie earlier ID", "third timestamp", "fourth timestamp"]
+  expect "show: diagnostic identity is internal" (contains output "\"diagnostic_id\"") false
+  let bad := showMember ["--json"] startedRuntime { diagnostics := .ok [.obj [("source", .str "observation")]] }
+  complete "show: malformed diagnostic" bad 1
+  expect "show: malformed diagnostic has empty stdout" (stdout bad) ""
+  let phantom := showMember ["--json"] { startedRuntime with interaction := some 42 } {}
+  complete "show: phantom interaction" phantom 1
+  expect "show: phantom interaction has empty stdout" (stdout phantom) ""
 
 private def checkShowSuffix : IO Unit := do
   for (status, probe, suffix) in [
@@ -190,6 +214,11 @@ private def tmux (arguments : List String) (output : String) : Multiplexer.HostO
   ⟨⟨["tmux", "-S", "/tmp/tmux.sock"] ++ arguments, some 10000, true⟩, 5,
     .aggregate (.succeeded output.toUTF8)⟩
 
+private def startup : Lifecycle.StartupBinding := ⟨runnerOwner, 17, "%2"⟩
+
+private def creatorOwner : Lifecycle.Ownership :=
+  { runnerOwner with epoch := 1, kind := .creator, process := ⟨4, "creator"⟩ }
+
 private def createEvidence (beforeProbeMs : Nat) : Cli.Member.CreateEvidence :=
   { tentativeDatabase := database, lockWaitMs := 0, layoutLock := .ok true
     deferTermination := .ok (), muxExecutable := .ok "/bin/tmux"
@@ -199,16 +228,17 @@ private def createEvidence (beforeProbeMs : Nat) : Cli.Member.CreateEvidence :=
     canonicalDatabase := .ok database
     defaultDatabase := ⟨"/home/test/.local/share/cafleet/cafleet_0.42.1.db", .ok database⟩
     artifactsCheck := .ok (), size := .ok (24, 80), nonce := .ok nonce, creator := .ok "creator"
-    registered := .ok (), descriptor := .ok "/descriptor", spawnStartsMs := 1
+    registered := .ok creatorOwner, descriptor := .ok "/descriptor", spawnStartsMs := 1
     spawn := [
       tmux ["new-window", "-d", "-t", "session:", "-n", "cafleet-1-1", "-c", "/", "-P", "-F",
         "#{window_id}|#{pane_id}", "/bin/cafleet", "--database-url", databaseUrl, "__member-run",
         "--descriptor", "/descriptor"] "@2|%2\n",
       tmux ["select-pane", "-t", "%2", "-T", "2 - worker"] "",
       tmux ["list-panes", "-t", "@2", "-F", "#{pane_id}|#{pane_left}"] "%2|0\n"]
-    prepared := .ok "runner", published := .ok (), started := .ok (1, "runner")
+    prepared := .ok startup, published := .ok (), started := .ok (1, startup, child, child)
     runtime := .ok (runtime "running"), shutdown := fun _ => .ok (), close := fun _ => .ok ()
-    restore := fun _ => .ok (), remove := fun _ => .ok (), rollback := .ok () }
+    restore := fun _ => .ok (), remove := fun _ => .ok (), rollbackRemove := fun _ => .ok ()
+    rollback := .ok () }
 
 private def createWith (evidence : Cli.Member.CreateEvidence) (options : List String := []) :
     Cli.Transition :=
@@ -231,7 +261,8 @@ private def checkCreateDeadline : IO Unit := do
   let late := createWith { createEvidence 0 with times := { startMs := some 9999 } }
   complete "create: started reply at deadline" late 1
   expect "create: late reply rolls back the published run" (commits late)
-    ["register pending member and run", "publish placement", "rollback member registration"]
+    ["register pending member and run", "transfer creator ownership to runner",
+      "publish placement", "rollback member registration"]
   let cleanup := (requests late).filter fun request =>
     ["shutdown owned runner", "close failed launch pane", "restore spawned window",
       "remove launch descriptor", "rollback member registration"].contains request.1
@@ -240,6 +271,52 @@ private def checkCreateDeadline : IO Unit := do
     ("restore spawned window", ["@2"]), ("remove launch descriptor", ["/descriptor"]),
     ("rollback member registration", ["2"])]
   expect "create: late reply has no stdout" (stdout late) ""
+
+private def checkCreateHandshake : IO Unit := do
+  let fixture := createEvidence 0
+  let started := createWith fixture
+  complete "create startup handshake" started 0
+  let registration := ["register pending member and run", "transfer creator ownership to runner",
+    "publish placement"]
+  expect "create transfers ownership before publishing the pane" (commits started)
+    (registration ++ ["mark member started"])
+  let wrongOwner := { startup with owner := { runnerOwner with runId := 8 } }
+  let rejected := createWith { fixture with prepared := .ok wrongOwner }
+  complete "create rejects Prepare for a different allocated run" rejected 1
+  expect "create rejects the wrong run before transfer and publication"
+    (commits rejected, stdout rejected) (["register pending member and run", "rollback member registration"], "")
+  for (label, invalid) in [
+      ("connection", { startup with connection := 18 }),
+      ("pane", { startup with pane := "%9" }),
+      ("run", { startup with owner := { runnerOwner with runId := 8 } })] do
+    let result := createWith { fixture with started := .ok (1, invalid, child, child) }
+    complete s!"create rejects a different Start {label}" result 1
+    expect s!"create compensates invalid Start {label} without reporting success"
+      (commits result, stdout result) (registration ++ ["rollback member registration"], "")
+  let result := createWith { fixture with started := .error "startup connection closed" }
+  complete "create handles disconnect after publication" result 1
+  expect "create compensates a disconnected startup without marking the child started"
+    (commits result, stdout result) (registration ++ ["rollback member registration"], "")
+  for rollback in [true, false] do
+    let result := createWith { fixture with
+      remove := fun _ => .error "injected final unlink failure"
+      rollback := if rollback then .ok () else .error "injected registration rollback failure" }
+    complete s!"create handles final unlink failure with rollback={rollback}" result 1
+    require "create preserves final unlink as the primary error"
+      ((stderr result).startsWith (Formatting.applicationError "injected final unlink failure"))
+    expect "create reports a failed registration rollback alongside the primary error"
+      (contains (stderr result) "injected registration rollback failure") (!rollback)
+    let cleanup := ["remove launch descriptor", "shutdown owned runner", "close failed launch pane",
+      "restore spawned window", "remove launch descriptor", "rollback member registration"]
+    expect "create attempts compensation after final unlink fails"
+      (((requests result).map Prod.fst).filter cleanup.contains) cleanup
+    expect "create commits deregistration and the failed-run update together"
+      (commits result, result.storage.placements.any (·.member == 2),
+        result.storage.runs.any (fun run => run.member == 2 &&
+          run.payload.any (fun cell => match cell with | .text "failed" => true | _ => false)),
+        stdout result)
+      (registration ++ ["mark member started"] ++ (if rollback then ["rollback member registration"] else []),
+        !rollback, rollback, "")
 
 private def modeIntent (label : String) (result : Cli.Transition) : IO (List (Option String)) := do
   complete label result 0
@@ -285,13 +362,16 @@ private def shutdownEvidence (cleanup : ControlFrame.CleanupState) (startedMs de
       server := [.poll startedAt (.bytes request) .wouldBlock, .queueReply reply (.accepted reply.size)] }
   return (shutdown, exchange)
 
+private def deleteRuntime (status : Lifecycle.RunStatus) : List Events.State :=
+  let selected := { memberRun status with endedAt := if status.terminal then some time.stamp else none }
+  let unrelated := { selected with owner := { runnerOwner with runId := 8 }, memberId := 3 }
+  [⟨unrelated, [], [], [], []⟩, ⟨selected, [], [], [], []⟩]
+
 private def runDelete (observed : Cli.Member.DeleteEvidence)
-    (status : Lifecycle.RunStatus := .prepared) : Cli.Transition :=
+    (runtime : List Events.State := deleteRuntime .prepared) : Cli.Transition :=
   let selected := host recordedFleet { delete := fun _ => some observed }
-  let selectedRun := memberRun status
-  let unrelated := { selectedRun with owner := { runnerOwner with runId := 8 }, memberId := 3 }
   run ["delete", "2"] { selected with
-    common := { selected.common with runtime := [⟨unrelated, [], [], [], []⟩, ⟨selectedRun, [], [], [], []⟩] } }
+    common := { selected.common with runtime } }
 
 private def deleteEvidence (retryMs : Nat) (pending : Bool := false) (layoutWait : Nat := 0)
     (times : Cli.Member.DeleteTimes := {}) : Cli.Member.DeleteEvidence :=
@@ -299,13 +379,14 @@ private def deleteEvidence (retryMs : Nat) (pending : Bool := false) (layoutWait
     { workerPlacement with windowId := none, windowName := none, paneId := none }
   let pendingRows :=
     { recordedFleet with placements := [directorPlacement, pendingPlacement] }
-  let rows := if pending then [(0, pendingRows), (1, pendingRows)] else [(1, recordedFleet)]
-  { paneLocks := [⟨0, .ok true, false⟩, ⟨retryMs, .ok true, true⟩]
-    recheckedRows := rows, times
-    layoutLock := .ok layoutWait, beforeCleanup := true, runStatus := some .prepared, liveOwner := true
+  let retries : List Cli.Member.LockAttempt := [⟨0, .ok false⟩, ⟨retryMs, .ok true⟩]
+  let pendingRead : Cli.Member.TeardownRead := .fresh pendingRows (deleteRuntime .prepared)
+  { paneLocks := if pending then retries ++ [⟨retryMs, .ok true⟩] else retries
+    rechecks := if pending then [(1, pendingRead), (2, .unchanged)] else [(1, .unchanged)]
+    times, layoutLock := .ok layoutWait, ownerProcess := .ok (.live runner)
     shutdown := shutdownEvidence .complete (retryMs + layoutWait) (5000 + layoutWait)
-    beforeRecovery := true, recovery := .ok true, beforeClose := true
-    close := .ok (), afterClose := true, finalize := .ok (), restore := .ok () }
+    recovery := .ok (.recovered (.fresh recordedFleet (deleteRuntime .exited)))
+    close := .ok (), finalize := .ok (), restore := .ok () }
 
 private def delete (retryMs : Nat) (pending : Bool := false) (layoutWait : Nat := 0)
     (times : Cli.Member.DeleteTimes := {}) : Cli.Transition :=
@@ -325,8 +406,8 @@ private def checkDeleteBackoff : IO Unit := do
   let pending := delete 50 true
   complete "delete: fresh snapshot shows a pending placement" pending 0
   expect "delete: pending placement deregisters" (commits pending) ["deregister member"]
-  expect "delete: pending placement holds no second pane lock"
-    ((requests pending).countP (·.1 == "try pane input lock")) 1
+  expect "delete: pending placement needs no third pane lock"
+    ((requests pending).countP (·.1 == "try pane input lock")) 2
   require "delete: pending placement does not close the stale pane"
     (!(requests pending).any (fun request => request.1 == "close member pane"))
   require "delete: pending output names the absent pane"
@@ -351,13 +432,48 @@ private def checkDeleteRejected (label : String) (result : Cli.Transition)
   expect s!"{label}: stdout" (stdout result) ""
   complete label result 1
 
-private def checkDeleteMissingStatus : IO Unit :=
-  checkDeleteRejected "delete: status absent for recorded running member"
-    (runDelete { deleteEvidence 50 with runStatus := none, recovery := .ok false } .running) false
-
-private def checkDeleteContradictoryStatus : IO Unit :=
-  checkDeleteRejected "delete: terminal status contradicts selected running member"
-    (runDelete { deleteEvidence 50 with runStatus := some .exited } .running) false
+private def checkDeleteRunIdentity : IO Unit := do
+  checkDeleteRejected "delete: registered run is absent"
+    (runDelete (deleteEvidence 50) []) false
+  let terminal := runDelete { deleteEvidence 50 with recovery := .ok (.recovered .unchanged) }
+    (deleteRuntime .exited)
+  complete "delete: terminal run is already ready for recovery" terminal 0
+  require "delete: terminal owner must not receive shutdown"
+    (!(requests terminal).any (·.1 == "shutdown member runtime"))
+  let replacement := (deleteRuntime .exited).map fun state =>
+    if state.run.memberId == 2 then
+      { state with run := { state.run with owner := { runnerOwner with runId := 9 } } }
+    else state
+  let fresh : Cli.Member.TeardownRead := .fresh recordedFleet replacement
+  let base := deleteEvidence 50
+  for (label, reads, closes) in [
+      ("before close", { beforeClose := fresh : Cli.Member.TeardownReads }, 0),
+      ("after close", { afterClose := fresh : Cli.Member.TeardownReads }, 1)] do
+    let result := runDelete { base with reads }
+    complete s!"delete: replacement {label}" result 1
+    let operations := (requests result).map Prod.fst
+    expect s!"delete: replacement {label} bounds irreversible pane closes"
+      (operations.countP (· == "close member pane")) closes
+    expect s!"delete: replacement {label} skips deregistration and layout restoration"
+      (commits result, operations.contains "restore recorded window", stdout result) ([], false, "")
+    expect s!"delete: replacement {label} preserves the placements"
+      (result.storage.placements.map (fun placement => (placement.member, placement.paneId)))
+      [(1, some "%1"), (2, some "%2")]
+    expect s!"delete: replacement {label} preserves the registry"
+      (result.storage.members.map (fun member => (member.id, member.status))) [(1, "active"), (2, "active")]
+    expect s!"delete: replacement {label} remains the selected durable run"
+      (result.runtime.findSome? (fun state => if state.run.memberId == 2 then some state.run.owner.runId else none))
+      (some 9)
+  let retried := runDelete { base with
+    paneLocks := [⟨0, .ok true⟩, ⟨0, .ok true⟩], rechecks := [(0, fresh), (1, .unchanged)]
+    recovery := .ok (.recovered .unchanged) }
+  complete "delete: reload a replacement after acquiring the original pane lock" retried 0
+  let operations := (requests retried).map Prod.fst
+  expect "delete: retry a changed run on the same pane immediately, then close it once"
+    (operations.countP (· == "try pane input lock"), operations.contains "wait for member deletion retry",
+      operations.countP (· == "close member pane")) (2, false, 1)
+  expect "delete: terminal replacement deregisters without shutdown"
+    (operations.contains "shutdown member runtime", commits retried) (false, ["deregister member"])
 
 private def checkDeleteIncompleteShutdown : IO Unit := do
   let result := runDelete (deleteEvidence 50)
@@ -377,11 +493,11 @@ private def checkTmuxRightColumnArgv : IO Unit :=
 
 #eval show IO Unit from do
   let cases := [("show recorded run", checkShowRecordedRun), ("show health validation", checkShowMalformedHealth),
-    ("show suffixes", checkShowSuffix), ("show Director delivery", checkDirectorDelivery),
-    ("creation deadline", checkCreateDeadline),
+    ("show diagnostics", checkShowDiagnostics), ("show suffixes", checkShowSuffix),
+    ("show Director delivery", checkDirectorDelivery),
+    ("creation deadline", checkCreateDeadline), ("creation handshake", checkCreateHandshake),
     ("creation mode intent", checkCreateModeIntent), ("deletion retry", checkDeleteBackoff),
-    ("deletion missing run status", checkDeleteMissingStatus),
-    ("deletion contradictory run status", checkDeleteContradictoryStatus),
+    ("deletion run identity", checkDeleteRunIdentity),
     ("deletion incomplete shutdown", checkDeleteIncompleteShutdown),
     ("tmux right-column argv", checkTmuxRightColumnArgv)]
   let mut errors := []

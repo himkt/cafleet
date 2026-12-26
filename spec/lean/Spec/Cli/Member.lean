@@ -213,18 +213,19 @@ structure CreateEvidence where
   size : Except String (Nat × Nat)
   nonce : Except String String
   creator : Except String String
-  registered : Except String Unit
+  registered : Except String Lifecycle.Ownership
   descriptor : Except String String
   spawnStartsMs : Nat
   spawn : List Multiplexer.HostObservation
-  prepared : Except (String × Option String) String
+  prepared : Except (String × Option String) Lifecycle.StartupBinding
   published : Except String Unit
-  started : Except String (Nat × String)
+  started : Except String (Nat × Lifecycle.StartupBinding × Lifecycle.ProcessIdentity × Lifecycle.ProcessIdentity)
   runtime : Except String RuntimeView
   shutdown : String → Except String Unit
   close : Storage.Pane → Except String Unit
   restore : Storage.Pane → Except String Unit
   remove : String → Except String Unit
+  rollbackRemove : String → Except String Unit
   rollback : Except String Unit
   signalMask : Multiplexer.Lock.SignalMask := ⟨0, []⟩
   deferredSignals : List Multiplexer.Lock.Signal := []
@@ -234,7 +235,20 @@ structure CreateEvidence where
 structure LockAttempt where
   timeMs : Nat
   acquired : Except String Bool
-  sameIdentity : Bool
+
+inductive TeardownRead where
+  | unchanged
+  | fresh (rows : Storage.Rows) (runtime : List Events.State)
+
+structure TeardownReads where
+  beforeCleanup : TeardownRead := .unchanged
+  beforeRecovery : TeardownRead := .unchanged
+  beforeClose : TeardownRead := .unchanged
+  afterClose : TeardownRead := .unchanged
+
+inductive TeardownRecovery where
+  | recovered (read : TeardownRead)
+  | incomplete
 
 structure DeleteTimes where
   layoutStartsMs : Option Nat := none
@@ -252,18 +266,14 @@ structure DeleteTimes where
 structure DeleteEvidence where
   paneLocks : List LockAttempt
   layoutLock : Except String Nat
-  beforeCleanup : Bool
-  runStatus : Option Lifecycle.RunStatus
-  liveOwner : Bool
+  reads : TeardownReads := {}
+  ownerProcess : Except String Lifecycle.ProcessEvidence
   shutdown : Except String (ControlExchange.Shutdown × ControlExchange.Exchange)
-  beforeRecovery : Bool
-  recovery : Except String Bool
-  beforeClose : Bool
+  recovery : Except String TeardownRecovery
   close : Except String Unit
-  afterClose : Bool
   finalize : Except String Unit
   restore : Except String Unit
-  recheckedRows : List (Nat × Storage.Rows) := []
+  rechecks : List (Nat × TeardownRead) := []
   times : DeleteTimes := {}
 
 inductive DeleteInterruption where
@@ -353,12 +363,12 @@ private def validateHealth (backend : String) (run : ShowRun) (answer : Health) 
   unless answer.elapsedMs < 1000 do throw "runner health deadline exceeded"
   if let some observation := answer.observation then
     unless answer.child.isSome do throw "health observation requires a started child"
-    ControlFrame.healthObservation observation.value
+    (ControlFrame.healthObservation observation.value).mapError (fun _ => "invalid runner health response")
   let exceptional ← answer.delivery.mapM fun delivery => do
     let state ← match delivery.state with
       | "accounting_pending" => pure Doctor.Exceptional.accountingPending
       | "fenced" => pure Doctor.Exceptional.fenced
-      | _ => throw "invalid runner health delivery state"
+      | _ => throw "invalid runner health response"
     pure (Doctor.ExceptionalDelivery.mk state delivery.message)
   let view := run.view
   let expected : Doctor.MemberRun := ⟨run.identity, view.status, backend,
@@ -396,37 +406,39 @@ private def observationSuffix : ObservationProbe → String
       ((snapshot.geometry.filter (·.belowMinimum)).map (fun size =>
         s!" geometry={size.rows}x{size.columns} below_minimum")).getD ""
 
-private def unresolvedInputs (host : CommonHost) (run : Doctor.MemberIdentity) : List Int :=
+private def matchingRuntime (host : CommonHost) (run : Doctor.MemberIdentity) : List Events.State :=
   host.runtime.filter (fun state =>
     state.run.owner.database == run.database && state.run.owner.runId == run.run.toNat &&
       state.run.memberId == run.member.toNat && state.run.fleetId == run.fleet.toNat &&
       state.run.directorId == run.director.toNat)
-  |>.flatMap (fun state => state.inputs.filterMap fun row =>
-    let receipt := row.receipt
-    if receipt.runId != run.run.toNat then none else
-      match receipt.state with
-      | .inProgress | .accepted | .uncertain => some (Int.ofNat receipt.id)
-      | .ready => if receipt.deferred.isSome then some (Int.ofNat receipt.id) else none
-      | _ => none)
+
+private def unresolvedInputs (host : CommonHost) (run : Doctor.MemberIdentity) : List Int :=
+  matchingRuntime host run
+  |>.flatMap (fun state => state.unresolvedInputIds.map Int.ofNat)
   |>.mergeSort (· ≤ ·)
 
 private def storedShowRun (host : CommonHost) (rows : Storage.Rows) (member : Broker.MemberRecord)
     (evidence : Evidence) : Execution (Option ShowRun) := do
   if member.kind == .director then return none
-  let some intent := rows.runs.reverse.find? (·.member == member.member.id) | return none
+  let some intent := rows.latestRunIntent member.member.id | return none
   request "read selected member run" [toString intent.member, intent.generation]
   let run ← appResult (evidence.readRun intent)
   let identity := run.identity
   let view := run.view
   let fleet ← brokerResult (Broker.requireLiveFleet rows member.member.fleet)
-  unless identity.member == intent.member && identity.fleet == fleet.id && identity.director == fleet.director &&
-      identity.run == view.id && identity.ownerEpoch == view.epoch && identity.launchNonce == intent.generation &&
-      view.ownerIdentity == intent.owner && view.ownerPid > 0 do
+  let owner ← appResult (processGeneration (some view.ownerPid) (some view.ownerIdentity))
+  let some owner := owner | throw (Failure.app "selected member run identity changed")
+  appResult (Doctor.validateRunIntent fleet intent identity owner)
+  unless identity.run == view.id && identity.ownerEpoch == view.epoch do
     throw (Failure.app "selected member run identity changed")
-  if let .text "registered" :: .text database :: _ := intent.payload then
-    unless identity.database.canonicalPath == database do
-      throw (Failure.app "selected member run database changed")
-  return some {run with view := {view with unresolved := unresolvedInputs host identity}}
+  let openIds := ((matchingRuntime host identity).flatMap Events.State.openInteractionIds).map Int.ofNat
+  let interaction ← match openIds with
+    | [] => pure none
+    | [id] => pure (some id)
+    | _ => throw (Failure.app "multiple open interactions for the selected member run")
+  unless view.interaction.isNone || view.interaction == interaction do
+    throw (Failure.app "current interaction differs from the selected member run")
+  return some {run with view := {view with interaction, unresolved := unresolvedInputs host identity}}
 
 private def originalDatabase (host : CommonHost) (observed : ShowEvidence) (explicit : Option String)
     (canonical : String) : Option String := do
@@ -480,6 +492,32 @@ private def directorDelivery (host : CommonHost) (member : Broker.MemberRecord) 
     let id ← value.message
     return (⟨value.reason, id⟩, source, owner.database.canonicalPath)
 
+private def diagnosticFields (runId : Nat) (value : Value) : Except String Events.StoredDiagnostic := do
+  let .obj fields := value | throw "invalid stored runner diagnostic"
+  let string (key : String) : Except String String := match fields.lookup key with
+    | some (.str text) => pure text
+    | _ => throw s!"invalid stored value for member_runner_diagnostics.{key}"
+  let positive (key : String) : Except String Nat := match fields.lookup key with
+    | some (.num n) =>
+      if n.exponent == 0 && n.mantissa > 0 && n.mantissa < 2 ^ 63 then pure n.mantissa.toNat
+      else throw s!"invalid stored value for member_runner_diagnostics.{key}"
+    | _ => throw s!"invalid stored value for member_runner_diagnostics.{key}"
+  let id ← positive "diagnostic_id"
+  let source ← string "source"
+  unless ["event_writer", "observation", "deferred_input", "queue_housekeeping", "preview_sweep",
+      "input_result", "permission_answer", "shutdown"].contains source do
+    throw "invalid stored value for member_runner_diagnostics.source"
+  return ⟨id, runId, ⟨source, ← string "message", ← positive "count", ← string "first_at", ← string "last_at"⟩⟩
+
+private def recentDiagnostics (runId : Nat) (values : List Value) : Except String (List Value) := do
+  let rows ← values.mapM (diagnosticFields runId)
+  let ranked := rows.mergeSort (fun a b =>
+    a.item.lastAt > b.item.lastAt || (a.item.lastAt == b.item.lastAt && a.id >= b.id))
+  return (ranked.take 5).map fun row =>
+    let item := row.item
+    .obj [("source", .str item.source), ("message", .str item.message),
+      ("first_at", .str item.firstAt), ("last_at", .str item.lastAt), ("count", number item.count)]
+
 private def showOutput (host : CommonHost) (member : Broker.MemberRecord) (run : Option ShowRun)
     (observed : ShowEvidence) (explicit : Option String) (json : Bool) : Execution Unit := do
   let id := member.member.id
@@ -491,7 +529,7 @@ private def showOutput (host : CommonHost) (member : Broker.MemberRecord) (run :
   if let some entry := run then
     let view := entry.view
     request "read runner diagnostics" [toString view.id, "5"]
-    let diagnostics ← appResult observed.diagnostics
+    let diagnostics ← appResult (observed.diagnostics >>= recentDiagnostics view.id.toNat)
     let probe : ObservationProbe ← if ["running", "degraded"].contains view.status then do
       request "probe member health" [toString view.id, "1000"]
       pure (match observed.probe >>= validateHealth pane.agent entry with
@@ -501,7 +539,7 @@ private def showOutput (host : CommonHost) (member : Broker.MemberRecord) (run :
     delivery := probe.delivery.map (·, "live", entry.identity.database.canonicalPath)
     runtime := .obj (runtimeFields view ++ [("observation_probe", .str probe.label),
       ("observation", nullable Observation.value probe.observation), ("observation_error", nullable .str probe.error),
-      ("diagnostics", .arr (diagnostics.take 5))])
+      ("diagnostics", .arr diagnostics)])
     details := "\n" ++ runtimeLine view ++ observationSuffix probe
   else if member.kind == .director then
     delivery ← directorDelivery host member observed
@@ -597,9 +635,9 @@ private def removeDescriptor (observed : CreateEvidence) (descriptor : Option St
     Execution (List String) :=
   match descriptor with
   | none => pure []
-  | some path => cleanup "remove launch descriptor" [path] (observed.remove path)
+  | some path => cleanup "remove launch descriptor" [path] (observed.rollbackRemove path)
 
-private def compensate (observed : CreateEvidence) (id : Int) (descriptor : Option String)
+private def compensate (observed : CreateEvidence) (id : Int) (nonce : String) (descriptor : Option String)
     (pane : Option Storage.Pane) (owner : Option String) (diagnostics : List String)
     (failure : Failure) : Execution α := do
   let mut notes := diagnostics
@@ -607,8 +645,10 @@ private def compensate (observed : CreateEvidence) (id : Int) (descriptor : Opti
     notes := notes ++ (← cleanup "shutdown owned runner" [owner] (observed.shutdown owner))
   if let some pane := pane then
     let close := (observed.close pane).mapError (fun cause => s!"cleanup failed for pane {pane.paneId}: {cause}")
-    notes := notes ++ (← cleanup "close failed launch pane" [pane.windowId, pane.paneId] close)
-    notes := notes ++ (← cleanup "restore spawned window" [pane.windowId] (observed.restore pane))
+    let closeNotes ← cleanup "close failed launch pane" [pane.windowId, pane.paneId] close
+    notes := notes ++ closeNotes
+    if closeNotes.isEmpty then
+      notes := notes ++ (← cleanup "restore spawned window" [pane.windowId] (observed.restore pane))
   notes := notes ++ (← removeDescriptor observed descriptor)
   request "rollback member registration" [toString id]
   match observed.rollback with
@@ -617,7 +657,7 @@ private def compensate (observed : CreateEvidence) (id : Int) (descriptor : Opti
     match Broker.deregisterMember (← currentRows) id with
     | .error cause => notes := notes ++ [(brokerFailure cause).diagnostics]
     | .ok (rows, true) =>
-      let runs := rows.runs.map fun run => if run.member == id then
+      let runs := rows.runs.map fun run => if run.member == id && run.generation == nonce then
         {run with payload := run.payload ++ [.text "failed",
           .text (if notes.isEmpty then "complete" else "incomplete")]}
         else run
@@ -635,22 +675,29 @@ private def launch (host : CommonHost) (observed : CreateEvidence) (member : Sto
     (agent : Backend.Agent) (executable canonical nonce : String) (server : Multiplexer.Server)
     (slot : Multiplexer.SlotPlacement)
     (terminalSize : Nat × Nat) (forwarded : Option (String × String)) (prompt : Prompt)
-    (mode model effort : Option String) (registrationStarted : Nat) : Execution (Storage.Pane × RuntimeView) := do
+    (mode model effort : Option String) (registrationStarted : Nat) (allocated : Lifecycle.Ownership) :
+    Execution Storage.Pane := do
   let id := member.id
   let deadline := creationDeadline
   let times := observed.times
   let (registered, descriptor) ← try
     let registered ← phaseTime registrationStarted deadline times.registeredMs "member registration result"
+    let rows ← currentRows
+    let some intent := rows.latestRunIntent id | throw (Failure.missingEvidence "registered startup run")
+    unless allocated.database.canonicalPath == canonical && allocated.runId > 0 && allocated.epoch == 1 &&
+        allocated.kind == .creator && allocated.nonce == nonce && allocated.process.started == intent.owner do
+      throw (Failure.app "allocated creator run differs from the registered launch intent")
     let descriptor ← stepResult "prepare launch descriptor" [toString id] observed.descriptor
     pure (registered, descriptor)
-    catch failure => compensate observed id none none none [] failure
+    catch failure => compensate observed id nonce none none none [] failure
   let (_, child, spawnStarted) ← try
     let descriptorReady ← phaseTime registered deadline times.descriptorFinishedMs "launch descriptor"
     let (selection, child) ← appResult (Backend.launchArgv agent executable mode model effort
       (Multiplexer.paneName id member.name) (prompt.render id))
+    appResult (Lifecycle.validateChildInvocation child host.cwd forwarded.toList)
     let spawnStarted ← phaseTime descriptorReady deadline (some observed.spawnStartsMs) "member pane spawn"
     pure (selection, child, spawnStarted)
-    catch failure => compensate observed id (some descriptor) none none [] failure
+    catch failure => compensate observed id nonce (some descriptor) none none [] failure
   let runner := [host.canonicalExecutable, "--database-url", "sqlite:///" ++ canonical,
     "__member-run", "--descriptor", descriptor]
   let environment := (forwarded.map fun (key, value) => [key, value]).getD []
@@ -668,17 +715,27 @@ private def launch (host : CommonHost) (observed : CreateEvidence) (member : Sto
       let notes := match cause.cleanup with
         | some .unknown => ["pane ID unknown; pane cleanup unconfirmed"]
         | some (.closeFailed pane detail) => [s!"cleanup failed for pane {pane}: {detail}"]
-        | none | some .closed => []
-      compensate observed id (some descriptor) none none notes (Failure.app cause.message)
+        | none | some .closed | some (.restorationFailed ..) => []
+      let primary := match cause.cleanup with
+        | some (.restorationFailed ..) => cause.render
+        | _ => cause.message
+      compensate observed id nonce (some descriptor) none none notes (Failure.app primary)
   checkInterruption observed.killAt .spawned
   try withinDeadline trace.now deadline catch failure =>
-    compensate observed id (some descriptor) (some created) none [] failure
+    compensate observed id nonce (some descriptor) (some created) none [] failure
   request "await prepared" [descriptor, nonce, toString (deadline - trace.now)]
-  let owner ← match observed.prepared with
-    | .ok owner => pure owner
+  let binding ← match observed.prepared with
+    | .ok binding => pure binding
     | .error (cause, verifiedOwner) =>
-      compensate observed id (some descriptor) (some created) verifiedOwner [] (Failure.app cause)
+      compensate observed id nonce (some descriptor) (some created) verifiedOwner [] (Failure.app cause)
+  try appResult (Lifecycle.checkPrepared allocated created.paneId binding) catch failure =>
+    compensate observed id nonce (some descriptor) (some created) none [] failure
+  let owner := binding.owner.process.started
   try
+    let rows ← currentRows
+    let runs := rows.runs.map fun run => if run.member == id && run.generation == nonce then
+      {run with owner} else run
+    persist {rows with runs} "transfer creator ownership to runner"
     let prepared ← phaseTime trace.now deadline times.preparedMs "prepared runner reply"
     let _ ← stepResult "publish placement" [toString id, created.windowId, created.windowName, created.paneId]
       observed.published
@@ -687,20 +744,21 @@ private def launch (host : CommonHost) (observed : CreateEvidence) (member : Sto
     checkInterruption observed.killAt .published
     let published ← phaseTime prepared deadline times.publishedMs "placement publication result"
     let start ← phaseTime published deadline times.startMs "runner start"
-    let (elapsed, identity) ← stepResult "start and await started"
+    let (elapsed, reply, child, committed) ← stepResult "start and await started"
       [owner, nonce, toString (deadline - start)] observed.started
     withinDeadline (start + elapsed) deadline
-    if identity != owner then throw (Failure.app "runner did not start under the prepared identity")
+    appResult (Lifecycle.checkStarted binding reply child committed)
+    let rows ← currentRows
+    let runs := rows.runs.map fun run => if run.member == id && run.generation == nonce then
+      {run with payload := run.payload ++ [.text "started", .integer (Int.ofNat child.pid),
+        .text child.started]} else run
+    persist {rows with runs} "mark member started"
+    checkInterruption observed.killAt .started
+    let _ ← stepResult "remove launch descriptor" [descriptor] (observed.remove descriptor)
   catch failure =>
     if terminated failure then throw failure
-    compensate observed id (some descriptor) (some created) (some owner) [] failure
-  let rows ← currentRows
-  let runs := rows.runs.map fun run => if run.member == id then
-    {run with owner, payload := run.payload ++ [.text "started"]} else run
-  persist {rows with runs} "mark member started"
-  checkInterruption observed.killAt .started
-  let _ ← stepResult "remove launch descriptor" [descriptor] (observed.remove descriptor)
-  return (created, ← appResult observed.runtime)
+    compensate observed id nonce (some descriptor) (some created) (some owner) [] failure
+  return created
 
 structure LaunchIntent where
   database : String
@@ -737,7 +795,7 @@ structure LaunchIntent where
     observed.layoutLock
   unless locked && observed.lockWaitMs < 60000 do
     throw (Failure.app s!"fleet {fleetId} pane layout remained busy for 60 seconds; member was not created.")
-  let action : Execution Unit := do
+  let action : Execution (Option String × Except Failure Storage.MemberRow) := do
     checkInterruption observed.killAt .spanStarted
     let director ← brokerResult (Broker.directorPlacement (← currentRows) fleet)
     let _ ← stepResult "resolve placement multiplexer" [director.backend, director.server] observed.muxExecutable
@@ -756,51 +814,64 @@ structure LaunchIntent where
     let probeFinished ← clockSample impliedFinish observed.times.probeFinishedMs "native version probe result"
     unless probeFinished ≤ probeStart + probeBudget do
       throw (Failure.missingEvidence "native version probe result within its bound")
-    let version ← match Backend.interpretProbe backend observed.versionProbe with
-      | .ok version => pure (some version)
-      | .error cause =>
-        emitStderr (cause ++ "\n").toUTF8
-        pure none
-    let canonical ← stepResult "read canonical database identity" [observed.tentativeDatabase] observed.canonicalDatabase
-    request "canonicalize default database" [observed.defaultDatabase.path]
-    let database ← appResult (Config.spawnDatabase host.environment host.release.version canonical observed.defaultDatabase)
-    let prompt ← validated (parseSpawnPrompt body fleetId fleet.director backend.token database)
-    if database != "default" && !prompt.citesDatabase then
-      throw (Failure.app "the fleet database is not the default; the spawn prompt must include {database_url} so the member passes --database-url")
-    let _ ← stepResult "validate runtime artifact paths" [canonical] observed.artifactsCheck
-    let size ← if host.stdinTerminal then stepResult "read terminal size" [] observed.size else pure (24, 80)
-    let nonce ← stepResult "read launch nonce" [] observed.nonce
-    let creator ← stepResult "identify creator process" [] observed.creator
-    let registration : Broker.MemberRegistration := {
-      name := ← inv.requiredText "--name"
-      description := ← inv.requiredText "--description"
-      stamp := host.wallTime.stamp
-      target
-      allocation
-      generation := nonce
-      owner := creator
-      intent := (⟨canonical, policy, version⟩ : LaunchIntent).encode }
-    let registrationStarted ← phaseTime probeFinished deadline observed.times.registrationStartsMs
-      "member registration"
-    let _ ← stepResult "register pending member and run" [toString fleetId, slot.windowName] observed.registered
-    let (rows, member) ← brokerResult (Broker.registerMember (← currentRows) fleetId registration)
-    persist rows "register pending member and run"
-    checkInterruption observed.killAt .registered
-    let (_, run) ← launch host observed member backend executable canonical nonce server slot
-      size config.override prompt mode model effort registrationStarted
-    let memberRecord ← active (← currentRows) member.id
-    let pane := memberRecord.placement
-    if inv.flag "--json" then
-      emit host (.json (.obj [("member_id", number member.id), ("name", .str member.name),
-        ("registered_at", .str member.registeredAt), ("placement", placement pane),
-        ("runtime", .obj (runtimeFields run))]))
-    else emit host (.text (s!"{member.id} {member.name} backend={pane.agent} pane={paneLabel pane} window={window pane}\n" ++ runtimeLine run))
-  try
-    let _ ← withTerminationSpan observed.signalMask observed.deferTermination observed.deferredSignals action
-  catch failure =>
-    unless terminated failure do request "release fleet layout lock" [toString fleetId]
+    let (version, warning) := match Backend.interpretProbe backend observed.versionProbe with
+      | .ok version => (some version, none)
+      | .error cause => (none, some cause)
+    let result ← try
+      let canonical ← stepResult "read canonical database identity" [observed.tentativeDatabase] observed.canonicalDatabase
+      request "canonicalize default database" [observed.defaultDatabase.path]
+      let database ← appResult (Config.spawnDatabase host.environment host.release.version canonical observed.defaultDatabase)
+      let prompt ← validated (parseSpawnPrompt body fleetId fleet.director backend.token database)
+      if database != "default" && !prompt.citesDatabase then
+        throw (Failure.app "the fleet database is not the default; the spawn prompt must include {database_url} so the member passes --database-url")
+      let _ ← stepResult "validate runtime artifact paths" [canonical] observed.artifactsCheck
+      let size ← if host.stdinTerminal then stepResult "read terminal size" [] observed.size else pure (24, 80)
+      let nonce ← stepResult "read launch nonce" [] observed.nonce
+      let creator ← stepResult "identify creator process" [] observed.creator
+      let registration : Broker.MemberRegistration := {
+        name := ← inv.requiredText "--name"
+        description := ← inv.requiredText "--description"
+        stamp := host.wallTime.stamp
+        target
+        allocation
+        generation := nonce
+        owner := creator
+        intent := (⟨canonical, policy, version⟩ : LaunchIntent).encode }
+      let registrationStarted ← phaseTime probeFinished deadline observed.times.registrationStartsMs
+        "member registration"
+      let allocated ← stepResult "register pending member and run" [toString fleetId, slot.windowName]
+        observed.registered
+      let (rows, member) ← brokerResult (Broker.registerMember (← currentRows) fleetId registration)
+      persist rows "register pending member and run"
+      checkInterruption observed.killAt .registered
+      let _ ← launch host observed member backend executable canonical nonce server slot
+        size config.override prompt mode model effort registrationStarted allocated
+      pure (.ok member)
+      catch failure =>
+        if terminated failure then throw failure
+        pure (.error failure)
+    return (warning, result)
+  let release := request "release fleet layout lock" [toString fleetId]
+  let span ← try beginTerminationSpan observed.signalMask observed.deferTermination catch failure =>
+    release
     throw failure
-  request "release fleet layout lock" [toString fleetId]
+  let (warning, result) ← try action catch failure =>
+    unless terminated failure do
+      release
+      let _ ← restoreTermination span observed.deferredSignals
+    throw failure
+  release
+  let _ ← restoreTermination span observed.deferredSignals
+  if let some warning := warning then emitStderr (warning ++ "\n").toUTF8
+  let member ← liftExcept result
+  let run ← appResult observed.runtime
+  let memberRecord ← active (← currentRows) member.id
+  let pane := memberRecord.placement
+  if inv.flag "--json" then
+    emit host (.json (.obj [("member_id", number member.id), ("name", .str member.name),
+      ("registered_at", .str member.registeredAt), ("placement", placement pane),
+      ("runtime", .obj (runtimeFields run))]))
+  else emit host (.text (s!"{member.id} {member.name} backend={pane.agent} pane={paneLabel pane} window={window pane}\n" ++ runtimeLine run))
   return 0
 
 private def deleteOutput (host : CommonHost) (id : Int) (status : String) (json : Bool) : Execution Nat := do
@@ -813,15 +884,12 @@ private def deregister (id : Int) : Execution Unit := do
   unless deleted do throw (Failure.app s!"Member {id} not found")
   persist rows "deregister member"
 
-private def requireStable (success : Bool) (stage : String) : Execution Unit := do
-  unless success do throw (Failure.app ("member placement or runtime ownership changed " ++ stage))
-
 private def selectedDeletionRun (member : Broker.MemberRecord) : Execution (Option Events.Run) := do
   let id := member.member.id
   let rows ← currentRows
   let runtime := (← get).runtime.filterMap fun current =>
     if Int.ofNat current.run.memberId == id then some current.run else none
-  let some intent := rows.runs.reverse.find? (·.member == id) | do
+  let some intent := rows.latestRunIntent id | do
     unless runtime.isEmpty do
       throw (Failure.app "member runtime is missing from the locked registry")
     return none
@@ -835,6 +903,71 @@ private def selectedDeletionRun (member : Broker.MemberRecord) : Execution (Opti
     unless run.owner.database.canonicalPath == database do
       throw (Failure.app "registered member runtime database changed")
   return some run
+
+structure DeletionTarget where
+  member : Broker.MemberRecord
+  run : Option Events.Run
+
+def deletionTarget (id : Int) : Execution DeletionTarget := do
+  let member ← active (← currentRows) id
+  return ⟨member, ← selectedDeletionRun member⟩
+
+def TeardownRead.apply : TeardownRead → Execution Unit
+  | .unchanged => pure ()
+  | .fresh rows runtime => modify fun current => {current with storage := rows, runtime}
+
+private def sameRunIdentity (expected current : Events.Run) : Bool :=
+  expected.owner == current.owner && expected.memberId == current.memberId &&
+    expected.fleetId == current.fleetId && expected.directorId == current.directorId &&
+    expected.backend == current.backend
+
+def DeletionTarget.matches (expected current : DeletionTarget) : Bool :=
+  expected.member.member.id == current.member.member.id &&
+    expected.member.member.fleet == current.member.member.fleet &&
+    expected.member.kind == current.member.kind && expected.member.placement == current.member.placement &&
+    match expected.run, current.run with
+    | none, none => true
+    | some expected, some current => sameRunIdentity expected current
+    | _, _ => false
+
+def DeletionTarget.revalidate (target : DeletionTarget) (read : TeardownRead)
+    (stage : String) : Execution DeletionTarget := do
+  read.apply
+  let fresh ← deletionTarget target.member.member.id
+  unless target.matches fresh do
+    throw (Failure.app ("member placement or runtime ownership changed " ++ stage))
+  return fresh
+
+def DeletionTarget.revalidateClosedPane (target : DeletionTarget) (read : TeardownRead)
+    (pane : String) : Execution Unit := do
+  try
+    let _ ← target.revalidate read "after pane close"
+  catch failure =>
+    let cause := (failure.diagnostics.drop 7).trimAscii.toString
+    throw (Failure.app s!"pane {pane} was closed, but deregister failed: {cause}")
+
+def liveDeletionOwner (run : Events.Run) (process : Except String Lifecycle.ProcessEvidence) :
+    Execution Bool := do
+  if run.status.terminal then return false
+  request "verify runtime owner" [toString run.memberId]
+  return Lifecycle.maySignal run.owner.process (← appResult process) true
+
+def recoverDeletionTarget (target : DeletionTarget) (recovery : TeardownRecovery) :
+    Execution DeletionTarget := do
+  let .recovered read := recovery |
+    throw (Failure.app "member recovery remains incomplete; inspect with cafleet doctor")
+  read.apply
+  let recovered ← deletionTarget target.member.member.id
+  let (some expected, some current) := (target.run, recovered.run) |
+    throw (Failure.app "recovery completion does not match the pinned deletion target")
+  let owner := current.owner
+  let updatedOwner := {expected.owner with epoch := owner.epoch, kind := owner.kind, process := owner.process}
+  unless current.status.terminal &&
+      sameRunIdentity {expected with owner := updatedOwner} current &&
+      (owner == expected.owner || (owner.epoch == expected.owner.epoch + 1 && owner.kind == .reconciler)) &&
+      ({target with run := some current}).matches recovered do
+    throw (Failure.app "recovery completion does not match the pinned deletion target")
+  return recovered
 
 private def shutdownMember (selected : Events.Run) (id : Int) (observed : DeleteEvidence)
     (now deadline : Nat) : Execution Nat := do
@@ -854,32 +987,27 @@ private def shutdownMember (selected : Events.Run) (id : Int) (observed : Delete
     throw (Failure.app (s!"member {id} child cleanup remains unconfirmed: " ++
       String.intercalate "; " outcome.diagnostics ++ "; inspect with cafleet doctor"))
 
-private def closeMember (member : Broker.MemberRecord) (pane : Storage.Pane)
-    (run : Option Events.Run) (observed : DeleteEvidence) (killAt : Option DeleteInterruption)
+private def closeMember (target : DeletionTarget) (pane : Storage.Pane)
+    (observed : DeleteEvidence) (killAt : Option DeleteInterruption)
     (started deadline : Nat) :
     Execution Unit := do
-  let id := member.member.id
+  let id := target.member.member.id
   let times := observed.times
   let mut now ← phaseTime started deadline times.cleanupMs "member cleanup"
   request "revalidate member before cleanup" [toString id]
-  requireStable observed.beforeCleanup "before cleanup"
-  if let some selected := run then
-    let some status := observed.runStatus | throw (Failure.app "registered member runtime status is unavailable")
-    unless status == selected.status do
-      throw (Failure.app "member runtime status differs from the locked run")
-    if !selected.status.terminal && observed.liveOwner then
+  let mut pinned ← target.revalidate observed.reads.beforeCleanup "before cleanup"
+  if let some selected := pinned.run then
+    if ← liveDeletionOwner selected observed.ownerProcess then
       now ← shutdownMember selected id observed now deadline
     now ← phaseTime now deadline times.recoveryStartsMs "runtime recovery"
     request "revalidate member before recovery" [toString id]
-    unless observed.beforeRecovery do throw (Failure.app "member runtime ownership changed during cleanup")
+    pinned ← pinned.revalidate observed.reads.beforeRecovery "during cleanup"
     let recovered ← stepResult "recover member runtime" [toString id, toString (deadline - now)] observed.recovery
     now ← phaseTime now deadline times.recoveryFinishedMs "runtime recovery result"
-    unless recovered do throw (Failure.app "member recovery remains incomplete; inspect with cafleet doctor")
-  else if observed.runStatus.isSome then
-    throw (Failure.app "member runtime status has no registered run")
+    pinned ← recoverDeletionTarget pinned recovered
   now ← phaseTime now deadline times.closeStartsMs "member pane close"
   request "revalidate member before pane close" [toString id]
-  requireStable observed.beforeClose "before pane close"
+  let _ ← pinned.revalidate observed.reads.beforeClose "before pane close"
   let _ ← stepResult "close member pane" [pane.windowId, pane.paneId, toString (deadline - now)]
     (observed.close.mapError fun cause => s!"pane {pane.paneId} could not be closed: {cause}. Verify with 'cafleet doctor'.")
   checkInterruption killAt .paneClosed
@@ -887,8 +1015,8 @@ private def closeMember (member : Broker.MemberRecord) (pane : Storage.Pane)
   let finalization ← clockSample closed times.finalizationStartsMs "member deregistration"
   let finalizationDeadline := max deadline (finalization + 1000)
   request "finalize member deletion" [toString id, toString finalizationDeadline]
-  requireStable observed.afterClose "after pane close"
   let finalizationError := fun cause => s!"pane {pane.paneId} was closed, but deregister failed: {cause}"
+  pinned.revalidateClosedPane observed.reads.afterClose pane.paneId
   let _ ← appResult (observed.finalize.mapError finalizationError)
   let finalized ← clockSample finalization times.finalizationFinishedMs "member deregistration result"
   if finalized ≥ finalizationDeadline then
@@ -912,10 +1040,11 @@ private def rejectDirector (member : Broker.MemberRecord) : Execution Unit := do
   if member.kind == .director then
     throw (Failure.app "cannot deregister the root Director; use 'cafleet fleet delete' instead")
 
-private def closeWithLayout (member : Broker.MemberRecord) (pane : Storage.Pane)
-    (run : Option Events.Run) (observed : DeleteEvidence) (killAt : Option DeleteInterruption)
+private def closeWithLayout (target : DeletionTarget) (pane : Storage.Pane)
+    (observed : DeleteEvidence) (killAt : Option DeleteInterruption)
     (lockedAt deadline : Nat) :
     Execution Unit := do
+  let member := target.member
   request "resolve placement multiplexer" [member.placement.backend, member.placement.server]
   let started ← phaseTime lockedAt deadline observed.times.layoutStartsMs "member layout lock"
   let fleet := member.member.fleet
@@ -924,7 +1053,7 @@ private def closeWithLayout (member : Broker.MemberRecord) (pane : Storage.Pane)
     throw (Failure.app s!"fleet {fleet} pane layout remained busy for 60 seconds; member was not deleted.")
   let acquired := started + wait
   let extended := Multiplexer.Lock.deletionDeadline deadline started acquired
-  try closeMember member pane run observed killAt acquired extended catch failure =>
+  try closeMember target pane observed killAt acquired extended catch failure =>
     unless terminated failure do request "release fleet layout lock" [toString fleet]
     throw failure
   request "release fleet layout lock" [toString fleet]
@@ -934,22 +1063,6 @@ private def deletionSpan (termination : DeleteTermination) (index : Nat) (stable
   let observed := termination.observations.find? (·.attempt == index)
   ((observed.bind (·.maskSetup)).getD termination.deferTermination,
     (observed.map (·.deferredSignals)).getD [] ++ if stable then termination.deferredSignals else [])
-
-private def deletionRun (rows : Storage.Rows) (id : Int) : Option (String × String) :=
-  (rows.runs.reverse.find? (·.member == id)).map fun run => (run.generation, run.owner)
-
-private def recheckDeletion (initial : Storage.Rows) (member : Broker.MemberRecord)
-    (observed : DeleteEvidence) (attempt : LockAttempt) (index : Nat) : Execution Bool := do
-  let id := member.member.id
-  request (if member.placement.pane.isSome then "revalidate locked member" else "revalidate pending member")
-    [toString id]
-  if let some (_, rows) := observed.recheckedRows.find? (·.1 == index) then
-    modify fun state => {state with storage := rows}
-    let fresh ← active rows id
-    return fresh.member.fleet == member.member.fleet && fresh.kind == member.kind &&
-      fresh.placement == member.placement && deletionRun rows id == deletionRun initial id
-  if index > 0 then throw (Failure.missingEvidence "fresh member, placement and run on deletion retry")
-  return attempt.sameIdentity
 
 private def deleteWithRetries (id : Int) (observed : DeleteEvidence)
     (termination : DeleteTermination) : Execution String := do
@@ -961,8 +1074,8 @@ private def deleteWithRetries (id : Int) (observed : DeleteEvidence)
     if attempt.timeMs ≥ deadline then throw busy
     unless attempt.timeMs >= next do throw (Failure.missingEvidence "pane lock retry timing")
     request "read member deletion target" [toString id, toString deadline]
-    let initial ← currentRows
-    let member ← active initial id
+    let target ← deletionTarget id
+    let member := target.member
     let pane := member.placement.pane
     let acquired ← match pane with
       | some pane => do
@@ -970,16 +1083,20 @@ private def deleteWithRetries (id : Int) (observed : DeleteEvidence)
           attempt.acquired
       | none => pure true
     if acquired then
-      let (setup, signals) := deletionSpan termination index attempt.sameIdentity
+      let (setup, signals) := deletionSpan termination index (index + 1 == observed.paneLocks.length)
       let (done, restored) ← try
         withTerminationSpan mask setup signals do
           checkInterruption termination.killAt .spanStarted
-          unless ← recheckDeletion initial member observed attempt index do return none
+          request (if pane.isSome then "revalidate locked member" else "revalidate pending member") [toString id]
+          let some read := observed.rechecks.lookup index |
+            throw (Failure.missingEvidence "fresh member, placement and run after pane lock")
+          read.apply
+          let fresh ← deletionTarget id
+          unless target.matches fresh do return none
           rejectDirector member
           match pane with
           | some pane =>
-            let run ← selectedDeletionRun member
-            closeWithLayout member pane run observed termination.killAt attempt.timeMs deadline
+            closeWithLayout fresh pane observed termination.killAt attempt.timeMs deadline
             return some (pane.paneId ++ " (killed)")
           | none =>
             deregister id
@@ -992,8 +1109,11 @@ private def deleteWithRetries (id : Int) (observed : DeleteEvidence)
       mask := restored
       for held in pane.toList do request "release pane input lock" [held.paneId]
       if let some status := done then return status
-    next := min deadline (attempt.timeMs + 50)
-    request "wait for member deletion retry" [toString next]
+    if acquired then
+      next := attempt.timeMs
+    else
+      next := min deadline (attempt.timeMs + 50)
+      request "wait for member deletion retry" [toString next]
     if next == deadline then throw busy
   throw (Failure.missingEvidence "member deletion lock attempt through the original deadline")
 
@@ -1002,7 +1122,7 @@ private def deleteWithRetries (id : Int) (observed : DeleteEvidence)
   let member ← active (← currentRows) id
   let termination := evidence.deleteTermination id
   if let some observed := evidence.delete id then
-    if member.placement.pane.isSome || !observed.paneLocks.isEmpty then
+    if member.placement.pane.isSome || !observed.paneLocks.isEmpty || !observed.rechecks.isEmpty then
       let status ← deleteWithRetries id observed termination
       return ← deleteOutput host id status (inv.flag "--json")
   match member.placement.pane with
@@ -1028,3 +1148,7 @@ def execute (host : CommonHost) (evidence : Evidence) (inv : Invocation) : Execu
 attribute [spec_entry] parseSpawnPrompt Prompt.render placement roster execute
 
 end Cli.Member
+
+attribute [guide_entry] Cli.Member.roster Cli.Member.placement Cli.Member.execute Cli.Member.create
+  Cli.Member.LaunchIntent.encode Cli.Member.delete Cli.Member.showMember Cli.Member.parseSpawnPrompt
+  Cli.Member.Prompt.render
