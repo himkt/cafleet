@@ -542,8 +542,65 @@ def observationMatches (identities : List (String × ByteArray)) (expected : Lis
   decide ((identities.map Prod.fst).Nodup) && expected.length == actual.length &&
     (expected.zip actual).all (fun (wanted, received) => fieldMatches identities wanted received)
 
+section PublicationRegression
+
+private def releaseExecutable : ByteArray := "123".toUTF8
+
+private def bottleExecutable : PackageMember :=
+  ⟨"cafleet/1.2.3/bin/cafleet", .regular, 0x1ED, releaseExecutable⟩
+
+private def releaseBottle : Package := {
+  name := "cafleet-1.2.3.arm64_sonoma.bottle.tar.gz"
+  members := [⟨"cafleet", .directory, 0x1ED, ByteArray.empty⟩,
+    ⟨"cafleet/1.2.3", .directory, 0x1ED, ByteArray.empty⟩,
+    ⟨"cafleet/1.2.3/bin", .directory, 0x1ED, ByteArray.empty⟩, bottleExecutable]
+}
+
+private def releasePublication : Publication := {
+  target := ⟨"aarch64-apple-darwin", "arm64_sonoma"⟩
+  build := {
+    exitCode := 0, executable := releaseExecutable, embedded := ⟨ByteArray.empty, [], [], []⟩
+    versionOutput := "cafleet 1.2.3\n".toUTF8, readPaths := [], availablePaths := []
+    availableTools := [], executedTools := [], automaticProvisioning := false
+  }
+  archive := some {
+    name := "cafleet-v1.2.3-aarch64-apple-darwin.tar.gz"
+    members := [⟨"cafleet", .regular, 0x1ED, releaseExecutable⟩]
+  }
+  bottle := some releaseBottle
+  versionExitCode := 0
+}
+
+private def rejectedBottle (bottle : Option Package) : Bool :=
+  !(checkPublication "1.2.3" { releasePublication with bottle }).isOk
+
+private def replaceBottleExecutable (member : PackageMember) : Package :=
+  { releaseBottle with members := releaseBottle.members.map fun original =>
+    if original.path == bottleExecutable.path then member else original }
+
+#guard (checkPublication "1.2.3" releasePublication).isOk
+#guard rejectedBottle none
+#guard rejectedBottle (some (replaceBottleExecutable { bottleExecutable with bytes := "altered".toUTF8 }))
+#guard rejectedBottle (some (replaceBottleExecutable { bottleExecutable with mode := 0x1A4 }))
+#guard rejectedBottle (some (replaceBottleExecutable { bottleExecutable with kind := .other }))
+#guard rejectedBottle (some { releaseBottle with members := releaseBottle.members ++ [bottleExecutable] })
+#guard rejectedBottle (some { releaseBottle with members :=
+  ⟨"cafleet/unexpected", .directory, 0x1ED, ByteArray.empty⟩ :: releaseBottle.members })
+#guard rejectedBottle (some { releaseBottle with name := "cafleet-1.2.3.arm64_linux.bottle.tar.gz" })
+#guard !(checkPublication "1.2.3" { releasePublication with archive := none }).isOk
+#guard !(checkPublication "1.2.3" { releasePublication with versionExitCode := 1 }).isOk
+#guard !(checkPublication "1.2.3" { releasePublication with
+  build := { releasePublication.build with versionOutput := "cafleet 1.2.3".toUTF8 } }).isOk
+
+end PublicationRegression
+
 attribute [spec_entry] collectAssets embed versionLine archiveName packageMatches buildMatches
   setupPlan applySetupEffects installedFiles setupMatches Accepts hostSupports responsibilityOwner
   observationMatches
 
 end Release
+
+attribute [guide_entry] Release.hostSupports Release.collectAssets Release.embed Release.setupPlan
+  Release.applySetupEffects Release.installedFiles Release.responsibilityOwner Release.versionLine
+  Release.archiveName Release.packageMatches Release.buildMatches Release.setupMatches
+  Release.Accepts
