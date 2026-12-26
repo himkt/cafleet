@@ -1714,6 +1714,39 @@ exec /bin/sleep 8"#,
         (String::from_utf8(out.stdout).unwrap(), stderr)
     }
 
+    #[test]
+    fn member_list_emits_no_partial_roster_when_activity_cannot_be_read() {
+        let cases = [
+            (
+                "missing activity relation",
+                "DROP TABLE messages",
+                "no such table: messages",
+            ),
+            (
+                "invalid activity maximum",
+                "UPDATE messages SET created_at='invalid'",
+                "invalid stored value for messages.created_at",
+            ),
+        ];
+        for (name, damage, expected) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let mut conn = initialized_file_conn(&dir);
+            let (fleet, _) = create_fleet_fixture(&mut conn, "roster");
+            let worker = register(&mut conn, fleet, "worker", Some("%2"));
+            broker::send_message(&mut conn, worker, worker, "activity").unwrap();
+            conn.execute_batch(damage).unwrap();
+            let id = fleet.to_string();
+            for args in [
+                vec!["member", "list", &id],
+                vec!["member", "list", &id, "--json"],
+            ] {
+                let (stdout, stderr) = cli(&conn, &args, 1);
+                assert!(stdout.is_empty(), "{name}: {stdout}");
+                assert!(stderr.contains(expected), "{name}: {stderr}");
+            }
+        }
+    }
+
     fn check_key(key: &str, verb: &str, run: i64) {
         let nonce = key.strip_prefix(&format!("{verb}:{run}:")).unwrap();
         assert_eq!(nonce.len(), 64);

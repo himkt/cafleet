@@ -1834,6 +1834,58 @@ esac"#,
     }
 
     #[test]
+    fn doctor_round_trips_the_database_path_and_probes_path_entries_as_os_strings() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let original = installed(home.path());
+        let path = original.with_file_name("team\nregistry.db");
+        fs::rename(&original, &path).unwrap();
+        let bin = home.path().join("bin");
+        let raw_bin = home
+            .path()
+            .join(OsString::from_vec(b"native-\xff".to_vec()));
+        let version = match fs::create_dir(&raw_bin) {
+            Ok(()) => {
+                executable_stub(
+                    &raw_bin,
+                    "codex",
+                    "test \"$1\" = '--version' || exit 2\necho 0.177.5",
+                );
+                "0.177.5"
+            }
+            Err(error) if error.raw_os_error() == Some(nix::libc::EILSEQ) => "0.177.4",
+            Err(error) => panic!("create native executable directory: {error}"),
+        };
+        let search_path = std::env::join_paths([raw_bin, bin]).unwrap();
+        let run = |format| {
+            let mut command = doctor_command(&path, format, None);
+            command.env("PATH", &search_path);
+            let output = run_test_child(&mut command, test_path!(doctor_child));
+            doctor_output(output, 0, "LF database path and native PATH")
+        };
+        let checks: Vec<Value> = serde_json::from_str(&run(DoctorFormat::Json)).unwrap();
+        let detail = |name| {
+            checks.iter().find(|check| check["name"] == name).unwrap()["detail"]
+                .as_str()
+                .unwrap()
+        };
+        let expected = format!("cafleet {} at {}", crate::cli::VERSION, path.display());
+        assert_eq!(detail("database"), expected);
+        assert_eq!(
+            detail("codex.version"),
+            format!("{version} supports Director PTY delivery")
+        );
+        let text = run(DoctorFormat::Text);
+        assert!(
+            text.lines()
+                .any(|line| line == format!("ok database: {}", expected.replace('\n', "\\n")))
+        );
+        assert!(!text.contains("team\nregistry.db"));
+    }
+
+    #[test]
     fn doctor_names_damaged_assets_and_the_backend_to_reinstall() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
@@ -2153,6 +2205,43 @@ esac"#,
             checks[1].detail.contains("geometry=unavailable"),
             "{checks:?}"
         );
+    }
+
+    #[test]
+    fn doctor_uses_the_latest_run_before_filtering_terminal_members() {
+        use crate::broker::runtime::test_support::{Fixture as Runs, create_run};
+
+        let home = tempfile::tempdir().unwrap();
+        let path = installed(home.path());
+        let settings = Settings::for_database(&path);
+        let mut conn = crate::db::connect(&settings.database_url).unwrap();
+        let (fleet, director) =
+            crate::broker::fleets::test_support::create_fleet_fixture(&mut conn, "doctor-runs");
+        let register = crate::broker::members::test_support::register;
+        let worker = register(&mut conn, fleet, "worker", Some("%2"));
+        let pending = register(&mut conn, fleet, "pending", None);
+        let mut spec = Runs::spec(&conn, fleet, director, worker);
+        let prior = create_run(&mut conn, &spec).unwrap();
+        let fail = "UPDATE member_runs SET status='failed' WHERE run_id=?1";
+        conn.execute(fail, [prior.run_id]).unwrap();
+        spec.launch_nonce = "b".repeat(64);
+        spec.runtime_path.push_str("-new");
+        let current = create_run(&mut conn, &spec).unwrap();
+        conn.execute(fail, [current.run_id]).unwrap();
+        conn.execute(
+            "UPDATE member_runs SET status='starting' WHERE run_id=?1",
+            [prior.run_id],
+        )
+        .unwrap();
+
+        let checks = rows(&path, 0);
+        for member in [worker, pending] {
+            let prefix = format!("member.{member}.");
+            assert!(
+                checks.iter().all(|check| !check["name"].as_str().unwrap().starts_with(&prefix)),
+                "{checks:?}"
+            );
+        }
     }
 
     #[test]

@@ -3852,6 +3852,62 @@ mod tests {
             }
         }
 
+        #[test]
+        fn hidden_runner_rejects_invalid_spawn_data_before_transferring_ownership() {
+            use crate::runtime::artifacts::DESCRIPTOR_LIMIT;
+
+            let cases = [
+                ("environment key", "invalid native environment override"),
+                (
+                    "descriptor size",
+                    "launch descriptor exceeds private size limit",
+                ),
+            ];
+            for (name, expected) in cases {
+                let mut fixture = crate::runtime::test_support::Fixture::new();
+                let artifacts = fixture.artifacts();
+                let path = &artifacts.paths.descriptor;
+                let mut descriptor = LaunchDescriptor::new(&fixture.run, fixture.spec()).unwrap();
+                artifacts.write_descriptor(&descriptor).unwrap();
+                if name == "environment key" {
+                    descriptor
+                        .spawn
+                        .environment
+                        .push(("A=B".into(), "private-value".into()));
+                    std::fs::write(path, serde_json::to_vec(&descriptor).unwrap()).unwrap();
+                } else {
+                    let mut bytes = std::fs::read(path).unwrap();
+                    bytes.resize(usize::try_from(DESCRIPTOR_LIMIT + 1).unwrap(), b' ');
+                    std::fs::write(path, bytes).unwrap();
+                }
+                let before = storage::get_run(&fixture.conn, fixture.run.run_id).unwrap();
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args(["--exact", service_child_path(), "--nocapture"])
+                    .env_remove(SERVICES_ENV)
+                    .env(DESCRIPTOR_ENV, path)
+                    .env(
+                        DATABASE_ENV,
+                        format!("sqlite:///{}", fixture.conn.path().unwrap()),
+                    );
+                let output = child.output().unwrap();
+                assert_eq!(output.status.code(), Some(1), "{name}");
+                let stderr = String::from_utf8(output.stderr).unwrap();
+                assert_eq!(
+                    stderr,
+                    format!("service child runner failed: {expected}\n"),
+                    "{name}"
+                );
+                assert_eq!(
+                    storage::get_run(&fixture.conn, before.run_id).unwrap(),
+                    before,
+                    "{name}"
+                );
+                assert!(!artifacts.paths.control_socket.exists(), "{name}");
+                assert!(path.is_file(), "{name}");
+            }
+        }
+
         #[cfg(target_os = "macos")]
         #[test]
         fn darwin_child_start_identity_preserves_raw_timeval_precision() {

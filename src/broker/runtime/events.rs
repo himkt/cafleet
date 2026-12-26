@@ -1685,6 +1685,62 @@ mod tests {
     }
 
     #[test]
+    fn historical_result_keeps_its_original_owner_and_receipt_after_later_activity() {
+        let mut fixture = Fixture::new();
+        let owner = fixture.activate();
+        let old = fixture.stopped(&owner, "historical", InputKind::Prompt);
+        let original = insert(&mut fixture, &stopped_result(owner.run_id, old));
+        let message_id = original.message_id.unwrap();
+        let original_message = crate::broker::get_message(&fixture.conn, message_id).unwrap();
+
+        fixture.reconcile_submitted(&owner, old);
+        let later = opening(owner.run_id, 2, 1, metadata());
+        insert(&mut fixture, &later);
+        let newer = fixture.stopped(&owner, "current", InputKind::Exec);
+        let reader = fixture.reopen();
+        assert_eq!(
+            first_uncertain_ordinary_input(&reader, owner.run_id).unwrap(),
+            Some(newer)
+        );
+        let historical = get_event(&reader, original.event_id).unwrap();
+        assert_eq!(historical.event, original);
+        assert!(historical.interaction.is_none());
+        assert_eq!(
+            crate::broker::get_message(&reader, message_id).unwrap(),
+            original_message
+        );
+
+        let (_, foreign) =
+            crate::broker::fleets::test_support::create_fleet_fixture(&mut fixture.conn, "foreign");
+        fixture
+            .conn
+            .execute(
+                "UPDATE messages SET to_member_id=?1 WHERE message_id=?2",
+                params![foreign, message_id],
+            )
+            .unwrap();
+        let failure = get_event(&reader, original.event_id)
+            .err()
+            .expect("mismatched notification owner");
+        assert!(
+            failure
+                .message()
+                .contains("event/message association mismatch")
+        );
+        fixture
+            .conn
+            .execute(
+                "DELETE FROM member_input_operations WHERE input_id=?1",
+                [old],
+            )
+            .unwrap();
+        let missing = get_event(&reader, original.event_id)
+            .err()
+            .expect("missing historical receipt");
+        assert_eq!(missing.message(), format!("Input {old} not found"));
+    }
+
+    #[test]
     fn matching_inbox_bytes_cannot_override_the_receipt_status_or_cause() {
         let mut fixture = Fixture::new();
         let owner = fixture.activate();
