@@ -83,27 +83,81 @@ mod tests {
     use crate::config::Settings;
 
     #[test]
-    fn show_reports_invalid_utf8_with_the_stored_field_name() {
-        let mut fixture = crate::broker::runtime::test_support::Fixture::new();
-        let id = crate::broker::send_message(
-            &mut fixture.conn,
-            fixture.director,
-            fixture.member,
-            "message with a corrupt timestamp",
-        )
-        .unwrap()
-        .message_id;
+    fn send_with_missing_messages_table_reports_failure_before_commit_or_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = crate::db::test_support::initialized_file_conn(&dir);
+        let (_, member) =
+            crate::broker::fleets::test_support::create_fleet_fixture(&mut conn, "send");
+        conn.execute_batch("DROP TABLE messages").unwrap();
+        let path = conn.path().unwrap();
+        let settings = Settings::for_database(std::path::Path::new(path));
+        let trace = dir.path().join("message-send.sql");
+        std::fs::write(&trace, "").unwrap();
+        let member = member.to_string();
+        let (output, _) = isolated_cli_with(
+            &settings,
+            &[
+                "message",
+                "send",
+                "--from-member-id",
+                &member,
+                "--to-member-id",
+                &member,
+                "test",
+                "--json",
+            ],
+            &[],
+            &[("CAFLEET_TEST_SQL_TRACE", trace.to_str().unwrap())],
+        );
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("no such table: messages"), "{stderr}");
+        let sql = std::fs::read_to_string(trace).unwrap();
+        let transactions = sql
+            .lines()
+            .map(str::trim)
+            .filter(|line| {
+                line.starts_with("BEGIN") || line.starts_with("COMMIT") || line.starts_with("ROLLBACK")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(transactions, ["BEGIN IMMEDIATE", "ROLLBACK"], "{sql}");
+        let reader = rusqlite::Connection::open(path).unwrap();
         assert_eq!(
-            fixture
-                .conn
-                .execute(
-                    "UPDATE messages SET created_at=CAST(X'80' AS TEXT) WHERE message_id=?1",
-                    [id],
-                )
+            reader
+                .query_row("SELECT cafleet_version FROM cafleet_database", [], |row| {
+                    row.get::<_, String>(0)
+                })
                 .unwrap(),
+            crate::cli::VERSION
+        );
+        assert!(crate::db::test_support::table_rows(
+            &reader,
+            "SELECT name FROM sqlite_schema WHERE name='messages'"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn show_reports_invalid_utf8_with_the_stored_field_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = crate::db::test_support::initialized_file_conn(&dir);
+        let (fleet, from) =
+            crate::broker::fleets::test_support::create_fleet_fixture(&mut conn, "show");
+        let to =
+            crate::broker::members::test_support::register(&mut conn, fleet, "recipient", None);
+        let id = crate::broker::send_message(&mut conn, from, to, "test")
+            .unwrap()
+            .message_id;
+        assert_eq!(
+            conn.execute(
+                "UPDATE messages SET created_at=CAST(X'80' AS TEXT) WHERE message_id=?1",
+                [id],
+            )
+            .unwrap(),
             1
         );
-        let settings = Settings::for_database(std::path::Path::new(fixture.conn.path().unwrap()));
+        let settings = Settings::for_database(std::path::Path::new(conn.path().unwrap()));
         let id = id.to_string();
         for (format, options) in [("text", &[][..]), ("JSON", &["--json"][..])] {
             let mut args = vec!["message", "show", &id];

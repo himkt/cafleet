@@ -988,20 +988,46 @@ mod tests {
             let initializers = [0, 1].map(|_| {
                 scope.spawn(|| {
                     let mut conn = connect(&url).unwrap();
+                    assert_eq!(classify_schema(&conn).unwrap(), Classification::Missing);
                     barrier.wait();
-                    initialize(&mut conn, &url)
+                    initialize(&mut conn, &url).unwrap()
                 })
             });
             initializers.map(|initializer| initializer.join().unwrap())
         });
-        for (initializer, result) in results.iter().enumerate() {
-            assert!(result.is_ok(), "initializer {initializer}: {result:?}");
-        }
+        assert!(matches!(
+            results,
+            [Initialization::Applied, Initialization::AlreadyCurrent]
+                | [Initialization::AlreadyCurrent, Initialization::Applied]
+        ));
         let conn = connect(&url).unwrap();
         assert_eq!(rows(&conn, "SELECT * FROM cafleet_database").len(), 1);
         classify_selected_schema(&conn, &url)
             .require_current()
             .unwrap();
+    }
+
+    #[test]
+    fn invalid_candidate_rolls_back_identity_schema_and_version_before_retry() {
+        let mut conn = memory_conn();
+        let catalog = "SELECT type, name, sql FROM sqlite_schema ORDER BY name";
+        let before = rows(&conn, catalog);
+        let rejected = initialize_with(&mut conn, IN_MEMORY_LABEL, |candidate| {
+            assert!(!candidate.is_autocommit());
+            assert_eq!(integer(candidate, "PRAGMA application_id"), APPLICATION_ID);
+            assert_eq!(integer(candidate, "SELECT count(*) FROM cafleet_database"), 1);
+            Err(CafleetError::App("invalid setup candidate".into()))
+        })
+        .unwrap_err();
+        assert_eq!(rejected.message(), "invalid setup candidate");
+        assert!(conn.is_autocommit());
+        assert_eq!(integer(&conn, "PRAGMA application_id"), 0);
+        assert_eq!(rows(&conn, catalog), before);
+        assert!(matches!(
+            initialize(&mut conn, IN_MEMORY_LABEL).unwrap(),
+            Initialization::Applied
+        ));
+        assert_eq!(integer(&conn, "SELECT count(*) FROM cafleet_database"), 1);
     }
 
     #[test]

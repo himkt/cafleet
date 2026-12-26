@@ -308,6 +308,66 @@ mod tests {
     const WRITTEN: &str = "2026-12-19T12:00:01+00:00";
     const COMPLETED: &str = "2026-12-19T12:00:02+00:00";
 
+    #[test]
+    fn insert_failure_rolls_back_only_when_sqlite_leaves_the_transaction_active() {
+        use crate::db::test_support::table_rows;
+        use rusqlite::types::Value;
+
+        for (action, active, fail_cleanup) in [
+            ("FAIL", true, false),
+            ("ROLLBACK", false, false),
+            ("FAIL", true, true),
+        ] {
+            let case = format!("RAISE({action}), cleanup fault={fail_cleanup}");
+            let dir = tempfile::tempdir().unwrap();
+            let mut conn = initialized_file_conn(&dir);
+            let (_, member) = create_fleet_fixture(&mut conn, "sender");
+            let original = send_message(&mut conn, member, member, "existing message").unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE insert_effects(body TEXT);
+                 CREATE TRIGGER fail_message BEFORE INSERT ON messages BEGIN
+                   INSERT INTO insert_effects VALUES (NEW.text);
+                   SELECT RAISE({action}, 'message insert failed');
+                 END;"
+            ))
+            .unwrap();
+            let reader = Connection::open(conn.path().unwrap()).unwrap();
+            let before = table_rows(&reader, "SELECT * FROM messages ORDER BY message_id");
+            let effects = "SELECT body FROM insert_effects";
+            let pending = vec![vec![Value::Text("new message".into())]];
+            let mut cleanup_observed = false;
+            let error = send_message_with_rollback(&mut conn, member, member, "new message", |mut tx| {
+                cleanup_observed = true;
+                assert!(!tx.is_autocommit(), "{case}");
+                assert_eq!(table_rows(&tx, effects), pending, "{case}");
+                if fail_cleanup {
+                    tx.set_drop_behavior(rusqlite::DropBehavior::Ignore);
+                    return Err(rusqlite::Error::InvalidParameterName("rollback fault".into()));
+                }
+                tx.rollback()
+            })
+            .unwrap_err();
+            assert_eq!(cleanup_observed, active, "{case}");
+            assert_eq!(error.exit_code(), 1, "{case}");
+            let diagnostic = error.message();
+            assert!(diagnostic.contains("message insert failed"), "{case}: {diagnostic}");
+            assert_eq!(diagnostic.contains("rollback fault"), fail_cleanup, "{case}: {diagnostic}");
+            assert_eq!(conn.is_autocommit(), !fail_cleanup, "{case}");
+            assert_eq!(table_rows(&reader, "SELECT * FROM messages ORDER BY message_id"), before, "{case}");
+            assert!(table_rows(&reader, effects).is_empty(), "{case}");
+
+            if fail_cleanup {
+                assert_eq!(table_rows(&conn, effects), pending, "{case}");
+                conn.execute_batch("ROLLBACK").unwrap();
+            }
+            assert!(table_rows(&conn, effects).is_empty(), "{case}");
+            conn.execute_batch("DROP TRIGGER fail_message").unwrap();
+            let sent = send_message(&mut conn, member, member, "new message").unwrap();
+            assert_eq!(get_message(&reader, sent.message_id).unwrap(), sent, "{case}");
+            assert_eq!(get_message(&reader, original.message_id).unwrap(), original, "{case}");
+        }
+    }
+
     fn counters(conn: &Connection, id: i64) -> (i64, i64, Option<String>) {
         conn.query_row(
             "SELECT preview_total,preview_written,preview_reserved_at FROM messages WHERE message_id=?1",

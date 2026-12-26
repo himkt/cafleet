@@ -1471,6 +1471,55 @@ mod tests {
         assert!(!dir.path().join(".config/opencode").exists());
     }
 
+    const SETUP_MARKER: &str = "setup output begins";
+    const SETUP_DATABASE_PATH: &str = "CAFLEET_TEST_SETUP_DATABASE_PATH";
+
+    #[test]
+    #[ignore = "owned setup live-read subprocess entry"]
+    fn setup_live_read_child() {
+        let path = std::env::var_os(SETUP_DATABASE_PATH).unwrap();
+        let settings = Settings::for_database(Path::new(&path));
+        println!("{SETUP_MARKER}");
+        let error = prepare_database_with(&settings, |conn| {
+            assert!(conn.is_autocommit());
+            let reader = rusqlite::Connection::open(&path).unwrap();
+            assert_eq!(
+                db::test_support::table_rows(&reader, "SELECT * FROM cafleet_database").len(),
+                1
+            );
+            Err(CafleetError::App("live setup read failed".into()))
+        })
+        .unwrap_err();
+        eprintln!("Error: {error}");
+        std::process::exit(error.exit_code());
+    }
+
+    #[test]
+    fn setup_reports_live_read_failure_without_printing_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.db");
+        for outcome in ["applied", "already current"] {
+            let output = run_test_child(
+                Command::new(std::env::current_exe().unwrap()).env(SETUP_DATABASE_PATH, &path),
+                test_path!(setup_live_read_child),
+            );
+            assert_eq!(output.status.code(), Some(1), "{outcome}: {output:?}");
+            assert_eq!(output.stderr, b"Error: live setup read failed\n", "{outcome}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(
+                stdout.split_once(&format!("{SETUP_MARKER}\n")).unwrap().1,
+                "",
+                "{outcome}"
+            );
+        }
+        let retry = setup(&path, &["setup", "--coding-agent", "claude"], false);
+        assert!(retry.status.success(), "{retry:?}");
+        assert!(String::from_utf8(retry.stdout).unwrap().starts_with(&format!(
+            "Database already initialized at {}.\n",
+            path.display()
+        )));
+    }
+
     const DOCTOR_DB: &str = "CAFLEET_TEST_DOCTOR_DB";
     const MARKER: &str = "doctor output begins";
 
