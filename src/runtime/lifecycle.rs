@@ -256,13 +256,14 @@ pub(crate) struct PendingRegistration {
     pub(crate) paths: RuntimePaths,
 }
 
-pub(super) fn register_pending_run(
+fn register_pending_run(
     conn: &mut Connection,
     member: &PendingMemberSpec,
     settings: &RunSettings,
     deadline: Instant,
-) -> Result<PendingRegistration> {
-    with_database_deadline(conn, deadline, |conn| {
+) -> (Option<PendingRegistration>, Result<()>) {
+    let mut committed = None;
+    let result = with_database_deadline(conn, deadline, |conn| {
         ensure_same_database(conn, &settings.database_identity_json)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let (registered, director_member_id) = broker::members::register_member_rows(
@@ -315,12 +316,14 @@ pub(super) fn register_pending_run(
             "atomic run allocation changed its reserved ID",
         )?;
         tx.commit()?;
-        Ok(PendingRegistration {
+        committed = Some(PendingRegistration {
             member: registered,
             run,
             paths,
-        })
-    })
+        });
+        Ok(())
+    });
+    (committed, result)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -480,7 +483,11 @@ impl PendingGuard<'_> {
             &diagnostics,
             self.clock.as_ref(),
         ) {
-            return failure.with_cleanup(cause.message());
+            return failure.with_cleanup(format!(
+                "rolling back pending run {} failed: {}",
+                current.run_id,
+                cause.message()
+            ));
         }
         failure
     }
@@ -507,19 +514,25 @@ pub(crate) fn create_registered(
     host: &mut impl LaunchHost,
     deadline: Instant,
 ) -> Result<LaunchOutcome> {
-    let pending = register_pending_run(conn, member, settings, deadline)?;
+    let (pending, registration) = register_pending_run(conn, member, settings, deadline);
+    let Some(pending) = pending else {
+        return Err(registration.expect_err("successful registration committed a pending run"));
+    };
     let mut guard = PendingGuard {
         conn,
         run: pending.run.clone(),
         armed: true,
         clock: host.clock(),
     };
-    let (artifacts, spawn) = match prepare(guard.conn, &pending) {
+    let preparation = registration
+        .and_then(|()| check_deadline(guard.clock.now(), deadline))
+        .and_then(|()| prepare(guard.conn, &pending));
+    let (artifacts, spawn) = match preparation {
         Ok(value) => value,
         Err(cause) => {
             return Err(guard.rollback(
                 cause,
-                ShutdownDeadlines::starting_now(&*host.clock()),
+                ShutdownDeadlines::starting_now(guard.clock.as_ref()),
                 Vec::new(),
                 None,
             ));

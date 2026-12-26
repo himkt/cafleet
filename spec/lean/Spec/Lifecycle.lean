@@ -224,6 +224,34 @@ def creationCompensation (phase : CreationPhase) : List Compensation :=
   | .startSent | .childSpawned | .running | .started =>
     [.inspectAndStopOwnedRun, .closeKnownPane, .unlinkDescriptor, .deregisterPending, .retainFailedRun]
 
+inductive RegistrationReturn where
+  | uncommitted (cause : String)
+  | committed (runId : Nat) (budgetResult : Except String Unit)
+
+inductive RegistrationHandoff where
+  | fail (cause : String)
+  | rollback (runId : Nat) (cause : String)
+  | prepare (runId : Nat)
+  deriving DecidableEq, Repr
+
+def registrationHandoff (registration : RegistrationReturn) (now deadline : Nat) :
+    RegistrationHandoff :=
+  match registration with
+  | .uncommitted cause => .fail cause
+  | .committed runId (.error cause) => .rollback runId cause
+  | .committed runId (.ok ()) =>
+    if now >= deadline then .rollback runId "operation exceeded its deadline"
+    else .prepare runId
+
+theorem registrationFailureRollsBackCommittedRun (runId now deadline : Nat) (cause : String) :
+    registrationHandoff (.committed runId (.error cause)) now deadline = .rollback runId cause :=
+  rfl
+
+theorem expiredRegistrationRollsBackCommittedRun (runId now deadline : Nat) (h : now ≥ deadline) :
+    registrationHandoff (.committed runId (.ok ())) now deadline =
+      .rollback runId "operation exceeded its deadline" := by
+  simp [registrationHandoff, h]
+
 structure ShutdownDeadlines where
   child : Nat
   display : Nat
