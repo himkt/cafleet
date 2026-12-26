@@ -59,6 +59,7 @@ inductive PaneCleanup where
   | unknown
   | closed
   | closeFailed (pane detail : String)
+  | restorationFailed (pane detail : String)
   deriving BEq, Repr
 
 structure Error where
@@ -73,6 +74,8 @@ def Error.render (error : Error) : String :=
     | none | some .closed => ""
     | some .unknown => "\npane ID unknown; pane cleanup unconfirmed"
     | some (.closeFailed pane detail) => s!"\ncleanup failed for pane {pane}: {detail}"
+    | some (.restorationFailed pane detail) =>
+      s!"\npane {pane} was closed; layout restoration failed: {detail}"
 
 structure Request where
   argv : List String
@@ -151,7 +154,8 @@ def quoted (input : String) (escapeExtra : Char → Bool) : String :=
 
 private def splitPrefix (value : String) (count : Nat) : List String :=
   let parts := value.splitOn "|"
-  parts.take count ++ [String.intercalate "|" (parts.drop count)]
+  if parts.length ≤ count then [] else
+    parts.take count ++ [String.intercalate "|" (parts.drop count)]
 
 private def unexpectedTmux (operation raw : String) (extra : Char → Bool) : String :=
   s!"unexpected tmux {operation} output: {quoted raw extra}"
@@ -266,7 +270,7 @@ def stripCsi (raw : String) : String := String.ofList (stripCsiChars raw.length 
 def captureArgs (server : Server) (pane : String) (lines : Int) : Except String (List String) :=
   if lines ≤ 0 then .error s!"capture_pane: lines must be positive, got {lines}"
   else
-    let depth := min (lines + 1000) (2 ^ 63 - 1)
+    let depth := lines.toNat + 1000
     .ok (server.argv (match server.kind with
       | .tmux => ["capture-pane", "-p", "-e", "-t", pane, "-S", s!"-{depth}"]
       | .herdr => ["pane", "read", pane, "--format", "ansi", "--source", "recent-unwrapped",
@@ -441,9 +445,15 @@ def namePaneArgs (server : Server) (pane name : String) : List String :=
 def tmuxListPanes (server : Server) (window : String) : List String :=
   server.argv ["list-panes", "-t", window, "-F", "#{pane_id}|#{pane_left}"]
 
+private def stripLineEndings : List String → List String
+  | [] => []
+  | [last] => [last]
+  | line :: rest =>
+    (if line.endsWith "\r" then (line.dropEnd 1).toString else line) :: stripLineEndings rest
+
 def tmuxEqualize (server : Server) (raw : String) (extra : Char → Bool) :
     Except String (List (List String)) := do
-  let rows ← ((raw.splitOn "\n").filter fun line => !(trim line).isEmpty).mapM fun line =>
+  let rows ← ((stripLineEndings (raw.splitOn "\n")).filter fun line => !(trim line).isEmpty).mapM fun line =>
     match splitPrefix line 1 with
     | [pane, column] => .ok (pane, column)
     | _ => .error (unexpectedTmux "list-panes" raw extra)
@@ -456,9 +466,11 @@ def tmuxEqualize (server : Server) (raw : String) (extra : Char → Bool) :
 def creationError (error : Error) : Error :=
   if error.started then { error with cleanup := some .unknown } else error
 
-def ownedRunError (pane : String) (original : Error) (closed : Except Error Unit) : Error :=
+def ownedRunError (pane : String) (original : Error)
+    (closed : Except Error (Option Error)) : Error :=
   { original with cleanup := some (match closed with
-    | .ok () => .closed
+    | .ok none => .closed
+    | .ok (some cause) => .restorationFailed pane cause.render
     | .error cause => .closeFailed pane cause.render) }
 
 attribute [spec_entry] recorded detect Server.argv Error.render interpret processDecision physicalCwd
@@ -495,7 +507,7 @@ private def arrayAt (value : Value) (context : String) (path : List String) (key
 def paneContext (result : Value) : Except String Context := do
   let read := fun key => do
     let value ← textAt result "pane current" ["pane"] key
-    if value.isEmpty then throw (missing "pane current" key) else return value
+    if (trim value).isEmpty then throw s!"pane current returned blank {key}" else return value
   let workspace ← read "workspace_id"
   let tab ← read "tab_id"
   let pane ← read "pane_id"
@@ -538,7 +550,12 @@ def sessionName (explicit socket : Option String) (listReply : String) (extra : 
   let sessions ← arrayAt result "session list" [] "sessions"
   let matched := sessions.find? fun session =>
     (session.field "socket_path").bind Value.text == some socket
-  return (matched.bind (·.field "name")).bind Value.text |>.getD "default"
+  let some session := matched | return "default"
+  match (session.field "name").bind Value.text with
+  | some name =>
+    if !(trim name).isEmpty then return name
+    else throw "herdr session list returned an invalid session name"
+  | none => throw "herdr session list returned an invalid session name"
 
 def layoutArgs (server : Server) (anchor : String) : List String :=
   server.argv ["pane", "layout", "--pane", anchor]
@@ -831,7 +848,10 @@ def readPaneContext (server : Server) (deadline : Option Nat) (pane : String)
   if server.kind == .tmux then liftResult (tmuxContext pane raw extra)
   else do
     let result ← liftResult (Herdr.envelope raw extra)
-    return some (← liftResult (Herdr.paneContext result))
+    let context ← liftResult (Herdr.paneContext result)
+    if context.pane != pane then
+      liftResult (.error "pane current returned a different pane ID")
+    else return some context
 
 def readPanePid (server : Server) (deadline : Option Nat) (pane : String)
     (extra : Char → Bool) : Operation (Option Int) := do
@@ -907,9 +927,13 @@ def restoreWindow (server : Server) (deadline : Option Nat) (window : String)
       runCommands server deadline (← liftResult (Herdr.restore server layout))
 
 def closeAndRestore (server : Server) (deadline : Option Nat) (pane window : String)
-    (extra : Char → Bool) : Operation Unit := do
+    (extra : Char → Bool) : Operation (Option Error) := do
   closePane server deadline pane
-  bestEffort none (restoreWindow server deadline window extra)
+  try
+    restoreWindow server deadline window extra
+    return none
+  catch cause =>
+    return some cause
 
 private def reparent (server : Server) (deadline : Option Nat) (pane window : String)
     (plan : Herdr.Reparent) (extra : Char → Bool) : Operation Unit := do
@@ -959,8 +983,7 @@ def spawnPane (server : Server) (deadline : Nat) (target : PaneTarget) (cwd : St
       let _ ← command server bound (Herdr.runArgs server pane native)
     catch original =>
       let closed ← try
-          closeAndRestore server bound pane window extra
-          pure (.ok ())
+          pure (.ok (← closeAndRestore server bound pane window extra))
         catch cause =>
           pure (.error cause)
       throw (ownedRunError pane original closed)
@@ -1016,3 +1039,13 @@ attribute [spec_entry] runOperation probeProcess readPaneContext readPanePid rea
 
 
 end Multiplexer
+
+attribute [guide_entry] Multiplexer.recorded Multiplexer.detect Multiplexer.Error.render
+  Multiplexer.interpret Multiplexer.processDecision Multiplexer.verifyPressTarget
+  Multiplexer.writePressKeys Multiplexer.parseKeys Multiplexer.keyArgs Multiplexer.dispatchKeys
+  Multiplexer.Server.argv Multiplexer.choosePlacement Multiplexer.stripCsi Multiplexer.captureArgs
+  Multiplexer.captureWindow Multiplexer.tmuxListPanes Multiplexer.tmuxEqualize
+  Multiplexer.Herdr.createPlan Multiplexer.runOperation Multiplexer.readPaneContext
+  Multiplexer.renameAndConfirm Multiplexer.closeAndRestore Multiplexer.spawnPane
+  Multiplexer.Herdr.firstMove Multiplexer.Herdr.nextMoves Multiplexer.Herdr.moved
+  Multiplexer.Herdr.equalize Multiplexer.Herdr.restore Multiplexer.probeProcess

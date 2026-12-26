@@ -347,7 +347,7 @@ private def inspectionReply (owner : Events.Run) (association : Permission.Assoc
     | .request request => some request.rule
     | .continuation continuation => some continuation.rule
     | _ => none
-  require (liveRule.all (· == evidence.ruleId) && evidence.screenSeq.toNat ≤ live.outputSeq)
+  require (liveRule.all (· == evidence.ruleId) && evidence.screenSeq.toNat == live.outputSeq)
     "control permission evidence differs from the service observation"
   if let .request request := live.screen then
     equalValue (← field found "classification")
@@ -483,3 +483,5 @@ private def ownerIdentity (owner : Events.Run) : Except String Identity := do
 attribute [spec_entry] Exchange Health Shutdown Service Result
 
 end ControlExchange
+
+attribute [guide_entry] ControlExchange.checkShutdown ControlExchange.run

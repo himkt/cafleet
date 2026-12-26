@@ -312,8 +312,16 @@ def terminalOutcome (latestTerminalEvents : List (Nat × RunStatus))
 
 def recoveryDeadline (entry callerDeadline : Nat) : Nat := min (entry + 5000) callerDeadline
 
+inductive ArtifactLoss where
+  | directoryMissing | lockMissing
+  | directoryReplaced (identity : FileIdentity)
+  | lockReplaced (identity : FileIdentity)
+  deriving DecidableEq, Repr
+
 inductive RuntimePathEvidence where
-  | pinnedAcquired | pinnedHeld | missingOrChanged
+  | pinnedAcquired | pinnedHeld
+  | verifiedLoss (evidence : ArtifactLoss)
+  | failed (cause : String)
   deriving DecidableEq, Repr
 
 structure RecoveryEvidence where
@@ -338,7 +346,8 @@ def recoveryAction (e : RecoveryEvidence) : Except String RecoveryAction :=
   else match e.path with
     | .pinnedHeld => .ok .liveOrUnreachable
     | .pinnedAcquired => .ok .normalTakeover
-    | .missingOrChanged => .ok .databaseOnlyTakeover
+    | .verifiedLoss _ => .ok .databaseOnlyTakeover
+    | .failed cause => .error cause
 
 def takeover (pinned current : Ownership) (reconciler : ProcessIdentity)
     (action : RecoveryAction) : Except String Ownership := do
@@ -353,6 +362,47 @@ def transferCreator (pinned current : Ownership) (runner : ProcessIdentity)
     throw "creator ownership transfer lost CAS"
   if !originalLockAcquired then throw "run ownership lock is held"
   return {current with epoch := current.epoch + 1, kind := .runner, process := runner}
+
+structure StartupBinding where
+  owner : Ownership
+  connection : Nat
+  pane : String
+  deriving DecidableEq, Repr
+
+inductive StartupEvidence where
+  | prepare (binding : StartupBinding) (consumed : Except String Unit)
+  | publish (window windowName pane : String) (matchedRows : Nat)
+  | start (binding : StartupBinding)
+  | spawn (child : ProcessIdentity)
+  | running (child : ProcessIdentity)
+  | started (binding : StartupBinding) (child : ProcessIdentity)
+  | disconnect (endedAt : String)
+
+def checkStartupBinding (expected observed : StartupBinding) : Except String Unit := do
+  unless expected.owner == observed.owner do throw "runner control identity changed"
+  unless expected.connection == observed.connection do throw "start requires the prepared connection"
+  unless expected.pane == observed.pane do throw "start pane differs from published placement"
+
+def checkPrepared (creator : Ownership) (pane : String) (observed : StartupBinding) :
+    Except String Unit := do
+  let owner ← transferCreator creator creator observed.owner.process true
+  unless owner == observed.owner && owner.process.pid > 0 && !owner.process.started.isEmpty do
+    throw "creator ownership transfer lost CAS"
+  unless pane == observed.pane do throw "start pane differs from published placement"
+
+def checkStarted (expected observed : StartupBinding) (reply committed : ProcessIdentity) :
+    Except String Unit := do
+  checkStartupBinding expected observed
+  unless reply == committed && reply.pid > 0 && !reply.started.isEmpty do
+    throw "started child differs from durable run evidence"
+
+def validateChildInvocation (argv : List String) (cwd : String)
+    (environment : List (String × String)) : Except String Unit := do
+  if argv.head?.all String.isEmpty || !cwd.startsWith "/" then
+    throw "invalid launch descriptor child invocation"
+  if environment.any (fun (key, value) => key.isEmpty || key.contains '=' ||
+      key.contains '\x00' || value.contains '\x00') then
+    throw "invalid launch descriptor child environment"
 
 def inputHealth (pinned current : Ownership) (databaseAndLockMatch freshHealth : Bool) : Bool :=
   pinned == current && current.kind == .runner && databaseAndLockMatch && freshHealth
@@ -424,6 +474,14 @@ attribute [spec_entry] validateSocketPath runnerArgv validateDescriptorEpoch val
   commitToAttemptTargetMs missingLockPreservesUnverifiedOwner startRequiresPublishedPlacement
   databaseIdentityPreimage databaseNamespace runtimePaths validateManifest linuxProcessIdentity
   macProcessIdentity terminalOutcome recoveryDeadline transportTick
-  transferCreator
+  transferCreator registrationHandoff registrationFailureRollsBackCommittedRun
+  expiredRegistrationRollsBackCommittedRun
 
 end Lifecycle
+
+attribute [guide_entry] Lifecycle.registrationHandoff Lifecycle.advanceCreation
+  Lifecycle.creationCompensation Lifecycle.startRequiresPublishedPlacement
+  Lifecycle.linuxProcessIdentity Lifecycle.macProcessIdentity Lifecycle.terminalOutcome
+  Lifecycle.recoveryDeadline Lifecycle.recoveryAction Lifecycle.takeover
+  Lifecycle.missingLockPreservesUnverifiedOwner Lifecycle.coverage Lifecycle.promptToCommitTargetMs
+  Lifecycle.commitToAttemptTargetMs

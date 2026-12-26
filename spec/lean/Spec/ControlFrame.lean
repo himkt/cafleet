@@ -1,3 +1,4 @@
+import Spec.Backend
 import Spec.Events
 
 namespace ControlFrame
@@ -75,10 +76,14 @@ private def choose (domain : List String) (value : Value) : Except String String
   require (domain.contains name) s!"unknown control value {repr name}"
   return name
 
-private def nonblank (value : String) : Bool := !value.trimAscii.isEmpty
+private def nonblank (value : String) : Bool := !value.toList.all Backend.whitespace
 
 private def noControls (value : String) : Bool :=
   value.toList.all (fun c => c.toNat > 31 && c.toNat != 127)
+
+def validateEvidenceReference (value : String) : Except String Unit :=
+  require (nonblank value && value.utf8ByteSize ≤ 2048 && noControls value)
+    "a nonblank evidence reference of 1-2048 UTF-8 bytes without control characters is required"
 
 private def hex (length : Nat) (value : String) : Bool :=
   value.utf8ByteSize == length && value.toList.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'f'))
@@ -226,8 +231,7 @@ private def verifyInputRequest (entries : Fields) (identity : Identity) (kind : 
       let _ ← read entries "expected_state" (choose inputStates)
       let _ ← read entries "disposition" (choose dispositions)
       let evidence ← read entries "evidence_ref" text
-      require (nonblank evidence && evidence.utf8ByteSize ≤ 2048 && noControls evidence)
-        "a nonblank evidence reference of 1-2048 UTF-8 bytes without control characters is required"
+      validateEvidenceReference evidence
   | _ => throw "invalid input control fields"
   return expiration
 
@@ -331,10 +335,25 @@ private def nativeExit (value : Value) : Except String Lifecycle.NativeExit := d
   require (cleanup != "complete" || diagnostics.isEmpty) "complete shutdown cleanup has empty diagnostics"
   return ⟨native, if cleanup == "complete" then .complete else .incomplete, diagnostics⟩
 
+private def verifyHealthResult (expected : Identity) (result : Fields) : Except String Unit := do
+  let shape : Except String (Identity × Bool) := do
+    ordered result ["identity", "runner", "child", "output_seq", "observation", "message_delivery"]
+    let identity ← read result "identity" decodeIdentity
+    read result "runner" process
+    let child ← read result "child" (nullable process)
+    let _ ← read result "output_seq" word
+    let observation ← read result "observation" (nullable healthObservation)
+    let active ← read result "message_delivery" (nullable deliveryHealth)
+    return (identity, child.isSome || (observation.isNone && active.isNone))
+  let (identity, hasChildEvidence) ← shape.mapError (fun _ => "invalid runner health response")
+  require (identity == expected) "control run/database/nonce/epoch identity mismatch"
+  require hasChildEvidence "control health evidence requires a started child"
+
 private def verifyLifecycleResult (request : Request) (result : Fields) : Except String Unit := do
   if request.kind == "shutdown" then
     let _ ← decodeShutdownOutcome (.obj result)
     pure ()
+  else if request.kind == "health" then verifyHealthResult request.identity result
   else
     let common := ["identity", "runner"]
     match request.kind with
@@ -343,7 +362,6 @@ private def verifyLifecycleResult (request : Request) (result : Fields) : Except
       let _ ← read request.fields "remaining_ms" (nat 1 10000)
       pure ()
     | "start" => exact result (common ++ ["child"])
-    | "health" => ordered result (common ++ ["child", "output_seq", "observation", "message_delivery"])
     | _ => throw "invalid lifecycle reply kind"
     let identity ← read result "identity" decodeIdentity
     let expected := if request.kind == "prepare" then
@@ -351,22 +369,26 @@ private def verifyLifecycleResult (request : Request) (result : Fields) : Except
     require (identity == expected) "control run/database/nonce/epoch identity mismatch"
     read result "runner" process
     if request.kind == "start" then read result "child" process
-    if request.kind == "health" then
-      let child ← read result "child" (nullable process)
-      let _ ← read result "output_seq" word
-      let observation ← read result "observation" (nullable healthObservation)
-      let active ← read result "message_delivery" (nullable deliveryHealth)
-      require (child.isSome || (observation.isNone && active.isNone))
-        "control health evidence requires a started child"
 
-private def deliveryProjection (value : Value) : Except String String := do
+private structure DeliveryProjection where
+  status : String
+  method : Option String
+  reason : Option String
+
+private def deliveryProjection (value : Value) : Except String DeliveryProjection := do
   let entries ← fields value
   ordered entries ["status", "method", "reason"]
   let state ← read entries "status" (choose ["submitted", "queued", "held", "uncertain", "not_submitted",
     "not_applicable"])
-  let _ ← read entries "method" (nullable (choose ["profile", "fallback"]))
-  let _ ← read entries "reason" (nullable text)
-  return state
+  let method ← read entries "method" (nullable (choose ["profile", "fallback"]))
+  let reason ← read entries "reason" (nullable text)
+  return ⟨state, method, reason⟩
+
+def validateSubmissionCause (status : String) (reason : Option String) : Except String Unit := do
+  if status == "rejected" then
+    require (reason.any nonblank) "rejected submission requires a nonblank cause"
+  if status == "accepted" then
+    require reason.isNone "accepted submission requires an absent cause"
 
 private structure Submission where
   status : String
@@ -374,7 +396,7 @@ private structure Submission where
   stage : String
   outputSeq : Option Nat
   reason : Option String
-  delivery : Option String
+  delivery : Option DeliveryProjection
 
 private def decodeSubmission (value : Value) : Except String Submission := do
   let entries ← fields value
@@ -387,9 +409,20 @@ private def decodeSubmission (value : Value) : Except String Submission := do
   let delivery ← read entries "delivery" (nullable deliveryProjection)
   require (inputId.isSome || stage == "zero_bytes") "a submission without a durable input ID requires zero bytes"
   let queued := status == "queued"
-  require (queued == (delivery == some "queued")) "queued submission and queued delivery must agree"
+  require (queued == delivery.any (·.status == "queued")) "queued submission and queued delivery must agree"
   require (!queued || (stage == "zero_bytes" && inputId.isSome))
     "queued submission requires zero bytes and a durable input ID"
+  validateSubmissionCause status reason
+  if inputId.isSome then
+    require delivery.isSome "durable submission requires its delivery"
+  else
+    let rowless := match status, delivery with
+      | "rejected", none => true
+      | "held", some projected =>
+        projected.status == "held" && projected.method.isNone && projected.reason == reason
+      | _, _ => false
+    require (rowless && stage == "zero_bytes" && sequence.isNone)
+      "invalid submission without a durable input ID"
   return ⟨status, inputId, stage, sequence, reason, delivery⟩
 
 private def matchesId (entries : Fields) (name : String) (expected : Nat) : Except String Unit :=
@@ -478,7 +511,7 @@ private def verifyInspection (request : Request) (value : Value) : Except String
     "control inspection subset order or uniqueness mismatch"
   let token ← read entries "request_token" (nullable text)
   require (token.all (hex 64)) "a lowercase 64-hex request token is required"
-  let _ ← read entries "output_seq" word
+  let outputSeq ← read entries "output_seq" word
   let facts := ["operation", "arguments", "cwd", "environment", "targets", "effects", "choice_scope"]
   let missing ← read entries "missing_evidence" (fun value => array value >>= (·.mapM (choose facts)))
   require (facts.filter missing.contains == missing && (classification != some "question" || missing.isEmpty) &&
@@ -486,6 +519,7 @@ private def verifyInspection (request : Request) (value : Value) : Except String
     "control inspection missing-evidence order mismatch"
   let evidence ← read entries "evidence" (Events.decodeEvidence backend)
   require (evidence.nativeVersion == version) "control inspection native version mismatch"
+  require (evidence.screenSeq.toNat == outputSeq) "permission inspection evidence identity mismatch"
   if capability == "tested" then
     let permission := classification == some "permission_request" && !supported.isEmpty && options.isEmpty
     let question := classification == some "question" && supported.isEmpty && !options.isEmpty
@@ -507,11 +541,8 @@ private def verifyInputResult (request : Request) (result : Fields) : Except Str
   let value ← field result key
   match kind with
   | "submission" =>
-    let submission ← decodeSubmission value
-    require (submission.delivery.isSome ||
-      (submission.status == "rejected" && submission.stage == "zero_bytes" && submission.inputId.isNone &&
-        submission.outputSeq.isNone && submission.reason.any nonblank))
-      "control reply kind or request identity mismatch"
+    let _ ← decodeSubmission value
+    pure ()
   | "inspection" => verifyInspection request value
   | "permission_response" => verifyResponse request value
   | _ => verifyReceiptResult request value
@@ -521,7 +552,8 @@ private def verifyInputResult (request : Request) (result : Fields) : Except Str
   match root.lookup "result", root.lookup "error" with
   | some value, none =>
     exact root ["protocol_version", "result"]
-    let result ← fields value
+    let result ← (fields value).mapError fun cause =>
+      if request.kind == "health" then "invalid runner health response" else cause
     if request.expiration.isSome then verifyInputResult request result else verifyLifecycleResult request result
     return .result value
   | none, some value =>
@@ -609,3 +641,6 @@ private def admit (conversation : Conversation) (request : Request) : Except Str
 attribute [spec_entry] CleanupState ShutdownOutcome
 
 end ControlFrame
+
+attribute [guide_entry] ControlFrame.decodeRequest ControlFrame.decodeReply
+  ControlFrame.decodeShutdownOutcome ControlFrame.verifyConversation

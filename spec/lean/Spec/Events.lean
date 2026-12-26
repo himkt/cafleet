@@ -1,6 +1,7 @@
 import Spec.Lifecycle
 import Spec.Wire
 import Spec.Digest
+import Spec.Timestamp
 
 namespace Events
 
@@ -149,37 +150,8 @@ def diagnosticText (message : String) : Except String String := do
   if bounded.isEmpty then throw "a runner diagnostic is a non-empty error message"
   return bounded
 
-private def digits (a : Array Char) (start length : Nat) : Option Nat :=
-  let s := (a.extract start (start + length)).toList
-  if s.length == length && s.all Char.isDigit then (String.ofList s).toNat? else none
-
-def validTimestamp (s : String) : Bool := Id.run do
-  let a := s.toList.toArray
-  let some year := digits a 0 4 | return false
-  let some month := digits a 5 2 | return false
-  let some day := digits a 8 2 | return false
-  let some hour := digits a 11 2 | return false
-  let some minute := digits a 14 2 | return false
-  let some second := digits a 17 2 | return false
-  if a[4]? != some '-' || a[7]? != some '-' || a[13]? != some ':' || a[16]? != some ':' ||
-      !([some 'T', some 't', some ' '].contains a[10]?) then return false
-  let leap := year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
-  let days := if month == 2 then if leap then 29 else 28
-    else if [4, 6, 9, 11].contains month then 30 else 31
-  if month < 1 || month > 12 || day < 1 || day > days ||
-      hour > 23 || minute > 59 || second > 60 then return false
-  let tail := (a.extract 19 a.size).toList
-  let zone ← match tail with
-    | '.' :: next =>
-      if next.head?.any Char.isDigit then pure (next.dropWhile Char.isDigit) else pure []
-    | _ => pure tail
-  match zone with
-  | ['Z'] | ['z'] => return true
-  | [sign, h₁, h₂, ':', m₁, m₂] =>
-    let offset := #[h₁, h₂, m₁, m₂]
-    return (sign == '+' || sign == '-' || sign == '−') && (digits offset 0 2).any (· <= 23) &&
-      (digits offset 2 2).any (· <= 59)
-  | _ => return false
+def validTimestamp (s : String) : Bool :=
+  (Timestamp.parse s).isSome
 
 inductive GapCause where
   | storagePressure | storageRecovered | observerError
@@ -331,9 +303,22 @@ def cachedStage (state : ReceiptState) : Stage :=
   | _ => .unknown
 
 def resultDue (r : Receipt) : Bool :=
-  (r.deferred.isSome && ([.inProgress, .uncertain, .accepted, .settledSubmitted, .settledNotSubmitted,
-    .settledAbandoned] : List ReceiptState).contains r.state) ||
-  (r.deferred.isNone && r.stopCause.isSome)
+  r.stopCause.isSome ||
+    (r.deferred.isSome && r.state != .ready &&
+      !(r.state == .settledNotSubmitted && r.method.isNone && r.reason.isNone))
+
+def firstDeliveryResult (r : Receipt) (observed : Stage := .unknown) :
+    Except String (Option (Delivery × Stage × Option StopCause)) := do
+  let delivery ← projectDelivery r
+  if let some cause := r.stopCause then
+    require r.method.isSome "delivery_method" "a stopped attempt retains its selection"
+    return some (⟨.uncertain, r.method, r.reason⟩, observed, some cause)
+  if !resultDue r then return none
+  match delivery.status with
+  | .submitted => return some (delivery, .submitted, none)
+  | .notSubmitted => return some (delivery, if r.method.isNone then .zeroBytes else observed, none)
+  | .uncertain => return some (delivery, observed, none)
+  | .queued | .held => throw (invalid "delivery" "an attempted delivery result is required")
 
 structure StallWait where
   id : Nat
@@ -434,6 +419,19 @@ structure State where
   messages : List Message
   inputs : List InputRow := []
   deriving Repr
+
+def State.openInteractionIds (state : State) : List Nat :=
+  state.interactions.filterMap fun row =>
+    if row.runId == state.run.owner.runId && row.closed.isNone then some row.id else none
+
+def State.unresolvedInputIds (state : State) : List Nat :=
+  (state.inputs.filterMap fun row =>
+    let receipt := row.receipt
+    if receipt.runId != state.run.owner.runId then none else
+    match receipt.state with
+    | .inProgress | .accepted | .uncertain => some receipt.id
+    | .ready => if receipt.deferred.isSome then some receipt.id else none
+    | _ => none).mergeSort (· ≤ ·)
 
 structure Allocation where
   eventId : Nat
@@ -569,25 +567,21 @@ private def applyInteraction (state : State) (t : Transition) (newId : Nat) :
 private def lookupReceipt (receipts : List Receipt) (id : Nat) : Except String Receipt :=
   match receipts.find? (fun r => r.id == id) with
   | some receipt => .ok receipt
-  | none => .error "Query returned no rows"
+  | none => .error s!"Input {id} not found"
 
-private def resultFields (r : Receipt) (runId : Nat) : Except String Delivery := do
+private def requireResultReceipt (r : Receipt) (runId : Nat) : Except String Unit := do
   require (r.runId == runId && (r.deferred.isSome || r.stopCause.isSome)) "input_id"
     "delivery results describe this run's deferred or stopped ordinary inputs"
-  let projected ← projectDelivery r
-  return if r.deferred.isNone && r.stopCause.isSome then {projected with status := .uncertain}
-    else projected
 
 private def deliveryFields (t : Transition) (receipts : List Receipt) :
     Except String (Option Delivery × Bool) := do
   match t.body with
-  | .result id _ stop =>
+  | .result id stage stop =>
     let r ← lookupReceipt receipts id
-    let delivery ← resultFields r t.runId
-    require (([.submitted, .notSubmitted, .uncertain] : List DeliveryStatus).contains delivery.status)
-      "payload_json.delivery" "delivery must match the input receipt's settled result"
-    let expected := if delivery.status == .uncertain then r.stopCause else none
-    require (stop == expected) "event_seq" "conflicting original transition"
+    requireResultReceipt r t.runId
+    let some (delivery, expectedStage, expectedCause) ← firstDeliveryResult r stage
+      | throw (invalid "input_id" "the input has no publishable first result")
+    require (stage == expectedStage && stop == expectedCause) "event_seq" "conflicting original transition"
     return (some delivery, false)
   | .stalled id blocker _ =>
     let r ← lookupReceipt receipts id
@@ -604,24 +598,43 @@ private def deliveryKey : EventBody → Option (Kind × Nat × Bool)
   | .stalled id blocker _ => some (.stalled, id, blocker)
   | _ => none
 
+def submittedResultCommitted (receipt : Receipt) (events : List Row) : Bool :=
+  let first := (events.filter fun row =>
+    row.original.runId == receipt.runId &&
+      deliveryKey row.original.body == some (.result, receipt.id, false)).head?
+  first.any fun row =>
+    row.original.body == .result receipt.id .submitted none &&
+      receipt.method.isSome && receipt.stopCause.isNone &&
+      row.publishedDelivery == some ⟨.submitted, receipt.method, receipt.reason⟩
+
 private def sameDelivery (t : Transition) (old : Row) : Bool :=
   t.runId == old.original.runId && (deliveryKey t.body).isSome &&
     deliveryKey t.body == deliveryKey old.original.body
 
 def validateRead (state : State) (context : Context) (row : Row) :
     Except String Row := do
+  let _ ← historicalArchive state.run context.history
   let t := row.original
   validateTransition state.run.owner.runId state.run.backend t
   let checked ← match t.body with
-    | .result id _ stop =>
+    | .result id stage stop =>
       let input ← lookupReceipt context.receipts id
-      let current ← resultFields input t.runId
+      requireResultReceipt input t.runId
+      let current ← firstDeliveryResult input stage
       let some published := row.publishedDelivery
         | throw (invalid "payload_json.delivery" "delivery projection required")
-      let same := if published.status == .uncertain then
-          current.status != .queued && current.status != .held && current.method == published.method &&
-            current.reason == published.reason
-        else (published.status == .submitted || published.status == .notSubmitted) && current == published
+      let dispositionChanged := input.state == .settledNotSubmitted || input.state == .settledAbandoned
+      let sameSelection := published.method == input.method && published.reason == input.reason
+      let previouslySubmitted := published.status == .submitted && stage == .submitted &&
+        input.deferred.isSome && input.stopCause.isNone && input.method.isSome &&
+        dispositionChanged && sameSelection
+      let previouslyUncertain := published.status == .uncertain && input.deferred.isSome &&
+        input.state != .ready && input.method.isSome && sameSelection
+      let projection ← projectDelivery input
+      let legacyCancellation := published.status == .notSubmitted && stage == .zeroBytes &&
+        projection == published
+      let same := current == some (published, stage, stop) || previouslySubmitted ||
+        previouslyUncertain || legacyCancellation
       require same "payload_json.delivery" "delivery must match the input receipt's settled result"
       require (stop == (if published.status == .uncertain then input.stopCause else none))
         "payload_json" "stored payload does not match its event"
@@ -671,9 +684,17 @@ def persist (state : State) (context : Context) (transition : Transition) :
     "observer loss requires explicit recovery ownership"
   require (context.mode == .recovery || (historical.isNone && run.owner.kind == .runner))
     "notification_state" "live notification requires active runner ownership"
-  let (delivery, headNotReady) ← deliveryFields transition context.receipts
+  let duplicate := current.find? (sameDelivery transition)
+  let (delivery, headNotReady) ← match transition.body, duplicate with
+    | .result _ _ stop, some original => do
+      let original ← validateRead state context original
+      let .result _ _ originalStop := original.original.body
+        | throw (invalid "event_seq" "duplicate result requires an earlier result")
+      require (stop == originalStop) "event_seq" "conflicting original transition"
+      pure (original.publishedDelivery, false)
+    | _, _ => deliveryFields transition context.receipts
   let archived := historical <|>
-    (if current.any (sameDelivery transition) then some .duplicateDelivery
+    (if duplicate.isSome then some .duplicateDelivery
      else if headNotReady then some .headNotReady else none)
   let latest := current.foldl (fun seq row => max seq row.original.eventSeq) 0
   require (transition.eventSeq == latest + 1) "event_seq" "event sequence is not the run's next value"
@@ -735,13 +756,9 @@ def unpublishedResults (state : State) (receipts : List Receipt) : Except String
   let candidates := receipts.filter (fun r => r.runId == runId && resultDue r &&
     !state.events.any (fun event => event.original.runId == runId &&
       deliveryKey event.original.body == some (.result, r.id, false)))
-  (candidates.mergeSort (fun a b => a.id <= b.id)).mapM fun r => do
-    let d ← resultFields r runId
-    match d.status with
-    | .submitted => return .result r.id .submitted none
-    | .notSubmitted => return .result r.id .zeroBytes none
-    | .uncertain => return .result r.id .unknown r.stopCause
-    | .queued | .held => throw (invalid "payload_json.delivery" "delivery must match the input receipt's settled result")
+  (candidates.mergeSort (fun a b => a.id <= b.id)).filterMapM fun r => do
+    let result ← firstDeliveryResult r
+    return result.map fun (_, stage, stop) => .result r.id stage stop
 
 structure RecoveryPlan where
   terminal : Lifecycle.RunStatus
@@ -1061,6 +1078,12 @@ attribute [spec_entry] evidencePreimage validateEvidence diagnosticText validTim
   writeHoldsInput enqueue writeEffect writeRetry fenceWriter bufferDiagnostic flushDiagnostics
   diagnosticFlushDeadline permanentReplacementFences writeDoesNotExtendShutdown decodeEvidence
   lifecycleEvidence settleLostDeferred unpublishedResults planRecovery databaseOnlyRecovery serviceWriter
-  diagnosticStderr persistDiagnostics composerDiagnostic
+  diagnosticStderr persistDiagnostics composerDiagnostic firstDeliveryResult submittedResultCommitted
 
 end Events
+
+attribute [guide_entry] Events.evidencePreimage Events.validateEvidence Events.decodeEvidence
+  Events.validateTransition Events.validateRead Events.resultDue Events.unpublishedResults
+  Events.stepStallWait Events.stalledAt Events.WriteFailure.transient Events.backoffMs
+  Events.composerDiagnostic Events.projectDelivery Events.cachedStage Events.stoppedWriteCause
+  Events.firstDeliveryResult Events.submittedResultCommitted

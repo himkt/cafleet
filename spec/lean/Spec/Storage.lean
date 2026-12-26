@@ -1,5 +1,7 @@
 import Std
+import Spec.Config
 import Spec.Guide
+import Spec.Timestamp
 
 namespace Storage
 
@@ -148,6 +150,9 @@ structure Rows where
   memberSequence : Int := 0
   messageSequence : Int := 0
 
+def Rows.latestRunIntent (rows : Rows) (member : Int) : Option RunIntent :=
+  rows.runs.reverse.find? (·.member == member)
+
 inductive ObjectKind where
   | table | view | trigger | index
   deriving DecidableEq, Repr
@@ -228,14 +233,11 @@ def initializeSchema (path release : String) (schema : SchemaObservation) : Exce
   | .current => return .alreadyCurrent
   | .absent | .incompatible => throw (.incompatible path)
 
-def databasePath (url : String) : Except String String := do
-  let some path := url.dropPrefix? "sqlite:///" |
-    throw s!"database URL must use the sqlite scheme (sqlite:///<path>); got '{url}'"
-  let path := path.toString
-  if path == "" || path == ":memory:" then throw "database URL has no file path" else pure path
+def databasePath (url : String) : Except String String :=
+  Config.databasePath url
 
 def plainFilename (path : String) : String :=
-  if path.startsWith "file:" then "./" ++ path else path
+  Config.sqliteFilename path
 
 def busyTimeoutMs (remaining : Option Nat) : Nat :=
   match remaining with
@@ -324,64 +326,8 @@ def WallTime.stamp (utc : WallTime) : String :=
   let pad (width n : Nat) := String.ofList (List.replicate (width - (toString n).length) '0') ++ toString n
   s!"{pad 4 utc.year}-{pad 2 utc.month}-{pad 2 utc.day}T{pad 2 utc.hour}:{pad 2 utc.minute}:{pad 2 utc.second}.{pad 6 (utc.nanosecond / 1000)}+00:00"
 
-private def asciiDigit (c : Char) : Bool := '0' ≤ c && c ≤ '9'
-
-private def digits (chars : List Char) : Option Nat :=
-  if chars.isEmpty || !chars.all asciiDigit then none
-  else some (chars.foldl (fun n c => n * 10 + c.toNat - '0'.toNat) 0)
-
-private def number (width : Nat) (chars : List Char) : Option Nat := do
-  let taken := chars.take width
-  if taken.length == width then digits taken else none
-
-private def offsetMinutes : List Char → Option Int
-  | ['Z'] | ['z'] => some 0
-  | [sign, a, b, ':', c, d] => do
-    if !(sign == '+' || sign == '-' || sign == '−') then none else
-      let h ← digits [a, b]
-      let m ← digits [c, d]
-      if h > 23 || m > 59 then none
-      else some (if sign == '+' then Int.ofNat (60 * h + m) else -(Int.ofNat (60 * h + m)))
-  | _ => none
-
-private def fraction : List Char → Option (Nat × List Char)
-  | '.' :: rest => do
-    let fractionalDigits := rest.takeWhile asciiDigit
-    let ns ← digits (fractionalDigits.take 9)
-    return (ns * 10 ^ (9 - fractionalDigits.length), rest.drop fractionalDigits.length)
-  | rest => some (0, rest)
-
-private def leap (year : Nat) : Bool := year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
-
-private def monthLength (year month : Nat) : Nat :=
-  if month == 2 then if leap year then 29 else 28
-  else if [4, 6, 9, 11].contains month then 30 else 31
-
-private def epochDays (year month day : Nat) : Int :=
-  let year : Int := year
-  let y := year - 1
-  let daysOfYears := 365 * y + y / 4 - y / 100 + y / 400
-  let priorMonths := (List.range (month - 1)).foldl (fun sum m => sum + monthLength year.toNat (m + 1)) 0
-  daysOfYears + priorMonths + day - 1 - 719162
-
-private def parseTime (chars : List Char) : Option Int := do
-  let year ← number 4 chars
-  let '-' :: mo₁ :: mo₂ :: '-' :: d₁ :: d₂ :: sep :: h₁ :: h₂ :: ':' :: m₁ :: m₂ :: ':' :: s₁ :: s₂ :: rest := chars.drop 4 | none
-  if !['T', 't', ' '].contains sep then none else
-    let month ← digits [mo₁, mo₂]
-    let day ← digits [d₁, d₂]
-    let hour ← digits [h₁, h₂]
-    let minute ← digits [m₁, m₂]
-    let second ← digits [s₁, s₂]
-    if month == 0 || month > 12 || day == 0 || day > monthLength year month ||
-        hour > 23 || minute > 59 || second > 60 then none else
-      let (ns, zone) ← fraction rest
-      let offset ← offsetMinutes zone
-      let seconds := epochDays year month day * 86400 + hour * 3600 + minute * 60 + min second 59 - offset * 60
-      return seconds * 1000000000 + ns
-
 def parseAgeTimestamp (timestamp : String) : Except Error Int :=
-  match parseTime timestamp.toList with
+  match Timestamp.parse timestamp with
   | some ns => .ok ns
   | none => .error (.invalidValue "messages.created_at" timestamp)
 
@@ -389,3 +335,8 @@ attribute [spec_entry] classify requireCurrent initializeSchema databasePath pla
   decode decodeFleet decodePlacement previewConstraint memberStatus memberKind WallTime.stamp parseAgeTimestamp
 
 end Storage
+
+attribute [guide_entry] Storage.WallTime.stamp Storage.parseAgeTimestamp Storage.memberStatus
+  Storage.memberKind Storage.decodePlacement Storage.decode Storage.decodeMessageRead
+  Storage.decodeFleet Storage.databasePath Storage.plainFilename Storage.busyTimeoutMs
+  Storage.requireCurrent Storage.classify Storage.initializeSchema Storage.previewConstraint
