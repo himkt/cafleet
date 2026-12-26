@@ -997,16 +997,101 @@ mod tests {
              BEGIN SELECT RAISE(ABORT,'pending run insert failure'); END",
             )
             .unwrap();
-        let before = table_snapshot(&fixture.conn, |_| true);
+        let mut host = Host::new(&fixture, Launch::FastExit);
+        let before = table_snapshot(&host.conn, |_| true);
         let deadline = virtual_clock().now() + Duration::from_secs(2);
-        let cause = register_pending_run(&mut fixture.conn, &member, &settings, deadline)
-            .err()
-            .expect("rejected run");
+        let cause = create_registered(
+            &mut fixture.conn,
+            &member,
+            &settings,
+            |_, _| panic!("prepare must follow registration"),
+            &mut host,
+            deadline,
+        )
+        .err()
+        .expect("rejected run");
         assert_eq!(
             cause.message(),
             "database error: pending run insert failure"
         );
-        assert_eq!(table_snapshot(&fixture.conn, |_| true), before);
+        assert_eq!(table_snapshot(&host.conn, |_| true), before);
+        assert!(host.calls.is_empty());
+    }
+
+    #[test]
+    fn creation_expiring_after_commit_rolls_back_the_registered_run() {
+        let cases = [("rollback commits", false), ("rollback rejected", true)];
+        for (name, reject_rollback) in cases {
+            let mut fixture = Fixture::new();
+            let mut host = Host::new(&fixture, Launch::FastExit);
+            let (member, settings) = overflow(&fixture);
+            let mode: String = fixture
+                .conn
+                .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode, "wal", "{name}");
+            if reject_rollback {
+                fixture
+                    .conn
+                    .execute_batch(
+                        "CREATE TRIGGER reject_rollback BEFORE UPDATE OF status ON member_runs
+                         WHEN NEW.status='failed'
+                         BEGIN SELECT RAISE(ABORT,'pending run rollback failure'); END",
+                    )
+                    .unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let mut first_commit = true;
+            fixture
+                .conn
+                .wal_hook(Some(move |_: &mut rusqlite::hooks::Wal, _| {
+                    if std::mem::take(&mut first_commit) {
+                        std::thread::sleep(
+                            deadline.saturating_duration_since(Instant::now())
+                                + Duration::from_millis(1),
+                        );
+                    }
+                    Ok(())
+                }))
+                .unwrap();
+            let cause = create_registered(
+                &mut fixture.conn,
+                &member,
+                &settings,
+                |_, _| panic!("{name}: expired registration must skip preparation"),
+                &mut host,
+                deadline,
+            )
+            .err()
+            .expect(name);
+            assert!(host.calls.is_empty(), "{name}");
+            let message = cause.message();
+            let timeout = CafleetError::DeadlineExceeded.message();
+            assert_eq!(message.lines().next(), Some(timeout.as_ref()), "{name}");
+            if reject_rollback {
+                let run_id: i64 = host
+                    .conn
+                    .query_row(
+                        "SELECT run_id FROM member_runs WHERE launch_nonce=?1",
+                        [&settings.launch_nonce],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    message.contains("pending run rollback failure"),
+                    "{name}: {message}"
+                );
+                assert!(
+                    message.contains(&format!("run {run_id}")),
+                    "{name}: {message}"
+                );
+            } else {
+                let run = failed_run(&host.conn, name, CleanupState::Complete);
+                assert!(run.ended_at.is_some(), "{name}");
+                assert_eq!(run.started_at, None, "{name}");
+                assert_eq!(run.child_pid, None, "{name}");
+            }
+        }
     }
 
     fn launch(
@@ -1037,9 +1122,8 @@ mod tests {
         )
     }
 
-    fn failed_run(fixture: &Fixture, name: &str, expected: CleanupState) -> RunRecord {
-        let (id, status, ordinal): (i64, MemberStatus, i64) = fixture
-            .conn
+    fn failed_run(conn: &Connection, name: &str, expected: CleanupState) -> RunRecord {
+        let (id, status, ordinal): (i64, MemberStatus, i64) = conn
             .query_row(
                 "SELECT r.run_id,m.status,f.last_window_ordinal FROM member_runs r
              JOIN members m USING(member_id) JOIN fleets f ON f.fleet_id=r.fleet_id
@@ -1049,12 +1133,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!((status, ordinal), (MemberStatus::Deregistered, 1), "{name}");
-        let run = storage::get_run(&fixture.conn, id).unwrap();
+        let run = storage::get_run(conn, id).unwrap();
         assert_eq!(run.status, RunStatus::Failed, "{name}");
         assert_eq!(run.cleanup_state, expected, "{name}");
         let permissions = run.permission_argv_json.to_string();
         assert!(!permissions.contains("private-assignment"), "{name}");
-        let slot = crate::runtime::artifacts::placement_of(&fixture.conn, run.member_id).unwrap();
+        let slot = crate::runtime::artifacts::placement_of(conn, run.member_id).unwrap();
         assert_eq!(slot, None, "{name}");
         let paths = RuntimePaths::for_run(&run.database_identity_json, id).unwrap();
         assert!(!paths.descriptor.try_exists().unwrap(), "{name}");
@@ -1091,7 +1175,7 @@ mod tests {
             let target = target();
             let mut host = NativeLaunchHost::new(&*mux, &target, "/private-cwd", virtual_clock());
             let failure = launch(&mut fixture, &mut host, false).err().expect(name);
-            let run = failed_run(&fixture, name, state);
+            let run = failed_run(&fixture.conn, name, state);
             let diagnostics = run.cleanup_diagnostics_json.unwrap();
             let calls = runner.run_argvs();
             if pane.trim().is_empty() {
@@ -1349,7 +1433,7 @@ mod tests {
             } else {
                 (CleanupState::Complete, json!([]))
             };
-            let run = failed_run(&fixture, primary, state);
+            let run = failed_run(&fixture.conn, primary, state);
             assert_eq!(run.cleanup_diagnostics_json, Some(notes), "{case:?}");
             assert_eq!(run.child_pid.is_some(), started, "{case:?}");
         }
@@ -1374,7 +1458,7 @@ mod tests {
             .expect(message);
             assert_eq!(panic.downcast_ref::<&str>(), Some(&message), "{case:?}");
             assert_eq!(host.calls, calls, "{case:?}");
-            failed_run(&fixture, message, CleanupState::Complete);
+            failed_run(&fixture.conn, message, CleanupState::Complete);
         }
     }
 
