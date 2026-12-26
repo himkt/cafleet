@@ -5921,6 +5921,13 @@ mod tests {
         const SECOND: Duration = Duration::from_secs(1);
 
         fn configured(change: impl FnOnce(&mut ComposerCase)) -> Runner {
+            configured_with_clock_lead(crate::runtime::test_support::VIRTUAL_LEAD, change)
+        }
+
+        fn configured_with_clock_lead(
+            clock_lead: Duration,
+            change: impl FnOnce(&mut ComposerCase),
+        ) -> Runner {
             let mut composer = ComposerCase::default();
             change(&mut composer);
             let behavior = BehaviorOverride {
@@ -5937,7 +5944,7 @@ mod tests {
                 SYNTHETIC_EMPTY.to_vec(),
                 Some(Box::new(synthetic_composer_echo)),
                 Some(SYNTHETIC_EMPTY.to_vec()),
-                crate::runtime::test_support::VIRTUAL_LEAD,
+                clock_lead,
             );
             r.settle();
             assert_eq!(r.eligibility(), InputEligibility::ComposerEmpty);
@@ -6837,6 +6844,39 @@ mod tests {
         }
 
         #[test]
+        fn open_manual_paste_blocks_fallback_escape_and_profile_literal() {
+            for (name, fallback, expected) in [
+                ("profile", false, b"! true".as_slice()),
+                ("fallback", true, b"\x1b! true".as_slice()),
+            ] {
+                let mut r = configured(|composer| {
+                    if fallback {
+                        composer.exec = None;
+                    }
+                });
+                r.step(Step::Type(b"\x1b[200~draft"));
+                r.turn();
+                let manual = r.child.written.clone();
+                assert_eq!(manual, b"\x1b[200~draft", "{name}");
+                r.step(Step::Exec {
+                    key: "exec:manual-paste",
+                    literal: "true",
+                });
+                r.run_for(SECOND);
+                assert_eq!(r.child.written, manual, "{name}");
+
+                r.step(Step::Type(b"\x1b[201~"));
+                let complete = [manual.as_slice(), b"\x1b[201~"].concat();
+                until(&mut r, |r| r.child.written.len() >= complete.len() + expected.len());
+                assert!(
+                    r.child.written.starts_with(&[complete.as_slice(), expected].concat()),
+                    "{name}: {:?}",
+                    r.child.written
+                );
+            }
+        }
+
+        #[test]
         fn fallback_exec_holds_the_pane_across_both_settles_then_releases_it() {
             let mut r = configured(|composer| composer.exec = None);
             let url = r.coordinator.database_url.clone();
@@ -7119,6 +7159,57 @@ mod tests {
                     format!("{TEXT}\rprivate tail\r").as_bytes()
                 );
                 assert_eq!(results(&r), [first, last]);
+            }
+
+            #[test]
+            fn a_deferred_admission_keeps_fifo_ownership_when_commit_returns_after_expiry() {
+                let mut r = configured_with_clock_lead(Duration::ZERO, |_| {});
+                form(&mut r, true);
+                let first = queued(&mut r, "prompt:head", "head");
+                let mode: String = r
+                    .fixture
+                    .conn
+                    .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(mode, "wal");
+                let mut first_commit = true;
+                r.fixture
+                    .conn
+                    .wal_hook(Some(move |_: &mut rusqlite::hooks::Wal, _| {
+                        if std::mem::take(&mut first_commit) {
+                            let deadline = crate::time::Deadline::inherited_or_new().instant();
+                            std::thread::sleep(
+                                deadline.saturating_duration_since(Instant::now())
+                                    + Duration::from_millis(1),
+                            );
+                        }
+                        Ok(())
+                    }))
+                    .unwrap();
+                let key = "prompt:late-commit";
+                let deadline = Instant::now() + SECOND;
+                r.submit_expiring_at(InputControlOperation::SubmitPrompt(prompt(key, TEXT)), deadline);
+                let failure = r.replies.pop().unwrap().err().expect("expired admission");
+                assert_eq!(
+                    failure.message().lines().next(),
+                    Some(CafleetError::DeadlineExceeded.message().as_ref())
+                );
+                let committed = storage::find_input(&r.fixture.conn, r.fixture.run.run_id, key)
+                    .unwrap()
+                    .expect("committed deferred reservation");
+                assert_eq!(committed.state, InputState::Ready);
+                let last = queued(&mut r, "prompt:tail", "tail");
+                assert_eq!(queued(&mut r, key, TEXT), committed.input_id);
+                r.submit(InputControlOperation::SubmitPrompt(prompt(key, "changed")));
+                let failure = r.replies.pop().unwrap().err().expect("conflicting reuse");
+                assert!(failure.message().contains("conflicting input operation key reuse"));
+                assert!(r.child.written.is_empty());
+
+                r.clear_synthetic_screen();
+                until(&mut r, |r| row(r, last).state == InputState::Accepted);
+                r.run_for(SECOND);
+                assert_eq!(r.child.written, format!("head\r{TEXT}\rtail\r").as_bytes());
+                assert_eq!(results(&r), [first, committed.input_id, last]);
             }
 
             #[test]

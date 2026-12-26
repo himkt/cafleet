@@ -323,6 +323,39 @@ mod tests {
     }
 
     #[test]
+    fn word_fit_counts_indentation_at_each_hard_line_boundary() {
+        let geometry = claude::composer_geometry();
+        for (name, literal, available, needed) in [
+            ("first line fits", "    a", 1, 1),
+            ("first line overflows", "     a", 1, 2),
+            ("later line fits", "a\n    b", 2, 2),
+            ("later line overflows", "a\n     b", 2, 3),
+            ("spaces fill a row", "     ", 1, 1),
+            ("spaces cross a row", "      ", 1, 2),
+        ] {
+            let composer = super::LiveComposer {
+                rows: 24,
+                cols: 9,
+                geometry: geometry.clone(),
+                wrap: geometry.fit_wrap,
+                measured_reserved_rows: None,
+                wrap_margin_columns: 0,
+                visible_rows_cap: Some(available),
+            };
+            assert_eq!(
+                geometry.fit_rows(literal, composer.cols, LiteralFraming::Plain),
+                Some(needed),
+                "{name}"
+            );
+            assert_eq!(
+                composer.fits(literal, LiteralFraming::Plain, Headroom::Zero),
+                needed <= usize::from(available),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn fit_counts_display_cells_and_wraps_whole_words() {
         let geometry = claude::composer_geometry();
         let cases = [

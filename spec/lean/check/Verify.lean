@@ -1270,6 +1270,18 @@ private def checkReservedRowBoundaries : IO Unit := do
 
 #eval checkReservedRowBoundaries
 
+private def checkIndentedWordFit : IO Unit := do
+  for (label, literal, rows) in [
+      ("first hard line fits", "    a", 1),
+      ("first hard line overflows", "     a", 2),
+      ("later hard line fits", "a\n    b", 2),
+      ("later hard line overflows", "a\n     b", 3),
+      ("spaces fill a row", "     ", 1),
+      ("spaces cross a row", "      ", 2)] do
+    expectExact label (Detector.requiredRows .claude 9 literal) (some rows)
+
+#eval checkIndentedWordFit
+
 private def checkExtension : IO Unit := do
   let session : Extension.Session := ⟨"storage", "server", "session"⟩
   let key := ("storage", "goal/session")

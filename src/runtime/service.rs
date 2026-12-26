@@ -4412,6 +4412,34 @@ mod tests {
         }
 
         #[test]
+        fn member_holds_preview_during_manual_paste_and_after_a_draft_repaint() {
+            let mut runner = Runner::message_runner(Paint::Empty);
+            runner.step(Step::Type(b"\x1b[200~human draft"));
+            runner.step(Step::Message(BODY));
+            runner.run_for(Duration::from_secs(1));
+            assert_eq!(runner.child.written, b"\x1b[200~human draft");
+            assert_eq!(runner.message_status(BODY), Queued);
+
+            runner.step(Step::Type(b"\x1b[201~"));
+            runner.child.draw(
+                crate::coding_agent::test_support::synthetic_composer_echo("human draft"),
+            );
+            runner.run_for(Duration::from_secs(1));
+            assert_eq!(runner.child.written, b"\x1b[200~human draft\x1b[201~");
+            assert_eq!(runner.message_status(BODY), Queued);
+
+            runner.step(Step::Type(b"\r"));
+            runner.repaint(Paint::Empty);
+            runner.run_for(Duration::from_secs(1));
+            let manual = b"\x1b[200~human draft\x1b[201~\r";
+            assert_eq!(
+                runner.child.written,
+                [manual.as_slice(), runner.message_line(BODY).as_bytes()].concat()
+            );
+            assert_eq!(runner.message_status(BODY), Sent);
+        }
+
+        #[test]
         fn member_gives_queued_explicit_input_priority_on_off_cycle_release() {
             const PROMPT: &str = "waiting explicit prompt";
             let mut runner = staged(Paint::Empty);

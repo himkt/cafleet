@@ -597,3 +597,35 @@ fn plans_for_request(request: &str) -> Vec<AnswerPlan> {
         _ => unreachable!("the request has native answer plans"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{REJECT_COMPACT, SHELL_PERMISSION_COMPACT, interactions};
+    use crate::runtime::{TerminalSize, TerminalState};
+
+    #[test]
+    fn compact_permission_forms_require_36_painted_columns() {
+        let cases = [
+            (
+                SHELL_PERMISSION_COMPACT,
+                "△ Permission required\r\n# Shell command █\r\n$ true █\r\n \x1b[44mAllow once\x1b[0m   Reject\r\npgup/pgdn scroll",
+            ),
+            (
+                REJECT_COMPACT,
+                "△ Reject permission\r\nTell OpenCode what to do differently\r\nenter reject esc back",
+            ),
+        ];
+        for (rule, paint) in cases {
+            let mut terminal = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
+            terminal.feed(paint.as_bytes()).unwrap();
+            let mut screen = terminal.snapshot();
+            for painted in [36, 35] {
+                screen.painted_cols = painted;
+                let matches = interactions(&screen).unwrap();
+                let ids: Vec<_> = matches.iter().map(|found| found.id).collect();
+                let expected: &[_] = if painted == 36 { &[rule] } else { &[] };
+                assert_eq!(ids, expected, "{rule} at {painted} painted columns");
+            }
+        }
+    }
+}

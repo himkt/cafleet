@@ -1632,6 +1632,30 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_drain_waits_for_manual_paste_across_prefix_expiry() {
+        let mut link = Link::new();
+        let stale = link.proof();
+
+        for (part, forwarded) in [
+            (b"\x1b[".as_slice(), b"\x1b[".as_slice()),
+            (b"200~draft", b"\x1b[200~draft"),
+            (b"\x1b[20", b"\x1b[200~draft\x1b[20"),
+        ] {
+            link.human.chunks.push_back(part.to_vec());
+            link.pending();
+            assert_eq!(link.pty.written, forwarded);
+            link.clock.advance(REPLY_PREFIX_BOUND);
+            link.pending();
+            assert_eq!(link.pty.written, forwarded);
+        }
+
+        assert!(link.transport.validate_ordinary(&stale, link.until).is_err());
+        link.human.chunks.push_back(b"1~".to_vec());
+        link.proof();
+        assert_eq!(link.pty.written, b"\x1b[200~draft\x1b[201~");
+    }
+
+    #[test]
     fn paste_across_prefix_expiry_attributes_submit_to_the_last_written_byte() {
         let mut link = Link::new();
         link.transport.set_preview_submit(b"\r");
