@@ -1260,6 +1260,7 @@ mod tests {
     struct Probe<'a> {
         target: Option<(&'a Settings, &'a Placement, Instant)>,
         health: Option<HealthSnapshot>,
+        after_lock: Option<&'a str>,
         after_health: Option<&'a str>,
         exchanged: bool,
         exchange: Option<&'a mut Exchange<'a>>,
@@ -1298,7 +1299,13 @@ mod tests {
             deadline: Deadline,
         ) -> Result<Option<PaneLock>> {
             assert_eq!(deadline.instant(), self.target.expect("unexpected lock").2);
-            NativeInputHost.lock(settings, placement, deadline)
+            let held = NativeInputHost.lock(settings, placement, deadline)?;
+            if let Some(sql) = self.after_lock.take() {
+                assert!(held.is_some());
+                let conn = crate::db::connect(&settings.database_url)?;
+                assert_eq!(conn.execute(sql, [])?, 1);
+            }
+            Ok(held)
         }
 
         fn health(&mut self, run: &RunRecord, deadline: Instant) -> Result<HealthSnapshot> {
@@ -1422,21 +1429,28 @@ mod tests {
             [PermissionDecision::Allow, PermissionDecision::Deny]
         );
 
-        let mut forge = |req: &InputControlRequest| {
-            let mut reply = NativeInputHost.exchange(&run, req, until)?;
-            let InputControlReply::Inspection(value) = &mut reply else {
-                panic!("expected inspection")
-            };
-            value.evidence["native_version"] = "foreign".into();
-            Ok(reply)
-        };
-        let mut host = Probe::live(&settings, &placement, until);
-        host.exchange = Some(&mut forge);
         let context = format!("run_id={} interaction_id={interaction_id}", run.run_id);
-        assert_eq!(
-            inspect(conn, &mut host).err().unwrap().message(),
-            format!("permission inspection evidence identity mismatch\n{context}")
-        );
+        for field in ["native_version", "output_seq"] {
+            let mut forge = |req: &InputControlRequest| {
+                let mut reply = NativeInputHost.exchange(&run, req, until)?;
+                let InputControlReply::Inspection(value) = &mut reply else {
+                    panic!("expected inspection")
+                };
+                if field == "native_version" {
+                    value.evidence["native_version"] = "foreign".into();
+                } else {
+                    value.output_seq = value.output_seq.checked_add(1).unwrap();
+                }
+                Ok(reply)
+            };
+            let mut host = Probe::live(&settings, &placement, until);
+            host.exchange = Some(&mut forge);
+            assert_eq!(
+                inspect(conn, &mut host).err().unwrap().message(),
+                format!("permission inspection evidence identity mismatch\n{context}"),
+                "{field}"
+            );
+        }
         let update = format!(
             "UPDATE messages SET from_member_id={} WHERE message_id={message_id}",
             run.director_member_id
@@ -1482,9 +1496,17 @@ mod tests {
             |conn: &mut Connection, input: &PermissionRespondInput, host: &mut Probe<'_>| {
                 respond_permission_with_host(conn, &case.settings, input, deadline, host)
             };
-        assert!(respond(conn, &input, &mut Probe::default()).is_err());
-        input.expected_owner_epoch = run.owner_epoch;
         let placement = permission_placement(conn, run).unwrap();
+        let busy = acquire(&case.settings.database_url, &placement);
+        let before = storage::runtime_snapshot(conn, run.run_id).unwrap();
+        assert_eq!(before.current_interaction_id, Some(interaction_id));
+        let failure = respond(conn, &input, &mut Probe::default()).err().unwrap();
+        assert_eq!(failure.source.message(), "permission owner epoch changed");
+        let after = storage::runtime_snapshot(conn, run.run_id).unwrap();
+        assert_eq!(after.current_interaction_id, Some(interaction_id));
+        assert_eq!(after.unresolved_input_ids, before.unresolved_input_ids);
+        drop(busy);
+        input.expected_owner_epoch = run.owner_epoch;
         let mut host = Probe::live(&case.settings, &placement, deadline.instant());
         let mut reply = PermissionReplyHost {
             envelope: Some(serde_json::json!({"protocol_version":1,"result":{
@@ -1511,6 +1533,60 @@ mod tests {
     }
 
     #[test]
+    fn reconciliation_revalidates_receipt_state_before_health_and_query() {
+        for before_health in [true, false] {
+            let mut case = Case::new();
+            let run = &case.fixture.run;
+            let conn = &mut case.fixture.conn;
+            let placement = permission_placement(conn, run).unwrap();
+            let input = reserve(conn, run, &ordinary(run, "receipt-race"));
+            conn.execute(
+                "UPDATE member_input_operations SET state='accepted', delivery_method='profile'
+                 WHERE input_id=?1",
+                [input.input_id],
+            )
+            .unwrap();
+            let settle = format!(
+                "UPDATE member_input_operations SET state='settled', disposition='submitted',
+                 evidence_ref='concurrent' WHERE input_id={}",
+                input.input_id
+            );
+            let deadline = Deadline::new();
+            let mut host = Probe::live(&case.settings, &placement, deadline.instant());
+            host.health = Some(
+                PermissionReplyHost {
+                    envelope: None,
+                    decoder_error: None,
+                }
+                .health(run, deadline.instant())
+                .unwrap(),
+            );
+            if before_health {
+                host.after_lock = Some(&settle);
+            } else {
+                host.after_health = Some(&settle);
+            }
+            let mut exchange = |_: &InputControlRequest| Err(error("unexpected receipt query"));
+            host.exchange = Some(&mut exchange);
+            let result = reconcile_receipt_with_host(
+                conn,
+                &case.settings,
+                input.input_id,
+                InputDisposition::Submitted,
+                "requested",
+                deadline,
+                &mut host,
+            );
+            assert!(result.is_err(), "before health: {before_health}");
+            assert_eq!(host.health.is_some(), before_health);
+            assert!(!host.exchanged, "before health: {before_health}");
+            let retained = storage::get_input(conn, input.input_id).unwrap();
+            assert_eq!(retained.state, InputState::Settled);
+            assert_eq!(retained.evidence_ref.as_deref(), Some("concurrent"));
+        }
+    }
+
+    #[test]
     fn live_receipt_client_binds_query_and_commit_ack_before_one_real_retirement() {
         use InputDisposition::{AbandonedUncertain, Submitted};
         with_input_service(|fixture, outer| {
@@ -1532,6 +1608,14 @@ mod tests {
             let reconcile = |conn: &mut Connection, mode, evidence: &str, host: &mut Probe<'_>| {
                 reconcile_receipt_with_host(conn, &settings, id, mode, evidence, deadline, host)
             };
+            let evidence = "é".repeat(1024);
+            for invalid in ["two\nlines", &format!("{evidence}x")] {
+                let failure = reconcile(conn, Submitted, invalid, &mut Probe::default())
+                    .err()
+                    .expect("invalid evidence is rejected before any host call");
+                assert_eq!(failure.source.exit_code(), 2);
+                assert_eq!(current(), original);
+            }
             let cases = [("wrong id", 1), ("false settlement", 2), ("live", 3)];
             for (name, steps) in cases {
                 let mut actions = Vec::new();
@@ -1563,14 +1647,14 @@ mod tests {
                         assert_eq!(wire["input_id"], id, "{name}");
                         assert_eq!(row.state, InputState::Settled, "{name}");
                         assert_eq!(row.disposition, Some(Submitted), "{name}");
-                        assert_eq!(row.evidence_ref.as_deref(), Some("original"), "{name}");
+                        assert_eq!(row.evidence_ref.as_deref(), Some(evidence.as_str()), "{name}");
                     }
                     NativeInputHost.exchange(&run, req, until)
                 };
                 let mut host = Probe::live(&settings, &placement, until);
                 host.exchange = Some(&mut exchange);
                 let result = with_database_budget(conn, Deadline::until(until), |conn| {
-                    Ok(reconcile(conn, Submitted, "original", &mut host))
+                    Ok(reconcile(conn, Submitted, &evidence, &mut host))
                 })
                 .unwrap();
                 assert_eq!(actions, ["query", "reconcile", "retire"][..steps], "{name}");
@@ -1819,6 +1903,128 @@ mod tests {
     }
 
     #[test]
+    fn missing_rejection_cause_rejects_rowless_and_durable_replies_without_retry() {
+        for durable in [false, true] {
+            let mut case = Case::new();
+            let run = &case.fixture.run;
+            let placement = permission_placement(&case.fixture.conn, run).unwrap();
+            let request = ordinary(run, "missing-rejection-cause");
+            let mut observer = crate::db::connect(&case.settings.database_url).unwrap();
+            let mut calls = 0;
+            let mut recorded = None;
+            let mut exchange = |_: &InputControlRequest| {
+                calls += 1;
+                assert_eq!(calls, 1, "submission retried");
+                recorded = durable.then(|| reserve(&mut observer, run, &request));
+                let delivery = recorded.as_ref().map_or(
+                    DeliveryProjection {
+                        status: storage::DeliveryStatus::Held,
+                        method: None,
+                        reason: None,
+                    },
+                    InputOperation::delivery,
+                );
+                Ok(InputControlReply::Submission(SubmissionResult {
+                    status: SubmissionStatus::Rejected,
+                    input_id: recorded.as_ref().map(|input| input.input_id),
+                    stage: SubmissionStage::ZeroBytes,
+                    output_seq: None,
+                    reason: None,
+                    delivery: Some(delivery),
+                }))
+            };
+            let deadline = Deadline::new();
+            let mut host = Probe::live(&case.settings, &placement, deadline.instant());
+            host.health = Some(
+                PermissionReplyHost {
+                    envelope: None,
+                    decoder_error: None,
+                }
+                .health(run, deadline.instant())
+                .unwrap(),
+            );
+            host.exchange = Some(&mut exchange);
+            let failure = submit_wrapped_input_with_host(
+                &mut case.fixture.conn,
+                &case.settings,
+                run,
+                &placement,
+                &request,
+                deadline,
+                &mut host,
+            )
+            .err()
+            .expect("a missing cause invalidates the reply");
+            assert_eq!(failure.source.exit_code(), 1);
+            assert_eq!(calls, 1);
+            assert_eq!(
+                storage::find_input(&case.fixture.conn, run.run_id, &request.operation_key)
+                    .unwrap(),
+                recorded
+            );
+        }
+    }
+
+    #[test]
+    fn post_reply_pane_lock_error_retains_the_original_explicit_database_selector() {
+        let mut case = Case::new();
+        let run = &case.fixture.run;
+        let placement = permission_placement(&case.fixture.conn, run).unwrap();
+        let path = std::path::Path::new(case.fixture.conn.path().unwrap());
+        let alias = path.with_file_name("O'Brien team.db");
+        std::os::unix::fs::symlink(path, &alias).unwrap();
+        let settings = Settings::for_database(&alias);
+        let request = ordinary(run, "lock-hint");
+        let mut observer = crate::db::connect(&settings.database_url).unwrap();
+        let mut competing = None;
+        let mut input_id = None;
+        let mut exchange = |_: &InputControlRequest| {
+            let input = reserve(&mut observer, run, &request);
+            input_id = Some(input.input_id);
+            competing = Some(acquire(&settings.database_url, &placement));
+            Ok(InputControlReply::Submission(SubmissionResult {
+                status: SubmissionStatus::Rejected,
+                input_id,
+                stage: SubmissionStage::ZeroBytes,
+                output_seq: None,
+                reason: Some("fixture_rejection".into()),
+                delivery: None,
+            }))
+        };
+        let deadline = Deadline::until(Instant::now() + Duration::from_secs(2));
+        let mut host = Probe::live(&settings, &placement, deadline.instant());
+        host.health = Some(
+            PermissionReplyHost {
+                envelope: None,
+                decoder_error: None,
+            }
+            .health(run, deadline.instant())
+            .unwrap(),
+        );
+        host.exchange = Some(&mut exchange);
+        let failure = submit_wrapped_input_with_host(
+            &mut case.fixture.conn,
+            &settings,
+            run,
+            &placement,
+            &request,
+            deadline,
+            &mut host,
+        )
+        .err()
+        .expect("competing pane lock");
+        let input_id = input_id.unwrap();
+        let url = settings.database_url.replace('\'', r"'\''");
+        assert_eq!(
+            failure.source.message(),
+            format!(
+                "pane input lock remained busy after the runner reported rejected; inspect the result with cafleet input show {input_id} --json --database-url '{url}'"
+            ),
+        );
+        assert!(competing.is_some());
+    }
+
+    #[test]
     fn queued_acknowledgment_preserves_admission_after_durable_dispatch_advances() {
         let cases = [
             ("ready", InputState::Ready, None),
@@ -1851,14 +2057,14 @@ mod tests {
                 let owner = run.owner();
                 let storage::InputReservation::Inserted(queued) =
                     storage::reserve_input_with_provenance(
-                    &mut observer,
-                    &owner,
-                    &new,
-                    storage::NewReservation {
-                        selection: None,
-                        defer_reason: Some("composer_busy"),
-                    },
-                )?
+                        &mut observer,
+                        &owner,
+                        &new,
+                        storage::NewReservation {
+                            selection: None,
+                            defer_reason: Some("composer_busy"),
+                        },
+                    )?
                 else {
                     panic!("{name}: expected the first reservation");
                 };

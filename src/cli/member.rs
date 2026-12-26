@@ -1280,7 +1280,7 @@ fn write_member_capture(
     } else {
         out.write_all(content.as_bytes())
     };
-    crate::cli::output_result(result)
+    crate::cli::output_result(result.and_then(|()| out.flush()))
 }
 
 #[cfg(test)]
@@ -1304,6 +1304,79 @@ mod tests {
 
     fn settings(conn: &Connection) -> Settings {
         Settings::for_database(std::path::Path::new(conn.path().unwrap()))
+    }
+
+    fn recovery_command_words(output: &str, base: &str, settings: &Settings) -> Vec<String> {
+        let quoted = settings.database_url.replace('\'', r"'\''");
+        let expected = format!("{base} --database-url '{quoted}'");
+        let offset = output
+            .find(&expected)
+            .unwrap_or_else(|| panic!("{expected}: {output}"));
+        let command = &output[offset..offset + expected.len()];
+        let args = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!(r#"set -- {command}; printf '%s\000' "$@""#)])
+            .output()
+            .unwrap();
+        assert!(args.status.success(), "{command}");
+        String::from_utf8(args.stdout)
+            .unwrap()
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn unreadable_window_delete_hint_targets_the_explicit_registry_with_overlapping_ids() {
+        let (dir, conn, _, fleet, _, worker) = fixture(Some("%9"));
+        let (_other_dir, other, _, other_fleet, _, other_worker) = fixture(Some("%9"));
+        assert_eq!((fleet, worker), (other_fleet, other_worker));
+        let alias = dir.path().join("O'Brien team.db");
+        std::os::unix::fs::symlink(conn.path().unwrap(), &alias).unwrap();
+        let explicit = Settings::for_database(&alias);
+        let argv = [
+            "member",
+            "create",
+            &format!("--fleet-id={fleet}"),
+            "--name=next",
+            "--description=task",
+            "{database_url}",
+        ];
+        let (output, _) = isolated_cli_with(
+            &explicit,
+            &argv,
+            &[("tmux", "exit 1"), ("claude", "exit 0")],
+            &[],
+        );
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let words = recovery_command_words(&stderr, "cafleet member delete MEMBER_ID", &explicit);
+        assert_eq!(
+            words,
+            [
+                "cafleet",
+                "member",
+                "delete",
+                "MEMBER_ID",
+                "--database-url",
+                &explicit.database_url
+            ],
+        );
+        let worker = worker.to_string();
+        let tmux = r#"case " $* " in
+  *' kill-pane '*) exit 0 ;;
+  *' list-panes '*) printf '%%0|0\n' ;;
+  *) exit 2 ;;
+esac"#;
+        let (output, _) = isolated_cli_with(
+            &Settings::new(Some(words[5].clone())).unwrap(),
+            &[&words[1], &words[2], &worker],
+            &[("tmux", tmux)],
+            &[],
+        );
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let worker = worker.parse().unwrap();
+        assert!(broker::get_member(&conn, worker, fleet).unwrap().is_none());
+        assert!(broker::get_member(&other, worker, fleet).unwrap().is_some());
     }
 
     #[test]
@@ -1380,6 +1453,196 @@ esac"#;
     }
 
     #[test]
+    fn creation_releases_layout_ownership_before_a_blocked_native_warning() {
+        for starts in [false, true] {
+            blocked_creation_warning(starts);
+        }
+    }
+
+    #[test]
+    #[ignore = "owned runner subprocess for member creation"]
+    fn creation_warning_runner_child() {
+        let descriptor = std::env::var_os("CAFLEET_TEST_CREATE_DESCRIPTOR").unwrap();
+        let url = std::env::var("CAFLEET_TEST_CREATE_DATABASE").unwrap();
+        let settings = Settings::new(Some(url)).unwrap();
+        let result = crate::runtime::run(&settings, std::path::Path::new(&descriptor));
+        std::process::exit(result.unwrap());
+    }
+
+    fn blocked_creation_warning(starts: bool) {
+        use crate::coding_agent::test_support::executable_stub;
+        use crate::runtime::service::test_support::{full_stderr, pty_files};
+        use crate::runtime::system::test_support::TestChild;
+        use std::io::Read;
+        use std::process::{Command as Process, Stdio};
+
+        let dir = crate::runtime::test_support::short_tempdir();
+        let mut conn = initialized_file_conn(&dir);
+        let (fleet, _) = create_fleet_fixture(&mut conn, "member-warning");
+        let before = table_snapshot(&conn, |_| true);
+        let settings = settings(&conn);
+        let probe = dir.path().join("version-probed");
+        let descriptor_path = dir.path().join("descriptor-path");
+        executable_stub(
+            dir.path(),
+            "tmux",
+            r#"case " $* " in
+  *' #{window_height} '*) printf '120\n' ;;
+  *' split-window '*)
+    while [ "$1" != --descriptor ]; do shift || exit 2; done
+    printf '%s\n' "$2" > "$CAFLEET_TEST_CREATE_PATH"
+    printf '%%9\n' ;;
+  *' select-pane '*) ;;
+  *' list-panes '*) printf '%%0|0\n%%9|60\n' ;;
+  *) exit 2 ;;
+esac"#,
+        );
+        executable_stub(
+            dir.path(),
+            "claude",
+            r#"if [ "$1" = --version ]; then
+  : > "$CAFLEET_TEST_VERSION_PROBE"
+  exit 1
+fi
+exec /bin/sleep 8"#,
+        );
+        let (mut stderr, blocked_stderr, filled) = full_stderr();
+        let argv = [
+            "--database-url",
+            &settings.database_url,
+            "member",
+            "create",
+            &format!("--fleet-id={fleet}"),
+            "--name=worker",
+            "--description=task",
+            "--json",
+            if starts {
+                "selected {database_url}"
+            } else {
+                "missing database selector"
+            },
+        ];
+        let mut child = TestChild::new(
+            Process::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    crate::cli::tests::isolated_cli_child_path(),
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env_clear()
+                .env("HOME", dir.path())
+                .env("PATH", dir.path())
+                .env("CAFLEET_TEST_VERSION_PROBE", &probe)
+                .env("CAFLEET_TEST_CREATE_PATH", &descriptor_path)
+                .env(
+                    "CAFLEET_TEST_ISOLATED_CLI",
+                    serde_json::to_string(&argv).unwrap(),
+                )
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(blocked_stderr)
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut runner = None;
+        let mut layout = None;
+        while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+            if starts && runner.is_none() && descriptor_path.exists() {
+                let descriptor = std::fs::read_to_string(&descriptor_path).unwrap();
+                if let Some(descriptor) = descriptor.strip_suffix('\n') {
+                    let (master, slave) = pty_files(24, 80);
+                    runner = Some((
+                        TestChild::new(
+                            Process::new(std::env::current_exe().unwrap())
+                                .args([
+                                    "--exact",
+                                    test_path!(creation_warning_runner_child),
+                                    "--ignored",
+                                    "--nocapture",
+                                ])
+                                .env("CAFLEET_TEST_CREATE_DESCRIPTOR", descriptor)
+                                .env("CAFLEET_TEST_CREATE_DATABASE", &settings.database_url)
+                                .stdin(Stdio::from(slave.try_clone().unwrap()))
+                                .stdout(Stdio::from(slave))
+                                .stderr(Stdio::null())
+                                .spawn()
+                                .unwrap(),
+                        ),
+                        master,
+                    ));
+                }
+            }
+            if probe.exists() {
+                layout = LayoutLock::try_acquire(&settings.database_url, fleet).unwrap();
+                if layout.is_some() {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let still_running = child.try_wait().unwrap().is_none();
+        let running = starts.then(|| storage::get_run(&conn, 1).unwrap());
+        stderr
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stderr.read_exact(&mut vec![0; filled]).unwrap();
+        let mut diagnostic = String::new();
+        stderr.read_to_string(&mut diagnostic).unwrap();
+        let status = child
+            .poll_until(Instant::now() + Duration::from_secs(2))
+            .unwrap()
+            .expect("creation command exits after stderr drains");
+        let mut stdout = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
+        assert!(
+            layout.is_some() && still_running,
+            "starts={starts}: layout remained locked: {diagnostic}"
+        );
+        let marker = format!("{}\n", crate::cli::test_support::CLI_START);
+        let (_, output) = stdout.split_once(&marker).unwrap();
+        let lines: Vec<_> = diagnostic.lines().collect();
+        assert_eq!(lines.len(), if starts { 1 } else { 2 }, "{diagnostic}");
+        assert!(
+            lines[0].contains("native version unavailable for claude"),
+            "{diagnostic}"
+        );
+        if let Some(run) = running {
+            assert_eq!(status.code(), Some(0), "{diagnostic}");
+            assert_eq!(run.status, storage::RunStatus::Running);
+            let descriptor = std::fs::read_to_string(descriptor_path).unwrap();
+            assert!(!std::path::Path::new(descriptor.trim_end()).exists());
+            let created: Value = serde_json::from_str(output).unwrap();
+            assert_eq!(created["member_id"], run.member_id);
+            assert!(
+                broker::get_member(&conn, run.member_id, fleet)
+                    .unwrap()
+                    .is_some()
+            );
+            let (mut runner, _master) = runner.unwrap();
+            let until = Instant::now() + Duration::from_secs(5);
+            crate::runtime::request_shutdown(&mut conn, &run, until, &crate::time::SystemClock)
+                .unwrap();
+            assert!(runner.poll_until(until).unwrap().is_some());
+        } else {
+            assert_eq!(status.code(), Some(1), "{diagnostic}");
+            assert!(output.is_empty(), "{output}");
+            assert!(
+                lines[1].contains("must include {database_url}"),
+                "{diagnostic}"
+            );
+            assert_eq!(table_snapshot(&conn, |_| true), before);
+        }
+    }
+
+    #[test]
     fn member_create_validates_fleet_options_and_body_before_layout_and_placeholders() {
         let dir = crate::runtime::test_support::short_tempdir();
         let mut conn = initialized_file_conn(&dir);
@@ -1403,7 +1666,7 @@ esac"#;
             let Command::Member(MemberCommand::Create(create)) = parse_cli(&args).unwrap() else {
                 panic!("expected member create")
             };
-            let err = create_with_layout_wait(&mut conn, &create, wait).unwrap_err();
+            let err = create_with_layout_wait(&mut conn, &create, wait, None).unwrap_err();
             assert_eq!(err.exit_code(), code, "{reason}: {err}");
             assert!(err.message().contains(reason), "{reason}: {err}");
             assert_eq!(table_snapshot(&conn, |_| true), before, "{reason}");
@@ -1678,6 +1941,68 @@ esac"#;
                 input["operation_key"],
                 storage::get_input(conn, id).unwrap().operation_key
             );
+        });
+    }
+
+    #[test]
+    fn queued_prompt_and_exec_hints_keep_the_invocations_explicit_database_word() {
+        use crate::runtime::{GateReason, InputEligibility};
+
+        with_input_service(|service, outer| {
+            input_service_composer(service, outer);
+            manual(service, format!("{FORM_LINE}\r").as_bytes(), outer);
+            loop {
+                if service.health().observation.unwrap().eligibility
+                    == InputEligibility::Hold(GateReason::Interaction)
+                {
+                    break;
+                }
+                pause(outer);
+            }
+            let conn = &service.fixture.conn;
+            let path = std::path::Path::new(conn.path().unwrap());
+            let alias = path.with_file_name("O'Brien team.db");
+            std::os::unix::fs::symlink(path, &alias).unwrap();
+            let explicit = Settings::for_database(&alias);
+            let run = &service.fixture.run;
+            let member = run.member_id.to_string();
+            let caller = format!("--from-member-id={}", run.director_member_id);
+            for (verb, literal) in [("prompt", "ask"), ("exec", "pwd")] {
+                let args = ["member", verb, &member, &caller, literal];
+                let (output, _) = isolated_cli_with(&explicit, &args, &[], &[]);
+                assert_eq!(output.status.code(), Some(0), "{verb}: {output:?}");
+                let stdout = String::from_utf8(output.stdout).unwrap();
+                assert!(
+                    stdout.contains("Delivery: status=queued"),
+                    "{verb}: {stdout}"
+                );
+                let input_id = *input_ids(conn, run.run_id).last().unwrap();
+                let command = format!("cafleet input show {input_id} --json");
+                let words = recovery_command_words(&stdout, &command, &explicit);
+                assert_eq!(
+                    words,
+                    [
+                        "cafleet",
+                        "input",
+                        "show",
+                        &input_id.to_string(),
+                        "--json",
+                        "--database-url",
+                        &explicit.database_url
+                    ],
+                    "{verb}"
+                );
+                let (output, _) = isolated_cli_with(
+                    &Settings::new(Some(words[6].clone())).unwrap(),
+                    &[&words[1], &words[2], &words[3], &words[4]],
+                    &[],
+                    &[],
+                );
+                assert_eq!(output.status.code(), Some(0), "{verb}: {output:?}");
+                let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(view["input"]["input_id"], input_id, "{verb}");
+                assert_eq!(view["input"]["state"], "ready", "{verb}");
+            }
         });
     }
 
@@ -1999,7 +2324,8 @@ esac"#;
                 runner.respond(Ok((*height).into()));
             }
             let mux = TmuxMultiplexer::for_server(runner.clone(), CLOSE_SOCKET);
-            let result = choose_member_slot(&conn, &mux, fleet, &director, CodingAgent::Claude);
+            let result =
+                choose_member_slot(&conn, &mux, fleet, &director, CodingAgent::Claude, None);
             let calls = runner.run_argvs();
             assert_eq!(calls.len(), heights.len(), "{heights:?}");
             for (call, window) in calls.into_iter().zip(["@1", "@7", "@9"]) {
@@ -2190,6 +2516,72 @@ esac"#;
                 }
             }
         }
+    }
+
+    #[test]
+    fn member_show_projects_a_failed_health_probe_without_echoing_wire_values() {
+        use crate::runtime::control::test_support::with_health_reply;
+        use crate::runtime::test_support::Fixture as RunnerFixture;
+
+        let mut fixture = RunnerFixture::new();
+        let member = fixture.run.member_id.to_string();
+        let delivery = json!({"state":"private wire value","message_id":1});
+        with_health_reply(&mut fixture, delivery, |fixture| {
+            let args = ["member", "show", &member];
+            let (text, _) = cli(&fixture.conn, &args, 0);
+            assert!(text.contains("observation=unavailable"), "{text}");
+            assert!(!text.contains("private wire value"));
+            let (json, _) = cli(&fixture.conn, &[args.as_slice(), &["--json"]].concat(), 0);
+            let value: Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(value["runtime"]["observation_probe"], "failed");
+            assert_eq!(value["runtime"]["observation_error"], "invalid runner health response");
+            assert!(value["runtime"]["observation"].is_null());
+            assert!(value["message_delivery"].is_null());
+            assert!(!json.contains("private wire value"));
+        });
+    }
+
+    #[test]
+    fn member_show_orders_the_newest_five_diagnostics_and_rejects_a_malformed_row() {
+        use crate::broker::runtime::test_support::diagnostics::at;
+        use crate::runtime::test_support::Fixture as RunnerFixture;
+
+        let fixture = RunnerFixture::new();
+        let conn = &fixture.conn;
+        let member = fixture.run.member_id.to_string();
+        let run_id = fixture.run.run_id;
+        let rows = [
+            ("tie earlier ID", 5),
+            ("oldest", 1),
+            ("newest", 6),
+            ("tie later ID", 5),
+            ("third timestamp", 4),
+            ("fourth timestamp", 3),
+        ];
+        for (message, last) in rows {
+            conn.execute(
+                "INSERT INTO member_runner_diagnostics (run_id,source,message,first_at,last_at,count)
+                 VALUES (?1,'observation',?2,?3,?4,1)",
+                rusqlite::params![run_id, message, at(0), at(last)],
+            )
+            .unwrap();
+        }
+        let args = ["member", "show", &member, "--json"];
+        let (json, _) = cli(conn, &args, 0);
+        let value: Value = serde_json::from_str(&json).unwrap();
+        let diagnostics = value["runtime"]["diagnostics"].as_array().unwrap();
+        let messages = diagnostics.iter().map(|item| item["message"].as_str().unwrap());
+        assert!(messages.eq(["newest", "tie later ID", "tie earlier ID", "third timestamp", "fourth timestamp"]));
+        assert!(value["runtime"]["current_interaction_id"].is_null());
+
+        conn.execute(
+            "UPDATE member_runner_diagnostics SET last_at=X'FF' WHERE message='newest'",
+            [],
+        )
+        .unwrap();
+        let (stdout, stderr) = cli(conn, &args, 1);
+        assert!(stdout.is_empty(), "{stdout}");
+        assert!(stderr.contains("last_at"), "{stderr}");
     }
 
     #[test]

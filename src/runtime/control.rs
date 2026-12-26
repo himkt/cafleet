@@ -1861,11 +1861,44 @@ mod tests {
                 "runner" => value["runner"]["start_identity"] = json!("stale generation"),
                 _ => value["child"]["start_identity"] = json!("stale generation"),
             }
-            assert!(
-                HealthSnapshot::decode(value, &fixture.run).is_err(),
-                "{field}"
-            );
+            let error = HealthSnapshot::decode(value, &fixture.run).unwrap_err();
+            assert_ne!(error.message(), "invalid runner health response", "{field}");
         }
+    }
+
+    #[test]
+    fn health_decode_requires_nullable_keys_and_masks_malformed_wire_values() {
+        let mut fixture = Fixture::new();
+        let (_artifacts, _lock) = activate(&mut fixture);
+        let mut good = health(&fixture.run);
+        good["observation"] = Value::Null;
+        assert!(HealthSnapshot::decode(good.clone(), &fixture.run).is_ok());
+        for key in ["identity", "runner", "child", "output_seq", "observation", "message_delivery"] {
+            let mut value = good.clone();
+            value.as_object_mut().unwrap().shift_remove(key).unwrap();
+            let error = HealthSnapshot::decode(value, &fixture.run).unwrap_err();
+            assert_eq!(error.message(), "invalid runner health response", "{key}");
+        }
+        let cases = [
+            ("non-object", json!(["private wire value"])),
+            ("runner type", json!({"runner":{"pid":"private wire value","start_identity":"x"}})),
+            ("output sequence type", json!({"output_seq":"private wire value"})),
+            ("delivery enum", json!({"message_delivery":{"state":"private wire value","message_id":1}})),
+        ];
+        for (case, patch) in cases {
+            let value = if let Some(fields) = patch.as_object() {
+                let mut reply = good.clone();
+                reply.as_object_mut().unwrap().extend(fields.clone());
+                reply
+            } else {
+                patch
+            };
+            let error = HealthSnapshot::decode(value, &fixture.run).unwrap_err();
+            assert_eq!(error.message(), "invalid runner health response", "{case}");
+        }
+        let mut childless = good;
+        childless["child"] = Value::Null;
+        assert!(HealthSnapshot::decode(childless, &fixture.run).is_err());
     }
 
     fn identity() -> Value {
@@ -2135,6 +2168,37 @@ mod tests {
         assert!(encode_input_reply(Ok(&actual)).is_err());
         good["error"] = json!("failed");
         assert!(decode_input_reply(&bytes(&good), &request).is_err());
+    }
+
+    #[test]
+    fn ordinary_submission_codec_requires_a_cause_only_for_refusals() {
+        let request = decoded(&prompt());
+        let rejection = json!({
+            "status":"rejected", "input_id":null, "stage":"zero_bytes", "output_seq":null,
+            "reason":"plain_limit", "delivery":null
+        });
+        let acceptance = json!({
+            "status":"accepted", "input_id":8, "stage":"submitted", "output_seq":null,
+            "reason":null, "delivery":{"status":"submitted","method":"profile","reason":null}
+        });
+        for (case, mut submission, reason) in [
+            ("missing rejection cause", rejection.clone(), Value::Null),
+            ("blank rejection cause", rejection.clone(), json!(" \t")),
+            ("acceptance with cause", acceptance.clone(), json!("private wire value")),
+        ] {
+            submission["reason"] = reason;
+            let wire = reply(json!({"kind":"submission","submission":submission}));
+            let error = decode_input_reply(&bytes(&wire), &request).err().expect(case);
+            assert_private(error);
+            let typed = serde_json::from_value(submission).unwrap();
+            assert!(
+                encode_input_reply(Ok(&InputControlReply::Submission(typed))).is_err(),
+                "{case}"
+            );
+        }
+        for submission in [rejection, acceptance] {
+            check_reply(&request, &reply(json!({"kind":"submission","submission":submission})));
+        }
     }
 
     #[test]
