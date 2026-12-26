@@ -248,6 +248,136 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
 
+    const EXECUTABLE_RECORD: &str = "CAFLEET_TEST_EXECUTABLE_RECORD";
+
+    #[test]
+    #[ignore = "owned executable-record subprocess entry"]
+    fn executable_record_child() {
+        let record = std::env::var_os(EXECUTABLE_RECORD).unwrap();
+        if let Err(error) = write_executable_record(Path::new(&record)) {
+            eprintln!("Error: {error}");
+            std::process::exit(error.exit_code());
+        }
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn executable_record_preserves_the_previous_value_when_the_path_cannot_round_trip() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("cafleet.executable");
+        let mut copied = dir.path().join("child");
+        fs::copy(std::env::current_exe().unwrap(), &copied).unwrap();
+        fs::write(
+            &record,
+            format!("{}\n", std::env::current_exe().unwrap().display()),
+        )
+        .unwrap();
+        for (label, name, valid) in [
+            ("invalid UTF-8", b"cafleet-\xff", false),
+            ("carriage return", b"cafleet\rchild", false),
+            ("line feed", b"cafleet\nchild", false),
+            ("trailing space", b"cafleet ", false),
+            ("trailing Unicode whitespace", "cafleet\u{00a0}".as_bytes(), false),
+            ("internal space and UTF-8", "cafleet 測試".as_bytes(), true),
+        ] {
+            let before = fs::read(&record).unwrap();
+            let path = dir.path().join(std::ffi::OsStr::from_bytes(name));
+            fs::rename(&copied, &path).unwrap();
+            copied = path.canonicalize().unwrap();
+            let output = crate::cli::test_support::run_test_child(
+                std::process::Command::new(&copied).env(EXECUTABLE_RECORD, &record),
+                test_path!(executable_record_child),
+            );
+            if valid {
+                assert_eq!(output.status.code(), Some(0), "{label}: {output:?}");
+                assert_eq!(
+                    fs::read_to_string(&record).unwrap(),
+                    format!("{}\n", copied.to_str().unwrap()),
+                    "{label}"
+                );
+                assert_eq!(executable_record_problem(&record), None, "{label}");
+            } else {
+                assert_eq!(output.status.code(), Some(1), "{label}: {output:?}");
+                let stderr = String::from_utf8(output.stderr).unwrap();
+                assert!(stderr.contains("cafleet.executable"), "{label}: {stderr}");
+                assert_eq!(fs::read(&record).unwrap(), before, "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn extension_installation_preserves_the_completed_prefix_and_can_retry_partial_effects() {
+        for (case, partial_write) in [("write", true), ("remove", false)] {
+            let home = tempfile::tempdir().unwrap();
+            let db = crate::db::test_support::initialized_file_conn(&home);
+            let agent = CodingAgent::Opencode;
+            let paths = agent_paths(&|_| Ok(None), home.path(), agent).unwrap();
+            let extension = paths.extension.as_ref().unwrap();
+            let target = extension.dir.join("cafleet.ts");
+            let removed = target.join("removed");
+            let remaining = target.join("remaining");
+            let outside = extension.dir.join("operator-plugin");
+            let record = extension.dir.join(extension.record);
+            fs::create_dir_all(&target).unwrap();
+            for path in [&removed, &remaining, &outside, &record] {
+                fs::write(path, b"original").unwrap();
+            }
+            let bytes = embedded_extension(extension.prefix)
+                .into_iter()
+                .find_map(|(name, bytes)| (name == "cafleet.ts").then_some(bytes))
+                .unwrap();
+            let mut output = Vec::new();
+            let error = install_agent_with(
+                agent,
+                &paths,
+                &mut output,
+                |path, bytes| {
+                    if partial_write && path == target {
+                        fs::write(path, &bytes[..4])?;
+                        return Err(std::io::Error::other("fault after writing prefix"));
+                    }
+                    fs::write(path, bytes)
+                },
+                |path| {
+                    if !partial_write && path == target {
+                        fs::remove_file(&removed)?;
+                        return Err(std::io::Error::other("fault after removing one child"));
+                    }
+                    remove_existing_target(path)
+                },
+            )
+            .unwrap_err();
+            assert!(error.message().contains(target.to_str().unwrap()), "{case}: {error}");
+            assert!(error.message().contains("fault after"), "{case}: {error}");
+            let output = String::from_utf8(output).unwrap();
+            assert_eq!(output.lines().count(), 1 + paths.presets.len(), "{case}: {output}");
+            for (source, path) in &paths.presets {
+                assert_eq!(fs::read(path).unwrap(), preset(source).unwrap(), "{case}");
+            }
+            if partial_write {
+                assert_eq!(fs::read(&target).unwrap(), &bytes[..4], "{case}");
+            } else {
+                assert!(!removed.exists(), "{case}");
+                assert_eq!(fs::read(remaining).unwrap(), b"original", "{case}");
+            }
+            assert_eq!(fs::read(&record).unwrap(), b"original", "{case}");
+            let reader = rusqlite::Connection::open(db.path().unwrap()).unwrap();
+            assert_eq!(
+                reader.query_row("SELECT cafleet_version FROM cafleet_database", [], |row| row.get::<_, String>(0)).unwrap(),
+                crate::cli::VERSION,
+                "{case}"
+            );
+            let mut retry = Vec::new();
+            install_agent(agent, &paths, &mut retry).unwrap();
+            assert_eq!(fs::read(target).unwrap(), bytes, "{case}");
+            assert_eq!(executable_record_problem(&record), None, "{case}");
+            assert_eq!(fs::read(outside).unwrap(), b"original", "{case}");
+            assert!(String::from_utf8(retry).unwrap().contains("installed extension"), "{case}");
+        }
+    }
+
     #[test]
     fn installation_replaces_owned_symlinks_and_embeds_bytes_at_selected_paths() {
         let dir = tempfile::tempdir().unwrap();
@@ -386,6 +516,7 @@ async function host(storage = new Map()) {
     if (Object.hasOwn(faults, key)) {
       const error = faults[key]
       delete faults[key]
+      if (typeof error === "function") return error()
       throw error
     }
   }
@@ -401,7 +532,9 @@ async function host(storage = new Map()) {
       },
       set(key, value) {
         if (key === goalKey && value.status === "paused") inject("pause")
+        if (key === goalKey && value.status === "active") inject("activeBefore")
         storage.set(key, structuredClone(value))
+        if (key === goalKey && value.status === "active") inject("activeAfter")
       },
       remove: key => storage.delete(key),
     },
@@ -409,6 +542,7 @@ async function host(storage = new Map()) {
       instructions: { entry: {
         put({ key, value }) {
           inject("put")
+          if (value.startsWith("CAFleet goal (paused)")) inject("putPaused")
           entries.set(key, value)
         },
         remove: ({ key }) => entries.delete(key),
@@ -460,17 +594,59 @@ async function host(storage = new Map()) {
   }
 }
 
+function checkPersisted(diagnostic, goal) {
+  const serialized = goal === undefined ? "null" : JSON.stringify(goal)
+  assert.ok(diagnostic.mock.calls.some(({ arguments: args }) => {
+    const lines = args.join(" ")
+    return lines.includes("persisted status for session goal-session:") && lines.includes(serialized)
+  }), serialized)
+}
+
+for (const action of ["set", "resume"]) {
+  for (const fault of ["activeBefore", "activeAfter", "put"]) {
+    test(`${action} recovers from ${fault} at the activation boundary`, async t => {
+      const h = await host()
+      if (action === "resume") {
+        await h.command("retained objective")
+        await h.command("pause")
+      }
+      const previous = h.goal()
+      const issued = h.storage.get("goal-generation/goal-session") ?? 0
+      const queued = h.items.length
+      const diagnostic = t.mock.method(console, "error", () => {})
+      const failure = Error(`${fault} failed`)
+      h.faults[fault] = failure
+      await assert.rejects(h.command(action === "resume" ? "resume" : "new objective"), observed => observed === failure)
+      const expected = fault === "activeBefore" ? previous : {
+        objective: previous?.objective ?? "new objective",
+        status: "paused", generation: issued + 2, continuations: 1, idle_streak: 0,
+      }
+      assert.deepEqual(h.goal(), expected)
+      checkPersisted(diagnostic, expected)
+      if (expected) assert.match(h.entries.get("cafleet-goal"), /CAFleet goal \(paused\)/)
+      await h.emit("session.execution.succeeded")
+      assert.equal(h.items.length, queued)
+      assert.deepEqual(h.goal(), expected)
+    })
+  }
+}
+
 test("a lost queue acknowledgement fences the accepted turn even after resume", async () => {
   const h = await host()
   h.faults.after = Error("acknowledgement lost")
   await assert.rejects(h.command("original objective"), /acknowledgement lost/)
   const paused = h.goal()
   const stale = h.items[0]
+  const unidentified = { ...stale, metadata: undefined }
   assert.equal(paused.status, "paused")
   assert.ok(paused.generation > stale.metadata.cafleetGoalGeneration)
   assert.equal(paused.objective, "original objective")
   assert.match(h.entries.get("cafleet-goal"), /paused.*original objective/)
   assert.equal(await h.inContext(stale), 0)
+  assert.equal(await h.inContext(unidentified), 0)
+  await h.deliver()
+  await h.emit("session.execution.succeeded")
+  assert.equal(h.items.length, 1)
   await h.command("resume")
   const recovered = h.goal()
   assert.equal(recovered.status, "active")
@@ -480,6 +656,7 @@ test("a lost queue acknowledgement fences the accepted turn even after resume", 
   assert.equal(h.items[1].metadata.cafleetGoalGeneration, recovered.generation)
   assert.equal(await h.inContext(h.items[1]), 1)
   assert.equal(await h.inContext(stale), 0)
+  assert.equal(await h.inContext(unidentified), 1)
 })
 
 test("a failed pause reports its cause without hiding the queue failure", async t => {
@@ -495,18 +672,45 @@ test("a failed pause reports its cause without hiding the queue failure", async 
   assert.equal(h.storage.get("goal-generation/goal-session"), 2)
   assert.match(h.entries.get("cafleet-goal"), /active.*objective/)
   assert.deepEqual(h.items, [])
+  checkPersisted(diagnostic, h.goal())
+  await h.emit("session.execution.succeeded")
+  assert.equal(h.goal().continuations, 2)
+  assert.equal(h.items[0].metadata.cafleetGoalGeneration, h.goal().generation)
 })
 
-test("instruction entry failure retains the stored goal without enqueuing a continuation", async () => {
+test("a failed pause instruction reports an already persisted pause", async t => {
   const h = await host()
-  const error = Error("instruction entry failed")
-  h.faults.put = error
+  const diagnostic = t.mock.method(console, "error", () => {})
+  const error = Error("queue rejected")
+  h.faults.before = error
+  h.faults.putPaused = Error("pause instruction failed")
   await assert.rejects(h.command("new objective"), observed => observed === error)
   assert.deepEqual(h.goal(), {
-    objective: "new objective", status: "active", generation: 1, continuations: 1, idle_streak: 0,
+    objective: "new objective", status: "paused", generation: 2, continuations: 1, idle_streak: 0,
   })
-  assert.equal(h.entries.size, 0)
+  checkPersisted(diagnostic, h.goal())
+  assert.ok(diagnostic.mock.calls.some(({ arguments: args }) => args.join(" ").includes("pause instruction failed")))
+  await h.emit("session.execution.succeeded")
   assert.deepEqual(h.items, [])
+})
+
+test("failed activation leaves a superseding active generation eligible on the next event", async t => {
+  const h = await host()
+  const diagnostic = t.mock.method(console, "error", () => {})
+  const error = Error("queue rejected after supersession")
+  const newer = { objective: "newer goal", status: "active", generation: 2, continuations: 4, idle_streak: 1 }
+  h.faults.before = () => {
+    h.storage.set("goal/goal-session", newer)
+    h.storage.set("goal-generation/goal-session", newer.generation)
+    throw error
+  }
+  await assert.rejects(h.command("superseded objective"), observed => observed === error)
+  assert.deepEqual(h.goal(), newer)
+  checkPersisted(diagnostic, newer)
+  await h.emit("session.execution.succeeded")
+  assert.deepEqual(h.goal(), { ...newer, continuations: 5 })
+  assert.equal(h.items[0].metadata.cafleetGoalGeneration, newer.generation)
+  assert.match(h.items[0].text, /newer goal/)
 })
 
 for (const fault of ["read", "put"]) {
