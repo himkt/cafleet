@@ -6,6 +6,8 @@ import sys
 import tarfile
 import tempfile
 
+from release_files import publication_paths
+
 
 def mutate_bottle(source, destination, executable_path, mutation):
     found = False
@@ -52,6 +54,24 @@ def main(verifier, target, bottle_tag, version, binary, archive, bottle):
     verify(command, "intact archive and bottle", bottle)
     executable_path = f"cafleet/{version}/bin/cafleet"
     with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch) / "packages"
+        row = root / f"packages-{target}"
+        row.mkdir(parents=True)
+        matrix = [{"target": target, "bottle_tag": bottle_tag}]
+        paths = [row / Path(archive).name, row / bottle.name]
+        for path in paths:
+            path.touch()
+        if set(publication_paths(root, version, matrix)) != set(paths):
+            raise SystemExit("publication omitted a verified package")
+        (row / "other.tar.gz").touch()
+        try:
+            publication_paths(root, version, matrix)
+        except ValueError as error:
+            if "other.tar.gz" not in str(error):
+                raise
+        else:
+            raise SystemExit("publication accepted an additional package")
+        print("Release package control passed: extra publication file rejected")
         verify(command, "missing bottle", Path(scratch) / bottle.name, "missing bottle")
         for mutation, expected_error in (("payload", "payload differs"), ("mode", "mode differs")):
             destination = Path(scratch) / mutation / bottle.name
