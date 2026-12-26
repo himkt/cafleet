@@ -604,6 +604,14 @@ mod tests {
         }
     }
 
+    fn read_cli_database_trace(path: &std::path::Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("database trace event"))
+            .collect()
+    }
+
     #[test]
     #[ignore = "writes Rust observations for the Lean CLI replay"]
     fn cli_conformance_driver() {
@@ -663,17 +671,16 @@ mod tests {
                 &settings,
                 args,
                 &[],
-                &[("CAFLEET_TEST_SQL_TRACE", trace.to_str().unwrap())],
+                &[("CAFLEET_TEST_DB_TRACE", trace.to_str().unwrap())],
             );
             assert!(pane_log.is_empty(), "{id}: {pane_log}");
-            let sql = std::fs::read_to_string(&trace).unwrap();
+            let database = read_cli_database_trace(&trace);
             if parser["tag"] == "early" {
-                assert!(sql.is_empty(), "{id}: early exit touched SQLite: {sql}");
+                assert!(
+                    database.is_empty(),
+                    "{id}: early exit touched SQLite: {database:?}"
+                );
             }
-            let message_queries: Vec<_> = sql
-                .lines()
-                .filter(|line| line.contains(" FROM messages "))
-                .collect();
             let record = json!({
                 "id": id,
                 "argv": argv.iter().map(|arg| crate::digest::hex(arg.as_bytes())).collect::<Vec<_>>(),
@@ -681,7 +688,7 @@ mod tests {
                 "status": output.status.code().expect("CLI child terminated normally"),
                 "stdout": crate::digest::hex(&output.stdout),
                 "stderr": crate::digest::hex(&output.stderr),
-                "message_queries": message_queries,
+                "database": database,
                 "version": VERSION,
             });
             writeln!(evidence, "{record}").unwrap();
@@ -1261,7 +1268,7 @@ mod tests {
             );
             std::fs::write(&trace, "").unwrap();
             let ancestry = dir.path().join("create-ancestry.json");
-            let mut environment = vec![("CAFLEET_TEST_SQL_TRACE", trace.to_str().unwrap())];
+            let mut environment = vec![("CAFLEET_TEST_DB_TRACE", trace.to_str().unwrap())];
             if id == "doctor" {
                 environment.push(("HOME", "/cafleet-conformance-home"));
             }
@@ -1285,7 +1292,7 @@ exit 1"#,
             if id != "member/capture" {
                 assert!(pane_log.is_empty(), "{id}: {pane_log}");
             }
-            let sql = std::fs::read_to_string(&trace).unwrap();
+            let database = read_cli_database_trace(&trace);
             let reopened = rusqlite::Connection::open(&path).unwrap();
             let after = table_snapshot(&reopened, |_| true);
             assert_eq!(after, baseline, "{id}: durable rows");
@@ -1295,7 +1302,7 @@ exit 1"#,
                 "status": output.status.code().expect("CLI child terminated normally"),
                 "stdout": hex(&output.stdout),
                 "stderr": hex(&output.stderr),
-                "sql": sql.lines().collect::<Vec<_>>(),
+                "database": database,
                 "rows_before": before,
                 "rows_after": sha256_hex(format!("{after:?}").as_bytes()),
                 "version": VERSION,

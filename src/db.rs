@@ -43,9 +43,12 @@ pub(crate) fn connect_read_only(database_url: &str) -> Result<Connection, Caflee
 
 pub(crate) fn database_exists(database_url: &str) -> Result<bool, CafleetError> {
     let path = database_path(database_url)?;
-    std::path::Path::new(path)
-        .try_exists()
-        .map_err(|cause| CafleetError::App(format!("cannot inspect database at '{path}': {cause}")))
+    let result = std::path::Path::new(path).try_exists().map_err(|cause| {
+        CafleetError::App(format!("cannot inspect database at '{path}': {cause}"))
+    });
+    #[cfg(test)]
+    test_support::trace_cli_inspect(path, &result);
+    result
 }
 
 pub(crate) fn invocation_connection(
@@ -87,7 +90,7 @@ fn connect_with_flags(
     let conn = Connection::open_with_flags(&*plain_filename(path), flags)
         .map_err(|e| CafleetError::App(format!("failed to open database at '{path}': {e}")))?;
     #[cfg(test)]
-    let conn = test_support::trace_cli_connection(conn);
+    let conn = test_support::trace_cli_connection(conn, path, flags);
     conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")
         .map_err(|e| CafleetError::App(format!("failed to apply connection PRAGMAs: {e}")))?;
     Ok(conn)
@@ -216,11 +219,14 @@ fn is_not_a_database(error: &rusqlite::Error) -> bool {
 }
 
 fn classify_schema(conn: &Connection) -> Result<Classification, CafleetError> {
-    match conn.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0)) {
+    let result = match conn.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0)) {
         Ok(_) => classify_readable_schema(conn),
         Err(error) if is_not_a_database(&error) => Ok(Classification::Incompatible),
         Err(error) => Err(error.into()),
-    }
+    };
+    #[cfg(test)]
+    test_support::trace_cli_classification(&result);
+    result
 }
 
 fn classify_readable_schema(conn: &Connection) -> Result<Classification, CafleetError> {
@@ -484,6 +490,8 @@ impl<'a> DatabaseBudget<'a> {
         if budget.cancellation_changed {
             set_cancellation_handler(budget.conn, cancellable)?;
         }
+        #[cfg(test)]
+        test_support::trace_cli_budget("bound", budget.previous_timeout);
         Ok(budget)
     }
 
@@ -513,6 +521,10 @@ impl<'a> DatabaseBudget<'a> {
         } else {
             Ok(())
         };
+        #[cfg(test)]
+        if restored.is_ok() && handler.is_ok() {
+            test_support::trace_cli_budget("restore", self.previous_timeout);
+        }
         CafleetError::merge_cleanup(
             restored.map_err(CafleetError::from),
             handler.map_err(CafleetError::from),
@@ -622,23 +634,88 @@ fn scoped_database_budget<T>(
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    pub(super) fn trace_cli_connection(mut conn: rusqlite::Connection) -> rusqlite::Connection {
+    pub(super) fn trace_cli_connection(
+        mut conn: rusqlite::Connection,
+        database: &str,
+        flags: rusqlite::OpenFlags,
+    ) -> rusqlite::Connection {
         use rusqlite::trace::{TraceEvent, TraceEventCodes};
         use std::io::Write;
 
-        if let Some(path) = std::env::var_os("CAFLEET_TEST_SQL_TRACE") {
+        let structured = std::env::var_os("CAFLEET_TEST_DB_TRACE");
+        let legacy = std::env::var_os("CAFLEET_TEST_SQL_TRACE");
+        let records = structured.is_some();
+        if let Some(path) = structured.or(legacy) {
             let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            if records {
+                use rusqlite::OpenFlags;
+                let mode = if flags.contains(OpenFlags::SQLITE_OPEN_READ_ONLY) {
+                    "read-only existing"
+                } else if flags.contains(OpenFlags::SQLITE_OPEN_CREATE) {
+                    "read-write create"
+                } else {
+                    "read-write existing"
+                };
+                writeln!(file, "{}", serde_json::json!(["open", database, mode])).unwrap();
+            }
             conn.trace_v2(
                 TraceEventCodes::SQLITE_TRACE_STMT,
                 Some(move |event: TraceEvent<'_>| {
                     if let TraceEvent::Stmt(stmt, _) = event {
-                        writeln!(file, "{}", stmt.expanded_sql().expect("expanded SQL")).unwrap();
+                        let sql = stmt.expanded_sql().expect("expanded SQL");
+                        if records {
+                            writeln!(file, "{}", serde_json::json!(["sql", sql])).unwrap();
+                        } else {
+                            writeln!(file, "{sql}").unwrap();
+                        }
                     }
                 }),
             )
             .unwrap();
         }
         conn
+    }
+
+    fn trace_cli_event(event: impl FnOnce() -> serde_json::Value) {
+        use std::io::Write;
+
+        if let Some(path) = std::env::var_os("CAFLEET_TEST_DB_TRACE") {
+            let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            writeln!(file, "{}", event()).unwrap();
+        }
+    }
+
+    pub(super) fn trace_cli_inspect(path: &str, result: &Result<bool, super::CafleetError>) {
+        trace_cli_event(|| {
+            let outcome = match result {
+                Ok(true) => "present",
+                Ok(false) => "missing",
+                Err(_) => "error",
+            };
+            serde_json::json!(["inspect", path, outcome])
+        });
+    }
+
+    pub(super) fn trace_cli_classification(
+        result: &Result<super::Classification, super::CafleetError>,
+    ) {
+        trace_cli_event(|| {
+            use super::Classification;
+            let outcome = match result {
+                Ok(Classification::Current) => "current",
+                Ok(Classification::Incompatible) => "incompatible",
+                Ok(Classification::Missing) => "missing",
+                Err(_) => "error",
+            };
+            serde_json::json!(["schema", outcome])
+        });
+    }
+
+    pub(super) fn trace_cli_budget(phase: &str, previous_timeout: Option<std::time::Duration>) {
+        trace_cli_event(|| {
+            let timeout = previous_timeout.map(|timeout| timeout.as_millis());
+            serde_json::json!([phase, timeout])
+        });
     }
 
     type BusyObserver = Option<Box<dyn FnOnce()>>;

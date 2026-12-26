@@ -60,6 +60,66 @@ private def requireRejection (label : String) (result : Except String α) : Exce
 
 private def ids := ["message-show-missing", "message-show-row"]
 
+private abbrev DatabaseTrace := List (List String)
+
+private def sql (statement : String) : List String := ["sql", statement]
+
+private def databaseTrace (record : Json) : Except String DatabaseTrace := do
+  let records ← field record "database" Json.getArr?
+  records.toList.mapM fun event => do
+    let values ← event.getArr?
+    match values.toList with
+    | [.str "sql", .str statement] => return sql (String.intercalate " " (Backend.words statement))
+    | [.str phase, .num timeout] =>
+      unless ["bound", "restore"].contains phase do throw s!"unexpected database budget event {phase}"
+      return [phase, toString (← (Json.num timeout).getNat?)]
+    | values => values.mapM Json.getStr?
+
+private def connectionPragmas : DatabaseTrace :=
+  [sql "PRAGMA foreign_keys=ON;", sql "PRAGMA busy_timeout=5000;"]
+
+private def schemaStatements (autocommit : Bool := true) : DatabaseTrace :=
+  [sql "PRAGMA schema_version", sql "PRAGMA application_id"] ++
+  (if autocommit then
+    [sql "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND lower(substr(name, 1, 7)) <> 'sqlite_')",
+      sql "PRAGMA application_id"] else []) ++
+  [sql "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='cafleet_database')",
+    sql "SELECT cafleet_version FROM cafleet_database WHERE singleton_id=1"]
+
+private def budgeted (events : DatabaseTrace) : DatabaseTrace :=
+  [sql "PRAGMA busy_timeout", ["bound", "5000"]] ++ events ++ [["restore", "5000"]]
+
+private def takeDatabase (path mode outcome : String) (bounded : Bool)
+    (events : DatabaseTrace) : Except String (List (String × List String) × DatabaseTrace) := do
+  let (inspection, opens) ← if mode == "read-write create" then pure ([], events) else do
+    let ["inspect", target, "present"] :: rest := events | throw "expected database inspection"
+    unless target == path do throw "database inspection path differs"
+    pure ([("inspect database", [target])], rest)
+  let ["open", target, observedMode] :: rest := opens | throw "expected database open"
+  unless target == path && observedMode == mode do throw "database open path or mode differs"
+  unless rest.take connectionPragmas.length == connectionPragmas do
+    throw "expected configured connection PRAGMAs"
+  let rest := rest.drop connectionPragmas.length
+  let schema := schemaStatements ++ [["schema", outcome]]
+  let expected := if bounded then budgeted schema else schema
+  unless rest.take expected.length == expected do
+    throw s!"{mode}: ordered schema reads or outcome differ"
+  let operation := if observedMode == "read-only existing" then "open database for read-only preflight"
+    else "open database"
+  let requests := inspection ++ [(operation, [target]),
+    ("configure database connection", [target, observedMode, "foreign_keys=ON", "busy_timeout=5000"])]
+  let waits := if bounded then
+    [("bound database wait", [target, "5000"]), ("restore database busy timeout", [target, "5000"])]
+    else []
+  return (requests ++ waits, rest.drop expected.length)
+
+private def invocationDatabase (path : String) (events : DatabaseTrace) :
+    Except String (List (String × List String) × DatabaseTrace) := do
+  let (preflight, remaining) ← takeDatabase path "read-only existing" "current" true events
+  let (live, operation) ← takeDatabase path "read-write existing" "current" true remaining
+  -- Lean's invocation inspection covers both existing-file opens.
+  return (preflight ++ live.drop 1, operation)
+
 private def checkCase (id : String) (record : Json) : Except String Unit := do
   unless (← record.getObj?).size == 8 do throw "unexpected record fields"
   let argv ← (← field record "argv" strings).mapM decodeHex
@@ -67,7 +127,7 @@ private def checkCase (id : String) (record : Json) : Except String Unit := do
   let stdout ← field record "stdout" (fun value => value.getStr?.bind decodeHex)
   let stderr ← field record "stderr" (fun value => value.getStr?.bind decodeHex)
   let version ← field record "version" Json.getStr?
-  let queries ← field record "message_queries" strings
+  let events ← databaseTrace record
   let parser ← record.getObjVal? "result"
   let args ← decodeArgv argv
   let "--database-url" :: url :: command := args | throw "argv: expected explicit database URL"
@@ -82,7 +142,7 @@ private def checkCase (id : String) (record : Json) : Except String Unit := do
         ("tag", .str "early"), ("path", messagePath),
         ("category", .str "MissingRequiredArgument"), ("fields", Lean.toJson ["<MESSAGE_ID>"])] do
       throw "result: expected missing required <MESSAGE_ID>"
-    unless queries.isEmpty do throw "message_queries: early exit read the database"
+    unless events.isEmpty do throw "early exit accessed the database"
     pure []
   else do
     unless command == ["message", "show", "7", "--json"] do throw "argv: expected row 7 as JSON"
@@ -91,17 +151,11 @@ private def checkCase (id : String) (record : Json) : Except String Unit := do
         ("arguments", Json.mkObj [("<MESSAGE_ID>", Lean.toJson ([7] : List Nat)),
           ("--json", Lean.toJson [true])])] do
       throw "result: expected message show with ID 7 and --json"
-    let reads ← queries.mapM fun query => do
-      let [_, subject] := query.splitOn " FROM messages WHERE message_id="
-        | throw "message_queries: expected a lookup by message ID"
-      unless subject == "7" do throw "message_queries: unexpected message ID"
-      pure ("read message", [subject])
-    pure ([ ("inspect database", [path]), ("open database for read-only preflight", [path]),
-      ("configure database connection", [path, "read-only existing", "foreign_keys=ON", "busy_timeout=5000"]),
-      ("bound database wait", [path, "5000"]), ("restore database busy timeout", [path, "5000"]),
-      ("open database", [path]),
-      ("configure database connection", [path, "read-write existing", "foreign_keys=ON", "busy_timeout=5000"]),
-      ("bound database wait", [path, "5000"]), ("restore database busy timeout", [path, "5000"]) ] ++ reads)
+    let (startup, operation) ← invocationDatabase path events
+    let [["sql", statement]] := operation | throw "expected exactly one message lookup"
+    let [_, subject] := statement.splitOn " FROM messages WHERE message_id="
+      | throw "expected a lookup by message ID"
+    pure (startup ++ [("read message", [subject])])
   Evidence.checkCliBytes argv input streams
   let exchange : Evidence.CliComparison := ⟨argv, input, streams, requests⟩
   Evidence.checkCliExchange exchange
@@ -121,8 +175,22 @@ private def checkCase (id : String) (record : Json) : Except String Unit := do
     let _ ← Conformance.checkCliDispatch argv input { exitCode := status, stdout, stderr }
     requireRejection "changed application bytes" (Evidence.checkCliBytes argv input
       { streams with stdout := stdout.push 0 })
-    requireRejection "extra request" (Evidence.checkCliExchange
-      { exchange with requests := requests ++ [("read message", ["7"])] })
+
+private def duplicateDatabaseEvent (record : Json) (select : Json → Bool) :
+    Except String Json := do
+  let events ← field record "database" Json.getArr?
+  let some index := events.toList.findIdx? select
+    | throw "database mutation target missing"
+  let changed := events.toList.take (index + 1) ++ events.toList.drop index
+  return record.setObjVal! "database" (.arr changed.toArray)
+
+private def recordedSql (start : String) : Json → Bool
+  | .arr #[.str "sql", .str statement] => (Backend.trim statement).startsWith start
+  | _ => false
+
+private def recordedOpen (mode : String) : Json → Bool
+  | .arr #[.str "open", .str _, .str actual] => actual == mode
+  | _ => false
 
 private def jsonLines (source : String) : Except String (List Json) := do
   let "" :: reversed := (source.splitOn "\n").reverse | throw "truncated final JSONL record"
@@ -135,6 +203,18 @@ private def replay (source : String) : Except String Unit := do
     unless ids.contains id do throw s!"{id}: unknown case"
     if seen.contains id then throw s!"{id}: duplicate case"
     checkCase id record |>.mapError (fun cause => s!"{id}: {cause}")
+    if id == "message-show-row" then
+      let events ← field record "database" Json.getArr?
+      let some liveOpen := events.toList.findIdx? (recordedOpen "read-write existing")
+        | throw "database mutation requires a live open"
+      let repeated := (events.toList.take (liveOpen - 1)).toArray ++ events
+      requireRejection "duplicated database preflight" (checkCase id (record.setObjVal! "database" (.arr repeated)))
+      for (label, select) in [
+        ("extra read-only database open", recordedOpen "read-only existing"),
+        ("extra preflight schema read", recordedSql "PRAGMA schema_version"),
+        ("extra message lookup", recordedSql "SELECT message_id, from_member_id, to_member_id")] do
+        let mutated ← duplicateDatabaseEvent record select
+        requireRejection label (checkCase id mutated)
     seen := id :: seen
   for id in ids do
     unless seen.contains id do throw s!"{id}: missing case"
@@ -295,8 +375,6 @@ private def checkParserCase (id version : String) (record : Json) : Except Strin
     let effects ← result.getObjVal? "effects"
     unless effects == Json.mkObj [("home_entries", Lean.toJson (0 : Nat)), ("sql_bytes", Lean.toJson (0 : Nat))] do
       throw "effects: early exit changed HOME or ran SQL"
-    let observedPath ← result.getObjVal? "path"
-    unless observedPath == .null || observedPath == names path do throw "early exit path differs"
     let category ← field result "category" Json.getStr?
     unless (diagnosticCategories diagnostic).contains category do
       throw s!"category: {category} for {repr diagnostic}"
@@ -313,10 +391,17 @@ private def checkParserCase (id version : String) (record : Json) : Except Strin
       matchesField "InvalidValue" (.str value)
     | .unknownCommand token =>
       matchesField (if category == "InvalidSubcommand" then "InvalidSubcommand" else "InvalidArg") (.str token)
+    | .conflict first second =>
+      matchesField "InvalidArg" (.str first)
+      if first != second then matchesField "PriorArg" (.str second)
     | _ => pure ()
     let status ← field result "status" Json.getNat?
     let stdout ← field result "stdout" (fun value => value.getStr?.bind decodeHex)
     let stderr ← field result "stderr" (fun value => value.getStr?.bind decodeHex)
+    let hasUsage stream := ((Formatting.stripAnsi (String.fromUTF8Lossy stream)).splitOn "\n").any fun line =>
+      (Backend.words line).head? == some "Usage:"
+    let expectedPath := if hasUsage stdout || hasUsage stderr then names path else .null
+    unless (← result.getObjVal? "path") == expectedPath do throw "early exit path differs"
     Evidence.checkCliBytes argv (host "/cli-parser-fixture" version) ⟨status, stdout, stderr⟩
 
 private def replayParser (source : String) : Except String Nat := do
@@ -336,6 +421,28 @@ private def replayParser (source : String) : Except String Nat := do
       requireRejection "wrong help category" (checkParserCase id version (mutate "category" (.str "DisplayVersion")))
       requireRejection "early exit write" (checkParserCase id version (mutate "effects"
         (Json.mkObj [("home_entries", Lean.toJson (1 : Nat)), ("sql_bytes", Lean.toJson (0 : Nat))])))
+    if id == "help:member/prompt" then
+      let result ← record.getObjVal? "result"
+      let mutate (key : String) (value : Json) := record.setObjVal! "result" (result.setObjVal! key value)
+      requireRejection "missing help path" (checkParserCase id version (mutate "path" .null))
+      let captured ← field result "stdout" (fun value => value.getStr?.bind decodeHex)
+      let rendered := String.fromUTF8Lossy captured
+      for (label, original, changed) in [
+          ("missing required option metavar", "--from-member-id <DIRECTOR_MEMBER_ID>", "--from-member-id"),
+          ("swapped positionals", "<MEMBER_ID> <TEXT>", "<TEXT> <MEMBER_ID>")] do
+        let mutated := String.intercalate "\n" ((rendered.splitOn "\n").map fun line =>
+          if (Backend.words line).head? == some "Usage:" then line.replace original changed else line)
+        if mutated == rendered then throw s!"{label}: mutation did not change the captured usage"
+        requireRejection label (checkParserCase id version
+          (mutate "stdout" (.str (encodedHex mutated.toUTF8.data.toList))))
+    if id == "edge:conflict" then
+      let result ← record.getObjVal? "result"
+      let checked := fun fields =>
+        checkParserCase id version (record.setObjVal! "result" (result.setObjVal! "fields" fields))
+      requireRejection "missing conflict arguments" (checked (Json.mkObj []))
+      let fields ← result.getObjVal? "fields"
+      requireRejection "changed conflicting argument" (checked (fields.setObjVal! "InvalidArg" (.str "--json")))
+      requireRejection "changed prior argument" (checked (fields.setObjVal! "PriorArg" (.str "--json")))
     seen := id :: seen
   for id in parserIds do
     unless seen.contains id do throw s!"{id}: missing parser case"
@@ -344,38 +451,90 @@ private def replayParser (source : String) : Except String Nat := do
 private structure DispatchWitness where
   command : Cli.Command
   tail : List String
-  query : String
 
 private def dispatchWitnesses : List DispatchWitness :=
-  [⟨.launch, ["--", "child"], ""⟩,
-   ⟨.memberRun, ["--descriptor", "relative"], "FROM cafleet_database"⟩,
-   ⟨.setup, ["--coding-agent", "codex"], "FROM cafleet_database"⟩,
-   ⟨.doctor, ["--json"], "LEFT JOIN director_sessions s ON s.fleet_id=f.fleet_id"⟩,
-   ⟨.fleetCreate, ["--name", "proof", "--coding-agent", "codex"], "FROM cafleet_database"⟩,
-   ⟨.fleetList, ["--json"], "FROM fleets f WHERE f.deleted_at IS NULL"⟩,
-   ⟨.fleetShow, ["1", "--json"], "FROM fleets WHERE fleet_id=1"⟩,
-   ⟨.fleetDelete, ["1", "--json"], "FROM fleets WHERE fleet_id=1"⟩,
+  [⟨.launch, ["--", "child"]⟩,
+   ⟨.memberRun, ["--descriptor", "relative"]⟩,
+   ⟨.setup, ["--coding-agent", "codex"]⟩,
+   ⟨.doctor, ["--json"]⟩,
+   ⟨.fleetCreate, ["--name", "proof", "--coding-agent", "codex"]⟩,
+   ⟨.fleetList, ["--json"]⟩,
+   ⟨.fleetShow, ["1", "--json"]⟩,
+   ⟨.fleetDelete, ["1", "--json"]⟩,
    ⟨.memberCreate, ["--fleet-id", "1", "--name", "proof", "--description", "proof", "--coding-agent",
-      "codex", "--permission-mode", "fixture-invalid", "body"], "FROM fleets WHERE fleet_id=1"⟩,
-   ⟨.memberDelete, ["1"], "BEGIN IMMEDIATE SELECT fleet_id, status FROM members WHERE member_id=1"⟩,
-   ⟨.memberShow, ["1", "--json"], "FROM director_sessions WHERE fleet_id=1 AND coding_agent='claude'"⟩,
-   ⟨.memberList, ["1", "--json"], "WHERE m.fleet_id=1 AND m.status='active' ORDER BY m.member_id"⟩,
-   ⟨.memberPrompt, ["1", "--from-member-id", "1", "proof"], "WHERE m.member_id=1 AND m.fleet_id=1 AND m.status='active'"⟩,
-   ⟨.memberExec, ["1", "--from-member-id", "1", "proof"], "WHERE m.member_id=1 AND m.fleet_id=1 AND m.status='active'"⟩,
-   ⟨.memberPress, ["2", "--from-member-id", "2", "Enter"],
-    "SELECT 1 FROM fleets WHERE fleet_id=1 AND deleted_at IS NULL AND director_member_id=2"⟩,
-   ⟨.memberCapture, ["1", "--lines", "1"], "WHERE m.member_id=1 AND m.fleet_id=1 AND m.status='active'"⟩,
-   ⟨.messageSend, ["--from-member-id", "1", "--to-member-id", "2", "proof"],
-    "FROM members WHERE member_id=1"⟩,
-   ⟨.eventShow, ["9"], "FROM member_runtime_events WHERE event_id=9"⟩,
-   ⟨.inputShow, ["9"], "FROM member_input_operations WHERE input_id=9"⟩,
-   ⟨.inputReconcile, ["9", "--from-member-id", "3", "--disposition", "submitted", "--evidence-ref", "proof"],
-    "FROM member_input_operations i JOIN member_runs r ON r.run_id=i.run_id WHERE i.input_id=9"⟩,
-   ⟨.permissionInspect, ["9", "--event-id", "9", "--from-member-id", "3"],
-    "FROM member_interactions WHERE interaction_id=9"⟩,
+      "codex", "--permission-mode", "fixture-invalid", "body"]⟩,
+   ⟨.memberDelete, ["1"]⟩,
+   ⟨.memberShow, ["1", "--json"]⟩,
+   ⟨.memberList, ["1", "--json"]⟩,
+   ⟨.memberPrompt, ["1", "--from-member-id", "1", "proof"]⟩,
+   ⟨.memberExec, ["1", "--from-member-id", "1", "proof"]⟩,
+   ⟨.memberPress, ["2", "--from-member-id", "2", "Enter"]⟩,
+   ⟨.memberCapture, ["1", "--lines", "1"]⟩,
+   ⟨.messageSend, ["--from-member-id", "1", "--to-member-id", "2", "proof"]⟩,
+   ⟨.eventShow, ["9"]⟩,
+   ⟨.inputShow, ["9"]⟩,
+   ⟨.inputReconcile, ["9", "--from-member-id", "3", "--disposition", "submitted", "--evidence-ref", "proof"]⟩,
+   ⟨.permissionInspect, ["9", "--event-id", "9", "--from-member-id", "3"]⟩,
    ⟨.permissionRespond, ["9", "--event-id", "9", "--from-member-id", "3", "--expected-run-id", "8",
-      "--expected-owner-epoch", "1", "--request-token", String.ofList (List.replicate 64 'a'), "--decision", "allow"],
-    "FROM member_runs WHERE run_id=8"⟩]
+      "--expected-owner-epoch", "1", "--request-token", String.ofList (List.replicate 64 'a'), "--decision", "allow"]⟩]
+
+private def fleetLookup := sql "FROM fleets WHERE fleet_id=1"
+
+private def memberFleet (id : Nat) := sql s!"SELECT fleet_id, status FROM members WHERE member_id={id}"
+
+private def memberStatus (id : Nat) := sql s!"SELECT status FROM members WHERE member_id={id} AND fleet_id=1"
+
+private def activeMember (id : Nat) : DatabaseTrace :=
+  [memberFleet id, fleetLookup, memberStatus id,
+    sql s!"WHERE m.member_id={id} AND m.fleet_id=1 AND m.status='active'",
+    sql s!"SELECT run_id FROM member_runs WHERE member_id={id} ORDER BY run_id DESC LIMIT 1"]
+
+private def directorCheck (id : Nat) : DatabaseTrace :=
+  [sql s!"SELECT fleet_id FROM members WHERE member_id={id} AND status='active'",
+    sql s!"SELECT 1 FROM fleets WHERE fleet_id=1 AND deleted_at IS NULL AND director_member_id={id}"]
+
+private def directorPlacement := sql
+  "LEFT JOIN member_placements p ON p.member_id=f.director_member_id WHERE f.fleet_id=1"
+
+private def dispatchOperations : Cli.Command → DatabaseTrace
+  | .doctor => [sql "SELECT (SELECT MAX(r.run_id) FROM member_runs r WHERE r.member_id=m.member_id)",
+      sql "LEFT JOIN director_sessions s ON s.fleet_id=f.fleet_id"]
+  | .fleetList => [sql "FROM fleets f WHERE f.deleted_at IS NULL"]
+  | .fleetShow | .memberCreate => [fleetLookup]
+  | .fleetDelete => budgeted [fleetLookup]
+  | .memberDelete => budgeted (activeMember 1) ++
+      budgeted ([sql "BEGIN IMMEDIATE"] ++ activeMember 1 ++ [sql "ROLLBACK"])
+  | .memberShow => activeMember 1 ++
+      [sql "FROM director_sessions WHERE fleet_id=1 AND coding_agent='claude'"]
+  | .memberList => [fleetLookup, memberStatus 1,
+      sql "WHERE m.fleet_id=1 AND m.status='active' ORDER BY m.member_id"]
+  | .memberPrompt | .memberExec => directorCheck 1 ++ budgeted (activeMember 1)
+  | .memberPress => directorCheck 2 ++ budgeted (activeMember 2 ++ [directorPlacement])
+  | .memberCapture => activeMember 1 ++ [directorPlacement]
+  | .messageSend => budgeted [sql "BEGIN IMMEDIATE", memberFleet 1, sql "ROLLBACK"]
+  | .eventShow => [sql "FROM member_runtime_events WHERE event_id=9"]
+  | .inputShow => [sql "FROM member_input_operations WHERE input_id=9"]
+  | .inputReconcile =>
+      [sql "FROM member_input_operations i JOIN member_runs r ON r.run_id=i.run_id WHERE i.input_id=9"] ++
+      budgeted [sql "BEGIN DEFERRED", sql "FROM member_input_operations WHERE input_id=9", sql "ROLLBACK"]
+  | .permissionInspect =>
+      budgeted [sql "BEGIN DEFERRED", sql "FROM member_interactions WHERE interaction_id=9", sql "ROLLBACK"]
+  | .permissionRespond =>
+      [sql "FROM member_interactions i JOIN member_runs r ON r.run_id=i.run_id WHERE i.interaction_id=9"] ++
+      budgeted ([sql "BEGIN DEFERRED"] ++ schemaStatements false ++ [["schema", "current"],
+        sql "SELECT instance_id FROM runtime_database_identity WHERE singleton_id=1",
+        sql "FROM member_runs WHERE run_id=8", sql "ROLLBACK"])
+  | .launch | .memberRun | .setup | .fleetCreate | .messageShow => []
+
+private def checkOperationTrace (expected actual : DatabaseTrace) : Except String Unit := do
+  unless expected.length == actual.length do
+    throw s!"expected {expected.length} database operation events, observed {actual.length}"
+  for ((wanted, seen), index) in (expected.zip actual).zipIdx do
+    let agrees : Bool := match wanted, seen with
+      | ["sql", fragment], ["sql", statement] =>
+        decide (((" " ++ statement ++ " ").splitOn (" " ++ fragment ++ " ")).length > 1)
+      | _, _ => wanted == seen
+    unless agrees do throw s!"database operation event {index + 1}: expected {wanted}, observed {seen}"
 
 private def directorRows (stamp : String) (id : Int := 1) : Storage.Rows :=
   { fleets := [⟨1, "proof", stamp, none, some id, 0⟩]
@@ -512,6 +671,40 @@ private def dispatchHost (command : Cli.Command) (path version : String) (record
     doctor.mux.available := .error "tmux binary not found on PATH"
     messages := { beginWrite := some (.ok ()), statement := some (.ok ()) } }
 
+private def checkDispatchDatabase (command : Cli.Command) (path : String) (events : DatabaseTrace)
+    (checked : Cli.Transition) : Except String Unit := do
+  let (startup, operation) ← match command with
+    | .launch => pure ([], events)
+    | .memberRun => takeDatabase path "read-write create" "current" false events
+    | .setup => takeDatabase path "read-only existing" "incompatible" true events
+    | .doctor => do
+      let (preflight, remaining) ← takeDatabase path "read-only existing" "current" true events
+      let (live, operation) ← takeDatabase path "read-only existing" "current" false remaining
+      let (_, [preflightPath]) :: preflight := preflight | throw "missing doctor preflight path"
+      let _ :: (_, [livePath]) :: configuration := live | throw "missing doctor live database path"
+      pure ([("classify database read-only within 5000 ms", [preflightPath])] ++ preflight ++
+        [("open existing database read-only", [livePath])] ++ configuration, operation)
+    | _ => invocationDatabase path events
+  checkOperationTrace (dispatchOperations command) operation
+  let projected ← match command with
+    | .fleetShow => do
+      let [["sql", statement]] := operation | throw "expected one fleet lookup"
+      let [_, id] := statement.splitOn " FROM fleets WHERE fleet_id="
+        | throw "expected a lookup by fleet ID"
+      pure [("read fleet", [id])]
+    | .doctor =>
+      pure [("read live member runs", [path]), ("read live Director placements", [path])]
+    | _ => pure []
+  let databaseRequests := ["inspect database", "open database for read-only preflight", "open database",
+    "configure database connection", "bound database wait", "restore database busy timeout",
+    "classify database read-only within 5000 ms", "open existing database read-only",
+    "read live member runs", "read live Director placements", "read fleet"]
+  let modeled := checked.effects.filterMap fun
+    | .request name args => if databaseRequests.contains name then some (name, args) else none
+    | _ => none
+  unless modeled == startup ++ projected do
+    throw s!"modeled database requests {modeled} differ from observed projection {startup ++ projected}"
+
 private def checkDispatch (witness : DispatchWitness) (record : Json) : Except String Unit := do
   let fields := if [.fleetCreate, .memberCapture].contains witness.command then 10 else 9
   unless (← record.getObj?).size == fields do throw "unexpected dispatch record fields"
@@ -526,19 +719,14 @@ private def checkDispatch (witness : DispatchWitness) (record : Json) : Except S
   let status ← field record "status" Json.getNat?
   let stdout ← field record "stdout" (fun value => value.getStr?.bind decodeHex)
   let stderr ← field record "stderr" (fun value => value.getStr?.bind decodeHex)
-  let sql ← field record "sql" strings
-  if witness.query.isEmpty then
-    unless sql.isEmpty do throw "unexpected SQL for the terminal guard"
-  else
-    let statements := String.intercalate " " (Backend.words (String.intercalate "\n" sql))
-    unless (statements.splitOn witness.query).length > 1 do
-      throw s!"SQL: missing operation query {witness.query}"
+  let events ← databaseTrace record
   let before ← field record "rows_before" Json.getStr? >>= decodeHex
   let after ← field record "rows_after" Json.getStr? >>= decodeHex
   unless before.size == 32 && before.data == after.data do throw "durable rows changed"
   let input ← dispatchHost witness.command path version record
   let observation : Cli.Transition := { exitCode := status, stdout, stderr }
   let ⟨checked, _⟩ ← Conformance.checkCliDispatch argv input observation
+  checkDispatchDatabase witness.command path events checked
   if witness.command == .memberCapture then
     let actual ← field record "mux_argv" strings
     let calls := checked.effects.filterMap fun effect => match effect with
@@ -562,6 +750,16 @@ private def replayDispatch (source : String) : Except String Nat := do
       | throw s!"{id}: unknown dispatch case"
     if seen.contains id then throw s!"{id}: duplicate dispatch case"
     checkDispatch witness record |>.mapError (fun cause => s!"{id}: {cause}")
+    if witness.command == .fleetShow then
+      let duplicate ← duplicateDatabaseEvent record (recordedSql "SELECT fleet_id, name, created_at")
+      requireRejection "duplicated fleet lookup" (checkDispatch witness duplicate)
+    if witness.command == .doctor then
+      let events ← field record "database" Json.getArr?
+      let last :: penultimate :: earlier := events.toList.reverse
+        | throw "database mutation requires two doctor reads"
+      let changed := (earlier.reverse ++ [last, penultimate]).toArray
+      requireRejection "reordered doctor reads"
+        (checkDispatch witness (record.setObjVal! "database" (.arr changed)))
     seen := id :: seen
   for witness in dispatchWitnesses do
     let id := pathName witness.command.path
