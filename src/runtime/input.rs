@@ -6054,8 +6054,16 @@ mod tests {
         fn an_uncommitted_first_request_leaves_its_key_available_to_a_changed_prompt() {
             const KEY: &str = "prompt:unbound";
             const REPLACEMENT: &str = "changed prompt";
-            for (name, held) in [("observer hold", true), ("rolled back insert", false)] {
+            let cases = [
+                ("observer hold", true, false),
+                ("rolled back immediate insert", false, false),
+                ("rolled back deferred insert", false, true),
+            ];
+            for (name, held, deferred) in cases {
                 let mut r = runner();
+                if deferred {
+                    form(&mut r, true);
+                }
                 if held {
                     r.controller
                         .observer_failed(
@@ -6094,6 +6102,12 @@ mod tests {
                 assert!(r.child.written.is_empty(), "{name}");
                 r.clear_synthetic_screen();
                 r.settle();
+                assert_eq!(
+                    storage::find_input(&r.fixture.conn, r.fixture.run.run_id, KEY).unwrap(),
+                    None,
+                    "{name}"
+                );
+                assert!(r.child.written.is_empty(), "{name}");
                 let request = prompt(KEY, REPLACEMENT);
                 let digest = storage::input_payload_digest(r.fixture.run.run_id, &request);
                 r.submit(InputControlOperation::SubmitPrompt(request));
@@ -7161,34 +7175,36 @@ mod tests {
                 assert_eq!(results(&r), [first, last]);
             }
 
+            fn expire_after_next_commit(conn: &mut Connection) {
+                let mode: String = conn
+                    .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(mode, "wal");
+                let mut first_commit = true;
+                conn.wal_hook(Some(move |_: &mut rusqlite::hooks::Wal, _| {
+                    if std::mem::take(&mut first_commit) {
+                        let deadline = crate::time::Deadline::inherited_or_new().instant();
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        assert!(remaining < Duration::from_secs(6));
+                        std::thread::sleep(remaining + Duration::from_millis(1));
+                    }
+                    Ok(())
+                }))
+                .unwrap();
+            }
+
             #[test]
             fn a_deferred_admission_keeps_fifo_ownership_when_commit_returns_after_expiry() {
                 let mut r = configured_with_clock_lead(Duration::ZERO, |_| {});
                 form(&mut r, true);
                 let first = queued(&mut r, "prompt:head", "head");
-                let mode: String = r
-                    .fixture
-                    .conn
-                    .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
-                    .unwrap();
-                assert_eq!(mode, "wal");
-                let mut first_commit = true;
-                r.fixture
-                    .conn
-                    .wal_hook(Some(move |_: &mut rusqlite::hooks::Wal, _| {
-                        if std::mem::take(&mut first_commit) {
-                            let deadline = crate::time::Deadline::inherited_or_new().instant();
-                            std::thread::sleep(
-                                deadline.saturating_duration_since(Instant::now())
-                                    + Duration::from_millis(1),
-                            );
-                        }
-                        Ok(())
-                    }))
-                    .unwrap();
+                expire_after_next_commit(&mut r.fixture.conn);
                 let key = "prompt:late-commit";
-                let deadline = Instant::now() + SECOND;
-                r.submit_expiring_at(InputControlOperation::SubmitPrompt(prompt(key, TEXT)), deadline);
+                let deadline = r.clock.now() + SECOND;
+                r.submit_expiring_at(
+                    InputControlOperation::SubmitPrompt(prompt(key, TEXT)),
+                    deadline,
+                );
                 let failure = r.replies.pop().unwrap().err().expect("expired admission");
                 assert_eq!(
                     failure.message().lines().next(),
@@ -7202,7 +7218,11 @@ mod tests {
                 assert_eq!(queued(&mut r, key, TEXT), committed.input_id);
                 r.submit(InputControlOperation::SubmitPrompt(prompt(key, "changed")));
                 let failure = r.replies.pop().unwrap().err().expect("conflicting reuse");
-                assert!(failure.message().contains("conflicting input operation key reuse"));
+                assert!(
+                    failure
+                        .message()
+                        .contains("conflicting input operation key reuse")
+                );
                 assert!(r.child.written.is_empty());
 
                 r.clear_synthetic_screen();
@@ -7210,6 +7230,140 @@ mod tests {
                 r.run_for(SECOND);
                 assert_eq!(r.child.written, format!("head\r{TEXT}\rtail\r").as_bytes());
                 assert_eq!(results(&r), [first, committed.input_id, last]);
+            }
+
+            #[test]
+            fn a_late_committed_cancellation_releases_the_fifo_head() {
+                let mut r = configured_with_clock_lead(Duration::ZERO, |_| {});
+                form(&mut r, true);
+                let cancelled = queued(&mut r, "prompt:cancelled", TEXT);
+                let tail = queued(&mut r, "prompt:tail", "tail");
+                expire_after_next_commit(&mut r.fixture.conn);
+                let deadline = r.clock.now() + SECOND;
+                r.submit_expiring_at(
+                    InputControlOperation::Receipt(ReceiptAction::Reconcile {
+                        input_id: cancelled,
+                        expected: InputState::Ready,
+                        disposition: InputDisposition::NotSubmitted,
+                        evidence_ref: "audit:ready-entry".into(),
+                    }),
+                    deadline,
+                );
+                let failure = r.replies.pop().unwrap().err().expect("expired cancellation");
+                assert_eq!(
+                    failure.message().lines().next(),
+                    Some(CafleetError::DeadlineExceeded.message().as_ref())
+                );
+                assert_eq!(row(&r, cancelled).state, InputState::Settled);
+                assert!(r.child.written.is_empty());
+                r.clear_synthetic_screen();
+                until(&mut r, |r| row(r, tail).state == InputState::Accepted);
+                r.run_for(SECOND);
+                assert_eq!(r.child.written, b"tail\r");
+            }
+
+            #[test]
+            fn an_ambiguous_reservation_uses_read_only_resolution_before_dispatch() {
+                use std::sync::Arc;
+                use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+                let cases = [("lookup recovers", false), ("lookup outlasts expiry", true)];
+                for (name, outlast_expiry) in cases {
+                    let mut r = runner();
+                    form(&mut r, true);
+                    let mode: String = r
+                        .fixture
+                        .conn
+                        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+                        .unwrap();
+                    assert_eq!(mode, "wal", "{name}");
+                    let unavailable = Arc::new(AtomicBool::new(false));
+                    let denied_reads = Arc::new(AtomicUsize::new(0));
+                    let inserts = Arc::new(AtomicUsize::new(0));
+                    let deny = unavailable.clone();
+                    let reads = denied_reads.clone();
+                    let count = inserts.clone();
+                    r.fixture
+                        .conn
+                        .authorizer(Some(move |context: AuthContext<'_>| {
+                            match context.action {
+                                AuthAction::Read {
+                                    table_name: "member_input_operations",
+                                    column_name: "operation_key",
+                                } if deny.load(Ordering::SeqCst) => {
+                                    reads.fetch_add(1, Ordering::SeqCst);
+                                    Authorization::Deny
+                                }
+                                AuthAction::Insert { table_name: "member_input_operations" } => {
+                                    count.fetch_add(1, Ordering::SeqCst);
+                                    Authorization::Allow
+                                }
+                                _ => Authorization::Allow,
+                            }
+                        }))
+                        .unwrap();
+                    let deny = unavailable.clone();
+                    let mut first_commit = true;
+                    r.fixture
+                        .conn
+                        .wal_hook(Some(move |_: &mut rusqlite::hooks::Wal, _| {
+                            if std::mem::take(&mut first_commit) {
+                                deny.store(true, Ordering::SeqCst);
+                                return Err(rusqlite::Error::SqliteFailure(
+                                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                                    None,
+                                ));
+                            }
+                            Ok(())
+                        }))
+                        .unwrap();
+
+                    let key = "prompt:unknown-commit";
+                    let deadline = r.clock.now() + SECOND;
+                    r.submit_expiring_at(
+                        InputControlOperation::SubmitPrompt(prompt(key, TEXT)),
+                        deadline,
+                    );
+                    let failure = r.replies.pop().unwrap().err().expect(name);
+                    assert!(failure.message().contains(key), "{name}: {failure}");
+                    assert!(unavailable.load(Ordering::SeqCst), "{name}");
+                    assert!(denied_reads.load(Ordering::SeqCst) > 0, "{name}");
+                    let url = format!("sqlite:///{}", r.fixture.conn.path().unwrap());
+                    let observer = crate::db::connect(&url).unwrap();
+                    let committed = storage::find_input(&observer, r.fixture.run.run_id, key)
+                        .unwrap()
+                        .expect(name);
+
+                    if outlast_expiry {
+                        r.clear_synthetic_screen();
+                        r.run_for(Duration::from_secs(2));
+                        assert!(r.clock.now() > deadline, "{name}");
+                        assert!(denied_reads.load(Ordering::SeqCst) > 1, "{name}");
+                        assert!(r.child.written.is_empty(), "{name}");
+                        assert_eq!(
+                            storage::get_input(&observer, committed.input_id).unwrap().state,
+                            InputState::Ready,
+                            "{name}"
+                        );
+                    } else {
+                        let failure = {
+                            r.submit(InputControlOperation::SubmitPrompt(prompt(key, "changed")));
+                            r.replies.pop().unwrap().err().expect(name)
+                        };
+                        assert!(failure.message().contains("conflicting"), "{name}: {failure}");
+                    }
+                    assert_eq!(inserts.load(Ordering::SeqCst), 1, "{name}");
+                    unavailable.store(false, Ordering::SeqCst);
+                    r.clear_synthetic_screen();
+                    until(&mut r, |_| {
+                        storage::get_input(&observer, committed.input_id).unwrap().state
+                            == InputState::Accepted
+                    });
+                    r.run_for(SECOND);
+                    assert_eq!(inserts.load(Ordering::SeqCst), 1, "{name}");
+                    assert_eq!(r.child.written, format!("{TEXT}\r").as_bytes(), "{name}");
+                    assert_eq!(results(&r), [committed.input_id], "{name}");
+                }
             }
 
             #[test]
@@ -7274,6 +7428,55 @@ mod tests {
                 r.clear_synthetic_screen();
                 until(&mut r, |r| row(r, last).state == InputState::Accepted);
                 assert_eq!(r.child.written, format!("{TEXT}\rlater\r").as_bytes());
+            }
+
+            #[test]
+            fn late_immediate_requeue_keeps_the_literal_ahead_of_later_input() {
+                let cases = [("new deferred receipt", false), ("existing receipt", true)];
+                for (name, reserve_first) in cases {
+                    let mut r = configured_with_clock_lead(Duration::ZERO, |_| {});
+                    let key = "prompt:requeue";
+                    let deadline = r.clock.now() + Duration::from_secs(4);
+                    r.submit_expiring_at(
+                        InputControlOperation::SubmitPrompt(prompt(key, TEXT)),
+                        deadline,
+                    );
+                    assert!(r.replies.is_empty(), "{name}");
+                    let reserved = if reserve_first {
+                        until(&mut r, armed);
+                        Some(pending_id(&r))
+                    } else {
+                        None
+                    };
+                    let tail = queued(&mut r, "prompt:tail", "tail");
+                    assert!(r.child.written.is_empty(), "{name}");
+                    expire_after_next_commit(&mut r.fixture.conn);
+                    r.child.draw(DRAFT.to_vec());
+                    until(&mut r, |r| !r.replies.is_empty());
+                    let failure = r.replies.pop().unwrap().err().expect(name);
+                    assert_eq!(
+                        failure.message().lines().next(),
+                        Some(CafleetError::DeadlineExceeded.message().as_ref()),
+                        "{name}"
+                    );
+                    let requeued = storage::find_input(&r.fixture.conn, r.fixture.run.run_id, key)
+                        .unwrap()
+                        .expect(name);
+                    assert_eq!(requeued.state, InputState::Ready, "{name}");
+                    assert_eq!(requeued.delivery_method, None, "{name}");
+                    assert_eq!(requeued.delivery_reason, None, "{name}");
+                    if let Some(id) = reserved {
+                        assert_eq!(requeued.input_id, id, "{name}");
+                    }
+                    assert_eq!(queued(&mut r, key, TEXT), requeued.input_id, "{name}");
+                    assert!(r.child.written.is_empty(), "{name}");
+
+                    r.clear_synthetic_screen();
+                    until(&mut r, |r| row(r, tail).state == InputState::Accepted);
+                    r.run_for(SECOND);
+                    assert_eq!(r.child.written, format!("{TEXT}\rtail\r").as_bytes(), "{name}");
+                    assert_eq!(results(&r), [requeued.input_id, tail], "{name}");
+                }
             }
 
             #[test]

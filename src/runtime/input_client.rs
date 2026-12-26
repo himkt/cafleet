@@ -1819,6 +1819,142 @@ mod tests {
     }
 
     #[test]
+    fn queued_acknowledgment_preserves_admission_after_durable_dispatch_advances() {
+        let cases = [
+            ("ready", InputState::Ready, None),
+            ("started", InputState::InProgress, None),
+            ("accepted", InputState::Accepted, None),
+            ("uncertain", InputState::Uncertain, None),
+            ("settled", InputState::Settled, None),
+            ("wrong reply reason", InputState::Ready, Some("reason")),
+            (
+                "wrong delivery reason",
+                InputState::Ready,
+                Some("delivery_reason"),
+            ),
+            ("selected method", InputState::Ready, Some("method")),
+        ];
+        for (name, state, changed) in cases {
+            let mut case = Case::new();
+            let run = &case.fixture.run;
+            let placement = permission_placement(&case.fixture.conn, run).unwrap();
+            let request = ordinary(run, "queued-ack");
+            let new = NewInput {
+                operation_key: request.operation_key.clone(),
+                kind: request.input_kind,
+                payload_digest: storage::input_payload_digest(run.run_id, &request),
+            };
+            let deadline = Deadline::new();
+            let mut observer = crate::db::connect(&case.settings.database_url).unwrap();
+            let mut sent = None;
+            let mut exchange = |_: &InputControlRequest| {
+                let owner = run.owner();
+                let storage::InputReservation::Inserted(queued) =
+                    storage::reserve_input_with_provenance(
+                    &mut observer,
+                    &owner,
+                    &new,
+                    storage::NewReservation {
+                        selection: None,
+                        defer_reason: Some("composer_busy"),
+                    },
+                )?
+                else {
+                    panic!("{name}: expected the first reservation");
+                };
+                let id = queued.input_id;
+                let mut reply = historical_submission(&queued).expect("queued acknowledgment");
+                if state != InputState::Ready {
+                    storage::begin_deferred_attempt(
+                        &mut observer,
+                        &owner,
+                        id,
+                        DeliveryMethod::Profile,
+                        None,
+                    )?;
+                }
+                match state {
+                    InputState::Accepted => {
+                        storage::record_input_state(
+                            &mut observer,
+                            &owner,
+                            id,
+                            InputState::InProgress,
+                            state,
+                        )?;
+                    }
+                    InputState::Uncertain | InputState::Settled => {
+                        storage::record_input_uncertain(
+                            &mut observer,
+                            &owner,
+                            id,
+                            StopCause::ShortWrite,
+                        )?;
+                        if state == InputState::Settled {
+                            storage::test_support::settle_input(
+                                &mut observer,
+                                &owner,
+                                id,
+                                InputState::Uncertain,
+                                InputDisposition::AbandonedUncertain,
+                                "audit:queued-ack",
+                            )?;
+                        }
+                    }
+                    InputState::Ready | InputState::InProgress => {}
+                }
+                let durable = storage::get_input(&observer, id)?;
+                assert_eq!(durable.state, state, "{name}");
+                match changed {
+                    Some("reason") => reply.reason = Some("earlier_input".into()),
+                    Some("delivery_reason") => {
+                        reply.delivery.as_mut().unwrap().reason = Some("earlier_input".into());
+                    }
+                    Some("method") => {
+                        reply.delivery.as_mut().unwrap().method = Some(DeliveryMethod::Profile);
+                    }
+                    None => {}
+                    Some(other) => panic!("unknown reply field {other}"),
+                }
+                sent = Some(serde_json::to_value(&reply).unwrap());
+                Ok(InputControlReply::Submission(reply))
+            };
+            let mut host = Probe::live(&case.settings, &placement, deadline.instant());
+            let process = ProcessIdentity::current().unwrap();
+            host.health = Some(HealthSnapshot {
+                identity: ControlIdentity::from_run(run),
+                runner: process.clone(),
+                child: Some(process),
+                output_seq: 1,
+                observation: None,
+                message_delivery: None,
+            });
+            host.exchange = Some(&mut exchange);
+            let result = submit_wrapped_input_with_host(
+                &mut case.fixture.conn,
+                &case.settings,
+                run,
+                &placement,
+                &request,
+                deadline,
+                &mut host,
+            );
+            assert!(host.exchanged, "{name}");
+            if changed.is_none() {
+                let reply = result.unwrap_or_else(|failure| panic!("{name}: {failure:?}"));
+                assert_eq!(Some(serde_json::to_value(reply).unwrap()), sent, "{name}");
+            } else {
+                let failure = result.err().expect(name);
+                assert_eq!(
+                    failure.source.message(),
+                    "submission reply contradicts durable state",
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn uncertain_receipt_requires_a_matching_cause_and_live_placement() {
         let mut case = Case::new();
         let conn = &mut case.fixture.conn;
