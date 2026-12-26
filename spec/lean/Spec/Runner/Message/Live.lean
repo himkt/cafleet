@@ -22,15 +22,15 @@ private theorem operational_frame {before after : State} (operational : Notifica
     operational.2.frame notification stopped awaiting⟩
 
 private theorem request_operational {state : State} (operational : NotificationOperational state)
-    (turn : Turn) (operation : Request)
+    (turn : Turn) (operation : Request) (due : Due)
     (nonhuman : ∀ write, write.target = .human → operation ≠ .ptyWrite write) :
-    NotificationOperational (request state turn operation).state := by
+    NotificationOperational (request state turn operation (due := due)).state := by
   refine ⟨operational.1.frame rfl rfl rfl rfl, ?_⟩
   intro active installed
   obtain ⟨available, target, excluded⟩ := operational.2 active installed
   refine ⟨available, target, ?_⟩
   intro id write human found
-  change (id, Request.ptyWrite write) ∈ (if (request state turn operation).response == .outstanding then
+  change (id, Request.ptyWrite write) ∈ (if (request state turn operation (due := due)).response == .outstanding then
     state.awaiting ++ [(state.nextId, operation)] else state.awaiting) at found
   split at found
   · rcases List.mem_append.mp found with earlier | added
@@ -73,8 +73,9 @@ private theorem enter_operational {state : State} (operational : NotificationOpe
     NotificationOperational (serviceEnter state turn due editor).1 := by
   have resolved (part : MessagePart) (write : WriteRequest) (target : write.target = .message part)
       (id : RequestId) (result : WriteResult) :
-      NotificationOperational (resolveEnter (request state turn (.ptyWrite write)).state turn id write result) := by
-    have requested := request_operational operational turn (.ptyWrite write) (by
+      NotificationOperational
+        (resolveEnter (request state turn (.ptyWrite write) (due := due)).state turn id write result) := by
+    have requested := request_operational operational turn (.ptyWrite write) due (by
       intro other human same
       have equal := Request.ptyWrite.inj same
       rw [← equal, target] at human
@@ -84,8 +85,8 @@ private theorem enter_operational {state : State} (operational : NotificationOpe
     split <;> exact operational_frame requested rfl rfl rfl rfl rfl (fun _ found => found)
   have issued (part : MessagePart) (attempt : Nat) (bytes : List UInt8) :
       NotificationOperational
-        (request state turn (.ptyWrite ⟨.message part, .submit, attempt, 0, bytes⟩)).state := by
-    apply request_operational operational
+        (request state turn (.ptyWrite ⟨.message part, .submit, attempt, 0, bytes⟩) (due := due)).state := by
+    apply request_operational operational turn _ due
     intro other human same
     have equal := Request.ptyWrite.inj same
     rw [← equal] at human
@@ -102,7 +103,7 @@ private theorem enter_admission (state : State) (turn : Turn) (due : Due) (edito
     let next := (serviceEnter state turn due editor).1
     next.status = state.status ∧ next.closing = state.closing ∧ next.transportStopped = state.transportStopped := by
   have resolved (write : WriteRequest) (id : RequestId) (result : WriteResult) :
-      let next := resolveEnter (request state turn (.ptyWrite write)).state turn id write result
+      let next := resolveEnter (request state turn (.ptyWrite write) (due := due)).state turn id write result
       next.status = state.status ∧ next.closing = state.closing ∧ next.transportStopped = state.transportStopped := by
     unfold resolveEnter
     dsimp only
@@ -125,7 +126,7 @@ private theorem serviceMandatory_operational (prepared : PreparedInbox) (turn : 
   let updated := applyAccounting sent.state pending sent.response
   let recorded := journal sent.state updated.1 turn (.account pending sent.response)
     (applyAccounting_rowEffect sent.state pending sent.response)
-  have requested := request_operational operational turn (.account pending 0) (by simp)
+  have requested := request_operational operational turn (.account pending 0) ⟨false, false⟩ (by simp)
   have accounted := accounting_operational requested pending sent.response
   have supported : NotificationOperational recorded :=
     operational_frame accounted rfl rfl rfl rfl rfl (fun _ found => found)
