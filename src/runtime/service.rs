@@ -3608,7 +3608,7 @@ pub(crate) mod test_support {
                         .unwrap()
                         .placement;
                         self.held_pane = Some(
-                            crate::pane_lock::PaneLock::try_acquire(&url, &placement)
+                            crate::pane_lock::PaneLock::acquire_released(&url, &placement)
                                 .unwrap()
                                 .expect("the member's pane input lock is free"),
                         );

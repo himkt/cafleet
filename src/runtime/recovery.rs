@@ -947,11 +947,38 @@ mod tests {
             self.seed(opening(self.fixture.run.run_id, 1, 1, metadata()))
         }
 
-        fn refuse_commit(&mut self) {
+        fn recover_after_release(&mut self) -> Result<RecoveryReport> {
             let before = rows(&self.fixture.conn);
-            self.fixture.conn.commit_hook(Some(|| true)).unwrap();
-            self.recover(&mut new_host()).unwrap_err();
+            let retry_by = Instant::now() + PaneLock::RELEASED_LOCK_GRACE;
+            loop {
+                match self.recover(&mut new_host()) {
+                    Ok(report) if report.outcome == LiveOrUnreachable => {
+                        assert_eq!(rows(&self.fixture.conn), before);
+                        assert!(Instant::now() < retry_by, "recovery lock stayed held");
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    outcome => return outcome,
+                }
+            }
+        }
+
+        fn refuse_commit(&mut self) {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let before = rows(&self.fixture.conn);
+            let refused = Arc::new(AtomicUsize::new(0));
+            let hook = refused.clone();
+            self.fixture
+                .conn
+                .commit_hook(Some(move || {
+                    hook.fetch_add(1, Ordering::SeqCst);
+                    true
+                }))
+                .unwrap();
+            let outcome = self.recover_after_release();
             self.fixture.conn.commit_hook(None::<fn() -> bool>).unwrap();
+            outcome.unwrap_err();
+            assert_eq!(refused.load(Ordering::SeqCst), 1);
             assert_eq!(rows(&self.fixture.conn), before);
         }
     }
@@ -1006,7 +1033,7 @@ mod tests {
         case.verify_release();
         let reserved_at = counters().2.unwrap();
         let rows_at_retirement = ReconciliationTrace::rows(&reader);
-        let report = case.recover(&mut new_host()).unwrap();
+        let report = case.recover_after_release().unwrap();
         assert_eq!(report.outcome, Recovered);
         if let Some(trace) = &mut trace {
             let after_run = storage::get_run(&reader, run.run_id).unwrap();
@@ -1524,15 +1551,7 @@ mod tests {
         let epoch = case.fixture.run.owner_epoch;
         let lost = events(&case)[0].event.clone();
         assert_eq!(lost.kind, RuntimeEventKind::RunnerLost);
-        let retry_by = Instant::now() + PaneLock::RELEASED_LOCK_GRACE;
-        let report = loop {
-            let report = case.recover(&mut new_host()).unwrap();
-            if report.outcome != LiveOrUnreachable {
-                break report;
-            }
-            assert!(Instant::now() < retry_by, "recovery lock stayed held");
-            std::thread::sleep(Duration::from_millis(50));
-        };
+        let report = case.recover_after_release().unwrap();
         case.refresh();
         assert_eq!(report.outcome, Recovered);
         assert_eq!(case.fixture.run.owner_epoch, epoch + 1);
