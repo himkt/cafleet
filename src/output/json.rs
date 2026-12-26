@@ -26,7 +26,6 @@ pub(crate) fn runtime_snapshot(row: &crate::broker::runtime::RuntimeSnapshot) ->
     let run = &row.run;
     json!({"run_id":run.run_id,"resolved_mode":run.resolved_mode,"status":run.status.as_str(),
         "owner_epoch":run.owner_epoch,"last_health_at":run.last_health_at,
-        "coverage":run.coverage.as_str(),
         "current_interaction_id":row.current_interaction_id,
         "unresolved_input_ids":row.unresolved_input_ids,"owner_kind":run.owner_kind.as_str(),"owner_pid":run.owner_pid,
         "owner_start_identity":run.owner_start_identity,"runner_pid":run.runner_pid,"runner_start_identity":run.runner_start_identity,

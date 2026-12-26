@@ -65,9 +65,6 @@ structure LaunchPolicy where
   argv : List String
   deriving BEq, Repr
 
-def LaunchPolicy.source (policy : LaunchPolicy) : String :=
-  if policy.requested.isSome then "explicit" else "default"
-
 def policy (agent : Agent) (requested : Option String) : Except String LaunchPolicy := do
   let mode := requested.getD (defaultMode agent)
   let catalog := choices agent
@@ -258,9 +255,9 @@ structure ApprovalForm where
   allowBound : Bool
   denyBound : Bool
 
-def memberEligible (agent : Agent) (ptyLifecycle coverageDeclared : Bool)
+def memberEligible (agent : Agent) (ptyLifecycle : Bool)
     (defaultForms : List String) (rules : List ApprovalForm) : Bool :=
-  ptyLifecycle && coverageDeclared && (policy agent none).isOk &&
+  ptyLifecycle && (policy agent none).isOk &&
     defaultForms.all fun form => rules.any fun rule =>
       rule.name == form && rule.detects && rule.allowBound && rule.denyBound
 

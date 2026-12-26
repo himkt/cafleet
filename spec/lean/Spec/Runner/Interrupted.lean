@@ -214,6 +214,7 @@ private def notificationCase (branch : Branch) : Example :=
   let staged := directorTurn { drained 4600 seq with
     ptyReads := [initialFrame]
     inserts := [message]
+    headAssociation := some (.ordinary owner.database message.id)
     replies := [reply 0 reserve (.storage .committed), writeReply first] } true
   let continued := { drained 4601 seq with replies := [writeReply more] }
   let opened := branch != .splitOpener

@@ -114,7 +114,6 @@ structure RuntimeView where
   status : String
   epoch : Int
   lastHealth : Option String := none
-  coverage : String
   interaction : Option Int := none
   unresolved : List Int := []
   ownerKind : String
@@ -128,14 +127,14 @@ structure RuntimeView where
 private def runtimeFields (view : RuntimeView) : List (String × Value) :=
   [("run_id", number view.id), ("resolved_mode", .str view.mode), ("status", .str view.status),
     ("owner_epoch", number view.epoch), ("last_health_at", nullable .str view.lastHealth),
-    ("coverage", .str view.coverage), ("current_interaction_id", nullable number view.interaction),
+    ("current_interaction_id", nullable number view.interaction),
     ("unresolved_input_ids", .arr (view.unresolved.map number)), ("owner_kind", .str view.ownerKind),
     ("owner_pid", number view.ownerPid), ("owner_start_identity", .str view.ownerIdentity),
     ("runner_pid", nullable number view.runnerPid), ("runner_start_identity", nullable .str view.runnerIdentity),
     ("child_pid", nullable number view.childPid), ("child_start_identity", nullable .str view.childIdentity)]
 
 private def runtimeLine (view : RuntimeView) : String :=
-  s!"Runtime: run={view.id} mode={view.mode} status={view.status} coverage={view.coverage}"
+  s!"Runtime: run={view.id} mode={view.mode} status={view.status}"
 
 structure Delivery where
   state : String
@@ -763,8 +762,7 @@ structure LaunchIntent where
   let optionalText := fun value : Option String => (value.map Storage.Value.text).getD .null
   let argv := Lean.Json.arr (intent.policy.argv.map Lean.Json.str).toArray
   [.text "registered", .text intent.database, .text intent.policy.resolved,
-    optionalText intent.nativeVersion, optionalText intent.policy.requested,
-    .text intent.policy.source, .text argv.compress]
+    optionalText intent.nativeVersion, optionalText intent.policy.requested, .text argv.compress]
 
 @[spec_entry] def create (host : CommonHost) (evidence : Evidence) (inv : Invocation) : Execution Nat := do
   let fleetId ← inv.requiredInteger "--fleet-id"

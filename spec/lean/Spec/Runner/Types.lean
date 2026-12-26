@@ -227,7 +227,6 @@ structure Submission where
 
 structure NativeCapability where
   nativeVersion : Option String
-  executableProfiles : List Input.Kind
   deriving DecidableEq, Repr
 
 inductive ReceiptRequest where
@@ -341,6 +340,20 @@ structure PreviewWallStamps where
   attempt : String
   completion : String
 
+structure BoundEvent where
+  state : Events.State
+  context : Events.Context
+  row : Events.Row
+
+structure HeadAssociation where
+  database : Lifecycle.DatabaseIdentity
+  messageId : Int
+  result : Except String (Option BoundEvent)
+
+@[spec_entry] def HeadAssociation.ordinary (database : Lifecycle.DatabaseIdentity)
+    (messageId : Int) : HeadAssociation :=
+  ⟨database, messageId, .ok none⟩
+
 structure Turn where
   now : Nat
   service : Bool := true
@@ -352,6 +365,7 @@ structure Turn where
   ptyReads : List (List UInt8) := []
   outerReads : List (List UInt8) := []
   inserts : List Storage.MessageRow := []
+  headAssociation : Option HeadAssociation := none
   wallStamp : String
   previewWallStamps : Option PreviewWallStamps := none
   paneLocked : Bool := false

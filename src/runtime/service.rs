@@ -1136,12 +1136,7 @@ impl RunnerLoop<'_> {
             self.native.controller.attach_capture(port)?;
         }
 
-        self.native.controller.started(
-            &self.run,
-            &self.native.transport.snapshot(),
-            self.native.writer,
-            self.native.clock,
-        )?;
+        self.native.controller.started(&self.run)?;
         let mut coordinator = InputCoordinator::new(
             self.conn,
             &self.run,
@@ -1390,7 +1385,7 @@ impl InputTurns {
                     io.advance_message(coordinator, conn, true, deadline)?;
                 }
                 Err(failure) if failure.source.transient_storage() => {
-                    coordinator.reset_message_quiet();
+                    coordinator.invalidate_message_chat();
                 }
                 Err(failure) => return Err(failure.into()),
             }

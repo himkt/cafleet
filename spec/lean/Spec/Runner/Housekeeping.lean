@@ -115,7 +115,6 @@ private def stageCancellation (entry : InputService.Entry) (source : Input.Sourc
     payload := { advanced.payload with literal := "" }
     literal := none
     profile := none
-    delivery := none
     pendingProgram := none
     closing := none
     verification := none
@@ -181,7 +180,6 @@ private def finishShutdownEntry (entry : InputService.Entry) (metadata : Receipt
     metadata
     literal := none
     profile := none
-    delivery := none
     pendingProgram := none
     closing := none
     verification := none

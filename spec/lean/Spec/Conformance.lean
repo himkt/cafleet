@@ -23,7 +23,6 @@ structure Delivery where
 
 structure DeliveryHost where
   nativeVersion : Option String
-  planAvailable : Bool
   observation : Runner.Delivery.Observation
 
 def deliveryTrace (invocation : Delivery) (host : DeliveryHost)
@@ -32,9 +31,8 @@ def deliveryTrace (invocation : Delivery) (host : DeliveryHost)
   let deadline := Runner.attemptDeadline invocation.startedAt invocation.clientExpires
   unless host.observation.remainingMs == deadline - invocation.startedAt do
     throw "delivery budget differs from the original attempt deadline"
-  let capability := if host.planAvailable then
-      Runner.Delivery.productionCapability host.observation.backend host.nativeVersion invocation.kind
-    else ⟨host.nativeVersion, none, false⟩
+  let capability :=
+    Runner.Delivery.productionCapability host.observation.backend host.nativeVersion invocation.kind
   let choice ← Runner.Delivery.select capability host.observation invocation.kind invocation.literal
   let .ready program := choice | do
     unless turns.isEmpty do throw "delivery stages require a selected program"

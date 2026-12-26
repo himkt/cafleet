@@ -64,14 +64,28 @@ def inspect (backend : Backend) (role : Runner.Role) (snapshot : Terminal.Snapsh
 def Inspection.withCurrentOutput (inspection : Inspection) (current : Bool) : Inspection :=
   { inspection with blocked := inspection.blocked || !current }
 
-def Inspection.verifiedChat (inspection : Inspection) : Bool :=
-  !inspection.blocked && inspection.editor.any fun editor =>
+private def Inspection.chatSurface (inspection : Inspection) : Bool :=
+  inspection.editor.any fun editor =>
     complete editor && editor.modePrefix.isNone &&
     editor.top ≤ inspection.frame.cursor.1 && inspection.frame.cursor.1 < editor.bottom &&
     inspection.frame.cursor.2 ≤ inspection.frame.cols
 
+private def Inspection.notificationGeometry (inspection : Inspection) : Bool :=
+  let geometry := Detector.geometry inspection.backend
+  geometry.minRows ≤ inspection.frame.rows && geometry.minCols ≤ inspection.frame.cols
+
+def Inspection.verifiedChat (inspection : Inspection) : Bool :=
+  !inspection.blocked && inspection.notificationGeometry && inspection.chatSurface
+
 def Inspection.cleared (inspection : Inspection) : Bool :=
-  inspection.verifiedChat && [Occupancy.empty, .suggestion].contains inspection.occupancy
+  !inspection.blocked && inspection.chatSurface &&
+    [Occupancy.empty, .suggestion].contains inspection.occupancy
+
+def Inspection.notificationCleared (inspection : Inspection) : Bool :=
+  inspection.notificationGeometry && inspection.cleared
+
+def Inspection.emptyChat (inspection : Inspection) : Bool :=
+  inspection.notificationCleared && !inspection.queued
 
 private def Inspection.rowBudget (inspection : Inspection) (editor : Detector.Editor)
     (explicit : Bool) : Nat :=
@@ -193,7 +207,7 @@ private def Inspection.notificationDraft (inspection : Inspection) : Option Draf
   guard (!draft.text.isEmpty && first != some '/' && first != some '!')
   return draft
 
-private def Inspection.notificationFit (inspection : Inspection) (literal projected : String) : Bool :=
+private def Inspection.notificationFit (inspection : Inspection) (literal : String) : Bool :=
   let frame := inspection.frame
   let bracketed := inspection.backend == .codex && frame.bracketedPaste
   let plan := Detector.submissionPlan inspection.backend (detectorRole inspection.role) .prompt
@@ -202,54 +216,14 @@ private def Inspection.notificationFit (inspection : Inspection) (literal projec
     | .scalars limit => literal.length ≤ limit
   !literal.isEmpty && allowed && literal.length ≤ 512 &&
     literal.utf8ByteSize + (if bracketed then 12 else 0) + plan.submit.length ≤ 65536 &&
-    inspection.fits projected false
+    inspection.fits literal false
 
 def Inspection.notificationInsertion (inspection : Inspection) (literal : String) : Option String := do
-  let draft ← inspection.notificationDraft
-  let caret ← draft.caret
-  let before := (draft.text.take caret).toString
-  let after := (draft.text.drop caret).toString
-  let leading := if before.isEmpty || before.endsWith "\n" then "" else " "
-  let trailing := if after.isEmpty || after.startsWith "\n" then "" else " "
-  let insertion := leading ++ literal ++ trailing
-  guard (!literal.isEmpty && inspection.notificationFit insertion (before ++ insertion ++ after))
-  return insertion
+  guard (inspection.emptyChat && inspection.notificationFit literal)
+  return literal
 
 def Inspection.projectedInsertion (inspection : Inspection) (literal : String) : Bool :=
-  inspection.notificationFit literal literal
-
-inductive HeaderEvidence where
-  | matching | different | indeterminate
-  deriving BEq, Repr
-
-def Inspection.header (inspection : Inspection) (messageId senderId : Int) : HeaderEvidence := Id.run do
-  if !inspection.verifiedChat || inspection.cleared then return .indeterminate
-  let some editor := inspection.editor | return .indeterminate
-  let some rows := lines inspection editor | return .indeterminate
-  let some draft := joined inspection rows false | return .indeterminate
-  let leading := (draft.text.splitOn "[Pasted Content ").head!
-  let first := leading.toList.find? (!Detector.whitespace ·)
-  if first == some '/' || first == some '!' ||
-      (first.isNone && (leading.isEmpty || leading != draft.text)) then return .indeterminate
-  let target := s!"[cafleet #{messageId} from #{senderId}]"
-  let mut observed := ""
-  for row in [editor.top:editor.bottom] do
-    let some line := draftLine inspection editor row | return .indeterminate
-    observed := observed ++ line.text
-    let segments := observed.splitOn "[Pasted Content "
-    let visible := segments.head!
-    if visible.startsWith target then return .matching
-    if !target.startsWith visible then return .different
-    if segments.length > 1 then return .indeterminate
-    if !line.wrapped then
-      if visible.isEmpty then return .indeterminate
-      if row + 1 == editor.bottom then return .different
-      let some next := draftLine inspection editor (row + 1) | return .indeterminate
-      let firstWord := (next.text.splitOn " ").head!
-      let available := (Detector.geometry inspection.backend).textColumns inspection.columns
-      let remaining := available - Detector.displayWidth line.text
-      return if Detector.displayWidth firstWord > remaining then .indeterminate else .different
-  return .indeterminate
+  (inspection.notificationInsertion literal).isSome
 
 def Inspection.continuationPrefix (initial current : Inspection) (insertion : String)
     (previous acceptedBytes : Nat) : Option Nat := do
@@ -261,18 +235,13 @@ def Inspection.continuationPrefix (initial current : Inspection) (insertion : St
   let currentEditor ← current.editor
   guard (initialEditor.layout == currentEditor.layout &&
     initial.rowBudget initialEditor false == current.rowBudget currentEditor false)
-  let original ← initial.notificationDraft
+  guard initial.emptyChat
   let current ← current.notificationDraft
-  let caret ← original.caret
-  let currentCaret ← current.caret
-  guard (caret ≤ currentCaret)
-  let scalarCount := currentCaret - caret
+  let scalarCount ← current.caret
   guard (scalarCount ≤ insertion.length)
   let echoed := (insertion.take scalarCount).toString
   guard (previous ≤ echoed.utf8ByteSize && echoed.utf8ByteSize ≤ acceptedBytes)
-  let originalBefore := (original.text.take caret).toString
-  let originalAfter := (original.text.drop caret).toString
-  guard (current.text == originalBefore ++ echoed ++ originalAfter)
+  guard (current.text == echoed)
   return echoed.utf8ByteSize
 
 private def dropTrailingRows (text : String) : String :=
@@ -307,6 +276,22 @@ def Inspection.compare (inspection : Inspection) (kind : Input.Kind) (literal : 
     ComposerComparison :=
   inspection.compareWithVisibility kind literal false
 
+def Inspection.compareNotification (inspection : Inspection) (header literal : String) :
+    ComposerComparison := Id.run do
+  if !inspection.verifiedChat || !literal.startsWith header then return .unreadable
+  if inspection.cleared then return .bare
+  let some editor := inspection.editor | return .unreadable
+  let some rows := lines inspection editor | return .unreadable
+  let some draft := joined inspection rows false | return .unreadable
+  if draft.text == literal then return .complete
+  if literal.startsWith draft.text then return .incomplete
+  let some projected := Detector.extract inspection.backend inspection.screen editor | return .unreadable
+  match Detector.compareLiteral projected [literal] false with
+  | .complete => return if draft.text.startsWith header then .complete else .unreadable
+  | .contradicting => return .retained
+  | .partial => return .incomplete
+  | .unreadable => return .unreadable
+
 @[spec_entry] def Inspection.measuredReplacement (inspection : Inspection) (ruleId literal : String) : Bool :=
   let candidates := Detector.interactionMatches inspection.backend inspection.screen
   let selected := Detector.selectRaw inspection.screen candidates
@@ -324,7 +309,7 @@ def Inspection.compare (inspection : Inspection) (kind : Input.Kind) (literal : 
 
 attribute [spec_entry] renderLiteral inspect Inspection.verifiedChat Inspection.cleared
   Inspection.ordinaryEligible Inspection.fitsOrdinary Inspection.notificationInsertion
-  Inspection.projectedInsertion Inspection.header Inspection.continuationPrefix
+  Inspection.projectedInsertion Inspection.continuationPrefix
   Inspection.compareWithVisibility Inspection.compare
 
 end Runner.Editor

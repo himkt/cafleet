@@ -255,7 +255,7 @@ theorem resolveEnterLocal {id : RequestId} (safe : At key state)
     intro active present
     change (state.enter.bind fun authority =>
       if authority.zeroAttempts ≥ 1 then none
-      else some {authority with zeroAttempts := authority.zeroAttempts + 1, quiet := none}) = some active at present
+      else some {authority with zeroAttempts := authority.zeroAttempts + 1}) = some active at present
     cases prior : state.enter with
     | none => simp [prior] at present
     | some old =>

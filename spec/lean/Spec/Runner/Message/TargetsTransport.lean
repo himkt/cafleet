@@ -119,10 +119,15 @@ theorem prepareTransportLocal {key : RecipientKey} {state : State} {turn : Turn}
   let initial := if observedLost output.1 turn then
     {output.1 with input := InputService.retire output.1.input} else output.1
   have handledLocal : At key handled.1 := housekeepingLocal (reopenLocal safe)
+  have outputLocal : At key output.1 := by
+    refine ⟨handledLocal.awaiting, handledLocal.closing, handledLocal.notification, ?_,
+      handledLocal.occupied, handledLocal.writes, handledLocal.frozen⟩
+    intro authority installed
+    dsimp [output, ingest] at installed
+    split at installed <;> first | contradiction | exact handledLocal.enter authority installed
   have initialLocal : At key initial := by
     unfold initial
-    split <;> exact ⟨handledLocal.awaiting, handledLocal.closing, handledLocal.notification,
-      handledLocal.enter, handledLocal.occupied, handledLocal.writes, handledLocal.frozen⟩
+    split <;> exact outputLocal
   let inserted := turn.inserts.foldl (fun acc row =>
     let emitted := insertMessage acc.1 turn row
     (emitted.1, acc.2 ++ emitted.2)) (initial, [])

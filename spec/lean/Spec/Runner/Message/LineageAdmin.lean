@@ -17,7 +17,10 @@ theorem LineageFrame.same {before after : State}
 
 theorem ingest_messageLineage {state : State} (safe : MessageLineage state) (turn : Turn) :
     MessageLineage (ingest state turn).1 := safe.reframe
-  (.same rfl rfl rfl rfl rfl rfl rfl (fun _ installed => installed) rfl rfl rfl (Nat.le_refl _) rfl)
+  (.same rfl rfl rfl rfl rfl rfl rfl (fun _ installed => by
+    dsimp [ingest] at installed
+    split at installed <;> first | contradiction | exact installed)
+    rfl rfl rfl (Nat.le_refl _) rfl)
 
 theorem serviceHousekeeping_messageLineage {state : State} (safe : MessageLineage state) (turn : Turn) :
     MessageLineage (serviceHousekeeping state turn).1 := by

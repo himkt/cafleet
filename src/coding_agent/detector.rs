@@ -9,7 +9,6 @@ use crate::coding_agent::native_match::{Bounds, FocusStyle as NativeFocusStyle, 
 use crate::coding_agent::terminal::CompareOutcome;
 use crate::coding_agent::terminal::ComposerMode;
 use crate::coding_agent::terminal::ComposerOperation;
-#[cfg(test)]
 use crate::coding_agent::terminal::ComposerText;
 use crate::coding_agent::terminal::ComposerTextSpec;
 use crate::coding_agent::terminal::CursorRule;
@@ -18,7 +17,6 @@ use crate::coding_agent::terminal::DirectorPty;
 use crate::coding_agent::terminal::EditorTextEvidence;
 use crate::coding_agent::terminal::LiteralFraming;
 use crate::coding_agent::terminal::NotificationDraft;
-use crate::coding_agent::terminal::NotificationRows;
 use crate::coding_agent::terminal::ScreenSelector;
 use crate::coding_agent::terminal::SuggestionStyle;
 #[cfg(test)]
@@ -27,8 +25,8 @@ use crate::error::CafleetError;
 use crate::error::Result;
 use crate::runtime::ScreenSnapshot;
 use cafleet_terminal::screen::{Cell, Color};
-use serde_json::Value;
-use serde_json::json;
+#[cfg(test)]
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
@@ -183,6 +181,7 @@ pub(crate) struct ComposerInspection {
     cursor_known: bool,
     structural_bare_clear: bool,
     notification: Option<NotificationText>,
+    notification_comparison: Option<ComposerText>,
     notification_rows_cap: Option<usize>,
 }
 
@@ -193,7 +192,6 @@ pub(crate) struct NotificationText {
     pub(crate) caret: Option<usize>,
     pub(crate) admission: bool,
     extent: Option<NotificationExtent>,
-    rows: Option<NotificationRows>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -214,7 +212,6 @@ impl NotificationText {
             caret: Some(text.len()),
             admission: true,
             extent: None,
-            rows: None,
         }
     }
 }
@@ -224,36 +221,30 @@ impl ComposerInspection {
         self.notification.as_ref()
     }
 
-    pub(crate) fn insertion(&self, literal: &str, framing: LiteralFraming) -> Option<String> {
-        let draft = self.notification().filter(|draft| draft.admission)?;
-        let (before, after) = draft
-            .text
-            .split_at(draft.caret.expect("admission certifies a caret"));
-        let leading = if before.is_empty() || before.ends_with('\n') {
-            ""
-        } else {
-            " "
-        };
-        let trailing = if after.is_empty() || after.starts_with('\n') {
-            ""
-        } else {
-            " "
-        };
-        let insertion = [leading, literal, trailing].concat();
-        let combined = [before, &insertion, after].concat();
-        self.fits_notification(&insertion, &combined, framing)
-            .then_some(insertion)
+    pub(crate) fn compare_notification(&self, literal: &str) -> CompareOutcome {
+        self.notification_comparison
+            .as_ref()
+            .map_or(CompareOutcome::Unreadable, |text| {
+                text.compare_operation(&[literal], ComposerOperation::Prompt, false)
+            })
+    }
+
+    pub(crate) fn insertion<'a>(
+        &self,
+        literal: &'a str,
+        framing: LiteralFraming,
+    ) -> Option<&'a str> {
+        self.notification()
+            .filter(|editor| editor.admission && editor.complete && editor.text.is_empty())?;
+        self.projected_insertion(literal, framing)
+            .then_some(literal)
     }
 
     pub(crate) fn projected_insertion(&self, literal: &str, framing: LiteralFraming) -> bool {
-        self.fits_notification(literal, literal, framing)
-    }
-
-    fn fits_notification(&self, insertion: &str, combined: &str, framing: LiteralFraming) -> bool {
         self.live_composer().is_some_and(|live| {
             live.fits_visible_insertion(
-                insertion,
-                combined,
+                literal,
+                literal,
                 framing,
                 Headroom::Zero,
                 self.notification_rows_cap,
@@ -332,12 +323,26 @@ pub(crate) struct ScreenObservation {
     pub(crate) rule_id: String,
     pub(crate) match_evidence: MatchEvidence,
     pub(crate) matched_region: Option<ScreenRegion>,
+    backend: CodingAgent,
+    native_version: Option<String>,
+    #[cfg(test)]
     pub(crate) raw_evidence: Value,
     pub(crate) fingerprint: Option<SemanticFingerprint>,
     pub(crate) verified_noninteraction: bool,
     pub(crate) output_seq: u64,
     pub(crate) continues_rule_id: Option<String>,
 }
+impl ScreenObservation {
+    pub(crate) fn evidence(&self) -> Result<serde_json::Value> {
+        crate::broker::runtime::screen_evidence(
+            self.backend.name(),
+            self.native_version.as_deref(),
+            &self.rule_id,
+            self.output_seq,
+        )
+    }
+}
+
 pub(crate) struct Detector {
     backend: CodingAgent,
     version: Option<String>,
@@ -895,7 +900,7 @@ fn background_focus<'a>(
         _ => None,
     }
 }
-/// `base` with the fields every matched rule records: its id, operation and excerpt.
+#[cfg(test)]
 fn evidence(base: &Value, rule: &str, operation: Option<&str>, excerpt: &str) -> Value {
     let mut evidence = base.clone();
     evidence["rule_id"] = json!(rule);
@@ -911,6 +916,7 @@ struct ObservationMatch<'a> {
     kind: ObservationKind,
     region: ScreenRegion,
     operation: Option<&'a str>,
+    #[cfg(test)]
     excerpt: &'a str,
     choices: Vec<String>,
     verified: bool,
@@ -1074,6 +1080,7 @@ impl Detector {
             cursor_known: screen.cursor.is_some(),
             structural_bare_clear: false,
             notification: None,
+            notification_comparison: None,
             notification_rows_cap: None,
         };
         if inspection.observation.kind != ObservationKind::Unknown
@@ -1323,8 +1330,13 @@ impl Detector {
             inspection.guard,
             ComposerGuard::Clear | ComposerGuard::Queue
         ) && mode == ComposerMode::Chat
+            && screen.rows >= geometry.min_rows
+            && screen.cols >= geometry.min_columns
             && screen.cursor.is_some()
             && rows.cursor_inside(editable);
+        let comparing_notification = notification_chat
+            && context.phase == ComposerPhase::PreSubmit
+            && context.expected.is_none();
         if layout == ComposerLayout::OpencodeMini {
             inspection.notification_rows_cap = editor
                 .live
@@ -1365,7 +1377,6 @@ impl Detector {
                 caret: Some(0),
                 admission: !queue_hint,
                 extent: Some(extent.clone()),
-                rows: None,
             });
         }
         if let Some(live) = &editor.live
@@ -1381,6 +1392,8 @@ impl Detector {
                     scrolled: editor.scrolled,
                     mode: editor.mode,
                     layout: editor.layout,
+                    notification_wrap_margin: comparing_notification
+                        .then_some(live.wrap_margin_columns),
                 },
             )
         {
@@ -1394,25 +1407,26 @@ impl Detector {
             if notification_chat
                 && known_start
                 && let Some(NotificationDraft {
-                    text,
+                    text: logical,
                     complete,
                     caret,
-                    rows,
-                }) = text.into_notification_draft()
-                && match text.chars().find(|ch| !ch.is_whitespace()) {
+                }) = text.notification_draft()
+                && match logical.chars().find(|ch| !ch.is_whitespace()) {
                     Some('/' | '!') => false,
                     Some(_) => true,
-                    None => complete && !text.is_empty(),
+                    None => complete && !logical.is_empty(),
                 }
             {
                 inspection.notification = Some(NotificationText {
-                    text,
+                    text: logical,
                     complete,
                     caret,
-                    admission: !queue_hint && complete && caret.is_some(),
+                    admission: !queue_hint,
                     extent: Some(extent),
-                    rows: Some(rows),
                 });
+                if comparing_notification {
+                    inspection.notification_comparison = Some(text);
+                }
             }
         }
 
@@ -1423,7 +1437,10 @@ impl Detector {
                         inspection.observation = idle;
                     } else {
                         inspection.observation.rule_id = editor.rule_id.clone();
-                        inspection.observation.raw_evidence["rule_id"] = json!(editor.rule_id);
+                        #[cfg(test)]
+                        {
+                            inspection.observation.raw_evidence["rule_id"] = json!(editor.rule_id);
+                        }
                     }
                     inspection.observation.kind = ObservationKind::ComposerEmpty;
                     inspection.observation.match_evidence = MatchEvidence::Complete;
@@ -1433,7 +1450,10 @@ impl Detector {
                 ComposerOccupancy::Draft => {
                     inspection.observation.kind = ObservationKind::ComposerText;
                     inspection.observation.rule_id = editor.rule_id.clone();
-                    inspection.observation.raw_evidence["rule_id"] = json!(editor.rule_id);
+                    #[cfg(test)]
+                    {
+                        inspection.observation.raw_evidence["rule_id"] = json!(editor.rule_id);
+                    }
                     inspection.observation.match_evidence = if clipped || scrolled {
                         MatchEvidence::Absent
                     } else {
@@ -1457,10 +1477,14 @@ impl Detector {
         self.backend.native_answer_plans(request)
     }
 
-    pub(crate) fn composer_minimum(&self) -> Option<(u16, u16)> {
+    pub(crate) fn composer_minimum(&self) -> (u16, u16) {
         #[cfg(test)]
-        if let Some(behavior) = &self.behavior {
-            return behavior.composer_minimum();
+        if let Some(minimum) = self
+            .behavior
+            .as_ref()
+            .and_then(BehaviorOverride::composer_minimum)
+        {
+            return minimum;
         }
         self.backend.composer_minimum()
     }
@@ -1647,6 +1671,7 @@ impl Detector {
                     kind: matched.kind,
                     region: matched.region,
                     operation: matched.operation.as_deref(),
+                    #[cfg(test)]
                     excerpt: &matched.excerpt,
                     choices: matched
                         .choices
@@ -1670,6 +1695,9 @@ impl Detector {
             rule_id: "unmatched-screen".into(),
             match_evidence: MatchEvidence::Absent,
             matched_region: None,
+            backend: self.backend,
+            native_version: self.version.clone(),
+            #[cfg(test)]
             raw_evidence: json!({"backend":self.backend.name(),"native_version":self.version,"rule_id":"unmatched-screen","screen_seq":screen.screen_seq,"operation":null,"operation_rows":null,"choices":null,"excerpt":null,"truncated":false}),
             fingerprint: None,
             verified_noninteraction: false,
@@ -1718,14 +1746,17 @@ impl Detector {
         if observation.kind == ObservationKind::PermissionContinuation {
             observation.continues_rule_id = best.continues.map(str::to_owned);
         }
-        let operation = if conflict { None } else { best.operation };
-        observation.raw_evidence =
-            evidence(&observation.raw_evidence, best.id, operation, best.excerpt);
-        observation.raw_evidence["choices"] = if conflict {
-            Value::Null
-        } else {
-            json!(best.choices)
-        };
+        #[cfg(test)]
+        {
+            let operation = if conflict { None } else { best.operation };
+            observation.raw_evidence =
+                evidence(&observation.raw_evidence, best.id, operation, best.excerpt);
+            observation.raw_evidence["choices"] = if conflict {
+                Value::Null
+            } else {
+                json!(best.choices)
+            };
+        }
         if matches!(
             observation.kind,
             ObservationKind::Interaction(_) | ObservationKind::PermissionContinuation

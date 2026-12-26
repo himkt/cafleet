@@ -341,6 +341,7 @@ pub(crate) fn oldest_queued_message(
     .map_err(CafleetError::from)
 }
 
+#[cfg(test)]
 pub(crate) fn queued_head_id(
     conn: &Connection,
     member_id: i64,

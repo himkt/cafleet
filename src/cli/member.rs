@@ -141,8 +141,7 @@ pub(crate) enum MemberCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Submit a native shell command through the member's runner, which uses its measured
-    /// submission plan, delivery fallback or queue.
+    /// Submit or queue a native shell command through the member's runner.
     #[command(override_usage = "cafleet member exec [OPTIONS] <MEMBER_ID> <COMMAND|--file <PATH>>")]
     Exec {
         /// The target member.
@@ -585,11 +584,9 @@ fn create_guarded(
         launch_nonce,
         requested_mode: policy.requested_mode().map(str::to_owned),
         resolved_mode: policy.resolved_mode().to_owned(),
-        mode_source: policy.mode_source(),
         permission_argv_json: serde_json::to_value(policy.permission_argv())
             .expect("string argv serializes"),
         native_version: native.native_version,
-        coverage: native.coverage,
     };
     let cwd_text = cwd
         .to_str()

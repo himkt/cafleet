@@ -310,9 +310,9 @@ theorem checked_no_second_enter (kind : Input.Kind) (branch : Branch)
 theorem complete_margin (active : ActiveWrite) (now : Nat) (keys : List UInt8)
     (complete : active.offset = active.literal.bytes.length) (positive : 0 < active.offset)
     (nonempty : keys.isEmpty = false) :
-    submitRequest { active with deadline := now + 2250 } now .complete true true keys =
+    submitRequest { active with deadline := now + 2250 } now .complete true keys =
         some ⟨active.target, .submit, active.attempt, 0, keys⟩ ∧
-    submitRequest { active with deadline := now + 2249 } now .complete true true keys = none := by
+    submitRequest { active with deadline := now + 2249 } now .complete true keys = none := by
   have nonzero : 0 < active.literal.bytes.length := complete ▸ positive
   simp [submitRequest, submitHasMargin, complete, nonzero, nonempty] <;> omega
 

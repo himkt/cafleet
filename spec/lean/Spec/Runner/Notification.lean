@@ -96,13 +96,45 @@ private def tryWidths (first later : String → Bool) (envelope : String) (chars
           (if index == 0 then first else later)) then some plan
       else none
 
-def planNotification (row : Storage.MessageRow) (first later : String → Bool) :
+inductive NotificationBody where
+  | ordinary (text : String)
+  | eventReference (text : String)
+
+@[spec_entry] def notificationBody (database : Lifecycle.DatabaseIdentity) (row : Storage.MessageRow)
+    (association : Option HeadAssociation) : Option NotificationBody := do
+  let lookup ← association
+  guard (lookup.database == database && lookup.messageId == row.id)
+  match ← lookup.result.toOption with
+  | none => return .ordinary row.text
+  | some event =>
+    let run := event.state.run
+    guard (event.context.selectedDatabase == database && run.owner.database == database &&
+      event.row.notification == .inbox row.id.toNat && 0 < row.id &&
+      (Int.ofNat run.memberId) == row.sender && (Int.ofNat run.directorId) == row.recipient &&
+      event.state.events.filter (·.notification == event.row.notification) == [event.row])
+    let verified ← (Events.validateRead event.state event.context event.row).toOption
+    let payload ← (Wire.parseOrdered verified.payload).toOption
+    let stored ← (Wire.encode payload).toOption
+    guard (stored == row.text)
+    let reference ← (Events.Reference.ofPayload payload >>= Events.Reference.encode).toOption
+    return .eventReference reference
+
+def singleNotificationPlan (envelope body : String) (fits : String → Bool) :
     Option NotificationPlan :=
-  let body := foldNotification row.text
+  if body.length ≤ 512 && fits (envelope ++ " | body: " ++ body) then some ⟨envelope, [body]⟩
+  else none
+
+def planNotification (database : Lifecycle.DatabaseIdentity) (row : Storage.MessageRow)
+    (association : Option HeadAssociation) (first later : String → Bool) :
+    Option NotificationPlan :=
   let envelope := notificationEnvelope row.id row.sender
-  if body.length ≤ 512 && first (envelope ++ " | body: " ++ body) then
-    some ⟨envelope, [body]⟩
-  else tryWidths first later envelope body.toList (toString body.length).length 1
+  match notificationBody database row association with
+  | none => none
+  | some (.eventReference text) => singleNotificationPlan envelope text first
+  | some (.ordinary text) =>
+    let body := foldNotification text
+    (singleNotificationPlan envelope body first).orElse fun _ =>
+      tryWidths first later envelope body.toList (toString body.length).length 1
 
 attribute [spec_entry] foldNotification notificationEnvelope NotificationPlan.literal planNotification
 

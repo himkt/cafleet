@@ -110,12 +110,7 @@ private theorem ReservationCoherent.pendingOfActive {state : State} (consistent 
   split
   · let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
     let occupied : Occupied := { part }
-    let enter := ((state.queued.find? (·.id == part.message)).map (·.sender)).map fun sender =>
-      { part
-        sender
-        attempt := active.write.attempt
-        literalBoundary := (Terminal.snapshot state.terminal).screenSeq
-        bracketed := active.write.literal.bracketed : EnterAuthority }
+    let enter := notificationEnterAuthority state active part
     let installed :=
       journal state { state with notification := none, pending := some pending, occupied := some occupied, enter } turn
         (.complete pending)
@@ -292,10 +287,7 @@ set_option maxHeartbeats 2000000 in
   · exact noOperations rfl rfl
   split
   · exact issue active same _
-  · generalize echoed : Editor.Inspection.continuationPrefix
-        (Editor.inspect state.scenario.backend state.scenario.role active.initialFrame)
-        (inspectEditor state) active.insertion active.echoed
-          (active.write.offset - if active.write.literal.bracketed then pasteOpen.length else 0) = kept
+  · generalize echoed : active.echoedPrefix state = kept
     cases kept with
     | none => exact stop_coherent _ _ _ _ consistent idle
     | some count =>

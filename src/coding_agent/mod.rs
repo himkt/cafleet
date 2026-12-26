@@ -8,8 +8,6 @@ mod native_plan;
 mod opencode;
 pub(crate) mod terminal;
 
-use crate::broker::runtime::Coverage;
-use crate::broker::runtime::ModeSource;
 pub(crate) use crate::coding_agent::detector::AnswerMatch;
 pub(crate) use crate::coding_agent::detector::Detector;
 pub(crate) use crate::coding_agent::detector::MatchEvidence;
@@ -231,7 +229,6 @@ pub(crate) fn coding_agent(name: &str) -> Option<CodingAgent> {
 pub(crate) struct LaunchPolicySelection {
     requested_mode: Option<String>,
     resolved_mode: &'static str,
-    mode_source: ModeSource,
     permission_argv: Vec<String>,
 }
 
@@ -241,9 +238,6 @@ impl LaunchPolicySelection {
     }
     pub(crate) fn resolved_mode(&self) -> &'static str {
         self.resolved_mode
-    }
-    pub(crate) fn mode_source(&self) -> ModeSource {
-        self.mode_source
     }
     pub(crate) fn permission_argv(&self) -> &[String] {
         &self.permission_argv
@@ -322,11 +316,6 @@ impl CodingAgent {
         Ok(LaunchPolicySelection {
             requested_mode: requested.map(str::to_owned),
             resolved_mode: mode,
-            mode_source: if requested.is_some() {
-                ModeSource::Explicit
-            } else {
-                ModeSource::Default
-            },
             permission_argv: self.permission_arguments(mode),
         })
     }
@@ -471,7 +460,6 @@ impl NativeVersion {
 
 pub(crate) struct NativeLaunchIdentity {
     pub(crate) native_version: Option<String>,
-    pub(crate) coverage: Coverage,
     pub(crate) warning: Option<String>,
 }
 
@@ -479,16 +467,13 @@ pub(crate) fn native_launch_identity(
     backend: CodingAgent,
     probe: Result<String, CafleetError>,
 ) -> NativeLaunchIdentity {
-    let coverage = backend.detection_coverage();
     match probe {
         Ok(version) => NativeLaunchIdentity {
             native_version: Some(version),
-            coverage,
             warning: None,
         },
         Err(cause) => NativeLaunchIdentity {
             native_version: None,
-            coverage,
             warning: Some(format!(
                 "Warning: native version unavailable for {}: {}.",
                 backend.name(),

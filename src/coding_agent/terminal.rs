@@ -263,11 +263,13 @@ pub(super) struct EditorTextEvidence {
     pub(super) scrolled: bool,
     pub(super) mode: ComposerMode,
     pub(super) layout: ComposerLayout,
+    pub(super) notification_wrap_margin: Option<u16>,
 }
 
 #[derive(Debug, Clone)]
 struct MeasuredEditor {
     mode: ComposerMode,
+    notification: bool,
     visible: Vec<Segment>,
     rows: Vec<EditorRow>,
     wrap: TextWrap,
@@ -310,14 +312,10 @@ impl EditorRow {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct NotificationRows(Vec<EditorRow>);
-
 pub(super) struct NotificationDraft {
     pub(super) text: String,
     pub(super) complete: bool,
     pub(super) caret: Option<usize>,
-    pub(super) rows: NotificationRows,
 }
 
 fn paint_style(cell: Cell<'_>) -> (Color, Color, bool, bool, bool, bool, bool) {
@@ -605,13 +603,24 @@ impl ComposerTextSpec {
                 if previous.payload.is_empty() || row.payload.is_empty() {
                     joined.push('\n');
                 } else {
+                    let notification_wrap = evidence.notification_wrap_margin;
                     let codex_wrap = matches!(
                         evidence.layout,
                         ComposerLayout::CodexBlankInsets | ComposerLayout::CodexHorizontalRules
                     ) && format.wrap == TextWrap::Word
                         && row.first_word_width > previous.remaining
                         && (previous.payload.ends_with('-')
-                            || (previous.payload.ends_with(':') && row.payload.starts_with('{')));
+                            || (previous.payload.ends_with(':')
+                                && (row.payload.starts_with('{')
+                                    || notification_wrap.is_some()
+                                        && row.payload.starts_with('[')))
+                            || (notification_wrap.is_some() && previous.payload.ends_with('/')));
+                    let claude_wrap = evidence.layout == ComposerLayout::ClaudeFrame
+                        && painted_width == width
+                        && notification_wrap.is_some_and(|margin| {
+                            row.first_cell_width
+                                > previous.remaining.saturating_sub(usize::from(margin))
+                        });
                     breaks.insert(
                         joined.len(),
                         TextItem::RowJoin {
@@ -619,7 +628,7 @@ impl ComposerTextSpec {
                             painted_remaining: previous.painted_remaining,
                             word_width: row.first_word_width,
                             next_cell_width: row.first_cell_width,
-                            terminal_wrap: previous.terminal_wrap || codex_wrap,
+                            terminal_wrap: previous.terminal_wrap || codex_wrap || claude_wrap,
                             word_wrap: format.wrap == TextWrap::Word,
                         },
                     );
@@ -660,6 +669,7 @@ impl ComposerTextSpec {
             explicit_scroll: evidence.scrolled,
             measured: Some(MeasuredEditor {
                 mode: evidence.mode,
+                notification: evidence.notification_wrap_margin.is_some(),
                 visible,
                 rows,
                 wrap: format.wrap,
@@ -1001,8 +1011,8 @@ impl ComposerTextSpec {
 }
 
 impl ComposerText {
-    pub(super) fn into_notification_draft(self) -> Option<NotificationDraft> {
-        let measured = self.measured?;
+    pub(super) fn notification_draft(&self) -> Option<NotificationDraft> {
+        let measured = self.measured.as_ref()?;
         if measured.mode != ComposerMode::Chat {
             return None;
         }
@@ -1047,7 +1057,6 @@ impl ComposerText {
             text,
             complete,
             caret: caret.filter(|_| complete),
-            rows: NotificationRows(measured.rows),
         })
     }
 
@@ -1123,21 +1132,21 @@ impl ComposerText {
         let complete = |segments: &[Segment], trailing, literal: &[char]| {
             complete_at(segments, trailing, literal, false)
         };
+        let partial_at = |segments: &[Segment], allow_unproven_wrap| {
+            !segments.is_empty()
+                && !matches!(segments, [Segment::Text(items)] if items.is_empty())
+                && !Self::ends_after(
+                    segments,
+                    chunks,
+                    &characters,
+                    skipped,
+                    self.scrolled,
+                    0,
+                    allow_unproven_wrap,
+                )
+                .is_empty()
+        };
         if self.clipped || self.scrolled {
-            let partial_at = |segments: &[Segment], allow_unproven_wrap| {
-                !segments.is_empty()
-                    && !matches!(segments, [Segment::Text(items)] if items.is_empty())
-                    && !Self::ends_after(
-                        segments,
-                        chunks,
-                        &characters,
-                        skipped,
-                        self.scrolled,
-                        0,
-                        allow_unproven_wrap,
-                    )
-                    .is_empty()
-            };
             let visible = partial_at(&editor.visible, false);
             let hidden = editor
                 .collapsed
@@ -1151,11 +1160,14 @@ impl ComposerText {
                         .is_some_and(|segments| partial_at(segments, true)));
             return if visible || (hidden && !require_visible_literal) {
                 CompareOutcome::Partial
-            } else if hidden || unproven || editor.unreadable_placeholder {
+            } else if editor.notification || hidden || unproven || editor.unreadable_placeholder {
                 CompareOutcome::Unreadable
             } else {
                 CompareOutcome::Contradicts
             };
+        }
+        if editor.notification && (editor.uncertain_suffix || editor.has_unproven_wrap) {
+            return CompareOutcome::Unreadable;
         }
         if complete(&editor.visible, 0, &characters) {
             return if editor.uncertain_suffix {
@@ -1180,6 +1192,15 @@ impl ComposerText {
                 return CompareOutcome::TrailingNewline;
             }
         }
+        if editor.notification
+            && (partial_at(&editor.visible, false)
+                || editor
+                    .collapsed
+                    .as_deref()
+                    .is_some_and(|segments| partial_at(segments, false)))
+        {
+            return CompareOutcome::Partial;
+        }
         let plain_len = characters
             .iter()
             .rposition(|&character| character != ' ')
@@ -1193,6 +1214,7 @@ impl ComposerText {
                 });
         if editor.unreadable_placeholder
             || unproven
+            || (editor.notification && trailing > 0)
             || (!editor.painted_suffix
                 && plain_len < characters.len()
                 && complete(

@@ -28,9 +28,7 @@ private theorem advanceLocal {active : Notification} (safe : At key state)
   split
   · exact fenceLocal (state := state) (owner := state.scenario.owner) safe
   ·
-    let echoed := (Editor.inspect state.scenario.backend state.scenario.role active.initialFrame).continuationPrefix
-      (inspectEditor state) active.insertion active.echoed
-      (active.write.offset - if active.write.literal.bracketed then pasteOpen.length else 0)
+    let echoed := active.echoedPrefix state
     have echoedWrite {next : Notification} (observed :
         echoed.bind (fun count => some {active with echoed := count}) = some next) :
         next.write = active.write := by

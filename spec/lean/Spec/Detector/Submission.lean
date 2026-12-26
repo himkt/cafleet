@@ -3,7 +3,6 @@ import Spec.Detector.Text
 namespace Detector
 
 structure Stages where
-  escape : Option ByteArray
   literal : ByteArray
   submit : ByteArray
   framing : Framing
@@ -20,12 +19,9 @@ private def hasRoom (limit : Limit) (text : String) : Bool :=
 def pasteOpen : ByteArray := "\x1b[200~".toUTF8
 def pasteClose : ByteArray := "\x1b[201~".toUTF8
 
-def selectStages (nativePlan : Option Plan) (operation : Operation) (body : String)
+def selectStages (plan : Plan) (body : String)
     (bracketedMode : Bool) (verifiedFit : Option Bool) (requiresVerification : Bool) :
     Except PlanFailure Stages := do
-  let operationPrefix := if operation == .exec then "! " else ""
-  let defaultPlan : Plan := ⟨operationPrefix, .plain, none, [13]⟩
-  let plan := nativePlan.getD defaultPlan
   let rendered := plan.operationPrefix ++ body
   let bracketed := plan.framing == .bracketedPaste && bracketedMode
   if !bracketed && !plan.limit.all (hasRoom · rendered) then throw .plainLimitExceeded
@@ -39,7 +35,7 @@ def selectStages (nativePlan : Option Plan) (operation : Operation) (body : Stri
   if size > 65536 then throw .payloadTooLarge
   let literal := if bracketed then plan.operationPrefix.toUTF8 ++ pasteOpen ++ body.toUTF8 ++ pasteClose
     else rendered.toUTF8
-  return ⟨(if nativePlan.isNone then some (ByteArray.mk #[27]) else none), literal, submit,
+  return ⟨literal, submit,
     if bracketed then .bracketedPaste else .plain⟩
 
 private def fit (backend : Backend) (screen : Screen) (role : Role) (literal : String)
@@ -72,14 +68,13 @@ def notificationFit (backend : Backend) (screen : Screen) (literal : String) : O
   notificationFitFor backend screen .member literal
 
 def attemptMs : Nat := 5000
-def fallbackSettleMs : Nat := 500
 def verificationMs : Nat := 2000
 def pasteReserveMs : Nat := 250
 def stageMarginMs : Nat := 250
 def preSubmitMs : Nat := 1000
 
-def maySubmit (now expiry : Nat) (verified exact : Bool) : Bool :=
-  now < expiry && (!verified || (exact && now + verificationMs + stageMarginMs ≤ expiry))
+def maySubmit (now expiry : Nat) (exact : Bool) : Bool :=
+  now < expiry && exact && now + verificationMs + stageMarginMs ≤ expiry
 
 def literalCutoff (expiry : Nat) : Nat := expiry - pasteReserveMs
 
@@ -119,11 +114,11 @@ def verifySubmission (cutoff : Nat) (state : Verification) (sample : Verificatio
   else if sample.bare && !sample.blocking then corroborateBare state.clearedAt sample.evaluatedAt
   else {}
 
-theorem submit_at_reserve (now : Nat) : maySubmit now (now + 2250) true true = true := by
+theorem submit_at_reserve (now : Nat) : maySubmit now (now + 2250) true = true := by
   simp [maySubmit, verificationMs, stageMarginMs]
 
 theorem submit_below_reserve (now expiry : Nat) (short : expiry < now + 2250) :
-    maySubmit now expiry true true = false := by
+    maySubmit now expiry true = false := by
   have insufficient : ¬ now + 2000 + 250 ≤ expiry := by omega
   simp [maySubmit, verificationMs, stageMarginMs, insufficient]
 

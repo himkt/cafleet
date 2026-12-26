@@ -4,9 +4,7 @@ namespace Runner
 
 def notificationEcho (state : State) (active : Notification) (echoChecked : Bool) : Option Notification :=
   if echoChecked then some active else do
-    let original := Editor.inspect state.scenario.backend state.scenario.role active.initialFrame
-    let echoed ← original.continuationPrefix (inspectEditor state) active.insertion active.echoed
-      (active.write.offset - if active.write.literal.bracketed then pasteOpen.length else 0)
+    let echoed ← active.echoedPrefix state
     return { active with echoed }
 
 def notificationTargetFree (state : State) (active : Notification) : Bool :=
@@ -36,9 +34,7 @@ def notificationTargetFree (state : State) (active : Notification) : Bool :=
           (next, sent.effect :: effects)
         | _ => (sent.state, [sent.effect])).1) :
     motive (advanceNotification state turn active echoChecked).1 := by
-  let original := Editor.inspect state.scenario.backend state.scenario.role active.initialFrame
-  let echoed := original.continuationPrefix (inspectEditor state) active.insertion
-    active.echoed (active.write.offset - if active.write.literal.bracketed then pasteOpen.length else 0)
+  let echoed := active.echoedPrefix state
   have selectedEcho {checked : Notification}
       (found : echoed.bind (fun echoed => some { active with echoed }) = some checked) :
       checked.reservation = active.reservation ∧ checked.write = active.write ∧

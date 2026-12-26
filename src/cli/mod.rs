@@ -40,7 +40,7 @@ enum Command {
     /// Run a command in an interactive PTY inside tmux or herdr.
     #[command(
         override_usage = "cafleet launch [--database-url URL] -- COMMAND [ARG...]",
-        after_help = "Example\n  cafleet launch -- codex resume\n  cafleet launch -- codex --no-daemon --model MODEL\n\nDirector delivery can insert a message into a verified chat draft. Automatic Enter submits the whole editor."
+        after_help = "Example\n  cafleet launch -- codex resume\n  cafleet launch -- codex --no-daemon --model MODEL\n\nDirector delivery waits for verified empty chat. Editing a staged notification cancels automatic Enter."
     )]
     Launch {
         /// Command followed by the arguments to forward literally.

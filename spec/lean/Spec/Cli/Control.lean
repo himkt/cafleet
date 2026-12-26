@@ -75,7 +75,6 @@ structure CaptureEvidence where
 
 structure RuntimeSummary where
   mode : String
-  coverage : String
   lastHealth : Option String
   currentInteraction : Option Nat
   unresolved : List Nat
@@ -826,7 +825,7 @@ def runtimeValue (run : Events.Run) (summary : RuntimeSummary) : Value :=
   let owner := run.owner
   .obj [("run_id", count owner.runId), ("resolved_mode", .str summary.mode),
     ("status", .str (runStatus run.status)), ("owner_epoch", count owner.epoch),
-    ("last_health_at", nullable .str summary.lastHealth), ("coverage", .str summary.coverage),
+    ("last_health_at", nullable .str summary.lastHealth),
     ("current_interaction_id", nullable count summary.currentInteraction),
     ("unresolved_input_ids", .arr (summary.unresolved.map count)),
     ("owner_kind", .str (ownerKind owner.kind)), ("owner_pid", count owner.process.pid),
@@ -875,7 +874,7 @@ def eventPresentation (read : EventRead) (candidate : Events.Row) (json : Bool) 
       ("message_id", nullable count messageId), ("archive_reason", nullable .str reason),
       ("run", runtimeValue run summary), ("interaction", nullable interactionValue i)])
   let first := s!"Event: {row.id} run={t.runId} seq={t.eventSeq} kind={t.body.kind.text} notification={state} message={display (messageId.map toString)}"
-  let second := s!"Runtime: run={t.runId} mode={summary.mode} status={runStatus run.status} coverage={summary.coverage}"
+  let second := s!"Runtime: run={t.runId} mode={summary.mode} status={runStatus run.status}"
   let third := i.elim "" (fun item =>
     s!"\nInteraction: {item.id} classification={item.classification.text} closed_at={display (item.closed.map Prod.fst)} close_reason={display (item.closed.map (fun entry => entry.2.text))}")
   return .text (first ++ "\n" ++ second ++ third)

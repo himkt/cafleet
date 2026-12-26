@@ -257,21 +257,29 @@ private def propose (planning : State) (turn : Turn) : Proposal := Id.run do
       !prepared.editor.frame.bracketedPaste then return {}
   let some row := head state | return {}
   let some anchor := capture state row prepared.editor | return {}
-  let retained := planning.tentative.filter (·.anchor == anchor)
-  if !(prepared.due.regular || prepared.released) then return { tentative := retained }
   let admission := some (state, prepared.editor, row)
+  let some body := notificationBody state.scenario.owner.database row turn.headAssociation
+    | return { view := { decision := .held }, admission }
+  let retained := match body with
+    | .ordinary text => planning.tentative.filter (fun progress => progress.anchor == anchor && progress.text == text)
+    | .eventReference _ => none
+  if !(prepared.due.regular || prepared.released) then return { tentative := retained }
   if !requestDrainReady state turn then
     return { tentative := retained, view := { decision := .held }, admission }
-  let progress := match retained with
-    | some progress => progress
-    | none => { anchor, text := row.text, trailing := ⟨row.text.utf8ByteSize⟩ }
-  let (outcome, work) := advance prepared.editor progress turn.planningClock
-  let resumed := retained.isSome
-  match outcome with
-  | .pending progress => return ⟨some progress, { decision := .yielded, work, resumed }, admission⟩
-  | .held => return ⟨none, { decision := .held, work, resumed }, admission⟩
-  | .ready progress candidate =>
-    return ⟨some progress, { decision := .held, work, resumed, candidate := some candidate }, admission⟩
+  match body with
+  | .eventReference text =>
+    let candidate := singleNotificationPlan (notificationEnvelope row.id row.sender) text
+      (fit prepared.editor true)
+    return { view := { decision := .held, candidate, work := { checkedBody := true } }, admission }
+  | .ordinary text =>
+    let progress := retained.getD { anchor, text, trailing := ⟨text.utf8ByteSize⟩ }
+    let (outcome, work) := advance prepared.editor progress turn.planningClock
+    let resumed := retained.isSome
+    match outcome with
+    | .pending progress => return ⟨some progress, { decision := .yielded, work, resumed }, admission⟩
+    | .held => return ⟨none, { decision := .held, work, resumed }, admission⟩
+    | .ready progress candidate =>
+      return ⟨some progress, { decision := .held, work, resumed, candidate := some candidate }, admission⟩
 
 private def confirm (proposal : Proposal) (turn : Turn)
     (result : Runner.State × List Effect) : Except String (Option Progress × Decision) := do

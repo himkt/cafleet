@@ -118,9 +118,9 @@ def ordinaryLiteral (backend : Detector.Backend) (snapshot : Terminal.Snapshot)
   { literal with bytes := plan.operationPrefix.toUTF8.data.toList ++ literal.bytes }
 
 def submitRequest (active : ActiveWrite) (now : Nat) (comparison : ComposerComparison)
-    (verified locked : Bool) (bytes : List UInt8) : Option WriteRequest :=
+    (locked : Bool) (bytes : List UInt8) : Option WriteRequest :=
   if active.offset == active.literal.bytes.length && active.offset > 0 && locked &&
-      now < active.deadline && (!verified || (comparison == .complete && submitHasMargin now active.deadline))
+      now < active.deadline && comparison == .complete && submitHasMargin now active.deadline
       && !bytes.isEmpty then
     some ⟨active.target, .submit, active.attempt, 0, bytes⟩
   else none
@@ -133,8 +133,8 @@ theorem lost_committed_insertion_binds (key : OperationKey) (identity : Input.Id
       some ⟨key, identity, initialReceipt path, {}⟩ := rfl
 
 theorem submit_at_deadline (active : ActiveWrite) (comparison : ComposerComparison)
-    (verified locked : Bool) (bytes : List UInt8) :
-    submitRequest active active.deadline comparison verified locked bytes = none := by
+    (locked : Bool) (bytes : List UInt8) :
+    submitRequest active active.deadline comparison locked bytes = none := by
   simp [submitRequest]
 
 attribute [spec_entry] payloadDigest preflight insertion Deferred.apply Deferred.recover ordinaryLiteral

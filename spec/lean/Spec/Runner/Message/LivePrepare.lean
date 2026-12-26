@@ -47,7 +47,8 @@ private theorem closing_notification (state : State) (turn : Turn) (live : Notif
 
 private theorem humanWrite_notification {state next : State} {count : Nat}
     (written : humanWrite state count = .ok next) : next.notification = state.notification := by
-  cases forwarded : OuterInput.forward state.outer count (snapshot state).screenSeq (inspectEditor state).verifiedChat with
+  cases forwarded : OuterInput.forward state.outer count (snapshot state).screenSeq
+      (inspectEditor state).verifiedChat with
   | error cause => simp [humanWrite, forwarded, Bind.bind, Except.bind] at written
   | ok outer =>
     simp only [humanWrite, forwarded, Bind.bind, Except.bind, Pure.pure, Except.pure] at written

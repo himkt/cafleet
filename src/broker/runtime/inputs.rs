@@ -31,8 +31,6 @@ impl InputOperation {
     }
 }
 
-const FALLBACK_REASONS: [&str; 1] = ["submission_plan_unavailable"];
-
 fn delivery_projection(input: &InputOperation) -> Result<DeliveryProjection, CafleetError> {
     let unknown = || {
         invalid(
@@ -43,14 +41,6 @@ fn delivery_projection(input: &InputOperation) -> Result<DeliveryProjection, Caf
     let method = input.delivery_method;
     let recorded = || match method {
         Some(DeliveryMethod::Profile) if input.delivery_reason.is_none() => Ok(None),
-        Some(DeliveryMethod::Fallback)
-            if input
-                .delivery_reason
-                .as_deref()
-                .is_some_and(|reason| FALLBACK_REASONS.contains(&reason)) =>
-        {
-            Ok(input.delivery_reason.clone())
-        }
         _ => Err(unknown()),
     };
     let (status, reason) = match (input.state, input.disposition) {

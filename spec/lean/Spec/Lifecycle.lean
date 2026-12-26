@@ -450,8 +450,6 @@ def transportTick (initial : TransportInput) (reads : List OuterRead) (acceptedB
   return ⟨{filled with queue := remaining}, filled.queue.take acceptedByMaster,
     filled.eof && remaining.isEmpty, filled.queue.length > initial.queue.length || acceptedByMaster > 0⟩
 
-def coverage (detection : Option String) : String := detection.getD "unknown"
-
 def promptToCommitTargetMs : Nat := 2000
 def commitToAttemptTargetMs : Nat := 2000
 
@@ -470,7 +468,7 @@ theorem startRequiresPublishedPlacement (phase : CreationPhase) (now deadline ep
 
 attribute [spec_entry] validateSocketPath runnerArgv validateDescriptorEpoch validateDescriptorUnlink
   prepareAction creationDeadline advanceCreation creationCompensation shutdownDeadlines runnerExitStatus
-  verifiedTerminated maySignal recoveryAction takeover inputHealth coverage promptToCommitTargetMs
+  verifiedTerminated maySignal recoveryAction takeover inputHealth promptToCommitTargetMs
   commitToAttemptTargetMs missingLockPreservesUnverifiedOwner startRequiresPublishedPlacement
   databaseIdentityPreimage databaseNamespace runtimePaths validateManifest linuxProcessIdentity
   macProcessIdentity terminalOutcome recoveryDeadline transportTick
@@ -483,5 +481,5 @@ attribute [guide_entry] Lifecycle.registrationHandoff Lifecycle.advanceCreation
   Lifecycle.creationCompensation Lifecycle.startRequiresPublishedPlacement
   Lifecycle.linuxProcessIdentity Lifecycle.macProcessIdentity Lifecycle.terminalOutcome
   Lifecycle.recoveryDeadline Lifecycle.recoveryAction Lifecycle.takeover
-  Lifecycle.missingLockPreservesUnverifiedOwner Lifecycle.coverage Lifecycle.promptToCommitTargetMs
+  Lifecycle.missingLockPreservesUnverifiedOwner Lifecycle.promptToCommitTargetMs
   Lifecycle.commitToAttemptTargetMs

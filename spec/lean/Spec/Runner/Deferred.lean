@@ -398,67 +398,6 @@ def identityReuse (branch : FirstAttempt) : Branch :=
        ⟨[accepted], [], [.forwardedOutput emptyFrame, issued (ordinal + 3) record,
          emit head .accepted none profile]⟩]⟩
 
-private def fallbackKey : OperationKey := ⟨owner.database, owner.runId, "exec:fallback"⟩
-
-private def fallbackIdentity : Input.Identity := ⟨fallbackKey.run, fallbackKey.key, 1, .exec,
-  "b2bf4efd6d2a3dec4c1b4236a8a616e03d188cd5696cf5ac6c59d508667e9564", 1, 2, owner.epoch⟩
-
-private def fallbackMetadata : ReceiptMetadata :=
-  { method := some .fallback, reason := some "submission_plan_unavailable" }
-
-def fallbackExec : Branch :=
-  let payload : Submission := ⟨fallbackKey.key, .exec, "true", 6000⟩
-  let insertion := ReceiptRequest.insert fallbackIdentity .immediate fallbackMetadata
-  let target := WriteTarget.ordinary fallbackKey fallbackIdentity.inputId
-  let escape : WriteRequest := ⟨target, .literal, 0, 0, [27]⟩
-  let stagedLiteral : WriteRequest := ⟨target, .literal, 0, 1, "! true".toUTF8.data.toList⟩
-  let submit : WriteRequest := ⟨target, .submit, 0, 0, [13]⟩
-  let record := ReceiptRequest.record fallbackIdentity .accepted fallbackMetadata
-  let missing (turn : Turn) := { turn with nativeCapability := some ⟨some "0.177.3", [.prompt]⟩ }
-  let bound : EntryView := ⟨⟨fallbackKey, fallbackIdentity, .inProgress, fallbackMetadata⟩, true, none, false⟩
-  let accepted : EntryView := ⟨⟨fallbackKey, fallbackIdentity, .accepted, fallbackMetadata⟩, false, none, false⟩
-  ⟨[{ pane 0 with ptyReads := [emptyFrame] },
-    missing { pane 1 with submissions := [payload], replies := [reply 0 insertion (.storage .committed)] },
-    missing (writeTurn 2 1 escape), { turn 501 with paneLocked := true }, writeTurn 502 2 stagedLiteral,
-    pane 1501, writeTurn 1502 3 submit,
-    { pane 1503 with replies := [reply 4 record (.storage .committed)] }],
-   [⟨[], [], [.forwardedOutput emptyFrame]⟩,
-    ⟨[bound], [], [issued 0 insertion]⟩,
-    ⟨[bound], [], [recordedWrite 1 escape]⟩,
-    ⟨[bound], [], []⟩,
-    ⟨[bound], [], [recordedWrite 2 stagedLiteral]⟩,
-    ⟨[bound], [], []⟩,
-    ⟨[bound], [], [recordedWrite 3 submit]⟩,
-    ⟨[accepted], [], [issued 4 record, emit fallbackKey .accepted none fallbackMetadata]⟩]⟩
-
-private def fallbackMenu : List UInt8 :=
-  "\x1b[2J\x1b[4;1H  Would you like to run the following command?\r\n\x1b[1m› 1. Yes, proceed\x1b[0m".toUTF8.data.toList
-
-def fallbackBeforeEscape : Branch :=
-  let frames := [emptyFrame, fallbackMenu]
-  let deferred : ReceiptMetadata := { deferred := some ("2026-02-03T01:02:00+00:00", "interaction_open") }
-  let ready : EntryView := ⟨⟨fallbackKey, fallbackIdentity, .ready, deferred⟩, false, none, false⟩
-  let requeue := ReceiptRequest.record fallbackIdentity .ready deferred
-  let blockedTurn := { pane 2 frames with
-    ptyReads := [fallbackMenu]
-    replies := [reply 1 requeue (.storage .committed)] }
-  extend ⟨fallbackExec.turns.take 2, fallbackExec.expected.take 2⟩
-    ⟨[blockedTurn],
-     [⟨[ready], [fallbackKey], [.forwardedOutput fallbackMenu, issued 1 requeue,
-       emit fallbackKey .ready (some "interaction_open") deferred]⟩]⟩
-
-def fallbackInterrupted : Branch :=
-  let frames := [emptyFrame, fallbackMenu]
-  let stopped := { fallbackMetadata with stopCause := some .interactionOpen }
-  let inProgress : EntryView := ⟨⟨fallbackKey, fallbackIdentity, .inProgress, fallbackMetadata⟩, false, none, false⟩
-  let uncertain : EntryView := ⟨⟨fallbackKey, fallbackIdentity, .uncertain, stopped⟩, false, none, false⟩
-  let record := ReceiptRequest.record fallbackIdentity .uncertain stopped
-  extend ⟨fallbackExec.turns.take 3, fallbackExec.expected.take 3⟩
-    ⟨[{ pane 502 frames with ptyReads := [fallbackMenu] },
-      { pane 503 frames with replies := [reply 2 record (.storage .committed)] }],
-     [⟨[inProgress], [], [.forwardedOutput fallbackMenu]⟩,
-      ⟨[uncertain], [], [issued 2 record, emit fallbackKey .uncertain (some "interaction_open") stopped]⟩]⟩
-
 def checkAll : Except String Unit := do
   for (name, witness) in [("common FIFO", commonQueue), ("ineligible", ineligibleHead),
       ("at deadline", atDeadline), ("committed lost reply before expiry", recoveredBegin true),
@@ -468,17 +407,13 @@ def checkAll : Except String Unit := do
       ("conflicting reread", conflictingReread),
       ("identity reuse after hold", identityReuse .held),
       ("identity reuse after rollback", identityReuse .rolledBack),
-      ("identity reuse after commit", identityReuse .committed), ("fallback exec", fallbackExec),
-      ("fallback requeued before Escape", fallbackBeforeEscape),
-      ("fallback interrupted after Escape", fallbackInterrupted)] do
+      ("identity reuse after commit", identityReuse .committed)] do
     (check initial witness).mapError (fun cause => s!"{name}: {cause}")
 
 attribute [spec_entry] observe replay check successor_outcomes reachable_outcomes initial_reachable
   commonQueue recoveredBegin expiredBegin ineligibleHead atDeadline conflictingReread identityReuse
-  fallbackExec fallbackBeforeEscape fallbackInterrupted checkAll
+  checkAll
 
 end Runner.DeferredWitness
 
-attribute [guide_entry] Runner.DeferredWitness.fallbackBeforeEscape
-  Runner.DeferredWitness.fallbackInterrupted Runner.DeferredWitness.fallbackExec
-  Runner.DeferredWitness.check Runner.DeferredWitness.checkAll
+attribute [guide_entry] Runner.DeferredWitness.check Runner.DeferredWitness.checkAll

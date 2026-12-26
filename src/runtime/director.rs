@@ -219,9 +219,7 @@ impl<T: RelayTerminal, P: PtyIo> Relay<T, P> {
             pty_capability,
             self.clock.now(),
         );
-        let plan = agent
-            .composer_plan(ComposerOperation::Prompt)
-            .expect("validated Director prompt plan");
+        let plan = agent.composer_plan(ComposerOperation::Prompt);
         self.transport.set_preview_submit(plan.submit());
         *delivery = Some((director, conn));
         Ok(())
@@ -456,7 +454,7 @@ impl Director {
                 return Err(cause);
             }
             self.reason = "storage_unavailable";
-            self.marker.reset_quiet();
+            self.marker.invalidate_chat();
         }
         Ok(())
     }
@@ -497,7 +495,7 @@ impl Director {
     ) -> Result<()> {
         self.marker.track(&io.transport);
         if io.terminate.load(Ordering::Acquire) {
-            self.marker.reset_quiet();
+            self.marker.invalidate_chat();
         }
         let occupied = self.marker.busy();
         let inbox_due = self.delivery.due(now);
@@ -566,7 +564,7 @@ impl Director {
                 if !cause.transient_storage() {
                     return Err(cause);
                 }
-                self.marker.reset_quiet();
+                self.marker.invalidate_chat();
                 self.reason = match cause {
                     CafleetError::DeadlineExceeded => "draining",
                     _ => "storage_unavailable",
@@ -608,6 +606,7 @@ impl Director {
         {
             self.next_sample = now + SAMPLE;
             let screen = io.transport.snapshot();
+            let (rows, cols) = self.agent.composer_minimum();
             let (state, reason, message_id) = self.delivery_sample();
             let deadline = Deadline::until(io.clock.now() + Duration::from_millis(200));
             if preview_database(conn, deadline, |conn| {
@@ -619,10 +618,7 @@ impl Director {
                             rows: screen.rows,
                             cols: screen.cols,
                         },
-                        minimum: self
-                            .agent
-                            .composer_minimum()
-                            .map(|(rows, cols)| TerminalSize { rows, cols }),
+                        minimum: Some(TerminalSize { rows, cols }),
                         state: state.as_str(),
                         reason,
                         message_id,
@@ -653,10 +649,7 @@ impl Director {
             io.transport.snapshot(),
             self.marker.busy(),
         )?;
-        let plan = self
-            .agent
-            .composer_plan(ComposerOperation::Prompt)
-            .expect("validated Director prompt plan");
+        let plan = self.agent.composer_plan(ComposerOperation::Prompt);
         let session = &self.session;
         let terminate = &io.terminate;
         let resize = &io.resize;

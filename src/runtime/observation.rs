@@ -81,7 +81,7 @@ struct PendingExit {
 pub(crate) struct ObservationController {
     run: RunRecord,
     detector: Detector,
-    composer_minimum: Option<(u16, u16)>,
+    composer_minimum: (u16, u16),
     tracker: EpisodeTracker,
     next_event_seq: i64,
     pending: Option<PendingEpisodeUpdate>,
@@ -222,10 +222,6 @@ impl ObservationController {
         )?;
         let backend = crate::coding_agent::coding_agent(&run.backend)
             .ok_or_else(|| error("unknown observer backend"))?;
-        let coverage = backend.detection_coverage();
-        #[cfg(test)]
-        let coverage = behavior.map_or(coverage, BehaviorOverride::detection_coverage);
-        ensure(coverage == run.coverage, "observer coverage mismatch")?;
         let detector = Detector::new(backend, run.native_version.as_deref());
         #[cfg(test)]
         let detector = if let Some(behavior) = behavior {
@@ -614,13 +610,7 @@ impl ObservationController {
         }
         Ok(())
     }
-    pub(crate) fn started(
-        &mut self,
-        run: &RunRecord,
-        current: &ScreenSnapshot,
-        writer: &EventWriter,
-        clock: &dyn crate::time::Clock,
-    ) -> Result<()> {
+    pub(crate) fn started(&mut self, run: &RunRecord) -> Result<()> {
         ensure(
             !self.started
                 && run.owner() == self.run.owner()
@@ -636,17 +626,6 @@ impl ObservationController {
         )?;
         self.started = true;
         self.run = run.clone();
-        let now = self.moment(clock)?;
-        if run.coverage == storage::Coverage::Unknown {
-            let value = self.lifecycle(
-                RuntimeEventKind::CoverageUnknown,
-                serde_json::json!({"kind":"coverage_unknown"}),
-                &now.observed_at,
-                current.screen_seq,
-            )?;
-            self.retain(self.update(vec![value]))?;
-            self.route(writer, &now)?;
-        }
         Ok(())
     }
     pub(crate) fn observer<'a>(
@@ -991,7 +970,7 @@ impl ObservationController {
     }
     /// Compare the current pane size with the measured minimum after the first observation.
     fn pane_geometry(&self) -> Option<PaneGeometry> {
-        let (min_rows, min_columns) = self.composer_minimum?;
+        let (min_rows, min_columns) = self.composer_minimum;
         let (rows, columns) = self.pane_size.filter(|_| self.started)?;
         Some(PaneGeometry {
             rows,
@@ -7305,11 +7284,7 @@ impl EpisodeTracker {
             self.last_time.is_none_or(|old| now >= old),
             "monotonic observation time regressed",
         )?;
-        ensure(
-            value.raw_evidence["screen_seq"].as_u64() == Some(value.output_seq),
-            "observation evidence sequence mismatch",
-        )?;
-        let evidence = storage::metadata_evidence(&value.raw_evidence)?;
+        let evidence = value.evidence()?;
         self.current_evidence = Some(evidence.clone());
         if matches!(value.kind, ObservationKind::Interaction(_)) {
             ensure(

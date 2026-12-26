@@ -388,10 +388,7 @@ private theorem advanceNotificationCovered (state : State) (turn : Turn) (active
   · exact previous
   split
   · exact issue active _
-  · generalize echoed : Editor.Inspection.continuationPrefix
-        (Editor.inspect state.scenario.backend state.scenario.role active.initialFrame)
-        (inspectEditor state) active.insertion active.echoed
-          (active.write.offset - if active.write.literal.bracketed then pasteOpen.length else 0) = kept
+  · generalize echoed : active.echoedPrefix state = kept
     cases kept with
     | none => exact stopCovered _ _ _ _ previous
     | some count =>

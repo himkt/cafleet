@@ -1,4 +1,4 @@
-import Spec.Runner
+import Spec.Runner.Checked
 
 namespace Runner.Multipart
 
@@ -40,8 +40,8 @@ private def firstWrite : WriteRequest :=
     "\x1b[200~[cafleet #1 from #3] resume your work if something was running | part: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa [1/2]\x1b[201~".toUTF8.data.toList⟩
 
 private def secondWrite : WriteRequest :=
-  ⟨.message secondPart, .literal, 5, 0,
-    "\x1b[200~ [cafleet #1 from #3] resume your work if something was running | part: aaaaaaaaaaaaaaaaaaa [2/2]\x1b[201~".toUTF8.data.toList⟩
+  ⟨.message secondPart, .literal, 7, 0,
+    "\x1b[200~[cafleet #1 from #3] resume your work if something was running | part: aaaaaaaaaaaaaaaaaaa [2/2]\x1b[201~".toUTF8.data.toList⟩
 
 private def manual : WriteRequest := ⟨.human, .forward, 3, 0, [13]⟩
 
@@ -60,17 +60,24 @@ private def reply (index : Nat) (request : Request) (response : Response) : Repl
 private def firstAccepted : WriteResult := .accepted firstWrite.bytes.length
 private def secondAccepted : WriteResult := .accepted secondWrite.bytes.length
 
+private def accountFirst (index : Nat) (result : AccountingObservation) : Reply :=
+  reply index (.account firstPending 0) (.accounting result)
+
+private def busy : AccountingObservation := .failure .commit .busy false (.succeeded true)
+
 private def opened : Turn :=
   { turn 0 with
     ptyReads := [empty]
     inserts := [row, later]
+    headAssociation := some (.ordinary owner.database row.id)
     paneLocked := true
     drainedAt := some empty.length
     drainAcquiredAt := some 0
     drain := some (DrainInput.quiescent 0)
+    planningClock := some ⟨1, List.replicate 24 0⟩
     replies := [reply 0 (.reserve owner reserved) (.storage .committed),
       reply 1 (.ptyWrite firstWrite) (.write firstAccepted),
-      reply 2 (.account firstPending 0) (.accounting (.failure .commit .busy false (.succeeded true)))] }
+      accountFirst 2 busy] }
 
 private def earlyEmpty : Turn := { turn 50 with ptyReads := [empty] }
 
@@ -82,14 +89,16 @@ private def submitted : Turn :=
 
 private def clearance : Turn := { turn 150 with ptyReads := [empty] }
 
-private def resolved : Turn :=
-  { turn 250 with replies := [reply 4 (.account firstPending 0) (.accounting (.committed true))] }
+private def retry (now index : Nat) (result : AccountingObservation) : Turn :=
+  { turn now with replies := [accountFirst index result] }
 
-private def prefixTurns := [opened, earlyEmpty, submitted, clearance, resolved]
+private def prefixTurns :=
+  [opened, earlyEmpty, submitted, clearance, retry 250 4 busy, retry 500 5 busy,
+    retry 750 6 (.committed true)]
 
 private def firstRecord : WriteRecord := ⟨⟨1, 1⟩, firstWrite, firstAccepted⟩
 private def manualRecord : WriteRecord := ⟨⟨1, 3⟩, manual, .accepted 1⟩
-private def secondRecord : WriteRecord := ⟨⟨1, 5⟩, secondWrite, secondAccepted⟩
+private def secondRecord : WriteRecord := ⟨⟨1, 7⟩, secondWrite, secondAccepted⟩
 
 private def reservedRow : Storage.MessageRow :=
   { row with previewTotal := 2, previewReservedAt := some stamp }
@@ -107,7 +116,8 @@ def beforeSubmit : Example :=
 
 private def prefixEffects := beforeSubmit.observation.effects ++ [
   Effect.forwardedOutput shown, .request ⟨1, 3⟩ (.ptyWrite manual),
-  .forwardedOutput empty, .request ⟨1, 4⟩ (.account firstPending 0)]
+  .forwardedOutput empty, .request ⟨1, 4⟩ (.account firstPending 0),
+  .request ⟨1, 5⟩ (.account firstPending 0), .request ⟨1, 6⟩ (.account firstPending 0)]
 
 private def prefixVisible : Visible :=
   ⟨[advancedRow, later],
@@ -134,32 +144,25 @@ def commonStart : Except String { state : State //
       else .error "multipart prefix visible state differs"
     else .error "multipart prefix effects differ"
 
-private def draft (admitted : Bool) : List UInt8 :=
-  if admitted then frame "draft" 5 else frame "/status" 7
-
-private def draftDrain : DrainInput :=
-  let observed := DrainInput.quiescent 300
-  let health : Drain.Health := ⟨false, 0, none, .held, .notVisible⟩
-  { observed with rounds := observed.rounds.map fun round =>
-      { round with facts := round.facts.map fun fact =>
-          if fact.endpoint == .health then { fact with reply := .health (some health) } else fact } }
+private def releaseFrame (admitted : Bool) : List UInt8 :=
+  if admitted then empty else frame "draft" 5
 
 private def releaseTurn (admitted : Bool) : Turn :=
-  let painted := draft admitted
-  { turn 300 with
+  let painted := releaseFrame admitted
+  { turn 800 with
     ptyReads := [painted]
     paneLocked := true
     drainedAt := some (3 * empty.length + shown.length + painted.length)
-    drainAcquiredAt := some 300
-    drain := some draftDrain
+    drainAcquiredAt := some 800
+    drain := some (DrainInput.quiescent 800)
     replies := if admitted then [
-      reply 5 (.ptyWrite secondWrite) (.write secondAccepted),
-      reply 6 (.account secondPending 0) (.accounting (.committed true))] else [] }
+      reply 7 (.ptyWrite secondWrite) (.write secondAccepted),
+      reply 8 (.account secondPending 0) (.accounting (.committed true))] else [] }
 
 private def releaseObservation (admitted : Bool) : Observation :=
-  let output := Effect.forwardedOutput (draft admitted)
+  let output := Effect.forwardedOutput (releaseFrame admitted)
   if admitted then
-    ⟨[output, .request ⟨1, 5⟩ (.ptyWrite secondWrite), .request ⟨1, 6⟩ (.account secondPending 0)],
+    ⟨[output, .request ⟨1, 7⟩ (.ptyWrite secondWrite), .request ⟨1, 8⟩ (.account secondPending 0)],
       ⟨[sentRow, later], some { part := secondPart }, none, false, [], [],
         [firstRecord, manualRecord, secondRecord]⟩, .running⟩
   else
@@ -169,6 +172,26 @@ def scenarioCase (admitted : Bool) : Example :=
   let expected := releaseObservation admitted
   ⟨scenario, created.val, prefixTurns ++ [releaseTurn admitted],
     { expected with effects := prefixEffects ++ expected.effects }⟩
+
+open WriteBoundary in
+def submittedIntermediate : Except String (List Registration × List Checked.Turn) := do
+  let binding := Binding.member ⟨2, "session", "server", "tmux", "codex", stamp,
+    0, .left, some ⟨"@1", "worker", "%2"⟩⟩
+  let receipt (before : State) (observed : Turn) (expected : WriteRecord) : Except String Checked.Turn := do
+    let [issue] := issued before observed | throw "expected one frozen literal write"
+    let some proof := issue.state.drainProof | throw "missing frozen literal drain proof"
+    let outer := issue.state.outer
+    let activity : Activity := ⟨outer.editorGeneration, proof.humanGeneration, proof.pointerGeneration,
+      outer.submitGeneration, proof.resizeSeq⟩
+    let now := observed.now
+    let anchor : Anchor := ⟨binding, activity, true, 0, now + 200⟩
+    let tx : Transaction := ⟨.immediate, 0, now, owner.database, .verified owner, binding, issue.state.queued, false, false⟩
+    let ready : Readiness := ⟨proof.instanceId, proof.turn, now, now, now, .wouldBlock, .wouldBlock⟩
+    return (observed, [⟨expected.requestId, expected.request, anchor, ⟨some tx, activity, 0, ready, false, false⟩⟩])
+  let first ← receipt created.val opened firstRecord
+  let middle ← commonStart
+  let last ← receipt middle.val (releaseTurn true) secondRecord
+  return ([⟨owner, binding⟩], [first] ++ (prefixTurns.drop 1).map (·, []) ++ [last])
 
 private def certify (fixture : Example)
     (start : ∃ turns effects, Reachable turns effects fixture.start) :
@@ -209,12 +232,11 @@ theorem accepted_successor (fixture : Example) (next : State) (emitted : List Ef
   unfold check at matching
   unfold Trace at transition
   rw [transition] at matching
-  by_cases invalid : (decide (fixture.start.scenario ≠ fixture.scenario) &&
+  by_cases inherited : (decide (fixture.start.scenario ≠ fixture.scenario) &&
       decide (fixture.turns.head?.bind (·.reopen) ≠ some fixture.scenario)) = true
-  · rw [ite_eq_left invalid] at matching
-    change (Except.error _ : Except String Unit) = .ok () at matching
+  · rw [ite_eq_left inherited] at matching
     cases matching
-  · rw [ite_eq_right invalid] at matching
+  · rw [ite_eq_right inherited] at matching
     change ((do
       if fixture.observation.effects ≠ emitted then throw "runner effects differ from the required requests and effects"
       if fixture.observation.visible ≠ next.visible then throw "runner visible state differs"
@@ -235,10 +257,8 @@ theorem accepted_successor (fixture : Example) (next : State) (emitted : List Ef
         · rw [ite_eq_left status] at matching
           cases matching
       · rw [ite_eq_left visible] at matching
-        change (Except.error _ : Except String Unit) = .ok () at matching
         cases matching
     · rw [ite_eq_left effects] at matching
-      change (Except.error _ : Except String Unit) = .ok () at matching
       cases matching
 
 theorem successor (admitted : Bool) (next : State) (emitted : List Effect)
