@@ -252,3 +252,38 @@ pub(crate) struct DeletedMember {
     pub(crate) member_id: i64,
     pub(crate) pane_status: String,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{PLACEMENT_COLUMNS, Placement, fleets::test_support::create_fleet_fixture};
+    use crate::db::test_support::initialized_memory_conn;
+    use crate::error::CafleetError;
+
+    #[test]
+    fn placement_decoding_names_invalid_utf8_text_fields() {
+        let mut conn = initialized_memory_conn();
+        for field in ["backend", "coding_agent"] {
+            let (_, member) = create_fleet_fixture(&mut conn, field);
+            conn.execute(
+                &format!(
+                    "UPDATE member_placements SET {field}=CAST(X'FF' AS TEXT) WHERE member_id=?1"
+                ),
+                [member],
+            )
+            .unwrap();
+            let error = conn
+                .query_row(
+                    &format!("SELECT {PLACEMENT_COLUMNS} FROM member_placements p WHERE member_id=?1"),
+                    [member],
+                    |row| Placement::from_row(row, 0),
+                )
+                .map_err(CafleetError::from)
+                .unwrap_err();
+            let expected = format!("member_placements.{field}");
+            assert!(
+                matches!(&error, CafleetError::InvalidStoredValue { field, .. } if field == &expected),
+                "{expected}: {error}"
+            );
+        }
+    }
+}
