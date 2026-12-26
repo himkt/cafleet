@@ -672,6 +672,19 @@ private def checkCrashTimes : IO Unit := do
     (requests Runner.Crash.takeoverEffects) [(⟨1, 0⟩, reserve), (⟨1, 1⟩, firstWrite)]
   expectExact "Runner.Crash: replacement does not issue another write or accounting request"
     (requests Runner.Crash.takeoverResumedEffects) []
+  let .ok start := Runner.create Runner.Crash.scenario
+    | throw <| IO.userError "Runner.Crash: multipart scenario did not initialize"
+  let .ok (before, _) := Runner.run start Runner.Crash.multipartBeforeCrash
+    | throw <| IO.userError "Runner.Crash: multipart replay did not reach pending accounting"
+  let reopen : Runner.Turn := { now := 300, service := false, owner := .verified Runner.Crash.replacement.owner,
+    priorOwner := .absent, reopen := some Runner.Crash.replacement, wallStamp := "2026-02-03T01:02:16+00:00" }
+  let .ok (after, effects) := Runner.run before [reopen]
+    | throw <| IO.userError "Runner.Crash: replacement did not accept the service-disabled reopen"
+  expectDecision "Runner.Crash: takeover retires the partly written head at the durable reservation time"
+    after.queued [Runner.Crash.retiredRow "2026-02-03T01:02:10+00:00"]
+  expectExact "Runner.Crash: takeover preserves write history and clears volatile accounting"
+    (after.writes, after.pending.isNone, after.attemptEvidence.isNone) (before.writes, true, true)
+  expectExact "Runner.Crash: service-disabled reopen issues no further effects" effects []
 
 #eval checkCrashTimes
 
