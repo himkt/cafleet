@@ -272,10 +272,25 @@ fn validate_reply_against_durable(
     durable: Option<&InputOperation>,
     messages: [&str; 4],
 ) -> Result<()> {
+    crate::runtime::control::validate_submission(reply)?;
     let [identity, contradiction, missing, unmatched] = messages;
     match (reply.input_id, durable) {
         (Some(id), Some(input)) => {
             ensure(id == input.input_id, identity)?;
+            if reply.status == SubmissionStatus::Queued {
+                return ensure(
+                    reply.stage == SubmissionStage::ZeroBytes
+                        && input.deferred_at.is_some()
+                        && input.defer_reason.is_some()
+                        && reply.reason == input.defer_reason
+                        && reply.delivery.as_ref().is_some_and(|delivery| {
+                            delivery.status == storage::DeliveryStatus::Queued
+                                && delivery.method.is_none()
+                                && delivery.reason == input.defer_reason
+                        }),
+                    contradiction,
+                );
+            }
             let consistent = match reply.status {
                 SubmissionStatus::Accepted => {
                     reply.stage == SubmissionStage::Submitted
@@ -286,9 +301,7 @@ fn validate_reply_against_durable(
                         )
                 }
                 SubmissionStatus::Queued => {
-                    reply.stage == SubmissionStage::ZeroBytes
-                        && input.state == InputState::Ready
-                        && input.deferred_at.is_some()
+                    unreachable!("queued replies use the admission snapshot")
                 }
                 SubmissionStatus::Uncertain => {
                     matches!(input.state, InputState::InProgress | InputState::Uncertain)
@@ -524,9 +537,10 @@ pub(crate) fn submit_wrapped_input_under_pane_lock_with_host(
         );
         let reacquired = held.reacquire_within(bookkeeping)?;
         if !reacquired && !runner_owned {
+            let suffix = crate::cli::database_option(settings.explicit_database_url());
             return Err(error(match context.input_id {
                 Some(input_id) => format!(
-                    "pane input lock remained busy after the runner reported {}; inspect the result with cafleet input show {input_id} --json",
+                    "pane input lock remained busy after the runner reported {}; inspect the result with cafleet input show {input_id} --json{suffix}",
                     reply.status.as_str()
                 ),
                 None => format!(
@@ -669,6 +683,7 @@ fn reconcile_receipt_with_host(
         if original.state == InputState::Settled {
             return Ok(original);
         }
+        validate_evidence_reference(evidence_ref)?;
         let placement = placement.ok_or_else(|| {
             error("receipt reconciliation requires the member's live runner; the input stays uncertain")
         })?;
@@ -691,10 +706,16 @@ fn reconcile_receipt_with_host(
                 Ok(input)
             })
         };
-        read_target(conn)?;
+        let require_original_state = |conn: &mut Connection| {
+            ensure(
+                read_target(conn)?.state == original.state,
+                "settlement CAS failed",
+            )
+        };
+        require_original_state(conn)?;
         host.health(&run, deadline.instant())?;
         deadline.remaining_at(clock.now())?;
-        read_target(conn)?;
+        require_original_state(conn)?;
         let request =
             |action| control_request(&run, &expiration, InputControlOperation::Receipt(action));
         let query = request(ReceiptAction::Query {
@@ -707,7 +728,7 @@ fn reconcile_receipt_with_host(
             "receipt query has no matching durable input identity",
         )?;
         deadline.remaining_at(clock.now())?;
-        read_target(conn)?;
+        require_original_state(conn)?;
         let reconcile = request(ReceiptAction::Reconcile {
             input_id,
             expected: original.state,
@@ -1611,8 +1632,7 @@ mod tests {
             let evidence = "é".repeat(1024);
             for invalid in ["two\nlines", &format!("{evidence}x")] {
                 let failure = reconcile(conn, Submitted, invalid, &mut Probe::default())
-                    .err()
-                    .expect("invalid evidence is rejected before any host call");
+                    .expect_err("invalid evidence is rejected before any host call");
                 assert_eq!(failure.source.exit_code(), 2);
                 assert_eq!(current(), original);
             }
@@ -1647,7 +1667,11 @@ mod tests {
                         assert_eq!(wire["input_id"], id, "{name}");
                         assert_eq!(row.state, InputState::Settled, "{name}");
                         assert_eq!(row.disposition, Some(Submitted), "{name}");
-                        assert_eq!(row.evidence_ref.as_deref(), Some(evidence.as_str()), "{name}");
+                        assert_eq!(
+                            row.evidence_ref.as_deref(),
+                            Some(evidence.as_str()),
+                            "{name}"
+                        );
                     }
                     NativeInputHost.exchange(&run, req, until)
                 };

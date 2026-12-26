@@ -30,6 +30,7 @@ const WRITER_STEP_BOUND: Duration = Duration::from_secs(5);
 const WRITER_JOIN_GRACE: Duration = Duration::from_millis(50);
 const DIAGNOSTIC_FLUSH_BOUND: Duration = Duration::from_millis(500);
 const DIAGNOSTIC_FLUSH_RETRY: Duration = Duration::from_secs(1);
+const REJECTED_DELIVERY_HISTORY: usize = 4096;
 
 #[cfg(test)]
 pub(crate) trait WriterHooks: Send + Sync {
@@ -96,23 +97,19 @@ struct Mailbox {
     last_sequence: i64,
     stop: bool,
     fenced: bool,
+    rejected_deliveries: VecDeque<i64>,
     deadline: SharedDeadline,
-    diagnostics: RunnerDiagnostics,
 }
 impl Mailbox {
-    fn failure(&mut self, cause: &CafleetError, at: &str) {
+    fn failure(&mut self, cause: &CafleetError) -> Option<String> {
         self.gaps = self.gaps.checked_add(1).expect("writer gap count overflow");
         let message = cause.message().into_owned();
-        if self.diagnostic.as_deref() != Some(message.as_str()) {
-            self.diagnostics.record(
-                RunnerDiagnosticSource::EventWriter,
-                &format!("event writer: {message}"),
-                at,
-            );
-        }
+        let diagnostic = (self.diagnostic.as_deref() != Some(message.as_str()))
+            .then(|| format!("event writer: {message}"));
         self.diagnostic = Some(message);
+        diagnostic
     }
-    fn fence(&mut self, cause: &CafleetError, discarded: u64, at: &str) {
+    fn fence(&mut self, cause: &CafleetError, discarded: u64) -> String {
         self.pending = self
             .pending
             .checked_sub(discarded)
@@ -122,10 +119,9 @@ impl Mailbox {
             .checked_add(discarded)
             .expect("writer gap count overflow");
         let diagnostic = format!("event writer fenced: {}", cause.message());
-        self.diagnostics
-            .record(RunnerDiagnosticSource::EventWriter, &diagnostic, at);
-        self.diagnostic = Some(diagnostic);
+        self.diagnostic = Some(diagnostic.clone());
         self.fenced = true;
+        diagnostic
     }
     fn deadline(&self) -> Option<Instant> {
         *self.deadline.lock().expect("writer shutdown deadline")
@@ -185,10 +181,7 @@ impl EventWriter {
             lock.validate(conn, &run.owner())
         })?;
         let (sender, receiver) = mpsc::sync_channel(64);
-        let mailbox = Arc::new(Mutex::new(Mailbox {
-            diagnostics: diagnostics.clone(),
-            ..Mailbox::default()
-        }));
+        let mailbox = Arc::new(Mutex::new(Mailbox::default()));
         let shutdown = mailbox.lock().expect("writer mailbox").deadline.clone();
         let worker = Worker {
             conn,
@@ -254,8 +247,18 @@ impl EventWriter {
             state.last_sequence = event_seq;
             return Ok(());
         };
-        if !matches!(reason, RetainReason::EvidenceInvalid | RetainReason::Fenced) {
-            state.failure(&cause, &self.clock.wall_stamp());
+        let diagnostic = if matches!(reason, RetainReason::EvidenceInvalid | RetainReason::Fenced) {
+            None
+        } else {
+            state.failure(&cause)
+        };
+        drop(state);
+        if let Some(diagnostic) = diagnostic {
+            self.diagnostics.record(
+                RunnerDiagnosticSource::EventWriter,
+                &diagnostic,
+                &self.clock.wall_stamp(),
+            );
         }
         Err(Box::new(RetainedTransition {
             transition,
@@ -282,6 +285,16 @@ impl EventWriter {
     }
     pub(crate) fn diagnostic(&self) -> Option<String> {
         self.status().diagnostic
+    }
+    pub(super) fn delivery_result_failure(&self, input_id: i64) -> Option<&'static str> {
+        let state = self.mailbox.lock().expect("writer mailbox");
+        if state.rejected_deliveries.contains(&input_id) {
+            Some("the first delivery result was rejected")
+        } else if state.fenced || state.stop {
+            Some("the delivery result writer is unavailable")
+        } else {
+            None
+        }
     }
     pub(crate) fn set_deadline(&mut self, until: Instant) {
         let state = self.mailbox.lock().expect("writer mailbox");
@@ -369,10 +382,14 @@ impl Worker {
                     next = self.clock.now();
                 }
                 Err(cause) => {
-                    self.mailbox
-                        .lock()
-                        .expect("writer mailbox")
-                        .failure(&cause, &self.clock.wall_stamp());
+                    let diagnostic = self.mailbox.lock().expect("writer mailbox").failure(&cause);
+                    if let Some(diagnostic) = diagnostic {
+                        self.diagnostics.record(
+                            RunnerDiagnosticSource::EventWriter,
+                            &diagnostic,
+                            &self.clock.wall_stamp(),
+                        );
+                    }
                     next = self.clock.now() + retry;
                     retry = (retry * 2).min(Duration::from_secs(2));
                 }
@@ -426,6 +443,18 @@ impl Worker {
         if storage::is_event_rejection(front) {
             self.fence(&cause);
             return Ok(());
+        }
+        if front.kind == storage::RuntimeEventKind::InputDeliveryResult {
+            let input_id = front
+                .cause_json
+                .as_ref()
+                .and_then(|cause| cause["input_id"].as_i64())
+                .expect("an admitted delivery result names its input");
+            let mut state = self.mailbox.lock().expect("writer mailbox");
+            if state.rejected_deliveries.len() == REJECTED_DELIVERY_HISTORY {
+                state.rejected_deliveries.pop_front();
+            }
+            state.rejected_deliveries.push_back(input_id);
         }
         let screen_seq = front.evidence_json["screen_seq"]
             .as_u64()
@@ -486,9 +515,14 @@ impl Worker {
         while self.receiver.try_recv().is_ok() {
             discarded += 1;
         }
-        state.fence(
+        let diagnostic = state.fence(
             cause,
             u64::try_from(discarded).expect("bounded writer capacity"),
+        );
+        drop(state);
+        self.diagnostics.record(
+            RunnerDiagnosticSource::EventWriter,
+            &diagnostic,
             &self.clock.wall_stamp(),
         );
     }

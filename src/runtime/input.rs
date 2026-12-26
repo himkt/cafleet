@@ -127,12 +127,6 @@ impl AttemptRecord {
             Self::PermissionAnswer => None,
         }
     }
-    fn stop_cause(&self) -> Option<storage::StopCause> {
-        match self {
-            Self::Receipt(operation) => operation.stop_cause,
-            Self::PermissionAnswer => None,
-        }
-    }
     fn receipt(&self) -> &storage::InputOperation {
         match self {
             Self::Receipt(operation) => operation,
@@ -204,6 +198,10 @@ pub(crate) struct InputCoordinator {
     observation_blocker: Option<String>,
     database_url: String,
     queue: std::collections::VecDeque<QueuedInput>,
+    pending_queue_admission: Option<QueueAdmission>,
+    pending_queue_settlement: Option<QueueSettlement>,
+    queue_resolution_failure: Option<CafleetError>,
+    pending_reconciliation: Option<PendingReconciliation>,
     finalization: Option<PendingFinalization>,
     deferred_failed: bool,
     output_seq: u64,
@@ -214,6 +212,26 @@ pub(crate) struct InputCoordinator {
     diagnostics: crate::runtime::diagnostics::RunnerDiagnostics,
     /// Reads the composer text back for the pre-submit comparison.
     composer_reader: crate::coding_agent::Detector,
+}
+
+#[cfg(test)]
+impl InputCoordinator {
+    pub(super) fn retained_busy_account(
+        &self,
+    ) -> Option<(serde_json::Value, String, Option<String>)> {
+        crate::runtime::preview::test_support::retained_busy_account(&self.delivery)
+    }
+
+    pub(super) fn busy_editor_is_empty(&self, transport: &Transport) -> bool {
+        Preview::inspect(
+            &self.composer_reader,
+            ComposerSource::Member,
+            transport.snapshot(),
+            self.marker.busy(),
+        )
+        .unwrap()
+        .verified_empty()
+    }
 }
 
 /// Queued input waiting behind the run's lowest uncertain ordinary input;
@@ -237,6 +255,59 @@ pub(crate) struct PendingFinalization {
     receipt: storage::InputOperation,
     unresolved: Option<DeferredChange>,
     reason: &'static str,
+}
+
+struct QueueAdmission {
+    request: storage::NewInput,
+    literal: String,
+    operation: ComposerOperation,
+    reason: &'static str,
+    front: bool,
+    prior: Option<storage::InputOperation>,
+    deadline: Instant,
+}
+
+struct QueueSettlement {
+    prior: storage::InputOperation,
+    destination: storage::InputOperation,
+}
+
+struct PendingReconciliation {
+    prior: storage::InputOperation,
+    disposition: storage::InputDisposition,
+    evidence_ref: String,
+    next_lookup: Instant,
+}
+
+enum QueueLookupFailure {
+    Unavailable,
+    Identity(CafleetError),
+}
+
+impl QueueAdmission {
+    fn matches(&self, receipt: &storage::InputOperation) -> bool {
+        if receipt.operation_key != self.request.operation_key
+            || receipt.kind != self.request.kind
+            || receipt.payload_digest != self.request.payload_digest
+            || receipt.state != storage::InputState::Ready
+            || receipt.deferred_at.is_none()
+            || receipt.defer_reason.as_deref() != Some(self.reason)
+            || receipt.delivery_method.is_some()
+            || receipt.delivery_reason.is_some()
+        {
+            return false;
+        }
+        self.prior.as_ref().is_none_or(|prior| {
+            let mut expected = prior.clone();
+            expected.state = storage::InputState::Ready;
+            expected.deferred_at.clone_from(&receipt.deferred_at);
+            expected.updated_at.clone_from(&receipt.updated_at);
+            expected.defer_reason = Some(self.reason.into());
+            expected.delivery_method = None;
+            expected.delivery_reason = None;
+            expected == *receipt && receipt.deferred_at.as_ref() == Some(&receipt.updated_at)
+        })
+    }
 }
 
 /// Runner-owned ordinary input accepted with a durable ready receipt; its literal stays in
@@ -1141,21 +1212,38 @@ impl InputCoordinator {
         })
     }
 
-    /// Cancels queued work as `runner_stopped` and returns the settled input IDs, whose results
-    /// the caller publishes before the run's exit event.
-    pub(crate) fn fence(&mut self, deadline: Instant) -> Result<Vec<i64>> {
+    pub(super) fn gate_shutdown(&mut self) {
         self.current_request = None;
         self.input_fenced = true;
+    }
+
+    pub(super) fn retained_delivery_stage(&self, input_id: i64) -> Option<SubmissionStage> {
+        self.operations
+            .get(&AttemptKey::Receipt(input_id))
+            .map(|retained| retained.stage)
+    }
+
+    pub(super) fn queue_resolution_failed(&self) -> bool {
+        self.queue_resolution_failure.is_some()
+    }
+
+    /// Cancels queued work as `runner_stopped` and returns the settled input IDs, whose results
+    /// the caller publishes before the run's exit event.
+    pub(crate) fn fence(&mut self, conn: &mut Connection, deadline: Instant) -> Result<Vec<i64>> {
+        self.gate_shutdown();
+        if let Some(cause) = &self.queue_resolution_failure {
+            return Err(cause.clone());
+        }
+        Self::restore_queue_autocommit(conn, deadline)?;
         let mut settled = Vec::new();
         if let Some((id, _, written)) = self.active_deferred() {
             let unresolved = self
                 .pending
-                .take()
+                .as_ref()
                 .and_then(|pending| pending.deferred().and_then(|attempt| attempt.transition));
-            let mut conn = crate::db::connect(&self.database_url)?;
             if written {
                 self.record_deferred_uncertain(
-                    &mut conn,
+                    conn,
                     id,
                     storage::StopCause::RunnerStopped,
                     deadline,
@@ -1170,7 +1258,7 @@ impl InputCoordinator {
                     unresolved,
                     reason: "runner_stopped",
                 };
-                let operation = self.finalize_zero_bytes(&mut conn, &mut finalization, deadline)?;
+                let operation = self.finalize_zero_bytes(conn, &mut finalization, deadline)?;
                 let retained = self
                     .operations
                     .get_mut(&AttemptKey::Receipt(id))
@@ -1178,31 +1266,78 @@ impl InputCoordinator {
                 retained.operation = AttemptRecord::from(operation);
                 retained.attempt_available = false;
             }
+            self.pending = None;
             settled.push(id);
         }
-        if !self.queue.is_empty() || self.finalization.is_some() {
-            let mut conn = crate::db::connect(&self.database_url)?;
-            if let Some(mut pending) = self.finalization.take() {
-                self.finalize_zero_bytes(&mut conn, &mut pending, deadline)?;
+        loop {
+            self.resolve_queue_admission(conn, deadline)?;
+            self.resolve_queue_settlement(conn, deadline)?;
+            Self::restore_queue_autocommit(conn, deadline)?;
+            if let Some(pending) = self.finalization.as_ref() {
+                let mut pending = PendingFinalization {
+                    receipt: pending.receipt.clone(),
+                    unresolved: pending.unresolved,
+                    reason: pending.reason,
+                };
+                self.finalize_zero_bytes(conn, &mut pending, deadline)?;
                 settled.push(pending.receipt.input_id);
+                self.finalization = None;
             }
-            while let Some(queued) = self.queue.pop_front() {
-                self.transition_receipt(
-                    &mut conn,
-                    &queued.receipt,
-                    DeferredChange::Settle("runner_stopped"),
-                    deadline,
-                )?;
-                settled.push(queued.receipt.input_id);
+            self.settle_confirmed_shutdown_queue(conn, deadline, &mut settled)?;
+            if !self.pending_queue_storage() {
+                break;
             }
+            let remaining = deadline.saturating_duration_since(self.services.clock.now());
+            ensure(
+                !remaining.is_zero(),
+                "deferred receipt lookup remains pending at shutdown",
+            )?;
+            self.services
+                .clock
+                .sleep(Duration::from_millis(100).min(remaining));
         }
         check_deadline(self.services.clock.now(), deadline)?;
         Ok(settled)
+    }
+
+    fn settle_confirmed_shutdown_queue(
+        &mut self,
+        conn: &mut Connection,
+        deadline: Instant,
+        settled: &mut Vec<i64>,
+    ) -> Result<()> {
+        let uncertain_settlement = self
+            .pending_queue_settlement
+            .as_ref()
+            .map(|settlement| settlement.prior.input_id);
+        let mut index = 0;
+        while let Some(queued) = self.queue.get(index) {
+            let id = queued.receipt.input_id;
+            if uncertain_settlement == Some(id) {
+                index += 1;
+                continue;
+            }
+            self.transition_receipt(
+                conn,
+                &queued.receipt,
+                DeferredChange::Settle("runner_stopped"),
+                deadline,
+            )?;
+            self.queue
+                .remove(index)
+                .expect("settled queue entry remains retained");
+            settled.push(id);
+        }
+        Ok(())
     }
     fn permission_blocker(&self, observation: &ObservationController) -> Option<String> {
         let status = observation.status();
         if self.input_fenced {
             Some("permission input is fenced".into())
+        } else if self.pending_reconciliation.is_some() {
+            Some("reconciliation is awaiting its first delivery result".into())
+        } else if self.pending_queue_storage() {
+            Some("deferred receipt lookup is pending".into())
         } else if self.manual_accounting_failed {
             Some("manual input accounting failed".into())
         } else if let Some(reason) = &self.observation_blocker {
@@ -1791,11 +1926,12 @@ impl InputCoordinator {
         conn: &mut Connection,
         action: &ReceiptAction,
         deadline: Instant,
-    ) -> Result<InputControlReply> {
+        pinned: Option<&storage::InputOperation>,
+    ) -> Result<Option<InputControlReply>> {
         use ReceiptAction;
         use ReceiptReply;
         if let ReceiptAction::Retire { input_id } = action {
-            return self.retire_received(conn, *input_id, deadline);
+            return self.retire_received(conn, *input_id, deadline).map(Some);
         }
         let deadline = bounded_by_inherited(conn, deadline);
         check_deadline(self.services.clock.now(), deadline)?;
@@ -1827,7 +1963,7 @@ impl InputCoordinator {
                     };
                     check_deadline(self.services.clock.now(), deadline)?;
                     tx.commit()?;
-                    Ok(reply)
+                    Ok(Some(reply))
                 })
             }
             ReceiptAction::Reconcile {
@@ -1842,12 +1978,34 @@ impl InputCoordinator {
                     !evidence_ref.trim().is_empty(),
                     "nonempty reconciliation evidence required",
                 )?;
-                let settled = with_database_deadline(conn, deadline, |conn| {
+                ensure(
+                    self.pending_queue_settlement.is_none(),
+                    "deferred settlement lookup is pending",
+                )?;
+                ensure(
+                    self.pending_queue_admission
+                        .as_ref()
+                        .is_none_or(|admission| {
+                            admission
+                                .prior
+                                .as_ref()
+                                .is_some_and(|prior| prior.input_id == *id)
+                        }),
+                    "deferred reservation lookup is pending",
+                )?;
+                let mut candidate = None;
+                let mut committed = None;
+                let mut waiting = None;
+                let settlement = with_database_deadline(conn, deadline, |conn| {
                     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                     self.validate_receipt_owner(&tx)?;
                     let input = storage::get_input(&tx, *id)?;
                     operation_key = Some(input.operation_key.clone());
                     self.validate_receipt_cache(&input)?;
+                    ensure(
+                        pinned.is_none_or(|prior| prior == &input),
+                        "accepted input changed while waiting for its first result",
+                    )?;
                     ensure(
                         self.pending.is_none()
                             && self
@@ -1863,6 +2021,12 @@ impl InputCoordinator {
                         )?;
                     }
                     ensure(input.state == *expected, "input state changed")?;
+                    if storage::needs_submitted_result(&input, *disposition)
+                        && !storage::submitted_result_committed(&tx, &input)?
+                    {
+                        waiting = Some(input);
+                        return Ok(());
+                    }
                     let settled = if input.state == storage::InputState::Settled {
                         ensure(
                             input.disposition == Some(*disposition),
@@ -1870,26 +2034,46 @@ impl InputCoordinator {
                         )?;
                         input
                     } else {
-                        storage::settle_owned_input_in_transaction(
+                        let settled = storage::settle_owned_input_in_transaction(
                             &tx,
                             &self.run.owner(),
                             &input,
                             *disposition,
                             evidence_ref,
-                        )?
+                        )?;
+                        candidate = Some(QueueSettlement {
+                            prior: input,
+                            destination: settled.clone(),
+                        });
+                        settled
                     };
                     check_deadline(self.services.clock.now(), deadline)?;
                     tx.commit()?;
-                    Ok(settled)
-                })?;
-                if let Some(retained) = self.operations.get_mut(&AttemptKey::Receipt(*id)) {
-                    retained.operation = AttemptRecord::from(settled.clone());
+                    committed = Some(settled);
+                    Ok(())
+                });
+                if let Some(settled) = committed {
+                    self.apply_queue_settlement(settled);
+                } else if let (Some(candidate), Err(primary)) = (candidate, &settlement) {
+                    self.pending_queue_settlement = Some(candidate);
+                    if let Err(cause) = self.resolve_queue_settlement(conn, deadline) {
+                        return Err(primary.clone().with_diagnostic(cause.message()));
+                    }
                 }
-                self.queue.retain(|queued| queued.receipt.input_id != *id);
+                settlement?;
                 check_deadline(self.services.clock.now(), deadline)?;
-                Ok(InputControlReply::Receipt(ReceiptReply::Settled {
+                if let Some(prior) = waiting {
+                    self.pending_reconciliation = Some(PendingReconciliation {
+                        prior,
+                        disposition: *disposition,
+                        evidence_ref: evidence_ref.clone(),
+                        next_lookup: self.services.clock.now(),
+                    });
+                    return Ok(None);
+                }
+                Ok(Some(InputControlReply::Receipt(ReceiptReply::Settled {
                     input_id: *id,
-                }))
+                })))
             }
             ReceiptAction::Retire { .. } => {
                 unreachable!("retirement handled before receipt transaction")
@@ -1898,6 +2082,77 @@ impl InputCoordinator {
         result.map_err(|source| {
             CafleetError::from(self.run_failure(source, None, input_id, operation_key))
         })
+    }
+
+    pub(super) fn reconciliation_input(&self) -> Option<i64> {
+        self.pending_reconciliation
+            .as_ref()
+            .map(|waiting| waiting.prior.input_id)
+    }
+
+    pub(super) fn continue_reconciliation(
+        &mut self,
+        conn: &mut Connection,
+        deadline: Instant,
+        writer_failure: Option<&str>,
+    ) -> Result<Option<InputControlReply>> {
+        let mut waiting = self
+            .pending_reconciliation
+            .take()
+            .expect("reconciliation is pending");
+        let id = waiting.prior.input_id;
+        let result = (|| {
+            let now = self.services.clock.now();
+            check_deadline(now, deadline)?;
+            if now < waiting.next_lookup && writer_failure.is_none() {
+                return Ok(None);
+            }
+            waiting.next_lookup = now + Duration::from_millis(100);
+            let lookup_until = deadline.min(now + Duration::from_millis(25));
+            let published = with_database_deadline(conn, lookup_until, |conn| {
+                let tx = conn.transaction()?;
+                self.validate_receipt_owner(&tx)?;
+                let current = storage::get_input(&tx, id)?;
+                ensure(
+                    current == waiting.prior,
+                    "accepted input changed while waiting for its first result",
+                )?;
+                storage::submitted_result_committed(&tx, &current)
+            });
+            match published {
+                Ok(true) => {
+                    let action = ReceiptAction::Reconcile {
+                        input_id: id,
+                        expected: storage::InputState::Accepted,
+                        disposition: waiting.disposition,
+                        evidence_ref: waiting.evidence_ref.clone(),
+                    };
+                    self.receipt_received(conn, &action, deadline, Some(&waiting.prior))
+                        .map(Some)
+                }
+                Ok(false) => {
+                    if let Some(failure) = writer_failure {
+                        return Err(error(failure));
+                    }
+                    Ok(None)
+                }
+                Err(cause) if cause.transient_storage() && writer_failure.is_none() => Ok(None),
+                Err(cause) => Err(cause),
+            }
+        })();
+        match result {
+            Ok(Some(reply)) => Ok(reply),
+            Ok(None) => {
+                self.pending_reconciliation = Some(waiting);
+                Ok(None)
+            }
+            Err(cause) => Err(CafleetError::from(self.run_failure(
+                cause,
+                None,
+                Some(id),
+                Some(waiting.prior.operation_key),
+            ))),
+        }
     }
 
     fn retire_received(
@@ -2083,7 +2338,12 @@ impl InputCoordinator {
                     | ReceiptAction::Reconcile { input_id, .. } => known_input_id = Some(*input_id),
                 }
                 request.identity.validate(&self.run)?;
-                return self.receipt_received(conn, action, deadline).map(Some);
+                ensure(
+                    !matches!(action, ReceiptAction::Reconcile { .. })
+                        || self.pending_reconciliation.is_none(),
+                    "another reconciliation is awaiting its first delivery result",
+                )?;
+                return self.receipt_received(conn, action, deadline, None);
             }
             let (input, composer_operation) = match request.operation {
                 InputControlOperation::SubmitPrompt(input) => (input, ComposerOperation::Prompt),
@@ -2104,6 +2364,30 @@ impl InputCoordinator {
                 crate::pane_lock::valid_input(&input.literal),
                 "composer submission requires one nonempty line without control characters",
             )?;
+            let digest = storage::input_payload_digest(self.run.run_id, &input);
+            if let Some(cause) = &self.queue_resolution_failure {
+                return Err(cause.clone());
+            }
+            if let Some(admission) = &self.pending_queue_admission {
+                request.identity.validate(&self.run)?;
+                if admission.request.operation_key == input.operation_key {
+                    known_input_id = admission.prior.as_ref().map(|row| row.input_id);
+                    ensure(
+                        admission.request.kind == input.input_kind
+                            && admission.request.payload_digest == digest,
+                        "conflicting input operation key reuse",
+                    )?;
+                    return Err(error("deferred reservation lookup is pending"));
+                }
+                return Ok(Some(InputControlReply::Submission(SubmissionResult::held(
+                    "earlier_input",
+                ))));
+            }
+            if self.pending_queue_settlement.is_some() {
+                return Ok(Some(InputControlReply::Submission(SubmissionResult::held(
+                    "earlier_input",
+                ))));
+            }
             let retained = with_database_deadline(conn, deadline, |conn| {
                 ensure(
                     storage::database_identity(conn)? == self.run.database_identity_json,
@@ -2113,14 +2397,12 @@ impl InputCoordinator {
             })?;
             if let Some(retained) = retained {
                 known_input_id = Some(retained.input_id);
-                let digest = storage::input_payload_digest(self.run.run_id, &input);
                 ensure(
                     retained.kind == input.input_kind && retained.payload_digest == digest,
                     "conflicting input operation key reuse",
                 )?;
                 return Ok(Some(InputControlReply::Submission(self.result(&retained))));
             }
-            let digest = storage::input_payload_digest(self.run.run_id, &input);
             request.identity.validate(&self.run)?;
             let unresolved_deferred =
                 with_database_deadline(conn, deadline, |conn| self.unresolved_ordinary(conn))?;
@@ -2134,6 +2416,7 @@ impl InputCoordinator {
                 Some(OrdinaryBlocker::Interaction) => Err(interaction_cause(&status).as_str()),
                 None if self.message_blocks_explicit()
                     || self.pending.is_some()
+                    || self.pending_reconciliation.is_some()
                     || !self.queue.is_empty()
                     || self.finalization.is_some()
                     || unresolved_deferred =>
@@ -2172,36 +2455,17 @@ impl InputCoordinator {
             let selection = match admission {
                 Ok(selection) => selection,
                 Err(defer_reason) => {
-                    let reservation = with_database_deadline(conn, deadline, |conn| {
-                        self.validate_live(conn)?;
-                        storage::reserve_input_with_provenance(
-                            conn,
-                            &self.run.owner(),
-                            &new_input,
-                            storage::NewReservation {
-                                selection: None,
-                                defer_reason: Some(defer_reason),
-                            },
-                        )
-                    })?;
-                    let operation = match reservation {
-                        storage::InputReservation::Inserted(operation) => {
-                            self.queue.push_back(QueuedInput {
-                                receipt: operation.clone(),
-                                stalled: false,
-                                literal: input.literal,
-                                operation: composer_operation,
-                                attempt_deadline: None,
-                                obstacle: "delivery_budget_exhausted",
-                                head_since: None,
-                                too_small: defer_reason == "composer_too_small",
-                            });
-                            operation
-                        }
-                        storage::InputReservation::Existing(operation) => operation,
+                    let admission = QueueAdmission {
+                        request: new_input,
+                        literal: input.literal,
+                        operation: composer_operation,
+                        reason: defer_reason,
+                        front: false,
+                        prior: None,
+                        deadline,
                     };
-                    known_input_id = Some(operation.input_id);
-                    return Ok(Some(InputControlReply::Submission(self.result(&operation))));
+                    let submission = self.admit_queue(conn, admission, &mut known_input_id)?;
+                    return Ok(Some(InputControlReply::Submission(submission)));
                 }
             };
             ensure(
@@ -2440,6 +2704,7 @@ impl InputCoordinator {
 
     fn can_enter_message(&self) -> bool {
         self.pending.is_none()
+            && !self.pending_queue_storage()
             && self.finalization.is_none()
             && !self.input_fenced
             && !self.delivery.fenced()
@@ -2569,7 +2834,8 @@ impl InputCoordinator {
     }
 
     pub(super) fn has_deferred_work(&self) -> bool {
-        !self.queue.is_empty()
+        self.pending_queue_storage()
+            || !self.queue.is_empty()
             || self.finalization.is_some()
             || self
                 .pending
@@ -2612,27 +2878,19 @@ impl InputCoordinator {
             .map(AttemptRecord::from)
     }
 
-    fn publish_outcome(
-        &self,
-        observation: &ObservationController,
-        key: AttemptKey,
-        stage: SubmissionStage,
-        stop_cause: Option<storage::StopCause>,
-    ) {
-        Self::publish_result(observation, key.receipt_id(), stage, stop_cause);
-    }
-
     fn publish_result(
         observation: &ObservationController,
-        input_id: i64,
+        receipt: &storage::InputOperation,
         stage: SubmissionStage,
-        stop_cause: Option<storage::StopCause>,
-    ) {
-        observation.publish_delivery_result(storage::input_delivery_result_cause(
-            input_id,
-            stage.as_str(),
-            stop_cause,
-        ));
+    ) -> Result<()> {
+        if let Some(result) = storage::first_delivery_result(receipt, Some(stage.as_str()))? {
+            observation.publish_delivery_result(storage::input_delivery_result_cause(
+                receipt.input_id,
+                result.stage,
+                result.cause,
+            ));
+        }
+        Ok(())
     }
 
     fn observed_transition(
@@ -2711,11 +2969,10 @@ impl InputCoordinator {
             Ok(operation) => {
                 let id = operation.input_id;
                 if let Some(retained) = self.operations.get_mut(&AttemptKey::Receipt(id)) {
-                    retained.operation = AttemptRecord::from(operation);
+                    retained.operation = AttemptRecord::from(operation.clone());
                     retained.attempt_available = false;
                 }
-                Self::publish_result(observation, id, SubmissionStage::ZeroBytes, None);
-                Ok(())
+                Self::publish_result(observation, &operation, SubmissionStage::ZeroBytes)
             }
             Err(cause) if cause.transient_storage() => {
                 self.record_diagnostic(
@@ -2809,7 +3066,7 @@ impl InputCoordinator {
         conn: &mut Connection,
         observation: &ObservationController,
     ) -> Result<()> {
-        if self.input_fenced {
+        if self.input_fenced || self.pending_queue_storage() {
             return Ok(());
         }
         self.watch_blocked(conn, observation)?;
@@ -3318,6 +3575,12 @@ impl InputCoordinator {
         conn: &mut Connection,
         observation: &ObservationController,
     ) -> Result<bool> {
+        if self.pending_queue_storage() {
+            let deadline = self.services.clock.now() + DEFERRED_FINALIZATION;
+            self.resolve_queue_admission(conn, deadline)?;
+            self.resolve_queue_settlement(conn, deadline)?;
+            return Ok(true);
+        }
         if self.finalization.is_some() {
             self.retry_finalization(conn, observation)?;
             return Ok(true);
@@ -3541,50 +3804,316 @@ impl InputCoordinator {
         defer_reason: &'static str,
     ) -> Result<SubmissionResult> {
         let pending = self.pending.take().expect("immediate pending input");
-        let input_id = pending.receipt_id();
+        let mut input_id = pending.receipt_id();
+        let prior = input_id.map(|id| {
+            let retained = self
+                .operations
+                .get_mut(&AttemptKey::Receipt(id))
+                .expect("a reserved immediate input retains its attempt");
+            assert!(
+                !retained.leased
+                    && retained.stage == SubmissionStage::ZeroBytes
+                    && retained.written_bytes == 0,
+                "requeue requires exclusive zero-byte evidence"
+            );
+            retained.attempt_available = false;
+            retained.operation.receipt().clone()
+        });
         let composer = pending
             .delivery
             .into_composer()
             .expect("immediate composer delivery");
-        let operation = match input_id {
-            Some(id) => {
-                self.operations.remove(&AttemptKey::Receipt(id));
-                with_database_deadline(conn, deadline, |conn| {
-                    storage::requeue_zero_byte_immediate(conn, &self.run.owner(), id, defer_reason)
-                })?
-            }
-            None => {
-                let reservation = with_database_deadline(conn, deadline, |conn| {
-                    self.validate_live(conn)?;
-                    storage::reserve_input_with_provenance(
-                        conn,
-                        &self.run.owner(),
-                        &composer.request,
-                        storage::NewReservation {
-                            selection: None,
-                            defer_reason: Some(defer_reason),
-                        },
-                    )
-                })?;
-                match reservation {
-                    storage::InputReservation::Inserted(operation) => operation,
-                    storage::InputReservation::Existing(operation) => {
-                        return Ok(self.result(&operation));
-                    }
-                }
-            }
-        };
-        self.queue.push_front(QueuedInput {
-            receipt: operation.clone(),
-            stalled: false,
+        let admission = QueueAdmission {
+            request: composer.request,
             literal: composer.literal,
             operation: composer.operation,
-            attempt_deadline: None,
-            obstacle: defer_reason,
-            head_since: None,
-            too_small: defer_reason == "composer_too_small",
+            reason: defer_reason,
+            front: true,
+            prior,
+            deadline: deadline.min(pending.deadline),
+        };
+        self.admit_queue(conn, admission, &mut input_id)
+    }
+
+    fn admit_queue(
+        &mut self,
+        conn: &mut Connection,
+        admission: QueueAdmission,
+        input_id: &mut Option<i64>,
+    ) -> Result<SubmissionResult> {
+        let deadline = admission.deadline;
+        let mut attempted = false;
+        let mut committed = None;
+        let result = with_database_deadline(conn, deadline, |conn| {
+            self.validate_live(conn)?;
+            attempted = true;
+            let reservation = if let Some(prior) = &admission.prior {
+                storage::InputReservation::Inserted(storage::requeue_zero_byte_immediate(
+                    conn,
+                    &self.run.owner(),
+                    prior,
+                    admission.reason,
+                )?)
+            } else {
+                storage::reserve_input_with_provenance(
+                    conn,
+                    &self.run.owner(),
+                    &admission.request,
+                    storage::NewReservation {
+                        selection: None,
+                        defer_reason: Some(admission.reason),
+                    },
+                )?
+            };
+            committed = Some(reservation);
+            Ok(())
         });
-        Ok(self.result(&operation))
+        if let Some(reservation) = committed {
+            let receipt = match reservation {
+                storage::InputReservation::Inserted(receipt) => {
+                    self.enqueue_admission(admission, &receipt);
+                    receipt
+                }
+                storage::InputReservation::Existing(receipt) => receipt,
+            };
+            *input_id = Some(receipt.input_id);
+            result.map_err(|cause| self.queue_inspection(cause, *input_id))?;
+            return Ok(self.result(&receipt));
+        }
+        let cause = result.expect_err("successful queue admission returns its reservation");
+        if !attempted && admission.prior.is_none() {
+            return Err(cause);
+        }
+        assert!(self.pending_queue_admission.is_none());
+        self.pending_queue_admission = Some(admission);
+        match self.resolve_queue_admission(conn, deadline) {
+            Ok(resolved) => {
+                if let Some(id) = resolved {
+                    *input_id = Some(id);
+                }
+                if self.pending_queue_admission.is_some() {
+                    return Err(self.queue_inspection(
+                        cause.with_diagnostic("deferred reservation lookup is pending"),
+                        *input_id,
+                    ));
+                }
+                Err(self.queue_inspection(cause, *input_id))
+            }
+            Err(identity) => {
+                Err(self.queue_inspection(cause.with_diagnostic(identity.message()), *input_id))
+            }
+        }
+    }
+
+    fn queue_inspection(&self, cause: CafleetError, input_id: Option<i64>) -> CafleetError {
+        let database = crate::cli::database_option(Some(&self.database_url));
+        let target = match input_id {
+            Some(id) => format!("input show {id}"),
+            None => format!("member show {}", self.run.member_id),
+        };
+        cause.with_diagnostic(format!("Inspect with cafleet {target} --json{database}"))
+    }
+
+    fn enqueue_admission(
+        &mut self,
+        admission: QueueAdmission,
+        operation: &storage::InputOperation,
+    ) {
+        if let Some(prior) = &admission.prior {
+            self.operations
+                .remove(&AttemptKey::Receipt(prior.input_id))
+                .expect("requeued immediate input retains its old attempt");
+        }
+        let queued = QueuedInput {
+            receipt: operation.clone(),
+            stalled: false,
+            literal: admission.literal,
+            operation: admission.operation,
+            attempt_deadline: None,
+            obstacle: if admission.front {
+                admission.reason
+            } else {
+                "delivery_budget_exhausted"
+            },
+            head_since: None,
+            too_small: admission.reason == "composer_too_small",
+        };
+        if admission.front {
+            self.queue.push_front(queued);
+        } else {
+            self.queue.push_back(queued);
+        }
+    }
+
+    fn resolve_queue_admission(
+        &mut self,
+        conn: &mut Connection,
+        deadline: Instant,
+    ) -> Result<Option<i64>> {
+        let Some(admission) = &self.pending_queue_admission else {
+            return Ok(None);
+        };
+        let lookup = self.lookup_queue_receipt(conn, &admission.request.operation_key, deadline);
+        let receipt = match lookup {
+            Ok(receipt) => receipt,
+            Err(QueueLookupFailure::Unavailable) => return Ok(None),
+            Err(QueueLookupFailure::Identity(cause)) => {
+                return Err(self.fence_queue_resolution(cause));
+            }
+        };
+        if receipt.as_ref() == admission.prior.as_ref() {
+            if let Some(prior) = receipt {
+                let retry_deadline = deadline.min(admission.deadline);
+                if self.input_fenced || self.services.clock.now() >= retry_deadline {
+                    return Ok(None);
+                }
+                let mut committed = None;
+                let result = with_database_deadline(conn, retry_deadline, |conn| {
+                    self.validate_live(conn)?;
+                    committed = Some(storage::requeue_zero_byte_immediate(
+                        conn,
+                        &self.run.owner(),
+                        &prior,
+                        admission.reason,
+                    )?);
+                    Ok(())
+                });
+                if let Some(row) = committed {
+                    let admission = self
+                        .pending_queue_admission
+                        .take()
+                        .expect("queue admission retained");
+                    self.enqueue_admission(admission, &row);
+                    return Ok(Some(row.input_id));
+                }
+                debug_assert!(result.is_err());
+            } else {
+                self.pending_queue_admission = None;
+            }
+            return Ok(None);
+        }
+        let Some(receipt) = receipt.filter(|receipt| admission.matches(receipt)) else {
+            return Err(self.fence_queue_resolution(error(
+                "deferred reservation lookup conflicts with the pending request",
+            )));
+        };
+        let admission = self
+            .pending_queue_admission
+            .take()
+            .expect("queue admission retained");
+        self.enqueue_admission(admission, &receipt);
+        Ok(Some(receipt.input_id))
+    }
+
+    fn pending_queue_storage(&self) -> bool {
+        self.pending_queue_admission.is_some() || self.pending_queue_settlement.is_some()
+    }
+
+    fn fence_queue_resolution(&mut self, cause: CafleetError) -> CafleetError {
+        self.input_fenced = true;
+        self.deferred_failed = true;
+        self.pending_queue_admission = None;
+        self.pending_queue_settlement = None;
+        self.queue_resolution_failure = Some(cause.clone());
+        cause
+    }
+
+    fn restore_queue_autocommit(conn: &mut Connection, deadline: Instant) -> Result<()> {
+        if conn.is_autocommit() {
+            return Ok(());
+        }
+        // A transaction's drop cannot report a failed rollback. A fresh snapshot requires
+        // resolving that transaction on the same connection before interpreting absence.
+        with_database_deadline(conn, deadline, |conn| {
+            conn.execute_batch("ROLLBACK")?;
+            ensure(
+                conn.is_autocommit(),
+                "deferred receipt rollback left a transaction active",
+            )
+        })
+    }
+
+    fn lookup_queue_receipt(
+        &self,
+        conn: &mut Connection,
+        key: &str,
+        deadline: Instant,
+    ) -> std::result::Result<Option<storage::InputOperation>, QueueLookupFailure> {
+        let deadline = deadline.min(self.services.clock.now() + DEFERRED_FINALIZATION);
+        Self::restore_queue_autocommit(conn, deadline)
+            .map_err(|_| QueueLookupFailure::Unavailable)?;
+        let mut identity_failure = None;
+        let lookup = with_database_deadline(conn, deadline, |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let current = storage::validate_owner(&tx, &self.run.owner())?;
+            let binding = ensure(
+                stable_run_identity(&current) == stable_run_identity(&self.run),
+                "receipt current run identity changed",
+            )
+            .and_then(|()| self.lock.validate(&tx, &current.owner()));
+            if let Err(cause) = binding {
+                if !cause.transient_storage() && !cause.interrupted() {
+                    identity_failure = Some(cause.clone());
+                }
+                return Err(cause);
+            }
+            let receipt = storage::find_input(&tx, self.run.run_id, key)?;
+            tx.commit()?;
+            Ok(receipt)
+        });
+        if let Some(cause) = identity_failure {
+            return Err(QueueLookupFailure::Identity(cause));
+        }
+        match lookup {
+            Ok(receipt) => Ok(receipt),
+            Err(cause @ CafleetError::InvalidStoredValue { .. }) => {
+                Err(QueueLookupFailure::Identity(cause))
+            }
+            Err(_) => Err(QueueLookupFailure::Unavailable),
+        }
+    }
+
+    fn resolve_queue_settlement(&mut self, conn: &mut Connection, deadline: Instant) -> Result<()> {
+        let Some(settlement) = &self.pending_queue_settlement else {
+            return Ok(());
+        };
+        match self.lookup_queue_receipt(conn, &settlement.prior.operation_key, deadline) {
+            Err(QueueLookupFailure::Unavailable) => return Ok(()),
+            Ok(Some(row)) if row == settlement.prior => {}
+            Ok(Some(row)) if row == settlement.destination => {
+                self.apply_queue_settlement(row);
+            }
+            Err(QueueLookupFailure::Identity(cause)) => {
+                return Err(self.fence_queue_resolution(cause));
+            }
+            Ok(_) => {
+                return Err(self.fence_queue_resolution(error(
+                    "deferred settlement lookup conflicts with the pinned transition",
+                )));
+            }
+        }
+        self.pending_queue_settlement = None;
+        Ok(())
+    }
+
+    fn apply_queue_settlement(&mut self, settled: storage::InputOperation) {
+        let id = settled.input_id;
+        if let Some(retained) = self.operations.get_mut(&AttemptKey::Receipt(id)) {
+            retained.operation = AttemptRecord::from(settled);
+        }
+        self.queue.retain(|queued| queued.receipt.input_id != id);
+        if self
+            .pending_queue_admission
+            .as_ref()
+            .is_some_and(|admission| {
+                admission
+                    .prior
+                    .as_ref()
+                    .is_some_and(|prior| prior.input_id == id)
+            })
+        {
+            self.pending_queue_admission = None;
+        }
     }
 
     fn finish_deferred(
@@ -3596,8 +4125,7 @@ impl InputCoordinator {
             .operations
             .get(&AttemptKey::Receipt(operation.input_id))
             .map_or(SubmissionStage::Unknown, |retained| retained.stage);
-        Self::publish_result(observation, operation.input_id, stage, operation.stop_cause);
-        Ok(())
+        Self::publish_result(observation, operation, stage)
     }
 
     fn retained_checkpoint(&self, attempt: AttemptKey) -> Result<InputCheckpoint> {
@@ -5109,7 +5637,9 @@ impl InputCoordinator {
             self.services.clock.now() + DEFERRED_FINALIZATION,
         ) {
             Ok(operation) if operation.state == storage::InputState::Uncertain => {
-                Self::publish_result(observation, id, stage, operation.stop_cause);
+                if let Err(cause) = Self::publish_result(observation, &operation, stage) {
+                    self.record_pending_recovery(id, &cause);
+                }
             }
             Ok(operation) => {
                 if let Err(cause) = self.finish_deferred(observation, &operation) {
@@ -5178,7 +5708,7 @@ impl InputCoordinator {
             InputBoundary::TerminalState,
             bookkeeping,
         )?;
-        self.publish_outcome(observation, id, stage, operation.stop_cause());
+        Self::publish_result(observation, operation.receipt(), stage)?;
         self.record_composer_stop(id, stop.cause)?;
         let reply = self.result(operation.receipt());
         self.pending = None;
@@ -5538,10 +6068,11 @@ impl InputCoordinator {
         retained.attempt_available = false;
         match persisted {
             Ok(operation) => {
-                let cause = operation.stop_cause();
                 retained.operation = operation;
-                self.publish_outcome(observation, id, stage, cause);
-                source
+                match Self::publish_result(observation, retained.operation.receipt(), stage) {
+                    Ok(()) => source,
+                    Err(publication) => source.with_diagnostic(publication.message()),
+                }
             }
             Err(bookkeeping) => source.with_diagnostic(bookkeeping.message()),
         }
@@ -5644,6 +6175,10 @@ impl InputCoordinator {
             observation_blocker: None,
             database_url,
             queue: std::collections::VecDeque::new(),
+            pending_queue_admission: None,
+            pending_queue_settlement: None,
+            queue_resolution_failure: None,
+            pending_reconciliation: None,
             finalization: None,
             deferred_failed: false,
             output_seq: 0,
@@ -6100,7 +6635,9 @@ mod tests {
                     "{name}"
                 );
                 assert!(r.child.written.is_empty(), "{name}");
-                r.clear_synthetic_screen();
+                if !deferred {
+                    r.clear_synthetic_screen();
+                }
                 r.settle();
                 assert_eq!(
                     storage::find_input(&r.fixture.conn, r.fixture.run.run_id, KEY).unwrap(),
@@ -6112,8 +6649,16 @@ mod tests {
                 let digest = storage::input_payload_digest(r.fixture.run.run_id, &request);
                 r.submit(InputControlOperation::SubmitPrompt(request));
                 let result = reply(&mut r);
-                assert_eq!(result.status, SubmissionStatus::Accepted, "{name}");
-                let stored = row(&r, result.input_id.unwrap());
+                let id = result.input_id.unwrap();
+                if deferred {
+                    assert_eq!(result.status, SubmissionStatus::Queued, "{name}");
+                    assert_eq!(row(&r, id).state, InputState::Ready, "{name}");
+                    r.clear_synthetic_screen();
+                    until(&mut r, |r| row(r, id).state == InputState::Accepted);
+                } else {
+                    assert_eq!(result.status, SubmissionStatus::Accepted, "{name}");
+                }
+                let stored = row(&r, id);
                 assert_eq!(stored.payload_digest, digest, "{name}");
                 assert_eq!(stored.state, InputState::Accepted, "{name}");
                 assert_eq!(
@@ -6441,10 +6986,15 @@ mod tests {
             }
 
             fn frame(content: &str, cursor: usize) -> Vec<u8> {
-                let border = "─".repeat(120);
-                let top = if content.contains('\n') { 35 } else { 36 };
+                frame_at_size(SIZE, content, cursor)
+            }
+
+            fn frame_at_size(size: TerminalSize, content: &str, cursor: usize) -> Vec<u8> {
+                let border = "─".repeat(usize::from(size.cols));
+                let cursor_row = size.rows - 3;
+                let top = cursor_row - if content.contains('\n') { 2 } else { 1 };
                 format!(
-                    "\x1b[2J\x1b[{top};1H{border}\r\n\x1b[1m›\x1b[0m {content}\r\n{border}\r\n  GPT-6\x1b[37;{cursor}H"
+                    "\x1b[2J\x1b[{top};1H{border}\r\n\x1b[1m›\x1b[0m {content}\r\n{border}\r\n  GPT-6\x1b[{cursor_row};{cursor}H"
                 ).into_bytes()
             }
 
@@ -6527,6 +7077,45 @@ mod tests {
                     row(&r, result.input_id.unwrap()).state,
                     InputState::Accepted
                 );
+            }
+
+            #[test]
+            fn a_changed_editor_restarts_bare_confirmation_and_a_missing_drain_preserves_it() {
+                let mut r = submitted_exec();
+                let first = bare(&mut r);
+                let resized = TerminalSize {
+                    rows: SIZE.rows + 1,
+                    cols: SIZE.cols,
+                };
+                r.transport.resize(&mut r.child, resized).unwrap();
+                let moved = frame_at_size(resized, "", 3);
+                r.clock.advance(Duration::from_millis(50));
+                observe(&mut r, moved.clone());
+                let second = verification(&r).bare.as_ref().unwrap().1;
+                assert_eq!(second, first + Duration::from_millis(50));
+                let id = pending_id(&r);
+                assert_eq!(row(&r, id).state, InputState::InProgress);
+
+                r.clock.advance(Duration::from_millis(50));
+                let effective = r.coordinator.pending_deadline().unwrap();
+                assert!(
+                    r.coordinator
+                        .verify_submit(
+                            &mut r.fixture.conn,
+                            &mut r.transport,
+                            &r.controller,
+                            effective,
+                        )
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(verification(&r).bare.as_ref().unwrap().1, second);
+
+                observe(&mut r, moved);
+                let result = reply(&mut r);
+                assert_eq!(result.input_id, Some(id));
+                assert_eq!(result.status, SubmissionStatus::Accepted);
+                assert_eq!(row(&r, id).state, InputState::Accepted);
             }
 
             #[test]
@@ -6881,9 +7470,13 @@ mod tests {
 
                 r.step(Step::Type(b"\x1b[201~"));
                 let complete = [manual.as_slice(), b"\x1b[201~"].concat();
-                until(&mut r, |r| r.child.written.len() >= complete.len() + expected.len());
+                until(&mut r, |r| {
+                    r.child.written.len() >= complete.len() + expected.len()
+                });
                 assert!(
-                    r.child.written.starts_with(&[complete.as_slice(), expected].concat()),
+                    r.child
+                        .written
+                        .starts_with(&[complete.as_slice(), expected].concat()),
                     "{name}: {:?}",
                     r.child.written
                 );
@@ -7249,7 +7842,12 @@ mod tests {
                     }),
                     deadline,
                 );
-                let failure = r.replies.pop().unwrap().err().expect("expired cancellation");
+                let failure = r
+                    .replies
+                    .pop()
+                    .unwrap()
+                    .err()
+                    .expect("expired cancellation");
                 assert_eq!(
                     failure.message().lines().next(),
                     Some(CafleetError::DeadlineExceeded.message().as_ref())
@@ -7285,21 +7883,21 @@ mod tests {
                     let count = inserts.clone();
                     r.fixture
                         .conn
-                        .authorizer(Some(move |context: AuthContext<'_>| {
-                            match context.action {
-                                AuthAction::Read {
-                                    table_name: "member_input_operations",
-                                    column_name: "operation_key",
-                                } if deny.load(Ordering::SeqCst) => {
-                                    reads.fetch_add(1, Ordering::SeqCst);
-                                    Authorization::Deny
-                                }
-                                AuthAction::Insert { table_name: "member_input_operations" } => {
-                                    count.fetch_add(1, Ordering::SeqCst);
-                                    Authorization::Allow
-                                }
-                                _ => Authorization::Allow,
+                        .authorizer(Some(move |context: AuthContext<'_>| match context.action {
+                            AuthAction::Read {
+                                table_name: "member_input_operations",
+                                column_name: "operation_key",
+                            } if deny.load(Ordering::SeqCst) => {
+                                reads.fetch_add(1, Ordering::SeqCst);
+                                Authorization::Deny
                             }
+                            AuthAction::Insert {
+                                table_name: "member_input_operations",
+                            } => {
+                                count.fetch_add(1, Ordering::SeqCst);
+                                Authorization::Allow
+                            }
+                            _ => Authorization::Allow,
                         }))
                         .unwrap();
                     let deny = unavailable.clone();
@@ -7333,15 +7931,32 @@ mod tests {
                     let committed = storage::find_input(&observer, r.fixture.run.run_id, key)
                         .unwrap()
                         .expect(name);
+                    r.submit(InputControlOperation::SubmitPrompt(prompt(key, TEXT)));
+                    let pending = r.replies.pop().unwrap().err().expect(name);
+                    assert!(pending.message().contains("lookup is pending"), "{name}");
 
                     if outlast_expiry {
+                        r.submit(InputControlOperation::SubmitPrompt(prompt(
+                            "prompt:later",
+                            "later",
+                        )));
+                        let held = reply(&mut r);
+                        assert_eq!(held.status, SubmissionStatus::Held, "{name}");
+                        assert!(
+                            storage::find_input(&observer, r.fixture.run.run_id, "prompt:later")
+                                .unwrap()
+                                .is_none(),
+                            "{name}"
+                        );
                         r.clear_synthetic_screen();
                         r.run_for(Duration::from_secs(2));
                         assert!(r.clock.now() > deadline, "{name}");
                         assert!(denied_reads.load(Ordering::SeqCst) > 1, "{name}");
                         assert!(r.child.written.is_empty(), "{name}");
                         assert_eq!(
-                            storage::get_input(&observer, committed.input_id).unwrap().state,
+                            storage::get_input(&observer, committed.input_id)
+                                .unwrap()
+                                .state,
                             InputState::Ready,
                             "{name}"
                         );
@@ -7350,13 +7965,18 @@ mod tests {
                             r.submit(InputControlOperation::SubmitPrompt(prompt(key, "changed")));
                             r.replies.pop().unwrap().err().expect(name)
                         };
-                        assert!(failure.message().contains("conflicting"), "{name}: {failure}");
+                        assert!(
+                            failure.message().contains("conflicting"),
+                            "{name}: {failure}"
+                        );
                     }
                     assert_eq!(inserts.load(Ordering::SeqCst), 1, "{name}");
                     unavailable.store(false, Ordering::SeqCst);
                     r.clear_synthetic_screen();
                     until(&mut r, |_| {
-                        storage::get_input(&observer, committed.input_id).unwrap().state
+                        storage::get_input(&observer, committed.input_id)
+                            .unwrap()
+                            .state
                             == InputState::Accepted
                     });
                     r.run_for(SECOND);
@@ -7395,6 +8015,108 @@ mod tests {
                 r.clock.advance(SECOND);
                 until(&mut r, |r| row(r, id).state == InputState::Accepted);
                 assert_eq!(r.child.written, format!("{TEXT}\r").as_bytes());
+            }
+
+            #[test]
+            fn changing_an_accepted_disposition_waits_for_the_original_submitted_result() {
+                let cases = [
+                    ("not submitted", InputDisposition::NotSubmitted),
+                    ("abandoned", InputDisposition::AbandonedUncertain),
+                ];
+                for (name, disposition) in cases {
+                    let mut r = runner();
+                    let run = r.fixture.run.clone();
+                    let owner = run.owner();
+                    let request = prompt("prompt:accepted", TEXT);
+                    let storage::InputReservation::Inserted(queued) =
+                        storage::reserve_input_with_provenance(
+                            &mut r.fixture.conn,
+                            &owner,
+                            &storage::NewInput {
+                                operation_key: request.operation_key.clone(),
+                                kind: request.input_kind,
+                                payload_digest: storage::input_payload_digest(run.run_id, &request),
+                            },
+                            storage::NewReservation {
+                                selection: None,
+                                defer_reason: Some("composer_busy"),
+                            },
+                        )
+                        .unwrap()
+                    else {
+                        panic!("{name}: expected a new receipt");
+                    };
+                    let id = queued.input_id;
+                    storage::begin_deferred_attempt(
+                        &mut r.fixture.conn,
+                        &owner,
+                        id,
+                        storage::DeliveryMethod::Profile,
+                        None,
+                    )
+                    .unwrap();
+                    let accepted = storage::record_input_state(
+                        &mut r.fixture.conn,
+                        &owner,
+                        id,
+                        InputState::InProgress,
+                        InputState::Accepted,
+                    )
+                    .unwrap();
+                    let evidence = "audit:later-pane-review";
+                    let reconcile = || {
+                        InputControlOperation::Receipt(ReceiptAction::Reconcile {
+                            input_id: id,
+                            expected: InputState::Accepted,
+                            disposition,
+                            evidence_ref: evidence.into(),
+                        })
+                    };
+                    let deadline = r.clock.now() + SECOND;
+                    r.submit_expiring_at(reconcile(), deadline);
+                    assert!(r.replies.is_empty(), "{name}");
+                    r.run_for(Duration::from_millis(250));
+                    assert!(r.replies.is_empty(), "{name}");
+                    assert_eq!(row(&r, id), accepted, "{name}");
+                    assert!(results(&r).is_empty(), "{name}");
+                    r.clock.advance(SECOND);
+                    until(&mut r, |r| !r.replies.is_empty());
+                    let failure = r.replies.pop().unwrap().err().expect(name);
+                    assert!(
+                        failure.message().contains(&format!("input_id={id}")),
+                        "{name}: {failure}"
+                    );
+                    assert_eq!(row(&r, id), accepted, "{name}");
+
+                    r.submit_expiring_at(reconcile(), r.clock.now() + Duration::from_secs(4));
+                    assert!(r.replies.is_empty(), "{name}");
+                    r.controller
+                        .publish_delivery_result(storage::input_delivery_result_cause(
+                            id,
+                            "submitted",
+                            None,
+                        ));
+                    until(&mut r, |r| !r.replies.is_empty());
+                    assert!(
+                        matches!(
+                            r.replies.pop().unwrap().unwrap(),
+                            InputControlReply::Receipt(ReceiptReply::Settled { input_id }) if input_id == id
+                        ),
+                        "{name}"
+                    );
+                    let input = row(&r, id);
+                    assert_eq!(input.disposition, Some(disposition), "{name}");
+                    assert_eq!(input.evidence_ref.as_deref(), Some(evidence), "{name}");
+                    storage::test_support::assert_one_inbox_result(&r.fixture.conn, &run, id);
+                    let payload = r.payloads("input_delivery_result").pop().expect(name);
+                    assert_eq!(payload["stage"], "submitted", "{name}");
+                    assert_eq!(payload["cause"], serde_json::Value::Null, "{name}");
+                    assert_eq!(
+                        payload["delivery"],
+                        serde_json::json!({"status":"submitted","method":"profile","reason":null}),
+                        "{name}"
+                    );
+                }
             }
 
             #[test]
@@ -7474,7 +8196,11 @@ mod tests {
                     r.clear_synthetic_screen();
                     until(&mut r, |r| row(r, tail).state == InputState::Accepted);
                     r.run_for(SECOND);
-                    assert_eq!(r.child.written, format!("{TEXT}\rtail\r").as_bytes(), "{name}");
+                    assert_eq!(
+                        r.child.written,
+                        format!("{TEXT}\rtail\r").as_bytes(),
+                        "{name}"
+                    );
                     assert_eq!(results(&r), [requeued.input_id, tail], "{name}");
                 }
             }
@@ -7658,7 +8384,9 @@ mod tests {
                         until(&mut r, |r| !r.child.written.is_empty());
                     }
                     assert_eq!(
-                        r.coordinator.fence(r.clock.now() + SECOND).unwrap(),
+                        r.coordinator
+                            .fence(&mut r.fixture.conn, r.clock.now() + SECOND)
+                            .unwrap(),
                         [id],
                         "written={written}"
                     );
