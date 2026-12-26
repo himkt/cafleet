@@ -691,6 +691,42 @@ pub(crate) mod test_support {
             .unwrap()
     }
 
+    pub(crate) fn diagnostic_row(
+        conn: &Connection,
+        table: &str,
+        id_column: &str,
+        id: i64,
+    ) -> serde_json::Value {
+        use rusqlite::{OptionalExtension, types::ValueRef};
+        use serde_json::{Value, json};
+
+        let mut statement = conn
+            .prepare(&format!("SELECT * FROM {table} WHERE {id_column}=?1"))
+            .unwrap();
+        let columns = statement
+            .column_names()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        statement
+            .query_row([id], |row| {
+                let mut values = serde_json::Map::new();
+                for (column, name) in columns.iter().enumerate() {
+                    let value = match row.get_ref(column)? {
+                        ValueRef::Null => Value::Null,
+                        ValueRef::Integer(value) => json!(value),
+                        ValueRef::Real(value) => json!(value),
+                        ValueRef::Text(value) => json!(std::str::from_utf8(value).unwrap()),
+                        ValueRef::Blob(value) => json!(crate::digest::hex(value)),
+                    };
+                    values.insert(name.clone(), value);
+                }
+                Ok(Value::Object(values))
+            })
+            .optional()
+            .unwrap()
+            .unwrap_or(Value::Null)
+    }
+
     #[derive(Debug, PartialEq)]
     pub(crate) struct TableSnapshot {
         pub(crate) name: String,

@@ -398,7 +398,16 @@ mod tests {
         let raw = "old\nfirst\n\nx\rY\n\x1b[31m  \x1b[0m\n";
         for (lines, expected) in [(3, "first\n\nx\rY"), (i64::MAX, "old\nfirst\n\nx\rY")] {
             runner.respond(Ok(raw.into()));
-            assert_eq!(mux.capture_pane("%5", lines).unwrap(), expected, "{lines}");
+            let captured = mux.capture_pane("%5", lines).unwrap();
+            assert_eq!(captured, expected, "{lines}");
+            if lines == i64::MAX {
+                crate::multiplexer::test_support::record_adapter_case(
+                    "tmux-capture",
+                    serde_json::json!({
+                        "raw": raw, "argv": runner.run_argvs().last().unwrap(), "output": captured,
+                    }),
+                );
+            }
         }
         assert_eq!(
             runner.run_argvs(),
@@ -426,10 +435,18 @@ mod tests {
         );
         runner.respond(Ok("@2|a|b\r\nc\n".into()));
         assert!(mux.window_name("@1").is_err());
+        let mut recordings = Vec::new();
         for (reply, expected) in [("@1\n", None), ("@1|\n", Some(""))] {
             runner.respond(Ok(reply.into()));
-            assert_eq!(mux.window_name("@1").ok().as_deref(), expected, "{reply:?}");
+            let result = mux.window_name("@1").ok();
+            assert_eq!(result.as_deref(), expected, "{reply:?}");
+            recordings.push(serde_json::json!({"raw": reply, "output": result,
+                "argv": runner.run_argvs().last().unwrap()}));
         }
+        crate::multiplexer::test_support::record_adapter_case(
+            "tmux-window",
+            serde_json::json!(recordings),
+        );
         runner.respond(Ok("0".into()));
         assert!(mux.window_height("@1", &[]).is_err());
     }
@@ -548,7 +565,8 @@ mod tests {
         let mux = on_server(runner.clone());
         mux.close_pane("%7").unwrap();
         assert_eq!(runner.run_argvs(), vec![tmux(&["kill-pane", "-t", "%7"])]);
-        runner.respond(Ok("%20|0\r\n%21|0\n%22|61\n".into()));
+        let mixed = "%20|0\r\n%21|0\n%22|61\n";
+        runner.respond(Ok(mixed.into()));
         runner.succeed(1);
         mux.restore_after_close("@4").unwrap();
         assert_eq!(
@@ -558,12 +576,21 @@ mod tests {
                 tmux(&["select-layout", "-E", "-t", "%20"]),
             ]
         );
+        let first = runner.run_argvs()[1..].to_vec();
         let previous = runner.run_argvs().len();
-        runner.respond(Ok("%20\n%21\n".into()));
+        let malformed = "%20\n%21\n";
+        runner.respond(Ok(malformed.into()));
         assert!(mux.restore_after_close("@4").is_err());
         assert_eq!(
             runner.run_argvs()[previous..],
             [tmux(&["list-panes", "-t", "@4", "-F", LIST_FORMAT])]
+        );
+        crate::multiplexer::test_support::record_adapter_case(
+            "tmux-restore",
+            serde_json::json!([
+                {"raw": mixed, "argv": first, "ok": true},
+                {"raw": malformed, "argv": &runner.run_argvs()[previous..], "ok": false},
+            ]),
         );
     }
 }

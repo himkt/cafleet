@@ -824,6 +824,13 @@ pub(crate) mod test_support {
     use std::cell::RefCell;
     use std::collections::VecDeque;
 
+    pub(crate) fn record_adapter_case(name: &str, evidence: serde_json::Value) {
+        if let Some(directory) = std::env::var_os("CAFLEET_ADAPTER_EVIDENCE") {
+            let path = std::path::PathBuf::from(directory).join(format!("{name}.json"));
+            std::fs::write(path, evidence.to_string()).unwrap();
+        }
+    }
+
     #[derive(Default)]
     pub(crate) struct FakeRunner {
         binary: Option<String>,

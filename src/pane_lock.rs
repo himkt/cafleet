@@ -635,7 +635,8 @@ mod tests {
         )
         .unwrap();
         assert!(result.is_none());
-        assert!(!path.parent().unwrap().exists(), "a lock was attempted");
+        let attempted_at_bound = path.parent().unwrap().exists();
+        assert!(!attempted_at_bound, "a lock was attempted");
 
         let before_bound = Instant::now() + Duration::from_millis(1500);
         let result = lock_member_with_reservation(
@@ -647,6 +648,12 @@ mod tests {
         .unwrap();
         assert!(result.is_some());
         assert!(path.is_file());
+        crate::multiplexer::test_support::record_adapter_case(
+            "press-bound",
+            serde_json::json!({
+                "attempted_at_bound": attempted_at_bound, "acquired_below_bound": result.is_some(),
+            }),
+        );
     }
 
     #[test]

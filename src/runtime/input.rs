@@ -216,6 +216,10 @@ pub(crate) struct InputCoordinator {
 
 #[cfg(test)]
 impl InputCoordinator {
+    pub(super) fn test_run_lock(&self) -> Arc<RunLock> {
+        self.lock.clone()
+    }
+
     pub(super) fn retained_busy_account(
         &self,
     ) -> Option<(serde_json::Value, String, Option<String>)> {
@@ -7862,11 +7866,16 @@ mod tests {
 
             #[test]
             fn an_ambiguous_reservation_uses_read_only_resolution_before_dispatch() {
+                use rusqlite::hooks::TransactionOperation;
                 use std::sync::Arc;
                 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-                let cases = [("lookup recovers", false), ("lookup outlasts expiry", true)];
-                for (name, outlast_expiry) in cases {
+                let cases = [
+                    ("lookup recovers", false, false),
+                    ("lookup outlasts expiry", true, false),
+                    ("shutdown waits for rollback", false, true),
+                ];
+                for (name, outlast_expiry, shutdown) in cases {
                     let mut r = runner();
                     form(&mut r, true);
                     let mode: String = r
@@ -7878,9 +7887,11 @@ mod tests {
                     let unavailable = Arc::new(AtomicBool::new(false));
                     let denied_reads = Arc::new(AtomicUsize::new(0));
                     let inserts = Arc::new(AtomicUsize::new(0));
+                    let refuse_rollback = Arc::new(AtomicBool::new(false));
                     let deny = unavailable.clone();
                     let reads = denied_reads.clone();
                     let count = inserts.clone();
+                    let rollback = refuse_rollback.clone();
                     r.fixture
                         .conn
                         .authorizer(Some(move |context: AuthContext<'_>| match context.action {
@@ -7897,6 +7908,9 @@ mod tests {
                                 count.fetch_add(1, Ordering::SeqCst);
                                 Authorization::Allow
                             }
+                            AuthAction::Transaction {
+                                operation: TransactionOperation::Rollback,
+                            } if rollback.load(Ordering::SeqCst) => Authorization::Deny,
                             _ => Authorization::Allow,
                         }))
                         .unwrap();
@@ -7935,6 +7949,32 @@ mod tests {
                     let pending = r.replies.pop().unwrap().err().expect(name);
                     assert!(pending.message().contains("lookup is pending"), "{name}");
 
+                    if shutdown {
+                        r.fixture.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+                        refuse_rollback.store(true, Ordering::SeqCst);
+                        unavailable.store(false, Ordering::SeqCst);
+                        let result = r
+                            .coordinator
+                            .fence(&mut r.fixture.conn, r.clock.now() + SECOND);
+                        assert!(result.is_err(), "{name}");
+                        assert!(!r.fixture.conn.is_autocommit(), "{name}");
+                        assert_eq!(
+                            storage::get_input(&observer, committed.input_id).unwrap(),
+                            committed,
+                            "{name}"
+                        );
+                        refuse_rollback.store(false, Ordering::SeqCst);
+                        let stopped = r
+                            .coordinator
+                            .fence(&mut r.fixture.conn, r.clock.now() + SECOND)
+                            .unwrap();
+                        assert!(r.fixture.conn.is_autocommit(), "{name}");
+                        assert_eq!(stopped, [committed.input_id], "{name}");
+                        not_submitted(&r, committed.input_id, "runner_stopped");
+                        assert_eq!(inserts.load(Ordering::SeqCst), 1, "{name}");
+                        assert!(r.child.written.is_empty(), "{name}");
+                        continue;
+                    }
                     if outlast_expiry {
                         r.submit(InputControlOperation::SubmitPrompt(prompt(
                             "prompt:later",

@@ -958,6 +958,8 @@ mod tests {
 
     #[test]
     fn only_committed_exclusive_takeover_retires_the_reserved_head() {
+        use crate::runtime::preview::test_support::ReconciliationTrace;
+
         let mut case = Case::new();
         let run = case.fixture.run.clone();
         let conn = &mut case.fixture.conn;
@@ -992,15 +994,40 @@ mod tests {
         };
         assert_eq!(counters(), (2, 1, Some(NOW.into())));
         let before = rows(conn);
-        let report = case.recover(&mut new_host()).unwrap();
+        let (mut host, clock) = timed_host();
+        let mut trace =
+            ReconciliationTrace::new("member", "recovery_retirement", clock, conn, &expected_head);
+        let report = case.recover(&mut host).unwrap();
         assert_eq!(report.outcome, LiveOrUnreachable);
         assert_eq!(rows(&case.fixture.conn), before);
         case.release();
         case.refuse_commit();
         assert_eq!(rows(&reader), before);
         case.verify_release();
+        let reserved_at = counters().2.unwrap();
+        let rows_at_retirement = ReconciliationTrace::rows(&reader);
         let report = case.recover(&mut new_host()).unwrap();
         assert_eq!(report.outcome, Recovered);
+        if let Some(trace) = &mut trace {
+            let after_run = storage::get_run(&reader, run.run_id).unwrap();
+            let after_message = broker::get_message(&reader, head).unwrap();
+            trace.observe(
+                "original_binding",
+                json!({
+                    "run_id":run.run_id,"database":run.database_identity_json,
+                    "owner_before":run.owner_epoch,"owner_after":after_run.owner_epoch,
+                    "owner_pid":run.owner_pid,"message_id":head,
+                }),
+            );
+            trace.observe(
+                "retirement_timestamps",
+                json!({
+                    "reserved_at":reserved_at, "attempted_at":null,
+                    "status_timestamp":after_message.status_timestamp, "rows_at_retirement":rows_at_retirement,
+                }),
+            );
+            trace.finish(&case.fixture.conn, b"");
+        }
         expected_head.status = broker::MessageStatus::Uncertain;
         expected_head.status_timestamp = NOW.into();
         assert_eq!(broker::get_message(&reader, head).unwrap(), expected_head);

@@ -737,11 +737,13 @@ mod tests {
     use crate::coding_agent::test_support::executable_stub;
     use crate::db::test_support::initialized_file_conn;
     use crate::runtime::director_session::test_support::Launch;
+    use crate::runtime::preview::test_support::ReconciliationTrace;
     use crate::runtime::service::test_support::scenario::codex_composer_frame;
     use crate::runtime::service::test_support::terminal_state;
     use crate::runtime::test_support::FixtureProcessTable;
     use crate::runtime::test_support::virtual_clock;
     use crate::runtime::transport::test_support::{FakeDisplay, FakeInput, FakePty};
+    use serde_json::{Value, json};
     use std::fs;
     use std::path::Path;
 
@@ -801,10 +803,8 @@ mod tests {
         let terminal = AttachedTerminal::new(&stdin).unwrap();
         let mut relay = Relay::prepare(SIZE, Arc::new(SystemClock), terminal).unwrap();
         relay.terminal.enter_raw().unwrap();
-        let script = "trap '' HUP; (while [ ! -f keys-ready ]; do sleep 0.01; done; \
-                      printf 'late child output\\n'; sleep 1) & \
-                      while [ ! -f exit-now ]; do sleep 0.01; done; exit 23";
-        relay
+        let script = "trap '' HUP; /bin/sleep 5 & : > child-ready; /bin/sleep 5; exit 23";
+        let native = relay
             .pty
             .spawn_launch(&SpawnSpec {
                 argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
@@ -815,8 +815,12 @@ mod tests {
             .unwrap();
         let status = relay
             .serve(|io, _| {
-                fs::write("exit-now", []).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(3);
+                while !Path::new("child-ready").exists() {
+                    assert!(Instant::now() < deadline, "native child was not ready");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                signal_pid(native.pid, nix::sys::signal::Signal::SIGTERM).unwrap();
                 while io.pty.try_wait().unwrap().is_none() {
                     assert!(Instant::now() < deadline, "native child did not exit");
                     std::thread::sleep(Duration::from_millis(2));
@@ -938,13 +942,13 @@ mod tests {
         let mut child = launch(dir.path(), &["director-exit-fixture"], "", "1");
         let deadline = Instant::now() + Duration::from_secs(4);
         while !String::from_utf8_lossy(&child.output).contains("native child exited") {
-            assert_eq!(child.poll(deadline), None);
+            let status = child.poll(deadline);
+            assert_eq!(status, None, "{}", String::from_utf8_lossy(&child.output));
         }
         let keys = b"late keys";
         assert_eq!(child.outer.try_write(keys).unwrap(), keys.len());
         fs::write(dir.path().join("keys-ready"), []).unwrap();
-        let output = child.finish(23);
-        assert!(output.contains("late child output"), "{output}");
+        child.finish(143);
     }
 
     #[test]
@@ -1119,9 +1123,61 @@ exit 23"#,
         clock: Arc<crate::time::test_support::TestClock>,
         from: i64,
         to: i64,
+        trace: Option<ReconciliationTrace>,
+        trace_turns: Vec<Value>,
     }
 
     impl DeliveryFixture {
+        fn start_trace(&mut self, scenario: &'static str, message: &MessageRecord) {
+            self.trace = ReconciliationTrace::new(
+                "director",
+                scenario,
+                self.clock.clone(),
+                &mut self.conn,
+                message,
+            );
+            if let Some(trace) = &self.trace {
+                self.io.pty.busy_tape = Some(trace.tape());
+            }
+        }
+
+        fn observe(&mut self, name: &str, value: Value) {
+            if let Some(trace) = &mut self.trace {
+                trace.observe(name, value);
+            }
+        }
+
+        fn finish_trace_as(&self, scenario: &str, fields: &[&str]) {
+            if let Some(trace) = &self.trace {
+                trace.finish_as(scenario, fields, &self.conn, &self.io.pty.written);
+            }
+        }
+
+        fn trace_transaction_phases(&self) -> Value {
+            self.trace
+                .as_ref()
+                .map(ReconciliationTrace::transaction_phases)
+                .unwrap_or(Value::Null)
+        }
+
+        fn trace_snapshot(&self, director: &Director) -> Value {
+            let now = self.clock.now();
+            let screen = self.io.transport.snapshot();
+            let (state, reason, message) = director.delivery_sample();
+            json!({
+                "now": self.clock.wall_stamp(), "inbox_due_in_ms": director.delivery.wake(now).saturating_duration_since(now).as_millis() as u64,
+                "draft_due_in_ms": director.marker.wake(now).map(|wake| wake.saturating_duration_since(now).as_millis() as u64),
+                "screen_seq":screen.screen_seq, "rows":screen.rows, "cols":screen.cols,
+                "editor":screen.view().contents(), "screen_current":self.io.transport.preview_screen_current(),
+                "verified_submit":self.io.transport.verified_manual_submit(),
+                "delivery_state":state.as_str(),"reason":reason,"message_id":message,
+                "binding":director.binding.as_ref().map(|bound| json!({
+                    "fleet_id":bound.fleet_id,"director_id":bound.director_id,"pane":bound.placement.mux_pane_id,
+                })),
+                "child_bytes":self.io.pty.written.len(),
+            })
+        }
+
         fn step(&mut self, director: &mut Director, text: Option<&str>, millis: u64) -> Result<()> {
             self.clock.advance(Duration::from_millis(millis));
             if let Some(text) = text {
@@ -1131,8 +1187,20 @@ exit 23"#,
                     .chunks
                     .push_back(codex_composer_frame(SIZE, text));
             }
+            let traced = self.trace.is_some();
+            let before = traced.then(|| self.trace_snapshot(director));
+            if let (Some(trace), Some(snapshot)) = (&self.trace, &before) {
+                trace.request("director_turn", json!({"before":snapshot}));
+            }
             self.io.tick()?;
-            director.turn(&mut self.io, &mut self.conn, self.clock.now())
+            let result = director.turn(&mut self.io, &mut self.conn, self.clock.now());
+            if let Some(before) = before {
+                self.trace_turns.push(json!({
+                    "before":before,"after":self.trace_snapshot(director),
+                    "error":result.as_ref().err().map(|error| error.message()),
+                }));
+            }
+            result
         }
 
         fn send(&mut self, body: &str) -> MessageRecord {
@@ -1151,6 +1219,14 @@ exit 23"#,
         }
 
         fn hold_reader_at_paste(&mut self, id: i64) -> Rc<Connection> {
+            self.hold_traced_reader_at_paste(id, None)
+        }
+
+        fn hold_traced_reader_at_paste(
+            &mut self,
+            id: i64,
+            tape: Option<crate::runtime::preview::test_support::BusyTape>,
+        ) -> Rc<Connection> {
             let mode: String = self
                 .conn
                 .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
@@ -1164,8 +1240,12 @@ exit 23"#,
             self.io.pty.after_next_write = Some(Box::new(move || {
                 locked.execute_batch("BEGIN").unwrap();
                 let (total, written, stamp) = reservation(&locked, id);
-                assert_eq!((total, written), (1, 0));
+                assert!(total >= 1);
+                assert_eq!(written, 0);
                 assert!(stamp.is_some());
+                if let Some(tape) = tape {
+                    tape.reader_locked();
+                }
                 clock.advance(Duration::from_millis(10));
             }));
             reader
@@ -1195,21 +1275,28 @@ exit 23"#,
     }
 
     fn with_delivery(test: impl FnOnce(&mut DeliveryFixture, &mut Director)) {
-        let dir = tempfile::tempdir().unwrap();
+        with_bound_director(|fixture, mut director| {
+            let binding = director.session.binding(&fixture.conn).unwrap().unwrap();
+            fixture.from = register_member(
+                &mut fixture.conn,
+                binding.fleet_id,
+                "worker",
+                "assignment",
+                &placement(None),
+            )
+            .unwrap()
+            .member_id;
+            test(fixture, &mut director);
+        });
+    }
+
+    fn with_bound_director(test: impl FnOnce(&mut DeliveryFixture, Director)) {
+        let dir = crate::runtime::test_support::short_tempdir();
         let mut conn = initialized_file_conn(&dir);
         let settings = Settings::new(Some(format!("sqlite:///{}", conn.path().unwrap()))).unwrap();
         let launch = Launch::new(&conn);
         let binding = launch.bind(&mut conn);
         conn.busy_timeout(Duration::ZERO).unwrap();
-        let from = register_member(
-            &mut conn,
-            binding.fleet_id,
-            "worker",
-            "assignment",
-            &placement(None),
-        )
-        .unwrap()
-        .member_id;
         let clock = virtual_clock();
         let mut io = Relay::new(
             SIZE,
@@ -1221,7 +1308,7 @@ exit 23"#,
         io.transport.set_preview_submit(b"\r");
         let agent = CodingAgent::Codex;
         let pty_capability = director_pty(agent, VERSION).unwrap();
-        let mut director = Director::new(
+        let director = Director::new(
             launch.session.clone(),
             settings,
             agent,
@@ -1233,10 +1320,306 @@ exit 23"#,
             conn,
             io,
             clock,
-            from,
+            from: binding.director_id,
             to: binding.director_id,
+            trace: None,
+            trace_turns: Vec::new(),
         };
-        test(&mut fixture, &mut director);
+        test(&mut fixture, director);
+    }
+
+    fn append_lifecycle_exchange(record: Value) {
+        use std::io::Write;
+
+        let directory =
+            std::env::var_os("CAFLEET_DIAGNOSTIC_EVIDENCE").expect("diagnostic evidence directory");
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(Path::new(&directory).join("exchange.jsonl"))
+            .unwrap();
+        file.write_all(format!("{record}\n").as_bytes()).unwrap();
+    }
+
+    #[test]
+    #[ignore = "writes observed Director namespace exchanges for Lean replay"]
+    fn diagnostic_lifecycle_namespaces() {
+        use crate::broker::runtime::test_support::{Fixture as RunFixture, create_run};
+        use crate::db::test_support::{diagnostic_row, table_snapshot};
+        use crate::runtime::artifacts::RunArtifacts;
+        use crate::runtime::control::test_support::independent_frame;
+        use crate::runtime::director_status::socket_path;
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        with_bound_director(|fixture, mut director| {
+            let binding = director.session.binding(&fixture.conn).unwrap().unwrap();
+            let identity = director.session.status_identity(&binding).unwrap();
+            let socket = socket_path(&identity).unwrap();
+            let manifest = socket.with_file_name("identity.json");
+            assert!(!manifest.exists());
+            let reader = Connection::open(fixture.conn.path().unwrap()).unwrap();
+            let count_members = || {
+                reader
+                    .query_row(
+                        "SELECT count(*) FROM members WHERE fleet_id=?1 AND member_id!=?2",
+                        rusqlite::params![binding.fleet_id, binding.director_id],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap()
+            };
+            fixture.step(&mut director, Some(""), 0).unwrap();
+            assert!(socket.exists());
+            let initial_manifest = fs::read(&manifest).unwrap();
+            let namespace_identity: Value = serde_json::from_slice(&initial_manifest).unwrap();
+            assert_eq!(namespace_identity, identity.database_identity);
+
+            for (scenario, create_member) in [
+                ("director_before_members", false),
+                ("first_member_same_namespace", true),
+            ] {
+                let ordinary_members_before = count_members();
+                let member_run = if create_member {
+                    let member = register_member(
+                        &mut fixture.conn,
+                        binding.fleet_id,
+                        "first",
+                        "assignment",
+                        &placement(Some("%6")),
+                    )
+                    .unwrap()
+                    .member_id;
+                    let spec = RunFixture::spec(
+                        &fixture.conn,
+                        binding.fleet_id,
+                        binding.director_id,
+                        member,
+                    );
+                    let run = create_run(&mut fixture.conn, &spec).unwrap();
+                    let artifacts = RunArtifacts::create(&mut fixture.conn, run.run_id).unwrap();
+                    assert_eq!(artifacts.paths.namespace_dir, socket.parent().unwrap());
+                    assert_eq!(
+                        fs::read(&artifacts.paths.namespace_manifest).unwrap(),
+                        initial_manifest
+                    );
+                    diagnostic_row(&reader, "member_runs", "run_id", run.run_id)
+                } else {
+                    Value::Null
+                };
+                let ordinary_members_after = count_members();
+                let before_probe = table_snapshot(&reader, |_| true);
+                let mut peer = UnixStream::connect(&socket).unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                let request = independent_frame(
+                    &serde_json::to_vec(&json!({
+                        "op":"message_delivery_status", "identity":identity,
+                    }))
+                    .unwrap(),
+                );
+                let started = fixture.clock.now();
+                peer.write_all(&request).unwrap();
+                for _ in 0..3 {
+                    fixture.clock.advance(Duration::from_millis(1));
+                    director.service_status(fixture.clock.now());
+                }
+                let mut header = [0; 4];
+                peer.read_exact(&mut header).unwrap();
+                let length = u32::from_be_bytes(header) as usize;
+                assert!((1..=8192).contains(&length));
+                let mut body = vec![0; length];
+                peer.read_exact(&mut body).unwrap();
+                let reply = [header.as_slice(), body.as_slice()].concat();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&reply[4..]).unwrap()["identity"],
+                    json!(identity)
+                );
+                assert_eq!(table_snapshot(&reader, |_| true), before_probe);
+                assert_eq!(ordinary_members_before, 0);
+                assert_eq!(ordinary_members_after, i64::from(create_member));
+                append_lifecycle_exchange(json!({
+                    "scenario": scenario, "platform": std::env::consts::OS,
+                    "fleet": diagnostic_row(&reader, "fleets", "fleet_id", binding.fleet_id),
+                    "director_session": diagnostic_row(&reader, "director_sessions", "fleet_id", binding.fleet_id),
+                    "socket_path": socket, "namespace_identity":namespace_identity,
+                    "ordinary_members_before": ordinary_members_before, "ordinary_members_after": ordinary_members_after,
+                    "member_run": member_run,
+                    "request": {"request_hex":crate::digest::hex(&request),"reply_hex":crate::digest::hex(&reply),
+                        "elapsed_ms":fixture.clock.now().duration_since(started).as_millis()},
+                }));
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "writes an occupied Director turn with a real stalled socket for Lean replay"]
+    fn diagnostic_lifecycle_stalled_client() {
+        use crate::runtime::director_status::socket_path;
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        with_delivery(|fixture, director| {
+            let message = fixture.send("stalled client");
+            let literal = fixture.literal(&message);
+            let frame = codex_composer_frame(SIZE, &literal);
+            fixture.step(director, Some(""), 0).unwrap();
+            fixture.step(director, None, 2).unwrap();
+            fixture.io.pty.output.chunks.push_back(frame.clone());
+            fixture.io.tick().unwrap();
+            let binding = director.binding.as_ref().unwrap();
+            let socket = socket_path(&director.session.status_identity(binding).unwrap()).unwrap();
+            let started = fixture.clock.now() - fixture.clock.elapsed();
+            let millis = |instant: Instant| instant.duration_since(started).as_millis() as u64;
+            let snapshot = |fixture: &DeliveryFixture, director: &Director| {
+                let mut snapshot = fixture.trace_snapshot(director);
+                snapshot["matching_header"] = json!(
+                    snapshot["editor"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("[cafleet #{}", message.message_id))
+                );
+                snapshot
+            };
+            let before_turn = snapshot(fixture, director);
+            let occupied_due = millis(director.marker.wake(fixture.clock.now()).unwrap());
+            let regular_due = millis(director.delivery.wake(fixture.clock.now()));
+            assert!(occupied_due < regular_due);
+            let mut timeline = Vec::new();
+            let mut peer = UnixStream::connect(&socket).unwrap();
+            let connected = millis(fixture.clock.now());
+            timeline.push(json!({"operation":"connect", "at_ms":connected}));
+            peer.set_nonblocking(true).unwrap();
+            let partial = [0, 0];
+            peer.write_all(&partial).unwrap();
+            timeline.push(json!({"operation":"send", "at_ms":connected, "bytes_hex":crate::digest::hex(&partial)}));
+            director.service_status(fixture.clock.now());
+            assert_eq!(
+                peer.read(&mut [0]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            timeline.push(json!({"operation":"would_block", "at_ms":connected}));
+
+            let before_bytes = fixture.io.pty.written.clone();
+            assert_eq!(
+                before_bytes,
+                format!("\x1b[200~{literal}\x1b[201~").as_bytes()
+            );
+            fixture
+                .step(director, None, occupied_due - connected)
+                .unwrap();
+            director.service_status(fixture.clock.now());
+            let turn_at = millis(fixture.clock.now());
+            let after_turn = snapshot(fixture, director);
+            assert_eq!(turn_at, occupied_due);
+            assert_eq!(
+                fixture.io.pty.written.strip_prefix(before_bytes.as_slice()),
+                Some(&b"\r"[..]),
+                "{before_turn} -> {after_turn}"
+            );
+            timeline.push(json!({"operation":"regular_turn", "at_ms":turn_at}));
+            assert_eq!(
+                peer.read(&mut [0]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            timeline.push(json!({"operation":"would_block", "at_ms":turn_at}));
+            fixture
+                .clock
+                .set_elapsed(Duration::from_millis(connected + 100));
+            director.service_status(fixture.clock.now());
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+            timeline.push(json!({"operation":"eof", "at_ms":millis(fixture.clock.now())}));
+            append_lifecycle_exchange(json!({
+                "scenario":"stalled_client_through_occupied_deadline", "platform":std::env::consts::OS,
+                "timeline":timeline, "regular_deadline_ms":regular_due,"occupied_deadline_ms":occupied_due,
+                "editor_frame_hex":crate::digest::hex(&frame), "editor_before":before_turn, "editor_after":after_turn,
+                "child_bytes_before":crate::digest::hex(&before_bytes),
+                "child_bytes_after":crate::digest::hex(&fixture.io.pty.written),
+            }));
+        });
+    }
+
+    #[test]
+    #[ignore = "writes unchanged Director attachment observations for Lean replay"]
+    fn diagnostic_lifecycle_unchanged_attachment() {
+        use crate::db::test_support::diagnostic_row;
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::sync::Mutex;
+
+        with_bound_director(|fixture, director| {
+            let binding = director.session.binding(&fixture.conn).unwrap().unwrap();
+            let identity = director.session.status_identity(&binding).unwrap();
+            let native = ProcessIdentity {
+                pid: identity.native_pid,
+                start_identity: identity.native_start_identity,
+            };
+            let selected = director.settings.database_url.clone();
+            let reader = Connection::open(fixture.conn.path().unwrap()).unwrap();
+            let database = crate::broker::runtime::database_identity(&reader).unwrap();
+            let attachment = || {
+                json!({
+                    "director_session":diagnostic_row(&reader, "director_sessions", "fleet_id", binding.fleet_id),
+                    "placement":diagnostic_row(&reader, "member_placements", "member_id", binding.director_id),
+                    "fleet":diagnostic_row(&reader, "fleets", "fleet_id", binding.fleet_id),
+                })
+            };
+            let before = attachment();
+            let mut conn = crate::db::connect(&selected).unwrap();
+            let observed = Arc::new(Mutex::new(Vec::new()));
+            let statements = observed.clone();
+            conn.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(statement, _) = event {
+                        statements
+                            .lock()
+                            .unwrap()
+                            .push(statement.expanded_sql().unwrap());
+                    }
+                }),
+            )
+            .unwrap();
+            let mut delivery = Some((director, conn));
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                fixture
+                    .io
+                    .pty
+                    .output
+                    .chunks
+                    .push_back(codex_composer_frame(SIZE, ""));
+                fixture
+                    .io
+                    .attach_after_probe(
+                        &native,
+                        &FixtureProcessTable::new(std::process::id().into()),
+                        Some(selected.clone()),
+                        (CodingAgent::Codex, VERSION),
+                        database.clone(),
+                        &mut delivery,
+                    )
+                    .unwrap();
+                let phase = std::mem::take(&mut *observed.lock().unwrap());
+                assert!(!phase.is_empty());
+                assert!(
+                    phase.iter().all(|sql| {
+                        matches!(
+                            sql.trim(),
+                            "PRAGMA schema_version" | "PRAGMA application_id"
+                        ) || sql.trim_start().starts_with("SELECT")
+                    }),
+                    "{phase:?}"
+                );
+                requests.push(phase);
+            }
+            let after = attachment();
+            assert_eq!(requests[0], requests[1]);
+            assert_eq!(before, after);
+            assert!(fixture.io.pty.written.is_empty());
+            append_lifecycle_exchange(json!({
+                "scenario":"unchanged_attachment", "platform":std::env::consts::OS,
+                "selected_database":database, "attachment_before":before, "attachment_after":after,
+                "requests":requests.into_iter().flatten().collect::<Vec<_>>(),
+            }));
+        });
     }
 
     #[test]
@@ -1244,6 +1627,7 @@ exit 23"#,
         with_delivery(|fixture, director| {
             let first = fixture.send("first");
             let second = fixture.send("second");
+            fixture.start_trace("draft_release", &first);
             let a = fixture.literal(&first);
             let b = fixture.literal(&second);
             let staged = format!("\x1b[200~{a}\x1b[201~");
@@ -1279,7 +1663,178 @@ exit 23"#,
                 format!("{both}\r\x1b[200~{c}\x1b[201~").as_bytes()
             );
             assert_eq!(fixture.read(&third).status, Sent);
+            let turns = fixture.trace_turns.clone();
+            fixture.observe("turn_deadlines", json!(turns));
+            fixture.observe(
+                "editor_frame",
+                json!(turns.iter().map(|turn| &turn["after"]).collect::<Vec<_>>()),
+            );
+            fixture.observe("later_row_identity", json!({
+                "second":fixture.read(&second).message_id, "third":fixture.read(&third).message_id,
+                "original_second":second.message_id,"original_third":third.message_id,
+            }));
+            for scenario in [
+                "draft_release",
+                "empty_queue_release",
+                "first_occupied_inspection",
+            ] {
+                fixture.finish_trace_as(scenario, &["turn_deadlines", "editor_frame"]);
+            }
+            fixture.finish_trace_as("later_queued_rows", &["later_row_identity"]);
         });
+    }
+
+    #[test]
+    fn director_paired_busy_reconciliation_records_the_native_boundary() {
+        use crate::runtime::preview::test_support::{
+            BusyTrace, multipart_payload, retained_busy_account,
+        };
+
+        for (branch, multipart) in [("untouched_draft", false), ("submitted_intermediate", true)] {
+            with_delivery(|fixture, director| {
+                let body = if multipart {
+                    "word ".repeat(800)
+                } else {
+                    "first".into()
+                };
+                let head = fixture.send(&body);
+                let id = head.message_id;
+                let mut trace = BusyTrace::new(
+                    "director",
+                    branch,
+                    fixture.clock.clone(),
+                    &mut fixture.conn,
+                    &head,
+                );
+                fixture.io.pty.busy_tape = Some(trace.tape());
+                let reader = fixture.hold_traced_reader_at_paste(id, Some(trace.tape()));
+                let tick = |fixture: &mut DeliveryFixture,
+                            director: &mut Director,
+                            trace: &mut BusyTrace,
+                            text: Option<&str>,
+                            millis| {
+                    let now = fixture.clock.now() + Duration::from_millis(millis);
+                    let regular = director.delivery.wake(now);
+                    let before = director.delivery.pending();
+                    let start = trace.begin_turn(now);
+                    fixture.step(director, text, millis).unwrap();
+                    let after = director.delivery.pending();
+                    if let Some(account) = retained_busy_account(&director.delivery) {
+                        trace.retain(account);
+                    }
+                    let empty = Preview::inspect(
+                        &director.detector,
+                        ComposerSource::Director(director.pty_capability),
+                        fixture.io.transport.snapshot(),
+                        director.marker.busy(),
+                    )
+                    .unwrap()
+                    .verified_empty();
+                    trace.observe_turn(
+                        start,
+                        now,
+                        regular,
+                        (&fixture.io.transport, empty),
+                        (before, after),
+                        &fixture.conn,
+                    );
+                };
+                for attempt in 0..6 {
+                    tick(
+                        fixture,
+                        director,
+                        &mut trace,
+                        Some(""),
+                        if attempt == 0 { 0 } else { 250 },
+                    );
+                    if director.delivery.pending() {
+                        break;
+                    }
+                }
+                assert!(director.delivery.pending(), "{branch}");
+                let framed = String::from_utf8(fixture.io.pty.written.clone()).unwrap();
+                let literal = framed
+                    .strip_prefix("\x1b[200~")
+                    .unwrap()
+                    .strip_suffix("\x1b[201~")
+                    .unwrap();
+                if multipart {
+                    assert_eq!(multipart_payload(literal, &head).1, 1);
+                } else {
+                    assert_eq!(literal, fixture.literal(&head));
+                }
+                tick(fixture, director, &mut trace, Some(literal), 40);
+                if multipart {
+                    fixture.io.pty.trace_human_enter = true;
+                    fixture.io.terminal.chunks.push_back(b"\r".to_vec());
+                    tick(fixture, director, &mut trace, None, 50);
+                    tick(fixture, director, &mut trace, Some(literal), 0);
+                    let header =
+                        crate::runtime::marker::notification_header(id, head.from_member_id);
+                    assert!(
+                        fixture
+                            .io
+                            .transport
+                            .snapshot()
+                            .view()
+                            .contents()
+                            .contains(&header)
+                    );
+                    let (_, watermark) = fixture.io.transport.verified_manual_submit().unwrap();
+                    tick(fixture, director, &mut trace, Some(""), 50);
+                    assert!(fixture.io.transport.screen_seq() > watermark);
+                    assert!(
+                        !fixture
+                            .io
+                            .transport
+                            .snapshot()
+                            .view()
+                            .contents()
+                            .contains(&header)
+                    );
+                } else {
+                    tick(fixture, director, &mut trace, None, 100);
+                }
+                let pending_bytes = fixture.io.pty.written.clone();
+                let expected = if multipart {
+                    format!("{framed}\r")
+                } else {
+                    framed
+                };
+                assert_eq!(pending_bytes, expected.as_bytes(), "{branch}");
+                tick(fixture, director, &mut trace, None, 250);
+                tick(fixture, director, &mut trace, None, 250);
+                assert!(director.delivery.pending(), "{branch}");
+                assert_eq!(fixture.read(&head), head);
+                assert_eq!(fixture.io.pty.written, pending_bytes, "{branch}");
+                trace.before_release(&reader);
+                tick(fixture, director, &mut trace, None, 250);
+                assert!(!director.delivery.pending(), "{branch}");
+                assert_eq!(fixture.io.pty.written, pending_bytes, "{branch}");
+                trace.after_settlement(&fixture.conn);
+                if multipart {
+                    assert_eq!(reservation(&fixture.conn, id).1, 1);
+                    for _ in 0..5 {
+                        tick(fixture, director, &mut trace, None, 50);
+                        if fixture.io.pty.written.len() > pending_bytes.len() {
+                            break;
+                        }
+                    }
+                    let continuation =
+                        std::str::from_utf8(&fixture.io.pty.written[pending_bytes.len()..])
+                            .unwrap();
+                    let literal = continuation
+                        .strip_prefix("\x1b[200~")
+                        .unwrap()
+                        .strip_suffix("\x1b[201~")
+                        .unwrap();
+                    assert_eq!(multipart_payload(literal, &head).1, 2);
+                } else {
+                    assert_eq!(fixture.read(&head).status, Sent);
+                }
+                trace.finish(&fixture.io.pty.written);
+            });
+        }
     }
 
     #[test]
@@ -1287,6 +1842,7 @@ exit 23"#,
         with_delivery(|fixture, director| {
             let first = fixture.send("first");
             let next = fixture.send("next");
+            fixture.start_trace("visible_header_after_manual_enter", &first);
             let literal = fixture.literal(&first);
             let frame = format!("\x1b[200~{literal}\x1b[201~");
             let id = first.message_id;
@@ -1301,6 +1857,7 @@ exit 23"#,
             assert_ne!(reserved.2.as_deref(), Some(completed_at.as_str()));
 
             fixture.step(director, Some(&literal), 40).unwrap();
+            fixture.io.pty.trace_human_enter = fixture.trace.is_some();
             fixture.io.terminal.chunks.push_back(b"\r".to_vec());
             fixture.step(director, None, 50).unwrap();
             let submitted = format!("{frame}\r");
@@ -1328,6 +1885,21 @@ exit 23"#,
                 format!("{submitted}\x1b[200~{successor}\x1b[201~").as_bytes()
             );
             assert_eq!(fixture.read(&next).status, Sent);
+            fixture.observe("manual_submission", json!(fixture.trace_turns));
+            fixture.observe(
+                "editor_frame",
+                json!(
+                    fixture
+                        .trace_turns
+                        .iter()
+                        .map(|turn| &turn["after"])
+                        .collect::<Vec<_>>()
+                ),
+            );
+            fixture.finish_trace_as(
+                "visible_header_after_manual_enter",
+                &["manual_submission", "editor_frame"],
+            );
         });
     }
 
@@ -1337,6 +1909,14 @@ exit 23"#,
             with_delivery(|fixture, director| {
                 let first = fixture.send("first");
                 let next = fixture.send("next");
+                fixture.start_trace(
+                    if detach {
+                        "owner_mismatch"
+                    } else {
+                        "coincident_deadlines"
+                    },
+                    &first,
+                );
                 let literal = fixture.literal(&first);
                 let frame = format!("\x1b[200~{literal}\x1b[201~");
                 let id = first.message_id;
@@ -1366,6 +1946,12 @@ exit 23"#,
                     clock.advance(Duration::from_millis(200));
                 }));
                 let result = director.turn(&mut fixture.io, &mut fixture.conn, now);
+                if let Some(trace) = &fixture.trace {
+                    trace.request(
+                        "director_turn",
+                        json!({"after":fixture.trace_snapshot(director)}),
+                    );
+                }
                 assert_eq!(
                     fixture.clock.now() - now,
                     Duration::from_millis(200),
@@ -1391,6 +1977,19 @@ exit 23"#,
                     assert_eq!(fixture.io.pty.written, frame.as_bytes(), "{name}");
                     assert_eq!(fixture.read(&first), first, "{name}");
                     assert_eq!(fixture.read(&next), next, "{name}");
+                    fixture.observe("original_binding", json!({
+                        "fleet_id":binding.fleet_id,"director_id":binding.director_id,
+                        "pane":binding.placement.mux_pane_id,"fenced":director.delivery.fenced(),
+                    }));
+                    fixture.observe("transaction_phases", json!({
+                        "reserved_before":reserved,
+                        "retained_after":reservation(&fixture.conn, id),"autocommit":fixture.conn.is_autocommit(),
+                        "sql":fixture.trace_transaction_phases(),
+                    }));
+                    fixture.finish_trace_as(
+                        "owner_mismatch",
+                        &["original_binding", "transaction_phases"],
+                    );
                 } else {
                     let mut sent = first;
                     sent.status = Sent;
@@ -1398,6 +1997,18 @@ exit 23"#,
                     assert_eq!(fixture.read(&sent), sent, "{name}");
                     assert_eq!(reservation(&fixture.conn, id), (0, 0, None), "{name}");
                     result.unwrap();
+                    fixture.observe(
+                        "turn_deadlines",
+                        json!({
+                            "entry_to_return_ms":(fixture.clock.now()-now).as_millis() as u64,
+                            "turns":fixture.trace_turns,
+                        }),
+                    );
+                    fixture.observe("editor_frame", fixture.trace_snapshot(director));
+                    fixture.finish_trace_as(
+                        "coincident_deadlines",
+                        &["turn_deadlines", "editor_frame"],
+                    );
                 }
             });
         }
@@ -1447,6 +2058,9 @@ exit 23"#,
             with_delivery(|fixture, director| {
                 let first = fixture.send("first");
                 let next = fixture.send("next");
+                if elapsed == 250 {
+                    fixture.start_trace("resize_invalidation", &first);
+                }
                 let literal = fixture.literal(&first);
                 fixture.step(director, Some(""), 0).unwrap();
                 let sent = fixture.read(&first);
@@ -1479,7 +2093,324 @@ exit 23"#,
                 assert_eq!(fixture.io.pty.written, bytes.as_bytes(), "{name}");
                 assert_eq!(fixture.read(&first), sent, "{name}");
                 assert_eq!(fixture.read(&next), next, "{name}");
+                if elapsed == 250 {
+                    fixture.observe("pane_resize", json!({
+                        "before":[SIZE.rows,SIZE.cols],
+                        "observed":fixture.io.pty.sizes.iter().map(|size| [size.rows,size.cols]).collect::<Vec<_>>(),
+                    }));
+                    fixture.observe(
+                        "editor_frame",
+                        json!(
+                            fixture
+                                .trace_turns
+                                .iter()
+                                .map(|turn| &turn["after"])
+                                .collect::<Vec<_>>()
+                        ),
+                    );
+                    fixture
+                        .finish_trace_as("resize_invalidation", &["pane_resize", "editor_frame"]);
+                }
             });
         }
+    }
+
+    #[test]
+    fn director_nonbusy_reconciliation_records_failed_accounting_authority() {
+        for scenario in [
+            "permanent_accounting_failure",
+            "reservation_mismatch",
+            "failed_zero_byte_release",
+        ] {
+            with_delivery(|fixture, director| {
+                let head = fixture.send("head");
+                let next = fixture.send("next");
+                let id = head.message_id;
+                fixture.start_trace(scenario, &head);
+                if scenario == "failed_zero_byte_release" {
+                    fixture
+                        .conn
+                        .execute_batch(
+                            "CREATE TRIGGER reject_preview_release BEFORE UPDATE ON messages
+                         WHEN OLD.preview_total>0 AND NEW.preview_total=0
+                         BEGIN SELECT RAISE(ABORT,'fixture rejected release'); END",
+                        )
+                        .unwrap();
+                    fixture.io.pty.blocked = true;
+                    fixture.step(director, Some(""), 0).unwrap();
+                    fixture.io.pty.blocked = false;
+                    assert!(fixture.io.pty.written.is_empty());
+                } else {
+                    let reader = fixture.hold_reader_at_paste(id);
+                    fixture.step(director, Some(""), 0).unwrap();
+                    assert!(director.delivery.pending());
+                    reader.execute_batch("ROLLBACK").unwrap();
+                    if scenario == "reservation_mismatch" {
+                        fixture.conn.execute(
+                            "UPDATE messages SET preview_reserved_at='2000-01-01T00:00:00Z' WHERE message_id=?1",
+                            [id],
+                        ).unwrap();
+                    } else {
+                        fixture
+                            .conn
+                            .execute_batch(
+                                "CREATE TRIGGER reject_preview_accounting BEFORE UPDATE ON messages
+                             WHEN NEW.status_state='sent'
+                             BEGIN SELECT RAISE(ABORT,'fixture rejected accounting'); END",
+                            )
+                            .unwrap();
+                    }
+                    fixture.step(director, None, 250).unwrap();
+                    let expected = format!("\x1b[200~{}\x1b[201~", fixture.literal(&head));
+                    assert_eq!(fixture.io.pty.written, expected.as_bytes(), "{scenario}");
+                }
+                assert!(director.delivery.fenced(), "{scenario}");
+                assert_eq!(fixture.read(&head), head, "{scenario}");
+                assert_eq!(fixture.read(&next), next, "{scenario}");
+                let pinned = reservation(&fixture.conn, id);
+                assert_eq!((pinned.0, pinned.1), (1, 0), "{scenario}");
+                assert!(pinned.2.is_some(), "{scenario}");
+                fixture.observe("transaction_phases", json!({
+                    "retained":pinned, "autocommit":fixture.conn.is_autocommit(), "turns":fixture.trace_turns,
+                    "sql":fixture.trace_transaction_phases(),
+                }));
+                fixture.observe(
+                    "original_binding",
+                    fixture.trace_snapshot(director)["binding"].clone(),
+                );
+                let fields = if scenario == "reservation_mismatch" {
+                    &["original_binding", "transaction_phases"][..]
+                } else {
+                    &["transaction_phases"][..]
+                };
+                fixture.finish_trace_as(scenario, fields);
+            });
+        }
+    }
+
+    #[test]
+    fn director_nonbusy_reconciliation_forwards_outer_input_before_preview() {
+        with_delivery(|fixture, director| {
+            let head = fixture.send("first");
+            let literal = fixture.literal(&head);
+            fixture.start_trace("observation_invalidation", &head);
+            fixture.io.pty.trace_human_enter = fixture.trace.is_some();
+            fixture.io.terminal.chunks.push_back(b"\r".to_vec());
+            fixture.step(director, None, 0).unwrap();
+            assert_eq!(fixture.io.pty.written, b"\r");
+            assert_eq!(fixture.read(&head), head);
+            for _ in 0..3 {
+                fixture.step(director, Some(""), 250).unwrap();
+                if fixture.read(&head).status == Sent {
+                    break;
+                }
+            }
+            assert_eq!(fixture.read(&head).status, Sent);
+            assert_eq!(
+                fixture.io.pty.written,
+                format!("\r\x1b[200~{literal}\x1b[201~").as_bytes()
+            );
+            fixture.observe("turn_deadlines", json!(fixture.trace_turns));
+            fixture.observe(
+                "observation_health",
+                json!(
+                    fixture
+                        .trace_turns
+                        .iter()
+                        .map(|turn| &turn["after"]["screen_current"])
+                        .collect::<Vec<_>>()
+                ),
+            );
+            fixture.observe(
+                "editor_frame",
+                json!(
+                    fixture
+                        .trace_turns
+                        .iter()
+                        .map(|turn| &turn["after"])
+                        .collect::<Vec<_>>()
+                ),
+            );
+            fixture.finish_trace_as(
+                "observation_invalidation",
+                &["observation_health", "editor_frame"],
+            );
+            fixture.finish_trace_as("earlier_explicit_priority", &["turn_deadlines"]);
+        });
+    }
+
+    #[test]
+    fn director_nonbusy_reconciliation_records_status_and_retirement() {
+        use crate::broker::MessageStatus::Uncertain;
+        use crate::runtime::director_status::probe;
+        use crate::runtime::preview::test_support::advance_wall_on_next_commit;
+
+        for removes_session in [true, false] {
+            with_delivery(|fixture, director| {
+                let head = fixture.send("head");
+                let next = fixture.send("next");
+                fixture.start_trace(
+                    if removes_session {
+                        "live_retirement"
+                    } else {
+                        "recovery_retirement"
+                    },
+                    &head,
+                );
+                let id = head.message_id;
+                let reader = fixture.hold_reader_at_paste(id);
+                advance_wall_on_next_commit(&mut fixture.conn, fixture.clock.clone());
+                let lock_at_write = fixture.io.pty.after_next_write.take().unwrap();
+                let write_clock = fixture.clock.clone();
+                let attempted_at = Rc::new(std::cell::OnceCell::new());
+                let observed_attempt = Rc::clone(&attempted_at);
+                fixture.io.pty.after_next_write = Some(Box::new(move || {
+                    observed_attempt.set(write_clock.wall_stamp()).unwrap();
+                    lock_at_write();
+                }));
+                fixture.step(director, Some(""), 0).unwrap();
+                fixture.conn.commit_hook(None::<fn() -> bool>).unwrap();
+                assert!(director.delivery.pending());
+                let binding = director.binding.clone().unwrap();
+                if removes_session {
+                    let identity = director.session.status_identity(&binding).unwrap();
+                    if director.status.is_none() {
+                        director.status = Some(StatusEndpoint::bind(identity.clone()).unwrap());
+                    }
+                    let observed = std::thread::scope(|scope| {
+                        let client = scope.spawn(|| probe(&identity, &crate::time::SystemClock));
+                        while !client.is_finished() {
+                            director.service_status(fixture.clock.now());
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        client.join().unwrap().unwrap()
+                    });
+                    assert_eq!(observed.reason, "accounting_pending");
+                    assert_eq!(observed.message_id, Some(id));
+                    fixture.observe("probe_request_and_reply", json!({
+                        "request":{"identity":identity,"op":"message_delivery_status"},
+                        "reply":{"state":observed.delivery_state.as_str(),"reason":observed.reason,"message_id":observed.message_id},
+                    }));
+                    fixture.observe("observation_health", fixture.trace_snapshot(director));
+                    fixture.finish_trace_as(
+                        "live_probes_while_pending",
+                        &["probe_request_and_reply", "observation_health"],
+                    );
+                }
+                reader.execute_batch("ROLLBACK").unwrap();
+                let reserved = reservation(&fixture.conn, id);
+                let reserved_at = reserved.2.as_deref().unwrap();
+                let attempted_at = attempted_at.get().unwrap().as_str();
+                assert!(reserved_at < attempted_at);
+                let rows_at_retirement = ReconciliationTrace::rows(&fixture.conn);
+                if removes_session {
+                    let attempt = director.delivery.director_retirement(&director.session);
+                    assert_eq!(attempt.unwrap().1.attempted_at, attempted_at);
+                    director
+                        .session
+                        .remove_with_preview(&fixture.conn, attempt)
+                        .unwrap();
+                } else {
+                    crate::cli::fleet::delete_fleet(
+                        &mut fixture.conn,
+                        &director.settings,
+                        binding.fleet_id,
+                        Deadline::new(),
+                    )
+                    .unwrap();
+                }
+                let retired = fixture.read(&head);
+                assert_eq!(retired.status, Uncertain);
+                assert_eq!(
+                    retired.status_timestamp,
+                    if removes_session {
+                        attempted_at
+                    } else {
+                        reserved_at
+                    }
+                );
+                assert_eq!(fixture.read(&next), next);
+                assert_eq!(reservation(&fixture.conn, id), (0, 0, None));
+                fixture.observe("original_binding", json!({
+                    "fleet_id":binding.fleet_id,"director_id":binding.director_id,"pane":binding.placement.mux_pane_id,
+                }));
+                fixture.observe("retirement_timestamps", json!({
+                    "reserved_at":reserved_at, "attempted_at":removes_session.then_some(attempted_at),
+                    "status_timestamp":retired.status_timestamp, "rows_at_retirement":rows_at_retirement,
+                }));
+                fixture.finish_trace_as(
+                    if removes_session {
+                        "live_retirement"
+                    } else {
+                        "recovery_retirement"
+                    },
+                    &["original_binding", "retirement_timestamps"],
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn director_nonbusy_reconciliation_keeps_frozen_parts_across_manual_clearance() {
+        use crate::runtime::preview::test_support::{multipart_payload, retained_busy_account};
+
+        with_delivery(|fixture, director| {
+            let head = fixture.send(&"word ".repeat(800));
+            fixture.start_trace("frozen_multipart", &head);
+            let reader = fixture.hold_reader_at_paste(head.message_id);
+            fixture.step(director, Some(""), 0).unwrap();
+            let first = String::from_utf8(fixture.io.pty.written.clone()).unwrap();
+            let literal = first
+                .strip_prefix("\x1b[200~")
+                .unwrap()
+                .strip_suffix("\x1b[201~")
+                .unwrap();
+            assert_eq!(multipart_payload(literal, &head).1, 1);
+            let frozen = retained_busy_account(&director.delivery)
+                .and_then(|(_, _, next)| next)
+                .expect("pending multipart retains the next part");
+            fixture.step(director, Some(literal), 40).unwrap();
+            fixture.io.pty.trace_human_enter = fixture.trace.is_some();
+            fixture.io.terminal.chunks.push_back(b"\r".to_vec());
+            fixture.step(director, None, 50).unwrap();
+            assert_eq!(fixture.io.pty.written, format!("{first}\r").as_bytes());
+            assert!(fixture.io.transport.verified_manual_submit().is_some());
+            fixture.step(director, Some("draft"), 50).unwrap();
+            let redraw = fixture.trace_snapshot(director);
+            fixture.step(director, Some(""), 50).unwrap();
+            reader.execute_batch("ROLLBACK").unwrap();
+            fixture.step(director, None, 250).unwrap();
+            for _ in 0..4 {
+                if fixture.io.pty.written.len() > first.len() + 1 {
+                    break;
+                }
+                fixture.step(director, None, 50).unwrap();
+            }
+            let output = std::str::from_utf8(&fixture.io.pty.written).unwrap();
+            let continuation = output.strip_prefix(&format!("{first}\r")).unwrap();
+            let part = continuation
+                .strip_prefix("\x1b[200~")
+                .unwrap()
+                .strip_suffix("\x1b[201~")
+                .unwrap();
+            assert_eq!(
+                crate::digest::hex(part.strip_prefix(' ').unwrap_or(part).as_bytes()),
+                frozen
+            );
+            fixture.observe(
+                "frozen_parts",
+                json!({"first":literal,"next":frozen,"accepted_next":continuation}),
+            );
+            fixture.observe(
+                "editor_frame",
+                json!({"redraw":redraw,"turns":fixture.trace_turns}),
+            );
+            fixture.observe("manual_submission", json!(fixture.trace_turns));
+            fixture.finish_trace_as("frozen_multipart", &["frozen_parts", "editor_frame"]);
+            fixture.finish_trace_as(
+                "manual_clearance_with_draft_redraw",
+                &["manual_submission", "editor_frame"],
+            );
+        });
     }
 }

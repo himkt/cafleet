@@ -1630,11 +1630,23 @@ mod tests {
                 reconcile_receipt_with_host(conn, &settings, id, mode, evidence, deadline, host)
             };
             let evidence = "é".repeat(1024);
-            for invalid in ["two\nlines", &format!("{evidence}x")] {
+            assert_eq!(evidence.len(), 2048);
+            let oversized = format!("{evidence}x");
+            assert_eq!(oversized.len(), 2049);
+            let invalid_references = [
+                ("interior LF", "two\nlines"),
+                ("2049 UTF-8 bytes", oversized.as_str()),
+            ];
+            for (name, invalid) in invalid_references {
                 let failure = reconcile(conn, Submitted, invalid, &mut Probe::default())
                     .expect_err("invalid evidence is rejected before any host call");
-                assert_eq!(failure.source.exit_code(), 2);
-                assert_eq!(current(), original);
+                assert_eq!(failure.source.exit_code(), 2, "{name}");
+                assert_eq!(
+                    failure.source.message(),
+                    "a nonblank evidence reference of 1-2048 UTF-8 bytes without control characters is required",
+                    "{name}"
+                );
+                assert_eq!(current(), original, "{name}");
             }
             let cases = [("wrong id", 1), ("false settlement", 2), ("live", 3)];
             for (name, steps) in cases {
@@ -1656,6 +1668,7 @@ mod tests {
                     }
                     if action == "reconcile" {
                         assert_eq!(wire["expected_state"], "accepted", "{name}");
+                        assert_eq!(wire["evidence_ref"], evidence.as_str(), "{name}");
                         if steps == 2 {
                             return Ok(InputControlReply::Receipt(ReceiptReply::Settled {
                                 input_id: id,

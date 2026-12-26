@@ -825,6 +825,594 @@ fn settle_reservation(
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use crate::runtime::Transport;
+    use crate::time::{Clock, test_support::TestClock};
+    use rusqlite::Connection;
+    use serde_json::{Value, json};
+    use std::io;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone)]
+    pub(crate) struct BusyTape {
+        events: Arc<Mutex<Vec<Value>>>,
+        clock: Arc<TestClock>,
+        start: Instant,
+    }
+
+    impl BusyTape {
+        fn push_at(&self, mut event: Value, now: Instant) {
+            let mut tape = self.events.lock().unwrap();
+            event["ordinal"] = json!(tape.len());
+            event["monotonic_ms"] =
+                json!(now.saturating_duration_since(self.start).as_millis() as u64);
+            tape.push(event);
+        }
+
+        fn push(&self, event: Value) {
+            self.push_at(event, self.clock.now());
+        }
+
+        fn len(&self) -> usize {
+            self.events.lock().unwrap().len()
+        }
+
+        fn since(&self, start: usize) -> Vec<Value> {
+            self.events.lock().unwrap()[start..].to_vec()
+        }
+
+        pub(crate) fn reader_locked(&self) {
+            self.push(json!({"kind":"reader_locked"}));
+        }
+
+        pub(crate) fn pty(&self, bytes: &[u8], result: &io::Result<usize>, human: bool) {
+            let (accepted, outcome) = match result {
+                Ok(count) => (*count, "accepted"),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => (0, "no_io"),
+                Err(_) => (0, "failed"),
+            };
+            self.push(json!({
+                "kind":"pty_attempt", "target":if human {"human"} else if bytes == b"\r" {"submit"} else {"literal"},
+                "bytes_hex":crate::digest::hex(bytes),
+                "accepted":accepted, "result":outcome,
+            }));
+        }
+
+        fn observe_sql(&self, conn: &mut Connection, message: i64) {
+            use rusqlite::trace::{TraceEvent, TraceEventCodes};
+            let trace = self.clone();
+            conn.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(statement, _) = event {
+                        let sql = statement
+                            .expanded_sql()
+                            .expect("SQL trace includes expanded SQL");
+                        let sql = sql.trim().trim_end_matches(';');
+                        let kind = match sql {
+                            "BEGIN IMMEDIATE" => "begin",
+                            "COMMIT" => "commit_attempt",
+                            "ROLLBACK" => "rollback_attempt",
+                            _ if sql.starts_with("UPDATE messages") => "message_update_attempt",
+                            _ => return,
+                        };
+                        trace.push(json!({"kind":kind,"sql":sql}));
+                    }
+                }),
+            )
+            .unwrap();
+            let trace = self.clone();
+            conn.update_hook(Some(move |_, _: &str, table: &str, row| {
+                if table == "messages" && row == message {
+                    trace.push(json!({"kind":"message_updated","id":row,"updated_rows":1}));
+                }
+            }))
+            .unwrap();
+            let trace = self.clone();
+            conn.rollback_hook(Some(move || {
+                trace.push(json!({"kind":"rollback_observed"}))
+            }))
+            .unwrap();
+        }
+    }
+
+    pub(in crate::runtime) fn advance_wall_on_next_commit(
+        conn: &mut Connection,
+        clock: Arc<TestClock>,
+    ) {
+        let mut clock = Some(clock);
+        conn.commit_hook(Some(move || {
+            if let Some(clock) = clock.take() {
+                clock.advance_wall(Duration::from_secs(1));
+            }
+            false
+        }))
+        .unwrap();
+    }
+
+    pub(in crate::runtime) struct ReconciliationTrace {
+        id: String,
+        role: &'static str,
+        scenario: &'static str,
+        directory: std::path::PathBuf,
+        tape: BusyTape,
+        rows_before: Vec<Value>,
+        observations: serde_json::Map<String, Value>,
+    }
+
+    impl ReconciliationTrace {
+        pub(in crate::runtime) fn new(
+            role: &'static str,
+            scenario: &'static str,
+            clock: Arc<TestClock>,
+            conn: &mut Connection,
+            message: &crate::broker::MessageRecord,
+        ) -> Option<Self> {
+            let directory = std::env::var_os("CAFLEET_RECONCILIATION_EVIDENCE")?.into();
+            let rows_before = Self::rows(conn);
+            let tape = BusyTape {
+                events: Arc::new(Mutex::new(Vec::new())),
+                start: clock.now(),
+                clock,
+            };
+            tape.observe_sql(conn, message.message_id);
+            Some(Self {
+                id: format!("{role}_{scenario}"),
+                role,
+                scenario,
+                directory,
+                tape,
+                rows_before,
+                observations: serde_json::Map::new(),
+            })
+        }
+
+        pub(in crate::runtime) fn tape(&self) -> BusyTape {
+            self.tape.clone()
+        }
+
+        pub(in crate::runtime) fn share(
+            role: &'static str,
+            scenario: &'static str,
+            tape: BusyTape,
+            conn: &Connection,
+        ) -> Option<Self> {
+            let directory = std::env::var_os("CAFLEET_RECONCILIATION_EVIDENCE")?.into();
+            Some(Self {
+                id: format!("{role}_{scenario}"),
+                role,
+                scenario,
+                directory,
+                tape,
+                rows_before: Self::rows(conn),
+                observations: serde_json::Map::new(),
+            })
+        }
+
+        pub(in crate::runtime) fn request(&self, kind: &str, detail: Value) {
+            self.tape.push(json!({"kind":kind,"detail":detail}));
+        }
+
+        pub(in crate::runtime) fn transaction_phases(&self) -> Value {
+            json!(
+                self.tape
+                    .since(0)
+                    .into_iter()
+                    .filter(|event| matches!(
+                        event["kind"].as_str(),
+                        Some(
+                            "begin"
+                                | "message_update_attempt"
+                                | "message_updated"
+                                | "commit_attempt"
+                                | "rollback_attempt"
+                                | "rollback_observed"
+                        )
+                    ))
+                    .collect::<Vec<_>>()
+            )
+        }
+
+        pub(in crate::runtime) fn observe(&mut self, name: &str, value: Value) {
+            assert!(
+                self.observations.insert(name.into(), value).is_none(),
+                "{name}"
+            );
+        }
+
+        pub(in crate::runtime) fn rows(writer: &Connection) -> Vec<Value> {
+            let reader = Connection::open(writer.path().expect("file-backed evidence")).unwrap();
+            let mut query = reader.prepare(
+                "SELECT message_id,from_member_id,to_member_id,created_at,status_state,status_timestamp,
+                        text,preview_total,preview_written,preview_reserved_at
+                 FROM messages ORDER BY message_id",
+            ).unwrap();
+            query.query_map([], |row| Ok(json!({
+                "id":row.get::<_,i64>(0)?, "sender":row.get::<_,i64>(1)?, "recipient":row.get::<_,i64>(2)?,
+                "created_at":row.get::<_,String>(3)?, "status":row.get::<_,String>(4)?,
+                "status_timestamp":row.get::<_,String>(5)?, "text":row.get::<_,String>(6)?,
+                "preview_total":row.get::<_,i64>(7)?, "preview_written":row.get::<_,i64>(8)?,
+                "preview_reserved_at":row.get::<_,Option<String>>(9)?,
+            }))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+        }
+
+        pub(in crate::runtime) fn finish(&self, writer: &Connection, child: &[u8]) {
+            self.write(&self.id, self.scenario, &self.observations, writer, child);
+        }
+
+        pub(in crate::runtime) fn finish_as(
+            &self,
+            scenario: &str,
+            observation_names: &[&str],
+            writer: &Connection,
+            child: &[u8],
+        ) {
+            let observations = observation_names
+                .iter()
+                .map(|&name| (name.to_owned(), self.observations[name].clone()))
+                .collect();
+            self.write(
+                &format!("{}_{scenario}", self.role),
+                scenario,
+                &observations,
+                writer,
+                child,
+            );
+        }
+
+        fn write(
+            &self,
+            id: &str,
+            scenario: &str,
+            observations: &serde_json::Map<String, Value>,
+            writer: &Connection,
+            child: &[u8],
+        ) {
+            use std::io::Write;
+
+            let events = self.tape.since(0);
+            let mut requests = Vec::new();
+            let mut attempts = Vec::new();
+            let mut accepted = String::new();
+            for event in events {
+                let kind = event["kind"].as_str().unwrap();
+                if kind == "pty_attempt" {
+                    let bytes = event["bytes_hex"].as_str().unwrap();
+                    let count = event["accepted"].as_u64().unwrap() as usize;
+                    accepted.push_str(&bytes[..count * 2]);
+                    attempts.push(json!({
+                        "ordinal":event["ordinal"],"target":event["target"],
+                        "bytes_hex":bytes,"accepted":count,"result":event["result"],
+                    }));
+                } else {
+                    let detail = event.get("detail").cloned().unwrap_or(event.clone());
+                    requests.push(json!({"ordinal":event["ordinal"],"kind":kind,"detail":detail}));
+                }
+            }
+            assert_eq!(accepted, crate::digest::hex(child), "{id}");
+            let record = json!({
+                "id":id,"role":self.role,"scenario":scenario,"requests":requests,
+                "pty_attempts":attempts,"child_bytes_hex":accepted,"rows_before":self.rows_before,
+                "rows_after":Self::rows(writer),"observations":observations,
+            });
+            let path = self.directory.join(format!("{id}.jsonl"));
+            let mut output = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .unwrap();
+            serde_json::to_writer(&mut output, &record).unwrap();
+            output.write_all(b"\n").unwrap();
+        }
+    }
+
+    pub(crate) struct BusyTrace {
+        role: &'static str,
+        branch: &'static str,
+        start: Instant,
+        tape: BusyTape,
+        turns: Vec<Value>,
+        before: Option<Value>,
+        after: Option<Value>,
+        completed_at: Option<String>,
+        message: i64,
+        header: String,
+        journal_mode: String,
+        account: Option<Value>,
+        frozen_initial_hex: Option<String>,
+        frozen_next_hex: Option<String>,
+    }
+
+    impl BusyTrace {
+        pub(crate) fn new(
+            role: &'static str,
+            branch: &'static str,
+            clock: Arc<TestClock>,
+            conn: &mut Connection,
+            message: &crate::broker::MessageRecord,
+        ) -> Self {
+            let start = clock.now();
+            let tape = BusyTape {
+                events: Arc::new(Mutex::new(Vec::new())),
+                clock,
+                start,
+            };
+            conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+            tape.observe_sql(conn, message.message_id);
+            Self {
+                role,
+                branch,
+                start,
+                tape,
+                turns: Vec::new(),
+                before: None,
+                after: None,
+                completed_at: None,
+                message: message.message_id,
+                header: crate::runtime::marker::notification_header(
+                    message.message_id,
+                    message.from_member_id,
+                ),
+                journal_mode: conn
+                    .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                    .unwrap(),
+                account: None,
+                frozen_initial_hex: None,
+                frozen_next_hex: None,
+            }
+        }
+
+        pub(crate) fn tape(&self) -> BusyTape {
+            self.tape.clone()
+        }
+
+        pub(crate) fn begin_turn(&self, now: Instant) -> usize {
+            let start = self.tape.len();
+            self.tape.push_at(json!({"kind":"turn"}), now);
+            start
+        }
+
+        pub(crate) fn observe_turn(
+            &mut self,
+            start: usize,
+            now: Instant,
+            regular_deadline: Instant,
+            (transport, editor_empty): (&Transport, bool),
+            pending: (bool, bool),
+            writer: &Connection,
+        ) {
+            let events = self.tape.since(start);
+            if events
+                .iter()
+                .any(|event| event["kind"] == "rollback_observed")
+            {
+                assert!(writer.is_autocommit());
+                self.tape.push(json!({"kind":"rollback_autocommit"}));
+            }
+            let attempts: Vec<_> = events
+                .iter()
+                .filter(|event| event["kind"] == "pty_attempt")
+                .map(|event| {
+                    json!({
+                        "target":event["target"],"bytes_hex":event["bytes_hex"],
+                        "accepted":event["accepted"],"result":event["result"],
+                    })
+                })
+                .collect();
+            let snapshot = transport.snapshot();
+            let screen = snapshot.view().contents();
+            let header = screen.contains(&self.header);
+            let healthy = transport.observation_complete() && transport.preview_screen_current();
+            let accounts = if pending.0 || pending.1 {
+                self.observed_account(&self.tape.since(start), pending.1)
+                    .map(|phases| vec![phases])
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            self.turns.push(json!({
+                "monotonic_ms":now.duration_since(self.start).as_millis() as u64,
+                "regular_deadline_ms":regular_deadline.saturating_duration_since(self.start).as_millis() as u64,
+                "ordinal":events[0]["ordinal"],"pending_before":pending.0,"pending_after":pending.1,
+                "screen_seq":snapshot.screen_seq,"editor":screen,"matching_header":header,
+                "verified_submit_seq":transport.verified_manual_submit().map(|(_, boundary)| boundary),
+                "cleared":healthy && editor_empty,"healthy":healthy,
+                "pty_attempts":attempts,"accounts":accounts,
+            }));
+        }
+
+        fn observed_account(&self, events: &[Value], busy: bool) -> Option<Vec<Value>> {
+            let accounting = events.iter().position(|event| {
+                event["kind"] == "message_update_attempt"
+                    && event["sql"]
+                        .as_str()
+                        .unwrap()
+                        .contains("status_state=COALESCE")
+            })?;
+            let account = self
+                .account
+                .as_ref()
+                .expect("accounting has retained its request");
+            let sql = events[accounting]["sql"].as_str().unwrap();
+            let recipient = account["recipient"].as_i64().unwrap();
+            let id = account["id"].as_i64().unwrap();
+            let total = account["total"].as_i64().unwrap();
+            let written = account["written"].as_i64().unwrap();
+            let reserved_at = account["reserved_at"].as_str().unwrap();
+            let timestamp = if written + 1 == total {
+                let completed_at = account["completed_at"].as_str().unwrap();
+                format!("status_timestamp=COALESCE('{completed_at}',")
+            } else {
+                "status_timestamp=COALESCE(NULL,".to_owned()
+            };
+            for field in [
+                format!("WHERE message_id={id} AND message_id="),
+                format!("WHERE to_member_id={recipient} AND status_state='queued'"),
+                format!("AND preview_total={total} AND preview_written={written}"),
+                format!("AND preview_reserved_at='{reserved_at}'"),
+                timestamp,
+            ] {
+                assert!(sql.contains(&field), "missing {field} in {sql}");
+            }
+            let mut before = events[..accounting].iter().rev();
+            let begin = before.find(|event| event["kind"] == "begin").unwrap();
+            let mut after = events[accounting + 1..].iter();
+            let updated = after
+                .find(|event| event["kind"] == "message_updated")
+                .unwrap();
+            let commit = after
+                .find(|event| event["kind"] == "commit_attempt")
+                .unwrap();
+            let phase = |event: &Value, kind| {
+                json!({
+                    "monotonic_ms":event["monotonic_ms"],"ordinal":event["ordinal"],"kind":kind,
+                })
+            };
+            let mut start = phase(begin, "begin");
+            start["wait_ms"] = json!(0);
+            let mut update = phase(updated, "update");
+            update["rows"] = updated["updated_rows"].clone();
+            if busy {
+                assert!(after.any(|event| event["kind"] == "rollback_observed"));
+                let rollback = events
+                    .iter()
+                    .find(|event| event["kind"] == "rollback_autocommit")
+                    .unwrap();
+                let mut failed = phase(commit, "commit_busy");
+                failed["autocommit"] = json!(false);
+                let mut rolled_back = phase(rollback, "rollback");
+                rolled_back["autocommit"] = json!(true);
+                Some(vec![start, update, failed, rolled_back])
+            } else {
+                assert!(!after.any(|event| event["kind"] == "rollback_observed"));
+                Some(vec![start, update, phase(commit, "committed")])
+            }
+        }
+
+        pub(crate) fn retain(&mut self, evidence: (Value, String, Option<String>)) {
+            if let Some(previous) = &self.account {
+                assert_eq!(previous, &evidence.0);
+                assert_eq!(self.frozen_initial_hex.as_ref(), Some(&evidence.1));
+                assert_eq!(self.frozen_next_hex, evidence.2);
+            } else {
+                self.account = Some(evidence.0);
+                self.frozen_initial_hex = Some(evidence.1);
+                self.frozen_next_hex = evidence.2;
+            }
+        }
+
+        pub(crate) fn before_release(&mut self, reader: &Connection) {
+            assert!(!reader.is_autocommit());
+            self.before = Some(self.row(reader));
+            self.completed_at = Some(
+                self.account.as_ref().expect("retained accounting")["completed_at"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+            reader.execute_batch("ROLLBACK").unwrap();
+            assert!(reader.is_autocommit());
+            self.tape.push(json!({"kind":"reader_unlocked"}));
+        }
+
+        pub(crate) fn after_settlement(&mut self, writer: &Connection) {
+            let reader = Connection::open(writer.path().expect("file-backed evidence")).unwrap();
+            self.after = Some(self.row(&reader));
+        }
+
+        fn row(&self, reader: &Connection) -> Value {
+            reader.query_row(
+                "SELECT message_id,from_member_id,to_member_id,created_at,status_state,status_timestamp,
+                        text,preview_total,preview_written,preview_reserved_at
+                 FROM messages WHERE message_id=?1",
+                [self.message],
+                |row| Ok(json!({
+                    "id":row.get::<_,i64>(0)?, "sender":row.get::<_,i64>(1)?, "recipient":row.get::<_,i64>(2)?,
+                    "created_at":row.get::<_,String>(3)?, "status":row.get::<_,String>(4)?,
+                    "status_timestamp":row.get::<_,String>(5)?, "text":row.get::<_,String>(6)?,
+                    "preview_total":row.get::<_,i64>(7)?, "preview_written":row.get::<_,i64>(8)?,
+                    "preview_reserved_at":row.get::<_,Option<String>>(9)?,
+                })),
+            ).unwrap()
+        }
+
+        pub(crate) fn finish(mut self, child: &[u8]) {
+            use std::io::Write;
+            let mut accepted = Vec::new();
+            for event in self
+                .tape
+                .since(0)
+                .iter()
+                .filter(|event| event["kind"] == "pty_attempt")
+            {
+                let bytes = event["bytes_hex"].as_str().unwrap().as_bytes();
+                let count = event["accepted"].as_u64().unwrap() as usize;
+                let (encoded, remainder) = bytes.as_chunks::<2>();
+                assert!(remainder.is_empty());
+                for byte in &encoded[..count] {
+                    accepted
+                        .push(u8::from_str_radix(std::str::from_utf8(byte).unwrap(), 16).unwrap());
+                }
+            }
+            assert_eq!(accepted, child);
+            let Some(directory) = std::env::var_os("CAFLEET_BUSY_EVIDENCE") else {
+                return;
+            };
+            let id = format!("{}_{}", self.role, self.branch);
+            let path = std::path::Path::new(&directory).join(format!("{id}.jsonl"));
+            let events = self.tape.since(0);
+            let boundary = |kind| {
+                let event = events.iter().find(|event| event["kind"] == kind).unwrap();
+                json!({"monotonic_ms":event["monotonic_ms"],"ordinal":event["ordinal"]})
+            };
+            let account = self
+                .account
+                .expect("retained reference for each observed retry");
+            for turn in &mut self.turns {
+                for phases in turn["accounts"].as_array_mut().unwrap() {
+                    let mut attempt = account.clone();
+                    attempt["phases"] = std::mem::take(phases);
+                    *phases = attempt;
+                }
+            }
+            let mut file = std::fs::File::create(path).unwrap();
+            writeln!(file, "{}", json!({
+                "id":id,"role":self.role,"branch":self.branch,"file_backed":true,
+                "journal_mode":self.journal_mode,"writer":1,"reader":2,
+                "reader_locked":boundary("reader_locked"),"reader_unlocked":boundary("reader_unlocked"),
+                "initial_hex":self.frozen_initial_hex.unwrap(),"continuation_hex":self.frozen_next_hex,
+                "turns":self.turns,
+                "durable_before":self.before.expect("reserved row reread on the independent reader"),
+                "durable_after":self.after.expect("settled row reread before continuation"),
+                "child_bytes_hex":crate::digest::hex(child),"completed_at":self.completed_at.unwrap(),
+            })).unwrap();
+        }
+    }
+
+    pub(in crate::runtime) fn retained_busy_account(
+        delivery: &super::DeliveryController,
+    ) -> Option<(Value, String, Option<String>)> {
+        let pending = delivery.pending.as_ref()?;
+        let reservation = &pending.write.evidence.reservation;
+        let index = usize::try_from(reservation.written + 1).unwrap();
+        let owner = delivery
+            .owner
+            .as_ref()
+            .expect("pending write retains its frozen plan");
+        let initial = crate::digest::hex(owner.plan.literal(index - 1).as_bytes());
+        let next = (index < owner.plan.len())
+            .then(|| crate::digest::hex(owner.plan.literal(index).as_bytes()));
+        Some((
+            json!({
+                "recipient":reservation.recipient, "id":reservation.message_id, "total":reservation.total,
+                "written":reservation.written, "reserved_at":pending.write.evidence.reserved_at,
+                "completed_at":pending.completed_at,
+            }),
+            initial,
+            next,
+        ))
+    }
+
     pub(crate) fn multipart_payload<'a>(
         literal: &'a str,
         message: &crate::broker::MessageRecord,
@@ -1300,7 +1888,11 @@ mod tests {
         };
         let frame = codex_composer_frame(size, "");
         for (name, body, fits_first) in [
-            ("CRLF crosses the fold budget", format!("{}\r\n", "a".repeat(16_383)), true),
+            (
+                "CRLF crosses the fold budget",
+                format!("{}\r\n", "a".repeat(16_383)),
+                true,
+            ),
             ("trailing scan hits the budget", " ".repeat(16_384), false),
         ] {
             let mut replay = Replay::new(CodingAgent::Codex, size);

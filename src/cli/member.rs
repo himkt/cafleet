@@ -2866,6 +2866,263 @@ exec /bin/sleep 8"#,
     }
 
     #[test]
+    #[ignore = "writes observed member-show diagnostics for the Lean replay"]
+    fn diagnostic_output_evidence() {
+        use crate::runtime::control::test_support::with_recorded_health_reply;
+        use crate::runtime::test_support::Fixture as RunnerFixture;
+
+        let destination =
+            std::env::var_os("CAFLEET_DIAGNOSTIC_EVIDENCE").expect("diagnostic evidence directory");
+        let destination = std::path::Path::new(&destination);
+        let mut output = std::fs::File::create(destination.join("output.jsonl")).unwrap();
+        let mut exchanges = std::fs::File::create(destination.join("exchange.jsonl")).unwrap();
+        for (scenario, state) in [
+            ("healthy_accounting_pending", "accounting_pending"),
+            ("healthy_fenced", "fenced"),
+            ("original_database_recovery", "fenced"),
+        ] {
+            let mut fixture = RunnerFixture::new();
+            let run = &fixture.run;
+            let member_id = run.member_id;
+            let message = broker::send_message(
+                &mut fixture.conn,
+                run.director_member_id,
+                member_id,
+                "owned evidence notification",
+            )
+            .unwrap();
+            let selected = diagnostic_settings(&fixture.conn, scenario);
+            let (records, requests) = with_recorded_health_reply(
+                &mut fixture,
+                json!({"state":state,"message_id":message.message_id}),
+                |fixture| {
+                    ["text", "json"].map(|format| {
+                        let target = DiagnosticOutput {
+                            role: "member",
+                            format,
+                            scenario,
+                            member: member_id,
+                            message: Some(message.message_id),
+                        };
+                        target.run(&fixture.conn, &selected)
+                    })
+                },
+            );
+            assert_eq!(requests.len(), records.len(), "{scenario}");
+            for (mut record, request) in records.into_iter().zip(requests) {
+                record["requests"] = json!([request]);
+                writeln!(output, "{record}").unwrap();
+            }
+        }
+        let dir = crate::runtime::test_support::short_tempdir();
+        let mut conn = initialized_file_conn(&dir);
+        let (_, director) = create_fleet_fixture(&mut conn, "diagnostic-director");
+        let target = DiagnosticOutput {
+            role: "director",
+            format: "json",
+            scenario: "root_runtime_null",
+            member: director,
+            message: None,
+        };
+        let record = target.run(&conn, &settings(&conn));
+        writeln!(output, "{record}").unwrap();
+        record_director_diagnostics(&mut output, &mut exchanges);
+    }
+
+    fn diagnostic_settings(conn: &Connection, scenario: &str) -> Settings {
+        if scenario == "original_database_recovery" {
+            let database = std::path::Path::new(conn.path().unwrap());
+            let alias = database.with_file_name("O'Brien team.db");
+            std::os::unix::fs::symlink(database, &alias).unwrap();
+            Settings::for_database(&alias)
+        } else {
+            settings(conn)
+        }
+    }
+
+    fn record_director_diagnostics(output: &mut std::fs::File, exchanges: &mut std::fs::File) {
+        use crate::runtime::TerminalSize;
+        use crate::runtime::director_session::{Sample, test_support::Launch};
+        use crate::runtime::director_status::{
+            DirectorDelivery, DirectorDeliveryState, test_support::with_recorded_status_endpoint,
+        };
+
+        let dir = crate::runtime::test_support::short_tempdir();
+        let mut conn = initialized_file_conn(&dir);
+        let launch = Launch::new(&conn);
+        let binding = launch.bind(&mut conn);
+        let director = binding.director_id;
+        let message =
+            broker::send_message(&mut conn, director, director, "owned evidence notification")
+                .unwrap()
+                .message_id;
+        let second =
+            broker::send_message(&mut conn, director, director, "second owned notification")
+                .unwrap()
+                .message_id;
+        let identity = launch.session.status_identity(&binding).unwrap();
+        let live = |state, reason: &str, message_id| DirectorDelivery {
+            delivery_state: state,
+            reason: reason.into(),
+            message_id: Some(message_id),
+        };
+        for (scenario, delivery) in [
+            (
+                "healthy_accounting_pending",
+                live(DirectorDeliveryState::Held, "accounting_pending", message),
+            ),
+            (
+                "healthy_fenced",
+                live(DirectorDeliveryState::Unavailable, "fenced", message),
+            ),
+            (
+                "original_database_recovery",
+                live(DirectorDeliveryState::Unavailable, "fenced", message),
+            ),
+        ] {
+            let selected = diagnostic_settings(&conn, scenario);
+            let (records, requests) =
+                with_recorded_status_endpoint(identity.clone(), Some(delivery), || {
+                    ["text", "json"].map(|format| {
+                        DiagnosticOutput {
+                            role: "director",
+                            format,
+                            scenario,
+                            member: director,
+                            message: Some(message),
+                        }
+                        .run(&conn, &selected)
+                    })
+                });
+            assert_eq!(requests.len(), records.len(), "{scenario}");
+            for (mut record, request) in records.into_iter().zip(requests) {
+                record["requests"] = json!([request]);
+                writeln!(output, "{record}").unwrap();
+            }
+        }
+        for (scenario, answer, stale) in [
+            (
+                "live_over_fresh_pending_sample",
+                Some(live(DirectorDeliveryState::Unavailable, "fenced", second)),
+                false,
+            ),
+            ("fresh_sample_after_probe_failure", None, false),
+            ("stale_sample_after_probe_failure", None, true),
+        ] {
+            launch
+                .session
+                .publish_sample(
+                    &conn,
+                    &binding,
+                    Sample {
+                        size: TerminalSize {
+                            rows: 30,
+                            cols: 100,
+                        },
+                        minimum: None,
+                        state: "held",
+                        reason: "accounting_pending",
+                        message_id: Some(message),
+                        uncertain_message_id: None,
+                    },
+                )
+                .unwrap();
+            if stale {
+                conn.execute(
+                    "UPDATE director_sessions SET observed_at='2000-01-01T00:00:00Z'",
+                    [],
+                )
+                .unwrap();
+            }
+            let target = DiagnosticOutput {
+                role: "director",
+                format: "json",
+                scenario,
+                member: director,
+                message: Some(message),
+            };
+            let ((record, cli_output), requests) =
+                with_recorded_status_endpoint(identity.clone(), answer, || {
+                    target.observe(&conn, &settings(&conn))
+                });
+            let [request] = requests.as_slice() else {
+                panic!("{scenario}: one probe required");
+            };
+            let projection: Value = serde_json::from_slice(&cli_output.stdout).unwrap();
+            let selected = &projection["message_delivery"];
+            let selected = selected.as_object().map(|_| json!({
+                "source":selected["source"], "state":selected["state"], "message_id":selected["message_id"],
+            }));
+            let now_ns = jiff::Timestamp::now().as_nanosecond();
+            let record = json!({
+                "scenario":scenario, "fleet":record["fleet"], "director_session":record["director_session"],
+                "request":request, "now_ns":now_ns, "selected": selected,
+            });
+            writeln!(exchanges, "{record}").unwrap();
+        }
+    }
+
+    struct DiagnosticOutput {
+        role: &'static str,
+        format: &'static str,
+        scenario: &'static str,
+        member: i64,
+        message: Option<i64>,
+    }
+
+    impl DiagnosticOutput {
+        fn run(&self, conn: &Connection, selected: &Settings) -> Value {
+            self.observe(conn, selected).0
+        }
+
+        fn observe(&self, conn: &Connection, selected: &Settings) -> (Value, std::process::Output) {
+            let member = broker::members::active_member(conn, self.member).unwrap();
+            let fleet = broker::require_fleet(conn, member.fleet_id).unwrap();
+            let trace = tempfile::NamedTempFile::new().unwrap();
+            let id = self.member.to_string();
+            let mut args = vec!["member", "show", &id];
+            if self.format == "json" {
+                args.push("--json");
+            }
+            let (output, pane_log) = isolated_cli_with(
+                selected,
+                &args,
+                &[],
+                &[("CAFLEET_TEST_SQL_TRACE", trace.path().to_str().unwrap())],
+            );
+            assert!(pane_log.is_empty(), "{pane_log}");
+            assert!(output.status.success(), "{:?}", output);
+            let sql = std::fs::read_to_string(trace.path()).unwrap();
+            let selected_database_path =
+                std::fs::canonicalize(crate::db::database_path(&selected.database_url).unwrap())
+                    .unwrap();
+            let record = json!({
+                "role": self.role,
+                "format": self.format,
+                "scenario": self.scenario,
+                "version": crate::cli::VERSION,
+                "status": output.status.code().unwrap(),
+                "stdout": crate::digest::hex(&output.stdout),
+                "stderr": crate::digest::hex(&output.stderr),
+                "database_url": selected.database_url,
+                "selected_database_path": selected_database_path,
+                "default_database_path": Value::Null,
+                "member_id": self.member,
+                "message_id": self.message,
+                "fleet": diagnostic_row(conn, "fleets", "fleet_id", fleet.fleet_id),
+                "director": diagnostic_row(conn, "members", "member_id", fleet.director_member_id),
+                "member": diagnostic_row(conn, "members", "member_id", self.member),
+                "placement": diagnostic_row(conn, "member_placements", "member_id", self.member),
+                "run": member.runtime.as_ref().map(|runtime| diagnostic_row(conn, "member_runs", "run_id", runtime.run.run_id)),
+                "director_session": diagnostic_row(conn, "director_sessions", "fleet_id", fleet.fleet_id),
+                "sql": sql.lines().collect::<Vec<_>>(),
+                "requests": [],
+            });
+            (record, output)
+        }
+    }
+
+    #[test]
     fn director_show_prefers_live_recovery_and_uses_only_a_fresh_sample_on_failure() {
         use crate::runtime::TerminalSize;
         use crate::runtime::director_session::{Sample, test_support::Launch};

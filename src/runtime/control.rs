@@ -1604,7 +1604,6 @@ pub(crate) mod test_support {
         std::thread::scope(|scope| {
             let (stop, stopped) = std::sync::mpsc::channel::<()>();
             let server = scope.spawn(move || {
-                let start = Instant::now();
                 let mut requests = Vec::new();
                 while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
                     stopped.recv_timeout(Duration::from_millis(1))
@@ -1614,8 +1613,12 @@ pub(crate) mod test_support {
                         Err(error) if error.kind() == ErrorKind::WouldBlock => continue,
                         Err(error) => panic!("health fixture could not accept: {error}"),
                     };
+                    let start = Instant::now();
                     let frame = read_fixture_frame(&mut peer);
-                    assert_eq!(serde_json::from_slice::<Value>(&frame[4..]).unwrap(), expected);
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&frame[4..]).unwrap(),
+                        expected
+                    );
                     peer.write_all(&reply).unwrap();
                     requests.push(json!({
                         "elapsed_ms": start.elapsed().as_millis(),

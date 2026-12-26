@@ -285,8 +285,8 @@ pub(crate) mod test_support {
     use std::time::Instant;
 
     /// A virtual clock: time moves only through `advance`, `set_elapsed` and `sleep`, and each
-    /// sleep is recorded. Its wall time and `CLOCK_MONOTONIC` readings follow the same elapsed
-    /// time from their origins.
+    /// sleep is recorded. Wall time and `CLOCK_MONOTONIC` follow elapsed time from their
+    /// origins. `advance_wall` shifts the wall origin independently.
     pub(crate) struct TestClock {
         origin: Instant,
         state: Mutex<TestClockState>,
@@ -331,6 +331,14 @@ pub(crate) mod test_support {
         pub(crate) fn advance(&self, duration: Duration) {
             let mut state = self.state();
             state.elapsed += duration;
+        }
+
+        pub(crate) fn advance_wall(&self, duration: Duration) {
+            let mut state = self.state();
+            state.wall_origin = state
+                .wall_origin
+                .checked_add(duration)
+                .expect("test wall origin fits");
         }
 
         pub(crate) fn elapsed(&self) -> Duration {
