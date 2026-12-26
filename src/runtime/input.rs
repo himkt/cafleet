@@ -3391,10 +3391,7 @@ impl InputCoordinator {
                 deferred: Some(DeferredAttempt {
                     queued: head,
                     obstacle: "delivery_budget_exhausted",
-                    transition: Some(DeferredChange::Begin(
-                        storage::DeliveryMethod::Profile,
-                        None,
-                    )),
+                    transition: Some(DeferredChange::Begin),
                     comparison_obstacle: Some(storage::StopCause::ComposerUnreadable),
                 }),
 
@@ -3600,7 +3597,7 @@ impl InputCoordinator {
             .transition = Some(change);
         let prior = self.operations[&key].operation.receipt();
         let storage_deadline = deadline.min(self.services.clock.now() + DEFERRED_FINALIZATION);
-        let transition = if suspended && matches!(change, DeferredChange::Begin(..)) {
+        let transition = if suspended && matches!(change, DeferredChange::Begin) {
             self.observed_transition(conn, prior, change, storage_deadline)
         } else {
             self.transition_receipt(conn, prior, change, storage_deadline)
@@ -3765,10 +3762,7 @@ impl InputCoordinator {
                     conn,
                     &self.run.owner(),
                     &admission.request,
-                    storage::NewReservation {
-                        selection: None,
-                        defer_reason: Some(admission.reason),
-                    },
+                    Some(admission.reason),
                 )?
             };
             committed = Some(reservation);
@@ -4647,17 +4641,13 @@ impl InputCoordinator {
                 (AttemptKey::Answer, AttemptRecord::PermissionAnswer)
             }
             PendingDelivery::Composer(composer) => {
-                let reservation = storage::NewReservation {
-                    selection: Some((storage::DeliveryMethod::Profile, None)),
-                    defer_reason: None,
-                };
                 let reservation = with_database_deadline(conn, effective, |conn| {
                     self.validate_live(conn)?;
                     storage::reserve_input_with_provenance(
                         conn,
                         &self.run.owner(),
                         &composer.request,
-                        reservation,
+                        None,
                     )
                 })?;
                 match reservation {
@@ -7763,24 +7753,14 @@ mod tests {
                                 kind: request.input_kind,
                                 payload_digest: storage::input_payload_digest(run.run_id, &request),
                             },
-                            storage::NewReservation {
-                                selection: None,
-                                defer_reason: Some("composer_busy"),
-                            },
+                            Some("composer_busy"),
                         )
                         .unwrap()
                     else {
                         panic!("{name}: expected a new receipt");
                     };
                     let id = queued.input_id;
-                    storage::begin_deferred_attempt(
-                        &mut r.fixture.conn,
-                        &owner,
-                        id,
-                        storage::DeliveryMethod::Profile,
-                        None,
-                    )
-                    .unwrap();
+                    storage::begin_deferred_attempt(&mut r.fixture.conn, &owner, id).unwrap();
                     let accepted = storage::record_input_state(
                         &mut r.fixture.conn,
                         &owner,

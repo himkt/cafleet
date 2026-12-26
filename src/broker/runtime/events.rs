@@ -1763,26 +1763,18 @@ mod tests {
         for (timing, deferred, settle_first) in cases {
             let mut fixture = Fixture::new();
             let owner = fixture.activate();
-            let (id, method, reason, stage, stop) = if deferred {
+            let (id, stage, stop) = if deferred {
                 let prior = fixture.input(&owner, "deferred", InputKind::Prompt);
                 let id = prior.input_id;
                 let conn = &mut fixture.conn;
                 requeue_zero_byte_immediate(conn, &owner, &prior, "composer_busy").unwrap();
-                let method = DeliveryMethod::Profile;
-                let reason = None;
-                begin_deferred_attempt(conn, &owner, id, method, reason).unwrap();
+                begin_deferred_attempt(conn, &owner, id).unwrap();
                 let stop = StopCause::ShortWrite;
                 record_input_uncertain(conn, &owner, id, stop).unwrap();
-                (id, method, reason, "partial", stop)
+                (id, "partial", stop)
             } else {
                 let id = fixture.stopped(&owner, "immediate", InputKind::Prompt);
-                (
-                    id,
-                    DeliveryMethod::Profile,
-                    None,
-                    "unknown",
-                    StopCause::WriteFailed,
-                )
+                (id, "unknown", StopCause::WriteFailed)
             };
             let mut result = ObservedTransition {
                 cause_json: Some(input_delivery_result_cause(id, stage, Some(stop))),
@@ -1817,7 +1809,7 @@ mod tests {
             assert_eq!(payload["input_id"], id, "{timing}");
             assert_eq!(
                 payload["delivery"],
-                json!({"status":"uncertain","method":method.as_str(),"reason":reason}),
+                json!({"status":"uncertain","method":"profile","reason":null}),
                 "{timing}"
             );
             assert_key_order(&payload["delivery"], &["status", "method", "reason"]);

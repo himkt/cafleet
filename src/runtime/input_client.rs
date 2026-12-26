@@ -2097,10 +2097,7 @@ mod tests {
                         &mut observer,
                         &owner,
                         &new,
-                        storage::NewReservation {
-                            selection: None,
-                            defer_reason: Some("composer_busy"),
-                        },
+                        Some("composer_busy"),
                     )?
                 else {
                     panic!("{name}: expected the first reservation");
@@ -2108,13 +2105,7 @@ mod tests {
                 let id = queued.input_id;
                 let mut reply = historical_submission(&queued).expect("queued acknowledgment");
                 if state != InputState::Ready {
-                    storage::begin_deferred_attempt(
-                        &mut observer,
-                        &owner,
-                        id,
-                        DeliveryMethod::Profile,
-                        None,
-                    )?;
+                    storage::begin_deferred_attempt(&mut observer, &owner, id)?;
                 }
                 match state {
                     InputState::Accepted => {

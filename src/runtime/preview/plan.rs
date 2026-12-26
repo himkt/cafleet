@@ -32,14 +32,6 @@ impl<F: Fn(&str) -> bool> Fit<'_, F> {
         let insert = self.inspection.insertion(literal, self.framing)?;
         self.allowed(insert).then_some(insert)
     }
-
-    fn accepts(&self, literal: &str, first: bool) -> bool {
-        if first {
-            self.insertion(literal).is_some()
-        } else {
-            self.allowed(literal) && self.inspection.projected_insertion(literal, self.framing)
-        }
-    }
 }
 
 pub(in crate::runtime) struct HeadPlan {
@@ -171,7 +163,7 @@ impl Planning {
         }
         if let Some(reference) = &self.input.reference {
             let literal = format!("{} | body: {reference}", self.plan.envelope);
-            if !fit.accepts(&literal, true) {
+            if fit.insertion(&literal).is_none() {
                 return PlanningResult::TooSmall;
             }
             self.plan.folded.clone_from(reference);
@@ -186,7 +178,7 @@ impl Planning {
             self.checked_body = true;
             if self.plan.folded.chars().take(SCALAR_LIMIT + 1).count() <= SCALAR_LIMIT {
                 let literal = format!("{} | body: {}", self.plan.envelope, self.plan.folded);
-                if fit.accepts(&literal, true) {
+                if fit.insertion(&literal).is_some() {
                     self.plan.parts.push(0..self.plan.folded.len());
                     self.ready = true;
                     return PlanningResult::Ready;
@@ -206,7 +198,7 @@ impl Planning {
                     self.ready = true;
                     return PlanningResult::Ready;
                 }
-                if !fit.accepts(&self.plan.literal(self.validated), self.validated == 0) {
+                if fit.insertion(&self.plan.literal(self.validated)).is_none() {
                     return PlanningResult::TooSmall;
                 }
                 self.validated += 1;
@@ -235,7 +227,10 @@ impl Planning {
                 return PlanningResult::TooSmall;
             }
             let payload = &self.plan.folded[start..end];
-            if fit.accepts(&self.plan.part(index, payload, &total), index == 1) {
+            if fit
+                .insertion(&self.plan.part(index, payload, &total))
+                .is_some()
+            {
                 self.plan.parts.push(start..end);
                 self.candidate_end = None;
             } else {

@@ -117,16 +117,16 @@ There are no new independently selectable behaviors. The compact reference chang
 
 | Formatted source | Added | Deleted | Net |
 |---|---:|---:|---:|
-| Production Rust and SQL | 538 | 639 | −101 |
-| Test-only Rust and instrumentation | 638 | 598 | +40 |
+| Production Rust and SQL | 564 | 712 | −148 |
+| Test-only Rust and instrumentation | 650 | 645 | +5 |
 | Lean contracts | 683 | 969 | −286 |
 | Lean checks | 485 | 401 | +84 |
-| **Combined source** | **2,344** | **2,607** | **−263** |
+| **Combined source** | **2,382** | **2,727** | **−345** |
 | Fixtures and data | 0 | 0 | 0 |
 | Living documentation and repository skills | 34 | 35 | −1 |
 | Shipped skill prose | 46 | 49 | −3 |
 | Version metadata and lock entry | 3 | 3 | 0 |
-| **Total excluding design and verification artifacts** | **2,427** | **2,694** | **−267** |
+| **Total excluding design and verification artifacts** | **2,465** | **2,814** | **−349** |
 
 Reconcile with `git diff --no-renames --numstat 78c093e9 HEAD`, including the new skill and excluding this design. Count each side of zero-context hunks in its own source tree, including test-only items inside production modules. The source reduction takes no credit for prose, rewrapping, minification or moving functions to an uncounted location.
 

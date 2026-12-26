@@ -236,20 +236,15 @@ impl ComposerInspection {
     ) -> Option<&'a str> {
         self.notification()
             .filter(|editor| editor.admission && editor.complete && editor.text.is_empty())?;
-        self.projected_insertion(literal, framing)
-            .then_some(literal)
-    }
-
-    pub(crate) fn projected_insertion(&self, literal: &str, framing: LiteralFraming) -> bool {
-        self.live_composer().is_some_and(|live| {
-            live.fits_visible_insertion(
-                literal,
-                literal,
-                framing,
-                Headroom::Zero,
-                self.notification_rows_cap,
-            )
-        })
+        let live = self.live_composer()?;
+        live.fits_visible_insertion(
+            literal,
+            literal,
+            framing,
+            Headroom::Zero,
+            self.notification_rows_cap,
+        )
+        .then_some(literal)
     }
 
     pub(crate) fn live_composer(&self) -> Option<&LiveComposer> {

@@ -1154,8 +1154,7 @@ mod tests {
                 "audit:cancelled",
             )
             .unwrap();
-            storage::begin_deferred_attempt(conn, &owner, attempted, DeliveryMethod::Profile, None)
-                .unwrap();
+            storage::begin_deferred_attempt(conn, &owner, attempted).unwrap();
             storage::record_input_uncertain(conn, &owner, attempted, StopCause::ShortWrite)
                 .unwrap();
             let reconciled = settle(

@@ -842,7 +842,7 @@ pub(crate) mod test_support {
         owner: &RunOwner,
         new: &NewInput,
     ) -> Result<InputOperation, CafleetError> {
-        match reserve_input_with_provenance(conn, owner, new, NewReservation::PLAIN)? {
+        match reserve_input_with_provenance(conn, owner, new, None)? {
             InputReservation::Inserted(operation) | InputReservation::Existing(operation) => {
                 Ok(operation)
             }
