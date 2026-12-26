@@ -608,6 +608,13 @@ private def checkUnresolvedDeferredAdmission : IO Unit := do
   expect "unavailable lookup issues exactly one read at 99 ms" (requests effects, publications effects) ([lookup], [])
   expect "unavailable lookup keeps the pending slot without enqueueing"
     (unavailable.input.pendingAdmission.isSome, unavailable.input.fifo, unavailable.input.receipts) (true, [], [])
+  let editorTurn ← fixtureItem (recoveredBegin true).turns 2
+  let frame ← fixtureItem editorTurn.ptyReads 0
+  let changedGate := observedFrame unavailable (quietTurn unavailable 150 first.wallStamp) 150 frame
+  let (reopened, effects) ← evaluate "an eligible composer wakes the pending admission early" unavailable
+    (respond unavailable changedGate lookup (.receipt none))
+  expect "a changed composer gate issues one early read and clears a confirmed absence"
+    (requests effects, reopened.input.pendingAdmission.isNone, reopened.input.fifo) ([lookup], true, [])
   let mut waiting := unavailable
   for now in [100, 101, 198] do
     let turn := quietTurn waiting now first.wallStamp
