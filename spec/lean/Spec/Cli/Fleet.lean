@@ -694,11 +694,6 @@ structure DeletionRound where
   read : Member.TeardownRead
   paneLocks : List LockObservation
 
-structure DeletionSignalObservation where
-  round : Nat
-  maskSetup : Option (Except String Unit) := none
-  deferredSignals : List Multiplexer.Lock.Signal := []
-
 inductive OwnerShutdown where
   | confirmed
   | incomplete (diagnostics : List String)
@@ -718,9 +713,10 @@ structure DeleteEvidence where
   signalMask : Multiplexer.Lock.SignalMask
   maskSetup : Except String Unit
   deferredSignals : List Multiplexer.Lock.Signal := []
-  signalObservations : List DeletionSignalObservation := []
   rounds : List DeletionRound
   layoutLock : List LockObservation
+  preflightRead : Member.TeardownRead := .unchanged
+  preflight : Except String Unit
   cleanup : List (Int × MemberCleanup)
   finalRead : Member.TeardownRead := .unchanged
   finalCommit : Except String Unit
@@ -776,19 +772,31 @@ private def withDescriptor (path : Multiplexer.Lock.Path) (fd : Nat) (action : E
 private def withPaneLocks (fleet : Int) (deadline : Nat)
     (locks : List Multiplexer.Lock.DeleteLock) (started : Nat) (observations : List LockObservation)
     (action : Nat → Execution α) : Execution α := do
-  match locks with
-  | [] =>
-    unless observations.isEmpty do
-      throw (Failure.missingEvidence "pane-lock trace with no unused observations")
-    action started
-  | first :: later =>
-    let busy := s!"fleet {fleet} pane input remained busy for 5 seconds at member {first.memberId}; fleet was not deleted."
-    let (atMs, fd, remaining) ← takeLock first.scope first.path started deadline busy observations
-    withDescriptor first.path fd (withPaneLocks fleet deadline later atMs remaining action)
+  let release (guards : List (Multiplexer.Lock.Path × Nat)) : Execution Unit :=
+    guards.forM fun (path, fd) => Cli.request "close lock descriptor" [path.filename, toString fd]
+  let mut guards := []
+  let mut now := started
+  let mut pending := observations
+  for lock in locks do
+    let busy := s!"fleet {fleet} pane input remained busy for 5 seconds at member {lock.memberId}; fleet was not deleted."
+    let (atMs, fd, remaining) ← try takeLock lock.scope lock.path now deadline busy pending catch failure =>
+      unless Cli.terminated failure do release guards
+      throw failure
+    guards := guards ++ [(lock.path, fd)]
+    now := atMs
+    pending := remaining
+  let value ← try
+    unless pending.isEmpty do throw (Failure.missingEvidence "pane-lock trace with no unused observations")
+    action now
+  catch failure =>
+    unless Cli.terminated failure do release guards
+    throw failure
+  release guards
+  return value
 
 private def cleanupMember (server : Server) (deadline started : Nat)
     (placement : Storage.PlacementRow) (target : Member.DeletionTarget)
-    (scope : Execution Unit) (evidence : MemberCleanup) : Execution Nat := do
+    (scope : Execution Unit) (evidence : MemberCleanup) : Execution (Nat × List String) := do
   let member := placement.member
   let some pane := placement.paneId | throw (Failure.missingEvidence "concrete member pane")
   let some window := placement.windowId | throw (Failure.missingEvidence "concrete member window")
@@ -827,10 +835,10 @@ private def cleanupMember (server : Server) (deadline started : Nat)
   let (restored, restoreTrace) ← appResult (Multiplexer.runOperation trace.now evidence.restore
     (Multiplexer.restoreWindow server (some deadline) window quoteExtra))
   for request in restoreTrace.requests do Cli.request "multiplexer command" request.argv
-  for diagnostic in restoreTrace.diagnostics do Cli.emitStderr (diagnostic ++ "\n").toUTF8
-  if let .error cause := restored then
-    Cli.emitStderr (s!"Member {member} was deregistered; optional layout restoration failed: {cause.render}\n").toUTF8
-  return restoreTrace.now
+  let warnings := match restored with
+    | .ok () => []
+    | .error cause => [s!"Member {member} was deregistered; optional layout restoration failed: {cause.render}"]
+  return (restoreTrace.now, restoreTrace.diagnostics ++ warnings)
 
 private def concrete (db : Storage.Rows) (fleet : Int) : List Storage.PlacementRow :=
   (db.placements.filter fun placement => placement.paneId.isSome &&
@@ -862,40 +870,10 @@ private def fleetTargets (fleet : Storage.Fleet) (placements : List Storage.Plac
     if placement.member == fleet.director then return none
     return some (placement.member, ← Member.deletionTarget placement.member)
 
-private def finalizeDelete (host : CommonHost) (fleet : Storage.Fleet) (snapshot : List Storage.PlacementRow)
-    (targets : List (Int × Member.DeletionTarget))
-    (evidence : DeleteEvidence) (started deadline : Nat) (json : Bool) : Execution (Formatting.Result × Option Int) := do
+private def commitDeletion (host : CommonHost) (fleet : Storage.Fleet) (remaining : List Storage.PlacementRow)
+    (statuses : List (Int × String)) (evidence : DeleteEvidence) (deadline : Nat) (json : Bool) :
+    Execution (Formatting.Result × Option Int) := do
   let id := fleet.id
-  let candidates ← appResult (paneLocks snapshot evidence.canonicalDatabase)
-  let ordered := candidates.mergeSort fun left right =>
-    left.path.filename < right.path.filename ||
-      (left.path.filename == right.path.filename && left.memberId ≤ right.memberId)
-  let mut statuses : List (Int × String) := []
-  let mut now := started
-  let mut remaining := snapshot
-  for lock in ordered do
-    if lock.memberId != fleet.director then
-      let member := lock.memberId
-      let some placement := snapshot.find? (fun row => row.member == member) |
-        throw (Failure.missingEvidence "locked placement")
-      let some pane := placement.paneId | throw (Failure.missingEvidence "locked pane")
-      let some cleanup := evidence.cleanup.lookup member |
-        throw (Failure.missingEvidence s!"teardown evidence for member {member}")
-      let some target := targets.lookup member |
-        throw (Failure.missingEvidence s!"locked deletion target for member {member}")
-      let kind ← appResult (Multiplexer.recorded placement.backend)
-      try
-        now ← cleanupMember ⟨kind, placement.server⟩ deadline now placement target
-          (validateFleetScope id remaining) cleanup
-      catch failure =>
-        let prior := if statuses.isEmpty then "none" else
-          String.intercalate ", " (statuses.map (toString ∘ Prod.fst))
-        let cause := (failure.diagnostics.drop 7).toString
-        let cause := if cause.endsWith "\n" then (cause.dropEnd 1).toString else cause
-        throw { failure with diagnostics := (Failure.app
-          s!"fleet {id} was not deleted: member {member}: {trimLastDots cause}. Members already deleted: {prior}.").diagnostics }
-      statuses := statuses ++ [(member, pane ++ " (killed)")]
-      remaining := remaining.filter (·.member != member)
   Cli.request "finalize fleet deregistration" [toString id, toString deadline]
   evidence.finalRead.apply
   validateFleetScope id remaining
@@ -909,49 +887,101 @@ private def finalizeDelete (host : CommonHost) (fleet : Storage.Fleet) (snapshot
   let allStatuses := statuses ++ pending.map (fun member => (member.id, "(pending — no pane)"))
   return (deleteOutput id (count + statuses.length) allStatuses json, retired)
 
+private def finalizeDelete (host : CommonHost) (fleet : Storage.Fleet) (snapshot : List Storage.PlacementRow)
+    (targets : List (Int × Member.DeletionTarget))
+    (evidence : DeleteEvidence) (started deadline : Nat) (json : Bool) :
+    Execution (Except Failure (Formatting.Result × Option Int) × List String) := do
+  let id := fleet.id
+  let candidates ← appResult (paneLocks snapshot evidence.canonicalDatabase)
+  let workers := candidates.filter (·.memberId != fleet.director)
+  let ordered := workers.mergeSort fun left right =>
+    left.path.filename < right.path.filename ||
+      (left.path.filename == right.path.filename && left.memberId ≤ right.memberId)
+  let mut statuses : List (Int × String) := []
+  let mut now := started
+  let mut remaining := snapshot
+  let mut warnings := []
+  let server ← if workers.isEmpty then pure none else do
+    evidence.preflightRead.apply
+    validateFleetScope id snapshot
+    let director ← brokerResult (Broker.directorPlacement (← get).storage fleet)
+    Cli.request "preflight fleet multiplexer" [toString id, director.backend, director.server]
+    appResult evidence.preflight
+    let kind ← appResult (Multiplexer.recorded director.backend)
+    pure (some (⟨kind, director.server⟩ : Server))
+  for lock in ordered do
+    let member := lock.memberId
+    let result : Except Failure (String × Nat × List String) ← try
+      let some placement := snapshot.find? (fun row => row.member == member) |
+        throw (Failure.missingEvidence "locked placement")
+      let some pane := placement.paneId | throw (Failure.missingEvidence "locked pane")
+      let some cleanup := evidence.cleanup.lookup member |
+        throw (Failure.missingEvidence s!"teardown evidence for member {member}")
+      let some target := targets.lookup member |
+        throw (Failure.missingEvidence s!"locked deletion target for member {member}")
+      let some pinned := server | throw (Failure.missingEvidence "preflighted fleet multiplexer")
+      let (finished, notes) ← cleanupMember pinned deadline now placement target
+        (validateFleetScope id remaining) cleanup
+      pure (.ok (pane, finished, notes))
+    catch failure => pure (.error failure)
+    match result with
+    | .ok (pane, finished, notes) =>
+      now := finished
+      warnings := warnings ++ notes
+      statuses := statuses ++ [(member, pane ++ " (killed)")]
+      remaining := remaining.filter (·.member != member)
+    | .error failure =>
+      if Cli.terminated failure then throw failure
+      let prior := if statuses.isEmpty then "none" else
+        String.intercalate ", " (statuses.map (toString ∘ Prod.fst))
+      let cause := (failure.diagnostics.drop 7).trimAscii.toString
+      let failure := { failure with diagnostics := (Failure.app
+        s!"fleet {id} was not deleted: member {member}: {trimLastDots cause}. Members already deleted: {prior}.").diagnostics }
+      return (.error failure, warnings)
+  let result ← try
+    pure (.ok (← commitDeletion host fleet remaining statuses evidence deadline json))
+  catch failure => pure (.error failure)
+  return (result, warnings)
+
 private def deleteWithLocks (host : CommonHost) (fleet : Storage.Fleet)
-    (evidence : DeleteEvidence) (json : Bool) : Execution (Formatting.Result × Option Int) := do
+    (evidence : DeleteEvidence) (json : Bool) :
+    Execution (Except Failure (Formatting.Result × Option Int) × List String) := do
   let id := fleet.id
   let startRows := (← get).storage
   let mut snapshot := concrete startRows id
   let deadline := evidence.now + 5000
   let mut now := evidence.now
-  let mut mask := evidence.signalMask
-  for (round, index) in evidence.rounds.zipIdx do
+  for round in evidence.rounds do
+    if now ≥ deadline then throw (Failure.app "operation exceeded its deadline")
     let candidates ← appResult (paneLocks snapshot evidence.canonicalDatabase)
     let ordered := Multiplexer.Lock.deletionLockOrder candidates
     let targets ← fleetTargets fleet snapshot
-    let observed := evidence.signalObservations.find? (·.round == index)
-    let setup := (observed.bind (·.maskSetup)).getD evidence.maskSetup
-    let signals := (observed.map (·.deferredSignals)).getD [] ++
-      (if index + 1 == evidence.rounds.length then evidence.deferredSignals else [])
-    let result ← withPaneLocks id deadline ordered now round.paneLocks fun paneAcquired => do
-      Cli.withTerminationSpan mask setup signals do
-        Cli.request "revalidate fleet placement set" [toString id]
-        round.read.apply
-        let fresh := concrete (← get).storage id
-        let rechecked ← fleetTargets fleet fresh
-        unless fresh == snapshot && targets.all (fun (member, target) =>
-            (rechecked.lookup member).any target.matches) do
-          return (paneAcquired, none)
-        let layout ← appResult (Multiplexer.Lock.path (.fleet id) evidence.canonicalDatabase)
-        let layoutBound := Multiplexer.Lock.waitBound .layout paneAcquired 0
-        let (layoutAcquired, fd, remaining) ← takeLock (.fleet id) layout paneAcquired layoutBound
-          s!"fleet {id} pane layout remained busy for 60 seconds; fleet was not deleted." evidence.layoutLock
-        withDescriptor layout fd do
-          unless remaining.isEmpty do
-            throw (Failure.missingEvidence "layout-lock trace with no unused observations")
-          let deadline := Multiplexer.Lock.deletionDeadline deadline paneAcquired layoutAcquired
-          let formatted ← finalizeDelete host fleet snapshot rechecked evidence layoutAcquired deadline json
-          return (layoutAcquired, some formatted)
-    let ((atMs, formatted), restored) := result
-    mask := restored
+    let (atMs, formatted) ← withPaneLocks id deadline ordered now round.paneLocks fun paneAcquired => do
+      Cli.request "revalidate fleet placement set" [toString id]
+      round.read.apply
+      let fresh := concrete (← get).storage id
+      let rechecked ← fleetTargets fleet fresh
+      unless fresh == snapshot && targets.all (fun (member, target) =>
+          (rechecked.lookup member).any target.matches) do
+        return (paneAcquired, none)
+      let layout ← appResult (Multiplexer.Lock.path (.fleet id) evidence.canonicalDatabase)
+      let layoutBound := Multiplexer.Lock.waitBound .layout paneAcquired 0
+      let (layoutAcquired, fd, remaining) ← takeLock (.fleet id) layout paneAcquired layoutBound
+        s!"fleet {id} pane layout remained busy for 60 seconds; fleet was not deleted." evidence.layoutLock
+      withDescriptor layout fd do
+        unless remaining.isEmpty do
+          throw (Failure.missingEvidence "layout-lock trace with no unused observations")
+        let deadline := Multiplexer.Lock.deletionDeadline deadline paneAcquired layoutAcquired
+        let formatted ← finalizeDelete host fleet snapshot rechecked evidence layoutAcquired deadline json
+        return (layoutAcquired, some formatted)
     if let some output := formatted then
       return output
     if atMs ≥ deadline then
-      throw (Failure.app s!"fleet {id} placement or runtime ownership changed during cleanup; fleet was not deleted.")
+      throw (Failure.app "operation exceeded its deadline")
     snapshot := concrete (← get).storage id
-    now := atMs
+    now := min deadline (atMs + 50)
+    Cli.request "wait for fleet placement retry" [toString now]
+    if now == deadline then throw (Failure.app "operation exceeded its deadline")
   throw (Failure.missingEvidence "stable fleet placement set")
 
 def delete (host : CommonHost) (evidence : Option DeleteEvidence) (inv : Invocation) : Execution Nat := do
@@ -962,10 +992,12 @@ def delete (host : CommonHost) (evidence : Option DeleteEvidence) (inv : Invocat
     Cli.emit host (deleteOutput id 0 [] json)
     return 0
   let some evidence := evidence | throw (Failure.missingEvidence "fleet delete")
-  if evidence.deferredSignals.contains .kill ||
-      evidence.signalObservations.any (·.deferredSignals.contains .kill) then
+  if evidence.deferredSignals.contains .kill then
     throw (Failure.missingEvidence "SIGKILL must be represented as a forced process exit")
-  let (output, retired) ← deleteWithLocks host fleet evidence json
+  let ((outcome, warnings), _) ← Cli.withTerminationSpan evidence.signalMask evidence.maskSetup
+    evidence.deferredSignals (deleteWithLocks host fleet evidence json)
+  for warning in warnings do Cli.emitStderr (warning ++ "\n").toUTF8
+  let (output, retired) ← liftExcept outcome
   if let some messageId := retired then
     Cli.emitStderr (s!"Director message {messageId}: preview delivery uncertain after fleet deletion\n").toUTF8
   Cli.emit host output
@@ -1010,6 +1042,7 @@ def execute (host : CommonHost) (evidence : Evidence) (inv : Invocation) : Execu
     return 0
   | .fleetShow =>
     let id ← inv.requiredInteger "<FLEET_ID>"
+    Cli.request "read fleet" [toString id]
     let row ← brokerResult (Broker.requireFleet (← get).storage id)
     Cli.emit host (showResult row (inv.flag "--json"))
     return 0

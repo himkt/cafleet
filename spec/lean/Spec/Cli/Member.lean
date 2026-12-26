@@ -280,16 +280,10 @@ inductive DeleteInterruption where
   | spanStarted | paneClosed | deregistered
   deriving BEq
 
-structure DeletionSignalObservation where
-  attempt : Nat
-  maskSetup : Option (Except String Unit) := none
-  deferredSignals : List Multiplexer.Lock.Signal := []
-
 structure DeleteTermination where
   signalMask : Multiplexer.Lock.SignalMask := ⟨0, []⟩
   deferTermination : Except String Unit := .ok ()
   deferredSignals : List Multiplexer.Lock.Signal := []
-  observations : List DeletionSignalObservation := []
   killAt : Option DeleteInterruption := none
 
 structure Evidence where
@@ -990,7 +984,7 @@ private def shutdownMember (selected : Events.Run) (id : Int) (observed : Delete
 private def closeMember (target : DeletionTarget) (pane : Storage.Pane)
     (observed : DeleteEvidence) (killAt : Option DeleteInterruption)
     (started deadline : Nat) :
-    Execution Unit := do
+    Execution (Option String) := do
   let id := target.member.member.id
   let times := observed.times
   let mut now ← phaseTime started deadline times.cleanupMs "member cleanup"
@@ -1033,8 +1027,9 @@ private def closeMember (target : DeletionTarget) (pane : Storage.Pane)
       | .ok () =>
         let finished ← clockSample restoration times.restoreFinishedMs "member layout restoration result"
         pure (if finished ≥ deadline then .error "operation exceeded its deadline" else .ok ())
-  if let .error cause := restored then
-    emitStderr s!"Member {id} was deregistered; optional layout restoration failed: {cause}\n".toUTF8
+  return match restored with
+  | .ok () => none
+  | .error cause => some s!"Member {id} was deregistered; optional layout restoration failed: {cause}\n"
 
 private def rejectDirector (member : Broker.MemberRecord) : Execution Unit := do
   if member.kind == .director then
@@ -1043,7 +1038,7 @@ private def rejectDirector (member : Broker.MemberRecord) : Execution Unit := do
 private def closeWithLayout (target : DeletionTarget) (pane : Storage.Pane)
     (observed : DeleteEvidence) (killAt : Option DeleteInterruption)
     (lockedAt deadline : Nat) :
-    Execution Unit := do
+    Execution (Option String) := do
   let member := target.member
   request "resolve placement multiplexer" [member.placement.backend, member.placement.server]
   let started ← phaseTime lockedAt deadline observed.times.layoutStartsMs "member layout lock"
@@ -1053,23 +1048,17 @@ private def closeWithLayout (target : DeletionTarget) (pane : Storage.Pane)
     throw (Failure.app s!"fleet {fleet} pane layout remained busy for 60 seconds; member was not deleted.")
   let acquired := started + wait
   let extended := Multiplexer.Lock.deletionDeadline deadline started acquired
-  try closeMember target pane observed killAt acquired extended catch failure =>
+  let warning ← try closeMember target pane observed killAt acquired extended catch failure =>
     unless terminated failure do request "release fleet layout lock" [toString fleet]
     throw failure
   request "release fleet layout lock" [toString fleet]
-
-private def deletionSpan (termination : DeleteTermination) (index : Nat) (stable : Bool) :
-    Except String Unit × List Multiplexer.Lock.Signal :=
-  let observed := termination.observations.find? (·.attempt == index)
-  ((observed.bind (·.maskSetup)).getD termination.deferTermination,
-    (observed.map (·.deferredSignals)).getD [] ++ if stable then termination.deferredSignals else [])
+  return warning
 
 private def deleteWithRetries (id : Int) (observed : DeleteEvidence)
-    (termination : DeleteTermination) : Execution String := do
+    (killAt : Option DeleteInterruption) : Execution (String × Option String) := do
   let deadline := 5000
   let busy := Failure.app s!"member {id}'s pane input remained busy for 5 seconds; member was not deleted."
   let mut next := 0
-  let mut mask := termination.signalMask
   for (attempt, index) in observed.paneLocks.zipIdx do
     if attempt.timeMs ≥ deadline then throw busy
     unless attempt.timeMs >= next do throw (Failure.missingEvidence "pane lock retry timing")
@@ -1083,59 +1072,54 @@ private def deleteWithRetries (id : Int) (observed : DeleteEvidence)
           attempt.acquired
       | none => pure true
     if acquired then
-      let (setup, signals) := deletionSpan termination index (index + 1 == observed.paneLocks.length)
-      let (done, restored) ← try
-        withTerminationSpan mask setup signals do
-          checkInterruption termination.killAt .spanStarted
-          request (if pane.isSome then "revalidate locked member" else "revalidate pending member") [toString id]
-          let some read := observed.rechecks.lookup index |
-            throw (Failure.missingEvidence "fresh member, placement and run after pane lock")
-          read.apply
-          let fresh ← deletionTarget id
-          unless target.matches fresh do return none
+      let done ← try
+        request (if pane.isSome then "revalidate locked member" else "revalidate pending member") [toString id]
+        let some read := observed.rechecks.lookup index |
+          throw (Failure.missingEvidence "fresh member, placement and run after pane lock")
+        read.apply
+        let fresh ← deletionTarget id
+        if !target.matches fresh then pure none else do
           rejectDirector member
           match pane with
           | some pane =>
-            closeWithLayout fresh pane observed termination.killAt attempt.timeMs deadline
-            return some (pane.paneId ++ " (killed)")
+            let warning ← closeWithLayout fresh pane observed killAt attempt.timeMs deadline
+            pure (some (pane.paneId ++ " (killed)", warning))
           | none =>
             deregister id
-            checkInterruption termination.killAt .deregistered
-            return some "(pending — no pane)"
+            checkInterruption killAt .deregistered
+            pure (some ("(pending — no pane)", none))
         catch failure =>
           unless terminated failure do
             for held in pane.toList do request "release pane input lock" [held.paneId]
           throw failure
-      mask := restored
       for held in pane.toList do request "release pane input lock" [held.paneId]
       if let some status := done then return status
-    if acquired then
-      next := attempt.timeMs
-    else
-      next := min deadline (attempt.timeMs + 50)
-      request "wait for member deletion retry" [toString next]
-    if next == deadline then throw busy
+    next := min deadline (attempt.timeMs + 50)
+    request "wait for member deletion retry" [toString next]
+    if next == deadline then
+      throw (if acquired then Failure.app "operation exceeded its deadline" else busy)
   throw (Failure.missingEvidence "member deletion lock attempt through the original deadline")
 
 @[spec_entry] def delete (host : CommonHost) (evidence : Evidence) (inv : Invocation) : Execution Nat := do
   let id ← inv.requiredInteger "<MEMBER_ID>"
-  let member ← active (← currentRows) id
   let termination := evidence.deleteTermination id
-  if let some observed := evidence.delete id then
-    if member.placement.pane.isSome || !observed.paneLocks.isEmpty || !observed.rechecks.isEmpty then
-      let status ← deleteWithRetries id observed termination
-      return ← deleteOutput host id status (inv.flag "--json")
-  match member.placement.pane with
-  | none =>
-    let (setup, signals) := deletionSpan termination 0 true
-    let _ ← withTerminationSpan termination.signalMask setup signals do
+  let ((status, warning), _) ←
+    withTerminationSpan termination.signalMask termination.deferTermination termination.deferredSignals do
       checkInterruption termination.killAt .spanStarted
-      request "revalidate pending member" [toString id]
-      rejectDirector member
-      deregister id
-      checkInterruption termination.killAt .deregistered
-    deleteOutput host id "(pending — no pane)" (inv.flag "--json")
-  | some _ => throw (Failure.missingEvidence s!"member deletion {id}")
+      let member ← active (← currentRows) id
+      if let some observed := evidence.delete id then
+        if member.placement.pane.isSome || !observed.paneLocks.isEmpty || !observed.rechecks.isEmpty then
+          return ← deleteWithRetries id observed termination.killAt
+      match member.placement.pane with
+      | none =>
+        request "revalidate pending member" [toString id]
+        rejectDirector member
+        deregister id
+        checkInterruption termination.killAt .deregistered
+        return ("(pending — no pane)", none)
+      | some _ => throw (Failure.missingEvidence s!"member deletion {id}")
+  if let some warning := warning then emitStderr warning.toUTF8
+  deleteOutput host id status (inv.flag "--json")
 
 def execute (host : CommonHost) (evidence : Evidence) (inv : Invocation) : Execution Nat :=
   match inv.command with
