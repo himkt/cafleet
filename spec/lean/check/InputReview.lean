@@ -342,6 +342,7 @@ private def checkCliReconciliation : IO Unit := do
   let evidence : Cli.Control.ReconciliationEvidence := {
     now := 10, deadline := 5010, paneLocks := [(11, .held 9)], afterLock := .ok (observed 12 row),
     ownerSync := .ok (13, owner), beforeQuery := .ok (observed 14 row), query := .ok (15, 1),
+    afterQuery := .ok (observed 16 row),
     beforeSettlement := .ok (observed 16 row), activeWriter := false, attemptLeasedOrAvailable := false,
     commit := .ok (), settledReply := .ok (17, 1), afterCommit := .ok (observed 18 settled),
     retire := .ok (19, 1), afterRetire := .ok (observed 20 settled) }
@@ -383,21 +384,102 @@ private def checkCliReconciliation : IO Unit := do
   let changed := { row with
     receipt := { row.receipt with state := .settledSubmitted }
     evidenceRef := some "concurrent" }
-  for (label, facts, healthRequested, queryRequested) in [
-      ("before health", { evidence with afterLock := .ok (observed 12 changed) }, false, false),
-      ("before query", { evidence with beforeQuery := .ok (observed 14 changed) }, true, false),
-      ("before settlement", { evidence with beforeSettlement := .ok (observed 16 changed) }, true, true)] do
+  let health := "synchronize input owner"
+  let query := "query runner receipt"
+  let reconcile := "reconcile runner receipt"
+  let controlEffects := fun (transition : Cli.Transition) =>
+    transition.effects.filterMap fun
+      | .request operation _ =>
+        if [health, query, reconcile, "retire runner receipt"].contains operation then some operation else none
+      | _ => none
+  for (label, facts, exchanges, reason) in [
+      ("before health", { evidence with afterLock := .ok (observed 12 changed) }, [], "settlement CAS failed"),
+      ("before query", { evidence with beforeQuery := .ok (observed 14 changed) }, [health],
+        "settlement CAS failed"),
+      ("after query", { evidence with afterQuery := .ok (observed 16 changed) }, [health, query],
+        "settlement CAS failed"),
+      ("before settlement", { evidence with beforeSettlement := .ok (observed 16 changed) },
+        [health, query, reconcile], "input state changed")] do
     let (result, durable) := call storage facts
     let .error failure := result | throw <| IO.userError s!"{label}: changed receipt was reconciled"
-    let reason := if queryRequested then "input state changed" else "settlement CAS failed"
     expect s!"{label}: compare-and-set error" failure.diagnostics (Formatting.applicationError reason)
-    let requests := durable.effects.filterMap fun
-      | .request operation _ => some operation
-      | _ => none
-    expect s!"{label}: health request boundary" (requests.contains "synchronize input owner") healthRequested
-    expect s!"{label}: receipt query boundary" (requests.contains "query runner receipt") queryRequested
-    expect s!"{label}: no settlement or retirement of the changed receipt"
-      (durable.runtime.flatMap (·.inputs), requests.contains "retire runner receipt") ([row], false)
+    expect s!"{label}: ordered exchanges stop at the changed receipt" (controlEffects durable) exchanges
+    expect s!"{label}: no settlement of the changed receipt" (durable.runtime.flatMap (·.inputs)) [row]
+  let accepted : Events.InputRow := { row with
+    receipt := { row.receipt with state := .accepted, deferred := some (stamp, "composer_busy"), stopCause := none } }
+  let eventContext : Events.Context := ⟨owner, owner.database, .live, ⟨1, 1, 1, true, true, true⟩,
+    [accepted.receipt], .ok owner.database.canonicalPath, ⟨1, 1, 1⟩⟩
+  let eventState : Events.State := ⟨run, [], [], [], [accepted]⟩
+  let eventEvidence ← succeed "submitted delivery evidence" (Events.lifecycleEvidence run "runner-lifecycle" 1)
+  let first : Events.Transition := ⟨owner.runId, 1, stamp, eventEvidence, .result accepted.receipt.id .submitted none⟩
+  let (published, event, _) ← succeed "publish the accepted receipt's first result"
+    (Events.persist eventState eventContext first)
+  for (disposition, target) in [("not-submitted", Events.ReceiptState.settledNotSubmitted),
+      ("abandoned-uncertain", .settledAbandoned)] do
+    let reconciled : Events.InputRow := { accepted with
+      receipt := { accepted.receipt with state := target }
+      updatedAt
+      evidenceRef := settled.evidenceRef }
+    let facts := { evidence with
+      afterLock := .ok (observed 12 accepted), beforeQuery := .ok (observed 14 accepted)
+      afterQuery := .ok (observed 16 accepted), beforeSettlement := .ok (observed 16 accepted)
+      afterCommit := .ok (observed 18 reconciled), afterRetire := .ok (observed 20 reconciled) }
+    let attempt facts :=
+      (Cli.Control.reconcileInput { reconcile := [(1, facts)] } accepted disposition
+        "reviewed native pane" updatedAt).run.run { storage, runtime := [eventState] }
+    let received : Cli.Control.ReconciliationEvidence := { facts with
+      submittedResult := some (.ok (observed 17 accepted, eventContext, first)) }
+    let (result, durable) := attempt received
+    let .ok updated := result
+      | throw <| IO.userError s!"{disposition}: valid first submitted result must unblock reconciliation"
+    expect s!"{disposition}: reconciliation settles the original receipt after the writer publishes"
+      (updated, durable.runtime.flatMap (·.inputs)) (reconciled, [reconciled])
+    expect s!"{disposition}: reconciliation retains the exact submitted event and its inbox message"
+      (durable.runtime.flatMap (·.events) |>.map (fun row => (row.id, row.original, row.payload)),
+        durable.runtime.flatMap (·.messages) |>.map (fun message => (message.id, message.text)))
+      ([(event.id, event.original, event.payload)], published.messages.map (fun message => (message.id, message.text)))
+    for (label, pending, reason) in [
+        ("missing first result", facts, "the first submitted delivery result must be committed before reconciliation"),
+        ("first result arrives at expiry", { received with
+          submittedResult := some (.ok (observed evidence.deadline accepted, eventContext, first)) },
+          "operation exceeded its deadline"),
+        ("acceptance changed while waiting", { received with
+          submittedResult := some (.ok (observed 17 { accepted with updatedAt }, eventContext, first)) },
+          "accepted input changed while waiting for its first result")] do
+      let (result, durable) := attempt pending
+      let .error failure := result | throw <| IO.userError s!"{disposition}: {label} settled the receipt"
+      expect s!"{disposition}: {label} reports the failed guard" failure.diagnostics
+        (Formatting.applicationError reason)
+      expect s!"{disposition}: {label} preserves the accepted row with no retirement"
+        (failure.exitCode, durable.runtime.flatMap (·.inputs), controlEffects durable)
+        (1, [accepted], [health, query, reconcile])
+    let persisted := { published with inputs := [reconciled] }
+    let context := { eventContext with receipts := [reconciled.receipt] }
+    let read ← succeed s!"{disposition}: read the first submitted event after reconciliation"
+      (Events.validateRead persisted context event)
+    expect s!"{disposition}: first submitted event remains in the original inbox"
+      (read.notification, read.publishedDelivery) (.inbox 1, some ⟨.submitted, some .profile, none⟩)
+    let stripped := { persisted with inputs := [{ reconciled with evidenceRef := none }] }
+    let .error _ := Events.validateRead stripped context event
+      | throw <| IO.userError s!"{disposition}: submitted event accepted a settlement without reconciliation evidence"
+  let cancelled : Events.InputRow := { accepted with
+    receipt := { accepted.receipt with state := .settledNotSubmitted, method := none }
+    updatedAt
+    evidenceRef := some "operator confirmed the queued input was unwritten" }
+  let cancellation := { first with body := .result cancelled.receipt.id .zeroBytes none }
+  let cancellationContext := { eventContext with receipts := [cancelled.receipt] }
+  let delivery : Events.Delivery := ⟨.notSubmitted, none, some "method_unrecorded"⟩
+  let payload ← succeed "encode retained zero-byte cancellation event"
+    (Events.eventPayload run cancellation 1 none (some delivery) cancellationContext.defaultDatabasePath)
+  let retained : Events.Row := ⟨1, cancellation, none, .archived .duplicateDelivery, payload, some delivery⟩
+  let cancellationState := { eventState with events := [retained], inputs := [cancelled] }
+  let _ ← succeed "retained manual cancellation has durable reconciliation evidence"
+    (Events.validateRead cancellationState cancellationContext retained)
+  for reference in [none, some " \t"] do
+    let damaged := { cancellationState with inputs := [{ cancelled with evidenceRef := reference }] }
+    let .error cause := Events.validateRead damaged cancellationContext retained
+      | throw <| IO.userError "retained manual cancellation accepted missing or blank reconciliation evidence"
+    require "manual cancellation error names the invalid evidence field" (cause.contains "evidence_ref")
 
 private def observedFrame (state : State) (turn : Turn) (now : Nat) (frame : List UInt8) : Turn :=
   let (terminal, _) := Terminal.feed state.terminal ⟨frame.toArray⟩
@@ -492,6 +574,80 @@ private def checkLostReadySweepCancellation : IO Unit := do
   let invalid := { quietTurn pending 1000 stamp with housekeeping := some (queueSweep pending stamp false) }
   confirmUnwrittenCancellation "committed inactive-target sweep of a lost ready handoff"
     pending invalid receipt .ready "target_inactive"
+
+private def checkUnresolvedDeferredAdmission : IO Unit := do
+  let first ← fixtureItem commonQueue.turns 0
+  let submission ← fixtureItem first.submissions 0
+  let reply ← fixtureItem first.replies 0
+  let .receipt (.insert identity .deferred metadata) := reply.request
+    | throw <| IO.userError "pending deferred admission requires the first deferred insertion"
+  let second ← fixtureItem commonQueue.turns 1
+  let follower ← fixtureItem second.submissions 0
+  let key : OperationKey := ⟨initial.scenario.owner.database, identity.run, identity.key⟩
+  let followerKey := { key with key := follower.operationKey }
+  let submission := { submission with expires := 100 }
+  let opening := { withResponse first .noResponse with submissions := [submission] }
+  let (pending, effects) ← evaluate "deferred reservation returns no response" initial opening
+  expect "the unresolved reservation makes one tentative insert"
+    (requests effects, pending.input.receipts, writes effects) ([reply.request], [], [])
+  expect "unresolved admission retains a slot without a FIFO entry"
+    (pending.input.pendingAdmission.isSome, pending.input.fifo) (true, [])
+  let retry := { quietTurn pending 1 first.wallStamp with submissions := [submission] }
+  let (pending, effects) ← evaluate "retry the same key during unresolved admission" pending retry
+  expect "same-key retry issues no second insert or PTY write"
+    (requests effects, pending.input.pendingAdmission.isSome, pending.input.fifo) ([], true, [])
+  let next := { quietTurn pending 2 first.wallStamp with submissions := [follower] }
+  let (pending, effects) ← evaluate "offer a different key while admission remains unresolved" pending next
+  expect "the follower is held behind the unresolved admission"
+    (requests effects, publications effects, pending.input.fifo)
+    ([], [.inputResult followerKey .absent (some "earlier_input") {}], [])
+  let lookup := Request.receipt (.lookupAdmission key)
+  let mut waiting := pending
+  for now in [99, 100, 101] do
+    let turn := quietTurn waiting now first.wallStamp
+    let (next, effects) ← evaluate s!"deferred admission lookup unavailable at {now}" waiting
+      (respond waiting turn lookup .noResponse)
+    expect s!"unavailable lookup at {now} keeps the pending slot through expiry"
+      (requests effects, next.input.pendingAdmission.isSome, next.input.fifo, next.input.receipts)
+      ([lookup], true, [], [])
+    waiting := next
+  let confirmed := { identity with inputId := 42 }
+  let turn := quietTurn waiting 102 first.wallStamp
+  let (retained, effects) ← evaluate "admission lookup discovers a durable ready row after expiry" waiting
+    (respond waiting turn lookup (.receipt (some (confirmed, .ready)) metadata))
+  let receipt : Receipt := ⟨key, confirmed, .ready, metadata⟩
+  expect "ready observation admits one FIFO entry with the allocated durable ID"
+    (requests effects, retained.input.pendingAdmission.isNone, retained.input.fifo, retained.input.receipts)
+    ([lookup], true, [key], [receipt])
+  let retry := { quietTurn retained 103 first.wallStamp with submissions := [submission] }
+  let (deduplicated, effects) ← evaluate "repeat the confirmed operation key" retained retry
+  expect "confirmed retry returns the ready row without another reservation or enqueue"
+    (requests effects, publications effects, deduplicated.input.fifo, deduplicated.input.receipts)
+    ([], [.inputResult key .ready none metadata], [key], [receipt])
+  let (absent, effects) ← evaluate "admission lookup confirms the reservation is absent" waiting
+    (respond waiting turn lookup (.receipt none))
+  expect "confirmed absence clears the pending slot without enqueuing"
+    (requests effects, absent.input.pendingAdmission.isNone, absent.input.fifo) ([lookup], true, [])
+  let next := { quietTurn absent 103 first.wallStamp with submissions := [{ submission with expires := 200 }] }
+  let inserted := { identity with createdAt := 103 }
+  let insert := Request.receipt (.insert inserted .deferred metadata)
+  let (retried, effects) ← evaluate "confirmed absence permits a new attempt" absent
+    (respond absent next insert (.storage .committed))
+  expect "new reservation after confirmed absence adds one ready FIFO entry"
+    (requests effects, retried.input.fifo, rows retried) ([insert], [key], [.ready])
+  let mismatch := { confirmed with digest := "different-digest" }
+  let (fenced, effects) ← evaluate "admission lookup observes a conflicting ready row" waiting
+    (respond waiting turn lookup (.receipt (some (mismatch, .ready)) metadata))
+  expect "conflicting ready result fences admission without accepting a row or writing"
+    (requests effects, fenced.input.pendingAdmission.isNone, fenced.input.admissionFenced,
+      fenced.input.receipts, fenced.input.fifo)
+    ([lookup], true, true, [], [])
+  let next := { quietTurn fenced 103 first.wallStamp with submissions := [follower] }
+  let (held, effects) ← evaluate "offer a follower after a conflicting late row" fenced next
+  expect "fenced admission prevents the next input from reserving or writing"
+    (requests effects, held.input.fifo) ([], [])
+  expect "fenced admission reports why the follower is held" (publications effects)
+    [.inputResult followerKey .absent (some "deferred reservation lookup conflicts with the pending request") {}]
 
 private def checkDeferredFirstTarget (inactive : Bool) : IO Unit := do
   let branch := recoveredBegin true
@@ -1132,6 +1288,7 @@ private def checkVerifiedCommitCutoff : IO Unit := do
 #eval checkRestoredBudget
 #eval checkQueuedPlainLimit
 #eval checkLostReadySweepCancellation
+#eval checkUnresolvedDeferredAdmission
 #eval checkDeferredFirstTarget false
 #eval checkDeferredFirstTarget true
 #eval checkReceiptCapacity

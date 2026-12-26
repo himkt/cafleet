@@ -238,6 +238,7 @@ private def checkLiveReconciliationEvidenceLength : IO Unit := do
     let live : Control.ReconciliationEvidence := {
       now := 10, deadline := 5010, paneLocks := [(11, .held 9)], afterLock := .ok (observed 12 prior),
       ownerSync := .ok (13, owner), beforeQuery := .ok (observed 14 prior), query := .ok (15, id),
+      afterQuery := .ok (observed 16 prior),
       beforeSettlement := .ok (observed 16 prior), activeWriter := false, attemptLeasedOrAvailable := false,
       commit := .ok (), settledReply := .ok (17, id), afterCommit := .ok (observed 18 committed),
       retire := .ok (19, id), afterRetire := .ok (observed 20 committed) }

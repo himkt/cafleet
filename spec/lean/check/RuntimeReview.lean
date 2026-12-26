@@ -228,6 +228,7 @@ private def liveEvidence : Cli.Control.ReconciliationEvidence := {
   ownerSync := .ok (102, reviewOwner)
   beforeQuery := .ok (receiptSnapshot 103 uncertainInput)
   query := .ok (104, 9)
+  afterQuery := .ok (receiptSnapshot 105 uncertainInput)
   beforeSettlement := .ok (receiptSnapshot 105 uncertainInput)
   activeWriter := false
   attemptLeasedOrAvailable := false
