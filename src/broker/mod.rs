@@ -97,6 +97,7 @@ pub(crate) fn read_required_identity<T: rusqlite::types::FromSql>(
     row.get(index).map_err(|error| {
         let value_type = match &error {
             rusqlite::Error::InvalidColumnType(_, _, value_type) => *value_type,
+            rusqlite::Error::Utf8Error(..) => rusqlite::types::Type::Text,
             rusqlite::Error::FromSqlConversionFailure(_, value_type, cause)
                 if !cause.is::<crate::error::CafleetError>() =>
             {
@@ -273,7 +274,9 @@ mod tests {
             .unwrap();
             let error = conn
                 .query_row(
-                    &format!("SELECT {PLACEMENT_COLUMNS} FROM member_placements p WHERE member_id=?1"),
+                    &format!(
+                        "SELECT {PLACEMENT_COLUMNS} FROM member_placements p WHERE member_id=?1"
+                    ),
                     [member],
                     |row| Placement::from_row(row, 0),
                 )
