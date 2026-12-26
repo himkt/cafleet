@@ -86,3 +86,5 @@ def sha256 (input : ByteArray) : Except String String := do
 attribute [spec_entry] sha256
 
 end Digest
+
+attribute [guide_entry] Digest.sha256

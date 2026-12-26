@@ -268,3 +268,5 @@ private def samples (captures : List Captured) (operation : Operation) (mux : Mu
         require (has "framing" && has "post_submit") s!"{label}: missing Director framing or post-submit"
 
 end Evidence.Screens
+
+attribute [guide_entry] Evidence.Screens.checkMeasurements Evidence.Screens.checkPlanCitations

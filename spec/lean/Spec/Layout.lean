@@ -119,3 +119,6 @@ attribute [spec_entry] fits admits canAdmit canAdmit_iff admission firstOverflow
 #print axioms fullColumn
 
 end Layout
+
+attribute [guide_entry] Layout.fits Layout.admits Layout.slotRows Layout.largestSlot
+  Layout.eligibleSides Layout.canAdmit

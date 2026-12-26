@@ -498,3 +498,6 @@ attribute [spec_entry] Select Reachable reservation_unique reserved_progress res
 #print axioms multipart_crash_retirement
 
 end Messaging
+
+attribute [guide_entry] Messaging.Select Messaging.Reachable Messaging.reservation_unique
+  Messaging.at_most_one_attempt Messaging.sent_delivered

@@ -51,3 +51,6 @@ attribute [spec_entry] finishDirectorStatus_notificationLive finishPrepared_noti
 #print axioms finishPrepared_notificationIsolated
 
 end Runner
+
+attribute [guide_entry] Runner.finishDirectorStatus_notificationLive
+  Runner.finishPrepared_notificationLive

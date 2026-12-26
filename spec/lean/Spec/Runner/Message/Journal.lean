@@ -170,3 +170,5 @@ attribute [spec_entry] Reachable.message_keys_local
 #print axioms Reachable.message_keys_local
 
 end Runner
+
+attribute [guide_entry] Runner.Reachable.message_keys_local

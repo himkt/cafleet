@@ -585,3 +585,7 @@ attribute [spec_entry] validateSweep service serviceWithoutResponse
   ShutdownEdit shutdownPending shutdownZeroByte shutdownZeroByteCommitted shutdownPossible
 
 end Runner.Housekeeping
+
+attribute [guide_entry] Runner.Housekeeping.bookkeeping_at_deadline Runner.Housekeeping.InputFrame
+  Runner.Housekeeping.replaceEntry Runner.Housekeeping.service
+  Runner.Housekeeping.serviceWithoutResponse Runner.Housekeeping.validateSweep

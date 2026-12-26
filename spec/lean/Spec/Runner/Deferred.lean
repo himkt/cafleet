@@ -478,3 +478,7 @@ attribute [spec_entry] observe replay check successor_outcomes reachable_outcome
   fallbackExec fallbackBeforeEscape fallbackInterrupted checkAll
 
 end Runner.DeferredWitness
+
+attribute [guide_entry] Runner.DeferredWitness.fallbackBeforeEscape
+  Runner.DeferredWitness.fallbackInterrupted Runner.DeferredWitness.fallbackExec
+  Runner.DeferredWitness.check Runner.DeferredWitness.checkAll

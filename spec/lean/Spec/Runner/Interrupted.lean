@@ -347,3 +347,7 @@ attribute [spec_entry] scenarioCase certifiedCase checkExamples common_prefix st
   checked_successor checked_all_successors checked_no_submit
 
 end Runner.InterruptedPaste
+
+attribute [guide_entry] Runner.InterruptedPaste.checked_accepts
+  Runner.InterruptedPaste.checkExamples Runner.InterruptedPaste.checked_successor
+  Runner.InterruptedPaste.checked_no_submit

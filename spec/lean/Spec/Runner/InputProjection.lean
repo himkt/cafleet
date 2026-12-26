@@ -885,3 +885,6 @@ attribute [spec_entry] inputWriteRequests freshInputAttempts input_attempt_count
 #print axioms projected_input_settled_continuation
 
 end Runner
+
+attribute [guide_entry] Runner.at_most_one_input_attempt Runner.input_unbound_no_requests
+  Runner.settled_input_continuation Runner.input_projection

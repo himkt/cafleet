@@ -253,3 +253,5 @@ private theorem Reachable.notificationOperational (history : Reachable turns eff
   history.notificationOperational.2
 
 end Runner
+
+attribute [guide_entry] Runner.Reachable.notificationLive Runner.Reachable.notificationIsolated

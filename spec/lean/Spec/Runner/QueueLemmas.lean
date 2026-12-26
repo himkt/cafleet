@@ -475,3 +475,5 @@ attribute [spec_entry] ranked_insert ranked_insert_other ranked_missing reserve_
   complete_projects stop_projects clean_projects validate_append ranked_filter ranked_same_recipient_rows
 
 end Queue
+
+attribute [guide_entry] Queue.validate_append

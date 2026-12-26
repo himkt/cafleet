@@ -329,3 +329,9 @@ attribute [spec_entry] requireFleet requireLiveFleet directorPlacement showMessa
 #print axioms committed_lost_reply_preserves_update
 
 end Broker
+
+attribute [guide_entry] Broker.requireFleet Broker.requireLiveFleet Broker.directorPlacement
+  Broker.allocateFleet Broker.verifyUnbound Broker.registerFleet Broker.deleteFleet
+  Broker.registerMember Broker.publishPlacement Broker.deregisterMember Broker.getMember
+  Broker.memberActivity Broker.listMembers Broker.showMessage Broker.sendTransaction Broker.finish
+  Broker.rollback_preserves_rows Broker.committed_lost_reply_preserves_update

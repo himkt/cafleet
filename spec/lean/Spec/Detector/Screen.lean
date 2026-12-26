@@ -231,3 +231,6 @@ attribute [spec_entry] Screen.decode Screen.fromSnapshot Screen.clippedLines Scr
   Screen.claudeBlockCursor
 
 end Detector
+
+attribute [guide_entry] Detector.Screen.claudeBlockCursor Detector.Screen.decode
+  Detector.Screen.clippedLines

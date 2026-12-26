@@ -141,3 +141,5 @@ attribute [spec_entry] payloadDigest preflight insertion Deferred.apply Deferred
   submitRequest rolled_back_insertion_unbound lost_committed_insertion_binds submit_at_deadline
 
 end Runner
+
+attribute [guide_entry] Runner.preflight Runner.insertion Runner.Housekeeping.validateTarget

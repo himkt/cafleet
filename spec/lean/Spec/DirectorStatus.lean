@@ -539,3 +539,8 @@ attribute [spec_entry] validateDelivery determine fresh selectEvidence frame req
   finishTurn step verifyTrace
 
 end DirectorStatus
+
+attribute [guide_entry] DirectorStatus.fresh DirectorStatus.selectEvidence DirectorStatus.determine
+  DirectorStatus.publish DirectorStatus.validateDelivery DirectorStatus.decodeFrame
+  DirectorStatus.decodeReply DirectorStatus.validateNamespace DirectorStatus.validateSocket
+  DirectorStatus.step

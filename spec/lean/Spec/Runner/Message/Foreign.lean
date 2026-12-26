@@ -40,3 +40,5 @@ attribute [spec_entry] Reachable.message_owners_local Reachable.foreign_advance
 #print axioms Reachable.foreign_advance
 
 end Runner
+
+attribute [guide_entry] Runner.Reachable.foreign_advance

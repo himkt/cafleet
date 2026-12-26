@@ -202,3 +202,6 @@ private def readCell (backend : Backend) (capture : Captured) : Except String (O
             s!"{label}: {state} {rows}x{cols}"
 
 end Evidence.Screens
+
+attribute [guide_entry] Evidence.Screens.checkGeometryMatrix
+  Evidence.Screens.checkNotificationCitations

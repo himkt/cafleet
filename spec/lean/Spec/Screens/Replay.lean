@@ -39,3 +39,5 @@ private def compareAt (fuel : Nat) (path : String) (expected actual : Json) : Ex
   compareAt 32 "expected_observation" expected actual
 
 end Evidence.Screens
+
+attribute [guide_entry] Evidence.Screens.compareObservation

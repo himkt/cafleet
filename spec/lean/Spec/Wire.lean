@@ -327,3 +327,6 @@ attribute [spec_entry] parseOrdered parse decodeUtf8 quote encode canonical cano
   canonicalDigest
 
 end Wire
+
+attribute [guide_entry] Wire.parseOrdered Wire.parse Wire.decodeUtf8 Wire.quote Wire.encode
+  Wire.canonical

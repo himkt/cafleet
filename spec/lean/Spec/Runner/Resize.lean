@@ -41,3 +41,5 @@ namespace Runner
   simp [inspectEditor, Editor.Inspection.withCurrentOutput, Editor.Inspection.verifiedChat, stale]
 
 end Runner
+
+attribute [guide_entry] Runner.resizeOutputCurrent_after_child

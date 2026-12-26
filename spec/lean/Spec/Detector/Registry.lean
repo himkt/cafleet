@@ -214,3 +214,7 @@ attribute [spec_entry] Backend.all Backend.parse rules answerPlans citationSubje
   literalSettleMs minimumAttemptMs
 
 end Detector
+
+attribute [guide_entry] Detector.Backend.all Detector.Backend.parse Detector.rules Detector.geometry
+  Detector.Geometry.textColumns Detector.Geometry.visibleRows Detector.citationSubjects
+  Detector.admissibleCitation Detector.answerPlans Detector.validChoiceId

@@ -569,3 +569,5 @@ theorem serviceOrdinary_authorityFrontier (fresh : state.authorityFrontier)
 attribute [spec_entry] reachable_authorityFrontier reachable_prepared_frontier
 
 end Runner
+
+attribute [guide_entry] Runner.reachable_authorityFrontier
