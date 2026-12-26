@@ -192,8 +192,9 @@ private theorem requestKey_lineage (safe : MessageLineage state)
     (stage : write.stage = .closePaste ∨ write.stage = .submit)
     (seen : ∀ part, write.target = .message part →
       state.previewSeen part state.requestChannel write.attempt = true)
-    (turn : Turn) : MessageLineage (request state turn (.ptyWrite write)).state := by
-  let sent := request state turn (.ptyWrite write)
+    (turn : Turn) (due : Due := ⟨false, false⟩) :
+    MessageLineage (request state turn (.ptyWrite write) (due := due)).state := by
+  let sent := request state turn (.ptyWrite write) (due := due)
   have source {id pending} (member : (id, Request.ptyWrite pending) ∈ sent.state.awaiting) :
       (id, Request.ptyWrite pending) ∈ state.awaiting ∨ id = state.nextId ∧ pending = write := by
     change _ ∈ (if sent.response == .outstanding then state.awaiting ++ [(state.nextId, .ptyWrite write)]
@@ -249,9 +250,10 @@ private theorem requestKey_lineage (safe : MessageLineage state)
 
 private theorem requestKey_reply (safe : MessageLineage state)
     (seen : ∀ part, write.target = .message part →
-      state.previewSeen part state.requestChannel write.attempt = true) (turn : Turn) :
-    KeyReplyLineage (request state turn (.ptyWrite write)).state
-      (request state turn (.ptyWrite write)).id write := by
+      state.previewSeen part state.requestChannel write.attempt = true) (turn : Turn)
+    (due : Due := ⟨false, false⟩) :
+    KeyReplyLineage (request state turn (.ptyWrite write) (due := due)).state
+      (request state turn (.ptyWrite write) (due := due)).id write := by
   exact ⟨seen, fun part target => ⟨safe.previewAttempt_le (seen part target),
     .inr ⟨rfl, Nat.lt_succ_self _⟩⟩⟩
 
@@ -320,13 +322,14 @@ theorem serviceClosing_lineage (safe : MessageLineage state) (turn : Turn) :
 theorem serviceEnter_lineage (safe : MessageLineage state) (turn : Turn) (due : Due)
     (editor : Editor.Inspection) : MessageLineage (serviceEnter state turn due editor).1 := by
   have sent (authority : EnterAuthority) (installed : state.enter = some authority) :
-      MessageLineage (request state turn (.ptyWrite (enterProjectionRequest state authority))).state :=
-    requestKey_lineage safe (.inr rfl) (safe.submitSeen installed) turn
+      MessageLineage (request state turn (.ptyWrite (enterProjectionRequest state authority)) (due := due)).state :=
+    requestKey_lineage safe (.inr rfl) (safe.submitSeen installed) turn due
   have submitted (authority : EnterAuthority) (installed : state.enter = some authority) (result : WriteResult) :
       let write := enterProjectionRequest state authority
-      let sent := request state turn (.ptyWrite write)
+      let sent := request state turn (.ptyWrite write) (due := due)
       MessageLineage (resolveEnter sent.state turn sent.id write result) :=
-    resolveEnter_lineage (sent authority installed) (requestKey_reply safe (safe.submitSeen installed) turn) turn result
+    resolveEnter_lineage (sent authority installed)
+      (requestKey_reply safe (safe.submitSeen installed) turn due) turn result
   have quiet (authority : EnterAuthority) (installed : state.enter = some authority)
       (evidence : Option (QuietDraft × Nat)) :
       MessageLineage { state with enter := some { authority with quiet := evidence } } := by

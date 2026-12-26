@@ -64,8 +64,8 @@ theorem resolveEnter_advance (projection : MessageProjection) (state : State) (t
   · exact first
 
 private theorem request_advance (projection : MessageProjection) (state : State)
-    (turn : Turn) (operation : Request) :
-    projection.Advance state (request state turn operation).state := by
+    (turn : Turn) (operation : Request) (due : Due := ⟨false, false⟩) :
+    projection.Advance state (request state turn operation (due := due)).state := by
   exact MessageProjection.Advance.frame (projection := projection) rfl rfl rfl rfl rfl
 
 theorem abandonOutstandingStep_message_key (turn : Turn) (state : State) (id : RequestId)
@@ -157,15 +157,15 @@ theorem serviceEnter_advance (projection : MessageProjection) (state : State) (t
       (completed : writeResult (request state turn (.ptyWrite (enterProjectionRequest state authority))).response =
         some result) :
       let write := enterProjectionRequest state authority
-      let sent := request state turn (.ptyWrite write)
+      let sent := request state turn (.ptyWrite write) (due := due)
       projection.Advance state (resolveEnter sent.state turn sent.id write result) := by
-    apply (request_advance projection state turn _).trans
+    apply (request_advance projection state turn _ due).trans
     exact resolveEnter_advance projection _ turn _ _ result rfl (first authority present result completed)
   unfold serviceEnter
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   repeat' first
     | exact MessageProjection.Advance.frame (projection := projection) rfl rfl rfl rfl rfl
-    | exact request_advance projection state turn _
+    | exact request_advance projection state turn _ due
     | (apply submitted <;> assumption)
     | split
 

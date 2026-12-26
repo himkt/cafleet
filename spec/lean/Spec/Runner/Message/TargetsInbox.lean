@@ -169,9 +169,9 @@ theorem serviceEnterLocal (safe : At key state) : At key (serviceEnter state tur
       | exact safe
       | exact withNoEnter (state := state) safe
       | exact withEnter (state := state) safe recipient
-      | exact requestLocal (state := state) safe recipient
+      | exact requestLocal (state := state) safe recipient due
       | (apply resolveEnterLocal
-         · exact requestLocal (state := state) safe recipient
+         · exact requestLocal (state := state) safe recipient due
          · exact recipient)
       | split
   · exact safe

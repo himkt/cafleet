@@ -168,7 +168,7 @@ structure State where
   writes : List WriteRecord := []
   awaiting : List (RequestId × Request) := []
   requestAuthorities : List (RequestId × RequestAuthority) := []
-  notificationCheckpoints : List (RequestId × WriteRequest × State) := []
+  notificationCheckpoints : List (RequestId × WriteRequest × Due × State) := []
   requestChannel : Nat
   occurrence : Nat := 0
   fenced : Bool := false
@@ -380,7 +380,8 @@ private def notificationCheckpointRequired (write : WriteRequest) : Bool :=
   | _, _ => false
 
 def request (state : State) (turn : Turn) (operation : Request)
-    (preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked) := none) : Exchange :=
+    (preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked) := none)
+    (due : Due := ⟨false, false⟩) : Exchange :=
   let id := state.nextId
   let reply := turn.replies.find? (fun entry => entry.id == id && entry.request == operation)
   let response := reply.elim .noResponse (·.response)
@@ -396,7 +397,7 @@ def request (state : State) (turn : Turn) (operation : Request)
   let notificationCheckpoints := match operation with
     | .ptyWrite write =>
       if notificationCheckpointRequired write then
-        (id, write, { state with notificationCheckpoints := [] }) :: state.notificationCheckpoints
+        (id, write, due, { state with notificationCheckpoints := [] }) :: state.notificationCheckpoints
       else state.notificationCheckpoints
     | _ => state.notificationCheckpoints
   ⟨{ state with
@@ -1081,7 +1082,7 @@ def serviceEnter (state : State) (turn : Turn) (due : Due) (editor : Editor.Insp
   let role := if state.scenario.role == .member then Detector.Role.member else .director
   let submit := (Detector.submissionPlan state.scenario.backend role .prompt).submit
   let write : WriteRequest := ⟨.message authority.part, .submit, authority.attempt, 0, submit⟩
-  let sent := request state turn (.ptyWrite write)
+  let sent := request state turn (.ptyWrite write) (due := due)
   let some result := writeResult sent.response | return (sent.state, [sent.effect], true)
   return (resolveEnter sent.state turn sent.id write result, [sent.effect], true)
 

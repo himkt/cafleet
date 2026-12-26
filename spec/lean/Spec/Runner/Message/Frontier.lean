@@ -17,8 +17,8 @@ private theorem Frontier.same {before after : State} (safe : Frontier before)
   · rw [channel]
     exact Nat.le_trans safe.channel invocation
 
-private theorem Frontier.request (safe : Frontier state) :
-    Frontier (request state turn operation preview).state :=
+private theorem Frontier.request (safe : Frontier state) (due : Due := ⟨false, false⟩) :
+    Frontier (request state turn operation preview (due := due)).state :=
   ⟨request_authorityFrontier state turn operation preview safe.fresh, safe.channel⟩
 
 private theorem Frontier.journal {before after : State} (safe : Frontier after)
@@ -139,8 +139,8 @@ private theorem enterFrontier (safe : Frontier state) : Frontier (serviceEnter s
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   repeat' first
     | exact safe.same rfl rfl rfl (Nat.le_refl _)
-    | exact Frontier.request (turn := turn) (operation := .ptyWrite _) (preview := none) safe
-    | exact enterResultFrontier safe.request
+    | exact Frontier.request (turn := turn) (operation := .ptyWrite _) (preview := none) safe due
+    | exact enterResultFrontier (safe.request (due := due))
     | split
 
 private theorem completeFrontier (safe : Frontier state) :

@@ -312,9 +312,10 @@ private def orderedClockSamples (previous : Nat) : List Nat → Bool
   | next :: rest => previous ≤ next && orderedClockSamples next rest
 
 private def validClock (turn : Turn) (work : Work) : Bool :=
-  turn.planningClock.all fun clock =>
-    clock.fitSamples.length == work.fitChecks + (if work.fitCutoff then 1 else 0) &&
-      orderedClockSamples turn.now clock.fitSamples
+  let samples := work.fitChecks + (if work.fitCutoff then 1 else 0)
+  match turn.planningClock with
+  | none => samples == 0
+  | some clock => clock.fitSamples.length == samples && orderedClockSamples turn.now clock.fitSamples
 
 @[spec_entry] def evaluate (state : State) (turn : Runner.Turn) : Except String (State × StepView) := do
   let proposal := propose state turn

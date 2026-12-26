@@ -2,19 +2,13 @@ import Spec.Runner.WriteBoundary.EnterIssue
 
 namespace Runner.WriteBoundary
 
-private def observedIssues (state : State) (effects : List Effect) : List Issue :=
-  effects.filterMap fun
-    | effect@(.request id (.ptyWrite write)) => do
-      guard (notificationEffect effect)
-      let (_, _, checkpoint) ← state.notificationCheckpoints.find? fun (candidate, emitted, _) =>
-        candidate == id && emitted == write
-      let due := { regular := false, occupied := write.stage == .submit }
-      return ⟨checkpoint, due, id, write⟩
-    | _ => none
+private def observedIssues (before after : State) : List Issue :=
+  let count := after.notificationCheckpoints.length - before.notificationCheckpoints.length
+  (after.notificationCheckpoints.take count).reverse.map fun (id, write, due, checkpoint) =>
+    ⟨checkpoint, due, id, write⟩
 
 def issued (before : State) (turn : Turn) : List Issue :=
-  let (state, effects) := service before turn
-  observedIssues state effects
+  observedIssues before (service before turn).1
 
 structure Registration where
   owner : Lifecycle.Ownership
@@ -94,16 +88,18 @@ structure CheckedTurn where
   effects : List Effect
   ledger : Ledger
 
-def checkEvaluated (ledger : Ledger) (turn : Turn) (receipts : List Receipt)
+def checkEvaluated (ledger : Ledger) (before : State) (turn : Turn) (receipts : List Receipt)
     (state : State) (effects : List Effect) : Except String CheckedTurn := do
-  let issues := observedIssues state effects
-  unless issues.map Issue.effect == effects.filter notificationEffect do throw "notification issuance checkpoints differ from actual effects"
+  let issues := observedIssues before state
+  unless before.notificationCheckpoints.length ≤ state.notificationCheckpoints.length &&
+      issues.map Issue.effect == effects.filter notificationEffect do
+    throw "notification issuance checkpoints differ from actual effects"
   let ledger ← checkIssues turn ledger issues receipts
   return ⟨state, effects, ledger⟩
 
 def checkTurn (ledger : Ledger) (before : State) (turn : Turn) (receipts : List Receipt) : Except String CheckedTurn := do
   let (state, effects) ← Runner.evaluate before turn
-  checkEvaluated ledger turn receipts state effects
+  checkEvaluated ledger before turn receipts state effects
 
 theorem checkTurn_validated {ledger : Ledger} {before : State} {turn : Turn} {receipts : List Receipt} {checked : CheckedTurn}
     (accepted : checkTurn ledger before turn receipts = .ok checked) :
@@ -121,7 +117,8 @@ theorem checkTurn_validated {ledger : Ledger} {before : State} {turn : Turn} {re
       · contradiction
       · cases accepted
         simp only [issued, Runner.evaluate_service observed]
-        exact ⟨observed, beq_iff_eq.mp (by assumption), checkIssues_validated (by assumption)⟩
+        exact ⟨observed, beq_iff_eq.mp (Bool.and_eq_true_iff.mp (by assumption)).2,
+          checkIssues_validated (by assumption)⟩
     · contradiction
 
 theorem checkTurn_step {ledger : Ledger} {before : State} {turn : Turn} {receipts : List Receipt} {checked : CheckedTurn}

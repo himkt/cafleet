@@ -27,8 +27,9 @@ private theorem Quiet.journal {state after source : State} {effects : List Effec
 
 private theorem Quiet.request (state : State) (turn : Turn) (operation : Request)
     (legal : NonordinaryRequest operation)
-    (preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked) := none) :
-    let sent := Runner.request state turn operation preview
+    (preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked) := none)
+    (due : Due := ⟨false, false⟩) :
+    let sent := Runner.request state turn operation preview (due := due)
     Quiet state (sent.state, [sent.effect]) :=
   ⟨Stable.same rfl rfl rfl, rfl, request_ordinary_empty (state := state) (turn := turn) legal⟩
 
@@ -294,8 +295,8 @@ private theorem enter_quiet (state : State) (turn : Turn) (due : Due) (editor : 
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   repeat' first
     | exact Quiet.same rfl rfl rfl rfl
-    | exact Quiet.request _ _ (.ptyWrite ⟨.message _, _, _, _, _⟩) trivial
-    | exact (Quiet.request _ _ (.ptyWrite ⟨.message _, _, _, _, _⟩) trivial).append
+    | exact Quiet.request _ _ (.ptyWrite ⟨.message _, _, _, _, _⟩) trivial (due := due)
+    | exact (Quiet.request _ _ (.ptyWrite ⟨.message _, _, _, _, _⟩) trivial (due := due)).append
         (enterResult_quiet _ _ _ _ _ trivial)
     | split
 

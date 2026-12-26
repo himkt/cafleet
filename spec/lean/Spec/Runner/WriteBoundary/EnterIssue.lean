@@ -48,4 +48,30 @@ def enterIssuesFromEffects (state : State) (due : Due) (effects : List Effect) :
         exact ⟨rfl, rfl⟩
       · simp [issueFor, emitted] at found
 
+private theorem resolveEnter_checkpoints (state : State) (turn : Turn) (id : RequestId)
+    (write : WriteRequest) (result : WriteResult) :
+    (resolveEnter state turn id write result).notificationCheckpoints = state.notificationCheckpoints := by
+  unfold resolveEnter
+  dsimp only
+  split <;> rfl
+
+@[spec_entry] theorem enterIssue_checkpoints (state : State) (turn : Turn) (due : Due)
+    (editor : Editor.Inspection) :
+    (serviceEnter state turn due editor).1.notificationCheckpoints =
+      (enterIssue state turn due editor).map (fun issue =>
+        (issue.id, issue.write, issue.due, { issue.state with notificationCheckpoints := [] })) ++
+      state.notificationCheckpoints := by
+  unfold enterIssue serviceEnter
+  dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
+  repeat' first
+    | rfl
+    | (rw [resolveEnter_checkpoints]; rfl)
+    | split
+
+@[spec_entry] theorem enterIssue_before_due (state : State) (turn : Turn) (due : Due)
+    (editor : Editor.Inspection) (early : due.occupied = false) :
+    enterIssue state turn due editor = [] := by
+  cases authority : state.enter <;>
+    simp [enterIssue, enterIssuesFromEffects, serviceEnter, authority, early]
+
 end Runner.WriteBoundary

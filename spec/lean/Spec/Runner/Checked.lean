@@ -16,7 +16,7 @@ private def replayTrace (start : Runner.State) (ledger : WriteBoundary.Ledger) :
     List (Planning.Execution × List WriteBoundary.Receipt) → Except String WriteBoundary.CheckedTurn
   | [] => .ok ⟨start, [], ledger⟩
   | (execution, receipts) :: rest => do
-    let step ← WriteBoundary.checkEvaluated ledger execution.turn receipts
+    let step ← WriteBoundary.checkEvaluated ledger execution.before execution.turn receipts
       execution.after execution.effects
     let tail ← replayTrace step.state step.ledger rest
     return { tail with effects := step.effects ++ tail.effects }
@@ -49,7 +49,7 @@ private theorem replayTrace_eq {initial : Planning.State} {turns : List Turn}
         cases planned
         have step := Planning.evaluate_runner evaluated
         simp only [replayTrace, WriteBoundary.replay, WriteBoundary.checkTurn, step, Bind.bind, Except.bind]
-        cases checked : WriteBoundary.checkEvaluated ledger turn receipts after.runner view.effects with
+        cases checked : WriteBoundary.checkEvaluated ledger initial.runner turn receipts after.runner view.effects with
         | error cause => rfl
         | ok recorded =>
           have same : recorded.state = after.runner := by
