@@ -1398,7 +1398,6 @@ pub(crate) mod native_capture {
             && left.native_version == right.native_version
             && left.requested_mode == right.requested_mode
             && left.resolved_mode == right.resolved_mode
-            && left.mode_source == right.mode_source
             && left.permission_argv_json == right.permission_argv_json
     }
     pub(crate) fn native_capture_channel(
@@ -1593,7 +1592,6 @@ pub(crate) mod native_capture {
             let selection = backend.resolve_policy(run.requested_mode.as_deref())?;
             ensure(
                 selection.resolved_mode() == run.resolved_mode
-                    && selection.mode_source() == run.mode_source
                     && json!(selection.permission_argv()) == run.permission_argv_json,
                 "capture recorded permission policy mismatch",
             )?;
@@ -1610,7 +1608,7 @@ pub(crate) mod native_capture {
                 state.clock_kind = clock.kind();
             }
             self.source = Some(
-                json!({"database_identity_json":run.database_identity_json,"run_id":run.run_id,"owner_epoch":run.owner_epoch,"launch_nonce":run.launch_nonce,"member_id":run.member_id,"fleet_id":run.fleet_id,"director_member_id":run.director_member_id,"runner":{"pid":run.owner_pid,"start_identity":run.owner_start_identity},"child":null,"backend":run.backend,"native_version":run.native_version,"requested_mode":run.requested_mode,"resolved_mode":run.resolved_mode,"mode_source":run.mode_source,"permission_argv":run.permission_argv_json,"executable":native,"cwd":spawn.cwd,"environment_evidence_ref":producer.value["environment_evidence_ref"],"placement":crate::output::json::placement(placement),"producer":producer.value,"clock":{"kind":if clock.kind()==crate::time::ClockKind::Real{"real"}else{"deterministic"},"monotonic_api":"std::time::Instant","utc_api":"jiff::Timestamp::now","origin":{"phase":"prepared","observed_at":origin.observed_at}}}),
+                json!({"database_identity_json":run.database_identity_json,"run_id":run.run_id,"owner_epoch":run.owner_epoch,"launch_nonce":run.launch_nonce,"member_id":run.member_id,"fleet_id":run.fleet_id,"director_member_id":run.director_member_id,"runner":{"pid":run.owner_pid,"start_identity":run.owner_start_identity},"child":null,"backend":run.backend,"native_version":run.native_version,"requested_mode":run.requested_mode,"resolved_mode":run.resolved_mode,"permission_argv":run.permission_argv_json,"executable":native,"cwd":spawn.cwd,"environment_evidence_ref":producer.value["environment_evidence_ref"],"placement":crate::output::json::placement(placement),"producer":producer.value,"clock":{"kind":if clock.kind()==crate::time::ClockKind::Real{"real"}else{"deterministic"},"monotonic_api":"std::time::Instant","utc_api":"jiff::Timestamp::now","origin":{"phase":"prepared","observed_at":origin.observed_at}}}),
             );
             self.producer_ref = Some(producer.reference.to_string_lossy().into_owned());
             self.origin = Some(origin);
@@ -6639,17 +6637,14 @@ pub(crate) mod native_capture {
                     |_, _| Ok(director),
                 )?;
                 let policy = approved.backend.resolve_policy(approved.requested_mode())?;
-                let detection = approved.backend.detection_coverage();
                 let settings = RunSettings {
                     database_identity_json: storage::database_identity(conn)?,
                     creator: ownership.driver.clone(),
                     launch_nonce: case.case_nonce.clone(),
                     requested_mode: policy.requested_mode().map(str::to_owned),
                     resolved_mode: policy.resolved_mode().to_owned(),
-                    mode_source: policy.mode_source(),
                     permission_argv_json: json!(policy.permission_argv()),
                     native_version: Some(case.native_version.clone()),
-                    coverage: detection,
                 };
                 let member = PendingMemberSpec {
                     fleet_id: fleet.fleet_id,
@@ -7607,13 +7602,21 @@ mod tests {
             }
         }
 
-        fn at(&mut self, millis: u64, screen: &ScreenObservation) -> EpisodeUpdate {
-            self.clock.set_elapsed(ms(millis));
+        fn frame_at(millis: u64, screen: &ScreenObservation) -> ScreenObservation {
             let mut frame = screen.clone();
             frame.output_seq = millis + 1;
             frame.raw_evidence["screen_seq"] = json!(frame.output_seq);
+            frame
+        }
+
+        fn at(&mut self, millis: u64, screen: &ScreenObservation) -> EpisodeUpdate {
+            self.clock.set_elapsed(ms(millis));
             self.tracker
-                .observe(&frame, self.clock.now(), &self.clock.wall_stamp())
+                .observe(
+                    &Self::frame_at(millis, screen),
+                    self.clock.now(),
+                    &self.clock.wall_stamp(),
+                )
                 .unwrap()
         }
 
@@ -7737,6 +7740,11 @@ mod tests {
         let other = secret("canary-two");
         assert!(value.fingerprint != other.fingerprint);
         let opened = episodes.open(0, &value);
+        let opening_frame = Episodes::frame_at(100, &value);
+        assert_eq!(
+            opened.evidence_json,
+            storage::metadata_evidence(&opening_frame.raw_evidence).unwrap()
+        );
         for field in ["operation", "choices", "excerpt"] {
             let raw = value.raw_evidence[field].to_string();
             assert!(raw.contains("canary-one"), "{field}");
@@ -8039,8 +8047,8 @@ mod tests {
         let controller = &mut runner.controller;
         let stamp = runner.clock.wall_stamp();
         let seq = runner.transport.snapshot().screen_seq;
-        let cause = json!({"kind":"coverage_unknown"});
-        let kind = RuntimeEventKind::CoverageUnknown;
+        let cause = json!({"kind":"observer_error"});
+        let kind = RuntimeEventKind::RunnerDegraded;
         let mut forged = controller.lifecycle(kind, cause, &stamp, seq).unwrap();
         forged.evidence_json = json!({"forged":true});
         controller.retain(controller.update(vec![forged])).unwrap();
@@ -8050,7 +8058,7 @@ mod tests {
         assert_eq!(event.event_seq, 1);
         let cause = &event.payload_json["cause"];
         assert_eq!(cause["kind"], "event_rejected");
-        assert_eq!(cause["rejected_kind"], "coverage_unknown");
+        assert_eq!(cause["rejected_kind"], "runner_degraded");
         assert_eq!(cause["rejected_observed_at"], stamp);
         let evidence = &event.payload_json["evidence"];
         assert_eq!(evidence["screen_seq"], seq);
@@ -8081,16 +8089,11 @@ mod tests {
     }
 
     #[test]
-    fn startup_requires_matching_coverage_epoch_and_a_single_start() {
-        let (db, mut controller, writer) = prepared(Arc::default());
-        let mut mismatched = controller.run.clone();
-        mismatched.coverage = storage::Coverage::Unknown;
-        assert!(ObservationController::new(&mismatched, None).is_err());
+    fn startup_requires_matching_epoch_and_a_single_start() {
+        let (db, mut controller, _writer) = prepared(Arc::default());
         let mut stale = db.fixture.run.clone();
         stale.owner_epoch += 1;
-        let screen = screen_of(b"");
-        let clock = fixture_clock();
-        let mut start = |run| controller.started(run, &screen, &writer, &clock);
+        let mut start = |run| controller.started(run);
         assert!(start(&stale).is_err());
         start(&db.fixture.run).unwrap();
         assert!(start(&db.fixture.run).is_err());
@@ -8115,9 +8118,7 @@ mod tests {
         let (db, mut controller, writer) = prepared(Arc::default());
         let mut terminal = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
         let clock = fixture_clock();
-        controller
-            .started(&db.fixture.run, &terminal.snapshot(), &writer, &clock)
-            .unwrap();
+        controller.started(&db.fixture.run).unwrap();
         let mut visits = Visits(controller.observer(&writer, &clock), Vec::new());
         let bytes = format!(
             "\x1b[19;1H{}\x1b[2J\x1b[Hworking",
@@ -8156,9 +8157,7 @@ mod tests {
         let hooks = Arc::new(Hooks::default());
         let (db, mut controller, writer) = prepared(hooks.clone());
         let clock = fixture_clock();
-        controller
-            .started(&db.fixture.run, &screen_of(b""), &writer, &clock)
-            .unwrap();
+        controller.started(&db.fixture.run).unwrap();
         let screen = stable_form(&mut controller, &writer, &clock, 1);
         yield_until(|| writer.status().pending_count == 0);
         hooks.busy(WriterBoundary::Persist);
@@ -8206,9 +8205,7 @@ mod tests {
         let release = Release(hooks);
         let clock = fixture_clock();
         let mut screen = screen_of(b"");
-        controller
-            .started(&db.fixture.run, &screen, &writer, &clock)
-            .unwrap();
+        controller.started(&db.fixture.run).unwrap();
         queue_delivery(&mut db.fixture, &controller);
         controller.poll(&screen, &writer, &clock).unwrap();
         for index in 1..=32 {

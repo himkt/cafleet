@@ -2104,9 +2104,7 @@ pub(crate) mod test_support {
 
     pub(crate) fn validate_notification_fixtures(files: &[(CodingAgent, Value)]) -> Result<()> {
         for (backend, file) in files {
-            let prompt = backend
-                .composer_plan(ComposerOperation::Prompt)
-                .expect("member prompt plan");
+            let prompt = backend.composer_plan(ComposerOperation::Prompt);
             let director = backend.native_director_pty();
             let mut cited = BTreeSet::new();
             for (role, source, frame, limit) in [
@@ -2395,9 +2393,7 @@ pub(crate) mod test_support {
                     .ok_or_else(|| invalid(id))
             };
             for operation in [Prompt, Exec] {
-                let Some(plan) = backend.composer_plan(operation) else {
-                    continue;
-                };
+                let plan = backend.composer_plan(operation);
                 let subject = format!("submission/{}", operation_name(operation));
                 let mut member = Samples::default();
                 let mut groups = BTreeMap::<_, Samples>::new();
@@ -2656,7 +2652,7 @@ pub(crate) mod test_support {
                                 editor.editable,
                             )?;
                         }
-                        let framing = literal_framing(backend, record.operation)?;
+                        let framing = backend.composer_plan(record.operation).literal_framing();
                         let fits = inspected
                             .live_composer()
                             .is_none_or(|live| live.fits(&record.literal, framing, Headroom::Zero));
@@ -2712,16 +2708,6 @@ pub(crate) mod test_support {
         Ok(())
     }
 
-    fn literal_framing(
-        backend: CodingAgent,
-        operation: ComposerOperation,
-    ) -> Result<LiteralFraming> {
-        backend
-            .composer_plan(operation)
-            .map(|plan| plan.literal_framing())
-            .ok_or_else(|| invalid(format!("{backend:?} has no {operation:?} submission plan")))
-    }
-
     const SHORTEST_MESSAGE_FORM: &str =
         "[cafleet #1 from #1] resume your work if something was running | body: x";
 
@@ -2733,7 +2719,7 @@ pub(crate) mod test_support {
             literal: &str,
             cols: u16,
         ) -> Result<usize> {
-            let framing = literal_framing(backend, operation)?;
+            let framing = backend.composer_plan(operation).literal_framing();
             backend
                 .native_editor()
                 .geometry
@@ -2807,7 +2793,7 @@ pub(crate) mod test_support {
                     .values()
                     .any(|c| c.hold == Some(HoldEligibility::HoldGeometry))
                 {
-                    let (rows, cols) = backend.composer_minimum().ok_or_else(|| invalid(id))?;
+                    let (rows, cols) = backend.composer_minimum();
                     require(snapshot.rows < rows || snapshot.cols < cols, id)?;
                     continue;
                 }
@@ -2830,7 +2816,9 @@ pub(crate) mod test_support {
                 require(!empty || live.is_some(), id)?;
                 for (&(operation, _), claim) in &claims {
                     if claim.hold == Some(HoldEligibility::ComposerEmpty) {
-                        let framing = literal_framing(backend, ComposerOperation::Prompt)?;
+                        let framing = backend
+                            .composer_plan(ComposerOperation::Prompt)
+                            .literal_framing();
                         require(
                             empty
                                 && !live.is_some_and(|g| {
@@ -2986,9 +2974,6 @@ pub(crate) mod test_support {
 
     pub(crate) fn validate_geometry_matrix(files: &[(CodingAgent, Value)]) -> Result<()> {
         for &(backend, ref file) in files {
-            if backend.composer_plan(ComposerOperation::Prompt).is_none() {
-                continue;
-            }
             let mut cells = Vec::new();
             let mut composers = BTreeSet::from([String::new()]);
             for id in citations(file, "submission/prompt")? {
@@ -2998,7 +2983,7 @@ pub(crate) mod test_support {
                     cells.push(cell);
                 }
             }
-            let minimum = backend.composer_minimum().expect("prompt geometry");
+            let minimum = backend.composer_minimum();
             for composer in composers {
                 for mux in ["tmux", "herdr"] {
                     let label = format!(
@@ -3354,9 +3339,7 @@ mod tests {
                 (ComposerOperation::Prompt, prompt),
                 (ComposerOperation::Exec, exec),
             ] {
-                let plan = backend
-                    .composer_plan(operation)
-                    .expect("supported member plan");
+                let plan = backend.composer_plan(operation);
                 assert!(
                     plan.plain_literal_allowed(&scalar.repeat(limit)),
                     "{backend:?} {operation:?}"
@@ -3490,6 +3473,7 @@ mod tests {
                     scrolled,
                     mode,
                     layout: ComposerLayout::Synthetic,
+                    notification_wrap_margin: None,
                 },
             )
             .expect("the synthetic editor has measured boundaries and matching row prefixes")

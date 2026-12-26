@@ -158,7 +158,7 @@ mod tests {
 
     #[test]
     fn admission_caps_pane_count_and_reserves_the_largest_slot_with_chrome() {
-        let minimum = |agent| Some((if agent == Codex { 20 } else { 10 }, 18));
+        let minimum = |agent| (if agent == Codex { 20 } else { 10 }, 18);
         let cases = [
             ("last pane", 7, Claude, Claude, Tmux, 150, true),
             ("full column", 8, Claude, Claude, Tmux, 150, false),

@@ -1195,7 +1195,7 @@ pub(crate) mod test_support {
             let mut fixture = Fixture::new();
             let (artifacts, lock, owner) = fixture.running_owner();
             assert_eq!(fixture.conn.execute(
-                "UPDATE member_runs SET native_version='0.163.0',coverage='tested',started_at=?1 WHERE run_id=?2",
+                "UPDATE member_runs SET native_version='0.163.0',started_at=?1 WHERE run_id=?2",
                 rusqlite::params![NOW, owner.run_id],
             ).unwrap(), 1);
             fixture.run = storage::get_run(&fixture.conn, owner.run_id).unwrap();

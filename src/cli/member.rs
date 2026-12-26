@@ -2275,14 +2275,14 @@ exec /bin/sleep 8"#,
                 reason: Some("write_failed".into()),
                 delivery: Some(DeliveryProjection {
                     status: storage::DeliveryStatus::Uncertain,
-                    method: Some(storage::DeliveryMethod::Fallback),
+                    method: Some(storage::DeliveryMethod::Profile),
                     reason: None,
                 }),
             };
             assert_eq!(
                 wrapped_delivery_refusal("prompt", 110, &result),
                 format!(
-                    "prompt delivery to member 110 is {description}: write_failed (method=fallback)"
+                    "prompt delivery to member 110 is {description}: write_failed (method=profile)"
                 ),
                 "{description}"
             );

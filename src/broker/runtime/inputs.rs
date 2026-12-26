@@ -846,12 +846,12 @@ mod tests {
     fn deferred_reconciliation_preserves_the_original_stop_for_replay() {
         let mut fixture = Fixture::new();
         let owner = fixture.activate();
-        let prior = fixture.input(&owner, "fallback", InputKind::Exec);
+        let prior = fixture.input(&owner, "profile", InputKind::Exec);
         let id = prior.input_id;
         let conn = &mut fixture.conn;
         requeue_zero_byte_immediate(conn, &owner, &prior, "interaction_open").unwrap();
-        let reason = Some("submission_plan_unavailable");
-        let method = DeliveryMethod::Fallback;
+        let reason = None;
+        let method = DeliveryMethod::Profile;
         begin_deferred_attempt(conn, &owner, id, method, reason).unwrap();
         record_input_uncertain(conn, &owner, id, StopCause::ShortWrite).unwrap();
         let mut reconcile = |state, evidence: &str| {

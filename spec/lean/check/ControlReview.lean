@@ -42,10 +42,10 @@ private def activeRun : Events.Run := ⟨owner, 2, 1, 1, "codex", some "0.177.3"
 
 private def selectedFile : Storage.FileObservation :=
   .existing ⟨.readable, .ok 1128351299, .ok [⟨.table, "cafleet_database"⟩],
-    .ok (some (.text "0.42.1"))⟩
+    .ok (some (.text "0.43.0"))⟩
 
 private def baseHost : CommonHost := {
-  release := ⟨"0.42.1", ByteArray.empty, .ok [], .ok [], .ok [], []⟩
+  release := ⟨"0.43.0", ByteArray.empty, .ok [], .ok [], .ok [], []⟩
   wallTime
   canonicalExecutable := "/bin/cafleet"
   stdoutWrites := [.written]
@@ -135,7 +135,7 @@ private def checkInvalidDispatchReply : IO Unit := do
     ("missing durable receipt", valid, none),
     ("mismatched input ID", { valid with inputId := some 43 }, some row),
     ("mismatched stop cause", { valid with reason := some "deadline_expired" }, some row),
-    ("mismatched method", { valid with delivery := some ⟨.uncertain, some .fallback, none⟩ }, some row),
+    ("mismatched method", { valid with delivery := some ⟨.uncertain, none, none⟩ }, some row),
     ("submitted stop cause at a partial stage", { valid with stage := .partialWrite }, some row)]
   let mismatches ← cases.mapM fun (label, reply, committed) => do
     let result ← dispatch reply committed
@@ -523,7 +523,7 @@ private def permissionFixture : IO PermissionFixture := do
   let (state, _, _) ← succeed "persist the real approval event and Director message"
     (Events.persist ⟨activeRun, [], [], [], []⟩ context
       ⟨7, 1, wallTime.stamp, metadata, .opened 1 .permissionRequest⟩)
-  let event : Control.EventRead := ⟨state, context, ⟨"attached", "full", none, some 11, [], none, none⟩⟩
+  let event : Control.EventRead := ⟨state, context, ⟨"attached", none, some 11, [], none, none⟩⟩
   let database ← succeed "permission database identity" (Lifecycle.databaseIdentityPreimage owner.database)
   let association : Permission.Association :=
     ⟨⟨database, 7, owner.nonce, 2, "codex"⟩, 2, 1, 1, 11, 1, 10, 12, "codex-exec-approval"⟩

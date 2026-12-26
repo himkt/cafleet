@@ -57,26 +57,6 @@ private def checkReceiptStage (label : String) (start : Checked.State) (template
     [.request state.nextId read, .receiptControlResult receipt.key (.present receipt stage
       (state.input.entries.head?.bind (·.outputSequence)))]
 
-private def checkFallbackLiteralCutoff : IO Unit := do
-  let fixture := DeferredWitness.fallbackExec
-  let initial := Checked.start DeferredWitness.initial []
-  let (staged, effects) ← run "fallback through Escape" initial (rawTurns (fixture.turns.take 4))
-  expect "fallback setup sends only Escape" ((requestedWrites effects).map (·.2.bytes)) [[27]]
-  let entry ← item staged.planning.runner.input.entries 0
-  expect "fallback deadline" entry.deadline 5001
-  let literalTurn ← item fixture.turns 4
-  let literalReply ← item literalTurn.replies 0
-  let (_, allowed) ← run "fallback literal just before cutoff" staged
-    [({ served literalTurn 4750 with replies := [literalReply] }, [])]
-  let .ptyWrite write := literalReply.request
-    | throw <| IO.userError "fallback fixture requires a literal write"
-  expect "fallback writes the exact literal before cutoff" (requestedWrites allowed) [(literalReply.id, write)]
-  expect "fallback literal bytes" write.bytes "! true".toUTF8.data.toList
-  let (stopped, denied) ← run "fallback cutoff at 4751 ms" staged [(served literalTurn 4751, [])]
-  expect "fallback sends no literal at the cutoff" (requestedWrites denied) []
-  let final ← recordStop "fallback durable deadline stop" stopped entry (served literalTurn 4752) .deadlineExpired
-  checkReceiptStage "fallback retains the Escape-only event stage" final literalTurn 4753 .partialWrite
-
 private def approvalScreen (bracketed : Bool) (draft : String := "") : List UInt8 :=
   let border := String.ofList (List.replicate 120 '─')
   ("\x1b[?1049h" ++ (if bracketed then "\x1b[?2004h" else "") ++
@@ -270,7 +250,8 @@ private def checkNotificationInteractionGate : IO Unit := do
     status := "queued"
     statusTimestamp := proposal.wallStamp
     text := "hi" }
-  let early := { served proposal 350 with inserts := [row] }
+  let association := HeadAssociation.ordinary owner.database row.id
+  let early := { served proposal 350 with inserts := [row], headAssociation := some association }
   let (held, effects) ← run "notification at 249 ms of clear time" retained [(early, [])]
   expect "retained approval permits insertion but leaves the queue unreserved" held.planning.runner.queued [row]
   expect "retained approval emits no reservation or PTY request" effects []
@@ -280,6 +261,7 @@ private def checkNotificationInteractionGate : IO Unit := do
   let id : RequestId := ⟨1, 1⟩
   let opened := { served proposal 351 with
     inserts := [row]
+    headAssociation := some association
     replies := [⟨⟨1, 0⟩, reserve, .storage .committed⟩, ⟨id, .ptyWrite write, .outstanding⟩] }
   let receipt ← notificationReceipt retained.planning.runner opened binding id write
   let (_, effects) ← run "notification after 250 ms of verified clear time" retained [(opened, [receipt])]
@@ -455,7 +437,6 @@ private def checkLostBracketedPasteBeforeFirstWrite : IO Unit := do
 #eval checkProfileInteraction
 #eval checkInterruptedProfilePaste
 #eval checkPostSubmitInteraction
-#eval checkFallbackLiteralCutoff
 #eval checkReadySuspension true
 #eval checkReadySuspension false
 #eval checkProfileCutoff "complete ASCII prefix" "echo test259" false 1 false .deadlineExpired

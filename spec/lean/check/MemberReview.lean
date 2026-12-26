@@ -9,7 +9,7 @@ private def expect [DecidableEq α] [Repr α] (label : String) (actual expected 
 private def require (label : String) (condition : Bool) : IO Unit :=
   expect label condition true
 
-private def version := "0.42.1"
+private def version := "0.43.0"
 private def database := "/cafleet.db"
 private def databaseUrl := "sqlite:////cafleet.db"
 private def time : Storage.WallTime := ⟨2026, 1, 1, 0, 0, 0, 0⟩
@@ -72,7 +72,7 @@ private def complete (label : String) (result : Cli.Transition) (status : Nat) :
   expect s!"{label}: exit status ({stderr result})" result.exitCode status
 
 private def runtime (status : String) : Cli.Member.RuntimeView :=
-  { id := 7, mode := "approve-for-me", status, epoch := 2, coverage := "tested"
+  { id := 7, mode := "approve-for-me", status, epoch := 2,
     ownerKind := "runner", ownerPid := 5, ownerIdentity := "runner"
     runnerPid := some 5, runnerIdentity := some "runner" }
 
@@ -184,7 +184,7 @@ private def checkShowSuffix : IO Unit := do
     let result := showMember [] (runtime status) { probe }
     complete s!"show text: {suffix}" result 0
     expect s!"show text: {suffix}" (stdout result)
-      s!"2 worker active window=window\nRuntime: run=7 mode=approve-for-me status={status} coverage=tested observation={suffix}\n"
+      s!"2 worker active window=window\nRuntime: run=7 mode=approve-for-me status={status} observation={suffix}\n"
 
 private def checkDirectorDelivery : IO Unit := do
   let identity : Cli.Doctor.DirectorIdentity :=
@@ -195,7 +195,7 @@ private def checkDirectorDelivery : IO Unit := do
     ⟨.ok true, .ok true, ⟨0, 1000000, .ok (identity, ⟨"unavailable", "fenced", some 41⟩)⟩, 0⟩
   let observed : Cli.Member.ShowEvidence :=
     { directorBinding := .ok (some binding), directorProbe := some probe, databaseIdentity := some databaseIdentity
-      canonicalDefault := some ⟨"/home/test/.local/share/cafleet/cafleet_0.42.1.db", .ok "/default.db"⟩ }
+      canonicalDefault := some ⟨"/home/test/.local/share/cafleet/cafleet_0.43.0.db", .ok "/default.db"⟩ }
   let showDirector := fun sample =>
     run ["show", "1", "--json"] (host recordedFleet { showMember := fun _ => some sample })
   let good := showDirector observed
@@ -226,7 +226,7 @@ private def createEvidence (beforeProbeMs : Nat) : Cli.Member.CreateEvidence :=
     preset := fun _ => .ok ByteArray.empty, readHeight := fun _ _ => .ok 1
     beforeProbeMs, versionProbe := .exited 0 "0" ("codex 0.177.3\n".toUTF8) ByteArray.empty
     canonicalDatabase := .ok database
-    defaultDatabase := ⟨"/home/test/.local/share/cafleet/cafleet_0.42.1.db", .ok database⟩
+    defaultDatabase := ⟨"/home/test/.local/share/cafleet/cafleet_0.43.0.db", .ok database⟩
     artifactsCheck := .ok (), size := .ok (24, 80), nonce := .ok nonce, creator := .ok "creator"
     registered := .ok creatorOwner, descriptor := .ok "/descriptor", spawnStartsMs := 1
     spawn := [
@@ -322,7 +322,7 @@ private def modeIntent (label : String) (result : Cli.Transition) : IO (List (Op
   complete label result 0
   let some run := result.storage.runs.find? (·.member == 2)
     | throw <| IO.userError s!"{label}: no persisted run"
-  (run.payload.drop 2 |>.take 5).mapM fun
+  (run.payload.drop 2 |>.take 4).mapM fun
     | .text text => pure (some text)
     | .null => pure none
     | _ => throw <| IO.userError s!"{label}: non-text mode intent"
@@ -331,10 +331,9 @@ private def checkCreateModeIntent : IO Unit := do
   let omitted ← modeIntent "create: implicit permission mode" (create 0)
   let explicit ← modeIntent "create: explicit permission mode" (create 0 ["--permission-mode", "approve-for-me"])
   expect "create: implicit mode intent" omitted
-    [some "approve-for-me", some "0.177.3", none, some "default", some "[\"--approve-for-me\"]"]
+    [some "approve-for-me", some "0.177.3", none, some "[\"--approve-for-me\"]"]
   expect "create: explicit mode intent" explicit
-    [some "approve-for-me", some "0.177.3", some "approve-for-me", some "explicit",
-      some "[\"--approve-for-me\"]"]
+    [some "approve-for-me", some "0.177.3", some "approve-for-me", some "[\"--approve-for-me\"]"]
 
 private def shutdownFrame (cleanupState : String) : Wire.Value :=
   .obj [("protocol_version", .num ⟨1, 0⟩), ("result", .obj [

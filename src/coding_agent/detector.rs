@@ -2028,7 +2028,7 @@ mod tests {
             ComposerContext, ComposerPhase, ComposerSource, Detector, DirectorRows,
             ObservationKind, ScreenRegion,
         };
-        use crate::broker::runtime::{Coverage, InteractionClass};
+        use crate::broker::runtime::InteractionClass;
         use crate::coding_agent::CodingAgent;
         use crate::coding_agent::detector::test_support::replay_captured_value;
         use crate::coding_agent::terminal::test_support::{
@@ -2050,23 +2050,17 @@ mod tests {
                 let answer = plan.capability().answer_rule_id();
                 assert!(subjects.insert(format!("answer/{answer}"), true).is_none());
             }
-            if backend.detection_coverage() == Coverage::Tested {
-                subjects.insert("detection".into(), true);
-            }
-            if backend.composer_minimum().is_some() {
-                subjects.insert("composer".into(), true);
-            }
-            for (operation, subject) in [
-                (ComposerOperation::Prompt, "submission/prompt"),
-                (ComposerOperation::Exec, "submission/exec"),
+            for subject in [
+                "detection",
+                "composer",
+                "submission/prompt",
+                "submission/exec",
+                "director_pty",
+                "notification/member",
+                "notification/director",
             ] {
-                if backend.composer_plan(operation).is_some() {
-                    subjects.insert(subject.into(), true);
-                }
+                subjects.insert(subject.into(), true);
             }
-            subjects.insert("director_pty".into(), true);
-            subjects.insert("notification/member".into(), true);
-            subjects.insert("notification/director".into(), true);
             subjects
         }
 
@@ -2241,9 +2235,7 @@ mod tests {
                     })),
                 CodingAgent::Codex => Ok(None),
                 CodingAgent::Opencode => {
-                    let (_, minimum_cols) = backend
-                        .composer_minimum()
-                        .expect("OpenCode defines a composer minimum");
+                    let (_, minimum_cols) = backend.composer_minimum();
                     if screen.painted_cols >= minimum_cols
                         || screen.alternate_screen == Some(true)
                         || !rows.whole()
@@ -2519,7 +2511,7 @@ mod tests {
                     (ComposerOperation::Exec, "! "),
                 ] {
                     let label = format!("{} / {operation:?}", backend.name());
-                    let plan = backend.composer_plan(operation).unwrap();
+                    let plan = backend.composer_plan(operation);
                     let framing = if backend == CodingAgent::Codex {
                         LiteralFraming::BracketedPaste
                     } else {
@@ -2952,22 +2944,21 @@ mod tests {
         }
 
         #[test]
-        fn codex_notification_insertion_obeys_native_caret_and_line_boundaries() {
+        fn codex_notification_insertion_requires_empty_chat_for_both_roles() {
             let pty = CodingAgent::Codex.native_director_pty();
             let literal = "[cafleet #42 from #2]";
             let mut rows = vec![String::new(); 44];
             rows[43] = codex_footer();
-            for (name, draft, cursor, expected) in [
-                ("start", "abc", 2, Some("[cafleet #42 from #2] ")),
-                ("middle", "abc", 3, Some(" [cafleet #42 from #2] ")),
-                ("end", "abc", 5, Some(" [cafleet #42 from #2]")),
-                ("after wide text", "猫", 4, Some(" [cafleet #42 from #2]")),
-                ("inside a wide cell", "猫", 3, None),
+            for (name, draft, cursor, empty) in [
+                ("start of draft", "abc", 2, false),
+                ("middle of draft", "abc", 3, false),
+                ("end of wide draft", "猫", 4, false),
+                ("inside a wide cell", "猫", 3, false),
                 (
-                    "start of empty chat",
+                    "empty chat with placeholder",
                     "\x1b[2mAsk Codex\x1b[0m",
                     2,
-                    Some(literal),
+                    true,
                 ),
             ] {
                 rows[41] = format!("\x1b[1m›\x1b[0m {draft}");
@@ -2984,10 +2975,8 @@ mod tests {
                         None,
                     );
                     assert_eq!(
-                        inspection
-                            .insertion(literal, LiteralFraming::Plain)
-                            .as_deref(),
-                        expected,
+                        inspection.insertion(literal, LiteralFraming::Plain),
+                        empty.then_some(literal),
                         "{role}: {name}"
                     );
                 }
@@ -2995,7 +2984,7 @@ mod tests {
         }
 
         #[test]
-        fn codex_notification_requires_a_complete_noncommand_draft() {
+        fn codex_recognizes_manual_chat_drafts_and_holds_notification_insertion() {
             let mut rows = vec![String::new(); 44];
             rows[43] = codex_footer();
             for (name, prefix, draft, gutter, complete) in [
@@ -3024,16 +3013,15 @@ mod tests {
                     complete,
                     "{name}"
                 );
-                assert_eq!(
-                    result.insertion("sample", LiteralFraming::Plain).is_some(),
-                    complete == Some(true),
+                assert!(
+                    result.insertion("sample", LiteralFraming::Plain).is_none(),
                     "{name}"
                 );
             }
         }
 
         #[test]
-        fn codex_punctuation_joins_only_at_a_wrap_boundary() {
+        fn native_punctuation_joins_only_at_a_wrap_boundary() {
             let mut rows = vec![String::new(); 44];
             rows[43] = codex_footer();
             for (left, padding, complete) in [
@@ -3057,6 +3045,68 @@ mod tests {
                     result.comparison == CompareOutcome::Complete,
                     complete,
                     "{left}/{padding}"
+                );
+            }
+
+            let codex_left = r#"[cafleet #4 from #2] resume your work if something was running | part: ward.","inspect_argv":"#;
+            let codex_middle = r#"["cafleet","permission","inspect","1","--event-id","1","--from-member-id","1","--json","--database-url","sqlite:////private/"#;
+            let codex_right = r#"tmp/v1ziva5se/db"]}} [3/3]"#;
+            let claude_left = "[cafleet #4 from #2] resume your work if something was running | part: -bound CAFleet response command, or give that complete";
+            let claude_middle = r#"command to the user. Inspect the native result and continuation afterward.","inspect_argv":["cafleet","permission","inspect""#;
+            let claude_right = r#","1","--event-id","1","--from-member-id","1","--json","--database-url","sqlite:////private/tmp/vde8tliic/db"]}} [3/3]"#;
+            let rail = "─".repeat(129);
+            for (backend, top, cursor, body, literal) in [
+                (
+                    CodingAgent::Codex,
+                    39,
+                    (42, 28),
+                    format!(
+                        "\x1b[38;2;128;128;128m{rail}\n\x1b[0;1m›\x1b[0m {codex_left}\n  {codex_middle}\n  {codex_right}\n\x1b[38;2;128;128;128m{rail}\n\x1b[39m  \x1b[38;2;246;226;183mGPT-6-Luna default fast\x1b[39m\n\n"
+                    ),
+                    format!("{codex_left}{codex_middle}{codex_right}"),
+                ),
+                (
+                    CodingAgent::Claude,
+                    40,
+                    (43, 119),
+                    format!(
+                        "\x1b[?25l\x1b[38;5;244m{rail}\n\x1b[39m❯\u{a0}{claude_left}\n  {claude_middle}\n  {claude_right}\x1b[7m \x1b[0m\n\x1b[38;5;244m{rail}\n\x1b[39m  \x1b[38;5;248m⏸ manual mode on\x1b[39m\n"
+                    ),
+                    format!("{claude_left} {claude_middle}{claude_right}"),
+                ),
+            ] {
+                let screen = TerminalState::replay_rows(
+                    &ScreenCapture {
+                        rows: 46,
+                        cols: 129,
+                        cursor: Some(cursor),
+                        alternate_screen: Some(true),
+                        body: format!("{}{body}", "\n".repeat(top)),
+                    },
+                    0..46,
+                )
+                .unwrap();
+                let result = inspect(
+                    backend,
+                    &screen,
+                    ComposerSource::Director(backend.native_director_pty()),
+                    ComposerPhase::PreSubmit,
+                    None,
+                );
+                assert_eq!(
+                    result.compare_notification(&literal),
+                    CompareOutcome::Complete,
+                    "{backend:?}"
+                );
+                assert_eq!(
+                    result.compare_notification(&format!("{literal}x")),
+                    CompareOutcome::Partial,
+                    "{backend:?}"
+                );
+                assert_eq!(
+                    result.compare_notification(&literal.replace("inspect", "inspectx")),
+                    CompareOutcome::Contradicts,
+                    "{backend:?}"
                 );
             }
         }

@@ -909,7 +909,6 @@ pub(crate) mod test_support {
                     .into(),
                 requested_mode: None,
                 resolved_mode: "never".into(),
-                mode_source: ModeSource::Default,
                 permission_argv_json: json!([
                     "--ask-for-approval",
                     "never",
@@ -917,7 +916,6 @@ pub(crate) mod test_support {
                     "workspace-write"
                 ]),
                 native_version: Some("0.163.0".into()),
-                coverage: Coverage::Unknown,
                 owner_pid: i64::from(std::process::id()),
                 owner_start_identity: "fixture-start-identity".into(),
             }
@@ -1173,6 +1171,34 @@ mod tests {
             let before = durable_state(&fixture.conn);
             assert!(create_run(&mut fixture.conn, &spec).is_err(), "{mismatch}");
             assert_eq!(durable_state(&fixture.conn), before, "{mismatch}");
+        }
+    }
+
+    #[test]
+    fn run_round_trip_preserves_omitted_and_explicit_default_requests() {
+        let mut fixture = Fixture::new();
+        let agent = crate::coding_agent::CodingAgent::Codex;
+        let default = agent.resolve_policy(None).unwrap();
+        for (name, requested) in [
+            ("omitted", None),
+            ("explicit", Some(default.resolved_mode())),
+        ] {
+            let member = register(&mut fixture.conn, fixture.fleet, name, None);
+            let mut spec = Fixture::spec(&fixture.conn, fixture.fleet, fixture.director, member);
+            let policy = agent.resolve_policy(requested).unwrap();
+            spec.requested_mode = policy.requested_mode().map(str::to_owned);
+            spec.resolved_mode = policy.resolved_mode().to_owned();
+            spec.permission_argv_json = json!(policy.permission_argv());
+            let run = create_run(&mut fixture.conn, &spec).unwrap();
+
+            let stored = get_run(&fixture.reopen(), run.run_id).unwrap();
+            assert_eq!(stored.requested_mode.as_deref(), requested, "{name}");
+            assert_eq!(stored.resolved_mode, default.resolved_mode(), "{name}");
+            assert_eq!(
+                stored.permission_argv_json,
+                json!(default.permission_argv()),
+                "{name}"
+            );
         }
     }
 

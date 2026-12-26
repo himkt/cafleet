@@ -15,7 +15,7 @@ private def asset (path : List String) (body : String) : Release.Entry :=
 private def modes : List String := (Backend.choices .opencode).map Prod.fst
 
 private def releaseInputs : Release.Inputs := {
-  version := "0.42.1"
+  version := "0.43.0"
   schema := "CREATE TABLE cafleet_database(singleton_id INTEGER, cafleet_version TEXT);".toUTF8
   skills := .ok [asset ["cafleet", "SKILL.md"] "skill"]
   presets := .ok ([asset ["codex", "cafleet.rules"] "codex rules"] ++
@@ -30,7 +30,7 @@ private def environment : Config.Environment := [("HOME", "/review-home".toUTF8)
 
 private def currentFile : Storage.FileObservation := .existing
   ⟨.readable, .ok 1128351299, .ok [⟨.table, "cafleet_database"⟩, ⟨.table, "messages"⟩],
-    .ok (some (.text "0.42.1"))⟩
+    .ok (some (.text "0.43.0"))⟩
 
 private def emptyFile : Storage.FileObservation := .existing
   ⟨.readable, .ok 0, .ok [], .ok none⟩

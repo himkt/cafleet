@@ -6404,7 +6404,7 @@ mod tests {
 
         const BODY: &str = "preserve bracketed framing";
         let mut runner = Runner::synthetic_with(Rc::new(Cell::new(Paint::Whole)), |composer| {
-            composer.prompt.as_mut().unwrap().framing = LiteralFraming::BracketedPaste;
+            composer.prompt.framing = LiteralFraming::BracketedPaste;
         });
         runner
             .transport
@@ -6970,6 +6970,9 @@ mod tests {
                     let mut r = armed_exec();
                     let deadline = r.coordinator.pending_deadline().unwrap();
                     let id = pending_id(&r);
+                    let url = r.coordinator.database_url.clone();
+                    let placement = r.coordinator.placement.clone();
+                    assert!(PaneLock::try_acquire(&url, &placement).unwrap().is_none());
                     r.clock.advance(deadline - remaining - r.clock.now());
                     r.turn_before_idle_sleep().unwrap();
                     if submits {
@@ -6980,12 +6983,20 @@ mod tests {
                         observe(&mut r, frame("", 3));
                         let result = reply(&mut r);
                         assert_eq!(result.input_id, Some(id), "{name}");
-                        assert_eq!(row(&r, id).state, InputState::Accepted, "{name}");
+                        let stored = row(&r, id);
+                        assert_eq!(stored.state, InputState::Accepted, "{name}");
+                        assert_eq!(
+                            stored.delivery_method,
+                            Some(storage::DeliveryMethod::Profile),
+                            "{name}"
+                        );
+                        assert_eq!(stored.delivery_reason, None);
                     } else {
                         uncertain(&mut r, StopCause::DeadlineExpired, SubmissionStage::Partial);
                         assert_eq!(r.child.written, b"! echo test259", "{name}");
                         assert_eq!(row(&r, id).state, InputState::Uncertain, "{name}");
                     }
+                    assert!(PaneLock::try_acquire(&url, &placement).unwrap().is_some());
                 }
             }
 
@@ -7179,7 +7190,7 @@ mod tests {
 
         fn limited() -> Runner {
             configured(|composer| {
-                let plan = composer.prompt.as_mut().unwrap();
+                let plan = &mut composer.prompt;
                 plan.framing = LiteralFraming::BracketedPaste;
                 plan.plain_limit = Some(PlainLimitCase::Bytes(1));
             })
@@ -7451,211 +7462,27 @@ mod tests {
         }
 
         #[test]
-        fn open_manual_paste_blocks_fallback_escape_and_profile_literal() {
-            for (name, fallback, expected) in [
-                ("profile", false, b"! true".as_slice()),
-                ("fallback", true, b"\x1b! true".as_slice()),
-            ] {
-                let mut r = configured(|composer| {
-                    if fallback {
-                        composer.exec = None;
-                    }
-                });
-                r.step(Step::Type(b"\x1b[200~draft"));
-                r.turn();
-                let manual = r.child.written.clone();
-                assert_eq!(manual, b"\x1b[200~draft", "{name}");
-                r.step(Step::Exec {
-                    key: "exec:manual-paste",
-                    literal: "true",
-                });
-                r.run_for(SECOND);
-                assert_eq!(r.child.written, manual, "{name}");
-
-                r.step(Step::Type(b"\x1b[201~"));
-                let complete = [manual.as_slice(), b"\x1b[201~"].concat();
-                until(&mut r, |r| {
-                    r.child.written.len() >= complete.len() + expected.len()
-                });
-                assert!(
-                    r.child
-                        .written
-                        .starts_with(&[complete.as_slice(), expected].concat()),
-                    "{name}: {:?}",
-                    r.child.written
-                );
-            }
-        }
-
-        #[test]
-        fn fallback_exec_holds_the_pane_across_both_settles_then_releases_it() {
-            let mut r = configured(|composer| composer.exec = None);
-            let url = r.coordinator.database_url.clone();
-            let placement = r.coordinator.placement.clone();
-            r.step(Step::HoldPane);
+        fn open_manual_paste_blocks_the_profile_literal_until_closed() {
+            let mut r = runner();
+            r.step(Step::Type(b"\x1b[200~draft"));
+            r.turn();
+            let manual = b"\x1b[200~draft";
+            assert_eq!(r.child.written, manual);
             r.step(Step::Exec {
-                key: "exec:fallback",
+                key: "exec:manual-paste",
                 literal: "true",
             });
             r.run_for(SECOND);
-            assert!(r.child.written.is_empty());
-            r.step(Step::ReleasePane);
-            until(&mut r, |r| !r.child.written.is_empty());
-            assert_eq!(r.child.written, b"\x1b");
-            let escape = r.clock.now();
-            until(&mut r, |r| r.child.written.len() > 1);
-            assert_eq!(r.child.written, b"\x1b! true");
-            assert!(r.clock.now() - escape >= STAGE_SETTLE);
-            assert!(PaneLock::try_acquire(&url, &placement).unwrap().is_none());
-            let literal = r.clock.now();
-            let accepted = reply(&mut r);
-            assert_eq!(accepted.status, SubmissionStatus::Accepted);
-            assert!(r.clock.now() - literal >= SECOND);
-            assert_eq!(r.child.written, b"\x1b! true\r");
-            let stored = row(&r, accepted.input_id.unwrap());
-            assert_eq!(
-                stored.delivery_method,
-                Some(storage::DeliveryMethod::Fallback)
-            );
-            assert_eq!(
-                stored.delivery_reason.as_deref(),
-                Some("submission_plan_unavailable")
-            );
+            assert_eq!(r.child.written, manual);
+
+            r.step(Step::Type(b"\x1b[201~"));
+            let expected = b"\x1b[200~draft\x1b[201~! true";
+            until(&mut r, |r| r.child.written.len() >= expected.len());
             assert!(
-                PaneLock::acquire_released(&url, &placement)
-                    .unwrap()
-                    .is_some()
+                r.child.written.starts_with(expected),
+                "{:?}",
+                r.child.written
             );
-        }
-
-        #[test]
-        fn fallback_exec_requires_the_complete_attempt_budget_before_escape() {
-            for (case, milliseconds, delay_ms, accepted) in [
-                ("exact budget throughout preflight", 1750, 0, true),
-                ("one millisecond short at admission", 1749, 0, false),
-                ("one millisecond lost before preflight", 1750, 1, false),
-            ] {
-                let mut r = configured(|composer| composer.exec = None);
-                let expires = r.clock.now() + Duration::from_millis(milliseconds);
-                r.submit_expiring_at(
-                    InputControlOperation::SubmitExec(SubmitInput {
-                        operation_key: "exec:fallback-budget".into(),
-                        input_kind: InputKind::Exec,
-                        literal: "true".into(),
-                    }),
-                    expires,
-                );
-                if delay_ms != 0 {
-                    assert!(r.replies.is_empty(), "{case}: admitted before the delay");
-                    assert!(r.child.written.is_empty(), "{case}: no service turn yet");
-                    r.clock.advance(Duration::from_millis(delay_ms));
-                }
-                for _ in 0..8 {
-                    if !r.replies.is_empty() || !r.child.written.is_empty() {
-                        break;
-                    }
-                    r.turn_before_idle_sleep().unwrap();
-                }
-                let result = reply(&mut r);
-                let stored = row(&r, result.input_id.unwrap());
-                if accepted {
-                    assert_eq!(result.status, SubmissionStatus::Accepted, "{case}");
-                    assert_eq!(stored.state, InputState::Accepted, "{case}");
-                    assert_eq!(
-                        stored.delivery_method,
-                        Some(storage::DeliveryMethod::Fallback),
-                        "{case}"
-                    );
-                    assert_eq!(r.child.written, b"\x1b! true\r", "{case}");
-                } else {
-                    assert!(r.child.written.is_empty(), "{case}: {:?}", r.child.written);
-                    assert_eq!(result.status, SubmissionStatus::Queued, "{case}");
-                    assert_eq!(result.stage, SubmissionStage::ZeroBytes, "{case}");
-                    assert_eq!(stored.state, InputState::Ready, "{case}");
-                    assert_eq!(
-                        stored.defer_reason.as_deref(),
-                        Some("delivery_budget_exhausted"),
-                        "{case}"
-                    );
-                    assert_eq!(stored.delivery_method, None, "{case}");
-                }
-            }
-        }
-
-        #[test]
-        fn immediate_fallback_literal_reserves_the_last_250_milliseconds() {
-            for (case, early, split, in_flight_ms) in [
-                ("one millisecond before cutoff", true, false, 0),
-                ("split UTF-8 suffix at cutoff", true, true, 0),
-                ("split UTF-8 syscall crosses cutoff", true, true, 2),
-                ("first literal write at cutoff", false, false, 0),
-            ] {
-                let mut r = configured(|composer| composer.exec = None);
-                let expires = r.clock.now() + Duration::from_secs(5);
-                r.submit_expiring_at(
-                    InputControlOperation::SubmitExec(SubmitInput {
-                        operation_key: "exec:fallback-literal-cutoff".into(),
-                        input_kind: InputKind::Exec,
-                        literal: "é".into(),
-                    }),
-                    expires,
-                );
-                until(&mut r, |r| !r.child.written.is_empty());
-                assert_eq!(r.child.written, b"\x1b", "{case}");
-                let cutoff = expires - Duration::from_millis(250);
-                let service_at = |r: &mut Runner, at| {
-                    let written = r.child.written.len();
-                    r.clock.advance(at - r.clock.now());
-                    for _ in 0..8 {
-                        r.turn_before_idle_sleep().unwrap();
-                        if r.child.written.len() != written || !r.replies.is_empty() {
-                            return;
-                        }
-                    }
-                    panic!("{case}: no write or reply at {at:?}");
-                };
-                let retained = if split {
-                    b"\x1b! \xc3".as_slice()
-                } else {
-                    b"\x1b"
-                };
-                if early {
-                    r.child.write_limit = split.then_some(3);
-                    if in_flight_ms != 0 {
-                        let clock = r.clock.clone();
-                        r.child.before_next_write = Some(Box::new(move || {
-                            clock.advance(Duration::from_millis(in_flight_ms));
-                            Ok(())
-                        }));
-                    }
-                    service_at(&mut r, cutoff - Duration::from_millis(1));
-                    assert_eq!(
-                        r.clock.now(),
-                        cutoff - Duration::from_millis(1) + Duration::from_millis(in_flight_ms),
-                        "{case}"
-                    );
-                    let expected = if split { retained } else { b"\x1b! \xc3\xa9" };
-                    assert_eq!(r.child.written, expected, "{case}");
-                    assert!(r.replies.is_empty(), "{case}");
-                    if !split {
-                        continue;
-                    }
-                    let id = AttemptKey::Receipt(pending_id(&r));
-                    let checkpoint = r.coordinator.retained_checkpoint(id).unwrap();
-                    assert_eq!(checkpoint.written_bytes, 4, "{case}");
-                    assert_eq!(checkpoint.stage, SubmissionStage::Partial, "{case}");
-                    r.child.write_limit = None;
-                }
-                let next_turn = cutoff.max(r.clock.now());
-                service_at(&mut r, next_turn);
-                assert_eq!(r.child.written, retained, "{case}");
-                let cause = if split {
-                    StopCause::ShortWrite
-                } else {
-                    StopCause::DeadlineExpired
-                };
-                uncertain(&mut r, cause, SubmissionStage::Partial);
-            }
         }
 
         mod queue {

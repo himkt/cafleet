@@ -691,10 +691,10 @@ mod tests {
         use crate::broker::runtime::RuntimeEventRecord;
         use crate::runtime::writer::tests::*;
 
-        const REJECT_COVERAGE_UNKNOWN: crate::db::test_support::FaultPlan =
+        const REJECT_OBSERVER_ERROR: crate::db::test_support::FaultPlan =
             crate::db::test_support::FaultPlan::Abort {
-                trigger: "reject_coverage_unknown",
-                on: "BEFORE INSERT ON member_runtime_events WHEN NEW.kind='coverage_unknown'",
+                trigger: "reject_observer_error",
+                on: "BEFORE UPDATE OF payload_json ON member_runtime_events WHEN json_extract(NEW.payload_json, '$.cause.kind')='observer_error'",
                 message: "injected kind rejection",
             };
 
@@ -747,7 +747,7 @@ mod tests {
         fn writer_replaces_a_permanent_failure_with_its_rejection_and_continues_without_a_gap() {
             let clock = clock();
             let mut fixture = WriterFixture::new();
-            REJECT_COVERAGE_UNKNOWN.arm(&mut fixture.fixture.conn);
+            REJECT_OBSERVER_ERROR.arm(&mut fixture.fixture.conn);
             let mut writer = start_on(&fixture, Arc::new(Hooks::default()), &clock);
             let rejected = transition(&fixture, 1);
             assert!(writer.try_submit(rejected.clone()).is_ok());
@@ -756,7 +756,7 @@ mod tests {
             assert_eq!(replaced.diagnostic, None, "{replaced:?}");
             assert_eq!(replaced.gap_count, 0, "{replaced:?}");
             assert_rejection(&event_at(&fixture, 1), &rejected);
-            REJECT_COVERAGE_UNKNOWN.clear(&mut fixture.fixture.conn);
+            REJECT_OBSERVER_ERROR.clear(&mut fixture.fixture.conn);
             let next = transition(&fixture, 2);
             assert!(writer.try_submit(next.clone()).is_ok());
             yield_until(|| committed(&fixture) == 2 && writer.status().pending_count == 0);
@@ -773,14 +773,14 @@ mod tests {
         fn writer_keeps_a_transiently_failing_replacement_at_the_front_until_the_backoff_retry() {
             let clock = clock();
             let mut fixture = WriterFixture::new();
-            REJECT_COVERAGE_UNKNOWN.arm(&mut fixture.fixture.conn);
+            REJECT_OBSERVER_ERROR.arm(&mut fixture.fixture.conn);
             let hooks = Arc::new(Hooks::default());
             hooks.busy_on_call(WriterBoundary::Persist, 2);
             let mut writer = start_on(&fixture, hooks.clone(), &clock);
             let rejected = transition(&fixture, 1);
             assert!(writer.try_submit(rejected.clone()).is_ok());
             hooks.wait(WriterBoundary::Flush, 1);
-            REJECT_COVERAGE_UNKNOWN.clear(&mut fixture.fixture.conn);
+            REJECT_OBSERVER_ERROR.clear(&mut fixture.fixture.conn);
             let held = writer.status();
             assert_eq!(held.pending_count, 1, "{held:?}");
             assert!(
@@ -1215,12 +1215,12 @@ pub(crate) mod test_support {
             run_id: run.run_id,
             event_seq: sequence,
             episode_seq: None,
-            kind: RuntimeEventKind::CoverageUnknown,
+            kind: RuntimeEventKind::RunnerDegraded,
             classification: None,
             observed_at: "2026-10-26T16:40:00.000000+00:00".into(),
             evidence_json: evidence,
             close_reason: None,
-            cause_json: Some(serde_json::json!({"kind":"coverage_unknown"})),
+            cause_json: Some(serde_json::json!({"kind":"observer_error"})),
         }
     }
 }

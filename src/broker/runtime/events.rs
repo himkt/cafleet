@@ -1305,7 +1305,7 @@ mod tests {
                 "event_id":event.event_id, "run_id":owner.run_id, "event_seq":seq,
                 "member_id":fixture.member, "fleet_id":fixture.fleet, "director_member_id":fixture.director,
                 "kind":"interaction_opened", "interaction_id":interaction, "classification":name,
-                "observed_at":NOW, "source":"runner_screen", "decision_outcome":"unknown",
+                "observed_at":NOW, "source":"runner_screen",
                 "evidence":{
                     "backend":"codex","native_version":"0.163.0","rule_id":"native-tool-permission",
                     "screen_seq":120,"evidence_digest":"caf206a6862b6350e3f5043024efc403d5b35246bfd688feacc4a59eadbead29"
@@ -1524,8 +1524,8 @@ mod tests {
         assert_eq!(live(&mut fixture, &exit).unwrap(), (first, false));
         let next = ObservedTransition {
             event_seq: 2,
-            kind: RuntimeEventKind::CoverageUnknown,
-            cause_json: Some(json!({"kind":"coverage_unknown"})),
+            kind: RuntimeEventKind::RunnerDegraded,
+            cause_json: Some(json!({"kind":"observer_error"})),
             ..exit
         };
         let before = durable_state(&fixture.conn);
@@ -1685,8 +1685,8 @@ mod tests {
                 let id = prior.input_id;
                 let conn = &mut fixture.conn;
                 requeue_zero_byte_immediate(conn, &owner, &prior, "composer_busy").unwrap();
-                let method = DeliveryMethod::Fallback;
-                let reason = Some("submission_plan_unavailable");
+                let method = DeliveryMethod::Profile;
+                let reason = None;
                 begin_deferred_attempt(conn, &owner, id, method, reason).unwrap();
                 let stop = StopCause::ShortWrite;
                 record_input_uncertain(conn, &owner, id, stop).unwrap();

@@ -1032,10 +1032,8 @@ mod tests {
             launch_nonce: "c".repeat(64),
             requested_mode: None,
             resolved_mode: "approve-for-me".into(),
-            mode_source: ModeSource::Default,
             permission_argv_json: fixture.run.permission_argv_json.clone(),
             native_version: None,
-            coverage: Coverage::Unknown,
         };
         (member, settings)
     }

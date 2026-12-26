@@ -1820,8 +1820,7 @@ pub(crate) mod test_support {
                             crate::coding_agent::terminal::LiteralFraming::BracketedPaste
                         }
                     };
-                    for plan in [composer.prompt.as_mut(), composer.exec.as_mut()] {
-                        let plan = plan.expect("each default operation has a submission plan");
+                    for plan in [&mut composer.prompt, &mut composer.exec] {
                         plan.framing = framing;
                         plan.plain_limit = Some(config.limit);
                     }
@@ -2380,12 +2379,11 @@ pub(crate) mod test_support {
             until: Instant,
             scenario: ServiceScenario,
         ) {
-            let coverage = scenario.behavior().detection_coverage().as_str();
             fixture
                 .conn
                 .execute(
-                    "UPDATE member_runs SET native_version=?2,coverage=?3 WHERE run_id=?1",
-                    rusqlite::params![fixture.run.run_id, SYNTHETIC_VERSION, coverage],
+                    "UPDATE member_runs SET native_version=?2 WHERE run_id=?1",
+                    rusqlite::params![fixture.run.run_id, SYNTHETIC_VERSION],
                 )
                 .unwrap();
             fixture.run = storage::get_run(&fixture.conn, fixture.run.run_id).unwrap();
@@ -2684,7 +2682,13 @@ pub(crate) mod test_support {
                     .unwrap()
                     .into(),
             ));
-            fixture.conn.execute("UPDATE member_runs SET native_version='0.0.1-synthetic',coverage='tested' WHERE run_id=?1",[fixture.run.run_id]).unwrap();
+            fixture
+                .conn
+                .execute(
+                    "UPDATE member_runs SET native_version='0.0.1-synthetic' WHERE run_id=?1",
+                    [fixture.run.run_id],
+                )
+                .unwrap();
             fixture.run =
                 crate::broker::runtime::get_run(&fixture.conn, fixture.run.run_id).unwrap();
             let script = fixture._dir.path().join("owned-observation-process");
@@ -2804,15 +2808,6 @@ pub(crate) mod test_support {
                 0o700
             );
             synthetic(fixture, spec);
-            let detection = crate::coding_agent::CodingAgent::Codex.detection_coverage();
-            fixture
-                .conn
-                .execute(
-                    "UPDATE member_runs SET coverage=?1 WHERE run_id=?2",
-                    rusqlite::params![detection.as_str(), fixture.run.run_id],
-                )
-                .unwrap();
-            fixture.run = storage::get_run(&fixture.conn, fixture.run.run_id).unwrap();
             let evidence = fixture._dir.path().join("synthetic-source.json");
             private_write(
                 &evidence,
@@ -3364,8 +3359,7 @@ pub(crate) mod test_support {
 
             pub(crate) fn message_runner(paint: Paint) -> Self {
                 let mut runner = Self::synthetic_with(Rc::new(Cell::new(paint)), |composer| {
-                    composer.prompt.as_mut().unwrap().plain_limit =
-                        Some(PlainLimitCase::Bytes(128));
+                    composer.prompt.plain_limit = Some(PlainLimitCase::Bytes(128));
                     composer.geometry.text_window = TextWindow::Fraction {
                         fraction: 0.0,
                         offset: 0,
@@ -3437,18 +3431,13 @@ pub(crate) mod test_support {
                     artifacts,
                     lock,
                 } = WriterFixture::new();
-                let coverage = behavior.as_ref().map_or_else(
-                    || native.backend.detection_coverage(),
-                    BehaviorOverride::detection_coverage,
-                );
                 fixture
                     .conn
                     .execute(
-                        "UPDATE member_runs SET backend=?1,native_version=?2,coverage=?3 WHERE run_id=?4",
+                        "UPDATE member_runs SET backend=?1,native_version=?2 WHERE run_id=?3",
                         rusqlite::params![
                             native.backend.name(),
                             native.version,
-                            coverage.as_str(),
                             fixture.run.run_id
                         ],
                     )
@@ -3501,9 +3490,7 @@ pub(crate) mod test_support {
                     &mut transport,
                 )
                 .unwrap();
-                controller
-                    .started(&fixture.run, &transport.snapshot(), &writer, clock.as_ref())
-                    .unwrap();
+                controller.started(&fixture.run).unwrap();
                 let coordinator = InputCoordinator::new(
                     &mut fixture.conn,
                     &fixture.run,
@@ -3521,11 +3508,8 @@ pub(crate) mod test_support {
                 let redraw = redraw.map(|bytes| {
                     let plan = behavior
                         .as_ref()
-                        .map_or_else(
-                            || native.backend.composer_plan(ComposerOperation::Prompt),
-                            |behavior| behavior.composer_plan(ComposerOperation::Prompt),
-                        )
-                        .expect("a redraw after submit needs a prompt plan");
+                        .and_then(|behavior| behavior.composer_plan(ComposerOperation::Prompt))
+                        .unwrap_or_else(|| native.backend.composer_plan(ComposerOperation::Prompt));
                     let submit = plan
                         .stages("x", LiteralFraming::Plain)
                         .unwrap()
@@ -4658,7 +4642,7 @@ mod tests {
                          (run_id,operation_key,kind,payload_digest,state,created_at,updated_at,
                           disposition,evidence_ref,delivery_method,delivery_reason,deferred_at,defer_reason,stop_cause)
                          VALUES (?1,'interrupted','prompt',?2,'settled',?3,?3,'not_submitted',
-                          'audit:partial','fallback','submission_plan_unavailable',?3,'interaction_open','short_write')",
+                          'audit:partial','profile',NULL,?3,'interaction_open','short_write')",
                         rusqlite::params![run.run_id, "d".repeat(64), storage::test_support::NOW],
                     ).unwrap();
                     let interrupted = conn.last_insert_rowid();
@@ -4693,7 +4677,7 @@ mod tests {
                     assert_eq!(event.payload_json["stage"], "unknown");
                     assert_eq!(event.payload_json["cause"], json!({"kind":"short_write"}));
                     assert_eq!(event.payload_json["delivery"]["status"], "uncertain");
-                    assert_eq!(event.payload_json["delivery"]["method"], "fallback");
+                    assert_eq!(event.payload_json["delivery"]["method"], "profile");
                     let cancelled_row = storage::get_input(conn, cancelled).unwrap();
                     assert_eq!(
                         cancelled_row.evidence_ref.as_deref(),
@@ -4768,9 +4752,9 @@ mod tests {
                         seeded = Some(evidence.to_string());
                         fixture.conn.execute("INSERT INTO member_interactions(run_id,episode_seq,classification,evidence_digest,opened_at,evidence_json) VALUES(?1,1,'permission_request',?2,'2026-10-26T17:00:00Z',?3)",rusqlite::params![run.run_id,evidence["evidence_digest"].as_str().unwrap(),evidence.to_string()]).unwrap();
                     } else {
-                        let payload = json!({"event_id":1,"event_seq":1,"run_id":run.run_id,"member_id":run.member_id,"fleet_id":run.fleet_id,"director_member_id":run.director_member_id,"kind":"coverage_unknown","interaction_id":null,"classification":null,"observed_at":"2026-10-26T17:00:00Z","source":"runner_lifecycle","decision_outcome":"unknown","director_action":null,"evidence":evidence,"cause":{"kind":"coverage_unknown"}});
+                        let payload = json!({"event_id":1,"event_seq":1,"run_id":run.run_id,"member_id":run.member_id,"fleet_id":run.fleet_id,"director_member_id":run.director_member_id,"kind":"runner_degraded","interaction_id":null,"classification":null,"observed_at":"2026-10-26T17:00:00Z","source":"runner_lifecycle","director_action":null,"evidence":evidence,"cause":{"kind":"observer_error"}});
                         seeded = Some(payload.to_string());
-                        fixture.conn.execute("INSERT INTO member_runtime_events(run_id,event_seq,kind,observed_at,payload_json,notification_state,archive_reason) VALUES(?1,1,'coverage_unknown','2026-10-26T17:00:00Z',?2,'archived','member_inactive')",rusqlite::params![run.run_id,payload.to_string()]).unwrap();
+                        fixture.conn.execute("INSERT INTO member_runtime_events(run_id,event_seq,kind,observed_at,payload_json,notification_state,archive_reason) VALUES(?1,1,'runner_degraded','2026-10-26T17:00:00Z',?2,'archived','member_inactive')",rusqlite::params![run.run_id,payload.to_string()]).unwrap();
                     }
                 });
                 let run = fixture.run();
@@ -5707,7 +5691,8 @@ mod tests {
             use std::sync::Arc;
             use std::sync::atomic::{AtomicUsize, Ordering};
 
-            for manual_submit in [false, true] {
+            for input in [b"".as_slice(), b"\r", b"x"] {
+                let manual_submit = input == b"\r";
                 let mut runner = Runner::message_runner(Paint::Whole);
                 let head = runner.send(BODY);
                 let next = runner.send(NEXT);
@@ -5776,16 +5761,15 @@ mod tests {
                         .windows(literal.len())
                         .any(|bytes| bytes == literal.as_bytes())
                 );
-                if manual_submit {
-                    runner.step(Step::Type(b"\r"));
+                if !input.is_empty() {
+                    runner.step(Step::Type(input));
                 }
                 tick(&mut runner, 49);
-                let while_pending = if manual_submit {
-                    format!("{literal}\r")
-                } else {
-                    literal.clone()
-                };
+                let while_pending = format!("{literal}{}", std::str::from_utf8(input).unwrap());
                 assert_eq!(runner.child.written, while_pending.as_bytes());
+                if input == b"x" {
+                    runner.child.draw(synthetic_draft(&literal));
+                }
                 tick(&mut runner, 200);
                 assert_eq!(updates.load(Ordering::SeqCst), 2);
                 tick(&mut runner, 1);
@@ -5816,7 +5800,11 @@ mod tests {
                 assert_eq!(runner.child.written, while_pending.as_bytes());
 
                 tick(&mut runner, 50);
-                assert_eq!(runner.child.written, format!("{literal}\r").as_bytes());
+                let settled = match input {
+                    b"" => format!("{literal}\r"),
+                    _ => while_pending,
+                };
+                assert_eq!(runner.child.written, settled.as_bytes(), "{input:?}");
                 assert_eq!(runner.message(BODY), sent);
                 assert_eq!(runner.message(NEXT), next);
             }
@@ -5824,15 +5812,14 @@ mod tests {
 
         #[test]
         fn pending_multipart_keeps_manual_clearance_for_the_frozen_continuation() {
-            let mut expected_continuation = None;
-            for (draft, admits) in [("/a-later-draft", false), ("draft", true)] {
+            for draft in ["/a-later-draft", "draft"] {
                 let mut runner = Runner::message_runner(Paint::Empty);
                 let head = runner.send(LONG);
                 let next = runner.send(NEXT);
-                let mut trace = if admits {
-                    None
-                } else {
+                let mut trace = if draft.starts_with('/') {
                     member_trace(&mut runner, "manual_clearance_with_draft_redraw", &head)
+                } else {
+                    None
                 };
                 let id = head.message_id;
                 let reader = hold_reader_at_literal(&mut runner, id);
@@ -5841,6 +5828,11 @@ mod tests {
                 let first = String::from_utf8(runner.child.written.clone()).unwrap();
                 let (_, index, total) = multipart_payload(&first, &head);
                 assert_eq!(index, 1);
+                let frozen = runner
+                    .coordinator
+                    .retained_busy_account()
+                    .and_then(|(_, _, next)| next)
+                    .expect("pending multipart retains the next part");
                 let reserved = super::progress(&reader, id);
                 assert_eq!(reserved.0, i64::try_from(total).unwrap());
                 assert_eq!(reserved.1, 0);
@@ -5870,25 +5862,6 @@ mod tests {
                 reader.execute_batch("ROLLBACK").unwrap();
                 runner.run_for(Duration::from_millis(500));
                 assert_eq!(runner.message(NEXT), next, "{draft}");
-                if admits {
-                    let bytes = std::str::from_utf8(&runner.child.written).unwrap();
-                    let literal = bytes.strip_prefix(&format!("{submitted} ")).expect(bytes);
-                    assert_eq!(Some(literal), expected_continuation.as_deref(), "{draft}");
-                    let (_, index, count) = multipart_payload(literal, &head);
-                    assert_eq!((index, count), (2, total), "{draft}");
-                    let progress = if total == 2 {
-                        (0, 0, None)
-                    } else {
-                        (reserved.0, 2, reserved.2.clone())
-                    };
-                    assert_eq!(
-                        super::progress(&runner.fixture.conn, id),
-                        progress,
-                        "{draft}"
-                    );
-                    assert_eq!(runner.coordinator.staged_message_id(), Some(id), "{draft}");
-                    continue;
-                }
                 assert_eq!(runner.child.written, submitted.as_bytes(), "{draft}");
                 assert_eq!(runner.coordinator.staged_message_id(), None, "{draft}");
                 let released_at = runner.clock.now();
@@ -5908,7 +5881,8 @@ mod tests {
                     .strip_suffix(&format!("{next_literal}\r"))
                     .expect("the later message follows the frozen continuation");
                 let continuation = parts.strip_prefix(&submitted).unwrap();
-                expected_continuation = Some(continuation.split_once('\r').unwrap().0.to_owned());
+                let second = continuation.split_once('\r').unwrap().0;
+                assert_eq!(crate::digest::hex(second.as_bytes()), frozen, "{draft}");
                 assert_eq!(
                     reassembled_submissions(parts.as_bytes(), &head),
                     LONG.replace('\n', "⏎").replace('\x1b', "\\x1b")
@@ -5952,34 +5926,34 @@ mod tests {
         }
 
         #[test]
-        fn a_replacement_after_a_clear_submits_only_after_ten_quiet_minutes() {
+        fn a_human_edit_requires_native_recovery_even_after_the_literal_returns() {
             let mut runner = staged(Paint::Empty);
             let literal = runner.message_line(BODY);
-            runner.clock.advance(Duration::from_millis(100));
-            runner.turn();
             runner.step(Step::Type(b"x"));
             runner.turn();
-            assert_eq!(runner.child.written, format!("{literal}x").as_bytes());
-            runner.step(Step::Message(NEXT));
-            runner.repaint(Paint::Empty);
-            runner.run_for(Duration::from_secs(4));
-            assert_eq!(runner.child.written, format!("{literal}x").as_bytes());
             let sent = runner.message(BODY);
-            let queued = runner.message(NEXT);
-            runner.child.draw(synthetic_draft("private-text stand-in"));
-            runner.clock.advance(Duration::from_millis(50));
-            let observed_at = runner.clock.now();
+            let queued = runner.send(NEXT);
+            runner.child.draw(synthetic_draft(&literal));
+            runner.clock.advance(Duration::from_secs(601));
             runner.turn();
-            runner
-                .clock
-                .advance((observed_at + Duration::from_millis(599_999)) - runner.clock.now());
-            runner.turn();
+            runner.repaint(Paint::Empty);
+            runner.run_for(Duration::from_secs(1));
             assert_eq!(runner.child.written, format!("{literal}x").as_bytes());
-            runner.clock.advance(Duration::from_millis(50));
-            runner.turn();
-            assert_eq!(runner.child.written, format!("{literal}x\r").as_bytes());
             assert_eq!(runner.message(BODY), sent);
             assert_eq!(runner.message(NEXT), queued);
+
+            let recovery = "Identify the missing CAFleet message";
+            runner.step(Step::Type(recovery.as_bytes()));
+            runner.child.draw(synthetic_draft(recovery));
+            runner.run_for(Duration::from_millis(100));
+            runner.step(Step::Type(b"\r"));
+            runner.repaint(Paint::Empty);
+            runner.run_for(Duration::from_secs(1));
+            assert_eq!(
+                runner.child.written,
+                format!("{literal}x{recovery}\r{}", runner.message_line(NEXT)).as_bytes()
+            );
+            assert_eq!(runner.message_status(NEXT), Sent);
         }
 
         #[test]
@@ -6025,7 +5999,7 @@ mod tests {
             use std::cell::Cell;
             use std::rc::Rc;
             let mut runner = Runner::synthetic_with(Rc::new(Cell::new(Paint::Whole)), |composer| {
-                composer.prompt.as_mut().unwrap().framing = LiteralFraming::BracketedPaste;
+                composer.prompt.framing = LiteralFraming::BracketedPaste;
             });
             runner.resize_editor(160);
             runner.clear_synthetic_screen();
@@ -6538,7 +6512,7 @@ mod tests {
 
             #[test]
             fn a_blocked_deferred_begin_requires_a_matching_committed_selection() {
-                let cases = [("profile", true), ("conflicting fallback", false)];
+                let cases = [("profile", true), ("changed receipt identity", false)];
                 for (name, matching) in cases {
                     let mut runner = queued(Some(IDLE));
                     let id = receipt(&runner, HEAD).input_id;
@@ -6548,8 +6522,8 @@ mod tests {
                     let selection = if matching {
                         "UPDATE member_input_operations SET state='in_progress',delivery_method='profile' WHERE input_id=?1 AND state='ready'"
                     } else {
-                        "UPDATE member_input_operations SET state='in_progress',delivery_method='fallback',
-                         delivery_reason='submission_plan_unavailable' WHERE input_id=?1 AND state='ready'"
+                        "UPDATE member_input_operations SET state='in_progress',delivery_method='profile',
+                         operation_key='different-receipt' WHERE input_id=?1 AND state='ready'"
                     };
                     assert_eq!(writer.execute(selection, [id]).unwrap(), 1, "{name}");
                     runner.run_for(Duration::from_millis(400));
@@ -6657,10 +6631,7 @@ mod tests {
                 for (name, prefix, moved, closed, cause) in cases {
                     let mut runner = Runner::synthetic_with(
                         std::rc::Rc::new(std::cell::Cell::new(Paint::Whole)),
-                        |composer| {
-                            composer.prompt.as_mut().unwrap().framing =
-                                LiteralFraming::BracketedPaste
-                        },
+                        |composer| composer.prompt.framing = LiteralFraming::BracketedPaste,
                     );
                     runner.repaint(Paint::Contradicting);
                     runner.child.draw(b"\x1b[?2004h".to_vec());

@@ -1513,7 +1513,7 @@ mod tests {
                 display: FakeDisplay::default(),
                 observer: Observer::default(),
                 detector: Detector::new(agent, Some(version)),
-                plan: agent.composer_plan(ComposerOperation::Prompt).unwrap(),
+                plan: agent.composer_plan(ComposerOperation::Prompt),
                 source: ComposerSource::Member,
                 framing: LiteralFraming::Plain,
                 sender,
@@ -1526,7 +1526,8 @@ mod tests {
         }
 
         fn occupy(&mut self) {
-            self.marker.stage(42, 2, &self.transport, self.framing);
+            self.marker
+                .stage(42, 2, &self.transport, self.framing, HEADER);
         }
 
         fn step(&mut self, advance: u64, bytes: &[u8]) -> Preview {
@@ -1641,53 +1642,37 @@ mod tests {
     }
 
     #[test]
-    fn full_opencode_window_holds_both_enter_paths_without_start_evidence() {
+    fn full_opencode_window_holds_enter_until_the_repaint_confirms_the_literal() {
         let size = TerminalSize {
             rows: 40,
             cols: 120,
         };
-        for (name, start, quiet_ms) in [
-            ("matching header", HEADER, 0),
-            ("different draft", "visible continuation", 600_000),
-        ] {
-            let mut replay = Replay::new(CodingAgent::Opencode, size);
-            replay.occupy();
-            let first = format!("{start}{}", " tail".repeat((116 - start.len()) / 5));
-            let rest = "rest ".repeat(23);
-            let full =
-                opencode_editor_frame(size.cols, &[&first, &rest, &rest, &rest, &rest, "end"]);
-            let preview = replay.step(0, &full);
-            let region = preview.inspection.editor.expect(name).editable;
-            assert_eq!(region.bottom - region.top, 6, "{name}");
-            replay.step(600_000, b"");
-            assert!(replay.pty.written.is_empty(), "{name}");
-            assert!(replay.marker.busy(), "{name}");
-
-            replay.step(0, &opencode_editor_frame(size.cols, &[start]));
-            if quiet_ms > 0 {
-                replay.step(quiet_ms - 1, b"");
-                assert!(replay.pty.written.is_empty(), "{name}");
-                replay.step(1, b"");
-            }
-            assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
-        }
+        let mut replay = Replay::new(CodingAgent::Opencode, size);
+        replay.occupy();
+        let rest = "rest ".repeat(23);
+        let full = opencode_editor_frame(size.cols, &[&rest, &rest, &rest, &rest, &rest, HEADER]);
+        let preview = replay.step(0, &full);
+        let region = preview.inspection.editor.unwrap().editable;
+        assert_eq!(region.bottom - region.top, 6);
+        assert!(replay.pty.written.is_empty());
+        assert!(replay.marker.busy());
+        replay.step(50, &opencode_editor_frame(size.cols, &[HEADER]));
+        assert_eq!(replay.pty.written, replay.plan.submit());
     }
 
     #[test]
     fn opencode_splits_a_short_body_if_its_projection_fills_the_editor() {
         let size = TerminalSize { rows: 40, cols: 80 };
-        let draft = "human draft ".repeat(4) + "end";
-        let frame = opencode_editor_frame(size.cols, &[&draft]);
+        let empty = opencode_editor_frame(size.cols, &[""]);
         for (name, words, status) in [
-            ("five rows", 42, MessageStatus::Sent),
-            ("six rows", 57, MessageStatus::Queued),
+            ("five rows", 57, MessageStatus::Sent),
+            ("six rows", 64, MessageStatus::Queued),
         ] {
             let mut replay = Replay::new(CodingAgent::Opencode, size);
             let body = "body ".repeat(words);
             let queued = replay.queue(body.trim_end());
-            replay.step(0, &frame);
-            let inserted = std::str::from_utf8(&replay.pty.written).unwrap();
-            let literal = inserted.strip_prefix(' ').expect(name);
+            replay.step(0, &empty);
+            let literal = std::str::from_utf8(&replay.pty.written).unwrap();
             let header = notification_header(queued.message_id, queued.from_member_id);
             let whole = format!(
                 "{header} resume your work if something was running | body: {}",
@@ -1932,7 +1917,7 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_fitting_resumes_only_for_the_same_editor() {
+    fn interrupted_fitting_resumes_only_in_verified_empty_chat() {
         let size = TerminalSize {
             rows: 20,
             cols: 560,
@@ -1969,14 +1954,19 @@ mod tests {
                 "{name}"
             );
 
+            if !draft.is_empty() {
+                replay.check_fit(250, &codex_composer_frame(size, draft), |_| {
+                    panic!("occupied editor reached fitting")
+                });
+                assert!(replay.pty.written.is_empty(), "{name}");
+            }
             let next = RefCell::new(None);
-            let frame = if draft.is_empty() {
-                Vec::new()
-            } else {
-                codex_composer_frame(size, draft)
-            };
             for turn in 0..256 {
-                let bytes = if turn == 0 { frame.as_slice() } else { b"" };
+                let bytes = if turn == 0 && !draft.is_empty() {
+                    empty.as_slice()
+                } else {
+                    b""
+                };
                 replay.check_fit(250, bytes, |literal| {
                     next.borrow_mut().get_or_insert_with(|| literal.to_owned());
                     true
@@ -1988,14 +1978,10 @@ mod tests {
             let next = next.into_inner().expect(name);
             let inserted = std::str::from_utf8(&replay.pty.written).unwrap();
             assert_eq!(inserted.chars().count(), 512, "{name}");
-            let literal = if draft.is_empty() {
+            if draft.is_empty() {
                 assert_ne!(next, first, "{name}");
-                inserted
-            } else {
-                assert!(next.starts_with(" [cafleet #"), "{name}");
-                inserted.strip_prefix(' ').expect(name)
-            };
-            let (payload, index, total) = test_support::multipart_payload(literal, &message);
+            }
+            let (payload, index, total) = test_support::multipart_payload(inserted, &message);
             assert_eq!(index, 1, "{name}");
             assert!(total >= 129, "{name}");
             assert!(body.starts_with(payload), "{name}");

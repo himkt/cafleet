@@ -1275,6 +1275,232 @@ exit 23"#,
         .unwrap()
     }
 
+    mod event_references {
+        use super::*;
+        use crate::broker::runtime::test_support::{Fixture, create_run, metadata, opening};
+        use crate::broker::runtime::{self as storage, PersistenceMode, RuntimeEventRecord};
+        use crate::runtime::preview::test_support::multipart_payload;
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        const NARROW: TerminalSize = TerminalSize { rows: 7, cols: 40 };
+        const MULTIPART: TerminalSize = TerminalSize { rows: 7, cols: 80 };
+
+        fn queue_event(fixture: &mut DeliveryFixture, director: &Director) -> RuntimeEventRecord {
+            let binding = director.session.binding(&fixture.conn).unwrap().unwrap();
+            let spec = Fixture::spec(&fixture.conn, binding.fleet_id, fixture.to, fixture.from);
+            let run = create_run(&mut fixture.conn, &spec).unwrap();
+            fixture.conn.execute(
+                "UPDATE member_runs SET status='running',owner_kind='runner',owner_epoch=2 WHERE run_id=?1",
+                [run.run_id],
+            ).unwrap();
+            fixture
+                .conn
+                .execute(
+                    "INSERT INTO sqlite_sequence(name,seq) VALUES('member_runtime_events',?1)",
+                    [i64::MAX - 1],
+                )
+                .unwrap();
+            let run = storage::get_run(&fixture.conn, run.run_id).unwrap();
+            let transition = opening(run.run_id, 1, 1, metadata());
+            storage::persist_transition(
+                &mut fixture.conn,
+                &run.owner(),
+                &transition,
+                PersistenceMode::Live,
+            )
+            .unwrap()
+            .0
+        }
+
+        fn repaint(fixture: &mut DeliveryFixture, size: TerminalSize, text: &str) {
+            fixture
+                .io
+                .pty
+                .output
+                .chunks
+                .push_back(codex_composer_frame(size, text));
+        }
+
+        #[test]
+        fn a_bound_event_waits_for_one_literal_while_identical_ordinary_bytes_split() {
+            with_delivery(|fixture, director| {
+                let event = queue_event(fixture, director);
+                assert_eq!(event.event_id, i64::MAX);
+                let id = event.message_id.unwrap();
+                let bound = broker::get_message(&fixture.conn, id).unwrap();
+                let body = &bound.text;
+                assert_eq!(*body, event.payload_json.to_string());
+                let ordinary = fixture.send(body);
+                assert_eq!(ordinary.text, *body);
+
+                let io = &mut fixture.io;
+                io.transport.resize(&mut io.pty, NARROW).unwrap();
+                repaint(fixture, NARROW, "");
+                fixture.step(director, None, 0).unwrap();
+                let preview = Preview::inspect(
+                    &director.detector,
+                    ComposerSource::Director(director.pty_capability),
+                    fixture.io.transport.snapshot(),
+                    false,
+                )
+                .unwrap();
+                assert!(preview.verified_empty());
+                assert!(preview.inspection.notification().unwrap().admission);
+                assert!(fixture.io.pty.written.is_empty());
+                assert_eq!(fixture.read(&bound), bound);
+                assert_eq!(fixture.read(&ordinary), ordinary);
+                assert_eq!(reservation(&fixture.conn, id), (0, 0, None));
+
+                let io = &mut fixture.io;
+                io.transport.resize(&mut io.pty, SIZE).unwrap();
+                fixture.step(director, Some(""), 250).unwrap();
+                let literal = format!(
+                    "[cafleet #{id} from #{}] resume your work if something was running | body: \
+                    {{\"event_id\":{},\"run_id\":{},\"member_id\":{},\"fleet_id\":{},\"director_member_id\":{},\"kind\":\"interaction_opened\"}}",
+                    fixture.from,
+                    event.event_id,
+                    event.run_id,
+                    fixture.from,
+                    event.payload_json["fleet_id"],
+                    fixture.to,
+                );
+                assert_eq!(
+                    fixture.io.pty.written,
+                    format!("\x1b[200~{literal}\x1b[201~").as_bytes()
+                );
+                assert_eq!(fixture.read(&bound).status, Sent);
+                assert_eq!(fixture.read(&bound).text, *body);
+                assert_eq!(
+                    storage::get_event(&fixture.conn, event.event_id)
+                        .unwrap()
+                        .event,
+                    event
+                );
+
+                let io = &mut fixture.io;
+                io.transport.resize(&mut io.pty, MULTIPART).unwrap();
+                let mut consumed = io.pty.written.len();
+                let mut reassembled = String::new();
+                let mut total = None;
+                for index in 1..=body.len() {
+                    repaint(fixture, MULTIPART, "reviewed");
+                    fixture.step(director, None, 50).unwrap();
+                    fixture.io.terminal.chunks.push_back(b"\r".to_vec());
+                    fixture.step(director, None, 50).unwrap();
+                    assert_eq!(&fixture.io.pty.written[consumed..], b"\r");
+                    consumed += 1;
+
+                    repaint(fixture, MULTIPART, "");
+                    for _ in 0..8 {
+                        fixture.step(director, None, 250).unwrap();
+                        if fixture.io.pty.written.len() > consumed {
+                            break;
+                        }
+                    }
+                    let part = std::str::from_utf8(&fixture.io.pty.written[consumed..]).unwrap();
+                    let part = part
+                        .strip_prefix("\x1b[200~")
+                        .unwrap()
+                        .strip_suffix("\x1b[201~")
+                        .unwrap();
+                    let (payload, ordinal, count) = multipart_payload(part, &ordinary);
+                    assert_eq!(ordinal, index);
+                    assert_eq!(*total.get_or_insert(count), count);
+                    reassembled.push_str(payload);
+                    consumed = fixture.io.pty.written.len();
+                    if ordinal == count {
+                        let wide = TerminalSize {
+                            cols: 560,
+                            ..MULTIPART
+                        };
+                        let frame = codex_composer_frame(wide, part);
+                        let io = &mut fixture.io;
+                        io.transport.resize(&mut io.pty, wide).unwrap();
+                        io.pty.output.chunks.push_back(frame);
+                        fixture.step(director, None, 50).unwrap();
+                        assert_eq!(&fixture.io.pty.written[consumed..], b"\r");
+                        break;
+                    }
+                }
+                assert_eq!(reassembled, *body);
+                assert_eq!(fixture.read(&ordinary).status, Sent);
+            });
+        }
+
+        #[test]
+        fn failed_or_invalid_association_holds_the_head_without_reservation_or_writes() {
+            for failure in [
+                "read denied",
+                "stored bytes differ",
+                "different database instance",
+            ] {
+                with_delivery(|fixture, director| {
+                    let event = queue_event(fixture, director);
+                    let id = event.message_id.unwrap();
+                    if failure == "stored bytes differ" {
+                        fixture
+                            .conn
+                            .execute(
+                                "UPDATE messages SET text=text || ' ' WHERE message_id=?1",
+                                [id],
+                            )
+                            .unwrap();
+                    }
+                    if failure == "different database instance" {
+                        let selected = storage::database_identity(&fixture.conn).unwrap();
+                        let instance_id = "0".repeat(32);
+                        let instance_id = if selected["instance_id"] == instance_id {
+                            "1".repeat(32)
+                        } else {
+                            instance_id
+                        };
+                        assert_eq!(
+                            fixture.conn.execute(
+                                "UPDATE member_runs SET database_identity_json=json_set(database_identity_json, '$.instance_id', ?1) WHERE run_id=?2",
+                                rusqlite::params![instance_id, event.run_id],
+                            ).unwrap(),
+                            1
+                        );
+                        let historical = storage::get_event(&fixture.conn, event.event_id).unwrap();
+                        assert_eq!(historical.event, event);
+                    }
+                    let head = broker::get_message(&fixture.conn, id).unwrap();
+                    let next = fixture.send("following notification");
+                    if failure == "read denied" {
+                        fixture
+                            .conn
+                            .authorizer(Some(|context: AuthContext<'_>| match context.action {
+                                AuthAction::Read {
+                                    table_name: "member_runtime_events",
+                                    ..
+                                } => Authorization::Deny,
+                                _ => Authorization::Allow,
+                            }))
+                            .unwrap();
+                    }
+                    fixture.step(director, Some(""), 0).unwrap();
+                    fixture.step(director, Some(""), 250).unwrap();
+                    if failure == "read denied" {
+                        fixture
+                            .conn
+                            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+                            .unwrap();
+                    }
+                    assert!(fixture.io.pty.written.is_empty(), "{failure}");
+                    assert_eq!(fixture.read(&head), head, "{failure}");
+                    assert_eq!(fixture.read(&next), next, "{failure}");
+                    for message_id in [id, next.message_id] {
+                        assert_eq!(
+                            reservation(&fixture.conn, message_id),
+                            (0, 0, None),
+                            "{failure}"
+                        );
+                    }
+                });
+            }
+        }
+    }
+
     fn with_delivery(test: impl FnOnce(&mut DeliveryFixture, &mut Director)) {
         with_bound_director(|fixture, mut director| {
             let binding = director.session.binding(&fixture.conn).unwrap().unwrap();
@@ -2113,6 +2339,30 @@ exit 23"#,
                     );
                     fixture
                         .finish_trace_as("resize_invalidation", &["pane_resize", "editor_frame"]);
+
+                    let io = &mut fixture.io;
+                    io.transport.resize(&mut io.pty, SIZE).unwrap();
+                    fixture.step(director, Some(""), 50).unwrap();
+                    assert_eq!(fixture.io.pty.written, bytes.as_bytes());
+                    assert_eq!(fixture.read(&next), next);
+                    let recovery = "Identify the missing CAFleet message";
+                    fixture
+                        .io
+                        .terminal
+                        .chunks
+                        .push_back(recovery.as_bytes().to_vec());
+                    fixture.step(director, None, 50).unwrap();
+                    fixture.step(director, Some(recovery), 50).unwrap();
+                    fixture.io.terminal.chunks.push_back(b"\r".to_vec());
+                    fixture.step(director, None, 50).unwrap();
+                    assert_eq!(fixture.read(&next), next);
+                    fixture.step(director, Some(""), 50).unwrap();
+                    let next_literal = fixture.literal(&next);
+                    assert_eq!(
+                        fixture.io.pty.written,
+                        format!("{bytes}{recovery}\r\x1b[200~{next_literal}\x1b[201~").as_bytes()
+                    );
+                    assert_eq!(fixture.read(&next).status, Sent);
                 }
             });
         }
