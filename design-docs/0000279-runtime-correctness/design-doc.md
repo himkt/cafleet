@@ -135,7 +135,7 @@ Preserve the §6.7 context rule for continuation messages after the last assista
 
 ## Verification on 2026-12-26
 
-The independent runtime check passed 55 targeted cases. The combined workspace run passed 601 CLI and runtime tests, 17 terminal tests and 3 doctests. The evidence producers also ran the ignored command drivers. `mise //:typecheck`, `mise //:lint` and `mise //docs:build` passed.
+The independent runtime check passed 55 targeted cases. The combined workspace run passed 602 CLI and runtime tests, 17 terminal tests and 3 doctests. The evidence producers also ran the ignored command drivers. `mise //:typecheck`, `mise //:lint` and `mise //docs:build` passed.
 
 | Boundary | Observed result |
 |---|---|
