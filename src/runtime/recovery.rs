@@ -1056,18 +1056,35 @@ mod tests {
     }
 
     #[test]
-    fn result_replay_recovers_one_receipt_and_its_inbox_message() {
+    fn result_replay_preserves_first_outcomes_and_inbox_identity_across_takeover() {
         for path in ["retained", "missing"] {
             let mut case = Case::new();
             let queued = deferred_receipt(&case, "prompt:queued", None);
             let stopped = deferred_receipt(&case, "prompt:stopped", Some("runner_stopped"));
             let published = deferred_receipt(&case, "prompt:published", Some("runner_stopped"));
+            let silent = deferred_receipt(&case, "prompt:silent", None);
+            let attempted = deferred_receipt(&case, "prompt:attempted", None);
+            let owner = case.fixture.run.owner();
+            let conn = &mut case.fixture.conn;
+            let settle = storage::test_support::settle_input;
+            settle(conn, &owner, silent, InputState::Ready, NotSubmitted, "audit:cancelled")
+                .unwrap();
+            let reason = "submission_plan_unavailable";
+            storage::begin_deferred_attempt(conn, &owner, attempted, DeliveryMethod::Fallback, Some(reason))
+                .unwrap();
+            storage::record_input_uncertain(conn, &owner, attempted, StopCause::ShortWrite).unwrap();
+            let reconciled = settle(
+                conn, &owner, attempted, InputState::Uncertain, NotSubmitted, "audit:short-write",
+            ).unwrap();
             persist_result(
-                &mut case.fixture.conn,
+                conn,
                 &case.fixture.run,
                 1,
                 storage::input_delivery_result_cause(published, "zero_bytes", None),
             );
+            let original = events(&case).pop().unwrap().event;
+            let message_id = original.message_id.unwrap();
+            let original_message = broker::get_message(&case.fixture.conn, message_id).unwrap();
             if path == "missing" {
                 case.remove_lock();
                 case.refuse_commit();
@@ -1093,11 +1110,190 @@ mod tests {
                     Some("runner_stopped"),
                     "{path}"
                 );
-                for id in [queued, stopped, published] {
+                for id in [queued, stopped, published, attempted] {
                     assert_one_inbox_result(conn, &case.fixture.run, id);
                 }
+                let replayed: Vec<_> = events(&case)
+                    .into_iter()
+                    .map(|view| view.event)
+                    .filter(|event| event.kind == RuntimeEventKind::InputDeliveryResult)
+                    .collect();
+                assert_eq!(replayed.len(), 4, "{path}");
+                assert_eq!(replayed[0], original, "{path}");
+                assert_eq!(broker::get_message(conn, message_id).unwrap(), original_message, "{path}");
+                let result = replayed
+                    .iter()
+                    .find(|event| event.payload_json["input_id"] == attempted)
+                    .expect(path);
+                assert_eq!(result.payload_json["stage"], "unknown", "{path}");
+                assert_eq!(result.payload_json["cause"], json!({"kind":"short_write"}), "{path}");
+                assert_eq!(
+                    result.payload_json["delivery"],
+                    json!({"status":"uncertain","method":"fallback","reason":reason}),
+                    "{path}"
+                );
+                assert_eq!(storage::get_input(conn, attempted).unwrap(), reconciled, "{path}");
             }
         }
+    }
+
+    #[test]
+    fn held_lock_defers_but_verified_replacement_permits_database_only_recovery() {
+        let mut case = described_run();
+        let before = rows(&case.fixture.conn);
+        let mut host = new_host();
+        assert_eq!(case.recover(&mut host).unwrap().outcome, LiveOrUnreachable);
+        assert_eq!(rows(&case.fixture.conn), before);
+        assert!(host.cleanup.is_none());
+
+        case.release();
+        let lock = case.artifacts.paths.owner_lock.clone();
+        let original = lock.with_extension("saved");
+        fs::rename(&lock, &original).unwrap();
+        let mut replacement = super::super::artifacts::open_private(&lock, true).unwrap();
+        use std::io::Write;
+        replacement.write_all(b"replacement lock bytes").unwrap();
+        let descriptor = case.artifacts.paths.descriptor.clone();
+        let bytes = fs::read(&descriptor).unwrap();
+
+        let report = case.recover(&mut host).unwrap();
+        assert_eq!(report.outcome, Recovered);
+        assert_eq!(report.status, RunStatus::Lost);
+        assert!(host.cleanup.is_none());
+        assert_eq!(fs::read(&descriptor).unwrap(), bytes);
+        assert_eq!(fs::read(&lock).unwrap(), b"replacement lock bytes");
+        case.refresh();
+        assert!(case.fixture.run.is_settled());
+        let before = rows(&case.fixture.conn);
+        assert_eq!(case.recover(&mut new_host()).unwrap().outcome, Recovered);
+        assert_eq!(rows(&case.fixture.conn), before);
+    }
+
+    #[test]
+    fn unsafe_owner_lock_leaves_recovery_pending_until_repaired() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        for defect in ["inaccessible file", "symlink"] {
+            let mut case = Case::new();
+            case.open_interaction();
+            case.release();
+            let lock = case.artifacts.paths.owner_lock.clone();
+            let original = lock.with_extension("saved");
+            if defect == "symlink" {
+                fs::rename(&lock, &original).unwrap();
+                symlink(&original, &lock).unwrap();
+            } else {
+                fs::set_permissions(&lock, fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            let before = rows(&case.fixture.conn);
+            let mut host = new_host();
+            let result = case.recover(&mut host);
+            if defect == "symlink" {
+                fs::remove_file(&lock).unwrap();
+                fs::rename(&original, &lock).unwrap();
+            } else {
+                fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            assert!(result.is_err(), "{defect}: {result:?}");
+            assert_eq!(rows(&case.fixture.conn), before, "{defect}");
+            assert!(host.cleanup.is_none(), "{defect}");
+
+            let mut host = new_host();
+            let report = case.recover(&mut host).unwrap();
+            assert_eq!(report.outcome, Recovered, "{defect}");
+            assert!(host.cleanup.is_some(), "{defect}");
+            case.refresh();
+            assert!(case.fixture.run.is_settled(), "{defect}");
+            let before = rows(&case.fixture.conn);
+            assert_eq!(
+                case.recover(&mut new_host()).unwrap().outcome,
+                Recovered,
+                "{defect}"
+            );
+            assert_eq!(rows(&case.fixture.conn), before, "{defect}");
+        }
+    }
+
+    #[test]
+    fn lock_acquisition_database_failure_leaves_the_original_owner_and_events() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut case = Case::new();
+        case.open_interaction();
+        case.release();
+        let before = rows(&case.fixture.conn);
+        let mut host = new_host();
+        let snapshot = snapshot(
+            &mut case.fixture.conn,
+            case.fixture.run.member_id,
+            host.deadline,
+            &host,
+        )
+        .unwrap();
+        let reads = std::sync::Arc::new(AtomicUsize::new(0));
+        let acquired = reads.clone();
+        case.fixture.conn.authorizer(Some(move |context: AuthContext<'_>| {
+            match context.action {
+                AuthAction::Read {
+                    table_name: "runtime_database_identity",
+                    column_name: "instance_id",
+                } if acquired.fetch_add(1, Ordering::Relaxed) == 1 => Authorization::Deny,
+                _ => Authorization::Allow,
+            }
+        }));
+        let result = recover_snapshot(
+            &mut case.fixture.conn,
+            &case.settings,
+            snapshot,
+            None,
+            &mut host,
+        );
+        case.fixture
+            .conn
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert!(reads.load(Ordering::Relaxed) >= 2);
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(rows(&case.fixture.conn), before);
+        assert!(host.cleanup.is_none());
+        assert_eq!(case.recover(&mut new_host()).unwrap().outcome, Recovered);
+    }
+
+    #[test]
+    fn lock_evidence_is_rechecked_before_database_only_takeover() {
+        let mut case = Case::new();
+        let lock = case.artifacts.paths.owner_lock.clone();
+        let saved = lock.with_extension("saved");
+        case.release();
+        fs::rename(&lock, &saved).unwrap();
+        let before = rows(&case.fixture.conn);
+
+        let mut host = new_host();
+        host.action = Box::new(move |boundary, _| {
+            if matches!(boundary, RecoveryBoundary::BeforeTakeover) {
+                fs::rename(&saved, &lock).unwrap();
+            }
+        });
+        let result = case.recover(&mut host);
+        assert!(
+            !matches!(&result, Ok(report) if report.outcome != LiveOrUnreachable),
+            "{result:?}"
+        );
+        assert_eq!(rows(&case.fixture.conn), before);
+        assert!(host.cleanup.is_none());
+
+        let mut host = new_host();
+        let report = case.recover(&mut host).unwrap();
+        assert_eq!(report.outcome, Recovered);
+        assert!(host.cleanup.is_some());
+        case.refresh();
+        assert_eq!(
+            events(&case)
+                .iter()
+                .filter(|entry| entry.event.kind == RuntimeEventKind::RunnerLost)
+                .count(),
+            1
+        );
     }
 
     #[test]

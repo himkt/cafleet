@@ -1702,6 +1702,29 @@ pub(crate) mod test_support {
         BehaviorOverride, ComposerCase, PermissionScenario, PlainLimitCase, SYNTHETIC_VERSION,
     };
 
+    pub(crate) fn full_stderr() -> (UnixStream, Stdio, usize) {
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        writer.set_nonblocking(true).unwrap();
+        let mut filled = 0;
+        loop {
+            match writer.write(&[b'x'; 4096]) {
+                Ok(count) => {
+                    assert!(count > 0);
+                    filled += count;
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => panic!("fill stderr: {error}"),
+            }
+        }
+        assert!(filled > 0);
+        writer.set_nonblocking(false).unwrap();
+        (
+            reader,
+            Stdio::from(std::os::fd::OwnedFd::from(writer)),
+            filled,
+        )
+    }
+
     #[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
     #[serde(rename_all = "snake_case")]
     pub(crate) enum ServiceScenario {
@@ -1993,6 +2016,22 @@ pub(crate) mod test_support {
             refusal: bool,
             caller_deadline: Option<Instant>,
         ) -> Self {
+            Self::launch_with_stderr(
+                missing_executable,
+                configure,
+                refusal,
+                caller_deadline,
+                Stdio::piped(),
+            )
+        }
+
+        pub(super) fn launch_with_stderr(
+            missing_executable: bool,
+            configure: impl FnOnce(&mut Fixture, &mut SpawnSpec),
+            refusal: bool,
+            caller_deadline: Option<Instant>,
+            stderr: Stdio,
+        ) -> Self {
             let startup_deadline = Instant::now() + Duration::from_secs(10);
             let until =
                 caller_deadline.map_or(startup_deadline, |caller| caller.min(startup_deadline));
@@ -2060,7 +2099,7 @@ pub(crate) mod test_support {
                     )
                     .stdin(Stdio::from(slave.try_clone().unwrap()))
                     .stdout(Stdio::from(slave.try_clone().unwrap()))
-                    .stderr(Stdio::piped())
+                    .stderr(stderr)
                     .spawn()
                     .unwrap(),
             );
@@ -3895,6 +3934,48 @@ mod tests {
         }
 
         #[test]
+        fn failed_final_cleanup_replies_and_releases_the_run_lock_with_stderr_full() {
+            let (_blocked_reader, stderr, _) = test_support::full_stderr();
+            let mut fixture =
+                ServiceFixture::launch_with_stderr(false, |_, _| {}, false, None, stderr);
+            let started = fixture.start_running();
+            assert_eq!(fixture.health().child, Some(started.child));
+            fixture.fixture.conn.execute_batch(
+                "CREATE TRIGGER reject_final_cleanup BEFORE UPDATE OF cleanup_state ON member_runs
+                 BEGIN SELECT RAISE(ABORT,'fixture final cleanup rejected'); END",
+            ).unwrap();
+            let requested = Instant::now();
+            let request = fixture.request("shutdown", fixture.prepared.as_ref().unwrap());
+            let mut peer = fixture.connect("cleanup failure");
+            peer.0
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let reply = peer.exchange(&request).unwrap();
+            let outcome: ShutdownOutcome = serde_json::from_value(reply["result"].clone()).unwrap();
+            assert_eq!(outcome.cleanup_state, CleanupState::Incomplete, "{reply}");
+            assert!(
+                outcome
+                    .diagnostics
+                    .iter()
+                    .any(|line| line.contains("fixture final cleanup rejected")),
+                "{reply}"
+            );
+            let status = fixture
+                .child
+                .poll_until(requested + Duration::from_secs(5))
+                .unwrap()
+                .expect("runner exits while stderr is still full");
+            assert!(!status.success());
+            let run = fixture.run();
+            assert_ne!(run.cleanup_state, CleanupState::Complete);
+            assert!(
+                RunLock::acquire_released(&fixture.fixture.conn, &run.owner())
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        #[test]
         fn control_accepted_start_spawn_and_storage_failures_compensate() {
             for storage_failure in [false, true] {
                 let mut fixture = ServiceFixture::new(!storage_failure);
@@ -4116,6 +4197,118 @@ mod tests {
                     next
                 );
             });
+        }
+
+        #[test]
+        fn sqlite_writer_contention_cannot_delay_term_or_the_descendant_cutoff() {
+            use crate::runtime::service::test_support::observation_services;
+            use std::fs;
+
+            const NATIVE: &str = r#"
+                trap '' HUP
+                trap 'exit 23' TERM
+                (
+                    trap 'printf "TERM drain marker\n"' TERM
+                    : > descendant-ready
+                    while :; do sleep 0.02; done
+                ) &
+                printf '%s\n' "$!" > descendant.pid
+                while [ ! -f descendant-ready ]; do sleep 0.01; done
+                printf 'review-native-ready\n'
+                IFS= read -r line
+                cat permission-frame
+                while [ ! -f exit-now ]; do sleep 0.02; done
+                exit 23
+            "#;
+            for (name, requested) in [("native exit", false), ("termination request", true)] {
+                let mut fixture = ServiceFixture::configured(false, |fixture, spec| {
+                    observation_services::configure(
+                        fixture,
+                        spec,
+                        ServiceConfiguration::new(ServiceScenario::DetectingInput),
+                    );
+                    fs::write(fixture._dir.path().join("permission-frame"), FORM).unwrap();
+                    spec.argv = vec!["/bin/sh".into(), "-c".into(), NATIVE.into()];
+                });
+                let started = fixture.start_running();
+                queue(&mut fixture, Instant::now() + Duration::from_secs(4));
+                let pid = fs::read_to_string(fixture.path("descendant.pid"))
+                    .unwrap()
+                    .trim_end()
+                    .parse()
+                    .unwrap();
+                let descendant = ProcessIdentity::read(pid).unwrap().unwrap();
+                assert!(descendant.is_alive().unwrap(), "{name}");
+
+                let writer = rusqlite::Connection::open(fixture.fixture.conn.path().unwrap())
+                    .unwrap();
+                writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+                let start = Instant::now();
+                if requested {
+                    signal_pid(i64::from(fixture.child.id()), Signal::SIGTERM).unwrap();
+                } else {
+                    fs::write(fixture.path("exit-now"), []).unwrap();
+                }
+                fixture.read_until("TERM drain marker");
+                let cutoff = start + Duration::from_millis(2750);
+                while descendant.is_alive().unwrap() {
+                    assert!(Instant::now() < cutoff, "{name}: descendant survived cutoff");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(!started.child.is_alive().unwrap(), "{name}");
+                writer.execute_batch("ROLLBACK").unwrap();
+
+                assert_eq!(fixture.wait().code(), Some(23), "{name}");
+                assert_eq!(
+                    terminal_state(&fixture._slave),
+                    fixture.initial_terminal_state,
+                    "{name}"
+                );
+                assert!(
+                    Instant::now() < start + Duration::from_millis(4750),
+                    "{name}: shutdown exceeded storage cutoff"
+                );
+            }
+        }
+
+        #[test]
+        fn rejected_native_exit_keeps_cleanup_incomplete_and_preserves_the_rejection() {
+            use crate::db::test_support::FaultPlan;
+
+            const REJECT_EXIT: FaultPlan = FaultPlan::Abort {
+                trigger: "reject_runner_exited",
+                on: "BEFORE INSERT ON member_runtime_events WHEN NEW.kind='runner_exited'",
+                message: "injected native exit rejection",
+            };
+            let mut fixture = ServiceFixture::new(false);
+            fixture.start_running();
+            REJECT_EXIT.arm(&mut fixture.fixture.conn);
+
+            let request = fixture.request("shutdown", fixture.prepared.as_ref().unwrap());
+            let reply = exchange(&fixture, &request, Instant::now() + Duration::from_secs(5));
+            let outcome: ShutdownOutcome = serde_json::from_value(reply["result"].clone()).unwrap();
+            assert_eq!(outcome.native_exit, Some(ChildExit::Signal(15)));
+            assert_eq!(fixture.wait().code(), Some(143));
+            assert_eq!(terminal_state(&fixture._slave), fixture.initial_terminal_state);
+
+            let run = fixture.run();
+            let conn = &fixture.fixture.conn;
+            let kinds: Vec<String> = conn
+                .prepare(
+                    "SELECT kind FROM member_runtime_events
+                     WHERE run_id=?1 AND (kind='runner_exited' OR
+                     json_extract(payload_json,'$.cause.rejected_kind')='runner_exited')
+                     ORDER BY event_seq",
+                )
+                .unwrap()
+                .query_map([run.run_id], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(kinds, ["runner_degraded"]);
+            assert_eq!(outcome.cleanup_state, CleanupState::Incomplete, "{outcome:?}");
+            assert_eq!(run.cleanup_state, CleanupState::Incomplete, "{run:?}");
+            assert!(!run.is_settled(), "{run:?}");
         }
 
         #[test]
