@@ -7796,6 +7796,12 @@ mod tests {
             let mut fixture = ServiceFixture::configured(false, synthetic);
             fixture.start_running();
             let sequence = quiet(&mut fixture, "form-one");
+            wait_until(|| {
+                health(&mut fixture)["observation"]["pending_count"]
+                    .as_u64()
+                    .unwrap()
+                    == 0
+            });
             let after = health(&mut fixture);
             assert_eq!(after["output_seq"], sequence);
             assert_eq!(
