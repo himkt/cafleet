@@ -867,7 +867,9 @@ mod tests {
     fn preflight_and_initialization_preserve_foreign_files_and_error_causes() {
         let cases = [
             ("foreign", true, "PRAGMA application_id=42"),
-            ("unrelated", false, "CREATE TABLE sqlite(x)"),
+            ("sqlite", false, "CREATE TABLE sqlite(x)"),
+            ("sqlitebackup", false, "CREATE TABLE sqlitebackup(x)"),
+            ("SQLITEbackup", false, "CREATE TABLE SQLITEbackup(x)"),
             ("table", true, "DROP TABLE cafleet_database"),
             ("row", true, "DELETE FROM cafleet_database"),
             (
@@ -920,6 +922,43 @@ mod tests {
     }
 
     #[test]
+    fn initialization_accepts_unmarked_schema_with_only_sqlite_sequence() {
+        let mut conn = memory_conn();
+        conn.execute_batch(
+            "CREATE TABLE temporary_user_table(id INTEGER PRIMARY KEY AUTOINCREMENT);
+             DROP TABLE temporary_user_table;",
+        )
+        .unwrap();
+        assert_eq!(
+            rows(&conn, "SELECT name FROM sqlite_schema ORDER BY name"),
+            vec![vec![rusqlite::types::Value::Text("sqlite_sequence".into())]]
+        );
+        assert_eq!(classify_schema(&conn).unwrap(), Classification::Missing);
+        initialize(&mut conn, IN_MEMORY_LABEL).unwrap();
+        assert_eq!(classify_schema(&conn).unwrap(), Classification::Current);
+    }
+
+    #[test]
+    fn conflicting_view_passes_preflight_and_rolls_back_initialization() {
+        let mut conn = memory_conn();
+        conn.execute_batch("CREATE VIEW cafleet_database AS SELECT 1")
+            .unwrap();
+        assert_eq!(classify_schema(&conn).unwrap(), Classification::Missing);
+        let catalog = "SELECT type, name, sql FROM sqlite_schema ORDER BY name";
+        let before = rows(&conn, catalog);
+        let error = initialize(&mut conn, IN_MEMORY_LABEL).unwrap_err();
+        assert!(
+            error
+                .message()
+                .contains("view cafleet_database already exists"),
+            "{error}"
+        );
+        assert!(conn.is_autocommit());
+        assert_eq!(integer(&conn, "PRAGMA application_id"), 0);
+        assert_eq!(rows(&conn, catalog), before);
+    }
+
+    #[test]
     fn concurrent_initialization_of_one_fresh_file_applies_the_schema_once() {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite:///{}", dir.path().join("fresh.db").display());
@@ -947,8 +986,7 @@ mod tests {
     #[test]
     fn failed_initialization_rolls_back_identity_and_tables() {
         let mut conn = memory_conn();
-        conn.execute_batch("CREATE VIEW v AS SELECT 1; CREATE TABLE sqliteX(x)")
-            .unwrap();
+        conn.execute_batch("CREATE VIEW v AS SELECT 1").unwrap();
         assert_eq!(classify_schema(&conn).unwrap(), Classification::Missing);
         let before = table_snapshot(&conn, |_| true);
         conn.execute_batch("PRAGMA max_page_count=1").unwrap();

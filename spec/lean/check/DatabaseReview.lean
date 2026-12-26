@@ -108,6 +108,22 @@ private def checkRawMessageRead : IO Unit := do
 
 #eval checkRawMessageRead
 
+private def checkUnmarkedSchema : IO Unit := do
+  let cases : List (Storage.SchemaObject × Storage.Classification) := [
+    (⟨.table, "sqlitebackup"⟩, .incompatible),
+    (⟨.table, "SQLITEbackup"⟩, .incompatible),
+    (⟨.table, "sqlite"⟩, .incompatible),
+    (⟨.table, "sqlite_sequence"⟩, .empty),
+    (⟨.table, "SQLITE_SEQUENCE"⟩, .empty),
+    (⟨.view, "cafleet_database"⟩, .empty)]
+  for (object, expected) in cases do
+    let observation : Storage.FileObservation := .existing ⟨.readable, .ok 0, .ok [object], .ok none⟩
+    match Storage.classify releaseInputs.version observation with
+    | .ok actual => expectExact s!"unmarked schema with {object.name}" actual expected
+    | .error cause => throw <| IO.userError s!"unmarked schema with {object.name}: {repr cause}"
+
+#eval checkUnmarkedSchema
+
 private def checkWalSnapshot : IO Unit := do
   let database := { currentDatabase with snapshot := some {
     walBefore := some "w0", walAfterImmutable := some "w0", sharedIndex := true, sharedRead := .ok none

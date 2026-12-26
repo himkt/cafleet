@@ -83,6 +83,43 @@ mod tests {
     use crate::config::Settings;
 
     #[test]
+    fn show_reports_invalid_utf8_with_the_stored_field_name() {
+        let mut fixture = crate::broker::runtime::test_support::Fixture::new();
+        let id = crate::broker::send_message(
+            &mut fixture.conn,
+            fixture.director,
+            fixture.member,
+            "message with a corrupt timestamp",
+        )
+        .unwrap()
+        .message_id;
+        assert_eq!(
+            fixture
+                .conn
+                .execute(
+                    "UPDATE messages SET created_at=CAST(X'80' AS TEXT) WHERE message_id=?1",
+                    [id],
+                )
+                .unwrap(),
+            1
+        );
+        let settings = Settings::for_database(std::path::Path::new(fixture.conn.path().unwrap()));
+        let id = id.to_string();
+        for (format, options) in [("text", &[][..]), ("JSON", &["--json"][..])] {
+            let mut args = vec!["message", "show", &id];
+            args.extend_from_slice(options);
+            let (output, _) = isolated_cli_with(&settings, &args, &[], &[]);
+            assert_eq!(output.status.code(), Some(1), "{format}: {output:?}");
+            assert!(output.stdout.is_empty(), "{format}: {output:?}");
+            assert_eq!(
+                String::from_utf8(output.stderr).unwrap(),
+                "Error: invalid stored value for messages.created_at: not valid UTF-8\n",
+                "{format}"
+            );
+        }
+    }
+
+    #[test]
     fn send_and_show_preserve_the_full_body_and_display_the_current_status() {
         let dir = tempfile::tempdir().unwrap();
         let mut conn = crate::db::test_support::initialized_file_conn(&dir);

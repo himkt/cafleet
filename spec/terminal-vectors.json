@@ -314,6 +314,20 @@
   }
 },
 {
+  "id": "csi-ed3-in-alternate-then-grow-primary",
+  "rows": 2,
+  "cols": 4,
+  "steps": [{"feed_hex":"0a0a581b5b3f3437681b5b334a1b5b3f34376c"}, {"resize":[3,4]}],
+  "expect": {
+    "lines": ["", "", "X"],
+    "wrapped": [],
+    "cursor": [2, 1],
+    "alternate_screen": false,
+    "bracketed_paste": false,
+    "screen_seq": 20
+  }
+},
+{
   "id": "csi-el",
   "rows": 3,
   "cols": 6,
