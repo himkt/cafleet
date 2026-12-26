@@ -127,12 +127,20 @@ impl Placement {
             backend: read_placement_name(row, offset, "member_placements.backend", |name| {
                 crate::multiplexer::MuxBackend::parse(name).is_ok()
             })?,
-            mux_session: row.get(offset + 1)?,
-            mux_window_id: row.get(offset + 2)?,
-            mux_window_name: row.get(offset + 3)?,
+            mux_session: read_required_identity(row, offset + 1, "member_placements.mux_session")?,
+            mux_window_id: read_required_identity(
+                row,
+                offset + 2,
+                "member_placements.mux_window_id",
+            )?,
+            mux_window_name: read_required_identity(
+                row,
+                offset + 3,
+                "member_placements.mux_window_name",
+            )?,
             window_ordinal: row.get(offset + 4)?,
             column_side: row.get(offset + 5)?,
-            mux_pane_id: row.get(offset + 6)?,
+            mux_pane_id: read_required_identity(row, offset + 6, "member_placements.mux_pane_id")?,
             coding_agent: read_placement_name(
                 row,
                 offset + 7,
@@ -140,7 +148,7 @@ impl Placement {
                 |name| crate::coding_agent::coding_agent(name).is_some(),
             )?,
             created_at: row.get(offset + 8)?,
-            mux_server: row.get(offset + 9)?,
+            mux_server: read_required_identity(row, offset + 9, "member_placements.mux_server")?,
         })
     }
 
