@@ -357,53 +357,85 @@ private def dispatchWitnesses : List DispatchWitness :=
    ⟨.fleetDelete, ["1", "--json"], "FROM fleets WHERE fleet_id=1"⟩,
    ⟨.memberCreate, ["--fleet-id", "1", "--name", "proof", "--description", "proof", "--coding-agent",
       "codex", "--permission-mode", "fixture-invalid", "body"], "FROM fleets WHERE fleet_id=1"⟩,
-   ⟨.memberDelete, ["9"], "FROM members WHERE member_id=9"⟩,
-   ⟨.memberShow, ["9"], "FROM members WHERE member_id=9"⟩,
+   ⟨.memberDelete, ["1"], "BEGIN IMMEDIATE SELECT fleet_id, status FROM members WHERE member_id=1"⟩,
+   ⟨.memberShow, ["1", "--json"], "FROM director_sessions WHERE fleet_id=1 AND coding_agent='claude'"⟩,
    ⟨.memberList, ["1", "--json"], "WHERE m.fleet_id=1 AND m.status='active' ORDER BY m.member_id"⟩,
    ⟨.memberPrompt, ["1", "--from-member-id", "1", "proof"], "WHERE m.member_id=1 AND m.fleet_id=1 AND m.status='active'"⟩,
    ⟨.memberExec, ["1", "--from-member-id", "1", "proof"], "WHERE m.member_id=1 AND m.fleet_id=1 AND m.status='active'"⟩,
-   ⟨.memberPress, ["9", "--from-member-id", "3", "Enter"], "FROM members WHERE member_id=9"⟩,
+   ⟨.memberPress, ["2", "--from-member-id", "2", "Enter"],
+    "SELECT 1 FROM fleets WHERE fleet_id=1 AND deleted_at IS NULL AND director_member_id=2"⟩,
    ⟨.memberCapture, ["1", "--lines", "1"], "WHERE m.member_id=1 AND m.fleet_id=1 AND m.status='active'"⟩,
    ⟨.messageSend, ["--from-member-id", "1", "--to-member-id", "2", "proof"],
     "FROM members WHERE member_id=1"⟩,
    ⟨.eventShow, ["9"], "FROM member_runtime_events WHERE event_id=9"⟩,
    ⟨.inputShow, ["9"], "FROM member_input_operations WHERE input_id=9"⟩,
    ⟨.inputReconcile, ["9", "--from-member-id", "3", "--disposition", "submitted", "--evidence-ref", "proof"],
-    "FROM member_input_operations WHERE input_id=9"⟩,
+    "FROM member_input_operations i JOIN member_runs r ON r.run_id=i.run_id WHERE i.input_id=9"⟩,
    ⟨.permissionInspect, ["9", "--event-id", "9", "--from-member-id", "3"],
     "FROM member_interactions WHERE interaction_id=9"⟩,
    ⟨.permissionRespond, ["9", "--event-id", "9", "--from-member-id", "3", "--expected-run-id", "8",
       "--expected-owner-epoch", "1", "--request-token", String.ofList (List.replicate 64 'a'), "--decision", "allow"],
     "FROM member_runs WHERE run_id=8"⟩]
 
-private def directorRows (stamp : String) : Storage.Rows :=
-  { fleets := [⟨1, "proof", stamp, none, some 1, 0⟩]
-    members := [⟨1, 1, "Director", "Root Director for this fleet", stamp, "active"⟩]
-    placements := [⟨1, "main", "/nonexistent/cafleet-test/tmux.sock", "tmux", "claude",
+private def directorRows (stamp : String) (id : Int := 1) : Storage.Rows :=
+  { fleets := [⟨1, "proof", stamp, none, some id, 0⟩]
+    members := [⟨id, 1, "Director", "Root Director for this fleet", stamp, "active"⟩]
+    placements := [⟨id, "main", "/nonexistent/cafleet-test/tmux.sock", "tmux", "claude",
       stamp, 0, "left", some "@1", some "main", some "%0"⟩]
     fleetSequence := 1
-    memberSequence := 1 }
+    memberSequence := id }
+
+private def directorDelete : Cli.Member.DeleteEvidence :=
+  { paneLocks := [⟨0, .ok true⟩], rechecks := [(0, .unchanged)]
+    layoutLock := .error "Director deletion must stop before the layout lock"
+    ownerProcess := .error "Director deletion must stop before reading the owner"
+    shutdown := .error "Director deletion must stop before shutdown"
+    recovery := .error "Director deletion must stop before recovery"
+    close := .error "Director deletion must stop before closing"
+    finalize := .error "Director deletion must stop before finalization"
+    restore := .error "Director deletion must stop before restoration" }
+
+private def directorPress (path : String) : Cli.Control.PressEvidence :=
+  { mux := .ok ⟨.tmux, "/nonexistent/cafleet-test/tmux.sock"⟩
+    canonicalDatabase := .ok path, now := 0, deadline := 5000, dispatchAt := 0
+    attempts := [], signalMask := ⟨0, []⟩, deferSignals := .ok (), deferredSignals := []
+    afterLock := .error "Director press must stop before locking"
+    target := [], revalidated := .error "Director press must stop before revalidation"
+    descriptorIdentity := .error "Director press must stop before locking"
+    namedIdentity := .error "Director press must stop before locking"
+    release := .ok (), writing := [] }
 
 private def createEvidence (record : Json) : Except String Cli.Fleet.CreateEvidence := do
   let ancestry ← record.getObjVal? "ancestry"
   unless (← ancestry.getObj?).size == 3 do throw "unexpected ancestry fields"
   let pid ← field ancestry "pid" Json.getInt?
   unless pid > 1 do throw "expected a non-init caller pid"
-  let named ← field ancestry "named_cafleet" Json.getBool?
-  if named then throw "unexpected cafleet executable in fixture ancestry"
+  let candidate ← field ancestry "candidate" Json.getStr?
   let ending ← ancestry.getObjVal? "end"
   let tag ← field ending "tag" Json.getStr?
   let exe : Cli.Fleet.ExecutableIdentity := ⟨"/bin/fixture-child", 1, 2⟩
-  let entry (parent : Int) : Cli.Fleet.ProcessObservation :=
-    .linux (.read s!"{pid} (fixture-child) S {parent}".toUTF8)
-      (.read exe.path.toUTF8) (.ok exe) (.ok (some "fixture"))
+  let entry (current parent : Int) (argv : String) : Cli.Fleet.ProcessObservation :=
+    .linux (.read s!"{current} (fixture-child) S {parent}".toUTF8)
+      (.read argv.toUTF8) (.ok exe) (.ok (some "fixture"))
+  unless tag == "complete" || candidate == "none" do
+    throw "incomplete ancestry cannot classify launch candidates"
   let read ← match tag with
-    | "complete" => pure fun (_ : Int) => entry 1
+    | "complete" =>
+      let parent := pid + 1
+      match candidate with
+      | "none" => pure fun (_ : Int) => entry pid 1 exe.path
+      | "invalid-command" | "foreign-launch" =>
+        let argv := if candidate == "invalid-command" then "cafleet\x00fixture-invalid"
+          else "cafleet\x00launch\x00--\x00child"
+        pure fun (current : Int) =>
+          if current == parent then entry parent 1 argv else entry pid parent exe.path
+      | _ => throw s!"unknown ancestry candidate {candidate}"
     | "stopped" =>
       let stopped ← field ending "pid" Json.getInt?
       unless stopped > 1 do throw "invalid stopped ancestor"
       pure fun (current : Int) =>
-        if current == stopped then .linux .missing .missing (.ok exe) (.ok none) else entry stopped
+        if current == stopped then .linux .missing .missing (.ok exe) (.ok none)
+        else entry pid stopped exe.path
     | "unreadable" =>
       let cause ← field ending "cause" Json.getStr?
       let some detail := cause.dropPrefix? "cannot run ps: "
@@ -443,7 +475,10 @@ private def dispatchHost (command : Cli.Command) (path version : String) (record
       fleets := active.fleets.map (fun fleet => { fleet with deletedAt := some stamp })
       members := active.members.map (fun member => { member with status := "deregistered" })
       placements := [] }
-  else if [.fleetShow, .memberList, .memberCreate, .memberPrompt, .memberExec, .memberCapture].contains command then
+  else if command == .memberPress then
+    directorRows stamp 2
+  else if [.fleetShow, .memberList, .memberCreate, .memberDelete, .memberShow, .memberPrompt,
+      .memberExec, .memberCapture].contains command then
     directorRows stamp
   else {}
   let common := { base.common with rows }
@@ -471,7 +506,9 @@ private def dispatchHost (command : Cli.Command) (path version : String) (record
     common
     fleet.launch := some { prepare := .ok (), rawMode := .ok (), terminalSize := .ok (24, 80), spawn := .ok 0 }
     fleet.create := create
+    member.delete := fun id => if id == 1 then some directorDelete else none
     control.capture := [(1, ⟨.ok ⟨.tmux, "/nonexistent/cafleet-test/tmux.sock"⟩, .ok "first\nlast\n"⟩)]
+    control.press := [(2, directorPress path)]
     doctor.mux.available := .error "tmux binary not found on PATH"
     messages := { beginWrite := some (.ok ()), statement := some (.ok ()) } }
 
@@ -518,7 +555,8 @@ private def replayDispatch (source : String) : Except String Nat := do
       !commands.contains .messageShow && commands.eraseDups == commands do
     throw "dispatch witnesses must cover every command exactly once with the message-show slice"
   let mut seen := []
-  for record in ← jsonLines source do
+  let records ← jsonLines source
+  for record in records do
     let id ← field record "id" Json.getStr?
     let some witness := dispatchWitnesses.find? (fun entry => pathName entry.command.path == id)
       | throw s!"{id}: unknown dispatch case"
@@ -528,6 +566,20 @@ private def replayDispatch (source : String) : Except String Nat := do
   for witness in dispatchWitnesses do
     let id := pathName witness.command.path
     unless seen.contains id do throw s!"{id}: missing dispatch case"
+  for (command, other) in [(Cli.Command.memberShow, Cli.Command.memberDelete),
+      (.memberDelete, .memberShow)] do
+    let id := pathName command.path
+    let otherId := pathName other.path
+    let some witness := dispatchWitnesses.find? (·.command == command)
+      | throw s!"{id}: missing witness"
+    let some record := records.find? (fun record => (record.getObjVal? "id").toOption == some (.str id))
+      | throw s!"{id}: missing record"
+    let some swapped := records.find? (fun record => (record.getObjVal? "id").toOption == some (.str otherId))
+      | throw s!"{otherId}: missing record"
+    let mut replacement := record
+    for key in ["status", "stdout", "stderr"] do
+      replacement := replacement.setObjVal! key (← swapped.getObjVal? key)
+    requireRejection s!"{id}: swapped observation from {otherId}" (checkDispatch witness replacement)
   return seen.length
 
 private def readEvidence (file : System.FilePath) : IO String := do

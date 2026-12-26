@@ -1174,12 +1174,12 @@ mod tests {
                 "member/create",
                 "member create --fleet-id 1 --name proof --description proof --coding-agent codex --permission-mode fixture-invalid body",
             ),
-            ("member/delete", "member delete 9"),
-            ("member/show", "member show 9"),
+            ("member/delete", "member delete 1"),
+            ("member/show", "member show 1 --json"),
             ("member/list", "member list 1 --json"),
             ("member/prompt", "member prompt 1 --from-member-id 1 proof"),
             ("member/exec", "member exec 1 --from-member-id 1 proof"),
-            ("member/press", "member press 9 --from-member-id 3 Enter"),
+            ("member/press", "member press 2 --from-member-id 2 Enter"),
             ("member/capture", "member capture 1 --lines 1"),
             (
                 "message/send",
@@ -1205,19 +1205,29 @@ mod tests {
                     [],
                 ).unwrap(), 1);
             }
+            if id == "member/press" {
+                conn.execute(
+                    "INSERT INTO sqlite_sequence(name, seq) VALUES ('members', 1)",
+                    [],
+                )
+                .unwrap();
+            }
             if matches!(
                 id,
                 "fleet/show"
                     | "fleet/delete"
                     | "member/create"
+                    | "member/delete"
+                    | "member/show"
                     | "member/list"
                     | "member/prompt"
                     | "member/exec"
+                    | "member/press"
                     | "member/capture"
             ) {
                 assert_eq!(
                     crate::broker::fleets::test_support::create_fleet_fixture(&mut conn, "proof"),
-                    (1, 1)
+                    (1, if id == "member/press" { 2 } else { 1 })
                 );
                 conn.execute_batch(
                     "UPDATE fleets SET created_at='2026-02-03T01:02:00+00:00';
@@ -1258,14 +1268,18 @@ mod tests {
             if id == "fleet/create" {
                 environment.push(("CAFLEET_TEST_CREATE_ANCESTRY", ancestry.to_str().unwrap()));
             }
-            let executables = if id == "member/capture" {
-                &[(
+            let executables: &[(&str, &str)] = match id {
+                "member/capture" => &[(
                     "tmux",
                     r#"printf '%s\n' tmux "$@" >> "$CAFLEET_TEST_PANE_LOG"
 printf 'first\nlast\n'"#,
-                )][..]
-            } else {
-                &[]
+                )],
+                "member/press" => &[(
+                    "tmux",
+                    r#"printf '%s\n' tmux "$@" >> "$CAFLEET_TEST_PANE_LOG"
+exit 1"#,
+                )],
+                _ => &[],
             };
             let (output, pane_log) = isolated_cli_with(&settings, &args, executables, &environment);
             if id != "member/capture" {

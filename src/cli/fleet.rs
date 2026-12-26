@@ -168,7 +168,7 @@ pub(crate) fn create_with(
 ) -> Result<CreatedFleet, CafleetError> {
     let ancestry = caller::walk(table);
     #[cfg(test)]
-    tests::trace_create_ancestry(&ancestry, table.own_pid());
+    tests::trace_create_ancestry(&ancestry, table);
     let registration = Registration::discover(conn, &ancestry, table, request.agent)?;
     let session = &registration.session;
     let backend = MuxBackend::parse(&session.backend)?;
@@ -781,7 +781,10 @@ fn unplaced_member_outcomes(
 
 #[cfg(test)]
 mod tests {
-    pub(super) fn trace_create_ancestry(ancestry: &crate::multiplexer::caller::Ancestry, pid: i64) {
+    pub(super) fn trace_create_ancestry(
+        ancestry: &crate::multiplexer::caller::Ancestry,
+        table: &dyn ProcessTable,
+    ) {
         use crate::multiplexer::caller::WalkEnd;
         use serde_json::json;
 
@@ -793,15 +796,32 @@ mod tests {
             WalkEnd::Unreadable { cause } => json!({"tag": "unreadable", "cause": cause}),
             WalkEnd::Stopped { pid } => json!({"tag": "stopped", "pid": pid}),
         };
-        let named_cafleet = ancestry.entries.iter().skip(1).any(|(_, argv)| {
-            argv.first().is_some_and(|executable| {
-                std::path::Path::new(executable).file_name()
-                    == Some(std::ffi::OsStr::new("cafleet"))
-            })
-        });
+        // Record the discovery branch without retaining host process arguments.
+        let mut candidate = "none";
+        if matches!(ancestry.end, WalkEnd::Complete) {
+            for (pid, argv) in ancestry.entries.iter().skip(1) {
+                candidate = match table.is_wrapper(*pid, argv) {
+                    Ok(false) => continue,
+                    Ok(true) => panic!("dispatch fixture must run outside its own launch session"),
+                    Err(CafleetError::App(message))
+                        if message == "cannot identify ancestor CAFleet command" =>
+                    {
+                        "invalid-command"
+                    }
+                    Err(CafleetError::App(message))
+                        if message
+                            == "ancestor cafleet launch uses another executable; select the launching binary" =>
+                    {
+                        "foreign-launch"
+                    }
+                    Err(_) => panic!("unexpected ancestry candidate read failure"),
+                };
+                break;
+            }
+        }
         std::fs::write(
             path,
-            json!({"pid": pid, "end": end, "named_cafleet": named_cafleet}).to_string(),
+            json!({"pid": table.own_pid(), "end": end, "candidate": candidate}).to_string(),
         )
         .unwrap();
     }
