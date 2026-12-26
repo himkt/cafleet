@@ -718,14 +718,40 @@ mod tests {
     #[test]
     fn capture_keeps_crlf_but_discards_blank_rows_at_the_end() {
         let (runner, mux) = fixture();
-        runner.respond(Ok("old\r\nprompt\r\nstatus\r\n\r\n \r\n".into()));
-        assert_eq!(mux.capture_pane("p", 2).unwrap(), "prompt\r\nstatus\r");
+        let raw = "old\r\nprompt\r\nstatus\r\n\r\n \r\n";
+        for (lines, expected) in [
+            (2, "prompt\r\nstatus\r"),
+            (i64::MAX, "old\r\nprompt\r\nstatus\r"),
+        ] {
+            runner.respond(Ok(raw.into()));
+            assert_eq!(mux.capture_pane("p", lines).unwrap(), expected, "{lines}");
+        }
         assert_eq!(
             runner.run_argvs(),
-            [herdr(
-                "pane read p --format ansi --source recent-unwrapped --lines 1002"
-            )]
+            [
+                herdr("pane read p --format ansi --source recent-unwrapped --lines 1002"),
+                herdr(
+                    "pane read p --format ansi --source recent-unwrapped --lines 9223372036854776807"
+                ),
+            ]
         );
+    }
+
+    #[test]
+    fn pane_context_requires_matching_nonblank_identity() {
+        let (runner, mux) = fixture();
+        let cases = [
+            ("workspace_id", json!(" \t")),
+            ("tab_id", json!("")),
+            ("pane_id", json!(" ")),
+            ("pane_id", json!("w1:p3")),
+        ];
+        for (field, value) in cases {
+            let mut pane = json!({"workspace_id":"main","tab_id":TAB,"pane_id":"w1:p2"});
+            pane[field] = value.clone();
+            runner.respond(reply(json!({"pane":pane})));
+            assert!(mux.pane_context("w1:p2").is_err(), "{field}: {value}");
+        }
     }
 
     #[test]
@@ -828,6 +854,39 @@ mod tests {
                 herdr("pane resize --pane c --direction down --amount 0.25"),
             ]
         );
+    }
+
+    #[test]
+    fn equalization_validates_the_entire_plan_before_attempting_resizes() {
+        let panes = vec![pane("a", 0, 0), pane("b", 0, 20), pane("c", 0, 40)];
+        let first = json!({"direction":"down","rect":{"x":0,"y":0,"width":60},"ratio":0.25});
+        let second = json!({"direction":"down","rect":{"x":0,"y":20,"width":60}});
+        for (case, ratio, host_failure, expected) in [
+            ("missing later ratio", None, false, vec![]),
+            (
+                "second resize fails",
+                Some(0.25),
+                true,
+                vec![
+                    herdr("pane resize --pane a --direction down --amount 0.0833"),
+                    herdr("pane resize --pane b --direction down --amount 0.25"),
+                ],
+            ),
+        ] {
+            let (runner, mux) = fixture();
+            let mut second = second.clone();
+            if let Some(ratio) = ratio {
+                second["ratio"] = json!(ratio);
+            }
+            runner.succeed(1);
+            if host_failure {
+                runner.respond(failed("resize_failed"));
+            }
+            let error = mux
+                .equalize_columns(&panes, &[first.clone(), second])
+                .unwrap_err();
+            assert_eq!(runner.run_argvs(), expected, "{case}: {error}");
+        }
     }
 
     #[test]

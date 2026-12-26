@@ -1418,6 +1418,21 @@ mod tests {
     }
 
     #[test]
+    fn setup_rejects_invalid_home_before_initializing_an_explicit_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("new");
+        let settings = Settings::for_database(&parent.join("registry.db"));
+        for home in ["", "relative"] {
+            let (output, _) = isolated_cli_with(&settings, &["setup"], &[], &[("HOME", home)]);
+            assert_eq!(output.status.code(), Some(1), "HOME={home:?}: {output:?}");
+            assert!(output.stdout.is_empty(), "HOME={home:?}: {output:?}");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(stderr.contains("HOME must be an absolute path"), "{stderr}");
+            assert!(!parent.exists(), "HOME={home:?}");
+        }
+    }
+
+    #[test]
     fn setup_preserves_completed_steps_and_skips_unselected_configuration_on_retry() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("registry.db");

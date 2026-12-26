@@ -560,6 +560,33 @@ mod tests {
     }
 
     #[test]
+    fn press_reservation_skips_lock_acquisition_when_only_the_reserved_second_remains() {
+        let mut f = LockFixture::new();
+        let path = lock_path(&f.settings.database_url, &f.member.placement).unwrap();
+        let at_bound = Instant::now() + Duration::from_secs(1);
+        let result = lock_member_with_reservation(
+            &mut f.conn,
+            &f.settings,
+            &f.member,
+            Deadline::until(at_bound),
+        )
+        .unwrap();
+        assert!(result.is_none());
+        assert!(!path.parent().unwrap().exists(), "a lock was attempted");
+
+        let before_bound = Instant::now() + Duration::from_millis(1500);
+        let result = lock_member_with_reservation(
+            &mut f.conn,
+            &f.settings,
+            &f.member,
+            Deadline::until(before_bound),
+        )
+        .unwrap();
+        assert!(result.is_some());
+        assert!(path.is_file());
+    }
+
+    #[test]
     fn an_expired_wait_reports_busy_after_its_full_budget() {
         let f = LockFixture::new();
         let url = &f.settings.database_url;

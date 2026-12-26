@@ -395,11 +395,17 @@ mod tests {
         let runner = FakeRunner::with_binary("tmux");
         let mux = on_server(runner.clone());
         assert!(mux.capture_pane("%5", 0).is_err());
-        runner.respond(Ok("old\nfirst\n\nx\rY\n\x1b[31m  \x1b[0m\n".into()));
-        assert_eq!(mux.capture_pane("%5", 3).unwrap(), "first\n\nx\rY");
+        let raw = "old\nfirst\n\nx\rY\n\x1b[31m  \x1b[0m\n";
+        for (lines, expected) in [(3, "first\n\nx\rY"), (i64::MAX, "old\nfirst\n\nx\rY")] {
+            runner.respond(Ok(raw.into()));
+            assert_eq!(mux.capture_pane("%5", lines).unwrap(), expected, "{lines}");
+        }
         assert_eq!(
             runner.run_argvs(),
-            [words("tmux -S /sock capture-pane -p -e -t %5 -S -1003")]
+            [
+                words("tmux -S /sock capture-pane -p -e -t %5 -S -1003"),
+                words("tmux -S /sock capture-pane -p -e -t %5 -S -9223372036854776807"),
+            ]
         );
     }
 
@@ -420,6 +426,10 @@ mod tests {
         );
         runner.respond(Ok("@2|a|b\r\nc\n".into()));
         assert!(mux.window_name("@1").is_err());
+        for (reply, expected) in [("@1\n", None), ("@1|\n", Some(""))] {
+            runner.respond(Ok(reply.into()));
+            assert_eq!(mux.window_name("@1").ok().as_deref(), expected, "{reply:?}");
+        }
         runner.respond(Ok("0".into()));
         assert!(mux.window_height("@1", &[]).is_err());
     }
@@ -538,7 +548,7 @@ mod tests {
         let mux = on_server(runner.clone());
         mux.close_pane("%7").unwrap();
         assert_eq!(runner.run_argvs(), vec![tmux(&["kill-pane", "-t", "%7"])]);
-        runner.respond(Ok("%20|0\n%21|0\n%22|61\n".into()));
+        runner.respond(Ok("%20|0\r\n%21|0\n%22|61\n".into()));
         runner.succeed(1);
         mux.restore_after_close("@4").unwrap();
         assert_eq!(
@@ -547,6 +557,13 @@ mod tests {
                 tmux(&["list-panes", "-t", "@4", "-F", LIST_FORMAT]),
                 tmux(&["select-layout", "-E", "-t", "%20"]),
             ]
+        );
+        let previous = runner.run_argvs().len();
+        runner.respond(Ok("%20\n%21\n".into()));
+        assert!(mux.restore_after_close("@4").is_err());
+        assert_eq!(
+            runner.run_argvs()[previous..],
+            [tmux(&["list-panes", "-t", "@4", "-F", LIST_FORMAT])]
         );
     }
 }

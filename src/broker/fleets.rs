@@ -297,6 +297,42 @@ mod tests {
     }
 
     #[test]
+    fn placement_decoding_rejects_invalid_backend_names_and_types() {
+        let mut conn = initialized_memory_conn();
+        let cases = [
+            ("backend", "'unknown-multiplexer'"),
+            ("backend", "X'FF'"),
+            ("coding_agent", "'unknown-agent'"),
+            ("coding_agent", "X'FF'"),
+        ];
+        for (field, value) in cases {
+            let (fleet, member) = create_fleet_fixture(&mut conn, field);
+            let original = director_placement(&conn, fleet).unwrap();
+            conn.execute(
+                &format!("UPDATE member_placements SET {field}={value} WHERE member_id=?1"),
+                [member],
+            )
+            .unwrap();
+            let error = director_placement(&conn, fleet).unwrap_err();
+            let expected = format!("invalid stored value for member_placements.{field}");
+            assert!(
+                error.message().contains(&expected),
+                "{field}={value}: {error}"
+            );
+            conn.execute(
+                "UPDATE member_placements SET backend=?1, coding_agent=?2 WHERE member_id=?3",
+                params![original.backend, original.coding_agent, member],
+            )
+            .unwrap();
+            assert_eq!(
+                director_placement(&conn, fleet).unwrap(),
+                original,
+                "{field}={value}"
+            );
+        }
+    }
+
+    #[test]
     fn failed_commit_preserves_the_primary_error_and_any_rollback_failure() {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation::*};
 

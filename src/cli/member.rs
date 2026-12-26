@@ -2138,6 +2138,61 @@ esac"#;
     }
 
     #[test]
+    fn capture_flushes_text_and_json_and_reports_flush_failures() {
+        struct FlushProbe {
+            bytes: Vec<u8>,
+            flushed: bool,
+            failure: Option<io::ErrorKind>,
+        }
+        impl Write for FlushProbe {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushed = true;
+                match self.failure {
+                    Some(kind) => Err(io::Error::new(kind, "flush unavailable")),
+                    None => Ok(()),
+                }
+            }
+        }
+
+        for json in [false, true] {
+            for failure in [
+                None,
+                Some(io::ErrorKind::BrokenPipe),
+                Some(io::ErrorKind::Other),
+            ] {
+                let mut out = FlushProbe {
+                    bytes: Vec::new(),
+                    flushed: false,
+                    failure,
+                };
+                let result = write_member_capture(&mut out, capture(false), json, now);
+                assert!(out.flushed, "json={json}, failure={failure:?}");
+                if json {
+                    let value: serde_json::Value = serde_json::from_slice(&out.bytes).unwrap();
+                    assert_eq!(value["content"], "雪\n緑", "{failure:?}");
+                } else {
+                    assert_eq!(out.bytes, "雪\n緑".as_bytes(), "{failure:?}");
+                }
+                if failure == Some(io::ErrorKind::Other) {
+                    assert_eq!(
+                        result.unwrap_err().message(),
+                        "failed to write output: flush unavailable",
+                        "json={json}"
+                    );
+                } else {
+                    assert!(
+                        result.is_ok(),
+                        "json={json}, failure={failure:?}: {result:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn member_show_reports_live_delivery_alongside_healthy_observation() {
         use crate::runtime::control::test_support::with_health_reply;
         use crate::runtime::test_support::Fixture as RunnerFixture;

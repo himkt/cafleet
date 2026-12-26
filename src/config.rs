@@ -137,4 +137,54 @@ mod tests {
         assert!(explicit.database_url_explicit);
         assert_eq!(explicit.database_url, url);
     }
+
+    #[test]
+    #[ignore = "owned HOME subprocess entry"]
+    fn home_lookup_child() {
+        let explicit = Settings::new(Some("sqlite:///explicit.db".into())).unwrap();
+        assert_eq!(explicit.database_url, "sqlite:///explicit.db");
+        let error = super::home_dir().unwrap_err();
+        eprintln!("{error}");
+        std::process::exit(error.exit_code());
+    }
+
+    #[test]
+    fn invalid_home_is_rejected_without_affecting_explicit_database_selection() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::process::Command;
+
+        let cases = [
+            ("unset", None, "HOME is not set"),
+            (
+                "empty",
+                Some(OsString::new()),
+                "HOME must be an absolute path",
+            ),
+            (
+                "relative",
+                Some("relative".into()),
+                "HOME must be an absolute path",
+            ),
+            (
+                "non-UTF-8",
+                Some(OsString::from_vec(vec![b'/', 0xff])),
+                "HOME is not valid UTF-8",
+            ),
+        ];
+        for (case, home, diagnostic) in cases {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.env_remove("HOME");
+            if let Some(home) = home {
+                command.env("HOME", home);
+            }
+            let child = crate::cli::test_support::run_test_child(
+                &mut command,
+                test_path!(home_lookup_child),
+            );
+            assert_eq!(child.status.code(), Some(1), "{case}: {child:?}");
+            let stderr = String::from_utf8(child.stderr).unwrap();
+            assert!(stderr.starts_with(diagnostic), "{case}: {stderr}");
+        }
+    }
 }

@@ -760,6 +760,37 @@ mod tests {
         (dir, conn)
     }
 
+    #[test]
+    fn fleet_reads_reject_a_committed_null_director_before_emitting_output() {
+        let (_dir, mut conn) = database();
+        let (corrupt, _) = create_fleet_fixture(&mut conn, "corrupt");
+        let (valid, _) = create_fleet_fixture(&mut conn, "valid");
+        conn.execute(
+            "UPDATE fleets SET director_member_id=NULL WHERE fleet_id=?1",
+            [corrupt],
+        )
+        .unwrap();
+        let settings = Settings::for_database(std::path::Path::new(conn.path().unwrap()));
+        let id = corrupt.to_string();
+        for mut args in [vec!["fleet", "show", id.as_str()], vec!["fleet", "list"]] {
+            for json in [false, true] {
+                if json {
+                    args.push("--json");
+                }
+                let (output, _) =
+                    crate::cli::test_support::isolated_cli_with(&settings, &args, &[], &[]);
+                assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+                assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+                let stderr = String::from_utf8(output.stderr).unwrap();
+                assert!(
+                    stderr.contains("invalid stored value for fleets.director_member_id"),
+                    "{args:?}: {stderr}"
+                );
+            }
+        }
+        assert!(broker::get_fleet(&conn, valid).unwrap().is_some());
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Fault {
         Clean,
@@ -949,6 +980,38 @@ mod tests {
         assert_eq!(deleted.deregistered_count, 4);
         let pending = deleted.members.iter().find(|m| m.member_id == pending);
         assert_eq!(pending.unwrap().pane_status, "(pending — no pane)");
+    }
+
+    #[test]
+    fn missing_fleet_multiplexer_precedes_recovery_and_allows_registry_only_deletion() {
+        let mut case = Case::new();
+        let run = case.fixture.run.clone();
+        case.release();
+        let before = rows(&case.fixture.conn);
+        let fleet_id = run.fleet_id.to_string();
+        let args = ["fleet", "delete", &fleet_id, "--json"];
+        let (output, _) =
+            crate::cli::test_support::isolated_cli_with(&case.settings, &args, &[], &[]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("tmux"), "{stderr}");
+        assert_eq!(rows(&case.fixture.conn), before);
+        assert_eq!(get_run(&case.fixture.conn, run.run_id).unwrap(), run);
+
+        let (_dir, mut conn) = database();
+        let (fleet, _) = create_fleet_fixture(&mut conn, "no-close");
+        let pending = register(&mut conn, fleet, "pending", None);
+        let settings = Settings::for_database(std::path::Path::new(conn.path().unwrap()));
+        let fleet_id = fleet.to_string();
+        let args = ["fleet", "delete", &fleet_id, "--json"];
+        let (output, _) =
+            crate::cli::test_support::isolated_cli_with(&settings, &args, &[], &[]);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["deregistered_count"], 2);
+        assert!(broker::require_fleet(&conn, fleet).unwrap().deleted_at.is_some());
+        assert!(broker::get_member(&conn, pending, fleet).unwrap().is_none());
     }
 
     #[test]

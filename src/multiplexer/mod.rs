@@ -1107,4 +1107,23 @@ mod tests {
         assert_eq!(resolve(HashMap::new()), "default");
         assert_eq!(runner.run_argvs(), [words("herdr session list --json")]);
     }
+
+    #[test]
+    fn herdr_defaults_only_when_the_socket_is_unmatched() {
+        let runner = FakeRunner::with_binary("herdr");
+        for name in [json!(null), json!(17), json!(""), json!(" \t")] {
+            let listing = json!({"sessions":[{"name":name,"socket_path":"/s"}]});
+            runner.respond(Ok(listing.to_string()));
+            assert!(
+                herdr_session_for_socket(runner.as_ref(), "/s").is_err(),
+                "{name}"
+            );
+            runner.respond(Ok(listing.to_string()));
+            assert_eq!(
+                herdr_session_for_socket(runner.as_ref(), "/other").unwrap(),
+                "default",
+                "{name}"
+            );
+        }
+    }
 }
