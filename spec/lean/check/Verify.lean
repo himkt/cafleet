@@ -2066,11 +2066,15 @@ private def checkRunnerWriteEvidence : IO Unit := do
   expectExact "Runner.WriteBoundary: the raw turn issues the exact first literal"
     (receipt.id, receipt.write) (⟨1, 1⟩, Crash.firstWrite)
   let strict := Runner.Checked.start start [⟨start.scenario.owner, binding⟩]
-  let observation ← match Runner.Checked.replay start.scenario strict [(opening, [receipt])] with
-    | .ok (observed, _) => pure observed
+  let (final, effects, _) ← match Runner.Checked.run strict [(opening, [receipt])] with
+    | .ok result => pure result
     | .error cause => throw <| IO.userError s!"Runner.Checked: valid write transaction: {cause}"
+  let observation : Runner.Observation := ⟨effects, final.planning.runner.visible, final.planning.runner.status⟩
   expectDecision "Runner.Checked: valid evidence admits the exact first literal"
     (observation.effects.contains (.request ⟨1, 1⟩ (.ptyWrite Crash.firstWrite))) true
+  let key : AttemptKey := ⟨1, Crash.firstWrite.target, Crash.firstWrite.attempt⟩
+  expectExact "Runner.Checked: the opening literal records one anchor under the pinned registration"
+    (final.ledger.registrations, final.ledger.attempts) ([⟨start.scenario.owner, binding⟩], [(key, receipt.anchor)])
   let evidence := receipt.evidence
   let readable := { evidence with readiness := { evidence.readiness with outer := .bytes [13] } }
   for (label, observed, cause) in [
@@ -2306,6 +2310,17 @@ private def checkStrictPendingAccounting : IO Unit := do
         "runner observation differs from checked execution"
     | .ok () => throw <| IO.userError "Runner.Checked: accepted an omitted accounting effect"
     if role == .member then
+      let some submit := remaining.head?
+        | throw <| IO.userError "Runner.Checked: missing second turn for competing errors"
+      let duplicate := (opening, [receipt, receipt])
+      for (label, second, expected) in [
+          ("the later planning error takes precedence over the extra opening receipt",
+            { submit with planningPending := true }, "planning yield differs from the bounded planner"),
+          ("correcting the later turn exposes the extra opening receipt",
+            submit, "notification write receipts differ in number from issued requests")] do
+        match Runner.Checked.run start [duplicate, (second, [])] with
+        | .error cause => expectExact s!"Runner.Checked: {label}" cause expected
+        | .ok _ => throw <| IO.userError s!"Runner.Checked: {label}: expected {expected}"
       let forged := { opening with planningPending := true, replies := [] }
       let suppressed : Runner.Observation :=
         ⟨opening.ptyReads.map Runner.Effect.forwardedOutput,
