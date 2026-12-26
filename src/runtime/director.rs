@@ -764,6 +764,9 @@ mod tests {
     fn launch_test_child() {
         let args: Vec<String> =
             serde_json::from_str(&std::env::var("CAFLEET_TEST_LAUNCH_ARGV").unwrap()).unwrap();
+        if args == ["director-exit-fixture"] {
+            std::process::exit(exit_relay_fixture());
+        }
         let (database, argv) = crate::cli::test_support::parse_launch(&args);
         let pid = i64::from(std::process::id());
         let table =
@@ -781,6 +784,56 @@ mod tests {
             eprintln!("{cause}");
             cause.exit_code()
         }));
+    }
+
+    fn exit_relay_fixture() -> i32 {
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        let before = (terminal_state(&stdin), terminal_state(&stdout));
+        let terminal = AttachedTerminal::new(&stdin).unwrap();
+        let mut relay = Relay::prepare(SIZE, Arc::new(SystemClock), terminal).unwrap();
+        relay.terminal.enter_raw().unwrap();
+        let script = "trap '' HUP; (while [ ! -f keys-ready ]; do sleep 0.01; done; \
+                      printf 'late child output\\n'; sleep 1) & \
+                      while [ ! -f exit-now ]; do sleep 0.01; done; exit 23";
+        relay
+            .pty
+            .spawn_launch(&SpawnSpec {
+                argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+                size: SIZE,
+                environment: Vec::new(),
+                cwd: std::env::current_dir().unwrap(),
+            })
+            .unwrap();
+        let status = relay
+            .serve(|io, _| {
+                fs::write("exit-now", []).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while io.pty.try_wait().unwrap().is_none() {
+                    assert!(Instant::now() < deadline, "native child did not exit");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                println!("native child exited");
+                while !Path::new("keys-ready").exists() {
+                    assert!(Instant::now() < deadline, "late keys were not sent");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error("preview advancement failed after native exit"))
+            })
+            .unwrap();
+
+        let mut keys = [0; 32];
+        let count = {
+            let (mut input, _) = RelayTerminal::endpoints(&mut relay.terminal).unwrap();
+            input
+                .try_read(&mut keys)
+                .expect("late outer keys remain unread")
+        };
+        assert_eq!(&keys[..count], b"late keys");
+        relay.shutdown().unwrap();
+        assert_eq!((terminal_state(&stdin), terminal_state(&stdout)), before);
+        println!("outer terminal restored");
+        status
     }
 
     struct RunningLaunch {
@@ -869,6 +922,21 @@ mod tests {
             assert!(output.contains(refusal), "{name}: {output}");
             assert!(!dir.path().join("spawned").exists(), "{name}");
         }
+    }
+
+    #[test]
+    fn relay_drains_child_output_without_consuming_keys_after_observed_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = launch(dir.path(), &["director-exit-fixture"], "", "1");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !String::from_utf8_lossy(&child.output).contains("native child exited") {
+            assert_eq!(child.poll(deadline), None);
+        }
+        let keys = b"late keys";
+        assert_eq!(child.outer.try_write(keys).unwrap(), keys.len());
+        fs::write(dir.path().join("keys-ready"), []).unwrap();
+        let output = child.finish(23);
+        assert!(output.contains("late child output"), "{output}");
     }
 
     #[test]
