@@ -22,6 +22,11 @@ impl Settings {
             database_url_explicit,
         })
     }
+
+    pub(crate) fn explicit_database_url(&self) -> Option<&str> {
+        self.database_url_explicit
+            .then_some(self.database_url.as_str())
+    }
 }
 
 pub(crate) fn default_database_url() -> Result<String, CafleetError> {
@@ -74,9 +79,9 @@ pub(crate) fn opencode_skills_base(home: &Path) -> PathBuf {
 }
 
 pub(crate) fn home_dir() -> Result<PathBuf, CafleetError> {
-    process_env("HOME")?
-        .map(PathBuf::from)
-        .ok_or_else(|| CafleetError::App("HOME is not set".into()))
+    let home = process_env("HOME")?.ok_or_else(|| CafleetError::App("HOME is not set".into()))?;
+    require_absolute("HOME", &home)?;
+    Ok(PathBuf::from(home))
 }
 
 pub(crate) fn require_absolute(var: &str, value: &str) -> Result<(), CafleetError> {

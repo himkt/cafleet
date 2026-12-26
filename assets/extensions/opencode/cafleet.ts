@@ -146,25 +146,18 @@ export default Plugin.define({
       await ctx.session.synthetic({ sessionID, text: GOAL_PREFIX + text, delivery: "queue", resume })
     }
 
-    async function queueContinuation(sessionID: string, goal: Goal, source: "command" | "event") {
+    async function queueContinuation(sessionID: string, goal: Goal) {
       const next = { ...goal, continuations: goal.continuations + 1 }
       await writeGoal(sessionID, next)
-      try {
-        const item = await ctx.session.synthetic({
-          sessionID,
-          text:
-            `${CONTINUE_PREFIX}${goal.objective}. ` +
-            "Call cafleet_goal_progress after each step and cafleet_goal_complete when it is achieved.",
-          delivery: "queue",
-          metadata: { [GENERATION_KEY]: goal.generation },
-        })
-        continuationGenerations.set(item.id, goal.generation)
-      } catch (cause) {
-        if (source === "command") {
-          await pause(sessionID, next).catch((pauseError) => reportPauseFailure(sessionID, pauseError))
-        }
-        throw cause
-      }
+      const item = await ctx.session.synthetic({
+        sessionID,
+        text:
+          `${CONTINUE_PREFIX}${goal.objective}. ` +
+          "Call cafleet_goal_progress after each step and cafleet_goal_complete when it is achieved.",
+        delivery: "queue",
+        metadata: { [GENERATION_KEY]: goal.generation },
+      })
+      continuationGenerations.set(item.id, goal.generation)
     }
 
     async function pause(sessionID: string, goal: Goal) {
@@ -173,6 +166,22 @@ export default Plugin.define({
 
     function reportPauseFailure(sessionID: string, cause: unknown) {
       console.error(`[cafleet goal] pausing session ${sessionID} failed:`, cause)
+    }
+
+    async function recoverActivation(sessionID: string, generation: number) {
+      let status: string
+      try {
+        let persisted = await readGoal(sessionID)
+        if (persisted?.status === "active" && persisted.generation === generation) {
+          await pause(sessionID, persisted).catch((error) => reportPauseFailure(sessionID, error))
+          persisted = await readGoal(sessionID)
+        }
+        status = JSON.stringify(persisted ?? null)
+      } catch (error) {
+        console.error(`[cafleet goal] reading persisted status for session ${sessionID} failed:`, error)
+        status = "unknown"
+      }
+      console.error(`[cafleet goal] persisted status for session ${sessionID}: ${status}`)
     }
 
     async function authorize(tool: string, input: DirectorInput, context: ToolContext) {
@@ -263,7 +272,12 @@ export default Plugin.define({
               continuations: 0,
               idle_streak: 0,
             }
-            return queueContinuation(sessionID, active, "command")
+            try {
+              await queueContinuation(sessionID, active)
+            } catch (error) {
+              await recoverActivation(sessionID, active.generation)
+              throw error
+            }
           })
         },
       })
@@ -324,7 +338,7 @@ export default Plugin.define({
         )
         return
       }
-      await queueContinuation(data.sessionID, { ...goal, idle_streak: idle }, "event")
+      await queueContinuation(data.sessionID, { ...goal, idle_streak: idle })
     }
 
     async function pauseAfterFailure(sessionID: string, cause: unknown) {

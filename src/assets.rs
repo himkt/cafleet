@@ -2,7 +2,7 @@ use crate::coding_agent::CodingAgent;
 use crate::config::EnvLookup;
 use crate::config::opencode_skills_base;
 use crate::error::CafleetError;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -88,6 +88,26 @@ pub(crate) fn install_agent(
     paths: &AgentPaths,
     out: &mut dyn Write,
 ) -> Result<(), CafleetError> {
+    install_agent_with(
+        agent,
+        paths,
+        out,
+        |path, bytes| std::fs::write(path, bytes),
+        remove_existing_target,
+    )
+}
+
+fn install_agent_with(
+    agent: CodingAgent,
+    paths: &AgentPaths,
+    out: &mut dyn Write,
+    mut write: impl FnMut(&Path, &[u8]) -> io::Result<()>,
+    mut remove: impl FnMut(&Path) -> io::Result<()>,
+) -> Result<(), CafleetError> {
+    let mut operations = AssetOperations {
+        write: &mut write,
+        remove: &mut remove,
+    };
     let version = crate::cli::VERSION;
     let mut report = |line: String| crate::cli::output_result(writeln!(out, "{line}"));
     let fail = |error: std::io::Error| {
@@ -109,12 +129,12 @@ pub(crate) fn install_agent(
     );
     for skill in &roots {
         let prefix = format!("{skill}/");
-        remove_existing_target(&paths.skills_dir.join(skill)).map_err(fail)?;
+        (operations.remove)(&paths.skills_dir.join(skill)).map_err(fail)?;
         for (path, bytes) in SKILLS.iter().filter(|(path, _)| path.starts_with(&prefix)) {
             let target = paths.skills_dir.join(path);
             std::fs::create_dir_all(target.parent().expect("skill file has a parent"))
                 .map_err(fail)?;
-            std::fs::write(target, bytes).map_err(fail)?;
+            (operations.write)(&target, bytes).map_err(fail)?;
         }
     }
     report(format!(
@@ -125,7 +145,7 @@ pub(crate) fn install_agent(
     ))?;
     for (source, target) in &paths.presets {
         let bytes = preset(source).expect("embedded preset exists");
-        replace_owned_file(target, bytes).map_err(|error| {
+        operations.replace(target, bytes).map_err(|error| {
             CafleetError::App(format!(
                 "failed to install preset into {}: {error}",
                 target.display()
@@ -138,7 +158,7 @@ pub(crate) fn install_agent(
         ))?;
     }
     if let Some(extension) = &paths.extension {
-        for target in install_file_extension(extension)? {
+        for target in install_file_extension(extension, &mut operations)? {
             report(format!(
                 "{}: installed extension (v{version}) -> {}",
                 agent.name(),
@@ -149,10 +169,17 @@ pub(crate) fn install_agent(
     Ok(())
 }
 
-fn replace_owned_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::create_dir_all(target.parent().expect("owned file has a parent"))?;
-    remove_existing_target(target)?;
-    std::fs::write(target, bytes)
+struct AssetOperations<'a> {
+    write: &'a mut dyn FnMut(&Path, &[u8]) -> io::Result<()>,
+    remove: &'a mut dyn FnMut(&Path) -> io::Result<()>,
+}
+
+impl AssetOperations<'_> {
+    fn replace(&mut self, target: &Path, bytes: &[u8]) -> io::Result<()> {
+        std::fs::create_dir_all(target.parent().expect("owned file has a parent"))?;
+        (self.remove)(target)?;
+        (self.write)(target, bytes)
+    }
 }
 
 fn extension_failure(target: &Path, cause: impl std::fmt::Display) -> CafleetError {
@@ -163,18 +190,37 @@ fn extension_failure(target: &Path, cause: impl std::fmt::Display) -> CafleetErr
 }
 
 /// Writes each embedded extension file, then the executable record, and returns the files.
-fn install_file_extension(extension: &FileExtension) -> Result<Vec<PathBuf>, CafleetError> {
+fn install_file_extension(
+    extension: &FileExtension,
+    operations: &mut AssetOperations<'_>,
+) -> Result<Vec<PathBuf>, CafleetError> {
     let mut installed = Vec::new();
     for (relative, bytes) in embedded_extension(extension.prefix) {
         let target = extension.dir.join(relative);
-        replace_owned_file(&target, bytes).map_err(|error| extension_failure(&target, error))?;
+        operations
+            .replace(&target, bytes)
+            .map_err(|error| extension_failure(&target, error))?;
         installed.push(target);
     }
-    write_executable_record(&extension.dir.join(extension.record))?;
+    write_executable_record_with(&extension.dir.join(extension.record), operations)?;
     Ok(installed)
 }
 
+#[cfg(test)]
 fn write_executable_record(record: &Path) -> Result<(), CafleetError> {
+    write_executable_record_with(
+        record,
+        &mut AssetOperations {
+            write: &mut |path, bytes| std::fs::write(path, bytes),
+            remove: &mut remove_existing_target,
+        },
+    )
+}
+
+fn write_executable_record_with(
+    record: &Path,
+    operations: &mut AssetOperations<'_>,
+) -> Result<(), CafleetError> {
     let running = std::env::current_exe()
         .and_then(|path| path.canonicalize())
         .map_err(|error| {
@@ -183,9 +229,21 @@ fn write_executable_record(record: &Path) -> Result<(), CafleetError> {
                 format!("cannot resolve the running cafleet: {error}"),
             )
         })?;
-    let fail = |error: std::io::Error| extension_failure(record, error);
-    remove_existing_target(record).map_err(fail)?;
-    std::fs::write(record, format!("{}\n", running.display())).map_err(fail)
+    let running = running
+        .to_str()
+        .ok_or_else(|| extension_failure(record, "the running cafleet path is not valid UTF-8"))?;
+    if running.contains(['\r', '\n'])
+        || running.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}') != running
+    {
+        return Err(extension_failure(
+            record,
+            "the running cafleet path cannot round-trip as a single-line executable record",
+        ));
+    }
+    let contents = format!("{running}\n");
+    let fail = |error: io::Error| extension_failure(record, error);
+    (operations.remove)(record).map_err(fail)?;
+    (operations.write)(record, contents.as_bytes()).map_err(fail)
 }
 
 /// Why an installed executable record is unusable, or `None` when it names an executable file.
@@ -274,14 +332,20 @@ mod tests {
             format!("{}\n", std::env::current_exe().unwrap().display()),
         )
         .unwrap();
-        for (label, name, valid) in [
+        let cases: &[(&str, &[u8], bool)] = &[
+            #[cfg(not(target_os = "macos"))]
             ("invalid UTF-8", b"cafleet-\xff", false),
             ("carriage return", b"cafleet\rchild", false),
             ("line feed", b"cafleet\nchild", false),
             ("trailing space", b"cafleet ", false),
-            ("trailing Unicode whitespace", "cafleet\u{00a0}".as_bytes(), false),
+            (
+                "trailing Unicode whitespace",
+                "cafleet\u{00a0}".as_bytes(),
+                false,
+            ),
             ("internal space and UTF-8", "cafleet 測試".as_bytes(), true),
-        ] {
+        ];
+        for &(label, name, valid) in cases {
             let before = fs::read(&record).unwrap();
             let path = dir.path().join(std::ffi::OsStr::from_bytes(name));
             fs::rename(&copied, &path).unwrap();
@@ -349,10 +413,17 @@ mod tests {
                 },
             )
             .unwrap_err();
-            assert!(error.message().contains(target.to_str().unwrap()), "{case}: {error}");
+            assert!(
+                error.message().contains(target.to_str().unwrap()),
+                "{case}: {error}"
+            );
             assert!(error.message().contains("fault after"), "{case}: {error}");
             let output = String::from_utf8(output).unwrap();
-            assert_eq!(output.lines().count(), 1 + paths.presets.len(), "{case}: {output}");
+            assert_eq!(
+                output.lines().count(),
+                1 + paths.presets.len(),
+                "{case}: {output}"
+            );
             for (source, path) in &paths.presets {
                 assert_eq!(fs::read(path).unwrap(), preset(source).unwrap(), "{case}");
             }
@@ -365,7 +436,11 @@ mod tests {
             assert_eq!(fs::read(&record).unwrap(), b"original", "{case}");
             let reader = rusqlite::Connection::open(db.path().unwrap()).unwrap();
             assert_eq!(
-                reader.query_row("SELECT cafleet_version FROM cafleet_database", [], |row| row.get::<_, String>(0)).unwrap(),
+                reader
+                    .query_row("SELECT cafleet_version FROM cafleet_database", [], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .unwrap(),
                 crate::cli::VERSION,
                 "{case}"
             );
@@ -374,7 +449,12 @@ mod tests {
             assert_eq!(fs::read(target).unwrap(), bytes, "{case}");
             assert_eq!(executable_record_problem(&record), None, "{case}");
             assert_eq!(fs::read(outside).unwrap(), b"original", "{case}");
-            assert!(String::from_utf8(retry).unwrap().contains("installed extension"), "{case}");
+            assert!(
+                String::from_utf8(retry)
+                    .unwrap()
+                    .contains("installed extension"),
+                "{case}"
+            );
         }
     }
 

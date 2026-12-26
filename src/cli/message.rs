@@ -118,7 +118,9 @@ mod tests {
             .lines()
             .map(str::trim)
             .filter(|line| {
-                line.starts_with("BEGIN") || line.starts_with("COMMIT") || line.starts_with("ROLLBACK")
+                line.starts_with("BEGIN")
+                    || line.starts_with("COMMIT")
+                    || line.starts_with("ROLLBACK")
             })
             .collect::<Vec<_>>();
         assert_eq!(transactions, ["BEGIN IMMEDIATE", "ROLLBACK"], "{sql}");
@@ -131,11 +133,13 @@ mod tests {
                 .unwrap(),
             crate::cli::VERSION
         );
-        assert!(crate::db::test_support::table_rows(
-            &reader,
-            "SELECT name FROM sqlite_schema WHERE name='messages'"
-        )
-        .is_empty());
+        assert!(
+            crate::db::test_support::table_rows(
+                &reader,
+                "SELECT name FROM sqlite_schema WHERE name='messages'"
+            )
+            .is_empty()
+        );
     }
 
     #[test]

@@ -93,7 +93,26 @@ fn connect_with_flags(
     Ok(conn)
 }
 
-pub(crate) fn initialize(conn: &mut Connection, database_url: &str) -> Result<(), CafleetError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Initialization {
+    Applied,
+    AlreadyCurrent,
+}
+
+pub(crate) fn initialize(
+    conn: &mut Connection,
+    database_url: &str,
+) -> Result<Initialization, CafleetError> {
+    initialize_with(conn, database_url, |candidate| {
+        classify_selected_schema(candidate, database_url).require_current()
+    })
+}
+
+fn initialize_with(
+    conn: &mut Connection,
+    database_url: &str,
+    validate: impl FnOnce(&Connection) -> Result<(), CafleetError>,
+) -> Result<Initialization, CafleetError> {
     let failed =
         |e: rusqlite::Error| CafleetError::App(format!("database initialization failed: {e}"));
     let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
@@ -104,7 +123,10 @@ pub(crate) fn initialize(conn: &mut Connection, database_url: &str) -> Result<()
         Err(error) => return Err(failed(error)),
     };
     match classify_schema(&tx)? {
-        Classification::Current => return Ok(()),
+        Classification::Current => {
+            tx.rollback().map_err(failed)?;
+            return Ok(Initialization::AlreadyCurrent);
+        }
         Classification::Incompatible => {
             return Err(incompatible_format(database_path(database_url)?));
         }
@@ -116,7 +138,9 @@ pub(crate) fn initialize(conn: &mut Connection, database_url: &str) -> Result<()
         [crate::cli::VERSION],
     )
     .map_err(failed)?;
-    tx.commit().map_err(failed)
+    validate(&tx)?;
+    tx.commit().map_err(failed)?;
+    Ok(Initialization::Applied)
 }
 
 pub(crate) const APPLICATION_ID: i64 = 1128351299;
@@ -1015,7 +1039,10 @@ mod tests {
         let rejected = initialize_with(&mut conn, IN_MEMORY_LABEL, |candidate| {
             assert!(!candidate.is_autocommit());
             assert_eq!(integer(candidate, "PRAGMA application_id"), APPLICATION_ID);
-            assert_eq!(integer(candidate, "SELECT count(*) FROM cafleet_database"), 1);
+            assert_eq!(
+                integer(candidate, "SELECT count(*) FROM cafleet_database"),
+                1
+            );
             Err(CafleetError::App("invalid setup candidate".into()))
         })
         .unwrap_err();

@@ -2,10 +2,10 @@ use crate::assets::agent_paths;
 use crate::assets::install_agent;
 use crate::broker::fleets::visit_live_director_placements;
 use crate::broker::runtime::RunRecord;
+use crate::cli::database_option;
 use crate::cli::delivery::{Delivery, Source};
 use crate::cli::member::ObservationProbe;
 use crate::cli::member::probe_observation;
-use crate::cli::shell_word;
 use crate::coding_agent::CodingAgent;
 use crate::coding_agent::SpawnProbe;
 use crate::config::EnvLookup;
@@ -45,12 +45,21 @@ pub(crate) struct SetupArgs {
 }
 
 pub(crate) fn run(settings: &Settings, args: SetupArgs) -> Result<(), CafleetError> {
-    prepare_database(settings)?;
     let home = crate::config::home_dir()?;
+    prepare_database(settings)?;
     install_selected(&args.coding_agent, &crate::config::process_env, &home)
 }
 
 fn prepare_database(settings: &Settings) -> Result<(), CafleetError> {
+    prepare_database_with(settings, |live| {
+        db::classify_selected_schema(live, &settings.database_url).require_current()
+    })
+}
+
+fn prepare_database_with(
+    settings: &Settings,
+    validate_live: impl FnOnce(&rusqlite::Connection) -> Result<(), CafleetError>,
+) -> Result<(), CafleetError> {
     let path = crate::db::database_path(&settings.database_url)?;
     let db_file = Path::new(path);
     if let Some(parent) = db_file.parent().filter(|path| !path.as_os_str().is_empty()) {
@@ -65,20 +74,17 @@ fn prepare_database(settings: &Settings) -> Result<(), CafleetError> {
         _ => preflight.require_current()?,
     }
     let mut conn = crate::db::connect(&settings.database_url)?;
-    let schema = crate::db::classify_selected_schema(&conn, &settings.database_url);
-    match schema {
-        SchemaState::Missing => {
-            crate::db::initialize(&mut conn, &settings.database_url)?;
-            crate::db::classify_selected_schema(&conn, &settings.database_url).require_current()?;
-            crate::cli::write_output(&format!("Initialized database at {}.", db_file.display()))?;
-        }
-        SchemaState::Current => crate::cli::write_output(&format!(
-            "Database already initialized at {}.",
-            db_file.display()
-        ))?,
-        _ => schema.require_current()?,
-    }
-    Ok(())
+    let outcome = match db::classify_selected_schema(&conn, &settings.database_url) {
+        SchemaState::Missing => db::initialize(&mut conn, &settings.database_url)?,
+        SchemaState::Current => db::Initialization::AlreadyCurrent,
+        schema => return schema.require_current(),
+    };
+    validate_live(&conn)?;
+    let prefix = match outcome {
+        db::Initialization::Applied => "Initialized database at",
+        db::Initialization::AlreadyCurrent => "Database already initialized at",
+    };
+    crate::cli::write_output(&format!("{prefix} {}.", db_file.display()))
 }
 
 fn install_selected(
@@ -1052,9 +1058,7 @@ fn gap_age(since: &str, now: Timestamp) -> Duration {
 }
 
 fn recovery_hint(member_id: i64, database_url: Option<&str>) -> String {
-    let suffix = database_url.map_or_else(String::new, |url| {
-        format!(" --database-url {}", shell_word(url))
-    });
+    let suffix = database_option(database_url);
     format!(
         "inspect with `cafleet member show {member_id} --json{suffix}`; if it does not recover, run `cafleet member delete {member_id}{suffix}` and create a replacement member"
     )
@@ -1487,7 +1491,9 @@ mod tests {
                 db::test_support::table_rows(&reader, "SELECT * FROM cafleet_database").len(),
                 1
             );
-            Err(CafleetError::App("live setup read failed".into()))
+            Err(CafleetError::App(
+                "database error: live setup read failed".into(),
+            ))
         })
         .unwrap_err();
         eprintln!("Error: {error}");
@@ -1504,7 +1510,10 @@ mod tests {
                 test_path!(setup_live_read_child),
             );
             assert_eq!(output.status.code(), Some(1), "{outcome}: {output:?}");
-            assert_eq!(output.stderr, b"Error: live setup read failed\n", "{outcome}");
+            assert_eq!(
+                output.stderr, b"Error: database error: live setup read failed\n",
+                "{outcome}"
+            );
             let stdout = String::from_utf8(output.stdout).unwrap();
             assert_eq!(
                 stdout.split_once(&format!("{SETUP_MARKER}\n")).unwrap().1,
@@ -1514,10 +1523,14 @@ mod tests {
         }
         let retry = setup(&path, &["setup", "--coding-agent", "claude"], false);
         assert!(retry.status.success(), "{retry:?}");
-        assert!(String::from_utf8(retry.stdout).unwrap().starts_with(&format!(
-            "Database already initialized at {}.\n",
-            path.display()
-        )));
+        assert!(
+            String::from_utf8(retry.stdout)
+                .unwrap()
+                .starts_with(&format!(
+                    "Database already initialized at {}.\n",
+                    path.display()
+                ))
+        );
     }
 
     const DOCTOR_DB: &str = "CAFLEET_TEST_DOCTOR_DB";
@@ -2238,7 +2251,9 @@ esac"#,
         for member in [worker, pending] {
             let prefix = format!("member.{member}.");
             assert!(
-                checks.iter().all(|check| !check["name"].as_str().unwrap().starts_with(&prefix)),
+                checks
+                    .iter()
+                    .all(|check| !check["name"].as_str().unwrap().starts_with(&prefix)),
                 "{checks:?}"
             );
         }

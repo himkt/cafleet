@@ -264,8 +264,36 @@ pub(crate) fn send_message(
     to_member_id: i64,
     text: &str,
 ) -> Result<MessageRecord, CafleetError> {
+    send_message_with_rollback(
+        conn,
+        from_member_id,
+        to_member_id,
+        text,
+        Transaction::rollback,
+    )
+}
+
+fn send_message_with_rollback<'conn>(
+    conn: &'conn mut Connection,
+    from_member_id: i64,
+    to_member_id: i64,
+    text: &str,
+    rollback: impl FnOnce(Transaction<'conn>) -> rusqlite::Result<()>,
+) -> Result<MessageRecord, CafleetError> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let message = insert_message_validated(&tx, from_member_id, to_member_id, text)?;
+    let message = match insert_message_validated(&tx, from_member_id, to_member_id, text) {
+        Ok(message) => message,
+        Err(cause) if tx.is_autocommit() => return Err(cause),
+        Err(cause) => {
+            return Err(match rollback(tx) {
+                Ok(()) => cause,
+                Err(cleanup) => cause.with_cleanup(format!(
+                    "failed to roll back message transaction: {}",
+                    CafleetError::from(cleanup)
+                )),
+            });
+        }
+    };
     tx.commit()?;
     Ok(message)
 }
@@ -360,24 +388,38 @@ mod tests {
             let effects = "SELECT body FROM insert_effects";
             let pending = vec![vec![Value::Text("new message".into())]];
             let mut cleanup_observed = false;
-            let error = send_message_with_rollback(&mut conn, member, member, "new message", |mut tx| {
-                cleanup_observed = true;
-                assert!(!tx.is_autocommit(), "{case}");
-                assert_eq!(table_rows(&tx, effects), pending, "{case}");
-                if fail_cleanup {
-                    tx.set_drop_behavior(rusqlite::DropBehavior::Ignore);
-                    return Err(rusqlite::Error::InvalidParameterName("rollback fault".into()));
-                }
-                tx.rollback()
-            })
-            .unwrap_err();
+            let error =
+                send_message_with_rollback(&mut conn, member, member, "new message", |mut tx| {
+                    cleanup_observed = true;
+                    assert!(!tx.is_autocommit(), "{case}");
+                    assert_eq!(table_rows(&tx, effects), pending, "{case}");
+                    if fail_cleanup {
+                        tx.set_drop_behavior(rusqlite::DropBehavior::Ignore);
+                        return Err(rusqlite::Error::InvalidParameterName(
+                            "rollback fault".into(),
+                        ));
+                    }
+                    tx.rollback()
+                })
+                .unwrap_err();
             assert_eq!(cleanup_observed, active, "{case}");
             assert_eq!(error.exit_code(), 1, "{case}");
             let diagnostic = error.message();
-            assert!(diagnostic.contains("message insert failed"), "{case}: {diagnostic}");
-            assert_eq!(diagnostic.contains("rollback fault"), fail_cleanup, "{case}: {diagnostic}");
+            assert!(
+                diagnostic.contains("message insert failed"),
+                "{case}: {diagnostic}"
+            );
+            assert_eq!(
+                diagnostic.contains("rollback fault"),
+                fail_cleanup,
+                "{case}: {diagnostic}"
+            );
             assert_eq!(conn.is_autocommit(), !fail_cleanup, "{case}");
-            assert_eq!(table_rows(&reader, "SELECT * FROM messages ORDER BY message_id"), before, "{case}");
+            assert_eq!(
+                table_rows(&reader, "SELECT * FROM messages ORDER BY message_id"),
+                before,
+                "{case}"
+            );
             assert!(table_rows(&reader, effects).is_empty(), "{case}");
 
             if fail_cleanup {
@@ -387,8 +429,16 @@ mod tests {
             assert!(table_rows(&conn, effects).is_empty(), "{case}");
             conn.execute_batch("DROP TRIGGER fail_message").unwrap();
             let sent = send_message(&mut conn, member, member, "new message").unwrap();
-            assert_eq!(get_message(&reader, sent.message_id).unwrap(), sent, "{case}");
-            assert_eq!(get_message(&reader, original.message_id).unwrap(), original, "{case}");
+            assert_eq!(
+                get_message(&reader, sent.message_id).unwrap(),
+                sent,
+                "{case}"
+            );
+            assert_eq!(
+                get_message(&reader, original.message_id).unwrap(),
+                original,
+                "{case}"
+            );
         }
     }
 
