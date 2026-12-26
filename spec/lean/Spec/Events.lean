@@ -1,3 +1,4 @@
+import Spec.Backend
 import Spec.Lifecycle
 import Spec.Wire
 import Spec.Digest
@@ -620,6 +621,13 @@ def validateRead (state : State) (context : Context) (row : Row) :
     | .result id stage stop =>
       let input ← lookupReceipt context.receipts id
       requireResultReceipt input t.runId
+      let hasReconciliationEvidence := state.inputs.any fun stored =>
+        stored.receipt == input &&
+          stored.evidenceRef.any (fun evidence => !evidence.toList.all Backend.whitespace)
+      if input.state == .settledNotSubmitted && input.deferred.isSome &&
+          input.method.isNone && input.reason.isNone then
+        require hasReconciliationEvidence "evidence_ref"
+          "an explicitly cancelled queue entry requires reconciliation evidence"
       let current ← firstDeliveryResult input stage
       let some published := row.publishedDelivery
         | throw (invalid "payload_json.delivery" "delivery projection required")
@@ -627,7 +635,7 @@ def validateRead (state : State) (context : Context) (row : Row) :
       let sameSelection := published.method == input.method && published.reason == input.reason
       let previouslySubmitted := published.status == .submitted && stage == .submitted &&
         input.deferred.isSome && input.stopCause.isNone && input.method.isSome &&
-        dispositionChanged && sameSelection
+        dispositionChanged && sameSelection && hasReconciliationEvidence
       let previouslyUncertain := published.status == .uncertain && input.deferred.isSome &&
         input.state != .ready && input.method.isSome && sameSelection
       let projection ← projectDelivery input

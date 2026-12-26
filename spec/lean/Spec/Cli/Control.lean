@@ -108,6 +108,7 @@ structure ReconciliationEvidence where
   ownerSync : Except String (Nat × Lifecycle.Ownership)
   beforeQuery : Except String ReconciliationSnapshot
   query : Except String (Nat × Nat)
+  afterQuery : Except String ReconciliationSnapshot
   beforeSettlement : Except String ReconciliationSnapshot
   activeWriter : Bool
   attemptLeasedOrAvailable : Bool
@@ -116,6 +117,7 @@ structure ReconciliationEvidence where
   afterCommit : Except String ReconciliationSnapshot
   retire : Except String (Nat × Nat)
   afterRetire : Except String ReconciliationSnapshot
+  submittedResult : Option (Except String (ReconciliationSnapshot × Events.Context × Events.Transition)) := none
 
 structure PermissionSnapshot where
   atMs : Nat
@@ -691,6 +693,28 @@ private def verifyReceiptState (target : ReceiptTarget) (held : HeldControlLock)
   if snapshot.row.receipt.state != target.row.receipt.state then
     throw (Failure.app "settlement CAS failed")
 
+private def awaitSubmittedResult (target : ReceiptTarget) (held : HeldControlLock)
+    (prior : ReconciliationSnapshot) (observed : ReconciliationEvidence) : Execution Nat := do
+  let receipt := prior.row.receipt
+  let runtime := (← get).runtime
+  let some state := runtime.find? (fun run => run.run.owner.runId == receipt.runId)
+    | throw (Failure.app "receipt run identity changed")
+  if Events.submittedResultCommitted receipt state.events then return prior.atMs
+  let missing := Failure.app "the first submitted delivery result must be committed before reconciliation"
+  let some result := observed.submittedResult | throw missing
+  let (snapshot, context, transition) ← appResult result
+  validateReceiptSnapshot target held prior.atMs snapshot
+  unless snapshot.row == prior.row do
+    throw (Failure.app "accepted input changed while waiting for its first result")
+  unless transition.body == .result receipt.id .submitted none do throw missing
+  let context := {context with receipts := state.inputs.map Events.InputRow.receipt}
+  let (updated, _, fresh) ← appResult (Events.persist state context transition)
+  unless Events.submittedResultCommitted receipt updated.events do throw missing
+  modify fun current => {current with runtime := current.runtime.map fun run =>
+    if run.run.owner.runId == receipt.runId then updated else run}
+  if fresh then record (.commit "publish first submitted result")
+  return snapshot.atMs
+
 private def reconcileLocked (target : ReceiptTarget) (held : HeldControlLock)
     (observed : ReconciliationEvidence) (first : ReconciliationSnapshot) (acquiredAt : Nat)
     (selected : Input.Disposition) (disposition reference stamp : String) : Execution InputRow := do
@@ -709,17 +733,18 @@ private def reconcileLocked (target : ReceiptTarget) (held : HeldControlLock)
   let (queriedAt, queriedId) ← appResult observed.query
   receiptTime beforeQuery.atMs queriedAt held.deadline
   unless queriedId == id do throw (Failure.app "receipt query has no matching durable input identity")
+  let afterQuery ← appResult observed.afterQuery
+  verifyReceiptState target held queriedAt afterQuery
   request "reconcile runner receipt" [runId, toString id, (inputStatus r.state).1, disposition,
     reference, toString held.deadline]
   let beforeSettlement ← appResult observed.beforeSettlement
-  validateReceiptSnapshot target held queriedAt beforeSettlement
+  validateReceiptSnapshot target held afterQuery.atMs beforeSettlement
   appResult (Runner.InputService.settlementCheck (settlementRow beforeSettlement.row.receipt.state)
     (settlementRow r.state) selected observed.activeWriter observed.attemptLeasedOrAvailable)
-  if r.deferred.isSome && r.state == .accepted && selected != .submitted then
-    let committed := (← get).runtime.any fun run =>
-      run.run.owner.runId == r.runId && Events.submittedResultCommitted r run.events
-    unless committed do
-      throw (Failure.app "the first submitted delivery result must be committed before reconciliation")
+  let receipt := beforeSettlement.row.receipt
+  let settlementAt ← if receipt.deferred.isSome && receipt.state == .accepted && selected != .submitted then
+    awaitSubmittedResult target held beforeSettlement observed
+  else pure beforeSettlement.atMs
   appResult observed.commit
   let updated := { beforeSettlement.row with
     receipt := {beforeSettlement.row.receipt with state := settledState selected}
@@ -728,7 +753,7 @@ private def reconcileLocked (target : ReceiptTarget) (held : HeldControlLock)
   replaceInput r.runId updated
   record (.commit "settle input")
   let (acknowledgedAt, settledId) ← appResult observed.settledReply
-  receiptTime beforeSettlement.atMs acknowledgedAt held.deadline
+  receiptTime settlementAt acknowledgedAt held.deadline
   if settledId != id then
     throw (Failure.app "receipt settlement acknowledgment has no matching durable settlement")
   let afterCommit ← appResult observed.afterCommit
