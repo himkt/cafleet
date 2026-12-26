@@ -3636,15 +3636,25 @@ pub(crate) mod test_support {
             }
 
             pub(crate) fn run_for(&mut self, duration: Duration) {
-                let until = self.clock.elapsed() + duration;
+                self.run_until(self.clock.elapsed() + duration, |_| false);
+            }
+
+            pub(in crate::runtime::service) fn run_until(
+                &mut self,
+                until: Duration,
+                done: impl Fn(&Self) -> bool,
+            ) -> bool {
                 for _ in 0..TURN_LIMIT {
+                    if done(self) {
+                        return true;
+                    }
                     if self.clock.elapsed() >= until {
-                        return;
+                        return false;
                     }
                     self.skip_idle_turns(self.clock.now() + (until - self.clock.elapsed()));
                     self.turn();
                 }
-                panic!("{duration:?} of virtual time passes within {TURN_LIMIT} turns");
+                panic!("the scenario reaches {until:?} of virtual time within {TURN_LIMIT} turns");
             }
 
             pub(crate) fn turn(&mut self) {
@@ -5186,6 +5196,10 @@ mod tests {
 
         #[test]
         fn an_owned_multipart_message_precedes_waiting_explicit_input_and_a_backdated_message() {
+            use crate::broker::runtime::{InputState, find_input};
+            use crate::pane_lock::PaneLock;
+
+            const PROMPT_KEY: &str = "prompt:after-owned-multipart";
             const PROMPT: &str = "waiting explicit prompt";
             let mut runner = Runner::message_runner(Paint::Empty);
             let queued = runner.send(LONG);
@@ -5199,7 +5213,7 @@ mod tests {
             assert_eq!(message.status, Queued);
 
             runner.step(Step::Prompt {
-                key: "prompt:after-owned-multipart",
+                key: PROMPT_KEY,
                 literal: PROMPT,
             });
             runner.step(Step::Message(NEXT));
@@ -5225,13 +5239,36 @@ mod tests {
             assert_eq!(runner.message_status(NEXT), Queued);
 
             runner.repaint(Paint::Whole);
-            runner.run_for(Duration::from_secs(5));
+            let until = runner.clock.elapsed() + Duration::from_secs(5);
+            let prompt_completed = runner.run_until(until, |runner| {
+                find_input(&runner.fixture.conn, runner.fixture.run.run_id, PROMPT_KEY)
+                    .unwrap()
+                    .is_some_and(|receipt| receipt.state == InputState::Accepted)
+            });
+            if prompt_completed {
+                let conn = &runner.fixture.conn;
+                let url = format!("sqlite:///{}", conn.path().unwrap());
+                let placement = crate::runtime::artifacts::placement_of(conn, recipient)
+                    .unwrap()
+                    .unwrap();
+                let pane = PaneLock::acquire_released(&url, &placement)
+                    .unwrap()
+                    .expect("the completed prompt releases its pane lock");
+                pane.release().unwrap();
+                runner.run_until(until, |_| false);
+            }
             let next_literal = runner.message_line(NEXT);
             let expected_tail = format!("{PROMPT}\r{next_literal}\r");
             let writes = std::str::from_utf8(&runner.child.written).unwrap();
-            let parts = writes
-                .strip_suffix(&expected_tail)
-                .expect("explicit input and the next head follow the last part");
+            let parts = writes.strip_suffix(&expected_tail).unwrap_or_else(|| {
+                let tail_start =
+                    writes.floor_char_boundary(writes.len().saturating_sub(expected_tail.len()));
+                panic!(
+                    "explicit input and the next head follow the last part: expected suffix {expected_tail:?}, actual suffix {:?}",
+                    &writes[tail_start..]
+                )
+            });
+            assert!(prompt_completed, "the explicit prompt completed durably");
             assert!(parts.starts_with(&first));
             assert_eq!(
                 reassembled_submissions(parts.as_bytes(), &message),
