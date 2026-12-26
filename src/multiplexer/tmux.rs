@@ -203,7 +203,7 @@ impl Multiplexer for TmuxMultiplexer {
         Ok(spawned)
     }
 
-    fn read_pane(&self, pane_id: &str, fetch_depth: i64) -> Result<String, MultiplexerError> {
+    fn read_pane(&self, pane_id: &str, fetch_depth: u64) -> Result<String, MultiplexerError> {
         self.core.run(&self.core.argv(&[
             "tmux",
             "capture-pane",

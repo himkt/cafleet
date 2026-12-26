@@ -89,17 +89,55 @@ pub(crate) struct Placement {
 pub(crate) const PLACEMENT_COLUMNS: &str = "p.backend, p.mux_session, p.mux_window_id, p.mux_window_name, p.window_ordinal, p.column_side, p.mux_pane_id, p.coding_agent, p.created_at, p.mux_server";
 pub(crate) const PLACEMENT_COLUMN_COUNT: usize = 10;
 
+pub(crate) fn read_required_identity<T: rusqlite::types::FromSql>(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+    field: &str,
+) -> rusqlite::Result<T> {
+    row.get(index).map_err(|error| {
+        let value_type = match &error {
+            rusqlite::Error::InvalidColumnType(_, _, value_type) => *value_type,
+            rusqlite::Error::FromSqlConversionFailure(_, value_type, cause)
+                if !cause.is::<crate::error::CafleetError>() =>
+            {
+                *value_type
+            }
+            _ => return error,
+        };
+        let value = if value_type == rusqlite::types::Type::Null {
+            "NULL".to_owned()
+        } else {
+            format!("invalid {value_type} encoding")
+        };
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            value_type,
+            Box::new(crate::error::CafleetError::InvalidStoredValue {
+                field: field.into(),
+                value,
+            }),
+        )
+    })
+}
+
 impl Placement {
     pub(crate) fn from_row(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Self> {
         Ok(Self {
-            backend: row.get(offset)?,
+            backend: read_placement_name(row, offset, "member_placements.backend", |name| {
+                crate::multiplexer::MuxBackend::parse(name).is_ok()
+            })?,
             mux_session: row.get(offset + 1)?,
             mux_window_id: row.get(offset + 2)?,
             mux_window_name: row.get(offset + 3)?,
             window_ordinal: row.get(offset + 4)?,
             column_side: row.get(offset + 5)?,
             mux_pane_id: row.get(offset + 6)?,
-            coding_agent: row.get(offset + 7)?,
+            coding_agent: read_placement_name(
+                row,
+                offset + 7,
+                "member_placements.coding_agent",
+                |name| crate::coding_agent::coding_agent(name).is_some(),
+            )?,
             created_at: row.get(offset + 8)?,
             mux_server: row.get(offset + 9)?,
         })
@@ -110,6 +148,26 @@ impl Placement {
             .as_deref()
             .expect("a concrete placement records its window")
     }
+}
+
+fn read_placement_name(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+    field: &str,
+    recognized: impl FnOnce(&str) -> bool,
+) -> rusqlite::Result<String> {
+    let value: String = read_required_identity(row, index, field)?;
+    if recognized(&value) {
+        return Ok(value);
+    }
+    Err(rusqlite::Error::FromSqlConversionFailure(
+        index,
+        rusqlite::types::Type::Text,
+        Box::new(crate::error::CafleetError::InvalidStoredValue {
+            field: field.into(),
+            value,
+        }),
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -16,6 +16,10 @@ use rusqlite::params;
 const DIRECTOR_NAME: &str = "Director";
 const DIRECTOR_DESCRIPTION: &str = "Root Director for this fleet";
 
+fn read_director_id(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<i64> {
+    crate::broker::read_required_identity(row, column, "fleets.director_member_id")
+}
+
 pub(crate) fn get_fleet(
     conn: &Connection,
     fleet_id: i64,
@@ -26,9 +30,7 @@ pub(crate) fn get_fleet(
         |row| Ok(FleetRecord {
             fleet_id: row.get(0)?, name: row.get(1)?, created_at: row.get(2)?,
             deleted_at: row.get(3)?,
-            director_member_id: row
-                .get::<_, Option<i64>>(4)?
-                .expect("a committed fleet records its root Director"),
+            director_member_id: read_director_id(row, 4)?,
         }),
     ).optional().map_err(crate::error::CafleetError::from)
 }
@@ -106,14 +108,22 @@ pub(crate) fn director_placement(
 ) -> Result<Placement, CafleetError> {
     conn.query_row(
         &format!(
-            "SELECT {} FROM fleets f JOIN member_placements p ON p.member_id=f.director_member_id
+            "SELECT f.director_member_id, p.member_id, {} FROM fleets f
+             LEFT JOIN member_placements p ON p.member_id=f.director_member_id
              WHERE f.fleet_id=?1",
             crate::broker::PLACEMENT_COLUMNS
         ),
         [fleet_id],
-        |row| Placement::from_row(row, 0),
+        |row| {
+            read_director_id(row, 0)?;
+            if row.get::<_, Option<i64>>(1)?.is_none() {
+                return Ok(None);
+            }
+            Placement::from_row(row, 2).map(Some)
+        },
     )
     .optional()?
+    .flatten()
     .ok_or_else(|| missing_director_placement(fleet_id))
 }
 
@@ -139,9 +149,7 @@ pub(crate) fn visit_live_director_placements(
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
         let fleet_id = row.get(0)?;
-        let director = row
-            .get::<_, Option<i64>>(1)?
-            .expect("a committed fleet records its root Director");
+        let director = read_director_id(row, 1)?;
         if row.get::<_, Option<MemberStatus>>(2)? != Some(MemberStatus::Active) {
             continue;
         }
@@ -188,9 +196,7 @@ pub(crate) fn list_fleets(conn: &Connection) -> Result<Vec<FleetSummary>, Caflee
             fleet_id: row.get(0)?,
             name: row.get(1)?,
             created_at: row.get(2)?,
-            director_member_id: row
-                .get::<_, Option<i64>>(3)?
-                .expect("a committed fleet records its root Director"),
+            director_member_id: read_director_id(row, 3)?,
             member_count: row.get(4)?,
         })
     })?

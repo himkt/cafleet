@@ -40,7 +40,8 @@ pub(crate) mod time;
 
 fn main() {
     if let Err(error) = cli::run() {
-        eprintln!("Error: {}", error.message());
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "Error: {}", error.message());
         std::process::exit(error.exit_code());
     }
 }

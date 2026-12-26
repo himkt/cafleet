@@ -80,6 +80,10 @@ pub(crate) enum PaneCleanup {
         pane_id: String,
         error: Option<String>,
     },
+    ClosedWithRestorationFailure {
+        pane_id: String,
+        error: String,
+    },
     Unknown,
 }
 
@@ -134,6 +138,12 @@ impl fmt::Display for MultiplexerError {
                 pane_id,
                 error: Some(error),
             }) => write!(f, "\ncleanup failed for pane {pane_id}: {error}"),
+            Some(PaneCleanup::ClosedWithRestorationFailure { pane_id, error }) => {
+                write!(
+                    f,
+                    "\npane {pane_id} was closed; layout restoration failed: {error}"
+                )
+            }
             Some(PaneCleanup::Unknown) => {
                 f.write_str("\npane ID unknown; pane cleanup unconfirmed")
             }
@@ -144,12 +154,12 @@ impl fmt::Display for MultiplexerError {
 
 /// Owns a known pane until transfer or an explicit cleanup attempt. Drop is
 /// only a last resort for unwinding before either operation.
-pub(crate) struct PaneOwnership<F: Fn(&str) -> Result<(), MultiplexerError>> {
+pub(crate) struct PaneOwnership<F: Fn(&str) -> Result<Option<MultiplexerError>, MultiplexerError>> {
     pane_id: Option<String>,
     kill: F,
 }
 
-impl<F: Fn(&str) -> Result<(), MultiplexerError>> PaneOwnership<F> {
+impl<F: Fn(&str) -> Result<Option<MultiplexerError>, MultiplexerError>> PaneOwnership<F> {
     pub(crate) fn new(pane_id: String, kill: F) -> Self {
         Self {
             pane_id: Some(pane_id),
@@ -159,8 +169,16 @@ impl<F: Fn(&str) -> Result<(), MultiplexerError>> PaneOwnership<F> {
 
     pub(crate) fn rollback(&mut self) -> PaneCleanup {
         let pane_id = self.pane_id.take().expect("pane is still owned");
-        let error = (self.kill)(&pane_id).err().map(|error| error.to_string());
-        PaneCleanup::Attempted { pane_id, error }
+        match (self.kill)(&pane_id) {
+            Ok(Some(error)) => PaneCleanup::ClosedWithRestorationFailure {
+                pane_id,
+                error: error.to_string(),
+            },
+            outcome => PaneCleanup::Attempted {
+                pane_id,
+                error: outcome.err().map(|error| error.to_string()),
+            },
+        }
     }
 
     pub(crate) fn finish(mut self) -> String {
@@ -168,7 +186,7 @@ impl<F: Fn(&str) -> Result<(), MultiplexerError>> PaneOwnership<F> {
     }
 }
 
-impl<F: Fn(&str) -> Result<(), MultiplexerError>> Drop for PaneOwnership<F> {
+impl<F: Fn(&str) -> Result<Option<MultiplexerError>, MultiplexerError>> Drop for PaneOwnership<F> {
     fn drop(&mut self) {
         if let Some(pane_id) = self.pane_id.take() {
             let _ = (self.kill)(&pane_id);
@@ -408,9 +426,9 @@ impl CommandRunner for DeadlineRunner {
 
 /// The capture over-fetch margin: both backends fetch `lines + 1000` so a blank
 /// tail deeper than the requested window still leaves drawn lines to keep.
-const CAPTURE_OVER_FETCH_LINES: i64 = 1000;
+const CAPTURE_OVER_FETCH_LINES: u64 = 1000;
 
-fn capture_window(mut raw: String, lines: i64) -> String {
+fn capture_window(mut raw: String, lines: u64) -> String {
     let mut end = raw.len();
     for row in raw.rsplit('\n') {
         if !crate::output::is_visually_blank(row) {
@@ -419,7 +437,9 @@ fn capture_window(mut raw: String, lines: i64) -> String {
         end = end.saturating_sub(row.len() + 1);
     }
     raw.truncate(end);
-    let keep = usize::try_from(lines).expect("lines is positive");
+    let keep = usize::try_from(lines)
+        .unwrap_or(usize::MAX)
+        .min(raw.len().max(1));
     if let Some((index, _)) = raw.rmatch_indices('\n').nth(keep - 1) {
         raw.drain(..=index);
     }
@@ -474,11 +494,12 @@ pub(crate) trait Multiplexer {
 
     fn capture_pane(&self, target_pane_id: &str, lines: i64) -> Result<String, MultiplexerError> {
         check_capture_lines(lines)?;
+        let lines = u64::try_from(lines).expect("capture lines were validated");
         let raw = self.read_pane(target_pane_id, lines + CAPTURE_OVER_FETCH_LINES)?;
         Ok(capture_window(raw, lines))
     }
 
-    fn read_pane(&self, pane_id: &str, fetch_depth: i64) -> Result<String, MultiplexerError>;
+    fn read_pane(&self, pane_id: &str, fetch_depth: u64) -> Result<String, MultiplexerError>;
 
     fn close_pane(&self, target_pane_id: &str) -> Result<(), MultiplexerError>;
 
@@ -505,11 +526,14 @@ pub(crate) trait Multiplexer {
         self.check_key_target(pane, placement, deadline)
     }
 
-    /// Closes the pane, then restores `window_id` best effort.
-    fn kill_pane(&self, target_pane_id: &str, window_id: &str) -> Result<(), MultiplexerError> {
+    /// Reports close failures separately from optional restoration failures.
+    fn kill_pane(
+        &self,
+        target_pane_id: &str,
+        window_id: &str,
+    ) -> Result<Option<MultiplexerError>, MultiplexerError> {
         self.close_pane(target_pane_id)?;
-        let _ = self.restore_after_close(window_id);
-        Ok(())
+        Ok(self.restore_after_close(window_id).err())
     }
 }
 
@@ -667,12 +691,17 @@ fn herdr_session_for_socket(
     let sessions = listing["sessions"]
         .as_array()
         .ok_or_else(|| MultiplexerError::new("herdr session list missing 'sessions' field"))?;
-    Ok(sessions
+    let Some(session) = sessions
         .iter()
         .find(|session| session["socket_path"].as_str() == Some(socket))
-        .and_then(|session| session["name"].as_str())
-        .unwrap_or(DEFAULT_HERDR_SESSION)
-        .to_owned())
+    else {
+        return Ok(DEFAULT_HERDR_SESSION.to_owned());
+    };
+    session["name"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| MultiplexerError::new("herdr session list returned an invalid session name"))
 }
 
 const NAMED_KEYS: &[(&str, &str, &str)] = &[
