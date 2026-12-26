@@ -429,8 +429,10 @@ pub(super) fn interactions(screen: &ScreenSnapshot) -> Result<Vec<NativeMatch>> 
     let mut matches = Vec::new();
     matches.extend(shell_permission(&lines));
     matches.extend(reject_reason(&lines));
-    matches.extend(shell_permission_compact(&lines));
-    matches.extend(reject_reason_compact(&lines));
+    if screen.painted_cols >= 36 {
+        matches.extend(shell_permission_compact(&lines));
+        matches.extend(reject_reason_compact(&lines));
+    }
     Ok(matches)
 }
 

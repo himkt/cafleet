@@ -2593,7 +2593,11 @@ mod tests {
                     [("original", original, true), ("mutated", &changed, false)]
                 {
                     let observed = expected_observation(backend, screen).unwrap();
-                    assert_eq!(observed["observe"]["rule_id"] == rule, expected, "{id}: {label}");
+                    assert_eq!(
+                        observed["observe"]["rule_id"] == rule,
+                        expected,
+                        "{id}: {label}"
+                    );
                     if let Some(answer) = answer {
                         assert_eq!(
                             observed["answers"].get(answer).is_some(),

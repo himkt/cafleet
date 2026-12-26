@@ -228,7 +228,11 @@ impl ComposerGeometry {
             match self.fit_wrap {
                 TextWrap::Char => line.chars().for_each(|scalar| rows.fill(width(scalar))),
                 TextWrap::Word => {
-                    for (index, word) in line.split(' ').enumerate() {
+                    let body = line.trim_start_matches(' ');
+                    for _ in body.len()..line.len() {
+                        rows.fill(1);
+                    }
+                    for (index, word) in body.split(' ').enumerate() {
                         rows.place_word(word, index > 0, self.carried_space);
                     }
                 }

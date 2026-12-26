@@ -375,6 +375,19 @@ impl Transport {
         )
         .map_err(io_error)
     }
+    pub(super) fn drain_exited_child(
+        &mut self,
+        pty: &mut impl PtyIo,
+        display: &mut impl Display,
+    ) -> Result<bool> {
+        if let Some(bytes) = self.read_child(pty)? {
+            self.child_eof = bytes.is_empty();
+            self.display.extend(bytes);
+        }
+        self.flush_display(display)?;
+        Ok(self.child_eof && self.display.is_empty())
+    }
+
     #[cfg(test)]
     pub(super) fn prefetch_child_bytes(&mut self, pty: &mut impl PtyIo) -> Result<usize> {
         self.invalidate_input_drain();
@@ -416,7 +429,7 @@ impl Transport {
         })?;
         Ok(())
     }
-    fn invalidate_input_drain(&mut self) {
+    pub(super) fn invalidate_input_drain(&mut self) {
         self.input_drain = None;
         self.preview_turn = None;
         self.input_turn = self
@@ -680,10 +693,8 @@ impl Transport {
         )?;
         ensure(
             self.observation_complete()
-                && !self.input_classifier.has_pending_prefix()
-                && !self.outer_eof
+                && !self.manual_input_pending()
                 && !self.child_eof
-                && self.input.is_empty()
                 && self.display.len() < self.limits.display_bytes,
             "input transport is no longer quiescent",
         )?;
@@ -1049,6 +1060,9 @@ impl Transport {
             {
                 if self.input_classifier.has_pending_prefix() {
                     return Ok(self.pending("terminal reply pending".into()));
+                }
+                if self.manual_input_pending() {
+                    return Ok(self.pending("outer input pending".into()));
                 }
                 if !self.observation_complete() {
                     return Ok(self.pending("observation incomplete".into()));
@@ -1632,6 +1646,32 @@ mod tests {
     }
 
     #[test]
+    fn exited_child_drain_preserves_pending_keys_and_flushes_output_after_eof() {
+        let mut link = Link::new();
+        link.transport.retain_human(b"late keys".to_vec());
+        link.pty.output.chunks.push_back(b"final output".to_vec());
+        link.pty.output.chunks.push_back(Vec::new());
+        link.display.blocked = true;
+        for _ in 0..2 {
+            assert!(
+                !link
+                    .transport
+                    .drain_exited_child(&mut link.pty, &mut link.display)
+                    .unwrap()
+            );
+        }
+        link.display.blocked = false;
+        assert!(
+            link.transport
+                .drain_exited_child(&mut link.pty, &mut link.display)
+                .unwrap()
+        );
+        assert_eq!(link.display.bytes, b"final output");
+        assert!(link.pty.written.is_empty());
+        assert_eq!(link.transport.pending_input_bytes(), b"late keys".len());
+    }
+
+    #[test]
     fn ordinary_drain_waits_for_manual_paste_across_prefix_expiry() {
         let mut link = Link::new();
         let stale = link.proof();
@@ -1649,10 +1689,29 @@ mod tests {
             assert_eq!(link.pty.written, forwarded);
         }
 
-        assert!(link.transport.validate_ordinary(&stale, link.until).is_err());
+        assert!(
+            link.transport
+                .validate_ordinary(&stale, link.until)
+                .is_err()
+        );
         link.human.chunks.push_back(b"1~".to_vec());
         link.proof();
         assert_eq!(link.pty.written, b"\x1b[200~draft\x1b[201~");
+    }
+
+    #[test]
+    fn ordinary_proof_requires_a_closed_paste_even_with_current_bindings() {
+        let mut link = Link::new();
+        let proof = link.proof();
+        for byte in b"\x1b[200~draft" {
+            link.transport.input_classifier.push(*byte);
+        }
+        assert!(link.transport.manual_input_pending());
+        assert!(
+            link.transport
+                .validate_ordinary(&proof, link.until)
+                .is_err()
+        );
     }
 
     #[test]
@@ -2328,6 +2387,8 @@ pub(crate) mod test_support {
         pub(crate) fail_resize: bool,
         pub(crate) max_write: usize,
         pub(crate) sizes: Vec<TerminalSize>,
+        pub(crate) busy_tape: Option<crate::runtime::preview::test_support::BusyTape>,
+        pub(crate) trace_human_enter: bool,
     }
 
     impl FakePty {
@@ -2357,33 +2418,40 @@ pub(crate) mod test_support {
         }
 
         fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            assert!(!bytes.is_empty());
-            if self.blocked {
-                return Err(ErrorKind::WouldBlock.into());
-            }
-            self.offers.push(bytes.to_vec());
-            if let Some(kind) = self.failure {
-                return Err(io::Error::new(kind, "fixture PTY write failure"));
-            }
-            let count = bytes.len().min(self.max_write);
-            self.written.extend_from_slice(&bytes[..count]);
-            if count > 0
-                && let Some(after) = self.after_next_write.take()
-            {
-                after();
-            }
-            if self
-                .redraw_after_write
-                .as_ref()
-                .is_some_and(|(offset, _)| *offset == self.written.len())
-            {
-                let (_, redraw) = self
+            let result = (|| {
+                assert!(!bytes.is_empty());
+                if self.blocked {
+                    return Err(ErrorKind::WouldBlock.into());
+                }
+                self.offers.push(bytes.to_vec());
+                if let Some(kind) = self.failure {
+                    return Err(io::Error::new(kind, "fixture PTY write failure"));
+                }
+                let count = bytes.len().min(self.max_write);
+                self.written.extend_from_slice(&bytes[..count]);
+                if count > 0
+                    && let Some(after) = self.after_next_write.take()
+                {
+                    after();
+                }
+                if self
                     .redraw_after_write
-                    .take()
-                    .expect("a queued redraw at the accepted boundary");
-                self.output.chunks.push_back(redraw);
+                    .as_ref()
+                    .is_some_and(|(offset, _)| *offset == self.written.len())
+                {
+                    let (_, redraw) = self
+                        .redraw_after_write
+                        .take()
+                        .expect("a queued redraw at the accepted boundary");
+                    self.output.chunks.push_back(redraw);
+                }
+                Ok(count)
+            })();
+            if let Some(tape) = &self.busy_tape {
+                let human = bytes == b"\r" && std::mem::take(&mut self.trace_human_enter);
+                tape.pty(bytes, &result, human);
             }
-            Ok(count)
+            result
         }
 
         fn resize(&mut self, size: TerminalSize) -> Result<()> {
