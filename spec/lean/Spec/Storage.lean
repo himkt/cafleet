@@ -189,8 +189,7 @@ private def text (field : String) : Value → Except Error String
   | _ => .error (.wrongType field)
 
 def isUserTable (object : SchemaObject) : Bool :=
-  let chars := object.name.toList
-  object.kind == .table && !((chars.take 6).map Char.toLower == "sqlite".toList && chars.length ≥ 7)
+  object.kind == .table && !object.name.toLower.startsWith "sqlite_"
 
 def classify (release : String) : FileObservation → Except Error Classification
   | .absent => .ok .absent

@@ -148,7 +148,7 @@ fn application_id(conn: &Connection) -> rusqlite::Result<i64> {
 
 fn has_user_tables(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%')",
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND lower(substr(name, 1, 7)) <> 'sqlite_')",
         [],
         |row| row.get(0),
     )
