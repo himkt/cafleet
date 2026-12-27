@@ -100,6 +100,10 @@ private def usageLine (path : List String) (selected : Option Command) : String 
     String.intercalate " " ([commandLine, "[OPTIONS]"] ++ required ++ operands)
   | none => s!"{commandLine} [OPTIONS] <COMMAND>"
 
+private def helpPositionals (command : Command) : List String :=
+  (command.syntax.positions.filter fun position => command != .launch || position.argument.required)
+    |>.map positionalSpelling
+
 def help (path : List String) : String := Id.run do
   if path.getLast? == some "help" then
     return s!"{generatedHelpSummary}\n\nUsage: {String.intercalate " " ("cafleet" :: path)} [COMMAND]...\n\nArguments:\n  [COMMAND]...  Print help for the subcommand(s)\n"
@@ -117,8 +121,7 @@ def help (path : List String) : String := Id.run do
     result := result ++ "\nCommands:\n" ++ String.intercalate "\n" rows ++ "\n"
   if let some cmd := selected then
     unless cmd.syntax.positions.isEmpty do
-      let rows := if cmd == .launch then ["  <COMMAND>..."] else
-        cmd.syntax.positions.map fun position => "  " ++ positionalSpelling position
+      let rows := (helpPositionals cmd).map ("  " ++ ·)
       result := result ++ "\nArguments:\n" ++ String.intercalate "\n" rows ++ "\n"
   let opts := (⟨"--database-url", .text, false⟩ :: options).map (optionSummary selected)
   let opts := opts ++ ["  -h, --help  Print help."]
@@ -187,10 +190,7 @@ def validHelpRendering (path : List String) (rendered : String) : Bool :=
       argumentRows lines == ["[COMMAND]..."]
   else
   let options := sectionLines "Options:" lines
-  let arguments := match selected with
-    | some .launch => ["<COMMAND>..."]
-    | some cmd => cmd.syntax.positions.map positionalSpelling
-    | none => []
+  let arguments := selected.elim [] helpPositionals
   let children := childRows (sectionLines "Commands:" lines)
   let requiredOptions := (selected.map (fun cmd => cmd.syntax.options)).getD []
   let allowedOptions := ["--database-url", "--help"] ++

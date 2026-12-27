@@ -202,7 +202,7 @@ def optionSpelling (command : Option Command) (argument : Argument) : String :=
 def positionalSpelling (position : Positional) : String :=
   let name := position.argument.name
   let label := if position.argument.required then name else "[" ++ ((name.drop 1).dropEnd 1).toString ++ "]"
-  if position.limit == 1 then label else label ++ "..."
+  if position.limit == 1 && !position.afterSeparator then label else label ++ "..."
 
 def alternativeSpelling (command : Command) (pair : String × String) : String :=
   let part (name : String) := if name.startsWith "--" then name ++ " " ++ optionMetavar (some command) name
