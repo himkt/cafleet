@@ -1,5 +1,5 @@
 use crate::multiplexer::BackendCore;
-use crate::multiplexer::ColumnTarget;
+use crate::multiplexer::ColumnSplit;
 use crate::multiplexer::CommandRunner;
 use crate::multiplexer::Multiplexer;
 use crate::multiplexer::MultiplexerContext;
@@ -10,10 +10,12 @@ use crate::multiplexer::PaneTarget;
 use crate::multiplexer::RunError;
 use crate::multiplexer::SpawnedPane;
 use crate::multiplexer::argv;
-use crate::multiplexer::layout::ColumnSide;
+use crate::multiplexer::layout::{PaneRect, Rect, WindowLayout};
 use std::rc::Rc;
 
 const PANE_GONE_MARKERS: [&str; 2] = ["can't find pane", "no such pane"];
+const LAYOUT_FORMAT: &str =
+    "#{pane_id}|#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}|#{window_height}";
 
 fn is_pane_gone(stderr: &str) -> bool {
     let lowered = stderr.to_lowercase();
@@ -156,13 +158,16 @@ impl Multiplexer for TmuxMultiplexer {
         self.core.send_keys(&argv, deadline)
     }
 
-    fn window_height(&self, window_id: &str, _anchors: &[String]) -> Result<i64, MultiplexerError> {
-        let out = self.display(window_id, "#{window_height}")?;
-        out.trim()
-            .parse::<i64>()
-            .ok()
-            .filter(|height| *height > 0)
-            .ok_or_else(|| unexpected_output(&out))
+    fn window_layout(
+        &self,
+        session: &str,
+        window_id: &str,
+        anchors: &[String],
+    ) -> Result<WindowLayout, MultiplexerError> {
+        let anchor = anchors.first().expect("an occupied window has an anchor");
+        self.require_pane_context(anchor, session, window_id)?;
+        self.read_window_layout(window_id)?
+            .ok_or_else(|| MultiplexerError::new(format!("missing tmux window {window_id}")))
     }
 
     fn spawn_member_pane(
@@ -172,16 +177,34 @@ impl Multiplexer for TmuxMultiplexer {
         cwd: &str,
         command: &[String],
     ) -> Result<SpawnedPane, MultiplexerError> {
-        let spawned = match target {
-            PaneTarget::Column(column) => SpawnedPane {
-                pane_id: self.split_into(column, command)?,
-                window_id: column.window_id.clone(),
-            },
+        let (spawned, session) = match target {
+            PaneTarget::Column(column) => {
+                column.validate(self, super::MuxBackend::Tmux)?;
+                let pane_id = self.split_into(&column.split, command)?;
+                if column.managed_panes.contains(&pane_id) {
+                    return Err(
+                        MultiplexerError::new("tmux split returned a managed pane ID")
+                            .with_pane_cleanup(PaneCleanup::Unknown),
+                    );
+                }
+                (
+                    SpawnedPane {
+                        pane_id,
+                        window_id: column.window_id.clone(),
+                    },
+                    &column.session,
+                )
+            }
             PaneTarget::NewWindow {
                 session,
                 window_name,
-            } => self.new_window(session, window_name, cwd, command)?,
+            } => (
+                self.new_window(session, window_name, cwd, command)?,
+                session,
+            ),
         };
+        self.require_pane_context(&spawned.pane_id, session, &spawned.window_id)
+            .map_err(|error| error.with_pane_cleanup(PaneCleanup::Unknown))?;
         let _ = self.core.run(&self.core.argv(&[
             "tmux",
             "select-pane",
@@ -190,7 +213,21 @@ impl Multiplexer for TmuxMultiplexer {
             "-T",
             pane_name,
         ]));
-        let _ = self.equalize_window(&spawned.window_id);
+        if let PaneTarget::Column(column) = target {
+            let mut panes = column.managed_panes.clone();
+            panes.push(spawned.pane_id.clone());
+            if let Err(error) = self.equalize_window(
+                &spawned.window_id,
+                &panes,
+                column.director_pane.as_deref(),
+                Some(&spawned.pane_id),
+            ) {
+                eprintln!(
+                    "window {} could not be equalized: {error}",
+                    spawned.window_id
+                );
+            }
+        }
         Ok(spawned)
     }
 
@@ -216,8 +253,13 @@ impl Multiplexer for TmuxMultiplexer {
         ]))
     }
 
-    fn restore_after_close(&self, window_id: &str) -> Result<(), MultiplexerError> {
-        self.equalize_window(window_id)
+    fn restore_after_close(
+        &self,
+        window_id: &str,
+        managed_panes: &[String],
+        director_pane: Option<&str>,
+    ) -> Result<(), MultiplexerError> {
+        self.equalize_window(window_id, managed_panes, director_pane, None)
     }
 }
 
@@ -225,32 +267,32 @@ impl TmuxMultiplexer {
     /// The new pane's ID from a split; any failure leaves no confirmed pane to clean up.
     fn split_into(
         &self,
-        column: &ColumnTarget,
+        split: &ColumnSplit,
         command: &[String],
     ) -> Result<String, MultiplexerError> {
-        let mut args = match column.column_panes.last() {
-            Some(bottom) => self
-                .core
-                .argv(&["tmux", "split-window", "-v", "-d", "-t", bottom]),
-            None => {
-                let beside = column
-                    .other_panes
-                    .first()
-                    .expect("an empty column's window holds the opposite column");
-                let mut parts = vec!["tmux", "split-window", "-h", "-f"];
-                if column.side == ColumnSide::Left {
-                    parts.push("-b");
-                }
-                parts.extend(["-l", "50%", "-d", "-t", beside]);
-                self.core.argv(&parts)
+        let mut args = match split {
+            ColumnSplit::Below(bottom) => {
+                self.core
+                    .argv(&["tmux", "split-window", "-v", "-d", "-t", bottom])
             }
+            ColumnSplit::RightOf(pane) => self.core.argv(&[
+                "tmux",
+                "split-window",
+                "-h",
+                "-f",
+                "-l",
+                "50%",
+                "-d",
+                "-t",
+                pane,
+            ]),
         };
         args.extend(argv(&["-P", "-F", "#{pane_id}"]));
         args.extend(command.iter().cloned());
         let pane_id = self.core.run_creating_pane(&args)?.trim().to_owned();
-        if pane_id.is_empty() {
+        if !tmux_id(&pane_id, '%') {
             return Err(
-                MultiplexerError::new("tmux split-window returned an empty pane ID")
+                MultiplexerError::new("tmux split-window returned an invalid pane ID")
                     .with_pane_cleanup(PaneCleanup::Unknown),
             );
         }
@@ -281,7 +323,7 @@ impl TmuxMultiplexer {
         args.extend(command.iter().cloned());
         let out = self.core.run_creating_pane(&args)?;
         match out.trim().split_once('|') {
-            Some((window_id, pane_id)) if !window_id.is_empty() && !pane_id.is_empty() => {
+            Some((window_id, pane_id)) if tmux_id(window_id, '@') && tmux_id(pane_id, '%') => {
                 Ok(SpawnedPane {
                     pane_id: pane_id.to_owned(),
                     window_id: window_id.to_owned(),
@@ -294,55 +336,103 @@ impl TmuxMultiplexer {
         }
     }
 
-    /// Spreads each column (panes sharing `pane_left`) of `window_id` evenly; a window that no
-    /// longer exists has nothing to restore.
-    fn equalize_window(&self, window_id: &str) -> Result<(), MultiplexerError> {
-        let argv = self.core.argv(&[
-            "tmux",
-            "list-panes",
-            "-t",
-            window_id,
-            "-F",
-            "#{pane_id}|#{pane_left}",
-        ]);
+    fn read_window_layout(
+        &self,
+        window_id: &str,
+    ) -> Result<Option<WindowLayout>, MultiplexerError> {
+        let argv = self
+            .core
+            .argv(&["tmux", "list-panes", "-t", window_id, "-F", LAYOUT_FORMAT]);
         let listing = match self.core.runner.run(&argv) {
             Ok(listing) => listing,
             Err(RunError::Failed { ref stderr }) if stderr.contains("can't find window") => {
-                return Ok(());
+                return Ok(None);
             }
             Err(error) => return Err(self.core.map_error(&argv, error)),
         };
-        let mut columns: Vec<(&str, Vec<&str>)> = Vec::new();
-        for line in listing.lines().filter(|line| !line.trim().is_empty()) {
-            let (pane_id, left) = line.split_once('|').ok_or_else(|| {
-                MultiplexerError::new(format!("unexpected tmux list-panes output: {listing:?}"))
-            })?;
-            match columns
-                .iter_mut()
-                .find(|(column_left, _)| *column_left == left)
-            {
-                Some((_, panes)) => panes.push(pane_id),
-                None => columns.push((left, vec![pane_id])),
+        let invalid =
+            || MultiplexerError::new(format!("unexpected tmux list-panes output: {listing:?}"));
+        let mut panes = Vec::new();
+        let mut window_height = None;
+        for line in listing.lines() {
+            let [pane_id, x, y, width, height, rows] = line.split('|').collect::<Vec<_>>()[..]
+            else {
+                return Err(invalid());
+            };
+            let number = |field: &str| field.parse::<i64>().map_err(|_| invalid());
+            let rows = number(rows)?;
+            if !tmux_id(pane_id, '%') || window_height.is_some_and(|previous| previous != rows) {
+                return Err(invalid());
             }
+            window_height = Some(rows);
+            panes.push(PaneRect {
+                pane_id: pane_id.to_owned(),
+                rect: Rect::new(number(x)?, number(y)?, number(width)?, number(height)?)?,
+            });
         }
-        for (_, panes) in columns.iter().filter(|(_, panes)| panes.len() >= 2) {
-            self.core.run(
-                &self
-                    .core
-                    .argv(&["tmux", "select-layout", "-E", "-t", panes[0]]),
-            )?;
+        let width = panes
+            .iter()
+            .map(|pane| pane.rect.right())
+            .max()
+            .ok_or_else(invalid)?;
+        let area = Rect::new(0, 0, width, window_height.expect("the layout has a pane"))?;
+        Ok(Some(WindowLayout {
+            area,
+            panes,
+            gap: 1,
+        }))
+    }
+
+    fn equalize_window(
+        &self,
+        window_id: &str,
+        managed: &[String],
+        director: Option<&str>,
+        changed_pane: Option<&str>,
+    ) -> Result<(), MultiplexerError> {
+        let Some(layout) = self.read_window_layout(window_id)? else {
+            return if managed.is_empty() {
+                Ok(())
+            } else {
+                Err(MultiplexerError::new(format!(
+                    "missing tmux window {window_id}"
+                )))
+            };
+        };
+        layout.fully_managed(managed)?;
+        let columns = layout.columns(director)?;
+        for column in columns.iter().filter(|column| {
+            column.len() >= 2
+                && changed_pane
+                    .is_none_or(|changed| column.iter().any(|pane| pane.pane_id == changed))
+        }) {
+            self.core.run(&self.core.argv(&[
+                "tmux",
+                "select-layout",
+                "-E",
+                "-t",
+                &column[0].pane_id,
+            ]))?;
         }
         Ok(())
     }
+}
+
+fn tmux_id(id: &str, prefix: char) -> bool {
+    id.strip_prefix(prefix).is_some_and(|digits| {
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::multiplexer::test_support::{FakeRunner, words};
-    use ColumnSide::{Left, Right};
+    use crate::multiplexer::{ColumnSplit, ColumnTarget};
 
-    const LIST_FORMAT: &str = "#{pane_id}|#{pane_left}";
+    const LIST_FORMAT: &str =
+        "#{pane_id}|#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}|#{window_height}";
+    const CONTEXT_FORMAT: &str = "#{session_name}|#{window_id}|#{pane_id}";
 
     fn on_server(runner: Rc<FakeRunner>) -> TmuxMultiplexer {
         TmuxMultiplexer::for_server(runner, "/sock")
@@ -405,16 +495,13 @@ mod tests {
     fn window_reads_target_concrete_ids_and_preserve_name_bytes() {
         let runner = FakeRunner::with_binary("tmux");
         let mux = on_server(runner.clone());
-        runner.respond(Ok("40\n".into()));
-        assert_eq!(mux.window_height("@1", &argv(&["%2"])).unwrap(), 40);
         runner.respond(Ok("@1|a|b\r\nc\n".into()));
         assert_eq!(mux.window_name("@1").unwrap(), "a|b\r\nc");
         assert_eq!(
             runner.run_argvs(),
-            [
-                words("tmux -S /sock display-message -p -t @1 #{window_height}"),
-                words("tmux -S /sock display-message -p -t @1 #{window_id}|#{window_name}"),
-            ]
+            [words(
+                "tmux -S /sock display-message -p -t @1 #{window_id}|#{window_name}"
+            ),]
         );
         runner.respond(Ok("@2|a|b\r\nc\n".into()));
         assert!(mux.window_name("@1").is_err());
@@ -423,8 +510,6 @@ mod tests {
             let result = mux.window_name("@1").ok();
             assert_eq!(result.as_deref(), expected, "{reply:?}");
         }
-        runner.respond(Ok("0".into()));
-        assert!(mux.window_height("@1", &[]).is_err());
     }
 
     fn new_window() -> PaneTarget {
@@ -435,70 +520,78 @@ mod tests {
     }
 
     #[test]
-    fn creation_targets_the_column_or_new_window_and_equalizes_after_title_failure() {
-        let column = |side, panes| {
-            PaneTarget::Column(ColumnTarget {
-                window_id: "@1".into(),
-                side,
-                column_panes: words(panes),
-                other_panes: words("%0 %9"),
-            })
-        };
-        let cases = [
-            (
-                column(Right, "%1 %2"),
-                "split-window -v -d -t %2 -P -F #{pane_id}",
-                "%3",
-                "@1",
-            ),
-            (
-                column(Right, ""),
-                "split-window -h -f -l 50% -d -t %0 -P -F #{pane_id}",
-                "%3",
-                "@1",
-            ),
-            (
-                column(Left, ""),
-                "split-window -h -f -b -l 50% -d -t %0 -P -F #{pane_id}",
-                "%3",
-                "@1",
-            ),
-            (
-                new_window(),
-                "new-window -d -t main: -n worker -c /wd -P -F #{window_id}|#{pane_id}",
-                "@4|%3",
-                "@4",
-            ),
-        ];
-        for (target, create, reply, window) in cases {
-            let runner = FakeRunner::with_binary("tmux");
-            runner.respond(Ok(reply.into()));
-            if window == "@4" {
-                runner.respond(failed("title denied"));
-            } else {
-                runner.succeed(1);
-            }
-            runner.respond(Ok("%0|0\n%1|60\n%2|0\n%3|60".into()));
-            runner.succeed(2);
-            let spawned = on_server(runner.clone())
-                .spawn_member_pane(&target, "title", "/wd", &argv(&["run", "two words"]))
-                .unwrap();
-            assert_eq!(spawned.pane_id, "%3", "{create}");
-            assert_eq!(spawned.window_id, window, "{create}");
-            let mut command = words(&format!("tmux -S /sock {create} run"));
-            command.push("two words".into());
-            assert_eq!(
-                runner.run_argvs(),
-                [
-                    command,
-                    words("tmux -S /sock select-pane -t %3 -T title"),
-                    tmux(&["list-panes", "-t", window, "-F", LIST_FORMAT]),
-                    words("tmux -S /sock select-layout -E -t %0"),
-                    words("tmux -S /sock select-layout -E -t %1"),
-                ],
-                "{create}"
-            );
-        }
+    fn new_window_preserves_argv_and_succeeds_after_title_failure() {
+        let runner = FakeRunner::with_binary("tmux");
+        runner.respond(Ok("@4|%3".into()));
+        runner.respond(Ok("main|@4|%3".into()));
+        runner.respond(failed("title denied"));
+        let spawned = on_server(runner.clone())
+            .spawn_member_pane(&new_window(), "title", "/wd", &argv(&["run", "two words"]))
+            .unwrap();
+        assert_eq!(spawned.pane_id, "%3");
+        assert_eq!(spawned.window_id, "@4");
+        let mut command = words(
+            "tmux -S /sock new-window -d -t main: -n worker -c /wd -P -F #{window_id}|#{pane_id} run",
+        );
+        command.push("two words".into());
+        assert_eq!(
+            runner.run_argvs(),
+            [
+                command,
+                tmux(&["display-message", "-p", "-t", "%3", CONTEXT_FORMAT]),
+                tmux(&["select-pane", "-t", "%3", "-T", "title"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn existing_column_revalidates_the_bottom_and_equalizes_only_its_stack() {
+        let column = PaneTarget::Column(ColumnTarget {
+            session: "main".into(),
+            window_id: "@1".into(),
+            managed_panes: words("%0 %2 %1"),
+            director_pane: Some("%0".into()),
+            split: ColumnSplit::Below("%2".into()),
+        });
+        let layout = tmux(&["list-panes", "-t", "@1", "-F", LIST_FORMAT]);
+        let identity = tmux(&["display-message", "-p", "-t", "%0", CONTEXT_FORMAT]);
+        let original = "%0|0|0|60|51|51\n%2|61|26|59|25|51\n%1|61|0|59|25|51\n";
+        let changed = "%0|0|0|60|51|51\n%1|61|26|59|25|51\n%2|61|0|59|25|51\n";
+        let runner = FakeRunner::with_binary("tmux");
+        runner.respond(Ok("main|@1|%0".into()));
+        runner.respond(Ok(changed.into()));
+        let error = on_server(runner.clone())
+            .spawn_member_pane(&column, "title", "/wd", &argv(&["run"]))
+            .unwrap_err();
+        assert_eq!(error.into_pane_cleanup(), None);
+        assert_eq!(runner.run_argvs(), [identity.clone(), layout.clone()]);
+
+        let runner = FakeRunner::with_binary("tmux");
+        runner.respond(Ok("main|@1|%0".into()));
+        runner.respond(Ok(original.into()));
+        runner.respond(Ok("%3".into()));
+        runner.respond(Ok("main|@1|%3".into()));
+        runner.succeed(1);
+        runner.respond(Ok(
+            "%0|0|0|60|51|51\n%1|61|0|59|25|51\n%2|61|26|59|12|51\n%3|61|39|59|12|51\n".into(),
+        ));
+        runner.succeed(1);
+        let spawned = on_server(runner.clone())
+            .spawn_member_pane(&column, "title", "/wd", &argv(&["run"]))
+            .unwrap();
+        assert_eq!(spawned.pane_id, "%3");
+        assert_eq!(
+            runner.run_argvs(),
+            [
+                identity,
+                layout.clone(),
+                words("tmux -S /sock split-window -v -d -t %2 -P -F #{pane_id} run"),
+                tmux(&["display-message", "-p", "-t", "%3", CONTEXT_FORMAT]),
+                tmux(&["select-pane", "-t", "%3", "-T", "title"]),
+                layout,
+                tmux(&["select-layout", "-E", "-t", "%1"]),
+            ]
+        );
     }
 
     #[test]
@@ -527,11 +620,11 @@ mod tests {
         runner.respond(failed("can't find pane: %7"));
         mux.close_pane("%7").unwrap();
         runner.respond(failed("denied"));
-        assert!(mux.kill_pane("%7", "@4").is_err());
+        assert!(mux.close_pane("%7").is_err());
         runner.respond(failed("can't find window: @4"));
-        mux.restore_after_close("@4").unwrap();
+        mux.restore_after_close("@4", &[], None).unwrap();
         runner.respond(failed("denied"));
-        assert!(mux.restore_after_close("@4").is_err());
+        assert!(mux.restore_after_close("@4", &words("%20"), None).is_err());
     }
 
     #[test]
@@ -541,10 +634,11 @@ mod tests {
         let mux = on_server(runner.clone());
         mux.close_pane("%7").unwrap();
         assert_eq!(runner.run_argvs(), vec![tmux(&["kill-pane", "-t", "%7"])]);
-        let mixed = "%20|0\r\n%21|0\n%22|61\n";
+        let mixed = "%20|0|0|60|25|51\r\n%21|0|26|60|25|51\n%22|61|0|59|51|51\n";
         runner.respond(Ok(mixed.into()));
         runner.succeed(1);
-        mux.restore_after_close("@4").unwrap();
+        mux.restore_after_close("@4", &words("%20 %21 %22"), None)
+            .unwrap();
         assert_eq!(
             runner.run_argvs()[1..],
             [
@@ -553,9 +647,11 @@ mod tests {
             ]
         );
         let previous = runner.run_argvs().len();
-        let malformed = "%20\n%21\n";
-        runner.respond(Ok(malformed.into()));
-        assert!(mux.restore_after_close("@4").is_err());
+        runner.respond(Ok(mixed.into()));
+        assert!(
+            mux.restore_after_close("@4", &words("%20 %21"), None)
+                .is_err()
+        );
         assert_eq!(
             runner.run_argvs()[previous..],
             [tmux(&["list-panes", "-t", "@4", "-F", LIST_FORMAT])]

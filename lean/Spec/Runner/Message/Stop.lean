@@ -30,12 +30,11 @@ private def stopFailure (stamp : Option String) : Messaging.Failure :=
 private theorem stop_rows_changed (projection : MessageProjection) (before : State)
     (r : Queue.Reservation) (stamp : Option String) {after : List Storage.MessageRow}
     (stored : stopQueue before.queued r stamp = .ok after) : before.queued ≠ after := by
-  obtain ⟨time, reserved, changed⟩ := Queue.stop_projects projection.creationTimestamps
-    projection.creationShift projection.reservationTime (projection.owner before.scenario.owner)
+  obtain ⟨time, reserved, changed⟩ := Queue.stop_projects (projection.owner before.scenario.owner)
     r stamp (before.queueSnapshot r.recipient) stored
   intro same
   rw [← same] at changed
-  have atId := congrFun changed ((r.plan (projection.owner before.scenario.owner) projection.reservationTime).id)
+  have atId := congrFun changed ((r.plan (projection.owner before.scenario.owner)).id)
   rw [reserved] at atId
   simp [Messaging.put] at atId
 
@@ -93,8 +92,6 @@ private theorem stop_committed_advance (projection : MessageProjection) (before 
     (sameMessages : after.messages = before.messages) (source : before.messagePhase = stopSource r stamp)
     (destination : after.messagePhase = if result = .committed then .idle else .fenced)
     (verified : turn.owner = .verified before.scenario.owner)
-    (covered : ∀ row ∈ Messaging.sqlQueue r.recipient before.queued,
-      row.createdAt ∈ projection.creationTimestamps)
     (validated : Queue.validate before.queued r = .ok ())
     (stored : stopQueue before.queued r stamp = .ok after.queued)
     (persisted : result.didCommit = true) :
@@ -118,16 +115,14 @@ private theorem stop_committed_advance (projection : MessageProjection) (before 
     have zero : observation.zeroBytes = true := rfl
     simp [MessageProjection.eventsAt, messageMicrostep, guard, database, recipient, changed,
       stopAction, stopSource, MessageProjection.phase]
-    let moved := fun ack => MessageMove.release projection.key projection.creationTimestamps
-        projection.creationShift projection.reservationTime owner r observation ack
-        (records := before.writes) target owns zero (before.queueSnapshot _) covered validated stored
+    let moved := fun ack => MessageMove.release projection.key owner r observation ack
+        (records := before.writes) target owns zero (before.queueSnapshot _) validated stored
     first | exact moved .confirmed | exact moved .lost
   | some atTime =>
     simp [MessageProjection.eventsAt, messageMicrostep, guard, database, recipient, changed,
       stopAction, stopSource, MessageProjection.phase]
-    let moved := fun ack => MessageMove.interrupt projection.key projection.creationTimestamps
-        projection.creationShift projection.reservationTime owner r observation atTime ack
-        (records := before.writes) target owns (before.queueSnapshot _) covered validated stored
+    let moved := fun ack => MessageMove.interrupt projection.key owner r observation atTime ack
+        (records := before.writes) target owns (before.queueSnapshot _) validated stored
     first | exact moved .confirmed | exact moved .lost
 
 theorem stopNotification_advance (projection : MessageProjection) (state : State) (turn : Turn)
@@ -141,8 +136,6 @@ theorem stopNotification_advance (projection : MessageProjection) (state : State
       some (active.reservation, active.effective))
     (_frozen : state.frozen.map (·.reservation) = some active.reservation)
     (validated : Queue.validate state.queued active.reservation = .ok ())
-    (covered : ∀ row ∈ Messaging.sqlQueue active.reservation.recipient state.queued,
-      row.createdAt ∈ projection.creationTimestamps)
     (knownWrite : unknown = true → active.attemptedAt.isSome = true → active.effective = true) :
     projection.Advance state (stopNotification state turn active unknown).1 := by
   have source : state.messagePhase = if active.effective then .writing active.reservation
@@ -257,7 +250,7 @@ theorem stopNotification_advance (projection : MessageProjection) (state : State
       projection.Advance sent.state (journal sent.state after turn action effect) ∧
         after.scenario = sent.state.scenario := by
     exact ⟨stop_committed_advance projection sent.state after turn active.reservation attempt result effect
-      database recipient target sameScenario sameWrites sameMessages selected phase verified covered validated
+      database recipient target sameScenario sameWrites sameMessages selected phase verified validated
       (storedAs.symm.trans stored) persisted, sameScenario⟩
   apply finish
   apply occupied

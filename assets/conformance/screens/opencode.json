@@ -2,16 +2,16 @@
   "backend": "opencode",
   "citations": {
     "notification/member": [
-      "opencode-2.5.1-notification-member-tmux-380-inline",
-      "opencode-2.5.1-notification-member-tmux-381-fetch",
-      "opencode-2.5.1-notification-member-herdr-380-inline",
-      "opencode-2.5.1-notification-member-herdr-381-fetch"
+      "opencode-2.5.1-fetch-notice-member-tmux-380",
+      "opencode-2.5.1-fetch-notice-member-tmux-381",
+      "opencode-2.5.1-fetch-notice-member-herdr-380",
+      "opencode-2.5.1-fetch-notice-member-herdr-381"
     ],
     "notification/director": [
-      "opencode-2.5.1-notification-director-tmux-380-inline",
-      "opencode-2.5.1-notification-director-tmux-381-fetch",
-      "opencode-2.5.1-notification-director-herdr-380-inline",
-      "opencode-2.5.1-notification-director-herdr-381-fetch"
+      "opencode-2.5.1-fetch-notice-director-tmux-380",
+      "opencode-2.5.1-fetch-notice-director-tmux-381",
+      "opencode-2.5.1-fetch-notice-director-herdr-380",
+      "opencode-2.5.1-fetch-notice-director-herdr-381"
     ],
     "rule/opencode-reject-reason": [
       "opencode-2.1.4-deny-pre-stage-3",
@@ -61485,16 +61485,6 @@
           "reason": "reviewed_privacy"
         }
       ],
-      "notification_evidence": {
-        "role": "director",
-        "multiplexer": "tmux",
-        "kind": "inline",
-        "message_id": 1,
-        "sender_id": 2,
-        "body_scalars": 309,
-        "inline_scalars": 380,
-        "literal": "[cafleet #1 from #2] resume your work if something was running | body: SCREEN_DIRECTOR_380_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdef END"
-      },
       "cell_styles": [
         {
           "row": 10,
@@ -61880,16 +61870,6 @@
           "reason": "reviewed_privacy"
         }
       ],
-      "notification_evidence": {
-        "role": "director",
-        "multiplexer": "tmux",
-        "kind": "fetch",
-        "message_id": 2,
-        "sender_id": 2,
-        "body_scalars": 311,
-        "inline_scalars": 381,
-        "literal": "[cafleet #2 from #2] resume your work if something was running | fetch"
-      },
       "cell_styles": [
         {
           "row": 25,
@@ -62155,16 +62135,6 @@
           "reason": "reviewed_privacy"
         }
       ],
-      "notification_evidence": {
-        "role": "member",
-        "multiplexer": "tmux",
-        "kind": "inline",
-        "message_id": 3,
-        "sender_id": 1,
-        "body_scalars": 309,
-        "inline_scalars": 380,
-        "literal": "[cafleet #3 from #1] resume your work if something was running | body: SCREEN_MEMBER_380_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefgh END"
-      },
       "cell_styles": [
         {
           "row": 16,
@@ -62562,16 +62532,6 @@
           "reason": "reviewed_privacy"
         }
       ],
-      "notification_evidence": {
-        "role": "member",
-        "multiplexer": "tmux",
-        "kind": "fetch",
-        "message_id": 4,
-        "sender_id": 1,
-        "body_scalars": 311,
-        "inline_scalars": 381,
-        "literal": "[cafleet #4 from #1] resume your work if something was running | fetch"
-      },
       "cell_styles": [
         {
           "row": 31,
@@ -62818,16 +62778,6 @@
           "reason": "reviewed_privacy"
         }
       ],
-      "notification_evidence": {
-        "role": "director",
-        "multiplexer": "herdr",
-        "kind": "inline",
-        "message_id": 1,
-        "sender_id": 2,
-        "body_scalars": 309,
-        "inline_scalars": 380,
-        "literal": "[cafleet #1 from #2] resume your work if something was running | body: SCREEN_DIRECTOR_380_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdef END"
-      },
       "multiplexer": "herdr",
       "cell_styles": [
         {
@@ -63213,16 +63163,6 @@
           "reason": "reviewed_privacy"
         }
       ],
-      "notification_evidence": {
-        "role": "director",
-        "multiplexer": "herdr",
-        "kind": "fetch",
-        "message_id": 2,
-        "sender_id": 2,
-        "body_scalars": 311,
-        "inline_scalars": 381,
-        "literal": "[cafleet #2 from #2] resume your work if something was running | fetch"
-      },
       "multiplexer": "herdr",
       "cell_styles": [
         {
@@ -63528,16 +63468,6 @@
           "reason": "reviewed_privacy"
         }
       ],
-      "notification_evidence": {
-        "role": "member",
-        "multiplexer": "herdr",
-        "kind": "inline",
-        "message_id": 3,
-        "sender_id": 1,
-        "body_scalars": 309,
-        "inline_scalars": 380,
-        "literal": "[cafleet #3 from #1] resume your work if something was running | body: SCREEN_MEMBER_380_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefgh END"
-      },
       "cell_styles": [
         {
           "row": 1,
@@ -63952,16 +63882,6 @@
           "reason": "reviewed_privacy"
         }
       ],
-      "notification_evidence": {
-        "role": "member",
-        "multiplexer": "herdr",
-        "kind": "fetch",
-        "message_id": 4,
-        "sender_id": 1,
-        "body_scalars": 311,
-        "inline_scalars": 381,
-        "literal": "[cafleet #4 from #1] resume your work if something was running | fetch"
-      },
       "cell_styles": [
         {
           "row": 1,
@@ -64187,6 +64107,2286 @@
           ]
         },
         "answers": {}
+      }
+    },
+    "opencode-2.5.1-fetch-notice-director-tmux-380": {
+      "alternate_screen": false,
+      "cell_styles": [
+        {
+          "bold": false,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "b": 254,
+            "g": 153,
+            "kind": "rgb",
+            "r": 118
+          },
+          "inverse": false,
+          "row": 9,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 72,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 9,
+          "start_col": 1
+        },
+        {
+          "bold": false,
+          "end_col": 5,
+          "faint": false,
+          "foreground": {
+            "b": 254,
+            "g": 153,
+            "kind": "rgb",
+            "r": 118
+          },
+          "inverse": false,
+          "row": 11,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 8,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 11,
+          "start_col": 5
+        },
+        {
+          "bold": false,
+          "end_col": 14,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 11,
+          "start_col": 8
+        },
+        {
+          "bold": false,
+          "end_col": 48,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 11,
+          "start_col": 14
+        },
+        {
+          "bold": false,
+          "end_col": 54,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 11,
+          "start_col": 48
+        },
+        {
+          "bold": false,
+          "end_col": 59,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 11,
+          "start_col": 54
+        }
+      ],
+      "cols": 129,
+      "cursor_col": 72,
+      "cursor_row": 9,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "┃ [cafleet #1 from #2] resume your work if something was running | fetch",
+        "",
+        "Build · SCREEN · 2 (0%) · OpenCode Go · $0.00 · ctrl+p menu",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        ""
+      ],
+      "rows": 46,
+      "masked_rows": [
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 7,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #1 from #2] resume your work if something was running | fetch"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      },
+      "native_version": "2.5.1",
+      "screen_seq": 125,
+      "notification_evidence": {
+        "role": "director",
+        "multiplexer": "tmux",
+        "message_id": 1,
+        "sender_id": 2,
+        "body_scalars": 380,
+        "literal": "[cafleet #1 from #2] resume your work if something was running | fetch",
+        "body_boundary_scalars": 380
+      }
+    },
+    "opencode-2.5.1-fetch-notice-director-tmux-381": {
+      "alternate_screen": false,
+      "cell_styles": [
+        {
+          "bold": false,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "b": 254,
+            "g": 153,
+            "kind": "rgb",
+            "r": 118
+          },
+          "inverse": false,
+          "row": 21,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 72,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 21,
+          "start_col": 1
+        },
+        {
+          "bold": false,
+          "end_col": 5,
+          "faint": false,
+          "foreground": {
+            "b": 254,
+            "g": 153,
+            "kind": "rgb",
+            "r": 118
+          },
+          "inverse": false,
+          "row": 23,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 8,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 23,
+          "start_col": 5
+        },
+        {
+          "bold": false,
+          "end_col": 14,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 23,
+          "start_col": 8
+        },
+        {
+          "bold": false,
+          "end_col": 48,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 23,
+          "start_col": 14
+        },
+        {
+          "bold": false,
+          "end_col": 54,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 23,
+          "start_col": 48
+        },
+        {
+          "bold": false,
+          "end_col": 59,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 23,
+          "start_col": 54
+        }
+      ],
+      "cols": 129,
+      "cursor_col": 72,
+      "cursor_row": 21,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "┃ [cafleet #2 from #2] resume your work if something was running | fetch",
+        "",
+        "Build · SCREEN · 2 (0%) · OpenCode Go · $0.00 · ctrl+p menu",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        ""
+      ],
+      "rows": 46,
+      "masked_rows": [
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 7,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 11,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 13,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 19,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #2 from #2] resume your work if something was running | fetch"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      },
+      "native_version": "2.5.1",
+      "screen_seq": 154,
+      "notification_evidence": {
+        "role": "director",
+        "multiplexer": "tmux",
+        "message_id": 2,
+        "sender_id": 2,
+        "body_scalars": 381,
+        "literal": "[cafleet #2 from #2] resume your work if something was running | fetch",
+        "body_boundary_scalars": 380
+      }
+    },
+    "opencode-2.5.1-fetch-notice-member-tmux-380": {
+      "alternate_screen": false,
+      "cell_styles": [
+        {
+          "bold": false,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "b": 108,
+            "g": 108,
+            "kind": "rgb",
+            "r": 239
+          },
+          "inverse": false,
+          "row": 24,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 72,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 24,
+          "start_col": 1
+        },
+        {
+          "bold": false,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 108,
+            "g": 108,
+            "kind": "rgb",
+            "r": 239
+          },
+          "inverse": false,
+          "row": 26,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 14,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 26,
+          "start_col": 11
+        },
+        {
+          "bold": false,
+          "end_col": 20,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 26,
+          "start_col": 14
+        },
+        {
+          "bold": false,
+          "end_col": 54,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 26,
+          "start_col": 20
+        },
+        {
+          "bold": false,
+          "end_col": 60,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 26,
+          "start_col": 54
+        },
+        {
+          "bold": false,
+          "end_col": 65,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 26,
+          "start_col": 60
+        }
+      ],
+      "cols": 130,
+      "cursor_col": 72,
+      "cursor_row": 24,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "┃ [cafleet #3 from #1] resume your work if something was running | fetch",
+        "",
+        "cafleet-ask · SCREEN · 2 (0%) · OpenCode Go · $0.00 · ctrl+p menu",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        ""
+      ],
+      "rows": 46,
+      "masked_rows": [
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 7,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 11,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 22,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #3 from #1] resume your work if something was running | fetch"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      },
+      "native_version": "2.5.1",
+      "screen_seq": 184,
+      "notification_evidence": {
+        "role": "member",
+        "multiplexer": "tmux",
+        "message_id": 3,
+        "sender_id": 1,
+        "body_scalars": 380,
+        "literal": "[cafleet #3 from #1] resume your work if something was running | fetch",
+        "body_boundary_scalars": 380
+      }
+    },
+    "opencode-2.5.1-fetch-notice-member-tmux-381": {
+      "alternate_screen": false,
+      "cell_styles": [
+        {
+          "bold": false,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "b": 108,
+            "g": 108,
+            "kind": "rgb",
+            "r": 239
+          },
+          "inverse": false,
+          "row": 36,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 72,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 36,
+          "start_col": 1
+        },
+        {
+          "bold": false,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 108,
+            "g": 108,
+            "kind": "rgb",
+            "r": 239
+          },
+          "inverse": false,
+          "row": 38,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 14,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 38,
+          "start_col": 11
+        },
+        {
+          "bold": false,
+          "end_col": 20,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 38,
+          "start_col": 14
+        },
+        {
+          "bold": false,
+          "end_col": 54,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 38,
+          "start_col": 20
+        },
+        {
+          "bold": false,
+          "end_col": 60,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 38,
+          "start_col": 54
+        },
+        {
+          "bold": false,
+          "end_col": 65,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 38,
+          "start_col": 60
+        }
+      ],
+      "cols": 130,
+      "cursor_col": 72,
+      "cursor_row": 36,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "┃ [cafleet #4 from #1] resume your work if something was running | fetch",
+        "",
+        "cafleet-ask · SCREEN · 2 (0%) · OpenCode Go · $0.00 · ctrl+p menu",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        ""
+      ],
+      "rows": 46,
+      "masked_rows": [
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 7,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 11,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 22,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 24,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 26,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 28,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 30,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 32,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 34,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #4 from #1] resume your work if something was running | fetch"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      },
+      "native_version": "2.5.1",
+      "screen_seq": 215,
+      "notification_evidence": {
+        "role": "member",
+        "multiplexer": "tmux",
+        "message_id": 4,
+        "sender_id": 1,
+        "body_scalars": 381,
+        "literal": "[cafleet #4 from #1] resume your work if something was running | fetch",
+        "body_boundary_scalars": 380
+      }
+    },
+    "opencode-2.5.1-fetch-notice-director-herdr-380": {
+      "alternate_screen": null,
+      "cell_styles": [
+        {
+          "bold": false,
+          "end_col": 231,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 8,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "b": 254,
+            "g": 153,
+            "kind": "rgb",
+            "r": 118
+          },
+          "inverse": false,
+          "row": 9,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 231,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 9,
+          "start_col": 1
+        },
+        {
+          "bold": false,
+          "end_col": 231,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 10,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 5,
+          "faint": false,
+          "foreground": {
+            "b": 254,
+            "g": 153,
+            "kind": "rgb",
+            "r": 118
+          },
+          "inverse": false,
+          "row": 11,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 8,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 11,
+          "start_col": 5
+        },
+        {
+          "bold": false,
+          "end_col": 14,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 11,
+          "start_col": 8
+        },
+        {
+          "bold": false,
+          "end_col": 48,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 11,
+          "start_col": 14
+        },
+        {
+          "bold": false,
+          "end_col": 54,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 11,
+          "start_col": 48
+        },
+        {
+          "bold": false,
+          "end_col": 59,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 11,
+          "start_col": 54
+        },
+        {
+          "bold": false,
+          "end_col": 231,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 11,
+          "start_col": 59
+        }
+      ],
+      "cols": 231,
+      "cursor_col": null,
+      "cursor_row": null,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "┃ [cafleet #1 from #2] resume your work if something was running | fetch",
+        "",
+        "Build · SCREEN · 2 (0%) · OpenCode Go · $0.00 · ctrl+p menu",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        ""
+      ],
+      "rows": 43,
+      "multiplexer": "herdr",
+      "masked_rows": [
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 7,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #1 from #2] resume your work if something was running | fetch"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      },
+      "native_version": "2.5.1",
+      "screen_seq": 110,
+      "notification_evidence": {
+        "role": "director",
+        "multiplexer": "herdr",
+        "message_id": 1,
+        "sender_id": 2,
+        "body_scalars": 380,
+        "literal": "[cafleet #1 from #2] resume your work if something was running | fetch",
+        "body_boundary_scalars": 380
+      }
+    },
+    "opencode-2.5.1-fetch-notice-director-herdr-381": {
+      "alternate_screen": null,
+      "cell_styles": [
+        {
+          "bold": false,
+          "end_col": 231,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 20,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "b": 254,
+            "g": 153,
+            "kind": "rgb",
+            "r": 118
+          },
+          "inverse": false,
+          "row": 21,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 231,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 21,
+          "start_col": 1
+        },
+        {
+          "bold": false,
+          "end_col": 231,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 22,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 5,
+          "faint": false,
+          "foreground": {
+            "b": 254,
+            "g": 153,
+            "kind": "rgb",
+            "r": 118
+          },
+          "inverse": false,
+          "row": 23,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 8,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 23,
+          "start_col": 5
+        },
+        {
+          "bold": false,
+          "end_col": 14,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 23,
+          "start_col": 8
+        },
+        {
+          "bold": false,
+          "end_col": 48,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 23,
+          "start_col": 14
+        },
+        {
+          "bold": false,
+          "end_col": 54,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 23,
+          "start_col": 48
+        },
+        {
+          "bold": false,
+          "end_col": 59,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 23,
+          "start_col": 54
+        },
+        {
+          "bold": false,
+          "end_col": 231,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 23,
+          "start_col": 59
+        }
+      ],
+      "cols": 231,
+      "cursor_col": null,
+      "cursor_row": null,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "┃ [cafleet #2 from #2] resume your work if something was running | fetch",
+        "",
+        "Build · SCREEN · 2 (0%) · OpenCode Go · $0.00 · ctrl+p menu",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        ""
+      ],
+      "rows": 43,
+      "multiplexer": "herdr",
+      "masked_rows": [
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 7,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 11,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 13,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 19,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #2 from #2] resume your work if something was running | fetch"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      },
+      "native_version": "2.5.1",
+      "screen_seq": 135,
+      "notification_evidence": {
+        "role": "director",
+        "multiplexer": "herdr",
+        "message_id": 2,
+        "sender_id": 2,
+        "body_scalars": 381,
+        "literal": "[cafleet #2 from #2] resume your work if something was running | fetch",
+        "body_boundary_scalars": 380
+      }
+    },
+    "opencode-2.5.1-fetch-notice-member-herdr-380": {
+      "alternate_screen": null,
+      "cell_styles": [
+        {
+          "bold": false,
+          "end_col": 231,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 24,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "b": 108,
+            "g": 108,
+            "kind": "rgb",
+            "r": 239
+          },
+          "inverse": false,
+          "row": 25,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 231,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 25,
+          "start_col": 1
+        },
+        {
+          "bold": false,
+          "end_col": 231,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 26,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 108,
+            "g": 108,
+            "kind": "rgb",
+            "r": 239
+          },
+          "inverse": false,
+          "row": 27,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 14,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 27,
+          "start_col": 11
+        },
+        {
+          "bold": false,
+          "end_col": 20,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 27,
+          "start_col": 14
+        },
+        {
+          "bold": false,
+          "end_col": 54,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 27,
+          "start_col": 20
+        },
+        {
+          "bold": false,
+          "end_col": 60,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 27,
+          "start_col": 54
+        },
+        {
+          "bold": false,
+          "end_col": 65,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 27,
+          "start_col": 60
+        },
+        {
+          "bold": false,
+          "end_col": 231,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 27,
+          "start_col": 65
+        }
+      ],
+      "cols": 231,
+      "cursor_col": null,
+      "cursor_row": null,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "┃ [cafleet #3 from #1] resume your work if something was running | fetch",
+        "",
+        "cafleet-ask · SCREEN · 2 (0%) · OpenCode Go · $0.00 · ctrl+p menu",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        ""
+      ],
+      "rows": 43,
+      "multiplexer": "herdr",
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 7,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 13,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 19,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 21,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 23,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #3 from #1] resume your work if something was running | fetch"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      },
+      "native_version": "2.5.1",
+      "screen_seq": 164,
+      "notification_evidence": {
+        "role": "member",
+        "multiplexer": "herdr",
+        "message_id": 3,
+        "sender_id": 1,
+        "body_scalars": 380,
+        "literal": "[cafleet #3 from #1] resume your work if something was running | fetch",
+        "body_boundary_scalars": 380
+      }
+    },
+    "opencode-2.5.1-fetch-notice-member-herdr-381": {
+      "alternate_screen": null,
+      "cell_styles": [
+        {
+          "bold": false,
+          "end_col": 231,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 36,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "b": 108,
+            "g": 108,
+            "kind": "rgb",
+            "r": 239
+          },
+          "inverse": false,
+          "row": 37,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 231,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 37,
+          "start_col": 1
+        },
+        {
+          "bold": false,
+          "end_col": 231,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 38,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 108,
+            "g": 108,
+            "kind": "rgb",
+            "r": 239
+          },
+          "inverse": false,
+          "row": 39,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 14,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 39,
+          "start_col": 11
+        },
+        {
+          "bold": false,
+          "end_col": 20,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 39,
+          "start_col": 14
+        },
+        {
+          "bold": false,
+          "end_col": 54,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 39,
+          "start_col": 20
+        },
+        {
+          "bold": false,
+          "end_col": 60,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 39,
+          "start_col": 54
+        },
+        {
+          "bold": false,
+          "end_col": 65,
+          "faint": false,
+          "foreground": {
+            "b": 128,
+            "g": 128,
+            "kind": "rgb",
+            "r": 128
+          },
+          "inverse": false,
+          "row": 39,
+          "start_col": 60
+        },
+        {
+          "bold": false,
+          "end_col": 231,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          },
+          "inverse": false,
+          "row": 39,
+          "start_col": 65
+        }
+      ],
+      "cols": 231,
+      "cursor_col": null,
+      "cursor_row": null,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "┃ [cafleet #4 from #1] resume your work if something was running | fetch",
+        "",
+        "cafleet-ask · SCREEN · 2 (0%) · OpenCode Go · $0.00 · ctrl+p menu",
+        "",
+        "",
+        ""
+      ],
+      "rows": 43,
+      "multiplexer": "herdr",
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 7,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 13,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 19,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 21,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 23,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 25,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 27,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 29,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 31,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 33,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 35,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #4 from #1] resume your work if something was running | fetch"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      },
+      "native_version": "2.5.1",
+      "screen_seq": 195,
+      "notification_evidence": {
+        "role": "member",
+        "multiplexer": "herdr",
+        "message_id": 4,
+        "sender_id": 1,
+        "body_scalars": 381,
+        "literal": "[cafleet #4 from #1] resume your work if something was running | fetch",
+        "body_boundary_scalars": 380
       }
     }
   }

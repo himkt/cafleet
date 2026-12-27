@@ -9,11 +9,7 @@ def queuedFor (recipient : Int) (row : MessageRow) : Bool :=
   row.recipient == recipient && row.status == "queued"
 
 def sqlOrder (a b : MessageRow) : Prop :=
-  a.createdAt < b.createdAt ∨ (a.createdAt = b.createdAt ∧ a.id ≤ b.id)
-
-theorem sqlOrder_binary (a b : MessageRow) : sqlOrder a b ↔
-    a.createdAt.toByteArray < b.createdAt.toByteArray ∨ (a.createdAt = b.createdAt ∧ a.id ≤ b.id) :=
-  Iff.rfl
+  a.id ≤ b.id
 
 instance (a b : MessageRow) : Decidable (sqlOrder a b) := by
   unfold sqlOrder
@@ -36,26 +32,7 @@ def SqlSelection (recipient : Int) (rows : List MessageRow) : Option MessageRow 
   | some row => row ∈ sqlQueue recipient rows ∧
       (row.previewReservedAt.isSome ∨
         ((∀ other ∈ sqlQueue recipient rows, other.previewReservedAt = none) ∧
-          ∀ other ∈ sqlQueue recipient rows, sqlOrder row other))
-
-private theorem sqlOrderRefl (row : MessageRow) : sqlOrder row row :=
-  Or.inr ⟨rfl, Int.le_refl _⟩
-
-private theorem sqlOrderTotal (a b : MessageRow) : sqlOrder a b ∨ sqlOrder b a := by
-  rcases Std.lt_trichotomy a.createdAt b.createdAt with h | h | h
-  · exact Or.inl (Or.inl h)
-  · rcases Int.le_total a.id b.id with h' | h'
-    · exact Or.inl (Or.inr ⟨h, h'⟩)
-    · exact Or.inr (Or.inr ⟨h.symm, h'⟩)
-  · exact Or.inr (Or.inl h)
-
-private theorem sqlOrderTrans {a b c : MessageRow} :
-    sqlOrder a b → sqlOrder b c → sqlOrder a c := by
-  rintro (ab | ⟨ab, ids₁⟩) (bc | ⟨bc, ids₂⟩)
-  · exact Or.inl (Std.lt_trans ab bc)
-  · exact Or.inl (bc ▸ ab)
-  · exact Or.inl (ab.symm ▸ bc)
-  · exact Or.inr ⟨ab.trans bc, Int.le_trans ids₁ ids₂⟩
+          ∀ other ∈ sqlQueue recipient rows, row.id ≤ other.id))
 
 theorem sqlHead_agrees (recipient : Int) (rows : List MessageRow) :
     SqlSelection recipient rows (sqlHead recipient rows) := by
@@ -77,8 +54,10 @@ theorem sqlHead_agrees (recipient : Int) (rows : List MessageRow) :
     have sorted : (queued.mergeSort le).Pairwise (fun a b => le a b = true) :=
       List.pairwise_mergeSort
         (le := le)
-        (fun _ _ _ ab bc => decide_eq_true (sqlOrderTrans (of_decide_eq_true ab) (of_decide_eq_true bc)))
-        (fun a b => by simpa only [le, Bool.or_eq_true, decide_eq_true_eq] using sqlOrderTotal a b) queued
+        (fun _ _ _ ab bc => decide_eq_true (Int.le_trans (of_decide_eq_true ab) (of_decide_eq_true bc)))
+        (fun a b => by
+          change (decide (a.id ≤ b.id) || decide (b.id ≤ a.id)) = true
+          rcases Int.le_total a.id b.id with order | order <;> simp [order]) queued
     change SqlSelection recipient rows ((queued.mergeSort le).head?)
     cases merged : queued.mergeSort le with
     | nil =>
@@ -95,9 +74,9 @@ theorem sqlHead_agrees (recipient : Int) (rows : List MessageRow) :
       have hm := (List.mem_mergeSort (le := le)).mpr member
       rw [merged, List.mem_cons] at hm
       rcases hm with rfl | hm
-      · exact sqlOrderRefl _
+      · exact Int.le_refl _
       · rw [merged, List.pairwise_cons] at sorted
-        exact of_decide_eq_true (sorted.1 other hm)
+        exact (of_decide_eq_true (sorted.1 other hm) : sqlOrder row other)
 
 theorem select_none_iff (recipient : Int) (rows : List MessageRow) :
     select recipient rows = none ↔ sqlQueue recipient rows = [] := by
@@ -122,7 +101,7 @@ theorem select_preserves_reserved_on_insert {recipient : Int} {rows : List Messa
     rfl
   simp [select, sqlHead, head]
 
-attribute [spec_entry] select sqlOrder sqlOrder_binary SqlSelection sqlHead_agrees select_none_iff
+attribute [spec_entry] select sqlOrder SqlSelection sqlHead_agrees select_none_iff
   select_preserves_reserved_on_insert
 
 end Messaging
@@ -215,86 +194,25 @@ def retire (rows : List MessageRow) (recipient : Int) (attempt : Option Attempt)
     let timestamp := ((attempt.filter (fun a => matchesReservation a.reservation row)).map (·.attemptedAt)).getD reservedAt
     return (replace rows (settle row .uncertain timestamp), some row.id)
 
-def timestampDomain (historyTimestamps : List String) : List String :=
-  historyTimestamps.eraseDups.mergeSort (fun a b => decide (a ≤ b))
+def projectedReservation (row : MessageRow) : Option Messaging.Reservation :=
+  row.previewReservedAt.map (fun t => ⟨t⟩)
 
-def rank (historyTimestamps : List String) (shift : Int) (timestamp : String) : Int :=
-  Int.ofNat ((timestampDomain historyTimestamps).idxOf timestamp) + shift
+def Reservation.plan (r : Reservation) (owner : Nat) : Messaging.Plan :=
+  ⟨r.recipient.toNat, owner, r.id.toNat, ⟨r.reservedAt⟩⟩
 
-private theorem rank_monotone {history : List String} {a b : String} (shift : Int)
-    (ha : a ∈ history) (hb : b ∈ history) (less : a < b) : rank history shift a < rank history shift b := by
-  let domain := timestampDomain history
-  have ha' : a ∈ domain := by simpa [domain, timestampDomain] using ha
-  have hb' : b ∈ domain := by simpa [domain, timestampDomain] using hb
-  have sorted : domain.Pairwise (· ≤ ·) := by
-    unfold domain timestampDomain
-    simpa using List.pairwise_mergeSort
-      (le := fun a b : String => decide (a ≤ b))
-      (fun _ _ _ ab bc => decide_eq_true (Std.le_trans (of_decide_eq_true ab) (of_decide_eq_true bc)))
-      (fun a b => by simpa only [Bool.or_eq_true, decide_eq_true_eq] using (Std.le_total (a := a) (b := b)))
-      history.eraseDups
-  have aIndex := List.idxOf_lt_length_of_mem ha'
-  have bIndex := List.idxOf_lt_length_of_mem hb'
-  have order : domain.idxOf a < domain.idxOf b := by
-    by_cases notLess : domain.idxOf a < domain.idxOf b
-    · exact notLess
-    have notLess : domain.idxOf b ≤ domain.idxOf a := by omega
-    rcases Nat.eq_or_lt_of_le notLess with eq | gt
-    · have equalValues : a = b := by
-        have same := congrArg (fun i => domain[i]?) eq
-        simpa [List.getElem?_eq_getElem, aIndex, bIndex, List.getElem_idxOf, eq_comm] using same
-      exact False.elim ((Std.ne_of_lt less) equalValues)
-    · have le := sorted.rel_getElem_of_lt bIndex aIndex gt
-      rw [List.getElem_idxOf, List.getElem_idxOf] at le
-      exact False.elim ((Std.not_lt_of_ge le) less)
-  unfold rank
-  change (Int.ofNat (domain.idxOf a)) + shift < (Int.ofNat (domain.idxOf b)) + shift
-  exact Int.add_lt_add_right (Int.ofNat_lt.mpr order) _
-
-theorem rank_comparison {history : List String} {a b : String} (shift : Int)
-    (ha : a ∈ history) (hb : b ∈ history) :
-    (rank history shift a < rank history shift b ↔ a < b) ∧
-    (rank history shift a = rank history shift b ↔ a = b) := by
-  refine ⟨⟨?_, rank_monotone shift ha hb⟩, ⟨?_, by rintro rfl; rfl⟩⟩
-  · intro ordered
-    rcases Std.lt_trichotomy a b with less | rfl | greater
-    · exact less
-    · omega
-    · have opposite := rank_monotone shift hb ha greater
-      omega
-
-  · intro equal
-    rcases Std.lt_trichotomy a b with less | rfl | greater
-    · have ordered := rank_monotone shift ha hb less
-      omega
-    · rfl
-    · have opposite := rank_monotone shift hb ha greater
-      omega
-
-theorem rank_prefix_stable {history : List String} (shift : Int) (timestamp : String)
-    {before after : MessageRow} (old : before.createdAt = timestamp) (new : after.createdAt = timestamp) :
-    rank history shift before.createdAt = rank history shift after.createdAt := by rw [old, new]
-
-def rankedReservation (reservationTime : String → Int) (row : MessageRow) : Option Messaging.Reservation :=
-  row.previewReservedAt.map (fun t => ⟨reservationTime t⟩)
-
-def Reservation.plan (r : Reservation) (owner : Nat) (reservationTime : String → Int) : Messaging.Plan :=
-  ⟨r.recipient.toNat, owner, r.id.toNat, ⟨reservationTime r.reservedAt⟩⟩
-
-def rankedRow (history : List String) (shift : Int) (clock : String → Int) (row : MessageRow) :
+def projectedRow (row : MessageRow) :
     Option Messaging.Row := do
   let status ← (Storage.status row.status).toOption
   let status := match status with
     | .queued => Messaging.Status.queued
     | .sent => .sent
     | .uncertain => .uncertain
-  return ⟨rank history shift row.createdAt, status, rankedReservation clock row⟩
+  return ⟨row.createdAt, status, projectedReservation row⟩
 
-def rankedRows (historyTimestamps : List String) (shift : Int) (reservationTime : String → Int)
-    (recipient : Int) (rows : List MessageRow) : Messaging.Rows :=
+def projectedRows (recipient : Int) (rows : List MessageRow) : Messaging.Rows :=
   fun id => do
     let row ← rows.find? (fun row => row.recipient == recipient && row.id == (id : Int))
-    rankedRow historyTimestamps shift reservationTime row
+    projectedRow row
 
 structure Snapshot (rows : List MessageRow) (recipient : Int) : Prop where
   uniqueId : ∀ a ∈ rows, ∀ b ∈ rows, a.id = b.id → a = b
@@ -303,13 +221,13 @@ structure Snapshot (rows : List MessageRow) (recipient : Int) : Prop where
   uniqueReservation : ∀ a ∈ Messaging.sqlQueue recipient rows, ∀ b ∈ Messaging.sqlQueue recipient rows,
     a.previewReservedAt.isSome → b.previewReservedAt.isSome → a = b
 
-theorem ranked_queued {history : List String} {shift : Int} {clock : String → Int}
-    {rows : List MessageRow} {recipient : Int} {id : Nat} {t : Int} {r : Option Messaging.Reservation} :
-    rankedRows history shift clock recipient rows id = some ⟨t, .queued, r⟩ →
+theorem projected_queued
+    {rows : List MessageRow} {recipient : Int} {id : Nat} {t : String} {r : Option Messaging.Reservation} :
+    projectedRows recipient rows id = some ⟨t, .queued, r⟩ →
       ∃ row ∈ Messaging.sqlQueue recipient rows, row.id = (id : Int) ∧
-        t = rank history shift row.createdAt ∧ r = rankedReservation clock row := by
+        t = row.createdAt ∧ r = projectedReservation row := by
   intro found
-  unfold rankedRows at found
+  unfold projectedRows at found
   cases h : rows.find? (fun row => row.recipient == recipient && row.id == (id : Int)) with
   | none => rw [h] at found; contradiction
   | some row =>
@@ -318,21 +236,21 @@ theorem ranked_queued {history : List String} {shift : Int} {clock : String → 
     have identity : row.recipient = recipient ∧ row.id = (id : Int) := by
       simpa using List.find?_some h
     by_cases queued : row.status = "queued"
-    · have fields : rank history shift row.createdAt = t ∧ rankedReservation clock row = r := by
-        simpa [queued, Storage.status, Except.toOption, rankedRow] using found
+    · have fields : row.createdAt = t ∧ projectedReservation row = r := by
+        simpa [queued, Storage.status, Except.toOption, projectedRow] using found
       exact ⟨row, by simp [Messaging.sqlQueue, Messaging.queuedFor, inRows, identity.1, queued],
         identity.2, fields.1.symm, fields.2.symm⟩
     · by_cases sent : row.status = "sent"
-      · simp [sent, Storage.status, Except.toOption, rankedRow] at found
+      · simp [sent, Storage.status, Except.toOption, projectedRow] at found
       · by_cases uncertain : row.status = "uncertain"
-        · simp [uncertain, Storage.status, Except.toOption, rankedRow] at found
-        · simp [queued, sent, uncertain, Storage.status, Except.toOption, rankedRow] at found
+        · simp [uncertain, Storage.status, Except.toOption, projectedRow] at found
+        · simp [queued, sent, uncertain, Storage.status, Except.toOption, projectedRow] at found
 
-theorem queued_ranked {history : List String} {shift : Int} {clock : String → Int}
+theorem queued_projected
     {rows : List MessageRow} {recipient : Int} {row : MessageRow} (snapshot : Snapshot rows recipient)
     (member : row ∈ Messaging.sqlQueue recipient rows) :
-    rankedRows history shift clock recipient rows row.id.toNat =
-      some ⟨rank history shift row.createdAt, .queued, rankedReservation clock row⟩ := by
+    projectedRows recipient rows row.id.toNat =
+      some ⟨row.createdAt, .queued, projectedReservation row⟩ := by
   have fields : row ∈ rows ∧ row.recipient = recipient ∧ row.status = "queued" := by
     simpa [Messaging.sqlQueue, Messaging.queuedFor] using member
   have idCast := Int.toNat_of_nonneg (Int.le_of_lt (snapshot.generated row member))
@@ -345,14 +263,12 @@ theorem queued_ranked {history : List String} {shift : Int} {clock : String → 
       have matching : other.recipient = recipient ∧ other.id = row.id := by
         simpa using List.find?_some found
       exact congrArg some (snapshot.uniqueId other (List.mem_of_find?_eq_some found) row fields.1 matching.2)
-  unfold rankedRows
+  unfold projectedRows
   rw [idCast, selected]
-  simp [fields.2.2, Storage.status, Except.toOption, rankedRow]
+  simp [fields.2.2, Storage.status, Except.toOption, projectedRow]
 
-theorem select_ranked {history : List String} (shift : Int) (clock : String → Int)
-    {recipient : Int} {rows : List MessageRow} (snapshot : Snapshot rows recipient)
-    (covered : ∀ row ∈ Messaging.sqlQueue recipient rows, row.createdAt ∈ history) :
-    Messaging.Select (rankedRows history shift clock recipient rows)
+theorem select_projected {recipient : Int} {rows : List MessageRow} (snapshot : Snapshot rows recipient) :
+    Messaging.Select (projectedRows recipient rows)
       ((Messaging.select recipient rows).map Int.toNat) := by
   have sql := Messaging.sqlHead_agrees recipient rows
   unfold Messaging.select
@@ -360,21 +276,21 @@ theorem select_ranked {history : List String} (shift : Int) (clock : String → 
   | none =>
     rw [head] at sql
     intro id time reservation found
-    obtain ⟨row, member, _⟩ := ranked_queued found
+    obtain ⟨row, member, _⟩ := projected_queued found
     have empty : Messaging.sqlQueue recipient rows = [] := sql
     rw [empty] at member
     exact List.not_mem_nil member
   | some row =>
     rw [head] at sql
     obtain ⟨member, selected⟩ := sql
-    refine ⟨rank history shift row.createdAt, rankedReservation clock row,
-      queued_ranked snapshot member, ?_, ?_⟩
+    refine ⟨row.createdAt, projectedReservation row,
+      queued_projected snapshot member, ?_, ?_⟩
     · intro id reservation reserved
       obtain ⟨time, found⟩ := reserved
-      obtain ⟨other, belongs, idMatches, _, isReserved⟩ := ranked_queued found
+      obtain ⟨other, belongs, idMatches, _, isReserved⟩ := projected_queued found
       have positive : other.previewReservedAt.isSome := by
         cases stamp : other.previewReservedAt with
-        | none => simp [rankedReservation, stamp] at isReserved
+        | none => simp [projectedReservation, stamp] at isReserved
         | some _ => rfl
       rcases selected with rowReserved | ⟨noReservation, _⟩
       · have equal := snapshot.uniqueReservation other belongs row member positive rowReserved
@@ -384,34 +300,27 @@ theorem select_ranked {history : List String} (shift : Int) (clock : String → 
       · have impossible := noReservation other belongs
         simp [impossible] at positive
     · intro noReservation id time reservation found
-      obtain ⟨other, belongs, identity, timeMatches, _⟩ := ranked_queued found
-      rcases selected with rowReserved | ⟨_, oldest⟩
+      obtain ⟨other, belongs, identity, _, _⟩ := projected_queued found
+      rcases selected with rowReserved | ⟨_, leastId⟩
       · cases stamp : row.previewReservedAt with
         | none => simp [stamp] at rowReserved
-        | some time => simp [rankedReservation, stamp] at noReservation
-      · have rankOrder := rank_comparison shift (covered row member) (covered other belongs)
-        rcases oldest other belongs with earlier | ⟨same, smaller⟩
-        · exact Or.inl (timeMatches ▸ rankOrder.1.mpr earlier)
-        · refine Or.inr ⟨timeMatches ▸ rankOrder.2.mpr same, ?_⟩
-          change row.id.toNat ≤ id
-          rw [identity] at smaller
-          exact Int.toNat_le_toNat smaller
+        | some time => simp [projectedReservation, stamp] at noReservation
+      · have smaller : row.id ≤ other.id := leastId other belongs
+        rw [identity] at smaller
+        exact Int.toNat_le_toNat smaller
 
-theorem select_ranked_iff {history : List String} (shift : Int) (clock : String → Int)
-    {recipient : Int} {rows : List MessageRow} (snapshot : Snapshot rows recipient)
-    (covered : ∀ row ∈ Messaging.sqlQueue recipient rows, row.createdAt ∈ history) (candidate : Option Nat) :
-    Messaging.Select (rankedRows history shift clock recipient rows) candidate ↔
+theorem select_projected_iff {recipient : Int} {rows : List MessageRow} (snapshot : Snapshot rows recipient) (candidate : Option Nat) :
+    Messaging.Select (projectedRows recipient rows) candidate ↔
       candidate = (Messaging.select recipient rows).map Int.toNat :=
-  ⟨fun proof => Messaging.selection_unique proof (select_ranked shift clock snapshot covered),
-    fun equal => equal ▸ select_ranked shift clock snapshot covered⟩
+  ⟨fun proof => Messaging.selection_unique proof (select_projected snapshot),
+    fun equal => equal ▸ select_projected snapshot⟩
 
-attribute [spec_entry] validate reserve release complete uncertain retire timestampDomain rank rankedRows
-  rank_comparison rank_prefix_stable Snapshot select_ranked select_ranked_iff
+attribute [spec_entry] validate reserve release complete uncertain retire projectedRows
+  Snapshot select_projected select_projected_iff
   Reservation.plan
 
-#print axioms rank_comparison
-#print axioms select_ranked
-#print axioms select_ranked_iff
+#print axioms select_projected
+#print axioms select_projected_iff
 
 end Queue
 

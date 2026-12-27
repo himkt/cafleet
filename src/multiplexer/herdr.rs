@@ -1,5 +1,5 @@
 use crate::multiplexer::BackendCore;
-use crate::multiplexer::ColumnTarget;
+use crate::multiplexer::ColumnSplit;
 use crate::multiplexer::CommandRunner;
 use crate::multiplexer::Multiplexer;
 use crate::multiplexer::MultiplexerContext;
@@ -9,7 +9,7 @@ use crate::multiplexer::PaneCleanup;
 use crate::multiplexer::PaneOwnership;
 use crate::multiplexer::PaneTarget;
 use crate::multiplexer::SpawnedPane;
-use crate::multiplexer::layout::ColumnSide;
+use crate::multiplexer::layout::{PaneRect, Rect, WindowLayout};
 use serde_json::Value;
 use std::rc::Rc;
 
@@ -97,21 +97,36 @@ fn array_field<'a>(
         .ok_or_else(|| MultiplexerError::new(format!("herdr {context} missing '{key}' field")))
 }
 
-fn layout_arrays(result: &Value) -> Result<(&[Value], &[Value]), MultiplexerError> {
-    let layout = &result["layout"];
-    Ok((
-        array_field(layout, "pane layout", "panes")?,
-        array_field(layout, "pane layout", "splits")?,
-    ))
+fn rectangle(value: &Value) -> Result<Rect, MultiplexerError> {
+    let number = |key: &str| {
+        value[key].as_i64().ok_or_else(|| {
+            MultiplexerError::new(format!("herdr pane layout missing integer {key}"))
+        })
+    };
+    Rect::new(
+        number("x")?,
+        number("y")?,
+        number("width")?,
+        number("height")?,
+    )
 }
 
-fn sort_by_y(panes: &mut [&Value]) {
-    panes.sort_by(|a, b| {
-        a["rect"]["y"]
-            .as_f64()
-            .partial_cmp(&b["rect"]["y"].as_f64())
-            .expect("layout rects carry numeric y")
-    });
+fn geometry(layout: &Value) -> Result<WindowLayout, MultiplexerError> {
+    let area = rectangle(&layout["area"])?;
+    let panes = array_field(layout, "pane layout", "panes")?
+        .iter()
+        .map(|pane| {
+            Ok(PaneRect {
+                pane_id: str_field(pane, "pane layout", "pane_id")?.to_owned(),
+                rect: rectangle(&pane["rect"])?,
+            })
+        })
+        .collect::<Result<_, MultiplexerError>>()?;
+    Ok(WindowLayout {
+        area,
+        panes,
+        gap: 0,
+    })
 }
 
 pub(crate) struct HerdrMultiplexer {
@@ -149,12 +164,29 @@ impl HerdrMultiplexer {
         }
     }
 
-    fn read_tab_layout(&self, anchor: &str) -> Result<Value, MultiplexerError> {
-        self.run_json(
+    fn read_tab_layout(
+        &self,
+        anchor: &str,
+        tab_id: &str,
+        workspace: Option<&str>,
+    ) -> Result<Value, MultiplexerError> {
+        let mut result = self.run_json(
             &self
                 .core
                 .argv(&["herdr", "pane", "layout", "--pane", anchor]),
-        )
+        )?;
+        let layout = result["layout"].take();
+        let actual_workspace = str_field(&layout, "pane layout", "workspace_id")?;
+        if actual_workspace.is_empty()
+            || workspace.is_some_and(|expected| expected != actual_workspace)
+            || str_field(&layout, "pane layout", "tab_id")? != tab_id
+            || layout["zoomed"].as_bool() == Some(true)
+        {
+            return Err(MultiplexerError::new(format!(
+                "herdr pane {anchor} returned a different or zoomed layout for tab {tab_id}"
+            )));
+        }
+        Ok(layout)
     }
 }
 
@@ -237,21 +269,20 @@ impl Multiplexer for HerdrMultiplexer {
         Ok(str_field(tab, "tab get", "label")?.to_owned())
     }
 
-    fn window_height(&self, _window_id: &str, anchors: &[String]) -> Result<i64, MultiplexerError> {
-        assert!(!anchors.is_empty(), "a window height read names an anchor");
-        let mut last_error = None;
-        for anchor in anchors {
-            let read = self.read_tab_layout(anchor).and_then(|result| {
-                result["layout"]["area"]["height"]
-                    .as_i64()
-                    .ok_or_else(|| MultiplexerError::new("herdr pane layout missing 'area' field"))
-            });
-            match read {
-                Ok(height) => return Ok(height),
-                Err(error) => last_error = Some(error),
-            }
+    fn window_layout(
+        &self,
+        session: &str,
+        window_id: &str,
+        anchors: &[String],
+    ) -> Result<WindowLayout, MultiplexerError> {
+        let anchor = anchors.first().expect("an occupied tab has an anchor");
+        let native = self.read_tab_layout(anchor, window_id, Some(session))?;
+        let layout = geometry(&native)?;
+        let splits = array_field(&native, "pane layout", "splits")?;
+        if !layout.shared(anchors)? {
+            self.equalization_plan(&layout, splits, None, None)?;
         }
-        Err(last_error.expect("every anchor was tried"))
+        Ok(layout)
     }
 
     fn spawn_member_pane(
@@ -261,15 +292,46 @@ impl Multiplexer for HerdrMultiplexer {
         cwd: &str,
         command: &[String],
     ) -> Result<SpawnedPane, MultiplexerError> {
-        let (spawned, reparenting) = match target {
-            PaneTarget::Column(column) => self.split_into(column, cwd)?,
+        let (spawned, session, survivors, director) = match target {
+            PaneTarget::Column(column) => {
+                column.validate(self, super::MuxBackend::Herdr)?;
+                let (pane, direction) = match &column.split {
+                    ColumnSplit::Below(pane) => (pane, "down"),
+                    ColumnSplit::RightOf(pane) => (pane, "right"),
+                };
+                let pane_id =
+                    self.split_pane(pane, direction, cwd, &column.session, &column.window_id)?;
+                if column.managed_panes.contains(&pane_id) {
+                    return Err(
+                        MultiplexerError::new("herdr split returned a managed pane ID")
+                            .with_pane_cleanup(PaneCleanup::Unknown),
+                    );
+                }
+                (
+                    SpawnedPane {
+                        pane_id,
+                        window_id: column.window_id.clone(),
+                    },
+                    &column.session,
+                    column.managed_panes.as_slice(),
+                    column.director_pane.as_deref(),
+                )
+            }
             PaneTarget::NewWindow {
                 session,
                 window_name,
-            } => (self.create_tab(session, window_name, cwd)?, None),
+            } => (
+                self.create_tab(session, window_name, cwd)?,
+                session,
+                &[][..],
+                None,
+            ),
         };
         let mut owned = PaneOwnership::new(spawned.pane_id.clone(), |id| {
-            self.kill_pane(id, &spawned.window_id)
+            self.close_owned_pane(id, session, &spawned.window_id)?;
+            Ok(self
+                .restore_managed_tab(&spawned.window_id, survivors, director, Some(session))
+                .err())
         });
         if let Err(error) = self.core.run(&self.core.argv(&[
             "herdr",
@@ -288,12 +350,14 @@ impl Multiplexer for HerdrMultiplexer {
             &spawned.pane_id,
             pane_name,
         ]));
-        if let Some(reparenting) = reparenting
-            && let Err(cause) = self.reparent(&reparenting, &spawned)
+        if matches!(target, PaneTarget::Column(_))
+            && let Err(error) = self.equalize_after_spawn(&spawned, session, survivors, director)
         {
-            eprintln!("layout re-parenting incomplete: {cause}");
+            eprintln!(
+                "window {} could not be equalized: {error}",
+                spawned.window_id
+            );
         }
-        let _ = self.equalize_tab(&spawned.pane_id);
         Ok(spawned)
     }
 
@@ -321,34 +385,56 @@ impl Multiplexer for HerdrMultiplexer {
         ]))
     }
 
-    fn restore_after_close(&self, tab_id: &str) -> Result<(), MultiplexerError> {
-        let Some(anchor) = self.surviving_pane_in_tab(tab_id)? else {
-            return Ok(());
-        };
-        let result = self.read_tab_layout(&anchor)?;
-        let (panes, splits) = layout_arrays(&result)?;
-        if let [pane] = panes {
-            self.restore_lone_pane_full_width(pane, splits)
-        } else {
-            self.equalize_columns(panes, splits)
-        }
+    fn restore_after_close(
+        &self,
+        tab_id: &str,
+        managed: &[String],
+        director: Option<&str>,
+    ) -> Result<(), MultiplexerError> {
+        self.restore_managed_tab(tab_id, managed, director, None)
     }
 }
 
-/// The pane moves that rebuild a full-height column after its first pane was split rightward.
-enum Reparenting {
-    /// The left chain `L1..Lk` (k ≥ 2) moves back under `L1` beside the new right pane.
-    Right { left: Vec<String> },
-    /// The right chain `R1..Rm` (m ≥ 1) moves to the right of the new left pane.
-    Left { right: Vec<String> },
-}
-
 impl HerdrMultiplexer {
+    fn restore_managed_tab(
+        &self,
+        tab_id: &str,
+        managed: &[String],
+        director: Option<&str>,
+        workspace: Option<&str>,
+    ) -> Result<(), MultiplexerError> {
+        let Some(anchor) = managed.first() else {
+            let result = self.run_json(&self.core.argv(&["herdr", "pane", "list"]))?;
+            for pane in array_field(&result, "pane list", "panes")? {
+                if str_field(pane, "pane list", "tab_id")? == tab_id {
+                    return Err(MultiplexerError::new(
+                        "live window contains unrelated panes",
+                    ));
+                }
+            }
+            return Ok(());
+        };
+        let native = self.read_tab_layout(anchor, tab_id, workspace)?;
+        let layout = geometry(&native)?;
+        layout.fully_managed(managed)?;
+        let splits = array_field(&native, "pane layout", "splits")?;
+        if self.restore_lone_pane_full_width(&layout, splits)? {
+            let workspace = str_field(&native, "pane layout", "workspace_id")?;
+            let restored = self.read_tab_layout(anchor, tab_id, Some(workspace))?;
+            let restored = geometry(&restored)?;
+            restored.fully_managed(managed)?;
+            restored.columns(director)?;
+            return Ok(());
+        }
+        self.equalize_columns(&layout, splits, director, None)
+    }
     fn split_pane(
         &self,
         pane_id: &str,
         direction: &str,
         cwd: &str,
+        session: &str,
+        window_id: &str,
     ) -> Result<String, MultiplexerError> {
         let args = self.core.argv(&[
             "herdr",
@@ -363,58 +449,14 @@ impl HerdrMultiplexer {
         ]);
         let result = parse_envelope(&self.core.run_creating_pane(&args)?)
             .map_err(|error| error.with_pane_cleanup(PaneCleanup::Unknown))?;
-        created_pane_id(&result["pane"], "pane split")
-            .map_err(|error| error.with_pane_cleanup(PaneCleanup::Unknown))
-    }
-
-    /// Splits the live column order read from the anchor's tab: the column's bottom pane
-    /// downward, or the opposite column's top pane rightward for an empty column.
-    fn split_into(
-        &self,
-        column: &ColumnTarget,
-        cwd: &str,
-    ) -> Result<(SpawnedPane, Option<Reparenting>), MultiplexerError> {
-        let anchor = column
-            .column_panes
-            .first()
-            .or(column.other_panes.first())
-            .expect("a column target names a pane of its window");
-        let result = self.read_tab_layout(anchor)?;
-        let (panes, _) = layout_arrays(&result)?;
-        let chain = columns_of(panes)?
-            .into_iter()
-            .find(|chain| chain.iter().any(|pane| pane == anchor))
-            .ok_or_else(|| {
-                MultiplexerError::new(format!(
-                    "herdr pane layout of {anchor} does not contain {anchor}"
-                ))
-            })?;
-        let (split_target, direction, reparenting) = if !column.column_panes.is_empty() {
-            (
-                chain.last().expect("a column holds its anchor"),
-                "down",
-                None,
-            )
-        } else {
-            let reparenting = match column.side {
-                ColumnSide::Right if chain.len() == 1 => None,
-                ColumnSide::Right => Some(Reparenting::Right {
-                    left: chain.clone(),
-                }),
-                ColumnSide::Left => Some(Reparenting::Left {
-                    right: chain.clone(),
-                }),
-            };
-            (&chain[0], "right", reparenting)
-        };
-        let pane_id = self.split_pane(split_target, direction, cwd)?;
-        Ok((
-            SpawnedPane {
-                pane_id,
-                window_id: column.window_id.clone(),
-            },
-            reparenting,
-        ))
+        let id = self.verify_created_pane(&result["pane"], "pane split", session, window_id)?;
+        if id == pane_id {
+            return Err(
+                MultiplexerError::new("herdr split returned its anchor pane")
+                    .with_pane_cleanup(PaneCleanup::Unknown),
+            );
+        }
+        Ok(id)
     }
 
     fn create_tab(
@@ -438,198 +480,236 @@ impl HerdrMultiplexer {
         ]);
         let result = parse_envelope(&self.core.run_creating_pane(&args)?).map_err(unknown)?;
         let window_id = str_field(&result["tab"], "tab create", "tab_id").map_err(unknown)?;
-        let pane_id = created_pane_id(&result["root_pane"], "tab create").map_err(unknown)?;
+        if window_id.trim().is_empty() {
+            return Err(unknown(MultiplexerError::new(
+                "herdr tab create returned a blank ID",
+            )));
+        }
+        let pane_id =
+            self.verify_created_pane(&result["root_pane"], "tab create", session, window_id)?;
         Ok(SpawnedPane {
             pane_id,
             window_id: window_id.to_owned(),
         })
     }
 
-    fn reparent(
+    fn verify_created_pane(
         &self,
-        reparenting: &Reparenting,
+        pane: &Value,
+        context: &str,
+        session: &str,
+        window_id: &str,
+    ) -> Result<String, MultiplexerError> {
+        let verify = || {
+            let id = created_pane_id(pane, context)?;
+            match (pane.get("workspace_id"), pane.get("tab_id")) {
+                (None, None) => self.require_pane_context(&id, session, window_id)?,
+                (Some(workspace), Some(tab))
+                    if workspace.as_str() == Some(session) && tab.as_str() == Some(window_id) => {}
+                _ => {
+                    return Err(MultiplexerError::new(format!(
+                        "herdr {context} returned a pane outside window {window_id}"
+                    )));
+                }
+            }
+            Ok(id)
+        };
+        verify().map_err(|error: MultiplexerError| error.with_pane_cleanup(PaneCleanup::Unknown))
+    }
+
+    fn equalize_after_spawn(
+        &self,
         spawned: &SpawnedPane,
+        session: &str,
+        survivors: &[String],
+        director: Option<&str>,
     ) -> Result<(), MultiplexerError> {
-        let tab = spawned.window_id.as_str();
-        match reparenting {
-            Reparenting::Right { left } => {
-                let temporary = self.move_to_new_tab(&left[1])?;
-                for i in 2..left.len() {
-                    self.move_into(&left[i], &temporary, "down", &left[i - 1])?;
-                }
-                for i in 1..left.len() {
-                    self.move_into(&left[i], tab, "down", &left[i - 1])?;
-                }
-            }
-            Reparenting::Left { right } => {
-                let temporary = self.move_to_new_tab(&right[0])?;
-                for i in 1..right.len() {
-                    self.move_into(&right[i], &temporary, "down", &right[i - 1])?;
-                }
-                self.move_into(&right[0], tab, "right", &spawned.pane_id)?;
-                for i in 1..right.len() {
-                    self.move_into(&right[i], tab, "down", &right[i - 1])?;
-                }
-            }
-        }
-        Ok(())
+        let native = self.read_tab_layout(&spawned.pane_id, &spawned.window_id, Some(session))?;
+        let layout = geometry(&native)?;
+        let mut managed = survivors.to_vec();
+        managed.push(spawned.pane_id.clone());
+        layout.fully_managed(&managed)?;
+        self.equalize_columns(
+            &layout,
+            array_field(&native, "pane layout", "splits")?,
+            director,
+            Some(&spawned.pane_id),
+        )
     }
 
-    /// The `move_result` of a `pane move` that actually moved `pane`.
-    fn moved(&self, pane: &str, parts: &[&str]) -> Result<Value, MultiplexerError> {
-        let mut result = self.run_json(&self.core.argv(parts))?;
-        if result["move_result"]["changed"].as_bool() != Some(true) {
-            return Err(MultiplexerError::new(format!(
-                "herdr pane move of {pane} changed nothing: {result}"
-            )));
-        }
-        Ok(result["move_result"].take())
-    }
-
-    /// Moves `pane` into a new unfocused tab and returns that temporary tab's ID.
-    fn move_to_new_tab(&self, pane: &str) -> Result<String, MultiplexerError> {
-        let move_result = self.moved(
-            pane,
-            &["herdr", "pane", "move", pane, "--new-tab", "--no-focus"],
-        )?;
-        Ok(str_field(&move_result["created_tab"], "pane move", "tab_id")?.to_owned())
-    }
-
-    fn move_into(
+    fn equalize_columns(
         &self,
-        pane: &str,
-        tab: &str,
-        direction: &str,
-        target: &str,
+        layout: &WindowLayout,
+        splits: &[Value],
+        director: Option<&str>,
+        changed_pane: Option<&str>,
     ) -> Result<(), MultiplexerError> {
-        self.moved(
-            pane,
-            &[
-                "herdr",
-                "pane",
-                "move",
-                pane,
-                "--tab",
-                tab,
-                "--split",
-                direction,
-                "--target-pane",
-                target,
-                "--no-focus",
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Equalizes every column of the anchor's tab.
-    fn equalize_tab(&self, anchor_pane_id: &str) -> Result<(), MultiplexerError> {
-        let result = self.read_tab_layout(anchor_pane_id)?;
-        let (panes, splits) = layout_arrays(&result)?;
-        self.equalize_columns(panes, splits)
-    }
-
-    fn equalize_columns(&self, panes: &[Value], splits: &[Value]) -> Result<(), MultiplexerError> {
-        let mut plan = Vec::new();
-        for column in group_columns(panes)? {
-            if column.len() >= 2 {
-                self.plan_equalize_column(&column, splits, &mut plan)?;
-            }
-        }
-        for argv in plan {
+        for argv in self.equalization_plan(layout, splits, director, changed_pane)? {
             self.core.run(&argv)?;
         }
         Ok(())
     }
 
-    /// A column of N stacked panes is a right-leaning chain of `down` splits at the column's x
-    /// and width: split_k separates pane_k from the subtree below it, so equal heights ⇔ split_k
-    /// has ratio 1/(N-k). `resize --amount` is a signed delta on a split's ratio, so each split is
-    /// driven to its target by one arithmetic resize.
+    fn equalization_plan(
+        &self,
+        layout: &WindowLayout,
+        splits: &[Value],
+        director: Option<&str>,
+        changed_pane: Option<&str>,
+    ) -> Result<Vec<Vec<String>>, MultiplexerError> {
+        let columns = layout.columns(director)?;
+        let splits = splits
+            .iter()
+            .map(LayoutSplit::parse)
+            .collect::<Result<Vec<_>, _>>()?;
+        let horizontal: Vec<_> = splits.iter().filter(|split| !split.down).collect();
+        let supported = match (columns.as_slice(), horizontal.as_slice()) {
+            ([_], []) => true,
+            ([left, _], [root]) => {
+                let divider = layout.area.x as f64 + layout.area.width as f64 * root.ratio;
+                root.rect == layout.area && (left[0].rect.right() as f64 - divider).abs() <= 1.0
+            }
+            _ => false,
+        };
+        if !supported || splits.len() != layout.panes.len() - 1 {
+            return Err(MultiplexerError::new(
+                "herdr split tree does not form independent stacks",
+            ));
+        }
+        let mut plan = Vec::new();
+        for column in &columns {
+            let mut column_plan = Vec::new();
+            self.plan_equalize_column(column, &splits, &mut column_plan)?;
+            if changed_pane.is_none_or(|changed| column.iter().any(|pane| pane.pane_id == changed))
+            {
+                plan.extend(column_plan);
+            }
+        }
+        Ok(plan)
+    }
+
     fn plan_equalize_column(
         &self,
-        column: &[&Value],
-        splits: &[Value],
+        panes: &[&PaneRect],
+        splits: &[LayoutSplit],
         plan: &mut Vec<Vec<String>>,
     ) -> Result<(), MultiplexerError> {
-        let n = column.len();
-        let col_x = f64_field(&column[0]["rect"], "pane layout", "x")?;
-        let col_width = f64_field(&column[0]["rect"], "pane layout", "width")?;
-        let mut down_splits: Vec<&Value> = Vec::new();
-        for split in splits {
-            if split["direction"].as_str() == Some("down")
-                && f64_field(&split["rect"], "pane layout", "x")? == col_x
-                && f64_field(&split["rect"], "pane layout", "width")? == col_width
-            {
-                down_splits.push(split);
-            }
-        }
-        sort_by_y(&mut down_splits);
-        if down_splits.len() != n - 1 {
+        let [first, _, ..] = panes else {
             return Ok(());
+        };
+        let last = panes.last().expect("the stack has at least two panes");
+        let bounds = Rect {
+            height: last.rect.bottom() - first.rect.y,
+            ..first.rect
+        };
+        let mut matches = splits
+            .iter()
+            .filter(|split| split.down && split.rect == bounds);
+        let split = matches
+            .next()
+            .filter(|_| matches.next().is_none())
+            .ok_or_else(|| {
+                MultiplexerError::new("herdr split tree does not match the live stack")
+            })?;
+        let separator = bounds.y as f64 + bounds.height as f64 * split.ratio;
+        let middle = (1..panes.len())
+            .min_by(|&a, &b| {
+                (panes[a].rect.y as f64 - separator)
+                    .abs()
+                    .total_cmp(&(panes[b].rect.y as f64 - separator).abs())
+            })
+            .expect("the stack has a separator");
+        if (panes[middle].rect.y as f64 - separator).abs() > 1.0 {
+            return Err(MultiplexerError::new(
+                "herdr split ratio does not match the live stack",
+            ));
         }
-        for (i, split) in down_splits.iter().enumerate() {
-            let ratio = f64_field(split, "pane layout", "ratio")?;
-            let delta = round4(1.0 / (n - i) as f64 - ratio);
-            if delta.abs() < 1e-3 {
-                continue;
-            }
-            let (pane, direction, amount) = if delta > 0.0 {
-                (column[i], "down", delta)
+        let delta = round4(middle as f64 / panes.len() as f64 - split.ratio);
+        if delta.abs() >= 1e-3 {
+            let (pane, direction) = if delta > 0.0 {
+                (panes[middle - 1], "down")
             } else {
-                (column[i + 1], "up", -delta)
+                (panes[middle], "up")
             };
-            let pane_id = str_field(pane, "pane layout", "pane_id")?;
-            plan.push(self.core.argv(&[
-                "herdr",
-                "pane",
-                "resize",
-                "--pane",
-                pane_id,
-                "--direction",
-                direction,
-                "--amount",
-                &amount.to_string(),
-            ]));
+            plan.push(self.resize(&pane.pane_id, direction, delta.abs()));
         }
-        Ok(())
+        let (top, bottom) = panes.split_at(middle);
+        self.plan_equalize_column(top, splits, plan)?;
+        self.plan_equalize_column(bottom, splits, plan)
     }
 
-    fn surviving_pane_in_tab(&self, tab_id: &str) -> Result<Option<String>, MultiplexerError> {
-        let result = self.run_json(&self.core.argv(&["herdr", "pane", "list"]))?;
-        for pane in array_field(&result, "pane list", "panes")? {
-            if pane["tab_id"].as_str() == Some(tab_id) {
-                return Ok(Some(str_field(pane, "pane list", "pane_id")?.to_string()));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Only exactly one residual `right` split is resized away; any other residue is left alone.
-    fn restore_lone_pane_full_width(
-        &self,
-        pane: &Value,
-        splits: &[Value],
-    ) -> Result<(), MultiplexerError> {
-        if splits.len() != 1 || splits[0]["direction"].as_str() != Some("right") {
-            return Ok(());
-        }
-        let delta = round4(1.0 - f64_field(&splits[0], "pane layout", "ratio")?);
-        if delta < 1e-3 {
-            return Ok(());
-        }
-        let pane_id = str_field(pane, "pane layout", "pane_id")?;
-        self.core.run(&self.core.argv(&[
+    fn resize(&self, pane: &str, direction: &str, amount: f64) -> Vec<String> {
+        self.core.argv(&[
             "herdr",
             "pane",
             "resize",
             "--pane",
-            pane_id,
+            pane,
             "--direction",
-            "right",
+            direction,
             "--amount",
-            &delta.to_string(),
-        ]))?;
-        Ok(())
+            &amount.to_string(),
+        ])
+    }
+
+    fn restore_lone_pane_full_width(
+        &self,
+        layout: &WindowLayout,
+        splits: &[Value],
+    ) -> Result<bool, MultiplexerError> {
+        let ([pane], [split]) = (layout.panes.as_slice(), splits) else {
+            return Ok(false);
+        };
+        if pane.rect == layout.area {
+            return Ok(false);
+        }
+        let split = LayoutSplit::parse(split)?;
+        let expected_right = layout.area.x as f64 + layout.area.width as f64 * split.ratio;
+        if split.down
+            || split.rect != layout.area
+            || pane.rect.x != layout.area.x
+            || pane.rect.y != layout.area.y
+            || pane.rect.height != layout.area.height
+            || pane.rect.width >= layout.area.width
+            || (pane.rect.right() as f64 - expected_right).abs() > 1.0
+        {
+            return Err(MultiplexerError::new(
+                "herdr sole survivor has an unsupported residual split",
+            ));
+        }
+        let delta = round4(1.0 - split.ratio);
+        if delta <= 0.0 {
+            return Err(MultiplexerError::new(
+                "herdr sole survivor has no resizable residual split",
+            ));
+        }
+        self.core.run(&self.resize(&pane.pane_id, "right", delta))?;
+        Ok(true)
+    }
+}
+
+struct LayoutSplit {
+    rect: Rect,
+    down: bool,
+    ratio: f64,
+}
+
+impl LayoutSplit {
+    fn parse(split: &Value) -> Result<Self, MultiplexerError> {
+        let down = match str_field(split, "pane layout", "direction")? {
+            "down" => true,
+            "right" => false,
+            _ => return Err(MultiplexerError::new("unsupported herdr split direction")),
+        };
+        let ratio = f64_field(split, "pane layout", "ratio")?;
+        if !(0.0 < ratio && ratio <= 1.0) {
+            return Err(MultiplexerError::new("unsupported herdr split ratio"));
+        }
+        Ok(Self {
+            rect: rectangle(&split["rect"])?,
+            down,
+            ratio,
+        })
     }
 }
 
@@ -660,45 +740,11 @@ fn current_context(
     })
 }
 
-/// The layout's columns (panes sharing `rect.x`) left to right, each sorted top to bottom.
-fn group_columns(panes: &[Value]) -> Result<Vec<Vec<&Value>>, MultiplexerError> {
-    let mut columns: Vec<(f64, Vec<&Value>)> = Vec::new();
-    for pane in panes {
-        let x = f64_field(&pane["rect"], "pane layout", "x")?;
-        match columns.iter_mut().find(|(column_x, _)| *column_x == x) {
-            Some((_, column)) => column.push(pane),
-            None => columns.push((x, vec![pane])),
-        }
-    }
-    columns.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("layout rects carry numeric x"));
-    Ok(columns
-        .into_iter()
-        .map(|(_, mut column)| {
-            sort_by_y(&mut column);
-            column
-        })
-        .collect())
-}
-
-/// [`group_columns`] as pane IDs.
-fn columns_of(panes: &[Value]) -> Result<Vec<Vec<String>>, MultiplexerError> {
-    group_columns(panes)?
-        .into_iter()
-        .map(|column| {
-            column
-                .into_iter()
-                .map(|pane| Ok(str_field(pane, "pane layout", "pane_id")?.to_owned()))
-                .collect()
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::multiplexer::test_support::{FakeRunner, herdr_envelope, herdr_error_stderr, words};
-    use crate::multiplexer::{RunError, argv};
-    use ColumnSide::{Left, Right};
+    use crate::multiplexer::{ColumnSplit, ColumnTarget, RunError, argv};
     use serde_json::json;
 
     const TAB: &str = "w1:t1";
@@ -778,25 +824,6 @@ mod tests {
     }
 
     #[test]
-    fn height_uses_the_first_readable_anchor_or_the_last_error() {
-        let (runner, mux) = fixture();
-        runner.respond(failed("pane_not_found"));
-        runner.respond(reply(json!({"layout":{"area":{"height":57}}})));
-        assert_eq!(mux.window_height(TAB, &words("a b c")).unwrap(), 57);
-        assert_eq!(
-            runner.run_argvs(),
-            [herdr("pane layout --pane a"), herdr("pane layout --pane b")]
-        );
-        runner.respond(reply(json!({"layout":{}})));
-        runner.respond(failed("server_unavailable"));
-        let error = mux
-            .window_height(TAB, &words("a b"))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("server_unavailable") && error.contains("--pane b"));
-    }
-
-    #[test]
     fn tab_names_require_a_matching_id_and_a_structured_read_reply() {
         let (runner, mux) = fixture();
         let label = " agents | left \r\n";
@@ -812,20 +839,31 @@ mod tests {
         }
     }
 
-    fn pane(id: &str, x: i64, y: i64) -> Value {
-        json!({"pane_id":id,"rect":{"x":x,"y":y,"width":60}})
+    fn rect(id: &str, x: i64, y: i64, width: i64, height: i64) -> Value {
+        json!({"pane_id":id,"rect":{"x":x,"y":y,"width":width,"height":height}})
+    }
+
+    fn right(ratio: f64) -> Value {
+        json!({"direction":"right","ratio":ratio,"rect":{"x":0,"y":0,"width":120,"height":60}})
     }
 
     fn layout(panes: Vec<Value>, splits: Vec<Value>) -> Result<String, RunError> {
-        reply(json!({"layout":{"panes":panes,"splits":splits}}))
+        reply(json!({"layout":{
+            "workspace_id":"w1",
+            "tab_id":TAB,
+            "area":{"x":0,"y":0,"width":120,"height":60},
+            "panes":panes,
+            "splits":splits
+        }}))
     }
 
-    fn column(side: ColumnSide, members: &str) -> PaneTarget {
+    fn column(split: ColumnSplit, members: &str) -> PaneTarget {
         PaneTarget::Column(ColumnTarget {
+            session: "w1".into(),
             window_id: TAB.into(),
-            side,
-            column_panes: words(members),
-            other_panes: words("a"),
+            managed_panes: words(members),
+            director_pane: Some("a".into()),
+            split,
         })
     }
 
@@ -840,56 +878,87 @@ mod tests {
         }
     }
 
-    fn split(runner: &FakeRunner, panes: Vec<Value>) {
-        runner.respond(layout(panes, vec![]));
-        runner.respond(reply(json!({"pane":{"pane_id":"new"}})));
+    fn singleton() -> Result<String, RunError> {
+        layout(vec![rect("a", 0, 0, 120, 60)], vec![])
+    }
+
+    fn open_right() -> PaneTarget {
+        column(ColumnSplit::RightOf("a".into()), "a")
+    }
+
+    fn split(runner: &FakeRunner) {
+        runner.respond(singleton());
+        runner.respond(reply(
+            json!({"pane":{"pane_id":"new","workspace_id":"w1","tab_id":TAB}}),
+        ));
     }
 
     #[test]
-    fn existing_column_splits_the_live_bottom_even_when_registry_order_differs() {
+    fn existing_column_revalidates_the_live_pane_set_before_splitting() {
+        let target = column(ColumnSplit::Below("c".into()), "a c b");
+        let panes = [
+            rect("a", 0, 0, 60, 60),
+            rect("c", 60, 30, 60, 30),
+            rect("b", 60, 0, 60, 30),
+        ];
+        let splits = vec![right(0.5), down(60, 0, 60, 60, 0.5)];
         let (runner, mux) = fixture();
-        split(
-            &runner,
-            vec![
-                pane("a", 0, 0),
-                pane("c", 60, 40),
-                pane("b", 60, 20),
-                pane("d", 60, 0),
-            ],
-        );
+        let mut replaced = panes.to_vec();
+        replaced[1]["pane_id"] = json!("foreign");
+        runner.respond(layout(replaced, splits.clone()));
+        let error = spawn(&mux, target.clone()).unwrap_err();
+        assert_eq!(error.pane_cleanup(), None);
+        assert_eq!(runner.run_argvs(), [herdr("pane layout --pane a")]);
+
+        let (runner, mux) = fixture();
+        runner.respond(layout(panes.to_vec(), splits));
+        runner.respond(reply(
+            json!({"pane":{"pane_id":"new","workspace_id":"w1","tab_id":TAB}}),
+        ));
         runner.succeed(2);
         runner.respond(layout(
-            vec![pane("c", 60, 40), pane("new", 60, 50)],
-            vec![json!({"direction":"down","rect":{"x":60,"width":60},"ratio":0.25})],
+            vec![
+                rect("a", 0, 0, 60, 60),
+                rect("c", 60, 30, 60, 15),
+                rect("b", 60, 0, 60, 30),
+                rect("new", 60, 45, 60, 15),
+            ],
+            vec![
+                right(0.5),
+                down(60, 0, 60, 60, 0.5),
+                down(60, 30, 60, 30, 0.5),
+            ],
         ));
         runner.succeed(1);
-        let spawned = spawn(&mux, column(Right, "b c d")).unwrap();
+        let spawned = spawn(&mux, target).unwrap();
         assert_eq!(spawned.window_id, TAB);
         assert_eq!(spawned.pane_id, "new");
         assert_eq!(
             runner.run_argvs(),
             [
-                herdr("pane layout --pane b"),
+                herdr("pane layout --pane a"),
                 herdr("pane split c --direction down --no-focus --cwd /wd"),
                 herdr("pane run new run"),
                 herdr("pane rename new worker"),
                 herdr("pane layout --pane new"),
-                herdr("pane resize --pane c --direction down --amount 0.25"),
+                herdr("pane resize --pane c --direction up --amount 0.1667"),
             ]
         );
     }
 
     #[test]
     fn equalization_validates_the_entire_plan_before_attempting_resizes() {
-        let panes = vec![pane("a", 0, 0), pane("b", 0, 20), pane("c", 0, 40)];
-        let first = json!({"direction":"down","rect":{"x":0,"y":0,"width":60},"ratio":0.25});
-        let second = json!({"direction":"down","rect":{"x":0,"y":20,"width":60}});
-        for (case, ratio, host_failure, expected) in [
-            ("missing later ratio", None, false, vec![]),
+        let panes = vec![
+            rect("a", 0, 0, 120, 15),
+            rect("b", 0, 15, 120, 11),
+            rect("c", 0, 26, 120, 34),
+        ];
+        let first = down(0, 0, 120, 60, 0.25);
+        for (case, missing_ratio, expected) in [
+            ("missing later ratio", true, vec![]),
             (
                 "second resize fails",
-                Some(0.25),
-                true,
+                false,
                 vec![
                     herdr("pane resize --pane a --direction down --amount 0.0833"),
                     herdr("pane resize --pane b --direction down --amount 0.25"),
@@ -897,28 +966,32 @@ mod tests {
             ),
         ] {
             let (runner, mux) = fixture();
-            let mut second = second.clone();
-            if let Some(ratio) = ratio {
-                second["ratio"] = json!(ratio);
+            let mut second = down(0, 15, 120, 45, 0.25);
+            if missing_ratio {
+                second.as_object_mut().unwrap().remove("ratio");
             }
-            runner.succeed(1);
-            if host_failure {
+            runner.respond(layout(panes.clone(), vec![first.clone(), second]));
+            if !missing_ratio {
+                runner.succeed(1);
                 runner.respond(failed("resize_failed"));
             }
-            let splits = [first.clone(), second];
-            let error = mux.equalize_columns(&panes, &splits).unwrap_err();
-            assert_eq!(runner.run_argvs(), expected, "{case}: {error}");
+            let error = mux
+                .restore_after_close(TAB, &words("a b c"), None)
+                .unwrap_err();
+            let calls = runner.run_argvs();
+            assert_eq!(calls[0], herdr("pane layout --pane a"));
+            assert_eq!(calls[1..], expected, "{case}: {error}");
         }
     }
 
     #[test]
     fn detached_tab_runs_a_shell_quoted_command_in_its_root() {
         let (runner, mux) = fixture();
-        runner.respond(reply(
-            json!({"tab":{"tab_id":"t2"},"root_pane":{"pane_id":"root"}}),
-        ));
+        runner.respond(reply(json!({
+            "tab":{"tab_id":"t2"},
+            "root_pane":{"pane_id":"root","workspace_id":"w1","tab_id":"t2"}
+        })));
         runner.succeed(2);
-        runner.respond(failed("layout_unavailable"));
         let command = argv(&["run", "two words", "a'b"]);
         let spawned = mux
             .spawn_member_pane(&tab(), "worker", "/wd", &command)
@@ -933,101 +1006,6 @@ mod tests {
                 herdr("tab create --workspace w1 --cwd /wd --label agents --no-focus"),
                 run,
                 herdr("pane rename root worker"),
-                herdr("pane layout --pane root"),
-            ]
-        );
-    }
-
-    #[test]
-    fn an_unconfirmed_move_reports_the_complete_ordered_result() {
-        let (runner, mux) = fixture();
-        let result = r#"{"pane":"w1:p5","move_result":{"changed":false},"id":1}"#;
-        runner.respond(Ok(format!(r#"{{"result":{result}}}"#)));
-        let error = mux.move_to_new_tab("w1:p5").unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            format!("herdr pane move of w1:p5 changed nothing: {result}")
-        );
-    }
-
-    fn start_moves(runner: &FakeRunner) {
-        split(
-            runner,
-            vec![pane("a", 0, 0), pane("b", 0, 20), pane("c", 0, 40)],
-        );
-        runner.succeed(2);
-        runner.respond(reply(
-            json!({"move_result":{"changed":true,"created_tab":{"tab_id":"tmp"}}}),
-        ));
-    }
-
-    #[test]
-    fn empty_columns_split_right_and_move_only_the_chain_that_needs_rebuilding() {
-        let cases = [
-            ("lone director", Right, vec![]),
-            (
-                "stacked left",
-                Right,
-                vec![
-                    "pane move b --new-tab --no-focus",
-                    "pane move c --tab tmp --split down --target-pane b --no-focus",
-                    "pane move b --tab w1:t1 --split down --target-pane a --no-focus",
-                    "pane move c --tab w1:t1 --split down --target-pane b --no-focus",
-                ],
-            ),
-            (
-                "stacked right",
-                Left,
-                vec![
-                    "pane move a --new-tab --no-focus",
-                    "pane move b --tab tmp --split down --target-pane a --no-focus",
-                    "pane move c --tab tmp --split down --target-pane b --no-focus",
-                    "pane move a --tab w1:t1 --split right --target-pane new --no-focus",
-                    "pane move b --tab w1:t1 --split down --target-pane a --no-focus",
-                    "pane move c --tab w1:t1 --split down --target-pane b --no-focus",
-                ],
-            ),
-        ];
-        for (name, side, moves) in cases {
-            let (runner, mux) = fixture();
-            if moves.is_empty() {
-                split(&runner, vec![pane("a", 0, 0)]);
-                runner.succeed(1);
-                runner.respond(failed("rename_denied"));
-            } else {
-                start_moves(&runner);
-                for _ in 1..moves.len() {
-                    runner.respond(reply(json!({"move_result":{"changed":true}})));
-                }
-            }
-            runner.respond(failed("layout_unavailable"));
-            let spawned = spawn(&mux, column(side, "")).unwrap();
-            assert_eq!(spawned.pane_id, "new", "{name}");
-            let mut expected = vec![
-                herdr("pane layout --pane a"),
-                herdr("pane split a --direction right --no-focus --cwd /wd"),
-                herdr("pane run new run"),
-                herdr("pane rename new worker"),
-            ];
-            expected.extend(moves.into_iter().map(herdr));
-            expected.push(herdr("pane layout --pane new"));
-            assert_eq!(runner.run_argvs(), expected, "{name}");
-        }
-    }
-
-    #[test]
-    fn interrupted_move_stops_reparenting_and_retains_the_new_pane() {
-        let (runner, mux) = fixture();
-        start_moves(&runner);
-        runner.respond(Err(RunError::Timeout));
-        runner.respond(failed("layout_unavailable"));
-        assert_eq!(spawn(&mux, column(Left, "")).unwrap().pane_id, "new");
-        assert_eq!(
-            runner.run_argvs()[4..],
-            [
-                herdr("pane move a --new-tab --no-focus"),
-                herdr("pane move b --tab tmp --split down --target-pane a --no-focus"),
-                herdr("pane layout --pane new"),
             ]
         );
     }
@@ -1035,14 +1013,14 @@ mod tests {
     #[test]
     fn invalid_layout_precedes_creation_and_incomplete_replies_leave_cleanup_unknown() {
         let (runner, mux) = fixture();
-        runner.respond(reply(json!({"layout":{"panes":[pane("a",0,0)]}})));
-        let error = spawn(&mux, column(Right, "")).unwrap_err();
-        assert!(error.to_string().contains("splits"));
+        runner.respond(reply(json!({"layout":{"panes":[rect("a",0,0,120,60)]}})));
+        let error = spawn(&mux, open_right()).unwrap_err();
+        assert!(error.to_string().contains(TAB));
         assert_eq!(error.pane_cleanup(), None);
         assert_eq!(runner.run_argvs(), [herdr("pane layout --pane a")]);
-        runner.respond(layout(vec![pane("a", 0, 0)], vec![]));
+        runner.respond(singleton());
         runner.respond(reply(json!({"pane":{"pane_id":" "}})));
-        let split = spawn(&mux, column(Right, "")).unwrap_err();
+        let split = spawn(&mux, open_right()).unwrap_err();
         assert_eq!(split.pane_cleanup(), Some(&PaneCleanup::Unknown));
         runner.respond(reply(json!({"tab":{"tab_id":"t"}})));
         let root = spawn(&mux, tab()).unwrap_err();
@@ -1050,30 +1028,44 @@ mod tests {
     }
 
     #[test]
-    fn failed_run_attempts_only_the_owned_close_before_any_moves() {
-        let (runner, mux) = fixture();
-        split(&runner, vec![pane("a", 0, 0), pane("b", 0, 20)]);
-        runner.respond(failed("run_denied"));
-        runner.respond(failed("close_denied"));
-        let error = spawn(&mux, column(Left, "")).unwrap_err();
-        assert!(error.to_string().contains("run_denied"));
-        assert!(
-            matches!(error.pane_cleanup(), Some(PaneCleanup::Attempted{pane_id,error:Some(detail)}) if pane_id=="new" && detail.contains("close_denied"))
-        );
-        assert_eq!(
-            runner.run_argvs()[2..],
-            [herdr("pane run new run"), herdr("pane close new")]
-        );
+    fn failed_run_attempts_only_the_owned_close() {
+        for (tab, detail) in [(TAB, "close_denied"), ("w1:t2", "changed placement")] {
+            let (runner, mux) = fixture();
+            split(&runner);
+            runner.respond(failed("run_denied"));
+            runner.respond(reply(json!({
+                "pane":{"pane_id":"new","workspace_id":"w1","tab_id":tab}
+            })));
+            let mut expected = vec![herdr("pane run new run"), herdr("pane current --pane new")];
+            if tab == TAB {
+                runner.respond(failed("close_denied"));
+                expected.push(herdr("pane close new"));
+            }
+            let error = spawn(&mux, open_right()).unwrap_err();
+            assert!(error.to_string().contains("run_denied"));
+            assert!(
+                matches!(
+                    error.pane_cleanup(),
+                    Some(PaneCleanup::Attempted { pane_id, error: Some(error) })
+                        if pane_id == "new" && error.contains(detail)
+                ),
+                "{error:?}"
+            );
+            assert_eq!(runner.run_argvs()[2..], expected);
+        }
     }
 
     #[test]
     fn failed_run_with_a_closed_pane_retains_the_restoration_diagnostic() {
         let (runner, mux) = fixture();
-        split(&runner, vec![pane("a", 0, 0), pane("b", 0, 20)]);
+        split(&runner);
         runner.respond(failed("run_denied"));
+        runner.respond(reply(
+            json!({"pane":{"pane_id":"new","workspace_id":"w1","tab_id":TAB}}),
+        ));
         runner.succeed(1);
         runner.respond(failed("restore_denied"));
-        let error = spawn(&mux, column(Left, "")).unwrap_err();
+        let error = spawn(&mux, open_right()).unwrap_err();
         assert!(error.to_string().contains("run_denied"), "{error}");
         assert!(
             matches!(
@@ -1088,14 +1080,15 @@ mod tests {
             runner.run_argvs()[2..],
             [
                 herdr("pane run new run"),
+                herdr("pane current --pane new"),
                 herdr("pane close new"),
-                herdr("pane list"),
+                herdr("pane layout --pane a"),
             ]
         );
     }
 
-    fn down(x: i64, y: i64, width: i64, ratio: f64) -> Value {
-        json!({"direction":"down","rect":{"x":x,"y":y,"width":width},"ratio":ratio})
+    fn down(x: i64, y: i64, width: i64, height: i64, ratio: f64) -> Value {
+        json!({"direction":"down","rect":{"x":x,"y":y,"width":width,"height":height},"ratio":ratio})
     }
 
     #[test]
@@ -1104,32 +1097,27 @@ mod tests {
         runner.succeed(1);
         mux.close_pane("w1:px").unwrap();
         assert_eq!(runner.run_argvs(), [herdr("pane close w1:px")]);
-        runner.respond(reply(json!({"panes":[
-            {"pane_id":"w2:p1","tab_id":"w2:t1"},
-            {"pane_id":"d","tab_id":TAB},
-            {"pane_id":"a","tab_id":TAB},
-        ]})));
         runner.respond(layout(
             vec![
-                pane("e", 60, 30),
-                pane("a", 0, 0),
-                pane("c", 0, 40),
-                pane("d", 60, 0),
-                pane("b", 0, 20),
+                rect("e", 60, 42, 60, 18),
+                rect("a", 0, 0, 60, 30),
+                rect("c", 0, 45, 60, 15),
+                rect("d", 60, 0, 60, 42),
+                rect("b", 0, 30, 60, 15),
             ],
             vec![
-                down(0, 20, 60, 0.5),
-                down(0, 0, 60, 0.5),
-                down(60, 0, 60, 0.7),
-                down(60, 0, 120, 0.4),
+                right(0.5),
+                down(0, 30, 60, 30, 0.5),
+                down(0, 0, 60, 60, 0.5),
+                down(60, 0, 60, 60, 0.7),
             ],
         ));
         runner.succeed(2);
-        mux.restore_after_close(TAB).unwrap();
+        mux.restore_after_close(TAB, &words("d a b c e"), None)
+            .unwrap();
         let calls = runner.run_argvs();
-        assert_eq!(calls[1], herdr("pane list"));
-        assert_eq!(calls[2], herdr("pane layout --pane d"));
-        let mut resizes = calls[3..].to_vec();
+        assert_eq!(calls[1], herdr("pane layout --pane d"));
+        let mut resizes = calls[2..].to_vec();
         resizes.sort();
         assert_eq!(
             resizes,
@@ -1144,23 +1132,21 @@ mod tests {
     fn a_gone_pane_still_restores_the_lone_survivor_to_full_width() {
         let (runner, mux) = fixture();
         runner.respond(failed("pane_not_found"));
-        runner.respond(reply(json!({"panes":[{"pane_id":"a","tab_id":TAB}]})));
-        runner.respond(layout(
-            vec![pane("a", 0, 0)],
-            vec![json!({"direction":"right","ratio":0.6})],
-        ));
+        mux.close_pane("b").unwrap();
+        runner.respond(layout(vec![rect("a", 0, 0, 72, 60)], vec![right(0.6)]));
         runner.succeed(1);
-        mux.kill_pane("b", TAB).unwrap();
+        runner.respond(singleton());
+        mux.restore_after_close(TAB, &words("a"), None).unwrap();
         assert_eq!(
             runner.run_argvs(),
             [
                 herdr("pane close b"),
-                herdr("pane list"),
                 herdr("pane layout --pane a"),
                 herdr("pane resize --pane a --direction right --amount 0.4"),
+                herdr("pane layout --pane a"),
             ]
         );
         runner.respond(failed("server_unavailable"));
-        assert!(mux.kill_pane("a", TAB).is_err());
+        assert!(mux.close_pane("a").is_err());
     }
 }

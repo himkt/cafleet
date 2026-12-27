@@ -787,7 +787,7 @@ pub(crate) fn validate_operation_key(value: &str) -> Result<()> {
         "a nonblank operation key is required",
     )
 }
-pub(super) fn validate_respond(input: &PermissionRespondInput) -> Result<()> {
+fn validate_respond(input: &PermissionRespondInput) -> Result<()> {
     usage(
         [
             input.interaction_id,
@@ -863,7 +863,10 @@ fn prepare_response(
         crate::runtime::input::validate_inspection_association(
             &tx,
             &run,
-            &input.inspection(),
+            &PermissionInspectRequest {
+                interaction_id: input.interaction_id,
+                event_id: input.event_id,
+            },
             &original,
         )?;
         deadline.remaining_at(clock.now())?;
@@ -887,7 +890,7 @@ fn exchange_permission(
         .ok_or_else(|| error("permission pane input lock is busy"))?;
     let (input, changed) = match &operation {
         InputControlOperation::PermissionInspect(input) => {
-            (input.clone(), "permission inspection association changed")
+            (*input, "permission inspection association changed")
         }
         InputControlOperation::PermissionRespond(input) => (
             input.inspection(),
@@ -958,7 +961,12 @@ pub(crate) fn respond_permission_with_host(
             settings,
             host,
             (&run, &placement, &original),
-            InputControlOperation::PermissionRespond(input.clone()),
+            InputControlOperation::PermissionRespond(PermissionRespondRequest {
+                interaction_id: input.interaction_id,
+                event_id: input.event_id,
+                request_token: input.request_token.clone(),
+                key: input.key.clone(),
+            }),
             deadline,
             clock.as_ref(),
         )?;
@@ -1012,6 +1020,10 @@ fn inspect_permission_with_host(
             "positive permission request IDs are required",
         )?;
         let deadline = submission_deadline(conn, deadline, clock.as_ref())?;
+        let request = PermissionInspectRequest {
+            interaction_id: input.interaction_id,
+            event_id: input.event_id,
+        };
         let (run, placement, original) = with_database_budget(conn, deadline, |conn| {
             let tx = conn.transaction()?;
             tx.query_row(
@@ -1026,9 +1038,13 @@ fn inspect_permission_with_host(
             let view = storage::get_event(&tx, input.event_id)?;
             let run = selected_run(&tx, view.event.run_id)?;
             context.run_id = Some(run.run_id);
+            ensure(
+                input.director_member_id == run.director_member_id,
+                "permission inspection identity mismatch",
+            )?;
             let placement = permission_placement(&tx, &run)?;
             validate_submission_target(&tx, settings, &run, &placement)?;
-            crate::runtime::input::validate_inspection_association(&tx, &run, input, &view)?;
+            crate::runtime::input::validate_inspection_association(&tx, &run, &request, &view)?;
             deadline.remaining_at(clock.now())?;
             tx.commit()?;
             Ok((run, placement, view))
@@ -1038,7 +1054,7 @@ fn inspect_permission_with_host(
             settings,
             host,
             (&run, &placement, &original),
-            InputControlOperation::PermissionInspect(input.clone()),
+            InputControlOperation::PermissionInspect(request),
             deadline,
             clock.as_ref(),
         )?;
@@ -1433,7 +1449,7 @@ mod tests {
         let (event_id, interaction_id, message_id) = opened(conn, run).unwrap();
         let evidence = storage::test_support::metadata();
         let mut host = PermissionReplyHost {
-            envelope: Some(serde_json::json!({"protocol_version":2,"result":{
+            envelope: Some(serde_json::json!({"protocol_version":3,"result":{
                 "kind":"inspection","request":{
                     "event_id":event_id,"message_id":message_id,"member_id":run.member_id,
                     "fleet_id":run.fleet_id,"director_member_id":run.director_member_id,
@@ -1606,7 +1622,7 @@ mod tests {
         input.expected_owner_epoch = run.owner_epoch;
         let mut host = Probe::live(&case.settings, &placement, deadline.instant());
         let mut reply = PermissionReplyHost {
-            envelope: Some(serde_json::json!({"protocol_version":2,"result":{
+            envelope: Some(serde_json::json!({"protocol_version":3,"result":{
                 "kind":"permission_response","response":{
                     "status":"accepted","member_id":run.member_id,"run_id":run.run_id,"owner_epoch":run.owner_epoch,
                     "interaction_id":interaction_id,"event_id":event_id,"decision":"deny","choice":null,

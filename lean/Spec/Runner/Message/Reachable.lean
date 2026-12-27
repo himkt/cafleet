@@ -129,9 +129,7 @@ theorem serviceMandatory_advance (projection : MessageProjection) (prepared : Pr
     (owner : pending.owner = prepared.state.scenario.owner) (observed : turn.owner = .verified prepared.state.scenario.owner)
     (running : prepared.state.status = .running) (live : prepared.state.fenced = false)
     (waiting : prepared.state.pending = some pending) (notification : prepared.state.notification = none)
-    (validated : Queue.validate prepared.state.queued pending.reservation = .ok ())
-    (covered : ∀ row ∈ Messaging.sqlQueue pending.reservation.recipient prepared.state.queued,
-      row.createdAt ∈ projection.creationTimestamps) :
+    (validated : Queue.validate prepared.state.queued pending.reservation = .ok ()) :
     projection.Advance prepared.state (serviceMandatory prepared turn pending).1 := by
   let sent := request prepared.state turn (.account pending 0)
   let accounted := applyAccounting sent.state pending sent.response
@@ -139,7 +137,7 @@ theorem serviceMandatory_advance (projection : MessageProjection) (prepared : Pr
     (applyAccounting_rowEffect sent.state pending sent.response)
   have recorded : projection.Advance sent.state installed :=
     journalApplyAccounting_advance projection sent.state turn pending sent.response database localRecipient recipient
-      owner observed running live waiting notification validated covered
+      owner observed running live waiting notification validated
   exact (request_advance projection prepared.state turn (.account pending 0)).trans
     (recorded.trans (serviceOrdinary_advance projection installed turn prepared.editor true))
 

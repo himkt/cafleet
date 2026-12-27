@@ -54,10 +54,8 @@ pub(crate) fn register_fleet(
         )?;
         let director = director(&tx, fleet_id)?;
         assert!(
-            director.pane.is_some()
-                && director.window_ordinal == 0
-                && director.column_side == crate::multiplexer::layout::ColumnSide::Left,
-            "the Director placement records its pane in the Director window's left column"
+            director.pane.is_some() && director.window_ordinal == 0,
+            "the Director placement records its pane in the Director window"
         );
         let director_id = insert_member_row(&tx, fleet_id, DIRECTOR_NAME, &now)?;
         insert_placement_row(&tx, director_id, &director)?;

@@ -4,13 +4,13 @@ import Spec.Guide
 namespace Messaging
 
 structure Reservation where
-  reservedAt : Int
+  reservedAt : String
 
 inductive Status where
   | queued | sent | uncertain
 
 structure Row where
-  createdAt : Int
+  createdAt : String
   status : Status
   reservation : Option Reservation
 
@@ -25,10 +25,9 @@ def Reserved (db : Rows) (i : Nat) (r : Reservation) : Prop :=
 def Only (db : Rows) (i : Nat) : Prop :=
   ∀ j r, Reserved db j r → j = i
 
--- Integer ranks preserve timestamp order.
 def Head (db : Rows) (i : Nat) : Prop :=
   ∃ t r, db i = some ⟨t, .queued, r⟩ ∧ Only db i ∧
-    (r = none → ∀ j u s, db j = some ⟨u, .queued, s⟩ → t < u ∨ (t = u ∧ i ≤ j))
+    (r = none → ∀ j u s, db j = some ⟨u, .queued, s⟩ → i ≤ j)
 
 def Select (db : Rows) : Option Nat → Prop
   | some i => Head db i
@@ -44,7 +43,7 @@ inductive Live where
   | idle (owner : Nat)
   | planned (plan : Plan)
   | writing (plan : Plan)
-  | pending (plan : Plan) (completedAt : Int)
+  | pending (plan : Plan) (completedAt : String)
   | fenced
   | down
 
@@ -59,7 +58,7 @@ def Observation.owns (obs : Observation) (owner : Nat) : Prop :=
   obs.owner = owner ∧ obs.ownerVerified = true ∧ obs.exclusive = true
 
 -- §6.9 Message accounting, PreviewReservation::validate and PendingAccounting::retry.
-structure Matches (recipient : Nat) (db : Rows) (p : Plan) (t : Int) (obs : Observation) : Prop where
+structure Matches (recipient : Nat) (db : Rows) (p : Plan) (t : String) (obs : Observation) : Prop where
   target : p.recipient = recipient
   owns : obs.owns p.owner
   row : db p.id = some ⟨t, .queued, some p.reservation⟩
@@ -77,7 +76,7 @@ inductive Failure where
   | ambiguousCommit | ownerMismatch | permanent | failedRelease | rollbackFailure
 
 inductive Event where
-  | insert (id : Nat) (createdAt : Int) (ack : Ack)
+  | insert (id : Nat) (createdAt : String) (ack : Ack)
   | reserve (p : Plan) (ack : Ack)
   | write (id : Nat)
   | suffix
@@ -135,7 +134,7 @@ inductive Reachable (recipient : Nat) : List Event → Rows → Live → Prop wh
       Reachable recipient (e :: h) db' l'
 
 variable {db db' : Rows} {p : Plan} {obs : Observation} {ack : Ack}
-  {recipient i j : Nat} {r : Reservation} {t : Int} {l l' : Live} {e : Event} {h : List Event}
+  {recipient i j : Nat} {r : Reservation} {t : String} {l l' : Live} {e : Event} {h : List Event}
 
 def attempts (i : Nat) : List Event → Nat
   | [] => 0
@@ -190,7 +189,7 @@ theorem reserved_head (reach : Reachable recipient h db l)
   exact ⟨t, some r, found, reservation_unique reach ⟨t, found⟩, by simp⟩
 
 theorem insert_preserves_head (reach : Reachable recipient h db l)
-    (row : Reserved db i r) (fresh : db j = none) (u : Int) :
+    (row : Reserved db i r) (fresh : db j = none) (u : String) :
     Select (put db j ⟨u, .queued, none⟩) (some i) := by
   apply reserved_head (reach.step (.insert (t := u) (ack := .confirmed) fresh)) (r := r)
   obtain ⟨t, found⟩ := row
@@ -357,7 +356,7 @@ theorem selection_unique {a b : Option Nat} (first : Select db a) (second : Sele
     cases b with
     | none => exact False.elim (second i t r row)
     | some j =>
-      obtain ⟨u, s, other, uniqueHead, oldest⟩ := second
+      obtain ⟨u, s, other, uniqueHead, leastId⟩ := second
       congr 1
       cases r with
       | some _ => exact uniqueHead i _ ⟨t, row⟩
@@ -366,49 +365,48 @@ theorem selection_unique {a b : Option Nat} (first : Select db a) (second : Sele
         | some _ => exact (only j _ ⟨u, other⟩).symm
         | none =>
           have left := least rfl j _ _ other
-          have right := oldest rfl i _ _ row
+          have right := leastId rfl i _ _ row
           omega
 
-private def sample : Plan := ⟨2, 3, 1, ⟨10⟩⟩
+private def sample : Plan := ⟨2, 3, 1, ⟨"10"⟩⟩
 private def owner : Observation := ⟨3, true, true, false, true⟩
-private def single (r : Option Reservation) := put (fun _ => none) 1 ⟨5, .queued, r⟩
+private def single (r : Option Reservation) := put (fun _ => none) 1 ⟨"5", .queued, r⟩
 
 private theorem sampleHead (r : Option Reservation) : Head (single r) 1 := by
-  refine ⟨5, r, rfl, ?_, ?_⟩
+  refine ⟨"5", r, rfl, ?_, ?_⟩
   · rintro j s ⟨u, row⟩
     by_cases same : j = 1
     · exact same
     · simp [single, put, same] at row
   · intro _ j u s row
     by_cases same : j = 1
-    · simp [single, put, same] at row
-      exact Or.inr ⟨row.1, by omega⟩
+    · omega
     · simp [single, put, same] at row
 
 private theorem sampleCheck (p : Plan) (recipient : p.recipient = 2)
     (ownerId : p.owner = 3) (id : p.id = 1) :
-    Matches 2 (single (some p.reservation)) p 5 owner :=
+    Matches 2 (single (some p.reservation)) p "5" owner :=
   ⟨recipient, ⟨ownerId.symm, rfl, rfl⟩, by rw [id]; rfl, by rw [id]; exact sampleHead _⟩
 
 private theorem single_update (old new : Option Reservation) :
-    put (single old) 1 ⟨5, .queued, new⟩ = single new := by
+    put (single old) 1 ⟨"5", .queued, new⟩ = single new := by
   funext j
   by_cases same : j = 1 <;> simp [put, single, same]
 
 theorem pending_crash_retirement :
-    ∃ h db, Reachable 2 h (single (some sample.reservation)) (.pending sample 15) ∧
+    ∃ h db, Reachable 2 h (single (some sample.reservation)) (.pending sample "15") ∧
       Reachable 2 (.retire .confirmed :: .crash :: .contention :: h) db .down ∧
-      db 1 = some ⟨5, .uncertain, none⟩ ∧ Delivered h 1 ∧ attempts 1 h = 1 := by
+      db 1 = some ⟨"5", .uncertain, none⟩ ∧ Delivered h 1 ∧ attempts 1 h = 1 := by
   have inserted := (Reachable.initial (recipient := 2) (owner := 3)).step
-    (.insert (i := 1) (t := 5) (ack := .confirmed) rfl)
+    (.insert (i := 1) (t := "5") (ack := .confirmed) rfl)
   have reserved := inserted.step (.reserve (p := sample) (obs := owner) (ack := .confirmed)
     (sampleHead none) rfl rfl ⟨rfl, rfl, rfl⟩)
-  change Reachable 2 _ (put (single none) 1 ⟨5, .queued, some sample.reservation⟩) _ at reserved
+  change Reachable 2 _ (put (single none) 1 ⟨"5", .queued, some sample.reservation⟩) _ at reserved
   rw [single_update] at reserved
   have checked := sampleCheck sample rfl rfl rfl
-  have pending := (reserved.step (.write checked)).step (.complete (completedAt := 15) checked)
+  have pending := (reserved.step (.write checked)).step (.complete (completedAt := "15") checked)
   have crashed := (pending.step (.contention (obs := owner) rfl)).step .crash
-  have retired := crashed.step (.retire (obs := owner) (i := 1) (t := 5)
+  have retired := crashed.step (.retire (obs := owner) (i := 1) (t := "5")
     (r := sample.reservation) (ack := .confirmed) rfl rfl rfl)
   exact ⟨_, _, pending, retired, rfl, List.mem_cons_self, rfl⟩
 

@@ -6,21 +6,41 @@ open ReviewSupport
 private def checkLayout : IO Unit := do
   for (label, actual, expected) in [
       ("eighth pane", Layout.canAdmit false 135 7 15, true),
+      ("ninth pane", Layout.canAdmit false 200 8 15, false),
       ("first pane in a short regular column", Layout.canAdmit false 10 0 16, false)] do
     expectDecision s!"Layout.canAdmit: {label}" actual expected
   expectDecision "Layout.slotRows: tmux editor floor and pane chrome"
-    (Layout.slotRows .tmux (some 10)) 15
+    (Layout.slotRows .tmux) 15
   expectDecision "Layout.slotRows: herdr editor floor and pane chrome"
-    (Layout.slotRows .herdr none) 16
-  let director : Layout.Window := ⟨0, "director-id", "director", 30, [], [some 14]⟩
-  let overflow : Layout.Window := ⟨2, "overflow-id", "overflow", 10, [], []⟩
-  let windows : List (Except String Layout.Window) := [.ok director, .ok overflow]
-  expectSuccess "Layout.chooseSlot: first member in an empty overflow column"
-    (Layout.chooseSlot 5 4 .tmux (some 20) windows) (.existing overflow .left)
-  expectSuccess "Layout.chooseSlot: next ordinal when the director column is too short"
-    (Layout.chooseSlot 5 4 .tmux (some 20) [.ok director] :
-      Except (Layout.SlotError String) Layout.SlotChoice)
-    (.newWindow 5 "cafleet-5-5" .left)
+    (Layout.slotRows .herdr) 16
+  let director : Layout.Window := ⟨0, "director-id", "director", 24, ["D"], ["member"], false⟩
+  let overflow : Layout.Window := ⟨2, "overflow-id", "overflow", 50, ["A"], [], false⟩
+  let shared := { overflow with ordinal := 1, windowId := "shared-id", shared := true }
+  for backend in [Layout.Multiplexer.tmux, .herdr] do
+    let choose (windows : List (Except String Layout.Window)) := Layout.chooseSlot 5 4 backend windows
+    let openDirector := { director with right := [] }
+    expectSuccess "Layout.chooseSlot: the first member goes beside the Director"
+      (choose [.ok openDirector, .ok overflow]) (.existing openDirector .right)
+    let short := { overflow with height := 10 }
+    expectSuccess "Layout.chooseSlot: open a short singleton's right column past a shared window"
+      (choose [.ok director, .ok shared, .ok short]) (.existing short .right)
+    let tie := { overflow with right := ["B"] }
+    let shorterRight := { tie with left := ["A", "C"] }
+    expectSuccess "Layout.chooseSlot: equal overflow stacks break ties left"
+      (choose [.ok director, .ok tie]) (.existing tie .left)
+    expectSuccess "Layout.chooseSlot: the shorter overflow stack wins"
+      (choose [.ok director, .ok shorterRight]) (.existing shorterRight .right)
+    let survivor := { overflow with left := ["B", "D"] }
+    expectSuccess "Layout.chooseSlot: append to the surviving stack after the other column closes"
+      (choose [.ok director, .ok survivor]) (.existing survivor .left)
+    let full := { survivor with left := ["B", "D", "F"] }
+    expectSuccess "Layout.chooseSlot: a full surviving stack advances the window ordinal"
+      (choose [.ok director, .ok full]) (.newWindow 5 "cafleet-5-5" .left)
+    match choose [.ok openDirector, .error "missing managed pane"] with
+    | .error cause =>
+      expectExact "Layout.chooseSlot: report a later unreadable managed anchor"
+        cause (.windowRead "missing managed pane")
+    | .ok choice => throw <| IO.userError s!"Layout.chooseSlot accepted an unreadable window: {repr choice}"
 
 #eval checkLayout
 
@@ -72,15 +92,12 @@ private def checkCrashTimes : IO Unit := do
     ([Crash.retiredRow Crash.attemptedAt], none, pending.writes)
   let projection : MessageProjection := {
     key := Crash.key
-    creationTimestamps := [Crash.message.createdAt]
-    ownerGenerations := [Crash.scenario.owner]
-    creationShift := 5
-    reservationTime := Queue.rank [Crash.initialReservation.reservedAt] 10
-    completionTime := Queue.rank [Crash.lastAccount.completedAt] 12 }
+    ownerGenerations := [Crash.scenario.owner] }
   let reserved := (projection.view pending).rows 1
   let settled := (projection.view retired).rows 1
-  expectExact "Runner.Crash: the projection keeps the creation rank across retirement"
-    (reserved.map (·.createdAt), settled.map (·.createdAt)) (some 5, some 5)
+  expectExact "Runner.Crash: the projection preserves the creation timestamp across retirement"
+    (reserved.map (·.createdAt), settled.map (·.createdAt))
+    (some Crash.message.createdAt, some Crash.message.createdAt)
   expectExact "Runner.Crash: projection retires the reserved row and retains one attempt"
     (settled.map (·.status), settled.bind (·.reservation), Messaging.attempts 1 (projection.events retired))
     (some .uncertain, none, 1)
@@ -309,40 +326,26 @@ private def checkSplitPasteMarker : IO Unit := do
 #eval checkSplitPasteMarker
 
 private def checkRawQueue : IO Unit := do
-  let later := "2026-01-01T01:00:00+02:00"
+  let later := "2026-01-01T01:00:00Z"
   let earlier := "2026-01-01T00:00:00Z"
   let reservedAt := "2026-01-01T02:00:00Z"
   let reserved : Storage.MessageRow :=
-    ⟨1, 4, 5, later, "queued", later, "first", some reservedAt⟩
-  let third : Storage.MessageRow := ⟨3, 4, 5, earlier, "queued", earlier, "third", none⟩
-  let second : Storage.MessageRow := { third with id := 2, text := "second" }
-  let rows := [third, reserved, second]
-  let token : Queue.Reservation := ⟨5, 1, reservedAt⟩
-  expectDecision "Messaging.select: head with a reservation" (Messaging.select 5 rows) (some 1)
+    ⟨9, 4, 5, earlier, "queued", earlier, "reserved", some reservedAt⟩
+  let low : Storage.MessageRow := ⟨4, 4, 5, later, "queued", later, "low ID", none⟩
+  let high : Storage.MessageRow := { low with id := 5, createdAt := earlier, text := "high ID" }
+  let foreign : Storage.MessageRow := { low with id := 1, recipient := 6, previewReservedAt := some reservedAt }
+  let sent : Storage.MessageRow := { low with id := 2, status := "sent" }
+  let rows := [high, foreign, reserved, sent, low]
+  let token : Queue.Reservation := ⟨5, 9, reservedAt⟩
+  expectDecision "Messaging.select: the recipient's reservation beats lower IDs"
+    (Messaging.select 5 rows) (some 9)
   let released ← match Queue.release rows token with
     | .ok released => pure released
     | .error cause => throw <| IO.userError s!"Queue.release: {repr cause}"
-  expectDecision "Messaging.select: head after zero-byte release" (Messaging.select 5 released) (some 2)
-  let domain := [later, earlier, earlier]
-  expectDecision "Queue.rank: duplicate timestamp does not consume another rank"
-    (Queue.rank domain 5 later) 6
-  expectDecision "Queue.rank: BINARY order precedes time-zone-normalized order"
-    (Queue.rank domain 5 earlier) 5
-  let inherited := Queue.rankedRows domain 5 (fun _ => 10) 5 [reserved] 1
-  let extended := Queue.rankedRows domain 5 (fun _ => 10) 5 rows 1
-  expectDecision "Queue.rankedRows: inherited row keeps its history-wide rank across backdated insertions"
-    (inherited.map (·.createdAt), extended.map (·.createdAt)) (some 6, some 6)
-  expectDecision "Queue.rankedRows: reservation time uses its own projection"
-    ((inherited.bind (·.reservation)).map (·.reservedAt)) (some 10)
+  expectDecision "Messaging.select: after release the least queued ID beats an earlier timestamp"
+    (Messaging.select 5 released) (some 4)
 
 #eval checkRawQueue
-
-private def rawQueueHeadRows (reserved : Bool) (validStatus : String) : List Storage.QueueHeadRow :=
-  [⟨1, 5, .text ⟨#[255]⟩, "queued", reserved⟩,
-   ⟨4, 5, .text "2026-01-01T00:00:00Z".toUTF8, validStatus, false⟩,
-   ⟨3, 5, .text ⟨#[128]⟩, "queued", false⟩,
-   ⟨5, 5, .blob ⟨#[0]⟩, "queued", false⟩,
-   ⟨2, 5, .text ⟨#[128]⟩, "queued", false⟩]
 
 example (recipient : Int) (rows : List Storage.QueueHeadRow) (head : Option Int) :
     Conformance.Accepts (.queueHead recipient) (.queueHead rows) [] (.queueHead head) ↔
@@ -350,12 +353,13 @@ example (recipient : Int) (rows : List Storage.QueueHeadRow) (head : Option Int)
   Iff.rfl
 
 private def checkRawQueueHead : IO Unit := do
-  expectExact "Broker.queuedHeadId: reserved invalid TEXT takes priority"
-    (Broker.queuedHeadId 5 (rawQueueHeadRows true "queued")) (some 1)
-  expectExact "Broker.queuedHeadId: after release the valid timestamp comes first"
-    (Broker.queuedHeadId 5 (rawQueueHeadRows false "queued")) (some 4)
-  expectExact "Broker.queuedHeadId: raw X80 precedes XFF and ties resolve by ID"
-    (Broker.queuedHeadId 5 (rawQueueHeadRows false "sent")) (some 2)
+  let rows (reserved : Bool) : List Storage.QueueHeadRow :=
+    [⟨1, 6, "queued", true⟩, ⟨2, 5, "sent", false⟩, ⟨9, 5, "queued", reserved⟩,
+      ⟨5, 5, "queued", false⟩, ⟨4, 5, "queued", false⟩]
+  expectExact "Broker.queuedHeadId: the recipient's queued reservation wins"
+    (Broker.queuedHeadId 5 (rows true)) (some 9)
+  expectExact "Broker.queuedHeadId: the least ID among the recipient's queued rows wins"
+    (Broker.queuedHeadId 5 (rows false)) (some 4)
 
 #eval checkRawQueueHead
 
@@ -562,70 +566,55 @@ private def checkAgentReceive : IO Unit := do
   let database : Agent.Database := ⟨"database", none⟩
   let key : Agent.MessageKey := ⟨database, 42, 8⟩
   let director : Agent.Director := ⟨11, 3, database⟩
-  let host : Agent.HostEvidence := { reply := fun _ => .unavailable "unexpected broker call" }
-  let envelope := "[cafleet #42 from #8] resume your work if something was running | "
-  let reference := r#"{"event_id":27,"run_id":9,"member_id":8,"fleet_id":3,"director_member_id":11,"kind":"interaction_opened"}"#
-  let body := r#"{"event_id":27,"run_id":9,"kind":"interaction_opened","member_id":8,"fleet_id":3,"director_member_id":11,"interaction_id":3,"classification":"permission_request","director_action":{"kind":"review_permission_request","inspect_argv":["cafleet","permission","inspect","3","--event-id","27","--from-member-id","11","--json"]}}"#
-  let proposal := Agent.receive {}
-    (.preview (some director) director.member database (envelope ++ "body: " ++ reference)) host
-  expectDecision "Agent.receive: compact receipt persists before any authority-dependent action"
-    proposal.effects [.received key reference false, .persisted key .receipt]
+  let preview : Agent.Input := .preview (some director) director.member database
+    "[cafleet #42 from #8] resume your work if something was running | fetch"
+  let body := r#"{"event_id":27,"run_id":9,"kind":"interaction_opened","member_id":8,"fleet_id":3,"director_member_id":11,"interaction_id":3,"classification":"permission_request"}"#
+  let messageShow := Agent.Request.messageShow key ["cafleet", "message", "show", "42", "--json"]
   let showRequest := Agent.Request.eventShow key 27 ["cafleet", "event", "show", "27", "--json"]
+  let received (text : String) (event : Option Nat) :=
+    let reply (request : Agent.Request) : Agent.Reply :=
+      if request == messageShow then .process 0 (brokerMessage 42 8 11 text event) ""
+      else .unavailable "unexpected broker call"
+    Agent.receive {} preview { reply }
+  let proposal := received body (some 27)
+  expectDecision "Agent.receive: fetch stores the exact bound receipt before verification"
+    proposal.effects [.request messageShow, .received key body true, .persisted key .receipt]
   let document := "{\"event\":" ++ body ++
     r#","message_id":42,"notification_state":"inbox","run":{"run_id":9,"owner_epoch":4,"current_interaction_id":3,"status":"running"},"interaction":{"interaction_id":3,"run_id":9,"classification":"permission_request","episode_seq":1,"evidence_json":{"backend":"codex","rule_id":"codex-exec-approval"},"closed_at":null}}"#
   let inspect := ["cafleet", "permission", "inspect", "3", "--event-id", "27", "--from-member-id", "11", "--json"]
+  let host : Agent.HostEvidence := { reply := fun _ => .unavailable "broker temporarily unavailable" }
   let waiting := Agent.receive proposal.successor (.verify key) host
   expectDecision "Agent.receive: transient broker failure requests only event show"
     waiting.effects [.request showRequest]
-  let durableHost :=
-    { host with reply := fun request =>
-      if request == showRequest then .process 0 document "" else .unavailable "unexpected event show" }
-  let verified := Agent.receive waiting.successor (.verify key) durableHost
+  let durableHost (output : String) : Agent.HostEvidence := {
+    reply := fun request =>
+      if request == showRequest then .process 0 output "" else .unavailable "unexpected event show" }
+  let verified := Agent.receive waiting.successor (.verify key) (durableHost document)
   let [pending] := verified.successor.pending
     | throw <| IO.userError "Agent.receive: expected one verified pending event"
   let some event := pending.verified
     | throw <| IO.userError "Agent.receive: expected successful verification from the correlated event show"
   expectDecision "Agent.receive: same-key retry derives inspection from the durable event"
-    verified.effects [.request showRequest, .persisted key .verified,
-      .inspect key inspect]
+    verified.effects [.request showRequest, .persisted key .verified, .inspect key inspect]
   let inspected (effects : List Agent.Effect) := effects.filter fun
     | .inspect .. => true
     | _ => false
-  let repeated := Agent.receive verified.successor (.verify key) durableHost
+  let repeated := Agent.receive verified.successor (.verify key) (durableHost document)
   expectDecision "Agent.receive: a live binding authorizes inspection at most once"
     (inspected repeated.effects) []
-  let lookalikeHost := { durableHost with
-    reply := fun _ => .process 0 (document.replace "\"message_id\":42" "\"message_id\":43") "" }
-  let lookalike := Agent.receive proposal.successor (.verify key) lookalikeHost
-  let rebound := Agent.receive lookalike.successor (.verify key) durableHost
-  expectDecision "Agent.receive: a different associated message confers no authority or retry"
-    (inspected lookalike.effects, inspected rebound.effects) ([], [])
-  let unbound := Agent.receive proposal.successor (.verify key)
-    { host with reply := fun _ => .process 1 "" "Error: Event 27 not found\n" }
-  expectDecision "Agent.receive: an ordinary reference lookalike completes as data"
-    (unbound.effects, unbound.successor.pending.length) ([.request showRequest], 0)
-  let messageShow := Agent.Request.messageShow key ["cafleet", "message", "show", "42", "--json"]
-  let recover (state : Agent.State) (text : String) :=
-    let template := r#"{"message":{"message_id":42,"from_member_id":8,"to_member_id":11,"text":%TEXT%}}"#
-    let message := template.replace "%TEXT%" (Lean.Json.compress (.str text))
-    Agent.receive state (.recover (some director) director.member key)
-      { host with reply := fun request =>
-        if request == messageShow then .process 0 message "" else .unavailable "unexpected message show" }
-  let recovered := recover waiting.successor body
-  expectDecision "Agent.receive: exact recovery preserves the receive key and replaces its receipt"
-    (recovered.effects, recovered.successor.pending.length)
-    ([.request messageShow, .received key body true, .persisted key .receipt], 1)
-  let full := Agent.receive recovered.successor (.verify key) durableHost
-  expectDecision "Agent.receive: exact recovered bytes also authorize the durable inspection"
-    (inspected full.effects) [.inspect key inspect]
-  let replayed := recover verified.successor body
-  let reverified := Agent.receive replayed.successor (.verify key) durableHost
-  expectDecision "Agent.receive: exact recovery cannot reauthorize a verified receive key"
-    (inspected reverified.effects) []
-  let alteredBody := body.replace "\"classification\":\"permission_request\"" "\"classification\":\"question\""
-  let altered := recover waiting.successor alteredBody
-  let mismatched := Agent.receive altered.successor (.verify key) durableHost
-  expectDecision "Agent.receive: matching compact fields cannot validate altered full event bytes"
+  for mismatched in [document.replace "\"message_id\":42" "\"message_id\":43",
+      document.replace "\"event_id\":27" "\"event_id\":28"] do
+    let rejected := Agent.receive proposal.successor (.verify key) (durableHost mismatched)
+    expectDecision "Agent.receive: crossed message or event association confers no authority"
+      (inspected rejected.effects) []
+  let unbound := received body none
+  let lookalike := Agent.receive unbound.successor (.verify key) (durableHost document)
+  expectDecision "Agent.receive: a byte-identical ordinary event lookalike is delivered as data"
+    (unbound.effects, unbound.successor.pending.isEmpty, lookalike.effects)
+    ([.request messageShow, .received key body true], true, [])
+  let altered := received (body ++ " ") (some 27)
+  let mismatched := Agent.receive altered.successor (.verify key) (durableHost document)
+  expectDecision "Agent.receive: matching event association cannot validate altered full event bytes"
     (inspected mismatched.effects) []
   let token := String.ofList (List.replicate 64 'a')
   let binding : Agent.RequestBinding := ⟨"database", 27, 9, 3, 4, token,
@@ -643,26 +632,22 @@ private def checkAgentReceive : IO Unit := do
     (Agent.observedOperation stale event binding facts) none
   expectDecision "Agent.observedOperation: matching binding cannot substitute different argv evidence"
     (Agent.observedOperation live event binding { facts with arguments := ["cargo", "build"] }) none
-  let stalledRef := reference.replace "interaction_opened" "input_delivery_stalled"
-  let stalled := Agent.receive {}
-    (.preview (some director) director.member database (envelope ++ "body: " ++ stalledRef)) host
-  for (kind, input, blocker, inspection) in [
-      ("review_stalled_delivery", "5", "null", ["cafleet", "member", "capture", "8", "--json"]),
-      ("reconcile_uncertain_input", "null", "5", ["cafleet", "input", "show", "5", "--json"])] do
-    let event := (stalledRef.dropEnd 1).toString ++
-      s!",\"input_id\":{input},\"blocked_by_input_id\":{blocker},\"director_action\":" ++
-      "{" ++ s!"\"kind\":\"{kind}\",\"inspect_argv\":" ++
-      Lean.Json.compress (.arr (inspection.map Lean.Json.str).toArray) ++ "}}"
+  let stalledRef := r#"{"event_id":27,"run_id":9,"kind":"input_delivery_stalled","member_id":8,"fleet_id":3,"director_member_id":11"#
+  for (label, input, blocker, inspection) in [
+      ("held composer", "5", "null", ["cafleet", "member", "capture", "8", "--json"]),
+      ("uncertain blocker", "null", "5", ["cafleet", "input", "show", "5", "--json"])] do
+    let event := stalledRef ++ s!",\"input_id\":{input},\"blocked_by_input_id\":{blocker}" ++ "}"
+    let stalled := received event (some 27)
     let evidence (ids : String) := { host with
       reply := fun request => if request == showRequest then
         .process 0 ("{\"event\":" ++ event ++
           r#","message_id":42,"notification_state":"inbox","run":{"run_id":9,"owner_epoch":4,"status":"running","unresolved_input_ids":IDS},"interaction":null}"#.replace "IDS" ids) ""
         else .unavailable "unexpected event show" }
     let live := Agent.receive stalled.successor (.verify key) (evidence "[5,6]")
-    expectDecision s!"{kind}: the identified unresolved input authorizes inspection"
+    expectDecision s!"{label}: the identified unresolved input authorizes inspection"
       (inspected live.effects) [.inspect key inspection]
     let settled := Agent.receive stalled.successor (.verify key) (evidence "[6]")
-    expectDecision s!"{kind}: a resolved input retires the proposal while the run is still live"
+    expectDecision s!"{label}: a resolved input retires the proposal while the run is still live"
       (inspected settled.effects, settled.successor.pending.isEmpty) ([], true)
 
 #eval checkAgentReceive
@@ -671,16 +656,14 @@ private def checkAgentFetch : IO Unit := do
   let database : Agent.Database := ⟨"receiving database", some "sqlite:///fleet with spaces.db"⟩
   let key : Agent.MessageKey := ⟨database, 42, 8⟩
   let envelope := "[cafleet #42 from #8] resume your work if something was running | "
-  let request : Agent.Request :=
-    .messageShow key ["cafleet", "message", "show", "42", "--json", "--database-url", "sqlite:///fleet with spaces.db"]
+  let requestFor (key : Agent.MessageKey) (url : String) : Agent.Request :=
+    .messageShow key ["cafleet", "message", "show", "42", "--json", "--database-url", url]
+  let request := requestFor key "sqlite:///fleet with spaces.db"
   let body := "exact\r\ntext\t\x01  "
-  let reply (id sender recipient : Nat) : Agent.HostEvidence := {
+  let reply (expected : Agent.Request) (id sender recipient : Nat) : Agent.HostEvidence := {
     reply := fun actual =>
-      let message := Lean.Json.mkObj [
-        ("message_id", Lean.toJson id), ("from_member_id", Lean.toJson sender),
-        ("to_member_id", Lean.toJson recipient), ("text", Lean.toJson body)]
-      let output := Lean.Json.compress (Lean.Json.mkObj [("message", message)])
-      if actual == request then .process 0 output "" else .unavailable "unexpected broker call" }
+      if actual == expected then .process 0 (brokerMessage id sender recipient body none) ""
+      else .unavailable "unexpected broker call" }
   let lead := " resume your work if something was running | "
   expectDecision "Agent.parsePreview: exact fetch tag" (Agent.parsePreview (lead ++ "fetch")) (some .fetch)
   expectDecision "Agent.parsePreview: trailing text makes a fetch tag malformed"
@@ -688,27 +671,27 @@ private def checkAgentFetch : IO Unit := do
   for (director, recipient) in [
       (none, 12), (some (⟨11, 3, database⟩ : Agent.Director), 11)] do
     let preview (tag : String) : Agent.Input := .preview director recipient database (envelope ++ tag)
-    let inline := Agent.receive {} (preview "body: fetch") (reply 42 8 recipient)
-    expectDecision s!"recipient {recipient}: an inline fetch lookalike is body text"
-      inline.effects [.received key "fetch" false]
     for (id, sender, actualRecipient) in [(43, 8, recipient), (42, 9, recipient), (42, 8, 13)] do
-      let rejected := Agent.receive {} (preview "fetch") (reply id sender actualRecipient)
+      let rejected := Agent.receive {} (preview "fetch") (reply request id sender actualRecipient)
       expectDecision s!"recipient {recipient}: mismatched lookup leaves the receive identity unhandled"
         (rejected.effects, rejected.successor.processed) ([.request request], [])
-      let accepted := Agent.receive rejected.successor (preview "fetch") (reply 42 8 recipient)
+      let accepted := Agent.receive rejected.successor (preview "fetch") (reply request 42 8 recipient)
       expectDecision s!"recipient {recipient}: exact fetch immediately looks up and delivers the original body"
         accepted.effects [.request request, .received key body true]
-      let duplicate := Agent.receive accepted.successor (preview "fetch") (reply 42 8 recipient)
+      let duplicate := Agent.receive accepted.successor (preview "fetch") (reply request 42 8 recipient)
       expectDecision s!"recipient {recipient}: a handled identity is deduplicated" duplicate.effects []
-    let recovered := Agent.receive {} (.recover director recipient key) (reply 42 8 recipient)
+    let recovered := Agent.receive {} (.recover director recipient key) (reply request 42 8 recipient)
     expectDecision s!"recipient {recipient}: known-ID recovery uses the same original database and exact body"
       recovered.effects [.request request, .received key body true]
-    let otherDatabase := { database with identity := "other receiving database" }
+    let otherUrl := "sqlite:///other fleet.db"
+    let otherDatabase : Agent.Database := ⟨"other receiving database", some otherUrl⟩
+    let otherKey := { key with database := otherDatabase }
+    let otherRequest := requestFor otherKey otherUrl
     let otherDirector := director.map fun binding => { binding with database := otherDatabase }
     let sameNumber := Agent.receive recovered.successor
-      (.preview otherDirector recipient otherDatabase (envelope ++ "body: later")) (reply 42 8 recipient)
+      (.preview otherDirector recipient otherDatabase (envelope ++ "fetch")) (reply otherRequest 42 8 recipient)
     expectDecision s!"recipient {recipient}: the same message ID in another database is independent"
-      sameNumber.effects [.received { key with database := otherDatabase } "later" false]
+      sameNumber.effects [.request otherRequest, .received otherKey body true]
 
 #eval checkAgentFetch
 
@@ -1056,7 +1039,7 @@ private def checkNotificationSubmitAuthority : IO Unit := do
   let eligible := { matched with replies := [⟨occupied.nextId, .ptyWrite write, .outstanding⟩] }
   let (issued, effects) ← run "exact staged literal authorizes Enter" occupied eligible
   let placement : Storage.Placement := ⟨fixture.scenario.recipient, "session", "server", "tmux",
-    "codex", opening.wallStamp, 0, .left, some ⟨"@1", "worker", "%2"⟩⟩
+    "codex", opening.wallStamp, 0, some ⟨"@1", "worker", "%2"⟩⟩
   let binding := Binding.member placement
   let receipt ← recordedWriteReceipt occupied eligible binding
   let ledger := Ledger.openFor occupied binding
@@ -1185,7 +1168,7 @@ private def checkAccountingTransactionEvidence : IO Unit := do
 
 #eval checkAccountingTransactionEvidence
 
-private def checkRuntimeReferencePlanning : IO Unit := do
+private def checkFetchPlanning : IO Unit := do
   let fixture := Runner.Witness.pendingAccounting .member
   let owner := fixture.scenario.owner
   let database := owner.database
@@ -1197,7 +1180,7 @@ private def checkRuntimeReferencePlanning : IO Unit := do
   let messageId := limit - 5
   let run : Events.Run := ⟨eventOwner, sender, fleet, recipient, "codex", some "0.177.3", .running, none, none, none⟩
   let context : Events.Context := ⟨eventOwner, database, .live,
-    ⟨fleet, fleet, recipient, true, true, true⟩, [], .ok database.canonicalPath, ⟨limit, 1, messageId⟩⟩
+    ⟨fleet, fleet, recipient, true, true, true⟩, [], ⟨limit, 1, messageId⟩⟩
   let stamp := "2026-02-03T01:02:00+00:00"
   let .ok evidence := Events.lifecycleEvidence run "runner-lifecycle" 0
     | throw <| IO.userError "runtime reference fixture requires valid lifecycle evidence"
@@ -1211,9 +1194,7 @@ private def checkRuntimeReferencePlanning : IO Unit := do
     id := messageId, sender, recipient, createdAt := stamp, status := "queued",
     statusTimestamp := stamp, text := stored.text }
   let bound : Runner.HeadAssociation := ⟨database, row.id, .ok (some ⟨durable, context, event⟩)⟩
-  let reference := "{" ++ s!"\"event_id\":{limit},\"run_id\":{eventOwner.runId},\"member_id\":{sender}," ++
-    s!"\"fleet_id\":{fleet},\"director_member_id\":{recipient},\"kind\":\"runner_exited\"" ++ "}"
-  let literal := Runner.notificationEnvelope row.id row.sender ++ " | body: " ++ reference
+  let literal := s!"[cafleet #{messageId} from #{sender}] resume your work if something was running | fetch"
   let reserve := Runner.Request.reserve owner ⟨row.recipient, row.id, stamp⟩
   let write : Runner.WriteRequest := ⟨.message ⟨⟨database, row.recipient⟩, row.id⟩, .literal, 1, 0,
     ("\x1b[200~" ++ literal ++ "\x1b[201~").toUTF8.data.toList⟩
@@ -1227,7 +1208,7 @@ private def checkRuntimeReferencePlanning : IO Unit := do
     let terminal := (Terminal.feed start.terminal paint.toUTF8).1
     return (start, {
       now := 0, owner := .verified owner, wallStamp := stamp, ptyReads := [paint.toUTF8.data.toList]
-      inserts := [row], headAssociation := some bound, paneLocked := true,
+      inserts := [row], headAssociation := some bound, preReserveAssociation := some bound, paneLocked := true,
       drainedAt := some (Terminal.snapshot terminal).screenSeq, drainAcquiredAt := some 0,
       drain := some (Runner.DrainInput.quiescent 0) })
   let (wideStart, wide) ← opening 120
@@ -1236,11 +1217,11 @@ private def checkRuntimeReferencePlanning : IO Unit := do
   let requests := fun (effects : List Runner.Effect) => effects.filter fun
     | .request .. => true
     | _ => false
-  let planned ← compare wideStart wide
-  expectExact "a bound event writes one exact maximum-width reference literal"
+  let planned ← compare "bound fetch" wideStart wide
+  expectExact "a bound event writes one exact fetch reference"
     (requests planned.effects) expected
-  let (narrowStart, narrow) ← opening 40
-  let held ← compare narrowStart narrow
+  let (narrowStart, narrow) ← opening 14
+  let held ← compare "narrow fetch" narrowStart narrow
   expectExact "a narrow pane holds the full reference with no reservation or PTY write"
     (requests held.effects, held.candidate) ([], none)
   for (label, evidence) in [
@@ -1248,60 +1229,40 @@ private def checkRuntimeReferencePlanning : IO Unit := do
       ("association lookup failure", some { bound with result := .error "busy" }),
       ("mismatched database", some { bound with database := { database with instanceId := "other" } }),
       ("mismatched selected message", some { bound with messageId := row.id + 1 })] do
-    let step ← compare wideStart { wide with replies := [], headAssociation := evidence }
+    let step ← compare label wideStart { wide with replies := [], headAssociation := evidence }
     expectExact s!"{label}: no reservation or PTY write" (requests step.effects, step.candidate) ([], none)
   let altered := { wide with replies := [], inserts := [{ row with text := row.text ++ " " }] }
-  let step ← compare wideStart altered
+  let step ← compare "altered bound body" wideStart altered
   expectExact "bound lookup rejects even a one-byte change to the selected durable message"
     (requests step.effects, step.candidate) ([], none)
-  let ordinary := { wide with
-    replies := [⟨⟨1, 0⟩, reserve, .storage .rolledBack⟩]
-    headAssociation := some (.ordinary database row.id) }
-  let step ← compare wideStart ordinary
-  let fetch := Runner.notificationEnvelope row.id row.sender ++ " | fetch"
-  expectExact "the byte-identical unbound message uses the ordinary fetch literal"
-    (step.candidate.map (·.literal)) (some fetch)
-  expectExact "the ordinary fetch reserves the same head identity"
-    (requests step.effects) [.request ⟨1, 0⟩ reserve]
+  for (label, selected, reread) in [
+      ("missing second read", bound, none),
+      ("bound event disappeared", bound, some (.ordinary database row.id)),
+      ("event appeared", .ordinary database row.id, some bound)] do
+    let step ← compare label wideStart { wide with
+      replies := []
+      headAssociation := some selected
+      preReserveAssociation := reread }
+    expectExact s!"{label}: hold the selected head before reservation or PTY I/O"
+      (requests step.effects, step.candidate) ([], none)
+  for body in [row.text, "a\r\n\t\x01 ", String.ofList (List.replicate 513 '日')] do
+    let association := some (Runner.HeadAssociation.ordinary database row.id)
+    let ordinary := { wide with
+      inserts := [{ row with text := body }]
+      headAssociation := association
+      preReserveAssociation := association }
+    let step ← compare "ordinary fetch" wideStart ordinary
+    expectExact "ordinary bodies produce exactly the same fetch bytes as a bound event"
+      (requests step.effects) expected
 where
-  compare (start : Runner.State) (turn : Runner.Turn) : IO Runner.Planning.StepView := do
-    let (_, effects) ← succeed "runtime reference runner turn" (Runner.evaluate start turn)
-    let (_, step) ← succeed "runtime reference planning turn"
-      (Runner.Planning.evaluate (Runner.Planning.start start) turn)
+  compare (label : String) (start : Runner.State) (turn : Runner.Turn) : IO Runner.Planning.StepView := do
+    let (_, effects) ← succeed s!"{label}: runner turn" (Runner.evaluate start turn)
+    let (_, step) ← succeed s!"{label}: planning turn"
+      (Runner.Planning.evaluate start turn)
     expectExact "Runner and Planning agree on the selected association" step.effects effects
     return step
 
-#eval checkRuntimeReferencePlanning
-
-private def checkNotificationFit : IO Unit := do
-  let stamp := "2026-02-03T01:02:05+00:00"
-  let row : Storage.MessageRow := ⟨42, 8, 12, stamp, "queued", stamp, "", none⟩
-  let envelope := "[cafleet #42 from #8] resume your work if something was running"
-  let bodyPrefix := envelope ++ " | body: "
-  let fetch := envelope ++ " | fetch"
-  let budget := 512 - bodyPrefix.length
-  let scalarString (count : Nat) (char : Char) := String.ofList (List.replicate count char)
-  let plan (body : String) (fits : String → Bool) :=
-    (Runner.planNotification runnerDatabase { row with text := body }
-      (some (.ordinary runnerDatabase row.id)) fits).map (·.literal)
-  let boundary := scalarString budget '日'
-  expectExact "notification cap counts Unicode scalars across the complete inline literal"
-    (plan boundary (fun _ => true)) (some (bodyPrefix ++ boundary))
-  expectExact "one scalar beyond the cap selects the exact fetch literal"
-    (plan (boundary ++ "日") (fun _ => true)) (some fetch)
-  let crlf := String.join (List.replicate budget "\r\n")
-  expectExact "the input budget admits the maximum CRLF contraction"
-    (plan crlf (fun _ => true)) (some (bodyPrefix ++ scalarString budget '⏎'))
-  expectExact "one scalar beyond the contraction budget selects fetch"
-    (plan (crlf ++ " ") (fun _ => true)) (some fetch)
-  expectExact "inline rendering preserves visible escapes for controls and trailing whitespace"
-    (plan "a\r\n\t\x01 " (fun _ => true)) (some (bodyPrefix ++ "a⏎␉\\x01␠"))
-  expectExact "the live fit check can admit a reference when it rejects the inline literal"
-    (plan boundary (· == fetch)) (some fetch)
-  expectExact "a reference that fails live fit leaves no candidate"
-    (plan boundary (fun _ => false)) none
-
-#eval checkNotificationFit
+#eval checkFetchPlanning
 
 private def checkPlanningAccountingPriority : IO Unit := do
   let fixture := Runner.Witness.pendingAccounting .member
@@ -1330,7 +1291,7 @@ private def checkRunnerWriteEvidence : IO Unit := do
   let some opening := Crash.beforeCrash.head?
     | throw <| IO.userError "Runner.WriteBoundary: missing strict fixture opening"
   let placement : Storage.Placement := ⟨2, "session", "server", "tmux", "codex", opening.wallStamp,
-    0, .left, some ⟨"@1", "worker", "%2"⟩⟩
+    0, some ⟨"@1", "worker", "%2"⟩⟩
   let binding := Binding.member placement
   let receipt ← recordedWriteReceipt start opening binding
   expectExact "Runner.WriteBoundary: the raw turn issues the exact first literal"
@@ -1338,16 +1299,16 @@ private def checkRunnerWriteEvidence : IO Unit := do
   let strict := Runner.Checked.start start [⟨start.scenario.owner, binding⟩]
   let (final, effects, _) ← succeed "Runner.Checked: valid write transaction"
     (Runner.Checked.run strict [(opening, [receipt])])
-  let observation : Runner.Observation := ⟨effects, final.planning.runner.visible, final.planning.runner.status⟩
+  let observation : Runner.Observation := ⟨effects, final.runner.visible, final.runner.status⟩
   expectDecision "Runner.Checked: valid evidence admits the exact first literal"
     (observation.effects.contains (.request ⟨1, 1⟩ (.ptyWrite Crash.firstWrite))) true
   let key : AttemptKey := ⟨1, Crash.firstWrite.target, Crash.firstWrite.attempt⟩
   expectExact "Runner.Checked: the opening literal records one anchor under the pinned registration"
     (final.ledger.registrations, final.ledger.attempts) ([⟨start.scenario.owner, binding⟩], [(key, receipt.anchor)])
-  let [checkpoint] := final.planning.runner.notificationCheckpoints
+  let [checkpoint] := final.runner.notificationCheckpoints
     | throw <| IO.userError "Runner.WriteBoundary: opening literal must record one checkpoint"
   for (label, checkpoints) in [("missing", []), ("duplicate", [checkpoint, checkpoint])] do
-    let changed := { final.planning.runner with notificationCheckpoints := checkpoints }
+    let changed := { final.runner with notificationCheckpoints := checkpoints }
     match checkEvaluated strict.ledger start opening [receipt] changed effects with
     | .error cause =>
       expectExact s!"Runner.WriteBoundary: {label} issuance checkpoint"
@@ -1391,7 +1352,7 @@ private def checkLiteralBoundary : IO Unit := do
     | throw <| IO.userError "Runner.WriteBoundary: expected a newly acquired proof"
   let write : WriteRequest := { Crash.firstWrite with offset := 2, bytes := Crash.firstWrite.bytes.drop 2 }
   let placement : Storage.Placement := ⟨2, "session", "server", "tmux", "codex", opening.wallStamp,
-    0, .left, some ⟨"@1", "worker", "%2"⟩⟩
+    0, some ⟨"@1", "worker", "%2"⟩⟩
   let binding := Binding.member placement
   let owner := state.scenario.owner
   let activity : Activity := ⟨state.outer.editorGeneration, proof.humanGeneration, proof.pointerGeneration,
@@ -1512,6 +1473,7 @@ private def checkRunnerResize : IO Unit := do
     service := true
     resize := some (20, 79)
     headAssociation := opening.headAssociation
+    preReserveAssociation := opening.preReserveAssociation
     paneLocked := true
     drain := some (Runner.DrainInput.quiescent 2) }
   let (resized, held) ← succeed "Runner resize: changed size" (Runner.evaluate unchanged resize)
@@ -1549,7 +1511,7 @@ private def checkRunnerResize : IO Unit := do
 #eval expectSuccess "Runner.NotificationTrace: accounting precedes automatic Enter and verified clearance releases the slot"
   Runner.NotificationTrace.check ()
 
-private def checkStrictPendingAccounting : IO Unit := do
+private def checkCheckedPendingAccounting : IO Unit := do
   for role in [Runner.Role.member, .director] do
     let fixture := Runner.Witness.pendingAccounting role
     let opening :: remaining := fixture.turns
@@ -1558,7 +1520,7 @@ private def checkStrictPendingAccounting : IO Unit := do
     let recipient := fixture.scenario.recipient
     let binding : Runner.WriteBoundary.Binding := match role with
       | .member => .member ⟨recipient, "session", "server", "tmux", "codex", opening.wallStamp,
-          0, .left, some ⟨"@1", "worker", "%2"⟩⟩
+          0, some ⟨"@1", "worker", "%2"⟩⟩
       | .director => .director (Runner.Witness.directorTestIdentity owner recipient)
     let receipt ← recordedWriteReceipt fixture.start opening binding
     let turns : List Runner.Checked.Turn := (opening, [receipt]) :: remaining.map (fun turn => (turn, []))
@@ -1577,7 +1539,7 @@ private def checkStrictPendingAccounting : IO Unit := do
           cause "notification write receipts differ in number from issued requests"
       | .ok _ => throw <| IO.userError "Runner.Checked: accepted a duplicate opening receipt"
 
-#eval checkStrictPendingAccounting
+#eval checkCheckedPendingAccounting
 
 private def checkRunnerWrite : IO Unit := do
   let initial ← succeed "Terminal.initial" (Terminal.initial 2 20)
@@ -1808,8 +1770,8 @@ private def checkInterruptedPaste : IO Unit := do
   let paths : List Runner.InterruptedPaste.Path := [.prompt, .exec, .notification]
   for path in paths do
     let branches : List Runner.InterruptedPaste.Branch :=
-      [.splitOpener, .closeComplete, .closeFailed, .closeShort, .utf8Split] ++
-        if path == .notification then [.closeTimeout] else [.closeRetry, .utf8Retry]
+      [.splitOpener, .closeComplete, .closeFailed, .closeShort] ++
+        if path == .notification then [.closeTimeout] else [.utf8Split, .closeRetry, .utf8Retry]
     for branch in branches do
       let label := s!"Runner.InterruptedPaste: {repr path}, {repr branch}"
       expectDecision s!"{label}: branch is replayed"
@@ -1822,7 +1784,7 @@ private def checkInterruptedPaste : IO Unit := do
       let expectedClose : List (List UInt8) :=
         if branch == .splitOpener then []
         else if retries then [full, full]
-        else if path != .notification || branch == .utf8Split then [full]
+        else if path != .notification then [full]
         else if branch == .closeShort then [suffix, [48, 49, 126]]
         else [suffix]
       expectDecision s!"{label}: exact closer requests" close expectedClose
@@ -1831,7 +1793,7 @@ private def checkInterruptedPaste : IO Unit := do
           (cleanup.map (·.result)) [.noIO, .accepted 6]
       expectDecision s!"{label}: cleanup never submits" (writes.any (·.request.stage == .submit)) false
       if path == .notification then
-        let shouldForward := [.closeComplete, .closeShort, .utf8Split].contains branch
+        let shouldForward := [.closeComplete, .closeShort].contains branch
         let forwarded := writes.filterMap fun record =>
           if record.request.stage == .forward then some record.request.bytes else none
         expectDecision s!"{label}: retained input follows successful cleanup"

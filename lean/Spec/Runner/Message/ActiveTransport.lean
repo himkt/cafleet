@@ -8,7 +8,6 @@ import Spec.Runner.Message.LineageReplyFold
 import Spec.Runner.Message.LineageRestart
 import Spec.Runner.Message.NotificationClearing
 import Spec.Runner.Message.Reachable
-import Spec.Runner.TimestampCoverage
 
 namespace Runner
 
@@ -117,8 +116,7 @@ private theorem activeLateReply (projection : MessageProjection) (state : State)
     (reply : Reply) (allow : Bool) (safe : MessageLineage state) (coherent : ReservationCoherent state)
     (live : NotificationLive state) (database : projection.key.database = state.scenario.owner.database)
     (recipient : projection.key.recipient = state.scenario.recipient)
-    (valid : turn.validReplySupply = true) (member : reply ∈ turn.replies)
-    (covered : RecipientCreationCovered projection.key.recipient projection.creationTimestamps state.queued) :
+    (valid : turn.validReplySupply = true) (member : reply ∈ turn.replies) :
     projection.Advance state (lateReply state turn reply allow).1 := by
   by_cases stopped : state.processLost = true
   · simpa [lateReply, stopped] using MessageProjection.Advance.refl projection state
@@ -140,7 +138,7 @@ private theorem activeLateReply (projection : MessageProjection) (state : State)
         rw [← same, recipient]
         exact (safe.frozenValid frozen present).1
       have advance := abandonOutstandingStep_advance projection state turn (reply.id, reply.request)
-        (AbandonEntryProvenance.of_lineage projection safe waiting database recipient context covered)
+        (AbandonEntryProvenance.of_lineage projection safe waiting database recipient context)
       rw [lateReply_processLost state turn reply allow running waiting lost]
       exact advance.trans (.frame projection rfl rfl rfl rfl rfl)
     apply lateReply_advance projection state turn reply allow running lost
@@ -155,11 +153,8 @@ private theorem activeLateReply (projection : MessageProjection) (state : State)
     refine ⟨?_, ?_, ?_⟩
     · intro active stage allowed installed
       obtain ⟨running, unfenced, _⟩ := live active installed
-      have timestamps : ∀ row ∈ Messaging.sqlQueue state.scenario.recipient state.queued,
-          row.createdAt ∈ projection.creationTimestamps := by
-        simpa only [recipient] using covered
       obtain ⟨recorded, present, next⟩ := lateLiteral_advance projection state turn reply write result notificationDestination
-        safe coherent running unfenced database recipient operation waiting target stage observed valid member timestamps
+        safe coherent running unfenced database recipient operation waiting target stage observed valid member
       have same := Option.some.inj (present.symm.trans installed)
       simpa only [same] using next
     · intro closing stage installed
@@ -274,12 +269,9 @@ private theorem beforeReplies_live (state : State) (turn : Turn)
     (admitted : Admissible before turn) (lineage : MessageLineage before) (coherent : ReservationCoherent before)
     (fresh : MessageFresh before) (database : projection.key.database = before.scenario.owner.database)
     (recipient : projection.key.recipient = before.scenario.recipient)
-    (covered : RecipientCreationCovered projection.key.recipient projection.creationTimestamps before.queued)
-    (incoming : RecipientCreationCovered projection.key.recipient projection.creationTimestamps turn.inserts)
     (live : NotificationLive before) :
     let transported := (prepareTransport before turn).1
     projection.Advance before transported ∧ MessageLineage transported ∧
-      RecipientCreationCovered projection.key.recipient projection.creationTimestamps transported.queued ∧
       NotificationLive transported := by
   have entry : entryAdmissible before turn = true := (Bool.and_eq_true_iff.mp admitted).1
   have valid : turn.validReplySupply = true := by
@@ -287,7 +279,7 @@ private theorem beforeReplies_live (state : State) (turn : Turn)
     simp only [Bool.and_eq_true] at entry
     exact entry.1.1.1.2
   have reopened := reopen_active_advance projection before turn lineage coherent admitted database recipient
-    (fun active installed => ⟨(live active installed).1, (live active installed).2.1⟩) covered
+    (fun active installed => ⟨(live active installed).1, (live active installed).2.1⟩)
   have openedKey := Identity.reopen_key before turn entry
   have openedDatabase : projection.key.database = (reopen before turn).1.scenario.owner.database :=
     database.trans (congrArg RecipientKey.database openedKey).symm
@@ -298,9 +290,6 @@ private theorem beforeReplies_live (state : State) (turn : Turn)
   have initialSafe : MessageLineage initial := beforeReplies_lineage before turn (reopen_lineage before turn lineage fresh entry)
   obtain ⟨initialLive, initialCoherent⟩ := beforeReplies_operational before turn
     (reopen_active_live before turn live) (reopen_active_coherent before turn coherent)
-  have transportedCovered := prepareTransport_creationCoveredRecipient before turn covered incoming
-  have initialCovered : RecipientCreationCovered projection.key.recipient projection.creationTimestamps initial.queued :=
-    prepareTransport_beforeReplies_creationCoveredRecipient before turn covered incoming
   have replies := replyFold_projection projection turn allow (initial, []) initialSafe initialCoherent valid
     (fun processed reply remaining chronological currentSafe currentCoherent => by
       let current := (processed.foldl (replyFoldStep turn allow) (initial, [])).1
@@ -314,8 +303,7 @@ private theorem beforeReplies_live (state : State) (turn : Turn)
       have currentRecipient := openedRecipient.trans (congrArg Scenario.recipient same).symm
       exact activeLateReply projection current turn reply allow currentSafe currentCoherent
         (replyFold_live turn allow processed (initial, []) initialLive)
-        currentDatabase currentRecipient valid member
-        (replyFold_prefix_creationCoveredRecipient turn allow processed (initial, []) initialCovered))
+        currentDatabase currentRecipient valid member)
   have projected : projection.Advance before (prepareTransport before turn).1 := by
     by_cases stopped : (reopen before turn).1.processLost = true
     · simpa [prepareTransport, stopped] using reopened
@@ -328,7 +316,7 @@ private theorem beforeReplies_live (state : State) (turn : Turn)
       simpa only [initial, allow, beforeTransportReplies, stopped, Bool.false_eq_true, ite_false] using replies
   exact ⟨projected,
     (prepareTransport_replyLineage before turn initialSafe initialCoherent valid).1,
-    transportedCovered, by
+    by
       rw [prepareTransport_replyFold]
       exact replyFold_live turn allow turn.replies (initial, []) initialLive⟩
 

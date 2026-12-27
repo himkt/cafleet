@@ -14,50 +14,16 @@ def Status.text : Status → String
   | .warn => "warn"
   | .error => "error"
 
-def Status.sgr : Status → Nat
-  | .ok => 32
-  | .info => 36
-  | .warn => 33
-  | .error => 31
-
 structure Check where
   name : String
   status : Status
   detail : String
 
-structure Report where
-  environment : List Check
-  sessions : List Check
-  backends : List (Backend.Agent × List Check)
-
-def Report.checks (report : Report) : List Check :=
-  report.environment ++ report.sessions ++ (report.backends.flatMap Prod.snd)
-
-def terminalColor (environment : Config.Environment) : Bool :=
-  match Config.readVariable environment "TERM" with
-  | .ok (some term) => !term.isEmpty && term != "dumb" &&
-      !(environment.lookup "NO_COLOR").any (fun bytes => !bytes.isEmpty)
-  | _ => false
-
-private def terminalRows (color : Bool) (indent : String) (checks : List Check) : String :=
-  String.join (checks.map fun check =>
-    let label := check.status.text.toUpper
-    let padding := String.ofList (List.replicate (5 - label.length) ' ')
-    let shown := if color then s!"\x1b[{check.status.sgr}m{label}\x1b[0m" else label
-    s!"\n{indent}{shown}{padding}  {check.name}: {Formatting.doctorDetail check.detail}")
-
-def render (report : Report) (json terminal color : Bool) : Formatting.Result :=
-  if json then .json (.arr (report.checks.map fun check =>
+def render (checks : List Check) (json : Bool) : Formatting.Result :=
+  if json then .json (.arr (checks.map fun check =>
     .obj [("name", .str check.name), ("status", .str check.status.text),
       ("detail", .str check.detail)]))
-  else if terminal then
-    let environment := "Environment" ++ terminalRows color "  " report.environment
-    let sessions := if report.sessions.isEmpty then "" else
-      "\n\nSessions" ++ terminalRows color "  " report.sessions
-    let backends := String.intercalate "\n\n" (report.backends.map fun (agent, checks) =>
-      s!"  {agent.token}" ++ terminalRows color "    " checks)
-    .text (environment ++ sessions ++ "\n\nBackends\n" ++ backends)
-  else .text (String.intercalate "\n" (report.checks.map fun check =>
+  else .text (String.intercalate "\n" (checks.map fun check =>
     s!"{check.status.text} {check.name}: {Formatting.doctorDetail check.detail}"))
 
 inductive WalkEnd where
@@ -339,7 +305,7 @@ private def memberGeometry (run : MemberRun) (observation : Option Health) : Sta
   | some geometry =>
     let detail := s!"run={run.run} {geometry.sizeText}"
     if geometry.below then (.warn, detail ++
-      s!" below the {run.backend} minimum {geometry.minimumText}; previews shorten or hold until the pane grows")
+      s!" below the {run.backend} minimum {geometry.minimumText}; notifications wait until the pane grows")
     else (.ok, detail)
 
 private def memberRuntime (run : MemberRun) (now : Int)
@@ -525,7 +491,7 @@ private def directorGeometry (target : DirectorTarget) (geometry : Option Geomet
   | none => (.info, "geometry=unavailable: no fresh size and minimum")
   | some geometry =>
     if geometry.below then
-      (.warn, s!"{geometry.sizeText} below the {target.backend} minimum {geometry.minimumText}; Director previews shorten or hold until the pane grows")
+      (.warn, s!"{geometry.sizeText} below the {target.backend} minimum {geometry.minimumText}; Director notifications wait until the pane grows")
     else (.ok, geometry.sizeText)
 
 private def directorRead (host : CommonHost) (evidence : Evidence) (explicit : Option String)
@@ -808,7 +774,7 @@ def backendChecks (host : CommonHost) (evidence : Evidence) (embedded : Release.
   pure (checks ++ [skills])
 
 def gather (host : CommonHost) (evidence : Evidence) (settings : Config.Settings) :
-    Execution Report := do
+    Execution (List Check) := do
   let backends ← readBackends host evidence
   let mux ← multiplexerChecks host.environment evidence.mux
   let (database, members, directors) ← databaseChecks host evidence settings
@@ -816,19 +782,17 @@ def gather (host : CommonHost) (evidence : Evidence) (settings : Config.Settings
     if ["running", "degraded"].contains member.status then
       Cli.request "start member health probe within 1000 ms" [toString member.run, toString member.member]
   let embedded ← appResult (Release.embed host.release)
-  let backendReports ← backends.mapM fun backend => do
-    let checks ← backendChecks host evidence embedded backend
-    pure (backend.agent, checks)
+  let backendReports ← backends.mapM (backendChecks host evidence embedded)
   let explicit := if settings.explicit then some settings.databaseURL else none
   let memberReports ← members.mapM (memberChecks host evidence explicit)
   let directorReports ← directors.mapM (directorChecks host evidence explicit)
-  pure ⟨mux ++ [database], memberReports.flatten ++ directorReports.flatten, backendReports⟩
+  pure (mux ++ [database] ++ memberReports.flatten ++ directorReports.flatten ++ backendReports.flatten)
 
 def executeSelected (host : Cli.CommonHost) (evidence : Evidence) (inv : Cli.Invocation)
     (settings : Config.Settings) : Cli.Execution Nat := do
-  let report ← gather host evidence settings
-  Cli.emit host (render report (inv.flag "--json") host.stdoutTerminal (terminalColor host.environment))
-  if report.checks.any (fun check => check.status == .error) then
+  let checks ← gather host evidence settings
+  Cli.emit host (render checks (inv.flag "--json"))
+  if checks.any (fun check => check.status == .error) then
     throw (Failure.app "doctor found errors")
   pure 0
 
@@ -836,13 +800,13 @@ def execute (host : Cli.CommonHost) (evidence : Evidence) (inv : Cli.Invocation)
   let settings ← appResult (Config.selectDatabase host.environment host.release.version inv.databaseUrl)
   executeSelected host evidence inv settings
 
-attribute [spec_entry] terminalColor render multiplexerChecks gapExpired
+attribute [spec_entry] render multiplexerChecks gapExpired
   validateMemberReply memberChecks directorChecks parseProbe backendChecks
   gather execute
 
 end Cli.Doctor
 
 attribute [guide_entry] Cli.Doctor.execute Cli.Doctor.gather Cli.Doctor.render
-  Cli.Doctor.terminalColor Cli.Doctor.multiplexerChecks Cli.Doctor.backendChecks
+  Cli.Doctor.multiplexerChecks Cli.Doctor.backendChecks
   Cli.Doctor.parseProbe Cli.Doctor.validateMemberReply Cli.Doctor.memberChecks Cli.Doctor.gapExpired
   Cli.Doctor.directorChecks

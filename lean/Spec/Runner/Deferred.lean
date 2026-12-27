@@ -272,7 +272,7 @@ private def freshDeferredTarget : Housekeeping.Evidence :=
     memberFleet := some 1
     ordinaryMember := true
     placement := some ⟨scenario.recipient, "$1", "server", "tmux", "codex", stamp, 0,
-      .right, some ⟨"@2", "cafleet-1-0", "%2"⟩⟩
+      some ⟨"@2", "cafleet-1-0", "%2"⟩⟩
     lockValid := .ok () }
   { expected := target, blocker := .ok [], sweep := .ok ⟨[], target, .ok ()⟩ }
 

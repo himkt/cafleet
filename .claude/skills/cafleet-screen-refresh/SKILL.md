@@ -22,7 +22,8 @@ response to it. Provider behavior and model quality are outside the measurement.
    Compare the backend files under `assets/conformance/screens/` and their
    citations with the registered behaviors. Identify the installed frontend
    versions and any Director version gates before interpreting failures.
-2. Run `mise //:build`. On macOS with Python 3.9+, the native CLIs, tmux
+2. Build the release candidate with `mise //:build` in its isolated checkout.
+   On macOS with Python 3.9+, the native CLIs, tmux
    and herdr on PATH, run the command below. Use a new results directory
    for each attempt. The runner uses a local HTTP provider, dummy credentials
    and a rejecting proxy. It needs local sockets, PTYs and process inspection.
@@ -30,7 +31,7 @@ response to it. Provider behavior and model quality are outside the measurement.
    permission answers. Keep any existing user fleets and installed assets intact.
 
    ```sh
-   python3 .claude/skills/cafleet-screen-refresh/record.py --results researches/screens-first
+   python3 .claude/skills/cafleet-screen-refresh/record.py --binary /absolute/path/to/candidate/target/release/cafleet --results /absolute/path/to/private/results
    ```
 
 3. Run the full matrix by default. Use `--help` for focused retries.
@@ -45,11 +46,18 @@ response to it. Provider behavior and model quality are outside the measurement.
    the first unverified checkpoint per failed case. Treat raw data as private.
 4. Reconcile the live scope with every citation subject. Check editor admission,
    empty-only staging, exact pre-Enter text, edit disarm, manual submit and fresh
-   clearance. Compare each compact event reference with its full inbox row.
-   Exercise prompt and native exec independently. Check Member and Director inbox
-   boundaries and exact fetch by ID one scalar above the measured limit. For each supported
-   question and permission layout, compare the visible form, durable opening,
-   associated inbox message and inspection. Exercise allow and deny on separate
+   clearance. Verify the native launch argument contains the generated startup header
+   and ready command followed by the literal prompt. Exercise prompt and native exec
+   independently. For both receivers, submit bodies at and one scalar above the
+   512-scalar trial boundary and check that the native client receives the exact fetch
+   reference in both trials. Compare Member input bytes with the literal's framing
+   and Enter. Run the [Director write trace](#director-write-trace) for the same
+   boundary trials. Fetch each original body by ID through the disposable database.
+   Use `--body-boundary-scalars` for a focused boundary trial at a different size.
+   For each supported question and permission layout, compare the visible form
+   with the durable opening. Fetch the associated inbox message and event through
+   the same database. Verify their IDs, envelope and payload, then derive the
+   permission inspection command from the verified facts. Exercise allow and deny on separate
    requests and verify the specific result, file effect, closure and queued
    follow-up. Inspect split and zoomed panes and repeat narrow, wrapped, resized
    and obscured cases where relevant. Distinguish live, replay-only, unavailable
@@ -66,3 +74,25 @@ response to it. Provider behavior and model quality are outside the measurement.
    `mise //docs:build` for site changes. Report the date, versions, build,
    per-multiplexer results, gaps and artifact locations. A passed replay
    establishes coverage of the recorded layout only.
+
+## Director write trace
+
+Keep the normal release-candidate results. Make a second disposable checkout of
+the same candidate and apply [director-input-trace.patch](director-input-trace.patch)
+there. The patch logs the successful byte prefixes from Director notification
+writes, including framing and Enter. The real native executable still uses the
+ordinary launch and registration path. Build the trace executable and run the
+same notification cases with a separate private results directory.
+
+```sh
+patch -p1 -i /absolute/path/to/director-input-trace.patch
+mise //:build
+python3 .claude/skills/cafleet-screen-refresh/record.py --binary target/release/cafleet --results /absolute/path/to/private/trace-results --form notification --trace-director-input
+```
+
+Use the same backend, mux, viewport and body boundary options as the uninstrumented
+run. Check that `summary.json` reports `exact_pty_bytes` for both receivers at both
+sizes on each multiplexer. Credit the ordinary candidate with its own native
+delivery and treat the separate trace build as evidence of the complete byte
+window for notification writes. Keep the trace build and raw input logs private
+and disposable.

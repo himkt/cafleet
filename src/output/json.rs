@@ -9,7 +9,7 @@ pub(crate) fn member_press(value: &crate::runtime::KeyAcknowledgment) -> Value {
 pub(crate) fn placement(row: &Placement) -> Value {
     json!({"backend":row.backend,"mux_session":row.mux_session,
         "mux_window_id":row.mux_window_id,"mux_window_name":row.mux_window_name,
-        "window_ordinal":row.window_ordinal,"column_side":row.column_side.as_str(),
+        "window_ordinal":row.window_ordinal,
         "mux_pane_id":row.mux_pane_id,
         "coding_agent":row.coding_agent,"created_at":row.created_at})
 }
@@ -33,7 +33,7 @@ pub(crate) fn runtime_snapshot(row: &crate::broker::runtime::RuntimeSnapshot) ->
 
 fn runtime_interaction(row: &crate::broker::runtime::InteractionRecord) -> Value {
     json!({"interaction_id":row.interaction_id,"run_id":row.run_id,"episode_seq":row.episode_seq,
-        "classification":row.classification.as_str(),"evidence_digest":row.evidence_digest,"opened_at":row.opened_at,
+        "classification":row.classification.as_str(),"evidence_digest":row.evidence_json["evidence_digest"].as_str().expect("validated evidence digest"),"opened_at":row.opened_at,
         "evidence_json":row.evidence_json,"closed_at":row.closed_at,"close_reason":row.close_reason.map(|reason| reason.as_str())})
 }
 
@@ -58,13 +58,20 @@ pub(crate) fn member_list_entry(row: &MemberRecord) -> Value {
         "kind":row.kind.as_str(),"placement":placement(&row.placement)})
 }
 
-pub(crate) fn message_envelope(row: &MessageRecord, include_body: bool) -> Value {
-    let mut message = json!({"message_id":row.message_id,"from_member_id":row.from_member_id,
+fn message_metadata(row: &MessageRecord) -> Value {
+    json!({"message_id":row.message_id,"from_member_id":row.from_member_id,
         "to_member_id":row.to_member_id,"created_at":row.created_at,"status_state":row.status.as_str(),
-        "status_timestamp":row.status_timestamp});
-    if include_body {
-        message["text"] = json!(row.text);
-    }
+        "status_timestamp":row.status_timestamp})
+}
+
+pub(crate) fn message_receipt(row: &MessageRecord) -> Value {
+    json!({"message":message_metadata(row)})
+}
+
+pub(crate) fn message_show(row: &MessageRecord, event_id: Option<i64>) -> Value {
+    let mut message = message_metadata(row);
+    message["text"] = json!(row.text);
+    message["event_id"] = json!(event_id);
     json!({"message":message})
 }
 
@@ -190,6 +197,11 @@ mod tests {
         ordered(
             &output["interaction"],
             "interaction_id run_id episode_seq classification evidence_digest opened_at evidence_json closed_at close_reason",
+        );
+        let digest = output["interaction"]["evidence_digest"].as_str().unwrap();
+        assert_eq!(
+            digest,
+            view.event.payload_json["evidence"]["evidence_digest"]
         );
         assert_eq!(
             crate::output::format_runtime_event(&view),

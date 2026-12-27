@@ -12,8 +12,6 @@ theorem literalJournal_advance (projection : MessageProjection) (before after : 
     (owner : authority.owner = before.scenario.owner)
     (target : checked.reservation.recipient = projection.key.recipient) (positive : 0 < checked.reservation.id)
     (previousRows : ∃ inserted, before.queued = checked.rows ++ inserted)
-    (covered : ∀ row ∈ Messaging.sqlQueue checked.reservation.recipient before.queued,
-      row.createdAt ∈ projection.creationTimestamps)
     (stage : record.request.stage = .literal)
     (addressed : record.request.target = .message ⟨projection.key, checked.reservation.id⟩)
     (beforePhase : before.messagePhase =
@@ -38,7 +36,7 @@ theorem literalJournal_advance (projection : MessageProjection) (before after : 
     else .reserved checked.reservation) at beforePhase
   change after.messagePhase = (if messageAttemptSeen notificationDestination before.writes record || record.possiblyEffective
     then .writing checked.reservation else .reserved checked.reservation) at afterPhase
-  obtain ⟨_, matched⟩ := authority.matches_after_inserts projection checked (move := entry) previousRows target covered
+  obtain ⟨_, matched⟩ := authority.matches_after_inserts projection checked (move := entry) previousRows target
   rw [congrArg projection.owner owner] at matched
   by_cases seen : messageAttemptSeen notificationDestination before.writes record = true
   · have first : firstMessageEffect projection.key before.writes record = none := by
@@ -108,8 +106,6 @@ theorem notificationRecord_advance (projection : MessageProjection) (state : Sta
     (owner : authority.owner = state.scenario.owner) (authorized : checked.reservation = active.reservation)
     (target : active.reservation.recipient = projection.key.recipient) (positive : 0 < active.reservation.id)
     (priorRows : ∃ appended, state.queued = checked.rows ++ appended)
-    (covered : ∀ row ∈ Messaging.sqlQueue active.reservation.recipient state.queued,
-      row.createdAt ∈ projection.creationTimestamps)
     (stage : write.stage = .literal)
     (addressed : write.target = .message ⟨projection.key, active.reservation.id⟩)
     (effectHistory : active.effective = messageAttemptSeen ⟨projection.key, active.reservation.id⟩
@@ -120,7 +116,7 @@ theorem notificationRecord_advance (projection : MessageProjection) (state : Sta
   apply literalJournal_advance projection state after turn ⟨id, write, result⟩ authority checked
     rfl rfl rfl rfl database recipient owner (by simpa [authorized] using target)
     (by simpa [authorized] using positive) priorRows
-    (by simpa [authorized] using covered) stage (by simpa [authorized] using addressed)
+    stage (by simpa [authorized] using addressed)
   · simp [State.messagePhase, running, unfenced, idleAccounting, inProgress, authorized, effectHistory]
   · simp [after, State.messagePhase, recordWrite, running, unfenced, idleAccounting, authorized, sameReservation,
       effective, effectHistory]

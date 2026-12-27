@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import re
 import select
-from shlex import join
+from shlex import join, split
 import shutil
 import signal
 import socket
@@ -282,6 +282,9 @@ class Case:
         version_row, = [row for row in checks if row["name"] == self.backend + ".version"]
         self.journal("director_version", **version_row)
         native = self.cli_base + ["launch", "--", str(self.frontend), *self.native_args]
+        if self.options.trace_director_input:
+            trace = self.directory / "director.programmatic.input"
+            native = ["/usr/bin/env", f"CAFLEET_SCREEN_DIRECTOR_PROGRAMMATIC_INPUT={trace}", *native]
         if self.mux == "tmux":
             self.panel["director"] = self.mux_call(
                 "new-session", "-d", "-x", str(self.width), "-y", str(self.rows), "-P", "-F", "#{pane_id}",
@@ -359,13 +362,15 @@ class Case:
         self.journal("herdr_zoom", role=role, state=state)
 
     def member_native_dimensions(self):
+        resizes = [item for item in self.member_pty_records() if item["kind"] == "resize"]
+        return (resizes[-1]["rows"], resizes[-1]["columns"]) if resizes else None
+
+    def member_pty_records(self):
         timeline = self.directory / "member.pty.jsonl"
         if not timeline.is_file():
-            return None
-        rows = [json.loads(line) for line in timeline.read_text().splitlines(keepends=True)
+            return []
+        return [json.loads(line) for line in timeline.read_text().splitlines(keepends=True)
                 if line.endswith("\n")]
-        resizes = [item for item in rows if item["kind"] == "resize"]
-        return (resizes[-1]["rows"], resizes[-1]["columns"]) if resizes else None
 
     def capture(self, role):
         pane = self.panel[role]
@@ -477,9 +482,10 @@ class Case:
         self.fleet = fleets[0]["fleet_id"]
         self.director = fleets[0]["director_member_id"]
         flags = ["--model", "opencode-go/gpt-6-luna"] if self.backend == "opencode" else []
+        body = 'SCREEN_READY. Reply with a short word. Use no tools.\nKeep {"state":"ready"}.'
         member = self.cli("member", "create", "--fleet-id", self.fleet, "--name", "Probe",
                           "--coding-agent", self.backend, "--permission-mode", self.policy, *flags,
-                          "SCREEN_READY. Reply with a short word. Use no tools. Local database {database_url}.",
+                          body,
                           environment=self.member_launch_environment())
         self.member = member["member_id"]
         self.run_id = member["runtime"]["run_id"]
@@ -502,12 +508,32 @@ class Case:
             self.snapshot(role, "registered")
         self.journal("registered", fleet=self.fleet, director=self.director, member=self.member,
                      run=self.run_id, panes=self.panel)
+        self.verify_startup(body)
+
         def completed_initial_turn():
             if not self.provider_seen("SCREEN_READY"):
                 return False
             content = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", self.capture("member"))
             return "SCREEN_OUTPUT" in "".join(content.split())
         wait_for(completed_initial_turn, "completed native member initial turn")
+
+    def verify_startup(self, body):
+        identity, = wait_for(lambda: [item for item in self.member_pty_records()
+                                      if item["kind"] == "identity"], "native Member argv")
+        header = "\n".join((
+            f"FLEET ID: {self.fleet}", f"DIRECTOR MEMBER ID: {self.director}",
+            f"YOUR MEMBER ID: {self.member}", f"CODING AGENT: {self.backend}",
+            f"DATABASE URL: {self.url}", "READY COMMAND: ",
+        ))
+        prefix, separator, received_body = identity["argv"][-1].partition("\n\n")
+        if separator != "\n\n" or received_body != body or not prefix.startswith(header):
+            raise RuntimeError("Native startup did not preserve the generated header and literal body")
+        ready = prefix.removeprefix(header)
+        expected = ["cafleet", "message", "send", "--from-member-id", str(self.member),
+                    "--to-member-id", str(self.director), "ready", "--database-url", self.url]
+        if "\n" in ready or split(ready) != expected:
+            raise RuntimeError("Native startup did not contain the ready command for the disposable fleet")
+        self.journal("startup_verified", member=self.member, database=self.url, body_bytes=len(body.encode()))
 
     def provider_seen(self, marker):
         return self.provider_request(marker) is not None
@@ -518,8 +544,7 @@ class Case:
                 record = json.loads(line)
                 if record["step"] != "provider":
                     continue
-                starts = marker if marker == "SCREEN_READY" else None
-                for item_index, item in enumerate(user_items(record["content"], starts)):
+                for item_index, item in enumerate(user_items(record["content"])):
                     if marker in item:
                         return (index, item_index), item
         return None
@@ -564,6 +589,27 @@ class Case:
                           message)
         self.journal("state", id=message, state=row[0], timestamp=row[1])
         return row[0]
+
+    @staticmethod
+    def notification_prefix(message, sender):
+        return f"[cafleet #{message} from #{sender}] "
+
+    def wait_for_notification(self, message, sender):
+        prefix = self.notification_prefix(message, sender)
+        literal = prefix + "resume your work if something was running | fetch"
+        items = wait_for(lambda: self.inputs_seen(prefix), f"native fetch notification for {message}")
+        wait_for(lambda: self.message_state(message) == "sent", f"settled delivery of message {message}")
+        if items != [literal] or self.inputs_seen(prefix) != [literal]:
+            raise RuntimeError(f"Expected one exact fetch notification for {message}: {items!r}")
+        return literal
+
+    def fetch_message(self, message, sender, recipient, *, event_id=None, body):
+        stored = self.cli("message", "show", message)["message"]
+        if (stored["message_id"], stored["from_member_id"], stored["to_member_id"],
+                stored["status_state"], stored["event_id"], stored["text"]) != (
+                    message, sender, recipient, "sent", event_id, body):
+            raise RuntimeError(f"Lookup did not verify the envelope, association and exact body of {message}")
+        return stored
 
     def scenario(self, name, action):
         try:
@@ -685,25 +731,31 @@ class Case:
 
         opening, = wait_for(active, f"durable {classification} opening", seconds=10)
         _, event_id, _, interaction, _, notification, message, archive, _ = opening
-        event = self.cli("event", "show", event_id)
-        action = event["event"]["director_action"]
         if notification != "inbox" or archive is not None or message is None:
             raise RuntimeError(f"Opening {event_id} did not pin a Director inbox message")
-        message_view = self.cli("message", "show", message)["message"]
-        if (message_view["from_member_id"], message_view["to_member_id"]) != (self.member, self.director):
-            raise RuntimeError(f"Opening {event_id} was routed to the wrong inbox")
-        if json.loads(message_view["text"]) != event["event"]:
+        self.wait_for_notification(message, self.member)
+        (canonical_payload,), = self.query(
+            "SELECT payload_json FROM member_runtime_events WHERE event_id=?", event_id)
+        message_view = self.fetch_message(message, self.member, self.director,
+                                          event_id=event_id, body=canonical_payload)
+        verified_id = message_view["event_id"]
+        event = self.cli("event", "show", verified_id)
+        facts = event["event"]
+        if (event["message_id"], event["notification_state"], event["archive_reason"]) != (
+                message, "inbox", None) or json.loads(message_view["text"]) != facts:
             raise RuntimeError(f"Opening {event_id} and message {message} disagree")
-        if action["kind"] != "review_" + classification:
-            raise RuntimeError(f"Event {event_id} action: {action}")
-        argv = action["inspect_argv"]
-        expected = ["cafleet", "permission", "inspect", str(interaction), "--event-id",
-                    str(event_id), "--from-member-id", str(self.director), "--json",
-                    "--database-url", self.url]
-        if argv != expected:
-            raise RuntimeError(f"Unexpected inspection argv for isolated event {event_id}")
-        wait_for(lambda: self.message_state(message) == "sent", f"delivery of Director message {message}")
-        request = self.inspect_active_permission(argv, interaction)
+        if (facts["event_id"], facts["kind"], facts["classification"], facts["interaction_id"],
+                facts["run_id"], facts["member_id"], facts["fleet_id"], facts["director_member_id"],
+                event["interaction"]["closed_at"]) != (verified_id, "interaction_opened",
+                    classification, interaction, self.run_id, self.member, self.fleet,
+                    self.director, None):
+            raise RuntimeError(f"Event {verified_id} did not identify the active interaction")
+        argv = [str(self.binary), "permission", "inspect", str(facts["interaction_id"]),
+                "--event-id", str(verified_id), "--from-member-id", str(facts["director_member_id"]),
+                "--json", "--database-url", self.url]
+        request = self.inspect_active_permission(argv, facts["interaction_id"])
+        if (request["event_id"], request["message_id"]) != (verified_id, message):
+            raise RuntimeError("Inspection did not return the verified event and message")
         self.journal("inspected", capability=request["answer_capability"], event=event_id,
                      message=message, interaction=interaction,
                      episode=request["episode_seq"], run=request["run_id"],
@@ -768,7 +820,8 @@ class Case:
         follow = "SCREEN_FOLLOW"
         follow_id = self.send("member", follow)
         time.sleep(0.5)
-        if self.message_state(follow_id) != "queued" or self.provider_seen(follow):
+        if (self.message_state(follow_id) != "queued"
+                or self.inputs_seen(self.notification_prefix(follow_id, self.director))):
             raise RuntimeError("Member follow-up advanced while the permission menu was open")
         frame = self.snapshot("member", "pre-" + decision)
         if operation == "bash":
@@ -848,7 +901,8 @@ class Case:
                      events=self.observe_chain(0))
         if not expected_target or effect != allowed or refused == allowed:
             raise RuntimeError("Native result and operation-specific effect did not establish the decision")
-        wait_for(lambda: self.provider_seen(follow), "queued follow-up delivery")
+        self.wait_for_notification(follow_id, self.director)
+        self.fetch_message(follow_id, self.director, self.member, body=follow)
         self.snapshot("member", "resumed")
 
     def visible_operation(self, frame):
@@ -898,31 +952,22 @@ class Case:
         self.journal("verified_native_command", command=join(["/usr/bin/touch", target]),
                      displayed_operation=operation)
 
-    def boundary_trial(self, role, scalar_target, kind):
+    def boundary_trial(self, role, scalar_target):
         sender, recipient = (self.member, self.director) if role == "director" else (
             self.director, self.member)
-        latest, = self.query(
-            "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='messages'),0)")[0]
-        expected_id = latest + 1
-        prefix = f"[cafleet #{expected_id} from #{sender}] "
-        envelope = prefix + "resume your work if something was running"
-        inline_prefix = envelope + " | body: "
         start = f"SCREEN_{role.upper()}_{scalar_target}_"
-        fill = scalar_target - len(inline_prefix) - len(start) - len(" END")
+        end = "日本語\r\nEND\t "
+        fill = scalar_target - len(start) - len(end)
         if fill < 0:
             raise RuntimeError("The requested boundary cannot fit the synthetic body marker")
-        stem = start + ("abcdefghi" * ((fill + 8) // 9))[:fill]
-        inline = inline_prefix + stem + " END"
-        body = stem + " END" if kind == "inline" else stem[:-2] + "\r\nEND\t "
-        literal = inline if kind == "inline" else envelope + " | fetch"
-        assert len(inline) == scalar_target
+        body = start + "a" * fill + end
         label = f"boundary-{scalar_target}"
         self.snapshot(role, label + "-before")
-        input_log = self.directory / "member.input"
-        offset = input_log.stat().st_size if role == "member" else None
+        trace_name = "member.input" if role == "member" else "director.programmatic.input"
+        input_log = self.directory / trace_name
+        offset = input_log.stat().st_size if role == "member" or self.options.trace_director_input else None
         message = self.send(role, body)
-        if message != expected_id:
-            raise RuntimeError(f"Message IDs changed while preparing the measuring literal: {message}")
+        prefix = self.notification_prefix(message, sender)
         previous = None
         captured = 0
         def received():
@@ -936,30 +981,32 @@ class Case:
                 captured += 1
             return self.inputs_seen(prefix)
         try:
-            items = wait_for(received, f"{role} native delivery for {scalar_target} scalars")
+            wait_for(received, f"{role} native delivery for {scalar_target} scalars")
+            literal = self.wait_for_notification(message, sender)
         finally:
             self.journal("boundary_state", role=role, scalar_target=scalar_target,
                          message=message, state=self.message_state(message))
-        stored = self.cli("message", "show", message)["message"]
-        if (stored["message_id"], stored["from_member_id"], stored["to_member_id"],
-                stored["text"], stored["status_state"]) != (message, sender, recipient, body, "sent"):
-            raise RuntimeError(f"Lookup did not verify the identity, exact body and sent state of {message}")
+        self.fetch_message(message, sender, recipient, body=body)
         self.snapshot(role, label + "-after")
-        if items != [literal] or self.inputs_seen(prefix) != [literal]:
-            raise RuntimeError(f"Expected one {kind} notification for {message}: {items!r}")
+        trace_status = "provider_receipt"
         if offset is not None:
             payload = input_log.read_bytes()[offset:]
-            if payload.count(prefix.encode()) != 1 or payload.count(literal.encode()) != 1:
-                raise RuntimeError(f"Member PTY trace did not contain exactly one literal for {message}")
-        evidence = dict(role=role, multiplexer=self.mux, kind=kind, message_id=message,
-                        sender_id=sender, body_scalars=len(body), inline_scalars=scalar_target,
-                        literal=literal)
+            raw = literal.encode()
+            expected = b"\x1b[200~" + raw + b"\x1b[201~" if self.backend == "codex" else raw
+            if payload != expected + b"\r":
+                raise RuntimeError(f"{role} PTY trace did not match the framed fetch and Enter for {message}")
+            trace_status = "exact_pty_bytes"
+        self.journal("boundary_input", role=role, message=message, body_scalars=scalar_target,
+                     status=trace_status)
+        evidence = dict(role=role, multiplexer=self.mux, message_id=message,
+                        sender_id=sender, body_boundary_scalars=self.options.body_boundary_scalars,
+                        body_scalars=scalar_target, literal=literal)
         self.journal("boundary_receipt", **evidence)
         return evidence
 
     def capture_native_literal(self, role, evidence):
         literal = evidence["literal"]
-        label = f"fixture-{evidence['inline_scalars']}"
+        label = f"fixture-{evidence['body_scalars']}"
 
         def idle_editor():
             frame = self.capture(role)
@@ -1032,8 +1079,9 @@ class Case:
         for role in ("director", "member"):
             if self.mux == "herdr":
                 self.herdr_zoom(role, self.zoom)
-            for size, kind in ((self.options.limit, "inline"), (self.options.limit + 1, "fetch")):
-                evidence = self.boundary_trial(role, size, kind)
+            boundary = self.options.body_boundary_scalars
+            for size in (boundary, boundary + 1):
+                evidence = self.boundary_trial(role, size)
                 self.capture_native_literal(role, evidence)
 
     def composer(self):
@@ -1064,11 +1112,6 @@ def cases(args):
     if registered != NATIVE.keys() or registered != FORMS.keys():
         raise RuntimeError(f"Check recording support for {registered}")
     for backend in args.backend or NATIVE:
-        screens = json.loads(Path(f"assets/conformance/screens/{backend}.json").read_text())
-        limits = {len(evidence["literal"]) for screen in screens["screens"].values()
-                  if (evidence := screen.get("notification_evidence"))
-                  and evidence["kind"] == "inline"}
-        limit, = limits
         for mux in args.mux or MULTIPLEXERS:
             for form in (*FORMS[backend], "composer", "notification"):
                 if args.form and form not in args.form:
@@ -1079,7 +1122,9 @@ def cases(args):
                 for decision in (args.decision or ["allow", "deny"]) if scenario == "permission" else [None]:
                     name = "-".join(filter(None, [backend, mux, form, decision]))
                     yield SimpleNamespace(name=name, backend=backend, mux=mux, form=form,
-                        operation=operation, scenario=scenario, decision=decision, limit=limit,
+                        operation=operation, scenario=scenario, decision=decision,
+                        body_boundary_scalars=args.body_boundary_scalars,
+                        trace_director_input=args.trace_director_input and scenario == "notification",
                         width=args.width, rows=46, zoom=mux == "herdr" and not args.split,
                         resize_width=args.resize_width, wrapped=args.wrapped, director=args.director,
                         obscured=args.obscured)
@@ -1111,7 +1156,7 @@ def record(options, args):
         entries = [json.loads(line) for line in journal.read_text().splitlines()]
         outcome["checks"] = [row for row in entries if row["step"] in (
             "manifest", "versions", "director_version", "unverified", "native_decision_result",
-            "inspected", "obscured", "boundary_receipt", "scenario")]
+            "inspected", "obscured", "boundary_receipt", "boundary_input", "scenario")]
     if outcome["passed"]:
         print(options.name, "PASS", flush=True)
     else:
@@ -1134,6 +1179,10 @@ def main():
     parser.add_argument("--jobs", type=int, default=3)
     parser.add_argument("--split", action="store_true", help="Keep herdr split during measurement")
     parser.add_argument("--width", type=int, default=260)
+    parser.add_argument("--body-boundary-scalars", type=int, default=512,
+                        help="Exercise fetch-only delivery at this message body size and one scalar above it (default: 512)")
+    parser.add_argument("--trace-director-input", action="store_true",
+                        help="Require Director PTY bytes in notification cases using a recorder trace build")
     parser.add_argument("--resize-width", type=int, help="Resize an open permission menu")
     parser.add_argument("--wrapped", action="store_true", help="Use a long relative Bash target")
     parser.add_argument("--obscured", action="store_true", help="Verify loss of authority after clipping a Bash menu")
@@ -1149,6 +1198,8 @@ def main():
         parser.error("Select at least one applicable case and unique filters")
     if args.jobs < 1 or args.width < 30 or (args.resize_width is not None and args.resize_width < 30):
         parser.error("Use positive jobs and widths of at least 30")
+    if args.body_boundary_scalars < 32:
+        parser.error("Use a body boundary of at least 32 scalars to fit the trial markers")
     args.results.mkdir(parents=True, mode=0o700)
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: STOP.set())

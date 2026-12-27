@@ -69,7 +69,6 @@ CREATE TABLE member_placements (
     mux_window_id TEXT,
     mux_window_name TEXT,
     window_ordinal INTEGER NOT NULL CHECK(window_ordinal >= 0),
-    column_side TEXT NOT NULL CHECK(column_side IN ('left','right')),
     mux_pane_id TEXT,
     backend TEXT NOT NULL,
     mux_server TEXT NOT NULL,
@@ -131,7 +130,7 @@ CREATE TABLE messages (
 );
 CREATE INDEX idx_messages_to_member_created_at ON messages (to_member_id, created_at);
 CREATE INDEX idx_messages_from_member_created_at ON messages (from_member_id, created_at);
-CREATE INDEX idx_messages_queued_head ON messages (to_member_id, created_at, message_id) WHERE status_state = 'queued';
+CREATE INDEX idx_messages_queued_head ON messages (to_member_id, message_id) WHERE status_state = 'queued';
 CREATE UNIQUE INDEX idx_messages_preview_reservation ON messages (to_member_id) WHERE status_state = 'queued' AND preview_reserved_at IS NOT NULL;
 
 CREATE TABLE runtime_database_identity (
@@ -156,7 +155,6 @@ CREATE TABLE member_runs (
     runtime_path TEXT NOT NULL CHECK(length(trim(runtime_path)) > 0),
     requested_mode TEXT,
     resolved_mode TEXT NOT NULL CHECK(length(trim(resolved_mode)) > 0),
-    permission_argv_json TEXT NOT NULL CHECK(json_valid(permission_argv_json) AND json_type(permission_argv_json) = 'array'),
     status TEXT NOT NULL CHECK(status IN ('starting','prepared','running','degraded','recovering','exited','failed','lost')),
     native_version TEXT,
     owner_epoch INTEGER NOT NULL CHECK(owner_epoch > 0),
@@ -184,7 +182,6 @@ CREATE TABLE member_interactions (
     run_id INTEGER NOT NULL REFERENCES member_runs(run_id) ON DELETE RESTRICT,
     episode_seq INTEGER NOT NULL CHECK(episode_seq > 0),
     classification TEXT NOT NULL CHECK(classification IN ('permission_request','question','unknown_interaction')),
-    evidence_digest TEXT NOT NULL,
     opened_at TEXT NOT NULL,
     closed_at TEXT,
     close_reason TEXT CHECK(close_reason IS NULL OR close_reason IN ('not_visible','superseded','process_exited','monitor_lost')),
@@ -1421,14 +1418,29 @@ mod tests {
     }
 
     #[test]
+    fn evidence_storage_uses_only_the_interaction_json_digest() {
+        let fixture = Fixture::new();
+        let duplicate_columns: i64 = fixture
+            .conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM pragma_table_info('member_interactions') WHERE name='evidence_digest')
+                      + (SELECT count(*) FROM pragma_table_info('member_runs') WHERE name='permission_argv_json')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(duplicate_columns, 0);
+    }
+
+    #[test]
     fn interaction_closure_and_inbox_notification_require_paired_fields() {
         let mut fixture = Fixture::new();
         let owner = fixture.activate();
         fixture.open(&owner);
         let conn = &fixture.conn;
         let next = "INSERT INTO member_interactions
-            (run_id,episode_seq,classification,evidence_digest,opened_at,evidence_json)
-            SELECT run_id,2,classification,evidence_digest,opened_at,evidence_json FROM member_interactions";
+            (run_id,episode_seq,classification,opened_at,evidence_json)
+            SELECT run_id,2,classification,opened_at,evidence_json FROM member_interactions";
         for violation in [
             "UPDATE member_interactions SET closed_at=opened_at",
             "UPDATE member_runtime_events SET message_id=NULL",

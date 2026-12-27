@@ -45,9 +45,9 @@ private def baseHost : CommonHost := {
     fleets := [{ id := 1, name := "review", createdAt := wallTime.stamp, director := some 1 }]
     members := [⟨1, 1, "director", wallTime.stamp, "active"⟩,
       ⟨2, 1, "worker", wallTime.stamp, "active"⟩]
-    placements := [⟨1, "review", "/a", "tmux", "codex", 0, "left",
+    placements := [⟨1, "review", "/a", "tmux", "codex", 0,
       some "@0", some "director", some "%0"⟩, ⟨2, "review", "/a", "tmux", "codex", 1,
-      "left", some "@1", some "review", some "%1"⟩]
+      some "@1", some "review", some "%1"⟩]
     runs := [⟨2, generation, "runner", [.text "registered", .text "/cafleet.db", .text "started"]⟩] }
   runtime := [⟨activeRun, [], [], [], []⟩] }
 
@@ -192,7 +192,7 @@ private def checkReconciliation : IO Unit := do
       (result.runtime.flatMap (·.inputs), result.effects.any fun | .commit _ => true | _ => false) ([input], false)
 
   let placement : Storage.Placement :=
-    ⟨2, "review", "/a", "tmux", "codex", wallTime.stamp, 1, .left, some ⟨"@1", "review", "%1"⟩⟩
+    ⟨2, "review", "/a", "tmux", "codex", wallTime.stamp, 1, some ⟨"@1", "review", "%1"⟩⟩
   let lock : Multiplexer.Lock.FileIdentity := ⟨7, 8, true, false⟩
   let observed (time : Nat) (input : Events.InputRow) : Control.ReconciliationSnapshot :=
     ⟨time, owner.database, activeRun, placement, input, 9, lock, lock, owner.lock⟩
@@ -437,14 +437,16 @@ private def checkHiddenRunnerHandshake : IO Unit := do
         if placement.member == Int.ofNat worker then
           { placement with windowId := none, windowName := none, paneId := none }
         else placement
-      runs := [⟨Int.ofNat worker, generation, creator.process.started, [.text "registered"]⟩] }
+      runs := [⟨Int.ofNat worker, generation, creator.process.started,
+        [.text "registered", .text "/cafleet.db", .text "approve-for-me", .text "0.177.3", .null]⟩] }
     runtime := [⟨{ activeRun with owner := creator, status := .starting }, [], [], [], []⟩] }
   let evidence : Control.MemberRunEvidence := {
     descriptorOwner := creator, selectedDatabase := owner.database, descriptorPath := paths.descriptor
     actualBytes := 200, byteLimit := 1024, descriptorIsPrivateRegular := true
     pinnedDirectoryAndLock := true, creatorProcess := .live creator.process
     originalLockAcquired := true, runnerProcess := owner.process, platform := .linux
-    childArgv := ["/bin/codex"], childCwd := "/", childEnvironment := []
+    childArgv := ["/bin/codex", "--no-daemon", "--approve-for-me", "private prompt"]
+    childCwd := "/", childEnvironment := []
     startTick := 0, startup, handshake := [], nativeExit := some (.code 0), cleanupComplete := true }
   let invoke handshake := call host { runner := some { evidence with handshake } }
     ["--database-url", "sqlite:////cafleet.db", "__member-run", "--descriptor", paths.descriptor]
@@ -463,6 +465,10 @@ private def checkHiddenRunnerHandshake : IO Unit := do
   let startupOperations := ["consume pinned launch descriptor", "send prepared", "spawn native child", "send started"]
   expectExact "hidden runner consumes the descriptor during Prepare"
     (((requests result).map Prod.fst).filter startupOperations.contains) startupOperations
+  expectExact "hidden runner records only the emitted permission segment before sending Prepared"
+    ((requests result).filter fun request => ["record permission argv", "send prepared"].contains request.1)
+    [("record permission argv", ["--approve-for-me"]),
+      ("send prepared", [toString owner.runId, toString owner.epoch, owner.nonce])]
   let unconsumed ← invoke [(1, .prepare startup (.error "injected Prepare unlink failure"))]
   expectExact "failed Prepare consumption prevents replies, publication and child spawn"
     (unconsumed.exitCode, unconsumed.missingEvidence,
@@ -521,7 +527,7 @@ private def permissionFixture : IO PermissionFixture := do
   let digest ← succeed "permission evidence digest" (Digest.sha256 preimage.toUTF8)
   let metadata := { opening with digest }
   let context : Events.Context := ⟨owner, owner.database, .live, ⟨1, 1, 1, true, true, true⟩,
-    [], .ok "/cafleet.db", ⟨10, 11, 12⟩⟩
+    [], ⟨10, 11, 12⟩⟩
   let (state, _, _) ← succeed "persist the real approval event and Director message"
     (Events.persist ⟨activeRun, [], [], [], []⟩ context
       ⟨7, 1, wallTime.stamp, metadata, .opened 1 .permissionRequest⟩)
@@ -530,14 +536,18 @@ private def permissionFixture : IO PermissionFixture := do
   let association : Permission.Association :=
     ⟨⟨database, 7, owner.nonce, 2, "codex"⟩, 2, 1, 1, 11, 1, 10, 12, "codex-exec-approval"⟩
   let frame : Permission.Detection.Frame := ⟨screen, some association, episode, 0, 0, 0, 1, 2, "approval:1", none⟩
-  return ⟨{ baseHost with runtime := [state] }, event, metadata, association, terminal, frame,
+  let opened : DatabaseEvidence := {
+    path := "/cafleet.db", preflight := selectedFile, opened := selectedFile, initialized := selectedFile
+    identity := some owner.database }
+  return ⟨{ baseHost with runtime := [state], database := [opened] }, event, metadata, association, terminal, frame,
     String.ofList (List.replicate 64 'a')⟩
 
 private def permissionDrain (frame : Permission.Detection.Frame) : Permission.Drain :=
   ⟨frame.instanceId, frame.turn, frame.human, frame.pointer, frame.screen.frame.screenSeq, true, true, true⟩
 
 private def permissionArgs (fixture : PermissionFixture) (respond : Bool) (json : Bool) : List String :=
-  ["permission", if respond then "respond" else "inspect", "11", "--event-id", "10", "--from-member-id", "1"] ++
+  ["--database-url", "sqlite:////cafleet.db", "permission", if respond then "respond" else "inspect",
+    "11", "--event-id", "10", "--from-member-id", "1"] ++
   (if respond then ["--expected-run-id", "7", "--expected-owner-epoch", "2", "--request-token", fixture.token,
       "--decision", "allow"] else []) ++ (if json then ["--json"] else [])
 
@@ -554,7 +564,7 @@ private def permissionWrites (transition : Transition) : List (List String) :=
 private def permissionSnapshot (fixture : PermissionFixture) : Control.PermissionSnapshot :=
   let identity : Multiplexer.Lock.FileIdentity := ⟨1, 17, true, false⟩
   let placement : Storage.Placement :=
-    ⟨2, "review", "/a", "tmux", "codex", wallTime.stamp, 1, .left, some ⟨"@1", "review", "%1"⟩⟩
+    ⟨2, "review", "/a", "tmux", "codex", wallTime.stamp, 1, some ⟨"@1", "review", "%1"⟩⟩
   { atMs := 100
     event := fixture.event
     placement
@@ -600,6 +610,17 @@ private def permissionLockTrace (result : Transition) : List String :=
 private def checkPermissionVisibility : IO Unit := do
   let fixture ← permissionFixture
   let facts := permissionEvidence fixture
+  let stored := fixture.event.state
+  let [opening] := stored.events
+    | throw <| IO.userError "permission fixture requires one durable opening event"
+  let badDigest := String.ofList (List.replicate 64 '0')
+  let damaged := { stored with interactions := stored.interactions.map fun interaction =>
+    { interaction with openingEvidence := { interaction.openingEvidence with digest := badDigest } } }
+  expectExact "authoritative event read validates the digest carried by stored interaction evidence"
+    (Events.validateRead damaged fixture.event.context opening).isOk false
+  let invalidOpening := { opening.original with evidence := { fixture.metadata with digest := badDigest } }
+  expectExact "interaction persistence validates the digest against canonical evidence"
+    (Events.persist ⟨stored.run, [], [], [], []⟩ fixture.event.context invalidOpening).isOk false
   let repainted := (Terminal.feed fixture.terminal "\x1b[2J\x1b[Hopaque redraw".toUTF8).1
   let snapshot := Terminal.snapshot repainted
   let obscured := { fixture.frame with
@@ -670,6 +691,25 @@ private def checkPermissionLock : IO Unit := do
     expectExact label (blocked.exitCode, blocked.stdout.isEmpty, text.contains diagnostic, permissionLockTrace blocked)
       (1, true, true, ["acquire permission pane input lock", "release permission pane input lock"])
 
+private def checkPermissionOpenedDatabase : IO Unit := do
+  let fixture ← permissionFixture
+  let facts := { permissionEvidence fixture with stages := permissionStages fixture 100 }
+  let [opened] := fixture.host.database
+    | throw <| IO.userError "permission fixture requires one opened database"
+  let copy := { owner.database with instanceId := "fedcba9876543210fedcba9876543210" }
+  let copiedHost := { fixture.host with database := [{ opened with identity := some copy }] }
+  for respond in [false, true] do
+    let operation := if respond then "respond" else "inspect"
+    let result ← permission { fixture with host := copiedHost } facts respond true
+    let diagnostic ← utf8 result.stderr
+    let exchanges := (requests result).map Prod.fst |>.filter fun name =>
+      ["synchronize permission owner", "inspect permission request", "respond to permission request"].contains name
+    expectExact s!"permission {operation}: refuse the copied database without emitting a result"
+      (result.exitCode, result.missingEvidence, result.stdout.isEmpty, diagnostic.contains "database")
+      (1, none, true, true)
+    expectExact s!"permission {operation}: a copied database cannot authorize live I/O"
+      (permissionLockTrace result, exchanges) ([], [])
+
 #eval checkRowlessDispatch
 #eval checkInvalidDispatchReply
 #eval checkRetainedDispatch
@@ -686,3 +726,4 @@ private def checkPermissionLock : IO Unit := do
 #eval checkPermissionVisibility
 #eval checkPermissionClock
 #eval checkPermissionLock
+#eval checkPermissionOpenedDatabase

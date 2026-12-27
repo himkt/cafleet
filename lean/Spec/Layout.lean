@@ -1,4 +1,4 @@
-import Spec.Guide
+import Spec.Detector.Registry
 
 namespace Layout
 
@@ -36,37 +36,47 @@ inductive Multiplexer where
   | herdr
   deriving DecidableEq, Repr
 
-def slotRows (multiplexer : Multiplexer) (minimumEditorRows : Option Nat) : Nat :=
-  let chrome := match multiplexer with
-    | .tmux => 1
-    | .herdr => 2
-  max 14 (minimumEditorRows.getD 14) + chrome
+def editorRows : Nat := 14
 
-def largestSlot (multiplexer : Multiplexer) (creating : Option Nat)
-    (residents : List (Option Nat)) : Nat :=
-  residents.foldl (fun largest minimum => max largest (slotRows multiplexer minimum))
-    (slotRows multiplexer creating)
+def slotRows (multiplexer : Multiplexer) : Nat :=
+  editorRows + (match multiplexer with | .tmux => 1 | .herdr => 2)
+
+theorem composerFitsBudget (backend : Detector.Backend) :
+    (Detector.geometry backend).minRows ≤ editorRows := by
+  cases backend <;> decide
 
 inductive Side where
   | left
   | right
   deriving DecidableEq, Repr
 
-def eligibleSides (ordinal : Nat) : List Side :=
-  if ordinal = 0 then [.right] else [.left, .right]
-
 structure Window where
   ordinal : Nat
   windowId : String
   windowName : String
   height : Nat
-  left : List (Option Nat)
-  right : List (Option Nat)
+  left : List String
+  right : List String
+  shared : Bool := false
   deriving DecidableEq, Repr
 
-def Window.residents (window : Window) : Side → List (Option Nat)
+def Window.residents (window : Window) : Side → List String
   | .left => window.left
   | .right => window.right
+
+def eligibleSides (window : Window) : List Side :=
+  if window.shared then []
+  else if window.ordinal == 0 then [.right]
+  else match window.left, window.right with
+    | [], [] => []
+    | [_], [] => [.right, .left]
+    | _, [] => [.left]
+    | [], _ => [.right]
+    | left, right => if left.length ≤ right.length then [.left, .right] else [.right, .left]
+
+def chooseSide (multiplexer : Multiplexer) (window : Window) : Option Side :=
+  (eligibleSides window).find? fun side =>
+    canAdmit (window.ordinal > 0) window.height (window.residents side).length (slotRows multiplexer)
 
 inductive SlotChoice where
   | existing (window : Window) (side : Side)
@@ -83,42 +93,38 @@ def fleetWindowName (fleetId : Int) (ordinal : Nat) : String :=
   s!"cafleet-{fleetId}-{ordinal}"
 
 def chooseSlot (fleetId : Int) (lastWindowOrdinal : Nat) (multiplexer : Multiplexer)
-    (creating : Option Nat) (windows : List (Except error Window)) :
+    (windows : List (Except error Window)) :
     Except (SlotError error) SlotChoice :=
   match windows with
   | [] => .error .missingDirector
-  | _ :: _ => scan none windows
+  | _ :: _ => scan none none windows
 where
-  scan (previous : Option Nat) :
+  scan (previous : Option Nat) (choice : Option SlotChoice) :
       List (Except error Window) → Except (SlotError error) SlotChoice
     | [] =>
         let ordinal := lastWindowOrdinal + 1
-        .ok (.newWindow ordinal (fleetWindowName fleetId ordinal) .left)
+        .ok (choice.getD (.newWindow ordinal (fleetWindowName fleetId ordinal) .left))
     | .error cause :: _ => .error (.windowRead cause)
     | .ok window :: remaining =>
         let ordered := match previous with
           | none => window.ordinal == 0
           | some ordinal => ordinal < window.ordinal
         if ordered then
-          let side := (eligibleSides window.ordinal).find? fun side =>
-            let residents := window.residents side
-            canAdmit (window.ordinal > 0) window.height residents.length
-              (largestSlot multiplexer creating residents)
-          match side with
-          | some side => .ok (.existing window side)
-          | none => scan (some window.ordinal) remaining
+          let selected := choice.orElse fun _ => (chooseSide multiplexer window).map (.existing window)
+          scan (some window.ordinal) selected remaining
         else
           .error (.invalidOrdinal previous window.ordinal)
 
 attribute [spec_entry] fits admits canAdmit canAdmit_iff admission firstOverflow fullColumn
-  slotRows largestSlot eligibleSides fleetWindowName chooseSlot
+  editorRows slotRows composerFitsBudget eligibleSides chooseSide fleetWindowName chooseSlot
 
 #print axioms canAdmit_iff
 #print axioms admission
 #print axioms firstOverflow
 #print axioms fullColumn
+#print axioms composerFitsBudget
 
 end Layout
 
-attribute [guide_entry] Layout.fits Layout.admits Layout.slotRows Layout.largestSlot
+attribute [guide_entry] Layout.fits Layout.admits Layout.slotRows
   Layout.eligibleSides Layout.canAdmit

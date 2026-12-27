@@ -86,7 +86,7 @@ def nullable (f : α → Wire.Value) (o : Option α) : Wire.Value := o.elim .nul
 def integer (value : Int) : Wire.Value := .num ⟨value, 0⟩
 def natural (value : Nat) : Wire.Value := integer value
 
-structure Reference where
+structure EventIdentity where
   eventId : Nat
   runId : Nat
   memberId : Nat
@@ -95,27 +95,17 @@ structure Reference where
   kind : Kind
   deriving DecidableEq, Repr
 
-private def Reference.identities (ref : Reference) : List (String × Nat) :=
-  [("event_id", ref.eventId), ("run_id", ref.runId), ("member_id", ref.memberId),
-    ("fleet_id", ref.fleetId), ("director_member_id", ref.directorMemberId)]
-
-private def Reference.validId (id : Int) : Bool :=
+private def EventIdentity.validId (id : Int) : Bool :=
   0 < id && id ≤ 9223372036854775807
 
-@[spec_entry] def Reference.encode (ref : Reference) : Except String String := do
-  for (key, id) in ref.identities do
-    require (Reference.validId id) key "positive event reference identifier required"
-  Wire.encode (.obj ((ref.identities.map fun (key, id) => (key, natural id)) ++
-    [("kind", .str ref.kind.text)]))
-
-@[spec_entry] def Reference.ofPayload (payload : Wire.Value) : Except String Reference := do
-  let .obj fields := payload | throw "event reference requires an object"
+@[spec_entry] def EventIdentity.ofPayload (payload : Wire.Value) : Except String EventIdentity := do
+  let .obj fields := payload | throw "event payload requires an object"
   let field := fun key => (fields.find? (fun entry => entry.1 == key)).map Prod.snd
   let id := fun key => do
     let some (.num value) := field key
-      | throw (invalid key "positive event reference identifier required")
-    require (value.exponent == 0 && Reference.validId value.mantissa) key
-      "positive event reference identifier required"
+      | throw (invalid key "positive event identifier required")
+    require (value.exponent == 0 && EventIdentity.validId value.mantissa) key
+      "positive event identifier required"
     return value.mantissa.toNat
   let some (.str kind) := field "kind" | throw (invalid "kind" "event kind required")
   let kinds : List Kind := [.opened, .closed, .exited, .lost, .degraded, .result, .stalled]
@@ -479,52 +469,15 @@ structure Context where
   mode : Mode
   history : HistoricalOwnership
   receipts : List Receipt
-  defaultDatabasePath : Except String String
   allocation : Allocation
 
-private def reviewInstruction :=
-  "Verify this event and the current request. Evaluate the operation and its risk. In the Director session's effective auto mode, decide allow or deny; otherwise obtain the user's permission. Submit the selected answer through the request-bound CAFleet response command, or give that complete command to the user. Inspect the native result and continuation afterward."
+structure ReadContext where
+  selectedDatabase : Lifecycle.DatabaseIdentity
+  history : HistoricalOwnership
+  receipts : List Receipt
 
-private def questionInstruction :=
-  "Verify this event and the current question. Inspect it for the choices CAFleet can answer and their scope. In the Director session's effective auto mode, choose one of those choices; otherwise obtain the user's choice. Submit it through the request-bound CAFleet response command with that choice, or give that complete command to the user. When the inspection lists no choice, ask the user to answer on the member's native surface. Inspect the native result and continuation afterward."
-
-private def stalledInstruction :=
-  "Capture the member's pane. When the composer holds text, submit or clear it with member press keys the capture establishes, or ask the user to clear or submit it on the member's native surface."
-
-private def blockerInstruction :=
-  "Inspect the uncertain input and the member's pane, then settle the input with input reconcile from that evidence. The next eligible writer can proceed once the receipt and its independent write protections allow it."
-
-private def inspectAction (run : Run) (defaultPath : Except String String)
-    (kind instruction : String) (argv : List String) : Except String Wire.Value := do
-  let defaultPath ← defaultPath
-  let recordedPath := run.owner.database.canonicalPath
-  let args := if recordedPath == defaultPath then argv
-    else argv ++ ["--database-url", "sqlite:///" ++ recordedPath]
-  return .obj [("kind", .str kind), ("instruction", .str instruction),
-    ("inspect_argv", .arr (args.map Wire.Value.str))]
-
-def directorAction (run : Run) (defaultPath : Except String String) (eventId : Nat)
-    (interactionId : Option Nat) (body : EventBody) : Except String Wire.Value := do
-  match body with
-  | .opened _ classification =>
-    let some (kind, instruction) := (match classification with
-      | .permissionRequest => some ("review_permission_request", reviewInstruction)
-      | .question => some ("review_question", questionInstruction)
-      | .unknownInteraction => none)
-      | return .null
-    let some id := interactionId
-      | throw (invalid "interaction_id" "an answerable opening requires an interaction")
-    require (eventId > 0 && id > 0 && run.directorId > 0) "director_action"
-      "allocated positive action identities required"
-    inspectAction run defaultPath kind instruction ["cafleet", "permission", "inspect",
-      toString id, "--event-id", toString eventId, "--from-member-id", toString run.directorId, "--json"]
-  | .stalled id true _ =>
-    inspectAction run defaultPath "reconcile_uncertain_input" blockerInstruction
-      ["cafleet", "input", "show", toString id, "--json"]
-  | .stalled _ false _ =>
-    inspectAction run defaultPath "review_stalled_delivery" stalledInstruction
-      ["cafleet", "member", "capture", toString run.memberId, "--json"]
-  | _ => pure .null
+def Context.readContext (context : Context) : ReadContext :=
+  ⟨context.selectedDatabase, context.history, context.receipts⟩
 
 private def cause (kind : String) (rest : List (String × Wire.Value) := []) : String × Wire.Value :=
   ("cause", .obj (("kind", .str kind) :: rest))
@@ -536,7 +489,7 @@ private def publishedCause (body : EventBody) (delivery : Delivery) : List (Stri
   | _ => []
 
 def eventPayload (run : Run) (t : Transition) (id : Nat) (interactionId : Option Nat)
-    (delivery : Option Delivery) (defaultPath : Except String String) : Except String String := do
+    (delivery : Option Delivery) : Except String String := do
   let classification := match t.body with
     | .opened _ c | .closed _ c _ => some c
     | _ => none
@@ -560,7 +513,6 @@ def eventPayload (run : Run) (t : Transition) (id : Nat) (interactionId : Option
     | .stalled inputId blocker since =>
       pure [("input_id", if blocker then .null else natural inputId),
         ("blocked_by_input_id", if blocker then natural inputId else .null), ("waiting_since", .str since)]
-  let action ← directorAction run defaultPath id interactionId t.body
   let e := t.evidence
   let common := [("event_id", natural id), ("run_id", natural t.runId),
     ("event_seq", natural t.eventSeq), ("member_id", natural run.memberId),
@@ -571,7 +523,7 @@ def eventPayload (run : Run) (t : Transition) (id : Nat) (interactionId : Option
     ("source", .str (if classification.isSome then "runner_screen" else "runner_lifecycle")),
     ("evidence", .obj (evidenceFields e.backend e.nativeVersion e.ruleId e.screenSeq ++
       [("evidence_digest", .str e.digest)]))]
-  let encoded ← Wire.encode (.obj (common ++ extra ++ [("director_action", action)]))
+  let encoded ← Wire.encode (.obj (common ++ extra))
   require (encoded.utf8ByteSize <= 16384) "payload_json" "complete payload exceeds bound"
   return encoded
 
@@ -643,8 +595,12 @@ private def sameDelivery (t : Transition) (old : Row) : Bool :=
   t.runId == old.original.runId && (deliveryKey t.body).isSome &&
     deliveryKey t.body == deliveryKey old.original.body
 
-def validateRead (state : State) (context : Context) (row : Row) :
+private def validateReadWith (state : State) (context : ReadContext) (row : Row) :
     Except String Row := do
+  require (state.run.owner.database == context.selectedDatabase) "member_runs.database_identity_json"
+    "selected database identity mismatch"
+  require (0 < row.id && state.events.filter (·.id == row.id) == [row])
+    "event_id" "expected one matching durable event"
   let _ ← historicalArchive state.run context.history
   let t := row.original
   validateTransition state.run.owner.runId state.run.backend t
@@ -683,24 +639,43 @@ def validateRead (state : State) (context : Context) (row : Row) :
       pure d
   match t.body with
   | .opened episode c | .closed episode c _ =>
-    require (state.interactions.any (fun i => some i.id == row.interactionId &&
-      i.runId == t.runId && i.episode == episode && i.classification == c)) "interaction_id"
-      "event/interaction association mismatch"
+    let [interaction] := state.interactions.filter (fun i => some i.id == row.interactionId)
+      | throw (invalid "interaction_id" "event/interaction association mismatch")
+    require (0 < interaction.id && interaction.runId == t.runId &&
+      interaction.episode == episode && interaction.classification == c)
+      "interaction_id" "event/interaction association mismatch"
+    validateEvidence state.run.backend interaction.openingEvidence
+    let factsMatch := match t.body with
+      | .opened .. => interaction.openedAt == t.observedAt && interaction.openingEvidence == t.evidence
+      | .closed _ _ reason => interaction.closed == some (t.observedAt, reason)
+      | _ => false
+    require factsMatch "interaction_id" "event facts must match the linked interaction"
   | _ =>
     require row.interactionId.isNone "interaction_id" "run-level events have no interaction"
-  let rederived ← eventPayload state.run t row.id row.interactionId checked context.defaultDatabasePath
+  let rederived ← eventPayload state.run t row.id row.interactionId checked
   let parsed ← Wire.parseOrdered row.payload
   let actual ← Wire.canonical parsed
   let expected ← Wire.parseOrdered rederived >>= Wire.canonical
   require (actual == expected) "payload_json" "stored payload does not match its event"
   match row.notification with
-  | .archived _ => return row
+  | .archived _ => return { row with payload := rederived }
   | .inbox id =>
-    let stored ← Wire.encode parsed
-    require (state.messages.any (fun m => m.id == id && m.sender == state.run.memberId &&
-      m.recipient == state.run.directorId && m.text == stored))
+    require (0 < id && 0 < t.runId && 0 < state.run.memberId && 0 < state.run.fleetId &&
+      0 < state.run.directorId && state.events.filter (·.notification == row.notification) == [row] &&
+      state.messages.filter (·.id == id) == [⟨id, state.run.memberId, state.run.directorId, rederived⟩])
       "message_id" "event/message association mismatch"
-    return row
+    return { row with payload := rederived }
+
+def validateRead (state : State) (context : Context) (row : Row) : Except String Row :=
+  validateReadWith state context.readContext row
+
+def validateMessageRead (state : State) (context : ReadContext) (row : Row)
+    (message : Message) : Except String Row := do
+  let verified ← validateReadWith state context row
+  require (verified.notification == .inbox message.id &&
+    message == ⟨message.id, state.run.memberId, state.run.directorId, verified.payload⟩)
+    "message_id" "event/message association mismatch"
+  return verified
 
 def persist (state : State) (context : Context) (transition : Transition) :
     Except String (State × Row × Bool) := do
@@ -741,7 +716,7 @@ def persist (state : State) (context : Context) (transition : Transition) :
   let (interactionId, interactions) ← applyInteraction state transition ids.interactionId
   require (ids.eventId > 0 && !state.events.any (fun row => row.id == ids.eventId)) "event_id"
     "new event identity required"
-  let payload ← eventPayload run transition ids.eventId interactionId delivery context.defaultDatabasePath
+  let payload ← eventPayload run transition ids.eventId interactionId delivery
   let (notification, messages) ← match archived with
     | some reason => pure (Notification.archived reason, state.messages)
     | none => do
@@ -1128,7 +1103,7 @@ theorem writeDoesNotExtendShutdown (now shutdown : Nat) :
 
 attribute [spec_entry] evidencePreimage validateEvidence diagnosticText validTimestamp validateTransition
   projectDelivery cachedStage stoppedWriteCause resultDue stepStallWait stalledAt historicalArchive
-  directorAction eventPayload validateRead persist rejection WriteFailure.transient backoffMs writeDeadline
+  eventPayload validateRead validateMessageRead persist rejection WriteFailure.transient backoffMs writeDeadline
   writeHoldsInput enqueue writeEffect writeRetry fenceWriter bufferDiagnostic flushDiagnostics
   diagnosticFlushDeadline permanentReplacementFences writeDoesNotExtendShutdown decodeEvidence
   lifecycleEvidence settleLostDeferred unpublishedResults planRecovery databaseOnlyRecovery serviceWriter

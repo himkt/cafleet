@@ -77,7 +77,7 @@ You can invoke the same skill separately to replace a member after a demonstrate
 
 Compare [backend capabilities](https://github.com/himkt/cafleet/blob/main/SPEC.md#backend-capabilities) for reasoning effort and sandbox isolation. See [Pane layout](members.md#pane-layout) to identify members by pane title or label.
 
-The backend's measured framing and plain-input limit determine which [preview forms](members.md#pane-size) are eligible. The [measured submission plans](https://github.com/himkt/cafleet/blob/main/SPEC.md#measured-submission-plans-and-settle-intervals) owns the measured values.
+The backend's measured framing and plain-input limit determine whether the [fetch reference](members.md#pane-size) fits. The [measured submission plans](https://github.com/himkt/cafleet/blob/main/SPEC.md#measured-submission-plans-and-settle-intervals) owns the measured values.
 
 ## Backend configuration
 

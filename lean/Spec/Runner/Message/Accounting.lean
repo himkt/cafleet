@@ -19,9 +19,9 @@ private theorem complete_changes {rows after : List Storage.MessageRow}
     (completed : Queue.complete rows reservation stamp = .ok after) : rows ≠ after := by
   intro same
   obtain ⟨timestamp, previous, changed⟩ :=
-    Queue.complete_projects [] 0 (fun _ => 0) 0 reservation stamp snapshot completed
+    Queue.complete_projects 0 reservation stamp snapshot completed
   rw [← same] at changed
-  have atId := congrFun changed (reservation.plan 0 (fun _ => 0)).id
+  have atId := congrFun changed (reservation.plan 0).id
   simp [Messaging.put, previous] at atId
 
 private theorem accountCommit_advance (projection : MessageProjection) (state : State)
@@ -34,9 +34,7 @@ private theorem accountCommit_advance (projection : MessageProjection) (state : 
     (owner : pending.owner = state.scenario.owner) (observed : turn.owner = .verified state.scenario.owner)
     (running : state.status = .running) (live : state.fenced = false)
     (waiting : state.pending = some pending) (notification : state.notification = none)
-    (validated : Queue.validate state.queued pending.reservation = .ok ())
-    (covered : ∀ row ∈ Messaging.sqlQueue pending.reservation.recipient state.queued,
-      row.createdAt ∈ projection.creationTimestamps) :
+    (validated : Queue.validate state.queued pending.reservation = .ok ()) :
     let after := (applyAccounting state pending reply).1
     projection.Advance state
       (journal state after turn (.account pending reply) (applyAccounting_rowEffect state pending reply)) := by
@@ -71,11 +69,11 @@ private theorem accountCommit_advance (projection : MessageProjection) (state : 
     | confirmed =>
       exact projection.account_move move state.writes pending .confirmed reply rfl decision database localRecipient
         recipient owner unchangedOwner phaseBefore phaseAfter authority
-        (state.queueSnapshot pending.reservation.recipient) covered validated saved updated
+        (state.queueSnapshot pending.reservation.recipient) validated saved updated
     | lost =>
       exact projection.account_move move state.writes pending .lost reply rfl decision database localRecipient
         recipient owner unchangedOwner phaseBefore phaseAfter authority
-        (state.queueSnapshot pending.reservation.recipient) covered validated saved updated
+        (state.queueSnapshot pending.reservation.recipient) validated saved updated
   apply journal_advance projection state after turn (.account pending reply) rowEffect sameMessages
   simpa [MessageProjection.view, MessageProjection.microstepView, move, messageMicrostep,
     database, localRecipient, sameScenario, sameWrites] using moved
@@ -114,7 +112,7 @@ private theorem accountFence_advance (projection : MessageProjection) (state : S
       ⟨(projection.view state).rows, .fenced⟩ := by
     simp only [projection.view_local (fence state pending.owner).1 database.symm,
       projection.view_local state database.symm]
-    change MessageView.ofRows _ _ _ _ state.queued
+    change MessageView.ofRows projection.key state.queued
       (if projection.key.recipient = state.scenario.recipient then
         projection.phase state.scenario.owner (fence state pending.owner).1.messagePhase else .idle 0) = _
     rw [ite_eq_left localRecipient.symm, phase]
@@ -130,9 +128,7 @@ theorem journalApplyAccounting_advance (projection : MessageProjection) (state :
     (owner : pending.owner = state.scenario.owner) (observed : turn.owner = .verified state.scenario.owner)
     (running : state.status = .running) (live : state.fenced = false)
     (waiting : state.pending = some pending) (notification : state.notification = none)
-    (validated : Queue.validate state.queued pending.reservation = .ok ())
-    (covered : ∀ row ∈ Messaging.sqlQueue pending.reservation.recipient state.queued,
-      row.createdAt ∈ projection.creationTimestamps) :
+    (validated : Queue.validate state.queued pending.reservation = .ok ()) :
     projection.Advance state
       (journal state (applyAccounting state pending reply).1 turn (.account pending reply)
         (applyAccounting_rowEffect state pending reply)) := by
@@ -141,17 +137,17 @@ theorem journalApplyAccounting_advance (projection : MessageProjection) (state :
     have phase : state.messagePhase = .pending pending := by
       simp [State.messagePhase, running, live, waiting]
     have step := MessageMove.contention projection.key (projection.view state).rows
-      (pending.reservation.plan (projection.owner pending.owner) projection.reservationTime)
-      (projection.completionTime pending.completedAt) state.writes ⟨0, false, false, false, true⟩ rfl
+      (pending.reservation.plan (projection.owner pending.owner))
+      pending.completedAt state.writes ⟨0, false, false, false, true⟩ rfl
     simpa [MessageProjection.view, MessageView.ofRows, database, localRecipient, phase,
       MessageProjection.phase] using step
   cases decision : reply.accountingDecision with
   | committed =>
     exact accountCommit_advance projection state turn pending .confirmed reply decision database localRecipient
-      recipient owner observed running live waiting notification validated covered
+      recipient owner observed running live waiting notification validated
   | committedWithoutReply =>
     exact accountCommit_advance projection state turn pending .lost reply decision database localRecipient
-      recipient owner observed running live waiting notification validated covered
+      recipient owner observed running live waiting notification validated
   | retry =>
     refine accountStable_advance projection state turn pending reply (some .contention) ?_ ?_ contention
     · simp [applyAccounting, decision]
@@ -170,9 +166,7 @@ theorem completeNotification_advance (projection : MessageProjection) (state : S
     (recipient : active.reservation.recipient = projection.key.recipient)
     (running : state.status = .running) (live : state.fenced = false)
     (writing : state.messagePhase = .writing active.reservation)
-    (validated : Queue.validate state.queued active.reservation = .ok ())
-    (covered : ∀ row ∈ Messaging.sqlQueue active.reservation.recipient state.queued,
-      row.createdAt ∈ projection.creationTimestamps) :
+    (validated : Queue.validate state.queued active.reservation = .ok ()) :
     projection.Advance state (completeNotification state turn active notificationDestination).1 := by
   let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
   let occupied : Occupied := { target := notificationDestination }
@@ -182,9 +176,8 @@ theorem completeNotification_advance (projection : MessageProjection) (state : S
   let owner := projection.owner state.scenario.owner
   let observation : Messaging.Observation := ⟨owner, true, true, false, false⟩
   have owns : observation.owns owner := ⟨rfl, rfl, rfl⟩
-  have completed := MessageMove.complete projection.key projection.creationTimestamps projection.creationShift
-    projection.reservationTime owner active.reservation observation (projection.completionTime turn.previewCompletionStamp)
-    (records := state.writes) recipient owns (state.queueSnapshot active.reservation.recipient) covered validated
+  have completed := MessageMove.complete projection.key owner active.reservation observation turn.previewCompletionStamp
+    (records := state.writes) recipient owns (state.queueSnapshot active.reservation.recipient) validated
   have advance : projection.Advance state installed := by
     apply journal_advance projection state next turn (.complete pending) .unchanged rfl
     have phase : next.messagePhase = .pending pending := by simp [next, State.messagePhase, running, live]
@@ -206,7 +199,7 @@ theorem completeNotification_advance (projection : MessageProjection) (state : S
       · simp [sent, request]
       · simp
     have accounted := journalApplyAccounting_advance projection sent.state turn pending sent.response
-      database localRecipient recipient rfl observed running live rfl rfl validated covered
+      database localRecipient recipient rfl observed running live rfl rfl validated
     exact advance.trans (requested.trans accounted)
   · exact advance
 

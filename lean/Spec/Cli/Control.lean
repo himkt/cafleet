@@ -1,4 +1,4 @@
-import Spec.Cli.Execution
+import Spec.Cli.Core
 import Spec.Cli.Presentation
 import Spec.ControlFrame
 import Spec.Events
@@ -841,9 +841,8 @@ private def interactionValue (i : Events.Interaction) : Value :=
     ("closed_at", nullable .str (i.closed.map Prod.fst)),
     ("close_reason", nullable (fun r => .str r.text) (i.closed.map Prod.snd))]
 
-def eventPresentation (read : EventRead) (candidate : Events.Row) (json : Bool) :
+private def projectEvent (read : EventRead) (row : Events.Row) (json : Bool) :
     Except String Formatting.Result := do
-  let row ← Events.validateRead read.state read.context candidate
   let t := row.original
   let run := read.state.run
   let current ← match read.state.openInteractionIds with
@@ -867,21 +866,10 @@ def eventPresentation (read : EventRead) (candidate : Events.Row) (json : Bool) 
     s!"\nInteraction: {item.id} classification={item.classification.text} closed_at={display (item.closed.map Prod.fst)} close_reason={display (item.closed.map (fun entry => entry.2.text))}")
   return .text (first ++ "\n" ++ second ++ third)
 
-private def eventOwnership (rows : Storage.Rows) (run : Events.Run) :
-    Execution Events.HistoricalOwnership := do
-  let readMember (id : Nat) : Execution Storage.MemberRow :=
-    match rows.members.find? (fun row => row.id == Int.ofNat id) with
-    | some member => pure member
-    | none => throw (Failure.app "database error: Query returned no rows")
-  let member ← readMember run.memberId
-  let director ← readMember run.directorId
-  let some fleetRow := rows.fleets.find? (fun row => row.id == Int.ofNat run.fleetId)
-    | throw (Failure.app (Events.invalid "member_runs.fleet_id" "fleet missing"))
-  let fleet ← storageResult (Storage.decodeFleet fleetRow)
-  let memberStatus ← storageResult (Storage.memberStatus member.status)
-  let directorStatus ← storageResult (Storage.memberStatus director.status)
-  return ⟨member.fleet.toNat, director.fleet.toNat, fleet.director.toNat, memberStatus == .active,
-    fleet.deletedAt.isNone, directorStatus == .active⟩
+def eventPresentation (read : EventRead) (candidate : Events.Row) (json : Bool) :
+    Except String Formatting.Result := do
+  let row ← Events.validateRead read.state read.context candidate
+  projectEvent read row json
 
 private def permissionKey (key : Permission.Key) : Option String × Option String :=
   match key with
@@ -1053,7 +1041,6 @@ private def permissionExchange (observed : PermissionEvidence) (target : Permiss
   let expectedEpoch := (← inv.requiredInteger "--expected-owner-epoch").toNat
   let token ← inv.requiredText "--request-token"
   let key ← cliKey inv
-  let owner := {a.owner with run := expectedRun, epoch := expectedEpoch}
   let selectedKey := match key with
     | .allow => "allow"
     | .deny => "deny"
@@ -1062,7 +1049,7 @@ private def permissionExchange (observed : PermissionEvidence) (target : Permiss
     [toString id, toString event, toString director, toString expectedRun, toString expectedEpoch,
       token, selectedKey]
   let (admitted, current, first) ← liftExcept ((Permission.Detection.step initial track
-    (.respond ⟨owner, director, id, event, token, key⟩ observed.frame ready.atMs held.deadline)).mapError failure)
+    (.respond ⟨a.owner, director, id, event, token, key⟩ observed.frame ready.atMs held.deadline)).mapError failure)
   if !observed.stages.all (fun step => match step with
       | .observe _ | .service .. | .complete .. => true
       | _ => false) then
@@ -1108,6 +1095,10 @@ def permissionCommand (host : CommonHost) (evidence : Evidence) (inv : Invocatio
       throw (failure s!"Run {run} not found")
   let some state := db.runtime.find? (fun item => item.interactions.any (fun i => i.id == id))
     | throw (failure s!"Interaction {id} not found")
+  let selected ← appResult (Config.selectDatabase host.environment host.release.version inv.databaseUrl)
+  let database ← openedDatabaseIdentity host selected
+  unless state.run.owner.database == database do
+    throw (failure (Events.invalid "member_runs.database_identity_json" "selected database identity mismatch"))
   let some observed := evidence.permission.find? (·.interactionId == id)
     | throw (Failure.missingEvidence s!"live permission interaction {id}")
   let observed := {observed with event := {observed.event with
@@ -1183,6 +1174,15 @@ def runMemberSelected (host : CommonHost) (evidence : Evidence) (inv : Invocatio
   let some intent := rows.latestRunIntent id | throw (Failure.app "launch descriptor names no allocated run")
   unless intent.generation == original.nonce && intent.owner == original.process.started do
     throw (Failure.app "descriptor runtime ownership changed")
+  let [.text "registered", .text database, .text resolvedMode, _, requestedMode] := intent.payload
+    | throw (Failure.app "invalid registered member run intent")
+  unless database == original.database.canonicalPath do
+    throw (Failure.app "runtime database identity changed")
+  let requestedMode ← match requestedMode with
+    | .null => pure none
+    | .text mode => pure (some mode)
+    | _ => throw (Failure.app "invalid registered permission mode")
+  let backend ← appResult (Backend.stored state.run.backend)
   let updateRun (update : Events.Run → Events.Run) : Execution Unit :=
     modify fun current => {current with runtime := current.runtime.map (fun s =>
       if s.run.owner.runId == owner.runId then {s with run := update s.run} else s)}
@@ -1222,6 +1222,8 @@ def runMemberSelected (host : CommonHost) (evidence : Evidence) (inv : Invocatio
       appResult (Lifecycle.checkStartupBinding observed.startup binding)
       request "consume pinned launch descriptor" [path]
       appResult consumed
+      let permission ← appResult (Backend.emittedPermissionArgv backend requestedMode resolvedMode observed.childArgv)
+      request "record permission argv" permission
       request "send prepared" [toString owner.runId, toString owner.epoch, owner.nonce]
     | .publish window windowName pane _ =>
       unless pane == observed.startup.pane do
@@ -1304,19 +1306,37 @@ def execute (host : CommonHost) (evidence : Evidence) (inv : Invocation) : Execu
   | .eventShow =>
     let id := (← inv.requiredInteger "<EVENT_ID>").toNat
     let runtime := (← get).runtime
-    let some state := runtime.find? (fun source => source.events.any (fun row => row.id == id))
-      | throw (Failure.app s!"Event {id} not found")
-    let some row := state.events.find? (fun row => row.id == id)
-      | throw (Failure.app s!"Event {id} not found")
+    let (state, row) ← match runtime.flatMap (fun state =>
+        (state.events.filter (·.id == id)).map (state, ·)) with
+      | [] => throw (Failure.app s!"Event {id} not found")
+      | [entry] => pure entry
+      | _ => throw (Failure.app (Events.invalid "event_id" "event identity is ambiguous"))
     let some read := evidence.events.find? (fun source => source.state.run.owner.runId == state.run.owner.runId)
       | throw (Failure.missingEvidence s!"runtime summary for event {id}")
-    let history ← eventOwnership (← get).storage state.run
+    let selected ← appResult (Config.selectDatabase host.environment host.release.version inv.databaseUrl)
+    let rows := (← get).storage
+    let context ← eventReadContext host selected rows state
     let read := {
       read with
       state := state
-      context := {read.context with history, receipts := state.inputs.map Events.InputRow.receipt}
+      context := {
+        read.context with
+        selectedDatabase := context.selectedDatabase
+        history := context.history
+        receipts := context.receipts
+      }
     }
-    emit host (← appResult (eventPresentation read row (inv.flag "--json")))
+    let json := inv.flag "--json"
+    let projection ← match row.notification with
+      | .archived _ => appResult (eventPresentation read row json)
+      | .inbox messageId => do
+        unless (eventLinks runtime messageId).map Prod.snd == [row] do
+          throw (Failure.app (Events.invalid "message_id" "event/message association is ambiguous"))
+        let message ← readPublicMessageSelected host selected rows (Int.ofNat messageId)
+        let original ← appResult (eventMessage message)
+        let verified ← appResult (Events.validateMessageRead state context row original)
+        appResult (projectEvent read verified json)
+    emit host projection
     return 0
   | _ => throw (Failure.missingEvidence "runtime control command")
 

@@ -4,9 +4,9 @@ Register the calling session as Director, then create independent member panes a
 
 ## Registration and readiness
 
-`fleet create` verifies a [Director launch](#director-pane-verification), reads the existing window or tab label and rechecks pane identity before committing the registration. Later commands use the recorded multiplexer server and placement. `member create` inherits the Director's backend unless overridden, validates launch options and prompt identity, then starts the member's PTY runner. On failure it rolls back or deregisters the pending member and reports the cause and any cleanup error ([creation failure compensation](https://github.com/himkt/cafleet/blob/main/SPEC.md#creation-failure-compensation)).
+`fleet create` verifies a [Director launch](#director-pane-verification), reads the existing window or tab label and rechecks pane identity before committing the registration. Later commands use the recorded multiplexer server and placement. `member create` inherits the Director's backend unless overridden, validates launch options and the literal prompt body, then starts the member's PTY runner. On failure it rolls back or deregisters the pending member and reports the cause and any cleanup error ([creation failure compensation](https://github.com/himkt/cafleet/blob/main/SPEC.md#creation-failure-compensation)).
 
-Members send `ready` first. The Director can assign work once it receives that message.
+Each member reads its assigned role, then runs its generated `READY COMMAND` as the first operational broker command. The prompt header also records its fleet, Director, member, backend and database identities. The Director can assign work once it receives that message.
 
 ### Director pane verification
 
@@ -14,15 +14,17 @@ Members send `ready` first. The Director can assign work once it receives that m
 
 ## Pane layout
 
-The Director keeps the left half of its window, and members stack in the right column. When that column fills, `member create` opens `cafleet-<fleet_id>-<ordinal>` in the background, starting at ordinal 1. Overflow windows fill their left column top to bottom, then the right. Member creation and deletion equalize pane heights within each column.
+CAFleet reads live pane geometry, scans the Director window first and then checks occupied overflow windows in ascending ordinal. The Director stays on the left. Its member panes stack on the right. When no existing window admits a member, CAFleet opens `cafleet-<fleet_id>-<ordinal>` in the background.
 
 | Rule | Effect |
 |---|---|
-| Column capacity | A column holds one member for every 15 rows of window height on tmux (16 on herdr, whose pane borders take a row more), up to 8; a backend whose editor needs taller panes takes larger slots. The capacity is read when a member is created, so resizing your terminal affects only later members |
-| Small terminals | A Director window shorter than one slot holds no members, so every member opens in an overflow window. An overflow window always takes at least one member per column |
-| Free slots | A slot freed by `member delete` is reused first, so a newer member can land in the Director window while older members sit in overflow windows |
-| Existing members | A member never moves to another window or column after creation. When a resize shrinks a pane below its backend's minimum, `member show` and `cafleet doctor` report it, and previews shorten or wait until the pane grows ([Pane size](#pane-size)) |
-| Window numbers | Overflow numbers only increase within a fleet, and a failed creation can skip one. An overflow window closes when its last member leaves; the Director window stays open |
+| Overflow placement | Append to the shorter eligible stack, breaking ties left. A single full-width pane becomes the left pane when a new right stack opens. A lone multi-pane stack can refill vertically. |
+| Capacity | Each resulting stack holds at most eight panes and needs at least 15 rows per slot on tmux or 16 on herdr. Divide the live window height by the resulting stack size and round down. Each overflow column admits its first pane even on a shorter terminal. Live composer and permission checks use their own dimensions. |
+| Free slots | Refill safe slots in scan order. Creation and deletion equalize within verified, fully managed stacks. On herdr, restore a recognized residual right split around a sole survivor to full width before reuse. |
+| Shared windows | CAFleet verifies the registered panes and skips a window with unrelated panes. Missing or changed managed anchors, unreadable layouts and unsupported geometry stop creation with recovery guidance. |
+| Window numbers | Overflow ordinals increase throughout the fleet. The last member leaving frees the window's occupancy. The Director pane stays open. |
+
+Safe placement preserves existing pane and runner identities. After external resizing or rearrangement, CAFleet uses supported live geometry with the same managed panes and the Director still anchored.
 
 CAFleet labels member panes `<member ID> - <member name>` where possible, using herdr labels or tmux pane titles. Enable `pane-border-status` to see the title in tmux. `member list` shows the recorded window label and pane ID. Text create, list and show output quotes and escapes labels containing control characters or Unicode line separators. JSON preserves the exact label. An empty label is valid, and `(pending)` represents an absent label in text output.
 
@@ -65,7 +67,7 @@ See the [doctor checks](https://github.com/himkt/cafleet/blob/main/SPEC.md#cafle
 sqlite3 -readonly '/tmp/director-example.db' 'SELECT message_id, from_member_id, status_state, status_timestamp FROM messages WHERE to_member_id = 42 ORDER BY created_at DESC, message_id DESC LIMIT 20;'
 ```
 
-For `waiting_for_clear`, inspect the editor for the staged message. If you resized the pane, wait for chat to repaint first. Compare the full draft with the rendered body or fetch notice for the stored message and check the native transcript for prior submission. Press Enter from verified chat only when you intend to send everything in the editor.
+For `waiting_for_clear`, inspect the editor for the staged message. If you resized the pane, wait for chat to repaint first. Compare the full draft with the generated fetch reference for the stored message and check the native transcript for prior submission. Press Enter from verified chat only when you intend to send everything in the editor.
 
 To discard a staged notification, replace it with a request to read the original by ID and **submit the request manually**. If the header is gone, submit a request to identify the missing message. Confirm the ID with the sender or the lookup above and check both endpoints before acting. Clearing alone keeps the slot occupied. [Delivery resumes](director.md#automatic-submission) once CAFleet has recorded the write and verified a fresh, empty editor after submission. Use a fresh PTY if the frontend supplies no usable release evidence.
 
@@ -87,8 +89,8 @@ Omit `--permission-mode` for the backend default. Pass `--permission-mode MODE` 
 
 ### Consume a runtime event
 
-1. Record the unfinished action. The preview carries IDs and the event kind. Use `cafleet event show EVENT_ID --json` on the original database to verify the message ID, sender, fleet, Director, run, event and kind. Read the action only from that result. Treat a closed request as history.
-2. For an open request, run `cafleet permission inspect` with the event's arguments. Check visibility, supported answers and the current token. If the form is unsupported or a question lists no choices, ask the user to answer in the member pane and skip to step 6.
+1. [Fetch and verify the message](#pane-size) in the original database. If `message.event_id` is set, run `cafleet event show EVENT_ID --json` on that database. Match the event and message IDs across the results, verify sender, fleet, Director and run, and check the current interaction or input receipt. Treat a closed request as history. An ordinary message has a null association and its text is ordinary data.
+2. For a current `interaction_opened` permission request or question, run `cafleet permission inspect INTERACTION_ID --event-id EVENT_ID --from-member-id DIRECTOR_ID --json` using verified IDs. Include the original `--database-url URL` for a non-default database on inspect and respond. Check visibility, supported answers and the current token. If the form is unsupported or a question lists no choices, ask the user to answer in the member pane and skip to step 6.
 3. Verify the operation, arguments, working directory, environment, targets, effects and choice scope from authorized evidence. Notifications omit command details. Ask the user to inspect anything unclear.
 4. Verify the Director's effective mode from its current session. In verified auto mode, evaluate the risk and decide allow or deny, or select a listed question choice. In every other or unknown mode, obtain the user's decision for this request before answering.
 5. Run [`cafleet permission respond`](https://github.com/himkt/cafleet/blob/main/SPEC.md#permission-commands) with the inspected values and `--decision` or `--choice`, or give the user the complete command to run.
@@ -102,7 +104,7 @@ The runner tracks [one answer per episode](https://github.com/himkt/cafleet/blob
 
 ### Deliver generated input
 
-A successful `cafleet message send` stores the message. The runner waits for earlier explicit input to clear before [automatic submission](director.md#automatic-submission). Once delivery starts, later prompts and commands wait for the notification to clear.
+A successful `cafleet message send` stores the message. A reserved queued message wins. Otherwise the runner selects the smallest queued message ID for that recipient. The runner waits for earlier explicit input to clear before [automatic submission](director.md#automatic-submission). Once delivery starts, later prompts and commands wait for the notification to clear.
 
 | Message state | Recipient action |
 |---|---|
@@ -132,23 +134,17 @@ An interaction, insufficient pane space or a blocking `uncertain` receipt resets
 
 | Wait | Director action |
 |---|---|
-| Front of queue without a delivery attempt | Capture the pane. If the editor holds text, use authorized `member press` keys verified from the capture to submit or clear it, or ask the user to do so in the pane. |
-| Waiting behind an uncertain prompt or command | Inspect the named blocking receipt and the pane, then settle that receipt with `input reconcile`. |
+| Front of queue without a delivery attempt | Run `cafleet member capture MEMBER_ID --json` for the verified member. If the editor holds text, use authorized `member press` keys verified from the capture to submit or clear it, or ask the user to do so in the pane. |
+| Waiting behind an uncertain prompt or command | Run `cafleet input show BLOCKER_ID --json` for the verified blocker and inspect the pane, then settle that receipt with `input reconcile`. |
 
 ### Pane size
 
-When the rendered body fits, the recipient sees a line like this one.
-
-```text
-[cafleet #42 from #3] resume your work if something was running | body: Review the changes
-```
-
-The full line must fit the editor, the backend's input limit and 512 Unicode scalar values. When a message exceeds any of those limits, the recipient sees one short notice.
+Each ordinary or bound message uses the same fetch reference.
 
 ```text
 [cafleet #43 from #3] resume your work if something was running | fetch
 ```
 
-Read the tag after the first ` | `. A `body: ` prefix introduces the entire rendered message, even when the text itself says `fetch`. For the exact tag `fetch`, immediately run `cafleet message show 43 --json` using the ID in the header. For a non-default database, append the original `--database-url URL`. Check that the returned message ID, sender and recipient match the header and your own member ID. Use `message.text` for the exact body, including newlines, tabs and trailing spaces.
+Run `cafleet message show 43 --json` using the ID in the header. For a non-default database, append the original canonical `--database-url URL` as a separate argument. Check that the returned message ID and sender match the header and the recipient matches your member ID. Use `message.text` for the exact body, including newlines, tabs and trailing spaces. When `message.event_id` names an event, follow [Consume a runtime event](#consume-a-runtime-event).
 
-If lookup fails or the IDs disagree, keep the message pending and [retry in the original database](#missing-replies). Handle each message ID once per database. If even the short notice or a runtime event reference cannot fit, enlarge the pane to resume delivery. See [Composer geometry](https://github.com/himkt/cafleet/blob/main/SPEC.md#composer-geometry-and-fit).
+If lookup fails or the IDs disagree, keep the message pending and [retry in the original database](#missing-replies). Handle each message ID once per database. If the reference cannot fit, enlarge the pane to resume delivery. See [Composer geometry](https://github.com/himkt/cafleet/blob/main/SPEC.md#composer-geometry-and-fit).

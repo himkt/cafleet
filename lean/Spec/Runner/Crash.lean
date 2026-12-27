@@ -26,7 +26,7 @@ def initialReservation : Queue.Reservation := ⟨2, 1, reservedAt⟩
 def lastAccount : Accounting := ⟨owner, initialReservation, completedAt⟩
 
 private def literal :=
-  "[cafleet #1 from #3] resume your work if something was running | body: hi"
+  "[cafleet #1 from #3] resume your work if something was running | fetch"
 
 private def frame (text : String) (caret : Nat) : List UInt8 :=
   let border := String.ofList (List.replicate 80 '─')
@@ -57,6 +57,7 @@ def openAttempt : Turn :=
     ptyReads := [emptyFrame]
     inserts := [message]
     headAssociation := some (.ordinary owner.database message.id)
+    preReserveAssociation := some (.ordinary owner.database message.id)
     paneLocked := true
     drainedAt := some emptyFrame.length
     previewWallStamps := some ⟨reservedAt, attemptedAt, completedAt⟩

@@ -236,7 +236,7 @@ private def runnerReply (owner : Events.Run) (admitted : Admission) (repliedAt :
       if sameRun previous owner.owner then
         require (matchesNative owner previous turn) "control service native version changed"
   let (start, _, _) ← Runner.Checked.run (Runner.Checked.start initial registrations) prior
-  let state := start.planning.runner
+  let state := start.runner
   require (state.scenario.owner == owner.owner && matchesScenario owner state.scenario &&
     state.status == .running && (owner.status == .running || owner.status == .degraded))
     "control service runner identity changed"
@@ -276,7 +276,7 @@ private def runnerReply (owner : Events.Run) (admitted : Admission) (repliedAt :
     | _ => none).getLast? | throw "missing submission service result"
   let conflict := diagnostic == some "conflicting input operation key reuse"
   if owner.status == .degraded || conflict then
-    checkRetainedEffects state final.planning.runner effects
+    checkRetainedEffects state final.runner effects
   if conflict then
     let some retained := state.input.entry key | throw "control conflict lacks the prior receipt"
     let digest ← Runner.payloadDigest key.run submission.kind submission.literal
@@ -286,7 +286,7 @@ private def runnerReply (owner : Events.Run) (admitted : Admission) (repliedAt :
   if row == .absent then
     return .ok (inputResult "submission" "submission"
       (submissionValue "rejected" none .zeroBytes none diagnostic none))
-  let some entry := final.planning.runner.input.entry key | throw "missing durable submission receipt"
+  let some entry := final.runner.input.entry key | throw "missing durable submission receipt"
   require (entry.current.row == row && entry.metadata == metadata) "submission result differs from the durable receipt"
   let projected ← receiptSubmission entry.receipt entry.observedStage entry.outputSequence diagnostic
   return .ok (inputResult "submission" "submission" projected)
@@ -375,7 +375,6 @@ private def permissionReply (owner : Events.Run) (admitted : Admission) (replied
     "permission service owner mismatch"
   argument request "interaction_id" (number association.interaction)
   argument request "event_id" (number association.event)
-  argument request "director_member_id" (number association.director)
   let mut last := 0
   for action in prior do
     if let some now := actionTime action then

@@ -177,21 +177,6 @@ def tmuxWindowName (window raw : String) (extra : Char → Bool) : Except String
     | _ => .error error
   else .error error
 
-def tmuxWindowHeight (raw : String) (extra : Char → Bool) : Except String Nat :=
-  orError (positiveInt (trim raw)) (unexpectedTmux "display-message" raw extra)
-
-def heightArgs (server : Server) (window : String) (anchors : List String) : List (List String) :=
-  match server.kind with
-  | .tmux => [server.argv ["display-message", "-p", "-t", window, "#{window_height}"]]
-  | .herdr => anchors.map fun anchor => server.argv ["pane", "layout", "--pane", anchor]
-
-def firstHeight (responses : List (Except String Nat)) : Except String Nat :=
-  match responses with
-  | [] => .error "no pane anchors available for window height"
-  | [.error cause] => .error cause
-  | .ok height :: _ => .ok height
-  | .error _ :: remaining => firstHeight remaining
-
 def tmuxSocketFromEnv (value : String) : Option String :=
   let fields := value.splitOn ","
   if value.isEmpty then none
@@ -294,94 +279,190 @@ def tmuxPaneGone (stderr : String) : Bool :=
   let folded := stderr.toLower
   (folded.splitOn "can't find pane").length > 1 || (folded.splitOn "no such pane").length > 1
 
+structure Rect where
+  x : Nat
+  y : Nat
+  width : Nat
+  height : Nat
+  deriving DecidableEq, Repr
+
+structure LivePane where
+  id : String
+  rect : Rect
+  deriving DecidableEq, Repr
+
+structure LiveLayout where
+  area : Rect
+  panes : List LivePane
+  residualRight : Bool := false
+  deriving DecidableEq, Repr
+
+structure ManagedWindow where
+  session : String
+  id : String
+  name : String
+  ordinal : Nat
+  panes : List String
+  director : Option String
+  recovery : String
+  deriving DecidableEq, Repr
+
 inductive PaneTarget where
-  | column (window : String) (side : Layout.Side) (members opposite : List String)
+  | column (window : String) (anchor : String) (rightward : Bool)
   | newWindow (session name : String)
   deriving BEq, Repr
 
 structure Resident where
   id : Int
   ordinal : Nat
-  side : Layout.Side
-  agent : Backend.Agent
-  concrete : Option (String × String × String)
+  context : Context
+  windowName : String
   deriving Repr
 
 structure SlotPlacement where
   ordinal : Nat
-  side : Layout.Side
   windowName : String
   target : PaneTarget
   advanceFrom : Option Nat
+  managed : Option ManagedWindow
   deriving BEq, Repr
 
-def editorMinimum : Backend.Agent → Option Nat
-  | .claude => some 9
-  | .codex => some 5
-  | .opencode => some 4
+private def paneColumns (panes : List LivePane) : List (List LivePane) :=
+  let keys := (panes.map fun pane => (pane.rect.x, pane.rect.width)).eraseDups
+  (keys.mergeSort fun a b => a.1 ≤ b.1).map fun key =>
+    (panes.filter fun pane => (pane.rect.x, pane.rect.width) == key).mergeSort
+      fun a b => a.rect.y ≤ b.rect.y
+
+private def positiveRect (rect : Rect) : Bool :=
+  rect.width > 0 && rect.height > 0 && rect.x + rect.width < 2 ^ 63 && rect.y + rect.height < 2 ^ 63
+
+private def stackFits (gap : Nat) (area : Rect) (panes : List LivePane) : Bool :=
+  match panes with
+  | [] => false
+  | first :: _ =>
+    first.rect.y == area.y && walk first.rect.y panes
+where
+  walk (top : Nat) : List LivePane → Bool
+    | [] => false
+    | [pane] => pane.rect.y == top && top + pane.rect.height == area.y + area.height
+    | pane :: next :: rest =>
+      pane.rect.y == top && walk (top + pane.rect.height + gap) (next :: rest)
+
+def windowLayout (kind : Kind) (window : ManagedWindow) (layout : LiveLayout)
+    (allowResidual : Bool := false) : Except String Layout.Window := do
+  let ids := layout.panes.map (·.id)
+  unless ids.eraseDups.length == ids.length && window.panes.eraseDups.length == window.panes.length &&
+      window.panes.all ids.contains do
+    throw "a registered pane is missing or duplicated in the live layout"
+  let area := layout.area
+  if ids.length != window.panes.length then
+    return ⟨window.ordinal, window.id, window.name, area.height, [], [], true⟩
+  unless positiveRect area && layout.panes.all (fun pane => positiveRect pane.rect) do
+    throw "layout contains an empty area or pane"
+  let gap := if kind == .tmux then 1 else 0
+  let cols := paneColumns layout.panes
+  unless cols.all (stackFits gap area) do
+    throw "panes do not form full-height stacks"
+  let (left, right) ← match cols with
+    | (first :: rest) :: [] => do
+      let full := first.rect.x == area.x && first.rect.width == area.width
+      let residual := kind == .herdr && allowResidual && layout.residualRight &&
+        rest.isEmpty && first.rect.x == area.x && first.rect.width < area.width
+      unless (full && !layout.residualRight) || residual do
+        throw "the sole stack does not fill the window"
+      pure (first :: rest, [])
+    | (first :: rest) :: (next :: others) :: [] => do
+      unless !layout.residualRight && first.rect.x == area.x &&
+          next.rect.x == first.rect.x + first.rect.width + gap &&
+          next.rect.x + next.rect.width == area.x + area.width do
+        throw "the two stacks do not fill the window"
+      pure (first :: rest, next :: others)
+    | _ => throw "layout must contain one or two stacks"
+  let left := left.map (·.id)
+  let right := right.map (·.id)
+  if let some director := window.director then
+    unless left == [director] do
+      throw "the Director must occupy the sole pane in the left stack"
+  return ⟨window.ordinal, window.id, window.name, area.height, left, right, false⟩
+
+private def windowError (window : ManagedWindow) (cause : String) : String :=
+  s!"window {window.name} (ordinal {window.ordinal}, ID {window.id}): {cause}. {window.recovery}"
+
+private def checkContext (window : ManagedWindow) (pane : String) (actual : Option Context) :
+    Except String Unit := do
+  unless actual == some ⟨window.session, window.id, pane⟩ do
+    throw s!"registered pane {pane} is missing or changed"
+
+private def splitTarget (window : Layout.Window) (side : Layout.Side) : Except String PaneTarget := do
+  if let some pane := (window.residents side).getLast? then
+    return .column window.windowId pane false
+  match side, window.left with
+  | .right, [pane] => return .column window.windowId pane true
+  | _, _ => throw "opening a right column requires a sole left pane"
 
 def choosePlacement (fleet : Int) (server : Server) (director : Context) (directorName : String)
-    (lastOrdinal : Nat) (creating : Backend.Agent) (membersInRegistryOrder : List Resident)
-    (readHeight : String → List String → Except String Nat) (database : Option String := none) :
+    (lastOrdinal : Nat) (residents : List Resident)
+    (readLayout : String → List String → Except String LiveLayout)
+    (readContext : String → Except String (Option Context)) (database : Option String := none) :
     Except String SlotPlacement := do
-  let occupied := membersInRegistryOrder.filter (·.concrete.isSome)
-  let ordinals := (0 :: occupied.map (·.ordinal)).mergeSort.eraseDups
-  let inWindow := fun n => occupied.filter (·.ordinal == n)
-  let onSide := fun n side => (inWindow n).filter (·.side == side)
-  let panes := fun members => (members : List Resident).filterMap fun m => m.concrete.map (·.2.2)
-  let windows := ordinals.map fun n => do
-    let residents := inWindow n
-    let (id, name, anchors) ← if n == 0 then .ok (director.window, directorName, [director.pane])
-      else
-        match residents.head?.bind (·.concrete) with
-        | some (id, name, _) => .ok (id, name, panes residents)
-        | none => .error s!"missing concrete placement for overflow ordinal {n}"
-    let height ← (readHeight id anchors).mapError fun cause =>
-      if n == 0 then cause else
-        let ids := String.intercalate ", " ((residents.map (·.id)).mergeSort.map toString)
-        let detail := (cause.dropSuffix? "\n").map String.Slice.toString |>.getD cause
-        let detail := String.intercalate "; " (detail.splitOn "\n")
-        let command := "cafleet member delete MEMBER_ID" ++ Formatting.databaseOption database
-        s!"window {name} (ordinal {n}) of fleet {fleet} cannot be read: {detail}. Its active members {ids} may have lost their panes; run '{command}' for each, then retry."
-    let sizes := fun side => (onSide n side).map (fun m => editorMinimum m.agent)
-    return (⟨n, id, name, height, sizes .left, sizes .right⟩ : Layout.Window)
-  match Layout.chooseSlot fleet lastOrdinal server.kind (editorMinimum creating) windows with
+  let ordinals := (0 :: residents.map (·.ordinal)).mergeSort.eraseDups
+  let planning ← ordinals.mapM fun n => do
+    let occupants := residents.filter (·.ordinal == n)
+    let anchor := if n == 0 then some (director, directorName)
+      else occupants.head?.map fun resident => (resident.context, resident.windowName)
+    let (expected, name) ← orError anchor s!"missing concrete placement for overflow ordinal {n}"
+    let root := if n == 0 then some director.pane else none
+    let ids := root.toList ++ occupants.map (·.context.pane)
+    let affected := String.intercalate ", " (occupants.map (toString ∘ Resident.id))
+    let command := "cafleet member delete MEMBER_ID" ++ Formatting.databaseOption database
+    let recovery := if occupants.isEmpty then "Restore the registered Director pane and retry"
+      else s!"Restore supported geometry or use '{command}' for missing members ({affected}), then retry"
+    let window : ManagedWindow := ⟨director.session, expected.window, name, n, ids, root, recovery⟩
+    let contents : Except String Layout.Window := do
+      unless ids.eraseDups.length == ids.length &&
+          occupants.all (fun member => member.context.session == window.session &&
+            member.context.window == window.id) do
+        throw "registered panes disagree on their window or session"
+      for pane in ids do
+        checkContext window pane (← readContext pane)
+      windowLayout server.kind window (← readLayout window.id ids)
+    return (window, contents.mapError (windowError window))
+  match Layout.chooseSlot fleet lastOrdinal server.kind (planning.map Prod.snd) with
   | .error (.windowRead cause) => throw cause
   | .error .missingDirector => throw "fleet layout is missing its Director window"
   | .error (.invalidOrdinal _ n) => throw s!"fleet layout encountered an invalid window ordinal {n}"
-  | .ok (.newWindow ordinal name side) =>
-    return ⟨ordinal, side, name, .newWindow director.session name, some lastOrdinal⟩
+  | .ok (.newWindow ordinal name _) =>
+    return ⟨ordinal, name, .newWindow director.session name, some lastOrdinal, none⟩
   | .ok (.existing window side) =>
-    let opposite := if window.ordinal == 0 then [director.pane]
-      else panes (onSide window.ordinal (if side == .left then .right else .left))
-    return ⟨window.ordinal, side, window.windowName,
-      .column window.windowId side (panes (onSide window.ordinal side)) opposite, none⟩
+    let managed ← orError (planning.find? (fun entry => entry.1.ordinal == window.ordinal))
+      "selected window has no registered placement"
+    return ⟨window.ordinal, window.windowName, ← splitTarget window side, none, some managed.1⟩
 
 def tmuxCreateArgs (server : Server) (target : PaneTarget) (cwd : String)
     (command : List String) : Except String (List String) := do
   let args ← match target with
-    | .column _ side members opposite =>
-      if let some pane := members.getLast? then .ok ["split-window", "-v", "-d", "-t", pane]
-      else do
-        let pane ← orError opposite.head? "empty column has no opposite pane"
-        let before := if side == .left then ["-b"] else []
-        pure (["split-window", "-h", "-f"] ++ before ++ ["-l", "50%", "-d", "-t", pane])
+    | .column _ pane rightward =>
+      if rightward then .ok ["split-window", "-h", "-f", "-l", "50%", "-d", "-t", pane]
+      else .ok ["split-window", "-v", "-d", "-t", pane]
     | .newWindow session name =>
       .ok ["new-window", "-d", "-t", session ++ ":", "-n", name, "-c", cwd]
   let format := match target with
     | .column .. => "#{pane_id}" | .newWindow .. => "#{window_id}|#{pane_id}"
   return server.argv (args ++ ["-P", "-F", format] ++ command)
 
+private def tmuxId (prefixChar : Char) (value : String) : Bool :=
+  value.startsWith (String.singleton prefixChar) && ((value.drop 1).toString.toNat?).isSome
+
 def tmuxCreated (target : PaneTarget) (raw : String) (extra : Char → Bool) :
     Except String (String × String) :=
   match target with
   | .column window .. =>
     let pane := trim raw
-    if pane.isEmpty then .error "tmux split-window returned an empty pane ID" else .ok (pane, window)
+    if tmuxId '%' pane then .ok (pane, window) else .error (unexpectedTmux "split-window" raw extra)
   | .newWindow .. =>
     match splitPrefix (trim raw) 1 with
     | [window, pane] =>
-      if !window.isEmpty && !pane.isEmpty then .ok (pane, window)
+      if tmuxId '@' window && tmuxId '%' pane then .ok (pane, window)
       else .error (unexpectedTmux "new-window" raw extra)
     | _ => .error (unexpectedTmux "new-window" raw extra)
 
@@ -393,7 +474,8 @@ def namePaneArgs (server : Server) (pane name : String) : List String :=
     | .herdr => ["pane", "rename", pane, name])
 
 def tmuxListPanes (server : Server) (window : String) : List String :=
-  server.argv ["list-panes", "-t", window, "-F", "#{pane_id}|#{pane_left}"]
+  server.argv ["list-panes", "-t", window, "-F",
+    "#{pane_id}|#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}|#{window_height}"]
 
 private def stripLineEndings : List String → List String
   | [] => []
@@ -401,16 +483,28 @@ private def stripLineEndings : List String → List String
   | line :: rest =>
     (if line.endsWith "\r" then (line.dropEnd 1).toString else line) :: stripLineEndings rest
 
-def tmuxEqualize (server : Server) (raw : String) (extra : Char → Bool) :
-    Except String (List (List String)) := do
-  let rows ← ((stripLineEndings (raw.splitOn "\n")).filter fun line => !(trim line).isEmpty).mapM fun line =>
-    match splitPrefix line 1 with
-    | [pane, column] => .ok (pane, column)
-    | _ => .error (unexpectedTmux "list-panes" raw extra)
-  let columns := (rows.map Prod.snd).eraseDups
-  return columns.filterMap fun column =>
-    match rows.filter (·.2 == column) with
-    | (pane, _) :: _ :: _ => some (server.argv ["select-layout", "-E", "-t", pane])
+def tmuxLayout (raw : String) (extra : Char → Bool) : Except String LiveLayout := do
+  let error := unexpectedTmux "list-panes" raw extra
+  let lines := stripLineEndings (raw.splitOn "\n")
+  let lines := if raw.endsWith "\n" then lines.dropLast else lines
+  let rows ← lines.mapM fun line => do
+    let [pane, x, y, width, height, windowHeight] := line.splitOn "|" | throw error
+    unless tmuxId '%' pane do throw error
+    let rect : Rect := ⟨← orError x.toNat? error, ← orError y.toNat? error,
+      ← orError (positiveInt width) error, ← orError (positiveInt height) error⟩
+    unless positiveRect rect do throw error
+    let live : LivePane := ⟨pane, rect⟩
+    return (live, ← orError (positiveInt windowHeight) error)
+  let first ← orError rows.head? error
+  unless rows.all (fun row => row.2 == first.2) do throw error
+  let panes := rows.map Prod.fst
+  let width := panes.foldl (fun bound p => max bound (p.rect.x + p.rect.width)) 0
+  return ⟨⟨0, 0, width, first.2⟩, panes, false⟩
+
+def tmuxEqualize (server : Server) (columns : List (List String)) : List (List String) :=
+  columns.filterMap fun column =>
+    match column with
+    | pane :: _ :: _ => some (server.argv ["select-layout", "-E", "-t", pane])
     | _ => none
 
 def creationError (error : Error) : Error :=
@@ -425,10 +519,10 @@ def ownedRunError (pane : String) (original : Error)
 
 attribute [spec_entry] recorded detect Server.argv Error.render interpret physicalCwd
   quoted paneContextArgs paneProcessArgs tmuxContext tmuxPanePid windowNameArgs
-  tmuxWindowName tmuxWindowHeight heightArgs firstHeight tmuxSocketFromEnv
+  tmuxWindowName tmuxSocketFromEnv
   tmuxDiscoveryArgv tmuxSocketReply shellCommand captureArgs captureWindow parseKeys keyArgs
-  keyTargetArgs checkTmuxKeyTarget checkKeyAck closeArgs tmuxPaneGone choosePlacement tmuxCreateArgs
-  tmuxCreated paneName namePaneArgs tmuxListPanes tmuxEqualize creationError ownedRunError
+  keyTargetArgs checkTmuxKeyTarget checkKeyAck closeArgs tmuxPaneGone windowLayout choosePlacement
+  tmuxCreateArgs tmuxCreated paneName namePaneArgs tmuxListPanes tmuxLayout tmuxEqualize creationError ownedRunError
 
 namespace Herdr
 
@@ -471,11 +565,6 @@ def windowName (expected : String) (result : Value) (extra : Char → Bool) : Ex
   unless actual == expected do
     throw s!"herdr tab get returned tab {quoted actual extra}, expected {quoted expected extra}"
   textAt result "tab get" ["tab"] "label"
-
-def windowHeight (result : Value) : Except String Nat := do
-  let height ← orError ((result.path ["layout", "area", "height"]).bind Value.int64)
-    (missing "pane layout" "area")
-  return height.toNat
 
 def keyTarget (expected : Context) (result : Value) : Except String Unit := do
   let panes ← arrayAt result "pane list" [] "panes"
@@ -520,61 +609,49 @@ private def layoutArrays (result : Value) : Except String (List Value × List Va
 private def floatAt (value : Value) (path : List String) (key : String) : Except String Float :=
   orError ((value.path (path ++ [key])).bind Value.float) (missing "pane layout" key)
 
-private def y (value : Value) : Option Float :=
-  (value.path ["rect", "y"]).bind Value.float
+private def rectAt (value : Value) (path : List String) : Except String Rect := do
+  let read := fun key => do
+    let n ← orError ((value.path (path ++ [key])).bind Value.int64) (missing "pane layout" key)
+    if n < 0 then throw s!"herdr pane layout returned a negative {key}"
+    return n.toNat
+  let rect : Rect := ⟨← read "x", ← read "y", ← read "width", ← read "height"⟩
+  unless positiveRect rect do throw "herdr pane layout returned an empty rectangle"
+  return rect
 
-private def beforeY (a b : Value) : Bool :=
-  match y a, y b with
-  | none, _ => true
-  | some _, none => false
-  | some a, some b => a ≤ b
+def layoutContext (window : ManagedWindow) (result : Value) : Except String Unit := do
+  let workspace ← textAt result "pane layout" ["layout"] "workspace_id"
+  let tab ← textAt result "pane layout" ["layout"] "tab_id"
+  let zoomed := match result.path ["layout", "zoomed"] with
+    | some (.bool true) => true
+    | _ => false
+  if workspace != window.session || tab != window.id || zoomed then
+    throw "herdr returned a different or zoomed layout"
 
-private def columns (panes : List Value) : Except String (List (Float × List Value)) := do
-  let withX ← panes.mapM fun pane => do
-    let x ← floatAt pane ["rect"] "x"
-    return (x, pane)
-  let allX := (withX.map Prod.fst).mergeSort (· ≤ ·)
-  let unique := allX.foldl (fun reverse x =>
-    if reverse.head? == some x then reverse else x :: reverse) []
-  return unique.reverse.map fun x =>
-    (x, (withX.filterMap (fun (other, pane) => if x == other then some pane else none)).mergeSort beforeY)
-
-inductive Reparent where
-  | right (leftChain : List String)
-  | left (rightChain : List String)
-  deriving BEq, Repr
+def liveLayout (result : Value) : Except String LiveLayout := do
+  let area ← rectAt result ["layout", "area"]
+  let (panes, splits) ← layoutArrays result
+  let parsed ← panes.mapM fun pane => do
+    let id ← textAt pane "pane layout" [] "pane_id"
+    unless !(trim id).isEmpty do throw "herdr pane layout returned a blank pane ID"
+    return (⟨id, ← rectAt pane ["rect"]⟩ : LivePane)
+  let residual := match parsed, splits with
+    | [_], [split] => (split.field "direction").bind Value.text == some "right"
+    | _, _ => false
+  return ⟨area, parsed, residual⟩
 
 structure CreatePlan where
   argv : List String
   priorWindow : Option String
-  reparent : Option Reparent
   deriving BEq, Repr
 
-def splitAnchor (members opposite : List String) : Except String String :=
-  orError (members.head?.orElse fun _ => opposite.head?) "empty column has no opposite pane"
-
-def createPlan (server : Server) (target : PaneTarget) (cwd : String) (layout : Option Value) :
-    Except String CreatePlan := do
+def createPlan (server : Server) (target : PaneTarget) (cwd : String) : CreatePlan :=
   match target with
   | .newWindow session name =>
-    return ⟨server.argv ["tab", "create", "--workspace", session, "--cwd", cwd,
-      "--label", name, "--no-focus"], none, none⟩
-  | .column window side members opposite =>
-    let anchor ← splitAnchor members opposite
-    let result ← orError layout "herdr column split requires a live pane layout"
-    let (panes, _) ← layoutArrays result
-    let grouped ← columns panes
-    let ids ← grouped.mapM fun (_, column) => column.mapM fun pane =>
-      textAt pane "pane layout" [] "pane_id"
-    let error := s!"herdr pane layout of {anchor} does not contain {anchor}"
-    let chain ← orError (ids.find? (·.contains anchor)) error
-    let splitPane ← orError (if members.isEmpty then chain.head? else chain.getLast?) error
-    let direction := if members.isEmpty then "right" else "down"
-    let reparent := if !members.isEmpty then none else
-      if side == .left then some (.left chain)
-      else if chain.length > 1 then some (.right chain) else none
-    return ⟨server.argv ["pane", "split", splitPane, "--direction", direction,
-      "--no-focus", "--cwd", cwd], some window, reparent⟩
+    ⟨server.argv ["tab", "create", "--workspace", session, "--cwd", cwd,
+      "--label", name, "--no-focus"], none⟩
+  | .column window pane rightward =>
+    ⟨server.argv ["pane", "split", pane, "--direction", if rightward then "right" else "down",
+      "--no-focus", "--cwd", cwd], some window⟩
 
 def created (plan : CreatePlan) (result : Value) : Except String (String × String) := do
   let (context, path, window) ←
@@ -585,37 +662,18 @@ def created (plan : CreatePlan) (result : Value) : Except String (String × Stri
       return ("tab create", ["root_pane"], window) : Except String (String × List String × String))
   let pane ← textAt result context path "pane_id"
   if (trim pane).isEmpty then throw s!"herdr {context} returned an empty pane ID"
+  if (trim window).isEmpty then throw s!"herdr {context} returned an empty tab ID"
   return (pane, window)
 
-def firstMove (server : Server) (plan : Reparent) : Except String (String × List String) := do
-  let pane ← orError (match plan with
-    | .right chain => chain[1]?
-    | .left chain => chain.head?) "herdr re-parenting has no first pane"
-  return (pane, server.argv ["pane", "move", pane, "--new-tab", "--no-focus"])
-
-def nextMoves (server : Server) (plan : Reparent) (newPane tab temporary : String) :
-    List (String × List String) :=
-  let move (pane anchor window direction : String) : String × List String :=
-    (pane, server.argv ["pane", "move", pane, "--tab", window, "--split", direction,
-      "--target-pane", anchor, "--no-focus"])
-  let moves (chain : List String) (window : String) : List (String × List String) :=
-    ((chain.drop 1).zip chain).map fun (pane, anchor) => move pane anchor window "down"
-  match plan with
-  | .right chain => moves (chain.drop 1) temporary ++ moves chain tab
-  | .left [] => []
-  | .left (first :: rest) =>
-    let chain := first :: rest
-    moves chain temporary ++ [move first newPane tab "right"] ++ moves chain tab
-
-def moved (pane raw : String) (result : Value) : Except String Unit :=
-  match result.path ["move_result", "changed"] with
-  | some (.bool true) => .ok ()
-  | _ => do
-    let rendered ← orError (Reply.compact result (raw.length + 1)) "herdr move result exceeds input depth"
-    throw s!"herdr pane move of {pane} changed nothing: {rendered}"
-
-def temporaryTab (result : Value) : Except String String :=
-  textAt result "pane move" ["move_result", "created_tab"] "tab_id"
+def createdContext (plan : CreatePlan) (result : Value) (session window : String) :
+    Except String Bool := do
+  let field := if plan.priorWindow.isSome then "pane" else "root_pane"
+  match result.path [field, "workspace_id"], result.path [field, "tab_id"] with
+  | none, none => return false
+  | some (.string workspace), some (.string tab) =>
+    if workspace == session && tab == window then return true
+    else throw "herdr creation reply returned a pane outside the requested window"
+  | _, _ => throw "herdr creation reply has incomplete pane context"
 
 private def deltaScaled (goal ratio : Float) : Float := ((goal - ratio) * 10000.0).round
 
@@ -625,50 +683,88 @@ private def resize (server : Server) (pane direction : String) (delta : Float) :
     "herdr pane resize amount is outside finite binary64"
   return server.argv ["pane", "resize", "--pane", pane, "--direction", direction, "--amount", amount]
 
-def equalize (server : Server) (result : Value) : Except String (List (List String)) := do
-  let (panes, splits) ← layoutArrays result
-  let grouped ← columns panes
+private structure Split where
+  rect : Rect
+  down : Bool
+  ratio : Float
+
+private def readSplit (value : Value) : Except String Split := do
+  let rect ← rectAt value ["rect"]
+  let direction ← textAt value "pane layout" [] "direction"
+  unless direction == "down" || direction == "right" do throw "herdr split direction is unsupported"
+  let ratio ← floatAt value [] "ratio"
+  unless 0 < ratio && ratio ≤ 1 do throw "herdr split ratio is unsupported"
+  return ⟨rect, direction == "down", ratio⟩
+
+private def equalizeStack (server : Server) (splits : List Split) :
+    Nat → List LivePane → Except String (List (List String))
+  | _, [] | _, [_] => .ok []
+  | 0, _ => .error "herdr split tree exceeds the live pane count"
+  | fuel + 1, panes@(first :: _ :: _) => do
+    let last ← orError panes.getLast? "herdr stack is empty"
+    let bounds := {first.rect with height := last.rect.y + last.rect.height - first.rect.y}
+    let [root] := splits.filter (fun split => split.down && split.rect == bounds) |
+      throw "herdr split tree does not match the live stack"
+    let separator := bounds.y.toFloat + bounds.height.toFloat * root.ratio
+    let candidates := (panes.zipIdx).drop 1
+    let distance := fun (candidate : LivePane × Nat) =>
+      (candidate.1.rect.y.toFloat - separator).abs
+    let middle ← orError (candidates.mergeSort (fun a b => distance a ≤ distance b)).head?
+      "herdr stack has no separator"
+    unless distance middle ≤ 1.0 do throw "herdr split ratio does not match the live stack"
+    let delta := deltaScaled (middle.2.toFloat / panes.length.toFloat) root.ratio
+    let current ← if delta.abs ≥ 10.0 then do
+      let index := if delta > 0 then middle.2 - 1 else middle.2
+      let adjacent ← orError panes[index]? "herdr split has no adjacent pane"
+      return [← resize server adjacent.id (if delta > 0 then "down" else "up") delta]
+    else pure []
+    let top ← equalizeStack server splits fuel (panes.take middle.2)
+    let bottom ← equalizeStack server splits fuel (panes.drop middle.2)
+    return current ++ top ++ bottom
+
+def equalize (server : Server) (layout : LiveLayout) (result : Value) (anchor : Option String := none) :
+    Except String (List (List String)) := do
+  let (_, rawSplits) ← layoutArrays result
+  let splits ← rawSplits.mapM readSplit
+  let stacks := paneColumns layout.panes
+  let horizontal := splits.filter (!·.down)
+  let supported := match stacks, horizontal with
+    | [_], [] => true
+    | (left :: _) :: _ :: [], [root] =>
+      let expected := layout.area.x.toFloat + layout.area.width.toFloat * root.ratio
+      root.rect == layout.area && ((left.rect.x + left.rect.width).toFloat - expected).abs ≤ 1.0
+    | _, _ => false
+  unless supported && splits.length + 1 == layout.panes.length do
+    throw "herdr split tree does not form independent stacks"
   let mut commands := []
-  for (x, column) in grouped do
-    if let first :: _ :: _ := column then
-      let width ← floatAt first ["rect"] "width"
-      let down ← splits.filterM fun split => do
-        if (split.field "direction").bind Value.text != some "down" then return false
-        let splitX ← floatAt split ["rect"] "x"
-        if splitX != x then return false
-        return (← floatAt split ["rect"] "width") == width
-      if down.length == column.length - 1 then
-        for (split, index) in (down.mergeSort beforeY).zipIdx do
-          let ratio ← floatAt split [] "ratio"
-          let delta := deltaScaled (1.0 / (column.length - index).toFloat) ratio
-          if delta.abs ≥ 10.0 then
-            let selected := if delta > 0 then index else index + 1
-            let pane ← orError column[selected]? "herdr equalization split has no adjacent pane"
-            let id ← textAt pane "pane layout" [] "pane_id"
-            let argv ← resize server id (if delta > 0 then "down" else "up") delta
-            commands := argv :: commands
-  return commands.reverse
+  for stack in stacks do
+    let stackCommands ← equalizeStack server splits stack.length stack
+    if anchor.all (fun selected => stack.any (·.id == selected)) then
+      commands := commands ++ stackCommands
+  return commands
 
-def survivingPane (tab : String) (result : Value) : Except String (Option String) := do
+def restore (server : Server) (layout : LiveLayout) (result : Value) :
+    Except String (List String) := do
+  let (_, splits) ← layoutArrays result
+  let ([pane], [rawSplit]) := (layout.panes, splits) |
+    throw "herdr residual split must have exactly one pane"
+  let split ← readSplit rawSplit
+  let expected := layout.area.x.toFloat + layout.area.width.toFloat * split.ratio
+  unless !split.down && split.rect == layout.area &&
+      ((pane.rect.x + pane.rect.width).toFloat - expected).abs ≤ 1.0 do
+    throw "herdr residual split does not match the live pane"
+  let delta := deltaScaled 1.0 split.ratio
+  unless delta > 0.0 do throw "herdr residual split cannot grow to full width"
+  resize server pane.id "right" delta
+
+def verifyEmptyTab (tab : String) (result : Value) : Except String Unit := do
   let panes ← arrayAt result "pane list" [] "panes"
-  match panes.find? (fun pane => (pane.field "tab_id").bind Value.text == some tab) with
-  | none => return none
-  | some pane => return some (← textAt pane "pane list" [] "pane_id")
+  for pane in panes do
+    if (← textAt pane "pane list" [] "tab_id") == tab then
+      throw "window has unrelated panes"
 
-def restore (server : Server) (result : Value) : Except String (List (List String)) := do
-  let (panes, splits) ← layoutArrays result
-  match panes, splits with
-  | [pane], [split] =>
-    if (split.field "direction").bind Value.text != some "right" then return []
-    let ratio ← floatAt split [] "ratio"
-    let delta := deltaScaled 1.0 ratio
-    if delta < 10.0 then return []
-    return [← resize server (← textAt pane "pane layout" [] "pane_id") "right" delta]
-  | [_], _ => return []
-  | _, _ => equalize server result
-
-attribute [spec_entry] envelope errorCode paneContext panePid windowName windowHeight keyTarget sessionName
-  createPlan created firstMove nextMoves moved temporaryTab equalize survivingPane restore
+attribute [spec_entry] envelope errorCode paneContext panePid windowName keyTarget sessionName
+  layoutContext liveLayout createPlan created createdContext equalize restore
 
 end Herdr
 
@@ -792,7 +888,7 @@ private def isMissingPane (server : Server) : HostResult → Bool
 def readPaneContext (server : Server) (deadline : Option Nat) (pane : String)
     (extra : Char → Bool) : Operation (Option Context) := do
   let call ← hostCall deadline (paneContextArgs server pane)
-  if server.kind == .herdr && isMissingPane server call.2.2 then return none
+  if isMissingPane server call.2.2 then return none
   let raw ← renderedCall server call
   if server.kind == .tmux then liftResult (tmuxContext pane raw extra)
   else return some (← liftResult (Herdr.envelope raw extra >>= Herdr.paneContext pane))
@@ -809,22 +905,24 @@ def readPanePid (server : Server) (deadline : Option Nat) (pane : String)
     let result ← liftResult (Herdr.envelope raw extra)
     return some (← liftResult (Herdr.panePid result))
 
-def readHeight (server : Server) (deadline : Option Nat) (window : String) (anchors : List String)
-    (extra : Char → Bool) : Operation Nat := do
-  let read := fun argv => do
-    let raw ← command server deadline argv
-    if server.kind == .tmux then liftResult (tmuxWindowHeight raw extra)
-    else do
-      let result ← liftResult (Herdr.envelope raw extra)
-      liftResult (Herdr.windowHeight result)
-  let commands := heightArgs server window anchors
-  let mut failure : Error := { message := "no pane anchors available for window height" }
-  for argv in commands do
-    try
-      return ← read argv
-    catch cause =>
-      failure := cause
-  throw failure
+private def readLayoutReply (server : Server) (deadline : Option Nat) (window : ManagedWindow)
+    (extra : Char → Bool) : Operation (LiveLayout × Option Reply.Value) := do
+  if server.kind == .tmux then
+    let raw ← command server deadline (tmuxListPanes server window.id)
+    return (← liftResult (tmuxLayout raw extra), none)
+  let anchor ← liftResult (orError window.panes.head? "window has no registered pane anchor")
+  let reply ← jsonCommand server deadline (Herdr.layoutArgs server anchor) extra
+  liftResult (Herdr.layoutContext window reply)
+  return (← liftResult (Herdr.liveLayout reply), some reply)
+
+def readLayout (server : Server) (deadline : Option Nat) (window : ManagedWindow)
+    (extra : Char → Bool) : Operation LiveLayout := do
+  let (layout, reply) ← readLayoutReply server deadline window extra
+  let verified ← liftResult (windowLayout server.kind window layout)
+  if let some result := reply then
+    unless verified.shared do
+      let _ ← liftResult (Herdr.equalize server layout result)
+  return layout
 
 def readRegistrationContext (server : Server) (start : Nat) (context : Context)
     (extra : Char → Bool) : Operation (String × Option Context) := do
@@ -842,46 +940,74 @@ def closePane (server : Server) (deadline : Option Nat) (pane : String) : Operat
   unless isMissingPane server call.2.2 do
     let _ ← renderedCall server call
 
+def closeOwnedPane (server : Server) (deadline : Option Nat) (expected : Context)
+    (extra : Char → Bool) : Operation Unit := do
+  let actual ← readPaneContext server deadline expected.pane extra
+  if let some current := actual then
+    unless current == expected do
+      throw {message := s!"pane {expected.pane} differs from its registered placement"}
+    closePane server deadline expected.pane
+
 private def runCommands (server : Server) (deadline : Option Nat)
     (commands : List (List String)) : Operation Unit := do
   for argv in commands do
     let _ ← command server deadline argv
 
-def restoreWindow (server : Server) (deadline : Option Nat) (window : String)
+private def withWindowError (window : ManagedWindow) (operation : Operation α) : Operation α := do
+  try operation catch cause => throw {cause with message := windowError window cause.message}
+
+private def verifyLayout (server : Server) (deadline : Option Nat) (window : ManagedWindow)
+    (extra : Char → Bool) (allowResidual : Bool := false) :
+    Operation (Layout.Window × LiveLayout × Option Reply.Value) := do
+  for pane in window.panes do
+    liftResult (checkContext window pane (← readPaneContext server deadline pane extra))
+  let (layout, reply) ← readLayoutReply server deadline window extra
+  let verified ← liftResult (windowLayout server.kind window layout allowResidual)
+  if verified.shared then throw {message := "window has unrelated panes"}
+  return (verified, layout, reply)
+
+private def verifyEmptyWindow (server : Server) (deadline : Option Nat) (window : ManagedWindow)
     (extra : Char → Bool) : Operation Unit := do
   if server.kind == .tmux then
-    let call ← hostCall deadline (tmuxListPanes server window)
+    let call ← hostCall deadline (tmuxListPanes server window.id)
     if let .failed stderr _ := call.2.2 then
-      if ((String.fromUTF8Lossy stderr).splitOn "can't find window").length > 1 then return ()
-    let raw ← renderedCall server call
-    runCommands server deadline (← liftResult (tmuxEqualize server raw extra))
+      if ((String.fromUTF8Lossy stderr).splitOn "can't find window").length > 1 then return
+    let _ ← renderedCall server call
+    throw {message := "window has unrelated panes"}
   else
     let result ← jsonCommand server deadline (server.argv ["pane", "list"]) extra
-    if let some pane ← liftResult (Herdr.survivingPane window result) then
-      let layout ← jsonCommand server deadline (Herdr.layoutArgs server pane) extra
-      runCommands server deadline (← liftResult (Herdr.restore server layout))
+    liftResult (Herdr.verifyEmptyTab window.id result)
 
-def closeAndRestore (server : Server) (deadline : Option Nat) (pane window : String)
+def restoreWindow (server : Server) (deadline : Option Nat) (window : ManagedWindow)
+    (extra : Char → Bool) (anchor : Option String := none) : Operation Unit := do
+  withWindowError window do
+    if window.panes.isEmpty then
+      verifyEmptyWindow server deadline window extra
+      return
+    let (verified, layout, reply) ← verifyLayout server deadline window extra
+      (allowResidual := anchor.isNone)
+    if server.kind == .tmux then
+      let columns := [verified.left, verified.right].filter fun column =>
+        anchor.all column.contains
+      runCommands server deadline (tmuxEqualize server columns)
+    else
+      let result ← liftResult (orError reply "herdr restoration requires a live layout reply")
+      if layout.residualRight then
+        let _ ← command server deadline (← liftResult (Herdr.restore server layout result))
+        let (_, full, raw) ← verifyLayout server deadline window extra
+        let restored ← liftResult (orError raw "herdr restoration requires a live layout reply")
+        let _ ← liftResult (Herdr.equalize server full restored)
+      else
+        runCommands server deadline (← liftResult (Herdr.equalize server layout result anchor))
+
+def closeAndRestore (server : Server) (deadline : Option Nat) (pane : String) (window : ManagedWindow)
     (extra : Char → Bool) : Operation (Option Error) := do
-  closePane server deadline pane
+  closeOwnedPane server deadline ⟨window.session, window.id, pane⟩ extra
   try
     restoreWindow server deadline window extra
     return none
   catch cause =>
     return some cause
-
-private def reparent (server : Server) (deadline : Option Nat) (pane window : String)
-    (plan : Herdr.Reparent) (extra : Char → Bool) : Operation Unit := do
-  let checkMove := fun id argv => do
-    let raw ← command server deadline argv
-    let result ← liftResult (Herdr.envelope raw extra)
-    liftResult (Herdr.moved id raw result)
-    return result
-  let (first, argv) ← liftResult (Herdr.firstMove server plan)
-  let result ← checkMove first argv
-  let temporary ← liftResult (Herdr.temporaryTab result)
-  for (id, argv) in Herdr.nextMoves server plan pane window temporary do
-    let _ ← checkMove id argv
 
 private def creating (server : Server) (deadline : Option Nat) (argv : List String) :
     Operation String := do
@@ -893,41 +1019,69 @@ private def createdReply (result : Except String α) : Operation α :=
   | .ok value => pure value
   | .error error => throw { message := error, started := true, cleanup := some .unknown }
 
-def spawnPane (server : Server) (deadline : Nat) (target : PaneTarget) (cwd : String)
+private def verifyCreatedContext (server : Server) (deadline : Option Nat) (expected : Context)
+    (extra : Char → Bool) : Operation Unit := do
+  let actual ← try readPaneContext server deadline expected.pane extra catch cause =>
+    throw {cause with started := true, cleanup := some .unknown}
+  unless actual == some expected do
+    createdReply (.error s!"{token server.kind} created pane {expected.pane} differs from the requested session and window")
+
+def spawnPane (server : Server) (deadline : Nat) (slot : SlotPlacement) (cwd : String)
     (native : List String) (id : Int) (name : String) (extra : Char → Bool) :
     Operation (String × String) := do
   let bound := some deadline
-  if server.kind == .tmux then
-    let argv ← liftResult (tmuxCreateArgs server target cwd native)
-    let raw ← creating server bound argv
-    let (pane, window) ← createdReply (tmuxCreated target raw extra)
+  let session ← match slot.target, slot.managed with
+    | .newWindow session _, none => pure session
+    | .column windowId _ _, some window =>
+      withWindowError window do
+        unless windowId == window.id do throw {message := "planned target window changed"}
+        let (verified, layout, raw) ← verifyLayout server bound window extra
+        if let some result := raw then
+          let _ ← liftResult (Herdr.equalize server layout result)
+        let side ← liftResult (orError (Layout.chooseSide server.kind verified)
+          "window no longer admits a member")
+        let fresh ← liftResult (splitTarget verified side)
+        unless fresh == slot.target do throw {message := "window no longer admits the selected split"}
+        return window.session
+    | _, _ => throw {message := "planned pane target has inconsistent managed placement"}
+  let checkCreated := fun pane => createdReply (do
+    if slot.managed.any (fun window => window.panes.contains pane) then
+      throw s!"creation reply reused registered pane ID {pane}")
+  let finish := fun pane => do
     bestEffort none (runCommands server bound [namePaneArgs server pane (paneName id name)])
-    bestEffort none (restoreWindow server bound window extra)
+    if let some managed := slot.managed then
+      bestEffort (some "layout restoration failed: ")
+        (restoreWindow server bound {managed with panes := managed.panes ++ [pane]} extra (some pane))
+  if server.kind == .tmux then
+    let argv ← liftResult (tmuxCreateArgs server slot.target cwd native)
+    let raw ← creating server bound argv
+    let (pane, window) ← createdReply (tmuxCreated slot.target raw extra)
+    checkCreated pane
+    verifyCreatedContext server bound ⟨session, window, pane⟩ extra
+    finish pane
     return (pane, window)
   else
-    let readLayout : Operation (Option Reply.Value) := match target with
-      | .newWindow .. => pure none
-      | .column _ _ members opposite => do
-        let anchor ← liftResult (Herdr.splitAnchor members opposite)
-        return some (← jsonCommand server bound (Herdr.layoutArgs server anchor) extra)
-    let layout ← readLayout
-    let plan ← liftResult (Herdr.createPlan server target cwd layout)
+    let plan := Herdr.createPlan server slot.target cwd
     let raw ← creating server bound plan.argv
-    let (pane, window) ← createdReply ((Herdr.envelope raw extra).bind (Herdr.created plan))
+    let result ← createdReply (Herdr.envelope raw extra)
+    let (pane, window) ← createdReply (Herdr.created plan result)
+    checkCreated pane
+    let confirmed ← createdReply (Herdr.createdContext plan result session window)
+    unless confirmed do
+      verifyCreatedContext server bound ⟨session, window, pane⟩ extra
     try
       let _ ← command server bound (Herdr.runArgs server pane native)
     catch original =>
       let closed ← try
-          pure (.ok (← closeAndRestore server bound pane window extra))
+          match slot.managed with
+          | some managed => pure (.ok (← closeAndRestore server bound pane managed extra))
+          | none => pure (.ok (← closeAndRestore server bound pane
+              ⟨session, window, slot.windowName, slot.ordinal, [], none,
+                "Inspect the window and retry"⟩ extra))
         catch cause =>
           pure (.error cause)
       throw (ownedRunError pane original closed)
-    bestEffort none (runCommands server bound [namePaneArgs server pane (paneName id name)])
-    if let some plan := plan.reparent then
-      bestEffort (some "layout re-parenting incomplete: ") (reparent server bound pane window plan extra)
-    bestEffort none (do
-      let layout ← jsonCommand server bound (Herdr.layoutArgs server pane) extra
-      runCommands server bound (← liftResult (Herdr.equalize server layout)))
+    finish pane
     return (pane, window)
 
 def verifyPressTarget (server : Server) (expected : Context) (deadline : Nat)
@@ -949,8 +1103,8 @@ def writePressKeys (server : Server) (pane : String) (deadline : Nat)
   | .ok () => pure ()
   | .error cause => throw cause
 
-attribute [spec_entry] runOperation probeProcess readPaneContext readPanePid readHeight readRegistrationContext
-  closePane restoreWindow closeAndRestore spawnPane verifyPressTarget writePressKeys
+attribute [spec_entry] runOperation probeProcess readPaneContext readPanePid readLayout readRegistrationContext
+  closePane closeOwnedPane restoreWindow closeAndRestore spawnPane verifyPressTarget writePressKeys
 
 
 end Multiplexer
@@ -958,8 +1112,7 @@ end Multiplexer
 attribute [guide_entry] Multiplexer.recorded Multiplexer.detect Multiplexer.Error.render
   Multiplexer.interpret Multiplexer.verifyPressTarget Multiplexer.writePressKeys Multiplexer.parseKeys
   Multiplexer.keyArgs Multiplexer.Server.argv Multiplexer.choosePlacement Multiplexer.captureArgs
-  Multiplexer.captureWindow Multiplexer.tmuxListPanes Multiplexer.tmuxEqualize
+  Multiplexer.captureWindow Multiplexer.tmuxListPanes Multiplexer.tmuxLayout Multiplexer.tmuxEqualize
   Multiplexer.Herdr.createPlan Multiplexer.runOperation Multiplexer.readPaneContext
   Multiplexer.readRegistrationContext Multiplexer.closeAndRestore Multiplexer.spawnPane
-  Multiplexer.Herdr.firstMove Multiplexer.Herdr.nextMoves Multiplexer.Herdr.moved
-  Multiplexer.Herdr.equalize Multiplexer.Herdr.restore Multiplexer.probeProcess
+  Multiplexer.Herdr.liveLayout Multiplexer.Herdr.equalize Multiplexer.Herdr.restore Multiplexer.probeProcess

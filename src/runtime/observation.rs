@@ -1409,7 +1409,6 @@ pub(crate) mod native_capture {
             && left.native_version == right.native_version
             && left.requested_mode == right.requested_mode
             && left.resolved_mode == right.resolved_mode
-            && left.permission_argv_json == right.permission_argv_json
     }
     pub(crate) fn native_capture_channel(
         run: &RunRecord,
@@ -1543,19 +1542,21 @@ pub(crate) mod native_capture {
             run: &RunRecord,
             placement: &Placement,
             spawn: &SpawnSpec,
+            permission_argv: &[String],
             clock: &dyn crate::time::Clock,
         ) -> Result<()> {
             let producer = self
                 .service_producer
                 .take()
                 .ok_or_else(|| error("capture service producer configuration required"))?;
-            self.bind_prepared(run, placement, spawn, producer, clock)
+            self.bind_prepared(run, placement, spawn, permission_argv, producer, clock)
         }
-        pub(crate) fn bind_prepared(
+        fn bind_prepared(
             &mut self,
             run: &RunRecord,
             placement: &Placement,
             spawn: &SpawnSpec,
+            permission_argv: &[String],
             producer: NativeCaptureProducer,
             clock: &dyn crate::time::Clock,
         ) -> Result<()> {
@@ -1600,13 +1601,6 @@ pub(crate) mod native_capture {
             )?;
             let backend = crate::coding_agent::coding_agent(&run.backend)
                 .ok_or_else(|| error("capture backend unavailable"))?;
-            let selection = backend.resolve_policy(run.requested_mode.as_deref())?;
-            ensure(
-                selection.resolved_mode() == run.resolved_mode
-                    && json!(selection.permission_argv()) == run.permission_argv_json,
-                "capture recorded permission policy mismatch",
-            )?;
-            backend.validate_spawn_policy_argv(&spawn.argv, &selection)?;
             ensure(
                 producer.value["catalog_origin"] == "bundled_unknown",
                 "capture selected catalog origin mismatch",
@@ -1619,7 +1613,7 @@ pub(crate) mod native_capture {
                 state.clock_kind = clock.kind();
             }
             self.source = Some(
-                json!({"database_identity_json":run.database_identity_json,"run_id":run.run_id,"owner_epoch":run.owner_epoch,"launch_nonce":run.launch_nonce,"member_id":run.member_id,"fleet_id":run.fleet_id,"director_member_id":run.director_member_id,"runner":{"pid":run.owner_pid,"start_identity":run.owner_start_identity},"child":null,"backend":run.backend,"native_version":run.native_version,"requested_mode":run.requested_mode,"resolved_mode":run.resolved_mode,"permission_argv":run.permission_argv_json,"executable":native,"cwd":spawn.cwd,"environment_evidence_ref":producer.value["environment_evidence_ref"],"placement":crate::output::json::placement(placement),"producer":producer.value,"clock":{"kind":if clock.kind()==crate::time::ClockKind::Real{"real"}else{"deterministic"},"monotonic_api":"std::time::Instant","utc_api":"jiff::Timestamp::now","origin":{"phase":"prepared","observed_at":origin.observed_at}}}),
+                json!({"database_identity_json":run.database_identity_json,"run_id":run.run_id,"owner_epoch":run.owner_epoch,"launch_nonce":run.launch_nonce,"member_id":run.member_id,"fleet_id":run.fleet_id,"director_member_id":run.director_member_id,"runner":{"pid":run.owner_pid,"start_identity":run.owner_start_identity},"child":null,"backend":run.backend,"native_version":run.native_version,"requested_mode":run.requested_mode,"resolved_mode":run.resolved_mode,"permission_argv":permission_argv,"executable":native,"cwd":spawn.cwd,"environment_evidence_ref":producer.value["environment_evidence_ref"],"placement":crate::output::json::placement(placement),"producer":producer.value,"clock":{"kind":if clock.kind()==crate::time::ClockKind::Real{"real"}else{"deterministic"},"monotonic_api":"std::time::Instant","utc_api":"jiff::Timestamp::now","origin":{"phase":"prepared","observed_at":origin.observed_at}}}),
             );
             self.producer_ref = Some(producer.reference.to_string_lossy().into_owned());
             self.origin = Some(origin);
@@ -2242,7 +2236,25 @@ pub(crate) mod native_capture {
             use crate::runtime::service::test_support::observation_services::wait_until;
             #[test]
             fn service_private_capture_publishes_manifest_last_and_keeps_native_work_running() {
-                let mut fixture = ServiceFixture::configured(false, capture);
+                let private_prompt = "Private launch prompt {body}";
+                let mut fixture = ServiceFixture::configured(false, |fixture, spec| {
+                    capture(fixture, spec);
+                    spec.environment.push((
+                        "CAFLEET_REVIEW_NATIVE_ARGV".into(),
+                        fixture
+                            ._dir
+                            .path()
+                            .join("native-argv")
+                            .to_str()
+                            .unwrap()
+                            .into(),
+                    ));
+                    spec.argv.extend([
+                        "--model".into(),
+                        "private-launch-model".into(),
+                        private_prompt.into(),
+                    ]);
+                });
                 let started = fixture.start_running();
                 let request =
                     NativeCaptureArm::for_identity("service-pair", &started.identity, 2000);
@@ -2262,6 +2274,26 @@ pub(crate) mod native_capture {
                 assert_eq!(manifest["artifact_bytes"], artifact.len() as u64);
                 assert_eq!(manifest["artifact_sha256"], sha256_hex(&artifact));
                 let result: Value = serde_json::from_slice(&artifact).unwrap();
+                let native_argv = std::fs::read_to_string(fixture.path("native-argv")).unwrap();
+                let native_argv: Vec<_> = native_argv.lines().collect();
+                assert_eq!(
+                    native_argv,
+                    [
+                        "--no-daemon",
+                        "--approve-for-me",
+                        "--model",
+                        "private-launch-model",
+                        private_prompt
+                    ]
+                );
+                assert_eq!(
+                    result["source"]["permission_argv"],
+                    json!(&native_argv[1..2])
+                );
+                let artifact_text = std::str::from_utf8(&artifact).unwrap();
+                for private_arg in [private_prompt, "private-launch-model", "--no-daemon"] {
+                    assert!(!artifact_text.contains(private_arg), "{private_arg}");
+                }
                 assert_eq!(result["status"], "complete");
                 assert_eq!(result["policy"]["mode"], "redacted");
                 assert_eq!(result["samples"].as_array().unwrap().len(), 2);
@@ -6195,10 +6227,11 @@ pub(crate) mod native_capture {
             };
             let window_name = mux.window_name(&context.window_id).map_err(io_error)?;
             let target = crate::multiplexer::PaneTarget::Column(crate::multiplexer::ColumnTarget {
+                session: context.session.clone(),
                 window_id: context.window_id.clone(),
-                side: crate::multiplexer::layout::ColumnSide::Right,
-                column_panes: Vec::new(),
-                other_panes: vec![context.pane_id.clone()],
+                managed_panes: vec![context.pane_id.clone()],
+                director_pane: Some(context.pane_id.clone()),
+                split: crate::multiplexer::ColumnSplit::RightOf(context.pane_id.clone()),
             });
             let cwd = std::env::current_dir()
                 .map_err(io_error)?
@@ -6240,7 +6273,6 @@ pub(crate) mod native_capture {
                     launch_nonce: case.case_nonce.clone(),
                     requested_mode: policy.requested_mode().map(str::to_owned),
                     resolved_mode: policy.resolved_mode().to_owned(),
-                    permission_argv_json: json!(policy.permission_argv()),
                     native_version: Some(case.native_version.clone()),
                 };
                 let member = PendingMemberSpec {
@@ -6250,7 +6282,6 @@ pub(crate) mod native_capture {
                         backend: "tmux".into(),
                         mux_session: context.session.clone(),
                         window_ordinal: 0,
-                        column_side: crate::multiplexer::layout::ColumnSide::Right,
                         coding_agent: approved.backend.name().into(),
                         mux_server: server.clone(),
                         pane: None,

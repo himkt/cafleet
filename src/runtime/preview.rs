@@ -1,6 +1,5 @@
 mod accounting;
 mod attempt;
-mod plan;
 
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -8,7 +7,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
-use crate::broker::{self, Placement, PreviewAttempt, PreviewReservation};
+use crate::broker::{self, MessageRecord, Placement, PreviewAttempt, PreviewReservation};
 use crate::coding_agent::detector::{
     ComposerContext, ComposerInspection, ComposerPhase, ComposerSource,
 };
@@ -22,13 +21,15 @@ use crate::time::{Clock, Deadline};
 use super::director_session::{Binding, Session};
 use super::marker::{
     AccountingResolution, SubmissionController, WriteEvidence, WrittenNotification,
+    notification_header,
 };
 use super::observation::{GateReason, InputEligibility, ObservationHealth, Visibility};
 use super::transport::{DrainedInput, InputDrain, PreviewReadiness, ScreenObserver};
 use super::{ByteInput, PtyIo, Result, ScreenSnapshot, Transport};
 use accounting::{Accounting, OwnedAttempt, PendingAccounting};
 use attempt::{LiteralAttempt, LiteralResult};
-use plan::{Fit, PlanningInput};
+
+const SCALAR_LIMIT: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -383,7 +384,10 @@ pub(super) struct DeliveryReport {
 
 enum HeadSelection {
     Empty,
-    Verified(PlanningInput),
+    Verified {
+        message: MessageRecord,
+        event_id: Option<i64>,
+    },
     Held(DeliveryReport),
 }
 
@@ -391,19 +395,21 @@ fn select_head(tx: &rusqlite::Transaction<'_>, recipient: i64) -> Result<HeadSel
     let Some(message) = broker::oldest_queued_message(tx, recipient)? else {
         return Ok(HeadSelection::Empty);
     };
-    Ok(match broker::runtime::event_reference(tx, &message) {
-        Ok(reference) => HeadSelection::Verified(PlanningInput { message, reference }),
-        Err(cause) => HeadSelection::Held(DeliveryReport {
-            diagnostic: Some((
-                message.message_id,
-                format!(
-                    "runtime event association could not be verified: {}",
-                    cause.message()
-                ),
-            )),
-            ..DeliveryReport::held("storage_unavailable")
-        }),
-    })
+    Ok(
+        match broker::runtime::verified_message_event_id(tx, &message) {
+            Ok(event_id) => HeadSelection::Verified { message, event_id },
+            Err(cause) => HeadSelection::Held(DeliveryReport {
+                diagnostic: Some((
+                    message.message_id,
+                    format!(
+                        "runtime event association could not be verified: {}",
+                        cause.message()
+                    ),
+                )),
+                ..DeliveryReport::held("storage_unavailable")
+            }),
+        },
+    )
 }
 
 impl DeliveryReport {
@@ -546,33 +552,36 @@ impl DeliveryController {
             return Ok(DeliveryReport::held("composer_busy"));
         }
 
-        let fit = Fit {
-            inspection: &preview.inspection,
-            composer: turn.plan,
-            framing: turn.framing,
-            plain_allowed,
-        };
         let selected = preview_database(conn, Deadline::until(turn.deadline), |conn| {
             let tx = conn.transaction()?;
             let selected = select_head(&tx, turn.recipient)?;
             tx.commit()?;
             Ok(selected)
         })?;
-        let input = match selected {
-            HeadSelection::Verified(input) => input,
+        let (message, event_id) = match selected {
+            HeadSelection::Verified { message, event_id } => (message, event_id),
             HeadSelection::Empty => return Ok(DeliveryReport::held("ready")),
             HeadSelection::Held(report) => return Ok(report),
         };
-        let Some(literal) = input.literal(&fit) else {
+        let sender = message.from_member_id;
+        let header = notification_header(message.message_id, sender);
+        let literal = format!("{header} resume your work if something was running | fetch");
+        if literal.chars().take(SCALAR_LIMIT + 1).count() > SCALAR_LIMIT
+            || literal.len() > turn.plan.max_literal_bytes(turn.framing)
+            || preview
+                .inspection
+                .insertion(&literal, turn.framing)
+                .is_none()
+            || (turn.framing == LiteralFraming::Plain && !plain_allowed(&literal))
+        {
             return Ok(DeliveryReport::held("composer_too_small"));
-        };
+        }
         let frame = turn.plan.literal_stage(&literal, turn.framing)?;
         let mut attempt = LiteralAttempt::new(frame, literal, preview, io.transport, turn.framing);
         let reservation = PreviewReservation {
             recipient: turn.recipient,
-            message_id: input.message.message_id,
+            message_id: message.message_id,
         };
-        let sender = input.message.from_member_id;
         let pane = turn.try_pane()?;
         if turn.pane.is_some() && pane.is_none() {
             return Ok(DeliveryReport::held("pane_busy"));
@@ -583,7 +592,10 @@ impl DeliveryController {
         let busy_timeout = accounting::prepare_recovery(&mut self.standby, conn)?;
         let reserved = preview_transaction(conn, turn.deadline, valid, |tx| {
             match select_head(&tx, turn.recipient)? {
-                HeadSelection::Verified(current) if current == input => {}
+                HeadSelection::Verified {
+                    message: current,
+                    event_id: current_event_id,
+                } if current == message && current_event_id == event_id => {}
                 HeadSelection::Held(report) => return Ok(Err(report)),
                 _ => return Ok(Err(DeliveryReport::held("draining"))),
             }
@@ -1252,7 +1264,6 @@ mod tests {
     use super::*;
     use crate::broker::{MessageRecord, MessageStatus};
     use crate::coding_agent::CodingAgent;
-    use crate::runtime::marker::notification_header;
     use crate::runtime::service::test_support::scenario::codex_composer_frame;
     use crate::runtime::transport::test_support::{FakeDisplay, FakeInput, FakePty, Observer};
     use crate::runtime::{TerminalSize, TransportLimits};
@@ -1341,6 +1352,16 @@ mod tests {
             bytes: &[u8],
             plain_allowed: impl Fn(&str) -> bool,
         ) -> (Preview, &'static str) {
+            self.check_fit_with_fence(advance, bytes, plain_allowed, |_| Ok(true))
+        }
+
+        fn check_fit_with_fence(
+            &mut self,
+            advance: u64,
+            bytes: &[u8],
+            plain_allowed: impl Fn(&str) -> bool,
+            valid: impl FnMut(&Connection) -> Result<bool>,
+        ) -> (Preview, &'static str) {
             self.clock.advance(Duration::from_millis(advance));
             if !bytes.is_empty() {
                 self.pty.output.chunks.push_back(bytes.to_vec());
@@ -1387,7 +1408,7 @@ mod tests {
                 },
                 &preview,
                 plain_allowed,
-                |_| Ok(true),
+                valid,
                 || false,
                 |io, deadline, previous_seq| {
                     let drain = io.transport.quiesce_for_preview_continuation(
@@ -1462,87 +1483,21 @@ mod tests {
     }
 
     #[test]
-    fn opencode_uses_fetch_if_the_inline_literal_fills_the_editor() {
+    fn opencode_writes_only_the_fetch_reference() {
         let size = TerminalSize { rows: 40, cols: 80 };
-        let empty = opencode_editor_frame(size.cols, &[""]);
-        for (name, words, fetch) in [("five rows", 57, false), ("six rows", 64, true)] {
-            let mut replay = Replay::new(CodingAgent::Opencode, size);
-            let body = "body ".repeat(words);
-            let queued = replay.queue(body.trim_end());
-            replay.step(0, &empty);
-            let literal = std::str::from_utf8(&replay.pty.written).unwrap();
-            let header = notification_header(queued.message_id, queued.from_member_id);
-            let whole = format!(
-                "{header} resume your work if something was running | body: {}",
-                queued.text
-            );
-            assert!(whole.chars().count() + 1 < 512, "{name}");
-            if fetch {
-                assert_eq!(literal, test_support::fetch_literal(&queued), "{name}");
-            } else {
-                assert_eq!(literal, whole, "{name}");
-            }
-            let stored = broker::get_message(&replay.conn, queued.message_id).unwrap();
-            assert_eq!(stored.status, MessageStatus::Sent, "{name}");
-        }
-    }
-
-    #[test]
-    fn codex_delivers_one_literal_at_the_scalar_limit_and_one_fetch_above_it() {
-        let size = TerminalSize {
-            rows: 20,
-            cols: 560,
-        };
-        for (name, overflow, crlf) in [
-            ("512 scalars", 0, false),
-            ("513 scalars", 1, false),
-            ("CRLF fills the entire folding budget", 0, true),
-            ("CRLF exceeds the folding budget", 1, true),
-        ] {
-            let mut replay = Replay::new(CodingAgent::Codex, size);
-            let probe = replay.queue("");
-            let prefix = format!(
-                "[cafleet #{} from #{}] resume your work if something was running | body: ",
-                probe.message_id, probe.from_member_id,
-            );
-            let budget = 512 - prefix.chars().count();
-            let (body, folded) = if crlf {
-                (
-                    "\r\n".repeat(budget) + &"x".repeat(overflow),
-                    "⏎".repeat(budget),
-                )
-            } else {
-                let tail = "日本語⏎🦀␉\\x1b\\x7f [4/8]␠␠";
-                let beginning = "x".repeat(budget - tail.chars().count() + overflow);
-                (
-                    format!("{beginning}日本語\r\n🦀\t\x1b\x7f [4/8]  "),
-                    format!("{beginning}{tail}"),
-                )
-            };
-            replay
-                .conn
-                .execute(
-                    "UPDATE messages SET text=?1 WHERE message_id=?2",
-                    rusqlite::params![body, probe.message_id],
-                )
-                .unwrap();
-            let expected = if overflow == 0 {
-                format!("{prefix}{folded}")
-            } else {
-                test_support::fetch_literal(&probe)
-            };
-            replay.step(0, &codex_composer_frame(size, ""));
-            assert_eq!(replay.pty.written, expected.as_bytes(), "{name}");
-            let stored = broker::get_message(&replay.conn, probe.message_id).unwrap();
-            assert_eq!(stored.text, body, "{name}");
-            assert_eq!(stored.status, MessageStatus::Sent, "{name}");
-            replay.step(50, &codex_composer_frame(size, &expected));
-            assert_eq!(
-                replay.pty.written,
-                [expected.as_bytes(), replay.plan.submit()].concat(),
-                "{name}"
-            );
-        }
+        let mut replay = Replay::new(CodingAgent::Opencode, size);
+        let queued = replay.queue("short message");
+        replay.step(0, &opencode_editor_frame(size.cols, &[""]));
+        assert_eq!(
+            replay.pty.written,
+            test_support::fetch_literal(&queued).as_bytes()
+        );
+        assert_eq!(
+            broker::get_message(&replay.conn, queued.message_id)
+                .unwrap()
+                .status,
+            MessageStatus::Sent
+        );
     }
 
     #[test]
@@ -1564,10 +1519,7 @@ mod tests {
         let empty = codex_composer_frame(size, "");
         let (_, reason) = replay.check_fit(0, &empty, |_| true);
         assert_eq!(reason, "storage_unavailable");
-        let draft = format!(
-            "{} resume your work if something was running | body: first",
-            notification_header(head.message_id, head.from_member_id)
-        );
+        let draft = test_support::fetch_literal(&head);
         assert_eq!(replay.pty.written, draft.as_bytes());
         replay
             .conn
@@ -1596,10 +1548,7 @@ mod tests {
             let mut replay = Replay::new(CodingAgent::Codex, size);
             replay.framing = LiteralFraming::BracketedPaste;
             let message = replay.queue("hello");
-            let literal = format!(
-                "{} resume your work if something was running | body: hello",
-                notification_header(message.message_id, message.from_member_id)
-            );
+            let literal = test_support::fetch_literal(&message);
             let prefix = &literal[..40];
             let redraw = if contradictory {
                 "conflicting draft"
@@ -1678,7 +1627,7 @@ mod tests {
             cols: 560,
         };
         let mut replay = Replay::new(CodingAgent::Codex, size);
-        let body = " \r\n".repeat(32_768);
+        let body = format!("{}日本語\r\n🦀\t\x1b\x7f [4/8]  ", " \r\n".repeat(32_768));
         let message = replay.queue(&body);
         let fetch = test_support::fetch_literal(&message);
         let checked = Cell::new(false);
@@ -1692,6 +1641,11 @@ mod tests {
         let stored = broker::get_message(&replay.conn, message.message_id).unwrap();
         assert_eq!(stored.text, body);
         assert_eq!(stored.status, MessageStatus::Sent);
+        replay.step(50, &codex_composer_frame(size, &fetch));
+        assert_eq!(
+            replay.pty.written,
+            [fetch.as_bytes(), replay.plan.submit()].concat()
+        );
     }
 
     #[test]
@@ -1729,6 +1683,80 @@ mod tests {
             broker::get_message(&replay.conn, next.message_id).unwrap(),
             next
         );
+    }
+
+    #[test]
+    fn a_link_added_or_removed_after_selection_leaves_the_head_unwritten() {
+        use crate::broker::runtime::test_support::Fixture;
+
+        let size = TerminalSize {
+            rows: 20,
+            cols: 120,
+        };
+        for (case, initially_bound) in [("link added", false), ("link removed", true)] {
+            let mut fixture = Fixture::new();
+            let owner = fixture.activate();
+            let event = fixture.open(&owner);
+            let event_id = event.event_id;
+            let message_id = event.message_id.unwrap();
+            let set_link = |conn: &Connection, bound: bool| {
+                assert_eq!(
+                    conn.execute(
+                        "UPDATE member_runtime_events SET message_id=?2, archive_reason=?3 WHERE event_id=?1",
+                        rusqlite::params![
+                            event_id,
+                            bound.then_some(message_id),
+                            (!bound).then_some("member_inactive"),
+                        ],
+                    )
+                    .unwrap(),
+                    1,
+                    "{case}"
+                );
+            };
+            set_link(&fixture.conn, initially_bound);
+            let mut replay = Replay::new(CodingAgent::Codex, size);
+            replay.recipient = fixture.director;
+            let next = broker::send_message(
+                &mut fixture.conn,
+                fixture.member,
+                fixture.director,
+                "following notification",
+            )
+            .unwrap();
+            replay.conn = fixture.conn;
+
+            let head = broker::get_message(&replay.conn, message_id).unwrap();
+            let expected = test_support::fetch_literal(&head);
+            let mut fenced = false;
+            let (_, reason) = replay.check_fit_with_fence(
+                0,
+                &codex_composer_frame(size, ""),
+                |literal| {
+                    assert_eq!(literal, expected, "{case}");
+                    true
+                },
+                |conn| {
+                    assert!(!fenced, "{case}");
+                    fenced = true;
+                    set_link(conn, !initially_bound);
+                    Ok(true)
+                },
+            );
+            assert!(fenced, "{case}");
+            assert_eq!(reason, "draining", "{case}");
+            assert!(replay.pty.written.is_empty(), "{case}");
+            assert!(!replay.marker.busy(), "{case}");
+            for original in [head, next] {
+                let id = original.message_id;
+                assert_eq!(
+                    broker::get_message(&replay.conn, id).unwrap(),
+                    original,
+                    "{case}"
+                );
+                assert_eq!(test_support::reservation(&replay.conn, id), None, "{case}");
+            }
+        }
     }
 
     #[test]

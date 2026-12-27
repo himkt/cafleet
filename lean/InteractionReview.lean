@@ -25,20 +25,20 @@ private def requestedWrites (effects : List Effect) : List (RequestId × WriteRe
 
 private def recordStop (label : String) (stopped : Checked.State) (entry : InputService.Entry)
     (turn : Turn) (cause : Events.StopCause) : IO Checked.State := do
-  let current := stopped.planning.runner
+  let current := stopped.runner
   let metadata := { entry.metadata with stopCause := some cause }
   let request := Request.receipt (.record entry.identity .uncertain metadata)
   let (recorded, effects) ← run label stopped
     [({ turn with replies := [⟨current.nextId, request, .storage .committed⟩] }, [])]
   expectExact label effects [.request current.nextId request,
     .inputResult entry.key .uncertain (some (Events.StopCause.text cause)) metadata]
-  expectExact s!"{label}: durable receipt" recorded.planning.runner.input.receipts
+  expectExact s!"{label}: durable receipt" recorded.runner.input.receipts
     [⟨entry.key, entry.identity, .uncertain, metadata⟩]
   return recorded
 
 private def checkReceiptStage (label : String) (start : Checked.State) (template : Turn) (now : Nat)
     (stage : Events.Stage) : IO Unit := do
-  let state := start.planning.runner
+  let state := start.runner
   let receipt ← fixtureItem state.input.receipts 0
   let read := Request.receipt (.read receipt.identity 1000)
   let query := { served template now with
@@ -63,7 +63,7 @@ private def checkPostSubmitInteraction : IO Unit := do
   let (submitted, effects) ← run "verified profile through Enter" (Checked.start fixture.start [])
     (rawTurns (fixture.turns.take 4))
   expectExact "verified submit sends one Enter" (VerifiedSubmit.enterCount effects) 1
-  let state := submitted.planning.runner
+  let state := submitted.runner
   let entry ← fixtureItem state.input.entries 0
   let some verification := entry.verification
     | throw <| IO.userError "submitted fixture lacks the verification window"
@@ -80,7 +80,7 @@ private def checkPostSubmitInteraction : IO Unit := do
     measuredEffects [.forwardedOutput clearedApproval, .forwardedOutput clearedApproval,
       .request state.nextId accepted, .inputResult entry.key .accepted none entry.metadata]
   expectExact "new measured approval durably settles the submitted receipt"
-    (measured.planning.runner.input.receipts.map (·.row)) [.accepted]
+    (measured.runner.input.receipts.map (·.row)) [.accepted]
 
   let approvalWithDraft := approvalScreen false "echo test259"
   let bare := template.ptyReads
@@ -89,17 +89,17 @@ private def checkPostSubmitInteraction : IO Unit := do
       served template (now + 121) bare, served template (now + 171)])
   expectExact "blocked verification only forwards child output" heldEffects
     (([approvalWithDraft, approvalWithDraft] ++ bare).map Effect.forwardedOutput)
-  expectExact "blocked verification keeps the receipt in progress" (held.planning.runner.input.receipts.map (·.row))
+  expectExact "blocked verification keeps the receipt in progress" (held.runner.input.receipts.map (·.row))
     [.inProgress]
   expectExact "bare samples cannot clear the retained episode early"
-    held.planning.runner.interactionEpisodes.clearSince (some (now + 121))
+    held.runner.interactionEpisodes.clearSince (some (now + 121))
   let (confirmed, effects) ← run "corroborate only after the retained approval closes" held
     (rawTurns [served template (now + 371), served template (now + 420),
       confirm (served template (now + 421))])
   expectExact "post-close bare samples need a fresh 50 ms window" effects
     [.request state.nextId accepted, .inputResult entry.key .accepted none entry.metadata]
   expectExact "post-close verification durably settles the submitted receipt"
-    (confirmed.planning.runner.input.receipts.map (·.row)) [.accepted]
+    (confirmed.runner.input.receipts.map (·.row)) [.accepted]
   let (expired, effects) ← run "retained approval does not extend the original cutoff" held
     [(served template verification.cutoff [approvalWithDraft], [])]
   expectExact "expiry sends no second Enter" (requestedWrites effects) []
@@ -108,7 +108,7 @@ private def checkPostSubmitInteraction : IO Unit := do
 
 private def memberBinding (scenario : Scenario) (stamp : String) : WriteBoundary.Binding :=
   .member ⟨scenario.recipient, "session", "server", "tmux", "codex", stamp,
-    0, .left, some ⟨"@1", "worker", "%2"⟩⟩
+    0, some ⟨"@1", "worker", "%2"⟩⟩
 
 private def retainedApproval (fixture : Example) (template : Turn) (binding : WriteBoundary.Binding)
     (bracketed : Bool := false) :
@@ -118,7 +118,7 @@ private def retainedApproval (fixture : Example) (template : Turn) (binding : Wr
     { now := 100, owner := template.owner, wallStamp := template.wallStamp },
     served template 101 template.ptyReads]
   let (cleared, _) ← run "approval followed by clear editor" initial (rawTurns ticks)
-  let episode := cleared.planning.runner.interactionEpisodes
+  let episode := cleared.runner.interactionEpisodes
   expectExact "a cleared editor still retains the approval"
     (episode.active.map fun active => (active.sequence, active.liveRule, active.visible))
     (some (1, "codex-exec-approval", false))
@@ -139,7 +139,7 @@ private def checkOrdinaryInteractionGate : IO Unit := do
     replies := [⟨reply.id, request, .storage .committed⟩] }
   let (held, effects) ← run "ordinary intake at 249 ms of clear time" retained
     [(early, [])]
-  expectExact "retained approval queues the ordinary prompt" held.planning.runner.input.receipts
+  expectExact "retained approval queues the ordinary prompt" held.runner.input.receipts
     [⟨⟨fixture.scenario.owner.database, identity.run, identity.key⟩,
       { identity with createdAt := 350 }, .ready, deferred⟩]
   expectExact "retained approval emits no ordinary write" (requestedWrites effects) []
@@ -149,13 +149,13 @@ private def checkOrdinaryInteractionGate : IO Unit := do
     replies := [⟨reply.id, immediate, .storage .committed⟩] }
   let (admitted, _) ← run "ordinary intake after verified close" retained
     [(openTurn, [])]
-  expectExact "verified close releases the retained approval" admitted.planning.runner.interactionEpisodes.active.isNone true
+  expectExact "verified close releases the retained approval" admitted.runner.interactionEpisodes.active.isNone true
   let literal ← fixtureItem fixture.turns 1
   let (written, effects) ← run "ordinary write after verified close" admitted
     [({ served proposal 352 with replies := literal.replies }, [])]
   expectExact "ordinary admission writes the pinned prompt after close" ((requestedWrites effects).map (·.2.bytes))
     ["echo test259".toUTF8.data.toList]
-  expectExact "ordinary write remains bound to the admitted receipt" (written.planning.runner.input.receipts.map (·.row))
+  expectExact "ordinary write remains bound to the admitted receipt" (written.runner.input.receipts.map (·.row))
     [.inProgress]
 
 private def checkNotificationInteractionGate : IO Unit := do
@@ -173,19 +173,23 @@ private def checkNotificationInteractionGate : IO Unit := do
     statusTimestamp := proposal.wallStamp
     text := "hi" }
   let association := HeadAssociation.ordinary owner.database row.id
-  let early := { served proposal 350 with inserts := [row], headAssociation := some association }
+  let early := { served proposal 350 with
+    inserts := [row]
+    headAssociation := some association
+    preReserveAssociation := some association }
   let (held, effects) ← run "notification at 249 ms of clear time" retained [(early, [])]
-  expectExact "retained approval permits insertion but leaves the queue unreserved" held.planning.runner.queued [row]
+  expectExact "retained approval permits insertion but leaves the queue unreserved" held.runner.queued [row]
   expectExact "retained approval emits no reservation or PTY request" effects []
   let reserve : Request := .reserve owner ⟨row.recipient, row.id, proposal.wallStamp⟩
   let write : WriteRequest := ⟨.message ⟨⟨owner.database, row.recipient⟩, row.id⟩, .literal, 1, 0,
-    "\x1b[200~[cafleet #1 from #3] resume your work if something was running | body: hi\x1b[201~".toUTF8.data.toList⟩
+    "\x1b[200~[cafleet #1 from #3] resume your work if something was running | fetch\x1b[201~".toUTF8.data.toList⟩
   let id : RequestId := ⟨1, 1⟩
   let opened := { served proposal 351 with
     inserts := [row]
     headAssociation := some association
+    preReserveAssociation := some association
     replies := [⟨⟨1, 0⟩, reserve, .storage .committed⟩, ⟨id, .ptyWrite write, .outstanding⟩] }
-  let receipt ← recordedWriteReceipt retained.planning.runner opened binding
+  let receipt ← recordedWriteReceipt retained.runner opened binding
   expectExact "notification boundary has the expected literal" (receipt.id, receipt.write) (id, write)
   let (_, effects) ← run "notification after 250 ms of verified clear time" retained [(opened, [receipt])]
   expectExact "verified close permits the exact reservation and literal" effects
@@ -196,7 +200,7 @@ private def checkReadySuspension (interaction : Bool) : IO Unit := do
   let initial := Checked.start DeferredWitness.initial []
   let (timed, _) ← run "queue the head and start its retry budget without a drain" initial
     (rawTurns (fixture.turns.take 3))
-  let before := timed.planning.runner
+  let before := timed.runner
   let head ← fixtureItem before.input.entries 0
   expectExact "the original ready head has a five-second budget"
     (head.deferredAttemptStarted, head.deadline) (true, 5002)
@@ -212,7 +216,7 @@ private def checkReadySuspension (interaction : Bool) : IO Unit := do
   let label := if interaction then "measured interaction" else "busy composer"
   let (held, emitted) ← run s!"{label} holds the timed ready head through its old deadline" timed
     (rawTurns [blocked, heldTurn 103, heldTurn 5003])
-  let after := held.planning.runner
+  let after := held.runner
   let retained ← fixtureItem after.input.entries 0
   let inputEffects := fun (effects : List Effect) => effects.filter fun
     | .housekeeping _ | .forwardedOutput _ => false
@@ -232,19 +236,19 @@ private def checkReadySuspension (interaction : Bool) : IO Unit := do
   let resumeTurns := if interaction then [cleaned, heldTurn readyAt] else [cleaned]
   let (ready, effects) ← run s!"{label}: eligibility starts a fresh attempt" held (rawTurns resumeTurns)
   expectExact "resumed head still sends nothing before durable begin" (inputEffects effects) []
-  let entered ← fixtureItem ready.planning.runner.input.entries 0
+  let entered ← fixtureItem ready.runner.input.entries 0
   expectExact "resumed head gets the full five-second budget"
     (entered.identity, entered.deadline, entered.current.row,
       match entered.current.live with | .pending .beginAttempt deadline => some deadline | _ => none)
     (head.identity, readyAt + 5000, .ready, some (readyAt + 5000))
-  let beginId := ready.planning.runner.nextId
+  let beginId := ready.runner.nextId
   let metadata := { head.metadata with method := some .profile }
   let begin := Request.receipt (.deferred head.identity .beginAttempt metadata)
   let beginTurn := { heldTurn (readyAt + 1) with replies := [⟨beginId, begin, .storage .committed⟩] }
   let (begun, effects) ← run "resume the exact queued head in storage" ready [(beginTurn, [])]
   expectExact "fresh attempt commits only the head's begin" (inputEffects effects) [.request beginId begin]
-  expectExact "begin preserves the follower and keeps the head first" begun.planning.runner.input.fifo before.input.fifo
-  expectExact "begin selects the original receipt" (begun.planning.runner.input.receipts.head?.map (·.identity))
+  expectExact "begin preserves the follower and keeps the head first" begun.runner.input.fifo before.input.fifo
+  expectExact "begin selects the original receipt" (begun.runner.input.receipts.head?.map (·.identity))
     (some head.identity)
 
 private def profileReservation (body : String) (bracketed : Bool) : IO (Checked.State × Turn × Turn) := do
@@ -266,7 +270,7 @@ private def profileReservation (body : String) (bracketed : Bool) : IO (Checked.
     [(propose, [])]
   expectExact "immediate reservation precedes the first PTY request" (requestedWrites effects) []
   expectExact "immediate reservation binds the selected profile and exact literal"
-    reserved.planning.runner.input.receipts
+    reserved.runner.input.receipts
     [⟨⟨fixture.scenario.owner.database, identity.run, identity.key⟩, { identity with digest }, .inProgress, metadata⟩]
   return (reserved, proposal, literal)
 
@@ -282,9 +286,9 @@ private def profilePrefix (body : String) (bracketed : Bool) (count : Nat) :
     replies := [⟨reply.id, .ptyWrite write, .write (.accepted count)⟩] }
   let (written, effects) ← run "write a positive profile prefix" reserved [(writeTurn, [])]
   expectExact "profile attempted the exact pinned literal" (requestedWrites effects) [(reply.id, write)]
-  let observed ← fixtureItem written.planning.runner.writes 0
+  let observed ← fixtureItem written.runner.writes 0
   expectExact "profile retains the actual positive syscall count" observed.result (.accepted count)
-  let entry ← fixtureItem written.planning.runner.input.entries 0
+  let entry ← fixtureItem written.runner.input.entries 0
   expectExact "profile literal deadline" entry.deadline 5000
   return (written, literal, entry, write)
 
@@ -310,7 +314,7 @@ private def checkProfileInterruption (label body : String) (bracketed : Bool) (c
   expectExact s!"{label}: interruption forwards only child output" effects (output.map Effect.forwardedOutput)
   let (stopped, now) ← if cleanup then do
     let closer : WriteRequest := ⟨write.target, .closePaste, write.attempt, 0, [27, 91, 50, 48, 49, 126]⟩
-    let id := stopped.planning.runner.nextId
+    let id := stopped.runner.nextId
     let turn := { served literal (atMs + 1) with replies := [⟨id, .ptyWrite closer, .write (.accepted 6)⟩] }
     let (closed, effects) ← run label stopped [(turn, [])]
     expectExact s!"{label}: cleanup writes only the exact closer" (requestedWrites effects) [(id, closer)]
@@ -324,12 +328,12 @@ private def checkProfileWaitsForDrain : IO Unit := do
   let delayed : Turn := { now := 4748, owner := literal.owner, wallStamp := literal.wallStamp, paneLocked := true }
   let (waiting, effects) ← run "a pending drain leaves the profile prefix pinned" written [(delayed, [])]
   expectExact "pending drain emits neither suffix nor bookkeeping" effects []
-  let retained ← fixtureItem waiting.planning.runner.input.entries 0
+  let retained ← fixtureItem waiting.runner.input.entries 0
   expectExact "pending drain retains the exact pinned prefix and original deadline"
     (retained.literal.map (fun active => (active.literal.bytes, active.offset)), retained.deadline)
     (some (write.bytes, 1), entry.deadline)
   let suffix := { write with offset := 1, bytes := "cho test259".toUTF8.data.toList }
-  let id := waiting.planning.runner.nextId
+  let id := waiting.runner.nextId
   let retry := { served literal 4749 with replies := [⟨id, .ptyWrite suffix, .write .noIO⟩] }
   let (retried, effects) ← run "fresh drain before the original cutoff resumes the suffix" waiting [(retry, [])]
   expectExact "resumed profile issues the exact remaining suffix" (requestedWrites effects) [(id, suffix)]
@@ -342,7 +346,7 @@ private def checkProfileWaitsForDrain : IO Unit := do
 private def checkLostBracketedPasteBeforeFirstWrite : IO Unit := do
   let body := String.ofList (List.replicate 1025 'a')
   let (reserved, template, _) ← profileReservation body true
-  let state := reserved.planning.runner
+  let state := reserved.runner
   let entry ← fixtureItem state.input.entries 0
   expectExact "oversized input has an immediate in-progress receipt under bracketed paste"
     ((Terminal.snapshot state.terminal).bracketedPaste, entry.current.row, state.input.fifo)
@@ -357,14 +361,14 @@ private def checkLostBracketedPasteBeforeFirstWrite : IO Unit := do
   let (stopped, effects) ← run "plaintext limit after losing bracketed-paste mode" reserved
     [(served template 1 [modeReset], [])]
   expectExact "mode loss emits only the child terminal sequence" effects [.forwardedOutput modeReset]
-  let current := stopped.planning.runner
+  let current := stopped.runner
   expectExact "mode loss leaves native bytes untouched" current.writes []
   let ready := Request.receipt (.record entry.identity .ready {})
   let record := { served template 2 with replies := [⟨current.nextId, ready, .storage .committed⟩] }
   let (recorded, effects) ← run "record the original reservation as ready and unwritten" stopped [(record, [])]
   expectExact "plaintext rejection records ready without selected method or deferral"
     effects [.request current.nextId ready, .inputResult entry.key .ready (some "plain_limit_exceeded") {}]
-  let final := recorded.planning.runner
+  let final := recorded.runner
   expectExact "plaintext rejection preserves a ready receipt without entering the FIFO"
     (final.input.receipts, final.input.fifo, final.writes)
     ([⟨entry.key, entry.identity, .ready, {}⟩], [], [])

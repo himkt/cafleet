@@ -4,16 +4,16 @@ open Storage (MessageRow)
 
 namespace Queue
 
-theorem ranked_insert (history : List String) (shift : Int) (clock : String → Int)
+theorem projected_insert
     (rows : List MessageRow) (row : MessageRow)
     (positive : 0 < row.id) (fresh : ∀ old ∈ rows, old.id ≠ row.id)
     (queued : row.status = "queued") (unreserved : row.previewReservedAt = none) :
-    rankedRows history shift clock row.recipient (rows ++ [row]) =
-      Messaging.put (rankedRows history shift clock row.recipient rows) row.id.toNat
-        ⟨rank history shift row.createdAt, .queued, none⟩ := by
+    projectedRows row.recipient (rows ++ [row]) =
+      Messaging.put (projectedRows row.recipient rows) row.id.toNat
+        ⟨row.createdAt, .queued, none⟩ := by
   funext id
   have idCast := Int.toNat_of_nonneg (Int.le_of_lt positive)
-  unfold rankedRows Messaging.put
+  unfold projectedRows Messaging.put
   rw [List.find?_append]
   by_cases equal : id = row.id.toNat
   · subst id
@@ -22,23 +22,23 @@ theorem ranked_insert (history : List String) (shift : Int) (clock : String → 
       apply List.find?_eq_none.mpr
       intro old member
       simp [fresh old member]
-    simp [absent, queued, unreserved, Storage.status, Except.toOption, rankedReservation, rankedRow]
+    simp [absent, queued, unreserved, Storage.status, Except.toOption, projectedReservation, projectedRow]
   · have castNe : row.id ≠ (id : Int) := by
       intro same
       exact equal ((congrArg Int.toNat same).symm)
     simp [equal, castNe, Option.or_none]
 
-theorem ranked_insert_other (history : List String) (shift : Int) (clock : String → Int)
+theorem projected_insert_other
     (rows : List MessageRow) (row : MessageRow) {recipient : Int} (other : row.recipient ≠ recipient) :
-    rankedRows history shift clock recipient (rows ++ [row]) = rankedRows history shift clock recipient rows := by
+    projectedRows recipient (rows ++ [row]) = projectedRows recipient rows := by
   funext id
-  simp [rankedRows, List.find?_append, other, Option.or_none]
+  simp [projectedRows, List.find?_append, other, Option.or_none]
 
-theorem ranked_missing (history : List String) (shift : Int) (clock : String → Int)
+theorem projected_missing
     (rows : List MessageRow) (recipient : Int) (id : Nat)
     (missing : ∀ row ∈ rows, row.id ≠ (id : Int)) :
-    rankedRows history shift clock recipient rows id = none := by
-  unfold rankedRows
+    projectedRows recipient rows id = none := by
+  unfold projectedRows
   have found : rows.find? (fun row => row.recipient == recipient && row.id == (id : Int)) = none := by
     apply List.find?_eq_none.mpr
     intro row member
@@ -54,18 +54,18 @@ private theorem find_congr {rows : List α} {p q : α → Bool} (same : ∀ row 
     rw [List.find?_cons, List.find?_cons, same row List.mem_cons_self]
     rw [ih (fun r member => same r (List.mem_cons_of_mem _ member))]
 
-private theorem ranked_replace (history : List String) (shift : Int) (clock : String → Int)
+private theorem projected_replace
     {rows : List MessageRow} {recipient : Int} {before after : MessageRow} {projected : Messaging.Row}
     (snapshot : Snapshot rows recipient) (old : before ∈ Messaging.sqlQueue recipient rows)
     (updatedId : after.id = before.id) (updatedRecipient : after.recipient = recipient)
-    (decoded : rankedRow history shift clock after = some projected) :
-    rankedRows history shift clock recipient (replace rows after) =
-      Messaging.put (rankedRows history shift clock recipient rows) before.id.toNat projected := by
+    (decoded : projectedRow after = some projected) :
+    projectedRows recipient (replace rows after) =
+      Messaging.put (projectedRows recipient rows) before.id.toNat projected := by
   have fields : before ∈ rows ∧ before.recipient = recipient ∧ before.status = "queued" := by
     simpa [Messaging.sqlQueue, Messaging.queuedFor] using old
   let update := fun (row : MessageRow) => if row.id == after.id then after else row
   funext id
-  unfold rankedRows Messaging.put replace
+  unfold projectedRows Messaging.put replace
   rw [List.find?_map]
   have unchanged : ∀ row ∈ rows,
       ((update row).recipient == recipient && (update row).id == (id : Int)) =
@@ -102,15 +102,14 @@ private theorem ranked_replace (history : List String) (shift : Int) (clock : St
         exact equal (congrArg Int.toNat same)
       simp [equal, update, different, found]
 
-theorem reserve_projects (history : List String) (shift : Int) (clock : String → Int) (owner : Nat)
+theorem reserve_projects (owner : Nat)
     {rows after : List MessageRow} (r : Reservation) (snapshot : Snapshot rows r.recipient)
-    (covered : ∀ row ∈ Messaging.sqlQueue r.recipient rows, row.createdAt ∈ history)
     (result : reserve rows r = .ok after) :
     ∃ timestamp,
-      let plan := r.plan owner clock
-      let projected := rankedRows history shift clock r.recipient rows
+      let plan := r.plan owner
+      let projected := projectedRows r.recipient rows
       Messaging.Head projected plan.id ∧ projected plan.id = some ⟨timestamp, .queued, none⟩ ∧
-        rankedRows history shift clock r.recipient after =
+        projectedRows r.recipient after =
           Messaging.put projected plan.id ⟨timestamp, .queued, some plan.reservation⟩ := by
   obtain ⟨old, head, sameId, unset, rfl⟩ := reserve_result result
   have selection := Messaging.sqlHead_agrees r.recipient rows
@@ -118,51 +117,50 @@ theorem reserve_projects (history : List String) (shift : Int) (clock : String �
   have oldQueued := selection.1
   have fields : old ∈ rows ∧ old.recipient = r.recipient ∧ old.status = "queued" := by
     simpa [Messaging.sqlQueue, Messaging.queuedFor] using oldQueued
-  have projected := select_ranked shift clock snapshot covered
-  have oldRow := queued_ranked (history := history) (shift := shift) (clock := clock) snapshot oldQueued
-  refine ⟨rank history shift old.createdAt, ?_, ?_, ?_⟩
+  have projected := select_projected snapshot
+  have oldRow := queued_projected snapshot oldQueued
+  refine ⟨old.createdAt, ?_, ?_, ?_⟩
   · simpa [Messaging.select, head, sameId, Messaging.Select, Reservation.plan] using projected
-  · simpa [Reservation.plan, sameId, unset, rankedReservation] using oldRow
+  · simpa [Reservation.plan, sameId, unset, projectedReservation] using oldRow
   · let updated := { old with previewReservedAt := some r.reservedAt }
-    have decoded : rankedRow history shift clock updated = some
-        ⟨rank history shift old.createdAt, .queued, some (r.plan owner clock).reservation⟩ := by
-      simp [rankedRow, fields.2.2, Storage.status, Except.toOption, rankedReservation, Reservation.plan, updated]
+    have decoded : projectedRow updated = some
+        ⟨old.createdAt, .queued, some (r.plan owner).reservation⟩ := by
+      simp [projectedRow, fields.2.2, Storage.status, Except.toOption, projectedReservation, Reservation.plan, updated]
     simpa [Reservation.plan, sameId, updated] using
-      ranked_replace history shift clock (after := updated) snapshot oldQueued rfl fields.2.1 decoded
+      projected_replace (after := updated) snapshot oldQueued rfl fields.2.1 decoded
 
-theorem validate_projects (history : List String) (shift : Int) (clock : String → Int) (owner : Nat)
+theorem validate_projects (owner : Nat)
     {rows : List MessageRow} (r : Reservation) (snapshot : Snapshot rows r.recipient)
-    (covered : ∀ row ∈ Messaging.sqlQueue r.recipient rows, row.createdAt ∈ history)
     (result : validate rows r = .ok ()) :
     ∃ timestamp,
-      let plan := r.plan owner clock
-      let projected := rankedRows history shift clock r.recipient rows
+      let plan := r.plan owner
+      let projected := projectedRows r.recipient rows
       Messaging.Head projected plan.id ∧
         projected plan.id = some ⟨timestamp, .queued, some plan.reservation⟩ := by
-  have projected := select_ranked shift clock snapshot covered
+  have projected := select_projected snapshot
   cases head : Messaging.sqlHead r.recipient rows with
   | none => simp only [validate, expected, head] at result; nomatch result
   | some row =>
     have spec := Messaging.sqlHead_agrees r.recipient rows
     rw [head] at spec
-    have found := queued_ranked (history := history) (shift := shift) (clock := clock) snapshot spec.1
+    have found := queued_projected snapshot spec.1
     by_cases matched : matchesReservation r row
     · have facts : row.id = r.id ∧ row.recipient = r.recipient ∧
           row.previewReservedAt = some r.reservedAt := by
         simpa [matchesReservation, and_assoc] using matched
-      refine ⟨rank history shift row.createdAt, ?_, ?_⟩
+      refine ⟨row.createdAt, ?_, ?_⟩
       · simpa [Messaging.Select, Messaging.select, head, facts.1, Reservation.plan] using projected
-      · simpa [Reservation.plan, rankedReservation, facts] using found
+      · simpa [Reservation.plan, projectedReservation, facts] using found
     · simp only [validate, expected, head, matched] at result
       nomatch result
 
-theorem retire_projects (history : List String) (shift : Int) (clock : String → Int)
+theorem retire_projects
     {rows after : List MessageRow} {recipient id : Int} {attempt : Option Attempt}
     (snapshot : Snapshot rows recipient) (result : retire rows recipient attempt = .ok (after, some id)) :
     ∃ timestamp reservation,
-      let before := rankedRows history shift clock recipient rows
+      let before := projectedRows recipient rows
       before id.toNat = some ⟨timestamp, .queued, some reservation⟩ ∧
-        rankedRows history shift clock recipient after =
+        projectedRows recipient after =
           Messaging.put before id.toNat ⟨timestamp, .uncertain, none⟩ := by
   let predicate := fun row : MessageRow => Messaging.queuedFor recipient row && row.previewReservedAt.isSome
   cases found : rows.find? predicate with
@@ -189,13 +187,13 @@ theorem retire_projects (history : List String) (shift : Int) (clock : String �
       change Except.ok (replace rows updated, some row.id) = Except.ok (after, some id) at result
       obtain ⟨stored, identity⟩ := Prod.mk.inj (Except.ok.inj result)
       have messageId := Option.some.inj identity
-      let projected : Messaging.Reservation := ⟨clock original⟩
-      refine ⟨rank history shift row.createdAt, projected, ?_, ?_⟩
+      let projected : Messaging.Reservation := ⟨original⟩
+      refine ⟨row.createdAt, projected, ?_, ?_⟩
       · rw [← messageId]
-        simpa [rankedReservation, stamp, projected] using
-          queued_ranked (history := history) (shift := shift) (clock := clock) snapshot membership
+        simpa [projectedReservation, stamp, projected] using
+          queued_projected snapshot membership
       · rw [← stored, ← messageId]
-        apply ranked_replace history shift clock (after := updated) snapshot membership rfl properties.1.1
+        apply projected_replace (after := updated) snapshot membership rfl properties.1.1
         rfl
 
 private theorem expected_row {rows : List MessageRow} {r : Reservation} {row : MessageRow}
@@ -227,14 +225,14 @@ private theorem expected_row {rows : List MessageRow} {r : Reservation} {row : M
     · simp only [matched] at found
       nomatch found
 
-theorem complete_projects (history : List String) (shift : Int) (clock : String → Int) (owner : Nat)
+theorem complete_projects (owner : Nat)
     {rows after : List MessageRow} (r : Reservation) (completedAt : String)
     (snapshot : Snapshot rows r.recipient) (result : complete rows r completedAt = .ok after) :
     ∃ timestamp,
-      let plan := r.plan owner clock
-      let projected := rankedRows history shift clock r.recipient rows
+      let plan := r.plan owner
+      let projected := projectedRows r.recipient rows
       projected plan.id = some ⟨timestamp, .queued, some plan.reservation⟩ ∧
-      rankedRows history shift clock r.recipient after =
+      projectedRows r.recipient after =
         Messaging.put projected plan.id ⟨timestamp, .sent, none⟩ := by
   cases found : expected rows r with
   | error _ => simp only [complete, found] at result; nomatch result
@@ -244,23 +242,23 @@ theorem complete_projects (history : List String) (shift : Int) (clock : String 
     simp only [complete, found] at result
     change Except.ok (replace rows updated) = Except.ok after at result
     rw [← Except.ok.inj result]
-    refine ⟨rank history shift row.createdAt, ?_, ?_⟩
-    · simpa [Reservation.plan, rankedReservation, id, atTime] using
-        queued_ranked (history := history) (shift := shift) (clock := clock) snapshot member
-    · have decoded : rankedRow history shift clock updated =
-          some ⟨rank history shift row.createdAt, .sent, none⟩ := rfl
-      simpa [Reservation.plan, id] using ranked_replace history shift clock (after := updated)
+    refine ⟨row.createdAt, ?_, ?_⟩
+    · simpa [Reservation.plan, projectedReservation, id, atTime] using
+        queued_projected snapshot member
+    · have decoded : projectedRow updated =
+          some ⟨row.createdAt, .sent, none⟩ := rfl
+      simpa [Reservation.plan, id] using projected_replace (after := updated)
         snapshot member rfl recipient decoded
 
-theorem stop_projects (history : List String) (shift : Int) (clock : String → Int) (owner : Nat)
+theorem stop_projects (owner : Nat)
     {rows after : List MessageRow} (r : Reservation) (attemptedAt : Option String)
     (snapshot : Snapshot rows r.recipient)
     (result : (attemptedAt.elim (release rows r) (uncertain rows r)) = .ok after) :
     ∃ timestamp,
-      let plan := r.plan owner clock
-      let previous := rankedRows history shift clock r.recipient rows
+      let plan := r.plan owner
+      let previous := projectedRows r.recipient rows
       previous plan.id = some ⟨timestamp, .queued, some plan.reservation⟩ ∧
-      rankedRows history shift clock r.recipient after = Messaging.put previous plan.id
+      projectedRows r.recipient after = Messaging.put previous plan.id
         ⟨timestamp, attemptedAt.elim .queued (fun _ => .uncertain), none⟩ := by
   let update := fun row : MessageRow => attemptedAt.elim (clear row) (settle row .uncertain)
   have updated : (do
@@ -274,27 +272,27 @@ theorem stop_projects (history : List String) (shift : Int) (clock : String → 
     rw [found] at updated
     change Except.ok (replace rows (update row)) = Except.ok after at updated
     rw [← Except.ok.inj updated]
-    refine ⟨rank history shift row.createdAt, ?_, ?_⟩
-    · simpa [Reservation.plan, rankedReservation, id, atTime] using
-        queued_ranked (history := history) (shift := shift) (clock := clock) snapshot member
+    refine ⟨row.createdAt, ?_, ?_⟩
+    · simpa [Reservation.plan, projectedReservation, id, atTime] using
+        queued_projected snapshot member
     · have identity : (update row).id = row.id := by cases attemptedAt <;> rfl
       have recipientStable : (update row).recipient = r.recipient := by
         cases attemptedAt <;> exact recipient
-      have decoded : rankedRow history shift clock (update row) = some
-          ⟨rank history shift row.createdAt, attemptedAt.elim .queued (fun _ => .uncertain), none⟩ := by
-        cases attemptedAt <;> simp [update, rankedRow, clear, settle, status, Storage.status,
-          Storage.Status.asText, Except.toOption, rankedReservation]
-      simpa [Reservation.plan, id] using ranked_replace history shift clock snapshot member identity recipientStable decoded
+      have decoded : projectedRow (update row) = some
+          ⟨row.createdAt, attemptedAt.elim .queued (fun _ => .uncertain), none⟩ := by
+        cases attemptedAt <;> simp [update, projectedRow, clear, settle, status, Storage.status,
+          Storage.Status.asText, Except.toOption, projectedReservation]
+      simpa [Reservation.plan, id] using projected_replace snapshot member identity recipientStable decoded
 
-theorem clean_projects (history : List String) (shift : Int) (clock : String → Int)
+theorem clean_projects
     (rows : List MessageRow) (recipient : Int)
     (clean : ∀ row ∈ Messaging.sqlQueue recipient rows, row.previewReservedAt = none) :
-    ∀ id r, ¬Messaging.Reserved (rankedRows history shift clock recipient rows) id r := by
+    ∀ id r, ¬Messaging.Reserved (projectedRows recipient rows) id r := by
   intro id r hasReservation
   obtain ⟨_, found⟩ := hasReservation
-  obtain ⟨row, member, _, _, projected⟩ := ranked_queued found
+  obtain ⟨row, member, _, _, projected⟩ := projected_queued found
   have nonpositive := clean row member
-  simp [rankedReservation, nonpositive] at projected
+  simp [projectedReservation, nonpositive] at projected
 
 theorem validate_append {rows : List MessageRow} (extra : List MessageRow) (r : Reservation)
     (validated : validate rows r = .ok ()) : validate (rows ++ extra) r = .ok () := by
@@ -330,12 +328,12 @@ theorem validate_append {rows : List MessageRow} (extra : List MessageRow) (r : 
     · simp [validate, expected, chosen, matched] at validated
       nomatch validated
 
-theorem ranked_filter (history : List String) (shift : Int) (clock : String → Int)
+theorem projected_filter
     (recipient : Int) (rows : List MessageRow) :
-    rankedRows history shift clock recipient (rows.filter (·.recipient == recipient)) =
-      rankedRows history shift clock recipient rows := by
+    projectedRows recipient (rows.filter (·.recipient == recipient)) =
+      projectedRows recipient rows := by
   funext id
-  unfold rankedRows
+  unfold projectedRows
   rw [List.find?_filter]
   have predicate : (fun row : MessageRow =>
       decide ((row.recipient == recipient) ∧ (row.recipient == recipient && row.id == (id : Int)))) =
@@ -345,14 +343,14 @@ theorem ranked_filter (history : List String) (shift : Int) (clock : String → 
     simp
   rw [predicate]
 
-theorem ranked_same_recipient_rows (history : List String) (shift : Int) (clock : String → Int)
+theorem projected_same_recipient_rows
     (recipient : Int) {before after : List MessageRow}
     (same : before.filter (·.recipient == recipient) = after.filter (·.recipient == recipient)) :
-    rankedRows history shift clock recipient before = rankedRows history shift clock recipient after := by
-  rw [← ranked_filter history shift clock recipient before, same, ranked_filter]
+    projectedRows recipient before = projectedRows recipient after := by
+  rw [← projected_filter recipient before, same, projected_filter]
 
-attribute [spec_entry] ranked_insert ranked_insert_other ranked_missing reserve_projects validate_projects retire_projects
-  complete_projects stop_projects clean_projects validate_append ranked_filter ranked_same_recipient_rows
+attribute [spec_entry] projected_insert projected_insert_other projected_missing reserve_projects validate_projects retire_projects
+  complete_projects stop_projects clean_projects validate_append projected_filter projected_same_recipient_rows
 
 end Queue
 

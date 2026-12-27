@@ -2,11 +2,6 @@ import Spec.Runner
 
 namespace Runner.Planning
 
-structure State where
-  runner : Runner.State
-
-def start (state : Runner.State) : State := ⟨state⟩
-
 inductive Decision where
   | bypass | held | admitted
   deriving DecidableEq, Repr
@@ -25,8 +20,7 @@ private structure Proposal where
   view : StepView := { decision := .bypass }
   admission : Option (Runner.State × Editor.Inspection × Storage.MessageRow) := none
 
-private def propose (planning : State) (turn : Turn) : Proposal := Id.run do
-  let before := planning.runner
+private def propose (before : Runner.State) (turn : Turn) : Proposal := Id.run do
   if turn.shutdown || (accountingRequest before turn (entryDue before turn)).isSome then return {}
   let transported := prepareTransport before turn
   if transported.1.processLost then return {}
@@ -50,8 +44,7 @@ private def propose (planning : State) (turn : Turn) : Proposal := Id.run do
   let admission := some (state, prepared.editor, row)
   if !requestDrainReady state turn then
     return { view := { decision := .held }, admission }
-  let candidate := planNotification state.scenario.owner.database row turn.headAssociation
-    (fun literal => (prepared.editor.notificationInsertion literal).isSome)
+  let candidate := freshNotificationPlan state.scenario.owner.database row turn prepared.editor
   return { view := { decision := .held, candidate }, admission }
 
 private def confirm (proposal : Proposal) (turn : Turn)
@@ -86,15 +79,16 @@ private def confirm (proposal : Proposal) (turn : Turn)
     unless frozen.plan == candidate do throw "runner froze a different notification plan"
   return if writes.isEmpty then .held else .admitted
 
-@[spec_entry] def evaluate (state : State) (turn : Runner.Turn) : Except String (State × StepView) := do
+@[spec_entry] def evaluate (state : Runner.State) (turn : Runner.Turn) :
+    Except String (Runner.State × StepView) := do
   let proposal := propose state turn
-  let result ← Runner.evaluate state.runner turn
+  let result ← Runner.evaluate state turn
   let decision ← confirm proposal turn result
-  return (start result.1, { proposal.view with decision, effects := result.2 })
+  return (result.1, { proposal.view with decision, effects := result.2 })
 
-theorem evaluate_runner {state next : State} {turn : Runner.Turn} {step : StepView}
+theorem evaluate_runner {state next : Runner.State} {turn : Runner.Turn} {step : StepView}
     (observed : evaluate state turn = .ok (next, step)) :
-    Runner.evaluate state.runner turn = .ok (next.runner, step.effects) := by
+    Runner.evaluate state turn = .ok (next, step.effects) := by
   simp only [evaluate, Bind.bind, Except.bind, Pure.pure, Except.pure] at observed
   split at observed
   · contradiction
@@ -104,7 +98,8 @@ theorem evaluate_runner {state next : State} {turn : Runner.Turn} {step : StepVi
     · cases observed
       exact executed
 
-@[spec_entry] def run (state : State) : List Runner.Turn → Except String (State × List Effect × List StepView)
+@[spec_entry] def run (state : Runner.State) :
+    List Runner.Turn → Except String (Runner.State × List Effect × List StepView)
   | [] => .ok (state, [], [])
   | turn :: rest => do
     let (next, step) ← evaluate state turn
@@ -117,16 +112,16 @@ structure Execution where
   after : Runner.State
   effects : List Effect
 
-def runWithTrace (state : State) :
-    List (Runner.Turn × α) → Except String ((State × List Effect × List StepView) × List (Execution × α))
+def runWithTrace (state : Runner.State) :
+    List (Runner.Turn × α) → Except String ((Runner.State × List Effect × List StepView) × List (Execution × α))
   | [] => .ok ((state, [], []), [])
   | (turn, evidence) :: rest => do
     let (next, step) ← evaluate state turn
     let ((last, effects, steps), trace) ← runWithTrace next rest
-    let execution := ⟨state.runner, turn, next.runner, step.effects⟩
+    let execution := ⟨state, turn, next, step.effects⟩
     return ((last, step.effects ++ effects, step :: steps), (execution, evidence) :: trace)
 
-theorem runWithTrace_plan (state : State) (turns : List (Runner.Turn × α)) :
+theorem runWithTrace_plan (state : Runner.State) (turns : List (Runner.Turn × α)) :
     (runWithTrace state turns).map Prod.fst = run state (turns.map Prod.fst) := by
   induction turns generalizing state with
   | nil => rfl
@@ -144,44 +139,23 @@ theorem runWithTrace_plan (state : State) (turns : List (Runner.Turn × α)) :
         obtain ⟨⟨final, effects, steps⟩, trace⟩ := more
         rfl
 
-@[spec_entry] def replayFrom (initial : State) (turns : List Runner.Turn) :
+@[spec_entry] def replay (initial : Runner.State) (turns : List Runner.Turn) :
     Except String (Runner.Observation × List StepView) := do
   let (last, effects, steps) ← run initial turns
-  return (⟨effects, last.runner.visible, last.runner.status⟩, steps)
-
-@[spec_entry] def replay (initial : Runner.State) (turns : List Runner.Turn) :
-    Except String (Runner.Observation × List StepView) :=
-  replayFrom (start initial) turns
-
-@[spec_entry] def TraceFrom (initial : State) (turns : List Runner.Turn)
-    (actual : Runner.Observation) (steps : List StepView) : Prop :=
-  replayFrom initial turns = .ok (actual, steps)
+  return (⟨effects, last.visible, last.status⟩, steps)
 
 @[spec_entry] def Trace (initial : Runner.State) (turns : List Runner.Turn)
     (actual : Runner.Observation) (steps : List StepView) : Prop :=
-  TraceFrom (start initial) turns actual steps
+  replay initial turns = .ok (actual, steps)
 
-@[spec_entry] def Reachable (state : State) : Prop :=
+@[spec_entry] def Reachable (state : Runner.State) : Prop :=
   ∃ scenario initial history effects steps,
-    Runner.create scenario = .ok initial ∧ run (start initial) history = .ok (state, effects, steps)
+    Runner.create scenario = .ok initial ∧ run initial history = .ok (state, effects, steps)
 
-@[spec_entry] def checkStrict (invocation : Runner.Scenario) (initial : State)
-    (turns : List Runner.Turn) (observed : Runner.Observation) : Except String Unit :=
-  let opening := turns.head?.bind (·.reopen)
-  if initial.runner.scenario ≠ invocation && opening ≠ some invocation then
-    .error "runner invocation does not match its inherited state"
-  else match replayFrom initial turns with
-    | .error cause => .error cause
-    | .ok (actual, _) =>
-      if observed.effects ≠ actual.effects then .error "runner effects differ from the required requests and effects"
-      else if observed.visible ≠ actual.visible then .error "runner visible state differs"
-      else if observed.status ≠ actual.status then .error "runner completion differs"
-      else .ok ()
-
-@[spec_entry] theorem run_runner {initial final : State} {turns : List Runner.Turn}
+@[spec_entry] theorem run_runner {initial final : Runner.State} {turns : List Runner.Turn}
     {effects : List Effect} {steps : List StepView}
     (observed : run initial turns = .ok (final, effects, steps)) :
-    Runner.Trace initial.runner turns effects final.runner := by
+    Runner.Trace initial turns effects final := by
   induction turns generalizing initial final effects steps with
   | nil =>
     simp only [run] at observed
@@ -200,62 +174,26 @@ theorem runWithTrace_plan (state : State) (turns : List (Runner.Turn × α)) :
         cases observed
         have first := evaluate_runner executed
         have later := ih remaining
-        change Runner.run next.runner rest = .ok (final.runner, emitted) at later
+        change Runner.run next rest = .ok (final, emitted) at later
         simp only [Runner.Trace, Runner.run, first, later, Bind.bind, Except.bind, Pure.pure, Except.pure]
-
-@[spec_entry] theorem TraceFrom.runner_trace {initial : State} {turns : List Runner.Turn}
-    {actual : Runner.Observation} {steps : List StepView} (observed : TraceFrom initial turns actual steps) :
-    ∃ final, Runner.Trace initial.runner turns actual.effects final ∧
-      final.visible = actual.visible ∧ final.status = actual.status := by
-  cases executed : run initial turns with
-  | error cause => simp [TraceFrom, replayFrom, executed, Functor.map, Except.map] at observed
-  | ok value =>
-    obtain ⟨final, effects, trail⟩ := value
-    simp only [TraceFrom, replayFrom, executed, Bind.bind, Except.bind, Pure.pure, Except.pure] at observed
-    cases observed
-    exact ⟨final.runner, run_runner executed, rfl, rfl⟩
 
 @[spec_entry] theorem Trace.runner_trace {initial : Runner.State} {turns : List Runner.Turn}
     {actual : Runner.Observation} {steps : List StepView} (observed : Trace initial turns actual steps) :
     ∃ final, Runner.Trace initial turns actual.effects final ∧
-      final.visible = actual.visible ∧ final.status = actual.status :=
-  TraceFrom.runner_trace observed
+      final.visible = actual.visible ∧ final.status = actual.status := by
+  cases executed : run initial turns with
+  | error cause => simp [Trace, replay, executed, Functor.map, Except.map] at observed
+  | ok value =>
+    obtain ⟨final, effects, trail⟩ := value
+    simp only [Trace, replay, executed, Bind.bind, Except.bind, Pure.pure, Except.pure] at observed
+    cases observed
+    exact ⟨final, run_runner executed, rfl, rfl⟩
 
-@[spec_entry] theorem Reachable.runner {state : State} (reachable : Reachable state) :
-    ∃ history effects, Runner.Reachable history effects state.runner := by
+@[spec_entry] theorem Reachable.runner {state : Runner.State} (reachable : Reachable state) :
+    ∃ history effects, Runner.Reachable history effects state := by
   obtain ⟨_, _, history, effects, _, created, replayed⟩ := reachable
   have trace := run_runner replayed
   exact ⟨[] ++ history, [] ++ effects, (Runner.Reachable.initial created).extend_trace trace⟩
-
-@[spec_entry] theorem checkStrict_traceFrom {invocation : Runner.Scenario} {initial : State}
-    {turns : List Runner.Turn} {actual : Runner.Observation}
-    (verified : checkStrict invocation initial turns actual = .ok ()) :
-    ∃ steps, TraceFrom initial turns actual steps := by
-  let opening := turns.head?.bind (·.reopen)
-  by_cases wrong : initial.runner.scenario ≠ invocation ∧ opening ≠ some invocation
-  · simp [checkStrict, opening, wrong] at verified
-  · cases replayed : replayFrom initial turns with
-    | error cause => simp [checkStrict, opening, wrong, replayed] at verified
-    | ok value =>
-      obtain ⟨seen, steps⟩ := value
-      have sameEffects : actual.effects = seen.effects := by
-        by_cases different : actual.effects ≠ seen.effects
-        · simp [checkStrict, opening, wrong, replayed, different] at verified
-        · exact Classical.not_not.mp different
-      have sameVisible : actual.visible = seen.visible := by
-        by_cases different : actual.visible ≠ seen.visible
-        · simp [checkStrict, opening, wrong, replayed, sameEffects, different] at verified
-        · exact Classical.not_not.mp different
-      have sameStatus : actual.status = seen.status := by
-        by_cases different : actual.status ≠ seen.status
-        · simp [checkStrict, opening, wrong, replayed, sameEffects, sameVisible, different] at verified
-        · exact Classical.not_not.mp different
-      cases actual
-      cases seen
-      cases sameEffects
-      cases sameVisible
-      cases sameStatus
-      exact ⟨steps, replayed⟩
 
 @[spec_entry] theorem Trace.runner_check {invocation : Runner.Scenario} {initial : Runner.State}
     {turns : List Runner.Turn} {actual : Runner.Observation} {steps : List StepView}
@@ -268,4 +206,4 @@ theorem runWithTrace_plan (state : State) (turns : List (Runner.Turn × α)) :
 end Runner.Planning
 
 attribute [guide_entry] Runner.Planning.run Runner.Planning.run_runner Runner.Planning.Reachable
-  Runner.Planning.checkStrict Runner.Planning.evaluate Runner.Planning.Trace
+  Runner.Planning.evaluate Runner.Planning.Trace

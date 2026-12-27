@@ -44,11 +44,12 @@ private def followerReservation : Queue.Reservation := ⟨follower.recipient, fo
 
 def followerWrite : WriteRequest :=
   ⟨.message ⟨Crash.key, follower.id⟩, .literal, 6, 0,
-    "\x1b[200~[cafleet #2 from #3] resume your work if something was running | body: later\x1b[201~".toUTF8.data.toList⟩
+    "\x1b[200~[cafleet #2 from #3] resume your work if something was running | fetch\x1b[201~".toUTF8.data.toList⟩
 
 private def clearance : Turn :=
   { repaint 400 (Crash.emptyFrame.length + 3 * Crash.notificationShown.length) Crash.emptyFrame with
     headAssociation := some (.ordinary owner.database follower.id)
+    preReserveAssociation := some (.ordinary owner.database follower.id)
     replies := [reply 5 (.reserve owner followerReservation) (.storage .committed),
       reply 6 (.ptyWrite followerWrite) .outstanding] }
 

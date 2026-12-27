@@ -23,10 +23,36 @@ pub(crate) struct MultiplexerContext {
 /// for the Director window).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ColumnTarget {
+    pub(crate) session: String,
     pub(crate) window_id: String,
-    pub(crate) side: crate::multiplexer::layout::ColumnSide,
-    pub(crate) column_panes: Vec<String>,
-    pub(crate) other_panes: Vec<String>,
+    pub(crate) managed_panes: Vec<String>,
+    pub(crate) director_pane: Option<String>,
+    pub(crate) split: ColumnSplit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ColumnSplit {
+    RightOf(String),
+    Below(String),
+}
+
+impl ColumnTarget {
+    fn validate(&self, mux: &dyn Multiplexer, backend: MuxBackend) -> Result<(), MultiplexerError> {
+        let result = mux
+            .window_layout(&self.session, &self.window_id, &self.managed_panes)
+            .and_then(|layout| {
+                layout.validate_split(
+                    &self.managed_panes,
+                    self.director_pane.as_deref(),
+                    &self.split,
+                    backend,
+                )
+            });
+        result.map_err(|error| MultiplexerError::new(format!(
+            "window {} failed split revalidation: {error}. Check its registered panes and restore a supported layout, then retry",
+            self.window_id
+        )))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -477,11 +503,14 @@ pub(crate) trait Multiplexer {
     /// The current name of `window_id` on the targeted server; an empty name is valid.
     fn window_name(&self, window_id: &str) -> Result<String, MultiplexerError>;
 
-    /// The live height of `window_id` in rows; herdr reads it through the first answering anchor.
-    fn window_height(&self, window_id: &str, anchors: &[String]) -> Result<i64, MultiplexerError>;
+    fn window_layout(
+        &self,
+        session: &str,
+        window_id: &str,
+        anchors: &[String],
+    ) -> Result<layout::WindowLayout, MultiplexerError>;
 
-    /// Creates the member pane for `target`, named `pane_name`. Naming, equalization and herdr
-    /// re-parenting are best effort; a failure after the pane ID is known closes that pane.
+    /// Creates a member pane after revalidating an existing target, then names and balances it.
     fn spawn_member_pane(
         &self,
         target: &PaneTarget,
@@ -501,10 +530,57 @@ pub(crate) trait Multiplexer {
 
     fn close_pane(&self, target_pane_id: &str) -> Result<(), MultiplexerError>;
 
-    fn restore_after_close(&self, window_id: &str) -> Result<(), MultiplexerError>;
+    fn restore_after_close(
+        &self,
+        window_id: &str,
+        managed_panes: &[String],
+        director_pane: Option<&str>,
+    ) -> Result<(), MultiplexerError>;
+
+    fn require_pane_context(
+        &self,
+        pane: &str,
+        session: &str,
+        window_id: &str,
+    ) -> Result<(), MultiplexerError> {
+        if self.pane_context(pane)?.is_some_and(|actual| {
+            actual.pane_id == pane && actual.session == session && actual.window_id == window_id
+        }) {
+            Ok(())
+        } else {
+            Err(MultiplexerError::new(format!(
+                "pane {pane} is missing or has changed placement in window {window_id}"
+            )))
+        }
+    }
+
+    fn close_owned_pane(
+        &self,
+        pane: &str,
+        session: &str,
+        window_id: &str,
+    ) -> Result<(), MultiplexerError> {
+        match self.pane_context(pane)? {
+            None => Ok(()),
+            Some(actual)
+                if actual.pane_id == pane
+                    && actual.session == session
+                    && actual.window_id == window_id =>
+            {
+                self.close_pane(pane)
+            }
+            Some(_) => Err(MultiplexerError::new(format!(
+                "pane {pane} has changed placement in window {window_id}"
+            ))),
+        }
+    }
 
     fn name(&self) -> &'static str {
         self.core().name
+    }
+
+    fn server(&self) -> &str {
+        &self.core().server
     }
 
     fn ensure_available(&self) -> Result<(), MultiplexerError> {
@@ -522,16 +598,6 @@ pub(crate) trait Multiplexer {
             .as_deref()
             .ok_or_else(|| MultiplexerError::new("press target has no pane"))?;
         self.check_key_target(pane, placement, deadline)
-    }
-
-    /// Reports close failures separately from optional restoration failures.
-    fn kill_pane(
-        &self,
-        target_pane_id: &str,
-        window_id: &str,
-    ) -> Result<Option<MultiplexerError>, MultiplexerError> {
-        self.close_pane(target_pane_id)?;
-        Ok(self.restore_after_close(window_id).err())
     }
 }
 
@@ -981,7 +1047,6 @@ mod tests {
                 mux_window_id: Some("@1".into()),
                 mux_window_name: Some("main".into()),
                 window_ordinal: 0,
-                column_side: crate::multiplexer::layout::ColumnSide::Right,
                 mux_pane_id: Some(if backend == "tmux" { "%2" } else { "w1:p2" }.into()),
                 coding_agent: "codex".into(),
                 created_at: "2026-10-27T10:33:00+00:00".into(),
@@ -1069,7 +1134,10 @@ mod tests {
         let mux = HerdrMultiplexer::for_server(runner.clone(), "srv")
             .bounded(crate::time::Deadline::until(std::time::Instant::now()));
         assert!(mux.close_pane("w1:p2").is_err());
-        assert!(mux.restore_after_close("w1:t1").is_err());
+        assert!(
+            mux.restore_after_close("w1:t1", &words("w1:p1"), None)
+                .is_err()
+        );
         assert!(runner.run_argvs().is_empty());
     }
 

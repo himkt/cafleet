@@ -241,10 +241,11 @@ Every command follows the same path through argument parsing, validation and dis
 - Read-only diagnostic command and output completion — [`Cli.Doctor.execute`](lean/Spec/Cli/Doctor.lean)
 - Independent diagnostic checks and probe order — [`Cli.Doctor.gather`](lean/Spec/Cli/Doctor.lean)
 
-##### Terminal report
+##### Diagnostic output
+
+Use the same ordered checks for the JSON array and for flat `status name: escaped detail` lines on every terminal and stream.
 
 - Report formatting from one ordered snapshot — [`Cli.Doctor.render`](lean/Spec/Cli/Doctor.lean)
-- Terminal status color selection — [`Cli.Doctor.terminalColor`](lean/Spec/Cli/Doctor.lean)
 
 ##### Check rows
 
@@ -268,6 +269,8 @@ Every command follows the same path through argument parsing, validation and dis
 
 #### `cafleet message` — Message Broker
 
+Resolve `message show` and its nullable `event_id` in one snapshot. Return the receipt fields in order, then the exact `text` and `event_id`. Only the unique event link establishes an association.
+
 - `message send` transaction and `message show` lookup, with output for both operations — [`Cli.messageCommand`](lean/Spec/Cli/Core.lean)
 - Requested message lookup and public row decoding — [`Cli.readPublicMessage`](lean/Spec/Cli/Core.lean)
 
@@ -280,12 +283,13 @@ Every command follows the same path through argument parsing, validation and dis
 ##### `member create`
 
 - Creation deadline from layout acquisition through the start acknowledgement — [`Cli.Member.create`](lean/Spec/Cli/Member.lean)
-- Requested permission mode, selection source and launch arguments in the registered run — [`Cli.Member.LaunchIntent.encode`](lean/Spec/Cli/Member.lean)
+- Requested and resolved permission modes for the registered run — [`Cli.Member.LaunchIntent.encode`](lean/Spec/Cli/Member.lean)
 
-###### Spawn-prompt substitution
+###### Member startup prompt
 
-- Placeholder validation and literal braces — [`Cli.Member.parseSpawnPrompt`](lean/Spec/Cli/Member.lean)
-- Assigned identity substitution — [`Cli.Member.Prompt.render`](lean/Spec/Cli/Member.lean)
+Generate the fleet, Director, member, backend, database and ready command lines from the registration. Separate the header from the literal body with two LF bytes. Quote a non-default database URL as one shell argument and reject CR or LF before registration.
+
+- Identity header and literal body — [`Cli.Member.renderSpawnPrompt`](lean/Spec/Cli/Member.lean)
 
 ###### Creation failure compensation
 
@@ -359,7 +363,7 @@ The [ordinary input dispatch](#member-prompt) covers both prompts and native exe
 
 #### Runtime observation messages
 
-- Event body and envelope — [`Formatting.runtimeNotification`](lean/Spec/Formatting.lean)
+Use the verified event payload as the durable message body. The [notification](#push-notifications) carries its message and sender IDs.
 
 #### ANSI stripping and CR-defrag
 
@@ -428,12 +432,12 @@ The [ordinary input dispatch](#member-prompt) covers both prompts and native exe
 
 #### Push notifications
 
-Each ordinary message produces one notification. Use `body: ` followed by the complete rendered text when the envelope and text fit the live editor, framing and 512-scalar limit. Otherwise use the exact tag `fetch` and retrieve `message.text` immediately with `cafleet message show MESSAGE_ID --json` in the original database. Verify both endpoints and the message ID before handling it once. Failed or mismatched lookups remain retryable.
+Send `[cafleet #ID from #SENDER] resume your work if something was running | fetch` for every queued message. If the reference cannot fit, keep the head queued. At selection and immediately before reservation, verify the same message and event association, including absence. A bound record requires the original run database, the correct endpoints and an exact match with the canonical event bytes.
 
-The inbox retains the full runtime event. Its notification carries compact identifiers and kind. Verify the envelope and the original database association through `event show --json` before using the durable action. A reference that cannot fit waits for a larger editor.
+On the original database, run `cafleet message show MESSAGE_ID --json`. Verify the requested ID and both endpoints before handling the body once per database and message ID. For a bound message, use `cafleet event show EVENT_ID --json` to verify the matching link and full payload. Derive the next command from verified facts and current state. Keep failed lookups and mismatches available for recovery.
 
 - Envelope and message identity — [`Agent.parseEnvelope`](lean/Spec/Agent.lean)
-- Inline body and fetch syntax — [`Agent.parsePreview`](lean/Spec/Agent.lean)
+- Fetch syntax — [`Agent.parsePreview`](lean/Spec/Agent.lean)
 
 #### Multiplexer context
 
@@ -441,11 +445,12 @@ The inbox retains the full runtime event. Its notification carries compact ident
 
 #### Fleet window layout
 
-- Placement from registry occupancy and live window heights — [`Multiplexer.choosePlacement`](lean/Spec/Multiplexer.lean)
+Under the layout lock, verify the registry against live pane geometry and skip windows shared with unrelated panes. Recheck the selected window before splitting. Keep the Director on the left. In ordinal order, refill the shorter eligible overflow stack, choosing left on a tie. Open a right column beside a singleton. A lone stack with several panes accepts vertical growth only. Each stack admits up to eight panes with 14 content rows plus chrome per pane, except that the first pane of an overflow column may use a shorter slot.
+
+- Placement from registry occupancy and live pane geometry — [`Multiplexer.choosePlacement`](lean/Spec/Multiplexer.lean)
 - Arithmetic capacity — [`Layout.fits`](lean/Spec/Layout.lean)
 - Admission predicate — [`Layout.admits`](lean/Spec/Layout.lean)
 - Slot size with pane chrome — [`Layout.slotRows`](lean/Spec/Layout.lean)
-- Largest required slot — [`Layout.largestSlot`](lean/Spec/Layout.lean)
 - Candidate columns — [`Layout.eligibleSides`](lean/Spec/Layout.lean)
 - Column admission — [`Layout.canAdmit`](lean/Spec/Layout.lean)
 
@@ -459,7 +464,9 @@ Widen the requested positive line count to `u64` before adding 1,000 lines of co
 #### Backend operations
 
 - tmux list panes — [`Multiplexer.tmuxListPanes`](lean/Spec/Multiplexer.lean)
+- tmux live geometry and pane identities — [`Multiplexer.tmuxLayout`](lean/Spec/Multiplexer.lean)
 - tmux equalize — [`Multiplexer.tmuxEqualize`](lean/Spec/Multiplexer.lean)
+- herdr live geometry and split tree — [`Multiplexer.Herdr.liveLayout`](lean/Spec/Multiplexer.lean)
 - Create plan — [`Multiplexer.Herdr.createPlan`](lean/Spec/Multiplexer.lean)
 - Multiplexer request and response correlation — [`Multiplexer.runOperation`](lean/Spec/Multiplexer.lean)
 - Read pane context — [`Multiplexer.readPaneContext`](lean/Spec/Multiplexer.lean)
@@ -469,12 +476,6 @@ Widen the requested positive line count to `u64` before adding 1,000 lines of co
 #### Member pane creation
 
 - Spawn pane — [`Multiplexer.spawnPane`](lean/Spec/Multiplexer.lean)
-
-#### herdr re-parenting
-
-- First move — [`Multiplexer.Herdr.firstMove`](lean/Spec/Multiplexer.lean)
-- Next moves — [`Multiplexer.Herdr.nextMoves`](lean/Spec/Multiplexer.lean)
-- Moved — [`Multiplexer.Herdr.moved`](lean/Spec/Multiplexer.lean)
 
 #### herdr column equalization
 
@@ -787,7 +788,7 @@ The first result survives reconciliation and recovery. A manual cancellation bef
 
 ##### Input control frames and deadlines
 
-Protocol 2 takes the submission kind from the request tag. Receipt replies carry a status and its input ID, null for `missing` and positive for `present`, `settled` or `retired`. Incompatible frames fail validation. After dispatch, a rejected reply cannot acknowledge the write or authorize a repeat.
+Protocol 3 binds the run, owner epoch and Director in the envelope. Inspect identifies the interaction and event. Respond also carries the request token and one answer. Validate the caller’s expectations before dispatch and the envelope against the live owner before use. Receipt replies carry a status and its input ID, null for `missing` and positive for `present`, `settled` or `retired`. Incompatible frames fail validation. After dispatch, a rejected reply cannot acknowledge the write or authorize a repeat.
 
 - Input and lifecycle request decoding — [`ControlFrame.decodeRequest`](lean/Spec/ControlFrame.lean)
 - Request-correlated input and lifecycle replies — [`ControlFrame.decodeReply`](lean/Spec/ControlFrame.lean)
@@ -875,7 +876,7 @@ A queued reply describes admission even if the receipt has since advanced. Keep 
 - Literal reply preservation — [`Runner.resolve_literal_coherent`](lean/Spec/Runner/Coherence.lean)
 - Reachable reservation coherence — [`Runner.Reachable.reservation_coherent`](lean/Spec/Runner/Coherence.lean)
 - Inbox and occupied-slot deadlines — [`Runner.schedule`](lean/Spec/Runner/Timing.lean)
-- Bound event references and selection of inline text or fetch — [`Runner.planNotification`](lean/Spec/Runner/Notification.lean)
+- Fetch reference admission — [`Runner.planNotification`](lean/Spec/Runner/Notification.lean)
 - Literal request from the saved offset — [`Runner.ActiveWrite.request`](lean/Spec/Runner/Write.lean)
 - Notification admission and fit in verified empty chat — [`Runner.Editor.Inspection.notificationInsertion`](lean/Spec/Runner/Editor.lean)
 
@@ -1035,7 +1036,6 @@ Each member has at most one placement and supplies its public `created_at` from 
 | `mux_window_id` | text? | — |
 | `mux_window_name` | text? | — |
 | `window_ordinal` | integer | — |
-| `column_side` | text | `left`, `right` |
 | `mux_pane_id` | text? | — |
 | `backend` | text | — |
 | `mux_server` | text | — |
@@ -1074,7 +1074,7 @@ A runner process and its start time identify one session. Each fleet binds at mo
 
 ### `messages`
 
-Index each sender’s and recipient’s history by creation time. Serve a recipient’s reserved message first, then other queued messages by creation time and message ID. A non-null reservation timestamp requires a queued message. A partial unique index permits one reservation per recipient.
+Index each sender’s and recipient’s history by creation time. Index queued rows by `(to_member_id, message_id)`. Serve the recipient’s reservation first, otherwise select its least queued ID. A non-null reservation timestamp requires a queued message. A partial unique index permits one reservation per recipient.
 
 | Column | Type | Constraints |
 |---|---|---|
@@ -1121,7 +1121,6 @@ Each member has at most one run outside the terminal states `exited`, `failed` a
 | `runtime_path` | text | Nonblank |
 | `requested_mode` | text? | — |
 | `resolved_mode` | text | Nonblank |
-| `permission_argv_json` | text | JSON array |
 | `status` | text | `starting`, `prepared`, `running`, `degraded`, `recovering`, `exited`, `failed`, `lost` |
 | `native_version` | text? | — |
 | `owner_epoch` | integer | Positive |
@@ -1144,7 +1143,7 @@ Each member has at most one run outside the terminal states `exited`, `failed` a
 
 ### `member_interactions`
 
-Episode numbers are unique within a run. Each run has at most one open interaction. Set the closing time and reason together.
+Episode numbers are unique within a run. Each run has at most one open interaction. Set the closing time and reason together. Verify the digest inside `evidence_json` against canonical evidence before storage and on authoritative reads. Expose the verified digest as `interaction.evidence_digest`.
 
 | Column | Type | Constraints |
 |---|---|---|
@@ -1152,7 +1151,6 @@ Episode numbers are unique within a run. Each run has at most one open interacti
 | `run_id` | integer | References `member_runs` |
 | `episode_seq` | integer | Positive |
 | `classification` | text | `permission_request`, `question`, `unknown_interaction` |
-| `evidence_digest` | text | — |
 | `opened_at` | text | — |
 | `closed_at` | text? | — |
 | `close_reason` | text? | `not_visible`, `superseded`, `process_exited`, `monitor_lost` |
@@ -1238,18 +1236,16 @@ The [obligation checker](lean/Verify.lean) pairs theorem names with independent 
 - Joint preservation of the reservation and its write history — [`Runner.Reachable.active_supported`](lean/Spec/Runner/Message/ActiveStep.lean)
 - Projection of one step for the served recipient — [`Runner.Reachable.active_advance`](lean/Spec/Runner/Message/ActiveStep.lean)
 - Preservation of write identity and request order across a runner step — [`Runner.Reachable.step_lineage`](lean/Spec/Runner/Message/History.lean)
-- Fixed timestamp ranks and owner identities for a complete history — [`Runner.MessageProjection.forHistory`](lean/Spec/Runner/Message/History.lean)
-- Projected recipient trace under a common timestamp domain — [`Runner.Reachable.projected`](lean/Spec/Runner/Message/History.lean)
+- Recipient and owner identities for a complete history — [`Runner.MessageProjection.forHistory`](lean/Spec/Runner/Message/History.lean)
+- Projected recipient trace with original creation times — [`Runner.Reachable.projected`](lean/Spec/Runner/Message/History.lean)
 - At most one potentially effective attempt per message — [`Runner.message_attempt_bound`](lean/Spec/Runner/Message/History.lean)
 
-##### Queue order and timestamp coverage
+##### Queue order and reservation priority
 
 - Raw ID selection with reservation priority — [`Messaging.selectRaw`](lean/Spec/Broker/QueueHead.lean)
 - Raw selection agrees on decoded message rows — [`Messaging.selectRaw_typed`](lean/Spec/Broker/QueueHead.lean)
 - Public broker head-ID agreement on decoded rows — [`Broker.queuedHeadId_typed`](lean/Spec/Broker/QueueHead.lean)
 - Reservation validation across concurrent inserts — [`Queue.validate_append`](lean/Spec/Runner/QueueLemmas.lean)
-- Reachable stored row coverage filtered by recipient — [`Runner.Reachable.raw_recipient_covered`](lean/Spec/Runner/TimestampCoverage.lean)
-- Recipient SQL queue under the full history domain — [`Runner.Reachable.sqlQueue_createdAt_mem_append`](lean/Spec/Runner/TimestampCoverage.lean)
 
 ##### Recipient identity and unrelated writes
 
@@ -1304,7 +1300,6 @@ The [obligation checker](lean/Verify.lean) pairs theorem names with independent 
 - Executable planning history with final state and effects — [`Runner.Planning.run`](lean/Spec/Runner/Planning.lean)
 - Runner execution behind the planning history — [`Runner.Planning.run_runner`](lean/Spec/Runner/Planning.lean)
 - Planning states reached from the initial runner — [`Runner.Planning.Reachable`](lean/Spec/Runner/Planning.lean)
-- Strict planning observation check — [`Runner.Planning.checkStrict`](lean/Spec/Runner/Planning.lean)
 
 - Bounded notification planning and actual runner effects — [`Runner.Planning.evaluate`](lean/Spec/Runner/Planning.lean)
 - Raw planning observations — [`Runner.Planning.Trace`](lean/Spec/Runner/Planning.lean)
@@ -1314,7 +1309,7 @@ The [obligation checker](lean/Verify.lean) pairs theorem names with independent 
 ##### Message views and attempt counts
 
 - Earlier effective writes for a message and request group — [`Runner.messageAttemptSeen`](lean/Spec/Runner/MessagingProjection.lean)
-- Rank-projected queue and phase — [`Runner.MessageView.ofRows`](lean/Spec/Runner/MessagingProjection.lean)
+- Recipient queue and phase — [`Runner.MessageView.ofRows`](lean/Spec/Runner/MessagingProjection.lean)
 - Queue and phase projection from Runner state — [`Runner.MessageProjection.view`](lean/Spec/Runner/MessagingProjection.lean)
 - Journal projection into the retained model — [`Runner.messaging_projection`](lean/Spec/Runner/MessagingProjection.lean)
 - Agreement between journal and syscall attempt counts — [`Runner.messaging_attempt_count`](lean/Spec/Runner/MessagingProjection.lean)

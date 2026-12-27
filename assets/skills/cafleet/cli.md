@@ -47,7 +47,7 @@ The global `--database-url <url>` selects SQLite. Pass it once per command level
 | URL without the SQLite prefix | `Error: database URL must use the sqlite scheme (sqlite:///<path>); got '<url>'` |
 | Empty path or `:memory:` | `Error: database URL has no file path` |
 
-Use the fleet URL per [IDs](SKILL.md#ids). Omitting it reaches the default database and may select another fleet's IDs. Spawn-prompt rendering and building or revalidating events with a Director action derive the default for comparison even when the URL is explicit.
+Use the fleet URL per [IDs](SKILL.md#ids). Omitting it reaches the default database and may select another fleet's IDs. Member startup uses the versioned default or the canonical selected URL. Bound reads verify the run's original database identity.
 
 Config overrides `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `OPENCODE_CONFIG_DIR` must be absolute, `Error: <VAR> must be an absolute path (got '<value>')`; a set override or `HOME` that is not UTF-8 fails with `Error: <VAR> is not valid UTF-8`; both exit 1. Creation forwards only the selected backend's set override and launches the runner with `--database-url sqlite:///<canonical path>`.
 
@@ -57,7 +57,7 @@ JSON output is compact UTF-8. Place `--json` before any `--` separator on comman
 
 | Record | JSON fields |
 |---|---|
-| Message | `message_id,from_member_id,to_member_id,created_at,status_state,status_timestamp` under `message`. `message show` also includes the exact `text`. |
+| Message | `message_id,from_member_id,to_member_id,created_at,status_state,status_timestamp` under `message`. `message show` appends `text,event_id`. |
 | Fleet create | `fleet_id,name,created_at,director` |
 | Fleet list | Array of `fleet_id,name,created_at,director_member_id,member_count`; active members include the Director |
 | Fleet delete | `fleet_id,deregistered_count,members` |
@@ -66,7 +66,7 @@ JSON output is compact UTF-8. Place `--json` before any `--` separator on comman
 
 ### Member list output
 
-Active rows appear in ascending `member_id` order with `member_id,name,kind,placement`. Kind is `director` or `member`. Placement keys are `backend,mux_session,mux_window_id,mux_window_name,window_ordinal,column_side,mux_pane_id,coding_agent,created_at`. Pending placement has null window ID, label and pane ID. `column_side` is `left` or `right`, and `created_at` is the member registration timestamp. Text prints a count and columns `member_id name kind backend window pane_id` with the coding agent under `backend`, or `0 members.` for an empty roster. Create, list and show text output uses `(pending)` for an absent label and quotes labels with control characters, U+2028 or U+2029 using explicit escapes. JSON preserves the exact label, including an empty string.
+Active rows appear in ascending `member_id` order with `member_id,name,kind,placement`. Kind is `director` or `member`. Placement keys are `backend,mux_session,mux_window_id,mux_window_name,window_ordinal,mux_pane_id,coding_agent,created_at`. Pending placement has null window ID, label and pane ID. `created_at` is the member registration timestamp. Text prints a count and columns `member_id name kind backend window pane_id` with the coding agent under `backend`, or `0 members.` for an empty roster. Create, list and show text output uses `(pending)` for an absent label and quotes labels with control characters, U+2028 or U+2029 using explicit escapes. JSON preserves the exact label, including an empty string.
 
 ## `permissions.allow` coverage
 
@@ -110,26 +110,25 @@ Each failure exits 1; only a member that cannot be ended leaves earlier members 
 
 ### `message show`
 
-`cafleet message show MESSAGE_ID [--json]` reads the record by ID. JSON includes its exact body and current PTY write state. Text previews up to 200 Unicode scalars of the body and appends an ellipsis when truncated.
+`cafleet message show MESSAGE_ID [--json]` reads the record by ID. JSON includes the exact body, current PTY write state and nullable `event_id` from the unique durable link in the same snapshot. Ordinary messages have a null association. Bound reads verify the event facts, original database identity, member-to-Director envelope and exact canonical payload bytes. Text previews up to 200 Unicode scalars of the body and appends an ellipsis when truncated.
 
 ## Push notifications
 
-[Receive](SKILL.md#receive) covers both tags.
+Every automatic PTY notification uses this literal. [Receive](SKILL.md#receive) explains exact lookup in the original database.
 
 ```text
-[cafleet #ID from #SENDER] resume your work if something was running | body: BODY
 [cafleet #ID from #SENDER] resume your work if something was running | fetch
 ```
 
-The first form carries the complete rendered body. Newlines display as `⏎`, tabs as `␉`, other C0/DEL controls as `\xNN` and trailing whitespace as visible escapes. The entire notification must fit the editor, framing limits and 512 Unicode scalars. When the body exceeds a limit, `fetch` requests immediate lookup by the header ID in the original database. Enlarge the pane if the reference cannot fit.
+The reference must fit the editor and native framing limits. If it cannot fit, the head stays queued until fresh admissible state. The reserved queued row takes priority. Otherwise delivery selects the smallest queued message ID for the recipient. At selection and again before reservation, CAFleet verifies the durable event association, including its absence for ordinary messages. A verification failure or changed association holds the head without writing PTY bytes.
 
 ### Director previews
 
-The [launched](#launch) Director checks for pending messages oldest first every 250 ms while bound, even with no active members. Check `cafleet doctor` for delivery state, then follow [Director wake](director.md#director-wake).
+The [launched](#launch) Director checks for the queue head every 250 ms while bound, even with no active members. Check `cafleet doctor` for delivery state, then follow [Director wake](director.md#director-wake).
 
 ### Automatic submission
 
-Both roles stage one notification at a time in fresh, verified empty chat. Short writes resume at the first unwritten byte while safe. When an interrupted write cannot resume safely, CAFleet attempts to record `uncertain` and disarms Enter and automatic retries. After the completed write is recorded as `sent`, Enter requires a fresh match for the notification's IDs and text or recognized paste representation. A resize requires fresh output. A proven zero-byte Enter permits one retry under the same checks.
+Both roles stage one notification at a time in fresh, verified empty chat. Short writes resume at the first unwritten byte while safe. When an interrupted write cannot resume safely, CAFleet attempts to record `uncertain` and disarms Enter and automatic retries. After the completed write is recorded as `sent`, Enter requires a fresh match for the exact generated reference or its recognized paste representation. A resize requires fresh output. A proven zero-byte Enter permits one retry under the same checks.
 
 Typing, paste, editor-affecting pointer input or a confirmed text conflict disarms automatic Enter for that notification, even if the original returns. Follow [Director wake](director.md#director-wake) for manual recovery.
 
@@ -155,18 +154,31 @@ Effort validation precedes side effects. An unlisted level exits 2 with `Error: 
 
 A malformed OpenCode model exits 2 before registration with `Error: --model for the opencode backend must be '<provider-id>/<model-id>' (got '<value>').`
 
-Substitute exactly `{fleet_id}`, `{member_id}`, `{director_member_id}`, `{coding_agent}` and `{database_url}`; `{database_url}` renders `default` or `sqlite:///<canonical path>`. Double literal braces `{{`/`}}`; malformed or unknown placeholders exit 2 (§ Error messages). A placeholder name is the exact text between the braces, so `{}` and `{ fleet_id }` are unknown. The malformed `<detail>` is `unexpected '{' in placeholder name`, `expected '}' before end of string` or `single '}' encountered outside a placeholder`. A non-default database with a prompt lacking `{database_url}` exits 1 before registration: `Error: the fleet database is not the default; the spawn prompt must include {database_url} so the member passes --database-url`.
+Supply exactly one nonblank UTF-8 body as `PROMPT` or `--file PATH` (`--file -` reads stdin). After allocating the actual member ID, CAFleet prepends these six LF-separated lines, a blank line and the original body byte for byte, including whitespace, newlines and braces. The result must fit the native argument constraints.
 
-Creation waits up to 60 seconds for the fleet's pane layout lock. The member fills the Director window's right column, then overflow windows' columns and opens an overflow window `cafleet-<fleet_id>-<ordinal>` without taking focus when all are full. Each column holds up to 8 members at a floor of 15 rows per slot on tmux or 16 on herdr, raised for backends requiring taller panes. An overflow column always accepts its first member. Existing members keep their placements.
+```text
+FLEET ID: 1
+DIRECTOR MEMBER ID: 2
+YOUR MEMBER ID: 3
+CODING AGENT: codex
+DATABASE URL: default
+READY COMMAND: cafleet message send --from-member-id 3 --to-member-id 2 "ready"
+
+Draft the change. Preserve the example {"state":"ready"}.
+```
+
+For another database, CAFleet writes its canonical URL and appends `--database-url` with the URL single-quoted as one shell argument. It escapes an apostrophe as `'\''` and rejects CR or LF in that URL before member creation.
+
+Creation waits up to 60 seconds for the fleet's pane layout lock. CAFleet scans the Director window, then occupied overflow windows by ordinal, using live geometry and verifying registered panes. It skips shared windows with unrelated panes after verifying the managed anchors. The Director stays at the left and receives new member panes in the right stack. Overflow placement fills the shorter eligible stack, breaking ties left. A new overflow window opens one full-width pane with its second pane splitting right. A sole multi-pane stack can refill vertically. Each resulting stack has at most 8 panes and needs `floor(window_height / stack_size)` of at least 15 rows on tmux or 16 on herdr, with a short-terminal exception for the first pane in each overflow column. If no existing window admits a pane, creation opens `cafleet-<fleet_id>-<ordinal>` without taking focus.
 
 Text output is `ID NAME backend=AGENT pane=PANE window=WINDOW` plus the runtime line; `PANE` and `WINDOW` print `(pending)` while pending.
 
-Each layout failure below exits 1 with nothing registered; a failed herdr re-parenting move instead lets creation continue with stderr `layout re-parenting incomplete: <cause>`.
+An unreadable layout, changed managed anchor, unsupported managed geometry or failed target revalidation stops creation with the affected window and recovery guidance. The selected window's pane set and geometry are revalidated before splitting. These layout failures exit 1 without registering the member.
 
 | Condition | Error |
 |---|---|
 | Fleet layout lock busy for 60 seconds | `Error: fleet <fleet-id> pane layout remained busy for 60 seconds; member was not created.` |
-| An overflow window cannot be read | `Error: window <window-name> (ordinal <ordinal>) of fleet <fleet-id> cannot be read: <cause>. Its active members <member-ids> may have lost their panes; run 'cafleet member delete MEMBER_ID' for each, then retry.` |
+| A managed window cannot be read | The error identifies the affected window and gives a recovery hint. Inspect registered panes and delete stale members before retrying. |
 | The window ordinal changed under the lock | `Error: fleet <fleet-id> window ordinal changed under the layout lock` |
 | A malformed tmux `new-window` or herdr `tab create` reply | `Error: runner pane spawn failed: <cause>`, followed on the next line by `pane ID unknown; pane cleanup unconfirmed`. The cause is `unexpected tmux new-window output: <quoted>`, `herdr tab create missing '<key>' field` or `herdr tab create returned an empty pane ID` |
 
@@ -178,7 +190,7 @@ A failed creation cleans up its owned runner, child and pane, marks the run `fai
 
 ### `member delete`
 
-`cafleet member delete MEMBER_ID [--json]` shuts down the member's runner, closes its pane and deregisters. Rerun the delete after `member runtime: ECONNREFUSED`. Deleting the Director fails per § Error messages.
+`cafleet member delete MEMBER_ID [--json]` shuts down the member's runner, closes its pane and deregisters. A manually closed pane can be retired under the existing ownership rules. Height equalization requires verified, fully managed geometry. If herdr leaves a recognized residual split around a sole managed survivor, CAFleet restores and verifies the full-width anchor before reuse. Rerun the delete after `member runtime: ECONNREFUSED`. Deleting the Director fails per § Error messages.
 
 Any failure below exits 1 and keeps the member registered. Inspect with `cafleet doctor`, then retry.
 
@@ -303,26 +315,26 @@ The Director receives one [`input_delivery_result`](#runtime-events) for the fir
 
 ### Runtime events
 
-A [Director](director.md#runtime-events) preview uses one `body:` with compact JSON in field order `event_id,run_id,member_id,fleet_id,director_member_id,kind`. Enlarge the pane if it cannot fit. Both `message show` and `event show` retain the full event. Kinds are `interaction_opened,interaction_closed,input_delivery_result,input_delivery_stalled,runner_degraded,runner_lost,runner_exited`.
+A bound event uses the same [fetch reference](#push-notifications) as an ordinary message. Both durable records retain the full event facts. The [Director](director.md#runtime-events) fetches the message, verifies the event through `event show` and derives commands from the verified fields and original database. Kinds are `interaction_opened,interaction_closed,input_delivery_result,input_delivery_stalled,runner_degraded,runner_lost,runner_exited`.
 
-Identity fields are `event_id,run_id,event_seq,member_id,fleet_id,director_member_id`; context includes `kind,interaction_id,classification,observed_at,source,evidence`, plus closure `close_reason` or lifecycle `cause`. `director_action` contains `kind,instruction,inspect_argv`; every permission request carries `review_permission_request` and every question `interaction_opened` carries `review_question`, each with its `permission inspect` argv. For a non-default database, every `inspect_argv` ends with `--database-url URL`. Events without a listed action carry null.
+Identity fields are `event_id,run_id,event_seq,member_id,fleet_id,director_member_id`. Context includes `kind,interaction_id,classification,observed_at,source,evidence`, plus closure `close_reason` or lifecycle `cause`.
 
 Evidence contains `backend,native_version,rule_id,screen_seq,evidence_digest` and no screen text; read the operation and choices from `member capture`. Payloads are bounded at 16 KiB.
 
-Delivery results contain `input_id,delivery,stage`, source `runner_lifecycle`, null `director_action` and `cause={"kind":STOP_CAUSE}` when a stop cause is recorded. Stages are `zero_bytes,partial,submitted,unknown`; a prefix short of the submit key is `partial`.
+Delivery results contain `input_id,delivery,stage`, source `runner_lifecycle` and `cause={"kind":STOP_CAUSE}` when a stop cause is recorded. Stages are `zero_bytes,partial,submitted,unknown`; a prefix short of the submit key is `partial`.
 
 `input_delivery_stalled` carries `input_id,blocked_by_input_id,waiting_since` with exactly one ID set. Each wait has its own 3-minute timer.
 
-| Set ID | Wait | Action and default-database `inspect_argv` |
+| Set ID | Wait | Command derived from verified fields |
 |---|---|---|
-| `input_id` | Queue head without an attempt. An interaction or candidate, uncertain blocker, undersized pane or `composer_too_small` resets the timer. | `review_stalled_delivery` — `["cafleet","member","capture","MEMBER_ID","--json"]` |
-| `blocked_by_input_id` | Nonempty queue behind the same lowest uncertain input. A different blocker starts a fresh wait. | `reconcile_uncertain_input` — `["cafleet","input","show","BLOCKER_ID","--json"]` |
+| `input_id` | Queue head without an attempt. An interaction or candidate, uncertain blocker, undersized pane or `composer_too_small` resets the timer. | `cafleet member capture MEMBER_ID --json` |
+| `blocked_by_input_id` | Nonempty queue behind the same lowest uncertain input. A different blocker starts a fresh wait. | `cafleet input show BLOCKER_ID --json` |
 
 A `runner_degraded` event with cause `{"kind":"event_rejected","rejected_kind":KIND,"rejected_observed_at":TIMESTAMP,"error":MESSAGE}` replaces an event the runner could not store; a rejected `interaction_opened` leaves the request visible only on the member's pane. Repeated delivery records and stalled heads no longer `ready` are archived (`archive_reason` `duplicate_delivery` or `head_not_ready`) without an inbox message. [Director recovery](director.md#reconcile-generated-input) owns the procedure.
 
 ### `event show`
 
-`cafleet event show EVENT_ID [--json]` returns `event,notification_state,message_id,archive_reason,run,interaction`: the full versioned payload, the run's current summary and nullable interaction `interaction_id,run_id,episode_seq,classification,evidence_digest,opened_at,evidence_json,closed_at,close_reason`.
+`cafleet event show EVENT_ID [--json]` returns `event,notification_state,message_id,archive_reason,run,interaction`: the full versioned payload, the run's current summary and nullable interaction `interaction_id,run_id,episode_seq,classification,evidence_digest,opened_at,evidence_json,closed_at,close_reason`. The read verifies the durable event and its linkage. The projected interaction digest comes from validated canonical evidence.
 
 ### `input show` and `input reconcile`
 
@@ -346,6 +358,8 @@ Kinds are `prompt,exec`; states `ready,in_progress,accepted,uncertain,settled`, 
 | `runner_stopped` | Shutdown ended a possibly written attempt |
 
 Reconciling uncertainty requires nonempty evidence, owner synchronization and no active writer; an unreachable owner preserves uncertainty. Missing live placement fails with `Error: receipt reconciliation requires the member's live runner; the input stays uncertain`. Repeating a settled disposition returns the original evidence; a conflicting one fails. Reconciling a queued `ready` input as `not-submitted` cancels it with zero bytes. Settlement writes no input and grants no answer. IDs are positive; malformed input exits 2.
+
+Control protocol 3 carries `run_id`, `owner_epoch` and `director_member_id` in the request envelope. Inspect carries `interaction_id` and `event_id`; respond adds `request_token` and one answer variant. The CLI checks caller-supplied identity against the selected database, live run and owner. The runner uses the verified envelope and the current token to bind the answer. A version 2 frame is refused before dispatch.
 
 ### `permission inspect`
 
@@ -377,9 +391,7 @@ A wrong-kind answer is a zero-byte `rejected` response (exit 1): `choice answers
 
 Setup installs Codex `<codex home>/rules/cafleet.rules`, allowing the individual broker verb prefixes; the OpenCode `cafleet` and `cafleet-ask` presets (shell rules for member `message send` and `message show`, `"cafleet": "deny"` tool permission) and plugin `<preset base>/plugins/cafleet.ts` with its `cafleet.executable` record. The plugin runs the CAFleet executable named in that record. Setup runs no backend command. Claude prints a skills line, Codex adds a preset line, and OpenCode prints preset and extension lines.
 
-`cafleet doctor [--json]` runs every check. On a terminal, the report groups rows under `Environment`, `Sessions` (when present) and `Backends`, with a subheading for each backend in registry order. Each row includes an aligned `OK`, `INFO`, `WARN` or `ERROR` label, the full check name, escaped detail and any inline recovery guidance. Only the label gets color, when `TERM` is nonempty valid UTF-8 other than `dumb` and `NO_COLOR` is unset or empty.
-
-For scripts, `--json` always prints a compact array in check order with keys `name`, `status` and `detail` in that order and the original detail string. Without `--json`, redirected or piped stdout prints one flat `<status> <name>: <detail>` row per check in the same order, escaping LF and CR in the detail. Both formats use lowercase statuses. In every format, any `error` makes doctor print `Error: doctor found errors` to stderr and exit 1 after reporting. Other statuses exit 0.
+`cafleet doctor [--json]` runs every check once. Text prints one flat `<status> <name>: <detail>` row per check on every stdout, escaping LF and CR in detail. JSON prints a compact array in the same check order with keys `name`, `status` and `detail` in that order and the original detail string. Both formats use lowercase statuses. Any `error` makes doctor print `Error: doctor found errors` to stderr and exit 1 after reporting. Other results exit 0.
 
 Read `<agent>.version` after the executable check. A warning reports an older version or a failed probe and gives the minimum version for Director delivery. An absent optional executable gives `info`. Member detection remains independent of the Director version check.
 
@@ -405,7 +417,7 @@ Geometry detail starts with `run=<run_id>` for members or `director=<member_id>`
 | Situation | Status | Remaining detail |
 |---|---|---|
 | No geometry | `info` | `geometry=unavailable` for members. Directors append `: process unavailable` or `: no fresh size and minimum`. |
-| Below minimum | `warn` | `rows=<r> columns=<c> below the <backend> minimum <min_rows>x<min_columns>; previews shorten or hold until the pane grows`. Directors use `Director previews`. |
+| Below minimum | `warn` | `rows=<r> columns=<c> below the <backend> minimum <min_rows>x<min_columns>; notifications wait until the pane grows`. Directors use `Director notifications`. |
 | Otherwise | `ok` | `rows=<r> columns=<c>` |
 
 `multiplexer` reports `ok` `<backend> server=<server>`; the following `multiplexer.caller_pane` reports the caller's pane verification for [launch](#launch).
@@ -442,8 +454,6 @@ Application errors print to stderr prefixed `Error: `, even with `--json`; struc
 | `member create` / `member list` / `member show` | The fleet's root Director is inactive | `Error: fleet <fleet-id>'s root Director (member <id>) is not active.` |
 | `setup` | `HOME` is unset (read after database preparation) | `Error: HOME is not set` |
 | `event show` / `input show` / `input reconcile` | An unknown event or input ID | `Error: Event <event-id> not found`, `Error: Input <input-id> not found` |
-| `member create` | An unknown `{placeholder}` in the prompt | `Error: Unknown placeholder '<name>' in custom prompt. Supported placeholders: {fleet_id}, {member_id}, {director_member_id}, {coding_agent}, {database_url}. Double literal braces ({{, }}) to keep them as text.` (exit 2) |
-| `member create` | A malformed brace expression in the prompt | `Error: Malformed custom prompt: <detail>. Double literal braces ({{, }}) to keep them as text.` (exit 2) |
 | `member delete` | Against the root Director | `Error: cannot deregister the root Director; use 'cafleet fleet delete' instead` |
 | `message show` | An unknown `MESSAGE_ID` | `Error: Message <message-id> not found` |
 | `message send` | The sender is unknown or inactive | `Error: Sender member not found or not active: <from-member-id>` |

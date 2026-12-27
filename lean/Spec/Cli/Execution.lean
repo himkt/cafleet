@@ -58,6 +58,7 @@ structure DatabaseEvidence where
   liveRead : Option Storage.FileObservation := none
   initialization : Option DatabaseInitializationEvidence := none
   messageReads : List (Int × Except Storage.Error (Option (List Storage.Value))) := []
+  identity : Option Lifecycle.DatabaseIdentity := none
 
 structure CommonHost where
   release : Release.Inputs

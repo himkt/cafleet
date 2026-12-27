@@ -1378,8 +1378,7 @@ impl super::detector::NativeEditor {
         self.literal_framing
     }
 
-    /// Whether `literal` fits the Director screen's measured plain limit; a null limit leaves
-    /// every inline preview plain.
+    /// Whether `literal` fits the Director screen's measured plain limit, when defined.
     pub(crate) fn plain_literal_allowed(&self, literal: &str) -> bool {
         self.plain_limit
             .is_none_or(|limit| limit.allows(0, literal))
@@ -1917,27 +1916,16 @@ pub(crate) mod test_support {
     }
 
     #[derive(Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    enum NotificationKind {
-        Inline,
-        Fetch,
-        Hold,
-    }
-
-    #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct NotificationEvidence {
         role: String,
         multiplexer: EvidenceMultiplexer,
-        kind: NotificationKind,
         message_id: u64,
         sender_id: u64,
         body_scalars: usize,
-        inline_scalars: usize,
+        body_boundary_scalars: usize,
         literal: String,
     }
-
-    const NOTIFICATION_SCALARS: usize = 512;
 
     const MULTIPLEXERS: [EvidenceMultiplexer; 2] =
         [EvidenceMultiplexer::Tmux, EvidenceMultiplexer::Herdr];
@@ -1945,61 +1933,38 @@ pub(crate) mod test_support {
     #[derive(Default)]
     struct NotificationBoundary {
         geometry: Option<(u16, u16)>,
-        inline: bool,
-        overflow: bool,
+        body_boundary: Option<usize>,
+        body_sizes: BTreeSet<usize>,
     }
 
     impl NotificationBoundary {
-        fn record(
-            &mut self,
-            record: &NotificationEvidence,
-            boundary: usize,
-            allowed: bool,
-            id: &str,
-        ) -> Result<()> {
+        fn record(&mut self, record: &NotificationEvidence, allowed: bool, id: &str) -> Result<()> {
             require(record.message_id > 0 && record.sender_id > 0, id)?;
-            let envelope = format!(
-                "[cafleet #{} from #{}] resume your work if something was running",
+            let literal = format!(
+                "[cafleet #{} from #{}] resume your work if something was running | fetch",
                 record.message_id, record.sender_id,
             );
-            let inline_prefix = format!("{envelope} | body: ");
-            let inline_prefix_scalars = inline_prefix.chars().count();
+            let boundary = record.body_boundary_scalars;
             require(
-                record.body_scalars > 0 && record.inline_scalars > inline_prefix_scalars,
+                allowed
+                    && boundary > 0
+                    && *self.body_boundary.get_or_insert(boundary) == boundary
+                    && record.literal == literal
+                    && self.body_sizes.insert(record.body_scalars),
                 id,
-            )?;
-            match record.kind {
-                NotificationKind::Inline => {
-                    let body = record
-                        .literal
-                        .strip_prefix(&inline_prefix)
-                        .ok_or_else(|| invalid(id))?;
-                    require(
-                        !self.inline
-                            && allowed
-                            && record.literal.chars().count() == boundary
-                            && record.inline_scalars == boundary
-                            && body.chars().count() == record.body_scalars,
-                        id,
-                    )?;
-                    self.inline = true;
-                }
-                NotificationKind::Fetch | NotificationKind::Hold => {
-                    require(
-                        !self.overflow
-                            && (allowed || matches!(record.kind, NotificationKind::Hold))
-                            && record.inline_scalars == boundary + 1
-                            && record.literal == format!("{envelope} | fetch"),
-                        id,
-                    )?;
-                    self.overflow = true;
-                }
-            }
-            Ok(())
+            )
         }
 
         fn validate(&self, label: &str) -> Result<()> {
-            require(self.inline && self.overflow, label)
+            let boundary = self.body_boundary.ok_or_else(|| invalid(label))?;
+            let above_boundary = boundary.checked_add(1).ok_or_else(|| invalid(label))?;
+            require(
+                self.body_sizes
+                    .iter()
+                    .copied()
+                    .eq([boundary, above_boundary]),
+                label,
+            )
         }
     }
 
@@ -2008,25 +1973,25 @@ pub(crate) mod test_support {
         screen: &Value,
         source: ComposerSource<'_>,
         evidence: &NotificationEvidence,
-        frame: LiteralFraming,
         label: &str,
     ) -> Result<(u16, u16)> {
         let snapshot = replay_captured_value(screen);
         let detector = Detector::new(backend, None);
         let chunks = [evidence.literal.as_str()];
-        let hold = matches!(evidence.kind, NotificationKind::Hold);
+        // The Director path accepts pane captures whose multiplexer omits the native cursor.
+        let source = if screen.get("multiplexer").is_some() {
+            ComposerSource::Director(backend.native_director_pty())
+        } else {
+            source
+        };
         let inspected = detector.inspect_composer(
             &snapshot,
             ComposerContext {
                 source,
-                phase: if hold {
-                    ComposerPhase::Admission
-                } else {
-                    ComposerPhase::PreSubmit
-                },
+                phase: ComposerPhase::PreSubmit,
                 operation: ComposerOperation::Prompt,
                 fit_cols: snapshot.cols,
-                expected: (!hold).then_some(ExpectedComposer {
+                expected: Some(ExpectedComposer {
                     chunks: &chunks,
                     require_visible_literal: true,
                 }),
@@ -2037,35 +2002,24 @@ pub(crate) mod test_support {
             .as_ref()
             .ok_or_else(|| invalid(format!("{label}: expected a native editor")))?;
         verify_unmasked_composer(label, screen, editor.editable)?;
-        let matching = match evidence.kind {
-            NotificationKind::Inline | NotificationKind::Fetch => {
-                if inspected.comparison == CompareOutcome::Complete {
-                    true
-                } else if let Some(text) = detector.composer_text(&snapshot)? {
-                    let draft = backend
-                        .native_draft_match(&snapshot)?
-                        .expect("extracted text has native draft bounds");
-                    editor.mode == ComposerMode::Chat
-                        && draft.region.top == editor.editable.top
-                        && draft.composer_bottom == Some(editor.editable.bottom)
-                        && !text.clipped
-                        && !text.explicit_scroll
-                        && text
-                            .segments
-                            .iter()
-                            .all(|segment| matches!(segment, Segment::Text(_)))
-                        && text.compare_legacy(&chunks) == CompareOutcome::Complete
-                } else {
-                    false
-                }
-            }
-            NotificationKind::Hold => {
-                inspected.observation.kind == ObservationKind::ComposerEmpty
-                    && inspected
-                        .notification()
-                        .is_some_and(|draft| draft.admission && draft.text.is_empty())
-                    && inspected.insertion(&evidence.literal, frame).is_none()
-            }
+        let matching = if inspected.comparison == CompareOutcome::Complete {
+            true
+        } else if let Some(text) = detector.composer_text(&snapshot)? {
+            let draft = backend
+                .native_draft_match(&snapshot)?
+                .expect("extracted text has native draft bounds");
+            editor.mode == ComposerMode::Chat
+                && draft.region.top == editor.editable.top
+                && draft.composer_bottom == Some(editor.editable.bottom)
+                && !text.clipped
+                && !text.explicit_scroll
+                && text
+                    .segments
+                    .iter()
+                    .all(|segment| matches!(segment, Segment::Text(_)))
+                && text.compare_legacy(&chunks) == CompareOutcome::Complete
+        } else {
+            false
         };
         require(
             inspected.guard == ComposerGuard::Clear && matching,
@@ -2093,37 +2047,26 @@ pub(crate) mod test_support {
             let prompt = backend.composer_plan(ComposerOperation::Prompt);
             let director = backend.native_director_pty();
             let mut cited = BTreeSet::new();
-            for (role, source, frame, limit) in [
-                (
-                    "member",
-                    ComposerSource::Member,
-                    prompt.literal_framing,
-                    prompt.plain_literal_limit,
-                ),
+            for (role, source, frame) in [
+                ("member", ComposerSource::Member, prompt.literal_framing),
                 (
                     "director",
                     ComposerSource::Director(director),
                     director.literal_framing,
-                    director.plain_limit,
                 ),
             ] {
-                let boundary = match (frame, limit) {
-                    (LiteralFraming::Plain, Some(limit)) => usize::try_from(limit.max.get())
-                        .unwrap()
-                        .min(NOTIFICATION_SCALARS),
-                    _ => NOTIFICATION_SCALARS,
-                };
                 let mut groups = BTreeMap::<_, NotificationBoundary>::new();
                 for id in citations(file, &format!("notification/{role}"))? {
                     let screen = &file["screens"][id];
                     let record: NotificationEvidence = decode(&screen["notification_evidence"])?;
                     require(record.role == role && cited.insert(id), id)?;
-                    if let Some(mux) = screen.get("multiplexer") {
-                        require(
-                            mux == "herdr" && record.multiplexer == EvidenceMultiplexer::Herdr,
-                            id,
-                        )?;
-                    }
+                    require(
+                        match record.multiplexer {
+                            EvidenceMultiplexer::Tmux => screen.get("multiplexer").is_none(),
+                            EvidenceMultiplexer::Herdr => screen["multiplexer"] == "herdr",
+                        },
+                        id,
+                    )?;
                     let allowed = frame != LiteralFraming::Plain
                         || match source {
                             ComposerSource::Member => prompt.plain_literal_allowed(&record.literal),
@@ -2132,9 +2075,8 @@ pub(crate) mod test_support {
                             }
                         };
                     let group = groups.entry(record.multiplexer).or_default();
-                    group.record(&record, boundary, allowed, id)?;
-                    let geometry =
-                        replay_notification(*backend, screen, source, &record, frame, id)?;
+                    group.record(&record, allowed, id)?;
+                    let geometry = replay_notification(*backend, screen, source, &record, id)?;
                     require(*group.geometry.get_or_insert(geometry) == geometry, id)?;
                 }
                 for mux in MULTIPLEXERS {
@@ -2694,7 +2636,7 @@ pub(crate) mod test_support {
     }
 
     const SHORTEST_MESSAGE_FORM: &str =
-        "[cafleet #1 from #1] resume your work if something was running | body: x";
+        "[cafleet #1 from #1] resume your work if something was running | fetch";
 
     impl Measurement {
         fn fit(

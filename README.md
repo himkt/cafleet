@@ -38,13 +38,13 @@ mv cafleet ~/.local/bin/
 cafleet setup
 ```
 
-For automatic previews, start your agent inside tmux or herdr. For example, to use Codex, run the following command and ask it to create a fleet.
+Start your Director inside tmux or herdr to receive messages automatically. To use Codex, run the following command and ask it to create a fleet.
 
 ```bash
 cafleet launch -- codex --no-daemon
 ```
 
-CAFleet waits for an empty chat editor before inserting a notification. If you edit it, submit it manually to resume delivery. See [Director sessions](https://www.himkt.dev/cafleet/concepts/director) for recovery.
+CAFleet waits for an empty chat editor before inserting a fetch reference. The recipient retrieves the exact message by ID from the fleet's database. If you edit the reference, submit it manually to resume delivery. See [Director sessions](https://www.himkt.dev/cafleet/concepts/director) for recovery.
 
 ## Documentation
 

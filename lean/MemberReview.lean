@@ -19,11 +19,11 @@ private def director : Storage.MemberRow := ⟨1, 1, "director", time.stamp, "ac
 private def worker : Storage.MemberRow := ⟨2, 1, "worker", time.stamp, "active"⟩
 
 private def directorPlacement : Storage.PlacementRow :=
-  ⟨1, "session", "/tmp/tmux.sock", "tmux", "codex", 0, "left",
+  ⟨1, "session", "/tmp/tmux.sock", "tmux", "codex", 0,
     some "@1", some "window", some "%1"⟩
 
 private def workerPlacement : Storage.PlacementRow :=
-  { directorPlacement with member := 2, side := "right", paneId := some "%2" }
+  { directorPlacement with member := 2, paneId := some "%2" }
 
 private def emptyFleet : Storage.Rows :=
   { fleets := [⟨1, "fleet", time.stamp, none, some 1, 0⟩], members := [director]
@@ -228,9 +228,19 @@ private def checkDirectorDelivery : IO Unit := do
   require s!"show Director exposed delivery from an unbound pane: {stdout bad}"
     (contains (stdout bad) "\"message_delivery\":null")
 
+private def tmuxAt (deadline : Option Nat) (finishedAt : Nat) (arguments : List String)
+    (result : Multiplexer.HostResult) : Multiplexer.HostObservation :=
+  ⟨⟨["tmux", "-S", "/tmp/tmux.sock"] ++ arguments, deadline, true⟩, finishedAt, .aggregate result⟩
+
 private def tmux (arguments : List String) (output : String) : Multiplexer.HostObservation :=
-  ⟨⟨["tmux", "-S", "/tmp/tmux.sock"] ++ arguments, some 10000, true⟩, 5,
-    .aggregate (.succeeded output.toUTF8)⟩
+  tmuxAt (some 10000) 5 arguments (.succeeded output.toUTF8)
+
+private def contextArgs (pane : String) : List String :=
+  ["display-message", "-p", "-t", pane, "#{session_name}|#{window_id}|#{pane_id}"]
+
+private def layoutArgs (window : String) : List String :=
+  ["list-panes", "-t", window, "-F",
+    "#{pane_id}|#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}|#{window_height}"]
 
 private def startup : Lifecycle.StartupBinding := ⟨runnerOwner, 17, "%2"⟩
 
@@ -241,7 +251,9 @@ private def createEvidence (beforeProbeMs : Nat) : Cli.Member.CreateEvidence :=
   { tentativeDatabase := database, lockWaitMs := 0, layoutLock := .ok true
     deferTermination := .ok (), muxExecutable := .ok "/bin/tmux"
     path := ["/bin"], executableStat := fun _ => some ⟨true, 493⟩
-    preset := fun _ => .ok ByteArray.empty, readHeight := fun _ _ => .ok 1
+    preset := fun _ => .ok ByteArray.empty
+    readLayout := fun _ _ => .ok ⟨⟨0, 0, 80, 10⟩, [⟨"%1", ⟨0, 0, 80, 10⟩⟩], false⟩
+    readContext := fun _ => .ok (some ⟨"session", "@1", "%1"⟩)
     beforeProbeMs, versionProbe := .exited 0 "0" ("codex 0.177.3\n".toUTF8) ByteArray.empty
     canonicalDatabase := .ok database
     defaultDatabase := ⟨s!"/home/test/.local/share/cafleet/cafleet_{version}.db", .ok database⟩
@@ -251,11 +263,16 @@ private def createEvidence (beforeProbeMs : Nat) : Cli.Member.CreateEvidence :=
       tmux ["new-window", "-d", "-t", "session:", "-n", "cafleet-1-1", "-c", "/", "-P", "-F",
         "#{window_id}|#{pane_id}", "/bin/cafleet", "--database-url", databaseUrl, "__member-run",
         "--descriptor", "/descriptor"] "@2|%2\n",
-      tmux ["select-pane", "-t", "%2", "-T", "2 - worker"] "",
-      tmux ["list-panes", "-t", "@2", "-F", "#{pane_id}|#{pane_left}"] "%2|0\n"]
+      tmux (contextArgs "%2") "session|@2|%2\n",
+      tmux ["select-pane", "-t", "%2", "-T", "2 - worker"] ""]
     prepared := .ok startup, published := .ok (), started := .ok (1, startup, child, child)
-    runtime := .ok (runtime "running"), shutdown := fun _ => .ok (), close := fun _ => .ok ()
-    restore := fun _ => .ok (), remove := fun _ => .ok (), rollbackRemove := fun _ => .ok ()
+    runtime := .ok (runtime "running"), shutdown := fun _ => .ok ()
+    close := fun pane => [
+      tmuxAt none 5 (contextArgs pane.paneId) (.succeeded "session|@2|%2\n".toUTF8),
+      tmuxAt none 5 ["kill-pane", "-t", pane.paneId] (.succeeded ByteArray.empty)]
+    restore := fun pane => [tmuxAt none 5 (layoutArgs pane.windowId)
+      (.failed "can't find window: @2\n".toUTF8 [])]
+    remove := fun _ => .ok (), rollbackRemove := fun _ => .ok ()
     rollback := .ok () }
 
 private def createWith (evidence : Cli.Member.CreateEvidence) (options : List String := []) :
@@ -340,7 +357,7 @@ private def modeIntent (label : String) (result : Cli.Transition) : IO (List (Op
   complete label result 0
   let some run := result.storage.runs.find? (·.member == 2)
     | throw <| IO.userError s!"{label}: no persisted run"
-  (run.payload.drop 2 |>.take 4).mapM fun
+  (run.payload.drop 2 |>.take 3).mapM fun
     | .text text => pure (some text)
     | .null => pure none
     | _ => throw <| IO.userError s!"{label}: non-text mode intent"
@@ -349,12 +366,39 @@ private def checkCreateModeIntent : IO Unit := do
   let omitted ← modeIntent "create: implicit permission mode" (create 0)
   let explicit ← modeIntent "create: explicit permission mode" (create 0 ["--permission-mode", "approve-for-me"])
   expectExact "create: implicit mode intent" omitted
-    [some "approve-for-me", some "0.177.3", none, some "[\"--approve-for-me\"]"]
+    [some "approve-for-me", some "0.177.3", none]
   expectExact "create: explicit mode intent" explicit
-    [some "approve-for-me", some "0.177.3", some "approve-for-me", some "[\"--approve-for-me\"]"]
+    [some "approve-for-me", some "0.177.3", some "approve-for-me"]
+
+private def checkLiteralStartupPrompt : IO Unit := do
+  let body := "  Draft {\"state\":\"ready\"}.\n日本語\r\n"
+  let header := "FLEET ID: 31\nDIRECTOR MEMBER ID: 203\nYOUR MEMBER ID: 207\nCODING AGENT: codex\n"
+  let ready := "READY COMMAND: cafleet message send --from-member-id 207 --to-member-id 203 \"ready\""
+  expectSuccess "member startup uses allocated identities and preserves the exact prompt bytes"
+    (Cli.Member.renderSpawnPrompt body 31 203 207 "codex" none)
+    (header ++ "DATABASE URL: default\n" ++ ready ++ "\n\n" ++ body)
+  let url := "sqlite:////tmp/team's workspace/cafleet.db"
+  let quoted := "'sqlite:////tmp/team'\\''s workspace/cafleet.db'"
+  expectSuccess "member startup quotes the canonical URL as one ready argument"
+    (Cli.Member.renderSpawnPrompt body 31 203 207 "codex" (some url))
+    (header ++ "DATABASE URL: " ++ url ++ "\n" ++ ready ++ " --database-url " ++ quoted ++ "\n\n" ++ body)
+  for suffix in ["\rhidden", "\nhidden"] do
+    expectExact "member startup rejects a multiline database URL"
+      (Cli.Member.renderSpawnPrompt body 31 203 207 "codex" (some (url ++ suffix))).isOk false
+
+private def checkRecorderPermissionSegment : IO Unit := do
+  let emitted := ["/bin/codex", "--no-daemon", "--ask-for-approval", "never",
+    "--sandbox", "workspace-write", "--model", "review", "private prompt"]
+  expectSuccess "recorder reads only the permission segment from the actual child argv"
+    (Backend.emittedPermissionArgv .codex (some "never") "never" emitted)
+    ["--ask-for-approval", "never", "--sandbox", "workspace-write"]
+  let changed := emitted.map fun arg => if arg == "workspace-write" then "read-only" else arg
+  for (resolved, argv) in [("never", changed), ("on-request", emitted)] do
+    expectExact "recorder rejects emitted permission argv inconsistent with the launch policy"
+      (Backend.emittedPermissionArgv .codex (some "never") resolved argv).isOk false
 
 private def shutdownFrame (cleanupState : String) : Wire.Value :=
-  .obj [("protocol_version", .num ⟨2, 0⟩), ("result", .obj [
+  .obj [("protocol_version", .num ⟨3, 0⟩), ("result", .obj [
     ("native_exit", .null), ("cleanup_state", .str cleanupState), ("diagnostics", .arr [])])]
 
 private def shutdownEvidence (cleanup : ControlFrame.CleanupState) (startedMs deadlineMs : Nat) :
@@ -362,7 +406,7 @@ private def shutdownEvidence (cleanup : ControlFrame.CleanupState) (startedMs de
   let identity ← Wire.parseOrdered
     (r#"{"database_identity_json":{"canonical_path":"/cafleet.db","instance_id":"0123456789abcdef0123456789abcdef","device":1,"inode":2},"fleet_id":1,"member_id":2,"director_member_id":1,"run_id":7,"owner_epoch":2,"launch_nonce":"TOKEN"}"#.replace "TOKEN" nonce)
   let request ← ControlFrame.encodeFrame (.obj [
-    ("protocol_version", .num ⟨2, 0⟩), ("kind", .str "shutdown"), ("identity", identity)])
+    ("protocol_version", .num ⟨3, 0⟩), ("kind", .str "shutdown"), ("identity", identity)])
   let label := match cleanup with | .complete => "complete" | .incomplete => "incomplete"
   let reply ← ControlFrame.encodeFrame (shutdownFrame label)
   let startedAt := startedMs * 1000000
@@ -401,12 +445,20 @@ private def deleteEvidence (retryMs : Nat) (pending : Bool := false) (layoutWait
     { recordedFleet with placements := [directorPlacement, pendingPlacement] }
   let retries : List Cli.Member.LockAttempt := [⟨0, .ok false⟩, ⟨retryMs, .ok true⟩]
   let pendingRead : Cli.Member.TeardownRead := .fresh pendingRows (deleteRuntime .prepared)
+  let deadline := some (5000 + layoutWait)
+  let closedAt := max (retryMs + layoutWait) (times.recoveryStartsMs.getD 0)
   { paneLocks := if pending then retries ++ [⟨retryMs + 50, .ok true⟩] else retries
     rechecks := if pending then [(1, pendingRead), (2, .unchanged)] else [(1, .unchanged)]
     times, layoutLock := .ok layoutWait, ownerProcess := .ok (.live runner)
     shutdown := shutdownEvidence .complete (retryMs + layoutWait) (5000 + layoutWait)
     recovery := .ok (.recovered (.fresh recordedFleet (deleteRuntime .exited)))
-    close := .ok (), finalize := .ok (), restore := .ok () }
+    close := [
+      tmuxAt deadline closedAt (contextArgs "%2") (.succeeded "session|@1|%2\n".toUTF8),
+      tmuxAt deadline closedAt ["kill-pane", "-t", "%2"] (.succeeded ByteArray.empty)]
+    finalize := .ok ()
+    restore := [
+      tmuxAt deadline closedAt (contextArgs "%1") (.succeeded "session|@1|%1\n".toUTF8),
+      tmuxAt deadline closedAt (layoutArgs "@1") (.succeeded "%1|0|0|80|24|24\n".toUTF8)] }
 
 private def delete (retryMs : Nat) (pending : Bool := false) (layoutWait : Nat := 0)
     (times : Cli.Member.DeleteTimes := {}) : Cli.Transition :=
@@ -466,6 +518,12 @@ private def checkDeleteRunIdentity : IO Unit := do
     else state
   let fresh : Cli.Member.TeardownRead := .fresh recordedFleet replacement
   let base := deleteEvidence 50
+  let missing := tmuxAt (some 5000) 50 (contextArgs "%2") (.failed "can't find pane: %2\n".toUTF8 [])
+  let retired := runDelete { base with close := [missing] }
+  complete "delete: a manually closed pane is still deregistered" retired 0
+  expectExact "delete: an absent pane requires no kill request"
+    (commits retired, (requests retired).any fun item => item.2.contains "kill-pane")
+    (["deregister member"], false)
   for (label, reads, closes) in [
       ("before close", { beforeClose := fresh : Cli.Member.TeardownReads }, 0),
       ("after close", { afterClose := fresh : Cli.Member.TeardownReads }, 1)] do
@@ -525,11 +583,81 @@ private def checkDeleteIncompleteShutdown : IO Unit := do
     (contains (stderr incomplete) "member 2 child cleanup remains unconfirmed:")
 
 private def checkTmuxRightColumnArgv : IO Unit :=
-  expectExact "tmux: empty right-column spawn argv"
+  expectSuccess "tmux: empty right-column spawn argv"
     (Multiplexer.tmuxCreateArgs ⟨.tmux, "/tmp/tmux.sock"⟩
-      (.column "@1" .right [] ["%1"]) "/" ["/bin/cafleet", "__member-run"])
-    (.ok ["tmux", "-S", "/tmp/tmux.sock", "split-window", "-h", "-f", "-l", "50%", "-d", "-t", "%1",
-      "-P", "-F", "#{pane_id}", "/bin/cafleet", "__member-run"])
+      (.column "@1" "%1" true) "/" ["/bin/cafleet", "__member-run"])
+    ["tmux", "-S", "/tmp/tmux.sock", "split-window", "-h", "-f", "-l", "50%", "-d", "-t", "%1",
+      "-P", "-F", "#{pane_id}", "/bin/cafleet", "__member-run"]
+
+private def checkLivePlacement : IO Unit := do
+  let server : Multiplexer.Server := ⟨.tmux, "/tmp/tmux.sock"⟩
+  let director : Multiplexer.Context := ⟨"session", "@1", "%1"⟩
+  let resident (id : Int) (pane : String) : Multiplexer.Resident :=
+    ⟨id, 1, ⟨"session", "@2", pane⟩, "overflow"⟩
+  let residents := [resident 2 "%2", resident 3 "%3", resident 4 "%4"]
+  let contexts := director :: residents.map (·.context)
+  let readContext (pane : String) : Except String (Option Multiplexer.Context) :=
+    .ok (contexts.find? (·.pane == pane))
+  let shared := "%1|0|0|39|50|50\n%9|40|0|40|50|50\n"
+  let overflow := "%4|0|25|39|25|50\n%3|40|0|40|50|50\n%2|0|0|39|24|50\n"
+  let readLayout (window : String) (_ : List String) :=
+    Multiplexer.tmuxLayout (if window == "@1" then shared else overflow) (fun _ => false)
+  let choose context :=
+    Multiplexer.choosePlacement 1 server director "director" 1 residents readLayout context
+  let slot ← succeed "plan placement using native tmux rectangles" (choose readContext)
+  expectDecision "skip the verified shared window and append to the shorter stack's live pane"
+    slot.target (.column "@2" "%3" false)
+  for invalid in [none, some ⟨"session", "@9", "%4"⟩] do
+    let result := choose fun pane => if pane == "%4" then .ok invalid else readContext pane
+    expectExact "a missing or moved registered pane prevents placement" result.isOk false
+  let contextArgs := ["display-message", "-p", "-t", "%2", "#{session_name}|#{window_id}|#{pane_id}"]
+  let (spawn, trace) ← succeed "recheck the selected window before native split"
+    (Multiplexer.runOperation 0 [tmux contextArgs "session|@9|%2\n"]
+      (Multiplexer.spawnPane server 10000 slot "/" ["/bin/cafleet"] 5 "worker" (fun _ => false)))
+  expectExact "a changed anchor at split time emits only the context check"
+    (spawn.isOk, trace.requests.map (·.argv)) (false, [server.argv contextArgs])
+
+private def checkTmuxCreatedContext : IO Unit := do
+  let server : Multiplexer.Server := ⟨.tmux, "/tmp/tmux.sock"⟩
+  let slot : Multiplexer.SlotPlacement := ⟨1, "overflow", .newWindow "session" "overflow", some 0, none⟩
+  let launch := ["new-window", "-d", "-t", "session:", "-n", "overflow", "-c", "/",
+    "-P", "-F", "#{window_id}|#{pane_id}", "/bin/cafleet"]
+  let context := contextArgs "%2"
+  for (label, observation) in [
+      ("moved pane", Multiplexer.HostResult.succeeded "session|@9|%2\n".toUTF8),
+      ("foreign session", .succeeded "other|@2|%2\n".toUTF8),
+      ("missing pane", .failed "can't find pane: %2\n".toUTF8 [])] do
+    let (spawn, trace) ← succeed label
+      (Multiplexer.runOperation 0 [tmux launch "@2|%2\n", tmuxAt (some 10000) 5 context observation]
+        (Multiplexer.spawnPane server 10000 slot "/" ["/bin/cafleet"] 5 "worker" (fun _ => false)))
+    let .error failure := spawn
+      | throw <| IO.userError s!"tmux accepted a {label} after creating a window"
+    expectDecision s!"{label}: ambiguous creation is reported after verifying the returned pane"
+      (failure.started, failure.cleanup) (true, some .unknown)
+    expectExact s!"{label}: creation and lookup are the only native commands"
+      (trace.requests.map (·.argv)) ([launch, context].map server.argv)
+
+private def checkHerdrResidualRestore : IO Unit := do
+  let server : Multiplexer.Server := ⟨.herdr, "test"⟩
+  let window : Multiplexer.ManagedWindow := ⟨"work", "tab", "overflow", 1, ["pane"], none, "Restore the layout"⟩
+  let currentArgs := ["pane", "current", "--pane", "pane"]
+  let layoutArgs := ["pane", "layout", "--pane", "pane"]
+  let resizeArgs := ["pane", "resize", "--pane", "pane", "--direction", "right", "--amount", "0.5"]
+  let observe args (body : String) : Multiplexer.HostObservation :=
+    ⟨⟨server.argv args, some 10000, true⟩, 5, .aggregate (.succeeded body.toUTF8)⟩
+  let current := observe currentArgs r#"{"result":{"pane":{"workspace_id":"work","tab_id":"tab","pane_id":"pane"}}}"#
+  let layout (width splits : String) := observe layoutArgs
+    (r#"{"result":{"layout":{"workspace_id":"work","tab_id":"tab","area":{"x":0,"y":0,"width":80,"height":50},"panes":[{"pane_id":"pane","rect":{"x":0,"y":0,"width":WIDTH,"height":50}}],"splits":SPLITS}}}"#
+      |>.replace "WIDTH" width |>.replace "SPLITS" splits)
+  let residual := layout "40" r#"[{"direction":"right","ratio":0.5,"rect":{"x":0,"y":0,"width":80,"height":50}}]"#
+  let initial := [current, residual, observe resizeArgs r#"{"result":{}}"#, current]
+  for (recheck, success) in [(layout "80" "[]", true), (residual, false)] do
+    let (result, trace) ← succeed "run herdr survivor restoration"
+      (Multiplexer.runOperation 0 (initial ++ [recheck])
+        (Multiplexer.restoreWindow server (some 10000) window (fun _ => false)))
+    expectExact "herdr restores a residual split and checks the same full-width survivor"
+      (result.isOk, trace.requests.map (·.argv))
+      (success, [currentArgs, layoutArgs, resizeArgs, currentArgs, layoutArgs].map server.argv)
 
 #eval show IO Unit from do
   let cases := [("roster", checkRoster),
@@ -537,10 +665,13 @@ private def checkTmuxRightColumnArgv : IO Unit :=
     ("show diagnostics", checkShowDiagnostics), ("show suffixes", checkShowSuffix),
     ("show Director delivery", checkDirectorDelivery),
     ("creation deadline", checkCreateDeadline), ("creation handshake", checkCreateHandshake),
-    ("creation mode intent", checkCreateModeIntent), ("deletion retry", checkDeleteBackoff),
+    ("creation mode intent", checkCreateModeIntent), ("literal startup prompt", checkLiteralStartupPrompt),
+    ("recorder permission segment", checkRecorderPermissionSegment), ("deletion retry", checkDeleteBackoff),
     ("deletion run identity", checkDeleteRunIdentity),
     ("deletion incomplete shutdown", checkDeleteIncompleteShutdown),
-    ("tmux right-column argv", checkTmuxRightColumnArgv)]
+    ("tmux right-column argv", checkTmuxRightColumnArgv), ("live placement", checkLivePlacement),
+    ("tmux created context", checkTmuxCreatedContext),
+    ("herdr residual split", checkHerdrResidualRestore)]
   let mut errors := []
   for (name, check) in cases do
     try

@@ -120,7 +120,6 @@ fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         runtime_path: row.get("runtime_path")?,
         requested_mode: row.get("requested_mode")?,
         resolved_mode: row.get("resolved_mode")?,
-        permission_argv_json: json_column(row, "permission_argv_json", true)?,
         status: row.get("status")?,
         native_version: row.get("native_version")?,
         owner_epoch: row.get("owner_epoch")?,
@@ -153,15 +152,6 @@ pub(crate) fn get_run(conn: &Connection, run_id: i64) -> Result<RunRecord, Cafle
         .optional()?
         .ok_or_else(|| CafleetError::App(format!("Run {run_id} not found")))?;
     validate_identity(&run.database_identity_json)?;
-    require(
-        run.permission_argv_json
-            .as_array()
-            .expect("decoded array")
-            .iter()
-            .all(Value::is_string),
-        "member_runs.permission_argv_json",
-        "string arguments required",
-    )?;
     Ok(run)
 }
 
@@ -270,11 +260,6 @@ pub(crate) fn insert_run(conn: &Connection, new: &NewRun) -> Result<RunRecord, C
         "absolute path required",
     )?;
     require(
-        new.permission_argv_json.is_array(),
-        "permission_argv_json",
-        "array required",
-    )?;
-    require(
         database_identity(conn)? == new.database_identity_json,
         "database_identity_json",
         "database identity mismatch",
@@ -290,12 +275,12 @@ pub(crate) fn insert_run(conn: &Connection, new: &NewRun) -> Result<RunRecord, C
     )?;
     conn.execute(
             "INSERT INTO member_runs(member_id,fleet_id,director_member_id,backend,database_identity_json,
-             launch_nonce,runtime_path,requested_mode,resolved_mode,permission_argv_json,
+             launch_nonce,runtime_path,requested_mode,resolved_mode,
              status,native_version,owner_epoch,
              owner_kind,owner_pid,owner_start_identity,cleanup_state)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'starting',?11,1,'creator',?12,?13,'incomplete')",
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'starting',?10,1,'creator',?11,?12,'incomplete')",
             params![new.member_id,new.fleet_id,new.director_member_id,new.backend,new.database_identity_json.to_string(),
-                new.launch_nonce,new.runtime_path,new.requested_mode,new.resolved_mode,new.permission_argv_json.to_string(),
+                new.launch_nonce,new.runtime_path,new.requested_mode,new.resolved_mode,
                 new.native_version,new.owner_pid,new.owner_start_identity],
         )?;
     let run = get_run(conn, conn.last_insert_rowid())?;
@@ -565,7 +550,6 @@ pub(crate) struct NewRun {
     pub(crate) runtime_path: String,
     pub(crate) requested_mode: Option<String>,
     pub(crate) resolved_mode: String,
-    pub(crate) permission_argv_json: Value,
     pub(crate) native_version: Option<String>,
     pub(crate) owner_pid: i64,
     pub(crate) owner_start_identity: String,
@@ -583,7 +567,6 @@ pub(crate) struct RunRecord {
     pub(crate) runtime_path: String,
     pub(crate) requested_mode: Option<String>,
     pub(crate) resolved_mode: String,
-    pub(crate) permission_argv_json: Value,
     pub(crate) status: RunStatus,
     pub(crate) native_version: Option<String>,
     pub(crate) owner_epoch: i64,
@@ -664,7 +647,6 @@ pub(crate) struct InteractionRecord {
     pub(crate) run_id: i64,
     pub(crate) episode_seq: i64,
     pub(crate) classification: InteractionClass,
-    pub(crate) evidence_digest: String,
     pub(crate) opened_at: String,
     pub(crate) evidence_json: Value,
     pub(crate) closed_at: Option<String>,
@@ -910,12 +892,6 @@ pub(crate) mod test_support {
                     .into(),
                 requested_mode: None,
                 resolved_mode: "never".into(),
-                permission_argv_json: json!([
-                    "--ask-for-approval",
-                    "never",
-                    "--sandbox",
-                    "workspace-write"
-                ]),
                 native_version: Some("0.163.0".into()),
                 owner_pid: i64::from(std::process::id()),
                 owner_start_identity: "fixture-start-identity".into(),
@@ -1189,17 +1165,11 @@ mod tests {
             let policy = agent.resolve_policy(requested).unwrap();
             spec.requested_mode = policy.requested_mode().map(str::to_owned);
             spec.resolved_mode = policy.resolved_mode().to_owned();
-            spec.permission_argv_json = json!(policy.permission_argv());
             let run = create_run(&mut fixture.conn, &spec).unwrap();
 
             let stored = get_run(&fixture.reopen(), run.run_id).unwrap();
             assert_eq!(stored.requested_mode.as_deref(), requested, "{name}");
             assert_eq!(stored.resolved_mode, default.resolved_mode(), "{name}");
-            assert_eq!(
-                stored.permission_argv_json,
-                json!(default.permission_argv()),
-                "{name}"
-            );
         }
     }
 

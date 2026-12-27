@@ -19,7 +19,6 @@ structure MessageKey where
   deriving BEq, Repr
 
 inductive Preview where
-  | body (text : String)
   | fetch
   deriving BEq, Repr
 
@@ -43,8 +42,6 @@ def parseEnvelope (database : Database) (line : String) : Option (MessageKey × 
 def parsePreview (rest : String) : Option Preview := do
   let (lead, payload) ← cut rest " | "
   guard (lead == " resume your work if something was running")
-  if payload.startsWith "body: " then
-    return .body (String.ofList (payload.toList.drop "body: ".length))
   guard (payload == "fetch")
   return .fetch
 
@@ -114,7 +111,6 @@ structure Proposal where
   director : Director
   event : Nat
   text : String
-  exact : Bool
   deriving BEq
 
 structure Opening where
@@ -275,13 +271,13 @@ private def field (json : Lean.Json) (key : String) : Except String Lean.Json :=
 private def nat (json : Lean.Json) (key : String) : Except String Nat := (field json key).bind Lean.Json.getNat?
 private def str (json : Lean.Json) (key : String) : Except String String := (field json key).bind Lean.Json.getStr?
 
-private def proposal (director : Director) (key : MessageKey) (text : String)
-    (exact : Bool) : Option Proposal := do
+private def proposal (director : Director) (key : MessageKey) (event : Nat)
+    (text : String) : Option Proposal := do
   guard (key.id > 0 && key.database == director.database)
-  let reference ← (Wire.parseOrdered text >>= Events.Reference.ofPayload).toOption
-  guard (reference.memberId == key.sender && reference.fleetId == director.fleet &&
-    reference.directorMemberId == director.member && (exact || reference.encode.toOption == some text))
-  return ⟨key, director, reference.eventId, text, exact⟩
+  let facts ← (Wire.parseOrdered text >>= Events.EventIdentity.ofPayload).toOption
+  guard (facts.eventId == event && facts.memberId == key.sender && facts.fleetId == director.fleet &&
+    facts.directorMemberId == director.member)
+  return ⟨key, director, event, text⟩
 
 private def findPending (state : State) (key : MessageKey) : Option Pending :=
   state.pending.find? fun pending => pending.proposal.key == key
@@ -311,14 +307,18 @@ private def readBroker (state : State) (key : MessageKey) (request : Request) (h
   {result with effects := .request request :: result.effects}
 
 private def received (state : State) (director : Option Director) (key : MessageKey)
-    (text : String) (exact : Bool) : Transition :=
+    (receiver : Nat) (text : String) (event : Option Nat) : Transition := Id.run do
+  let proposed := event.bind fun id =>
+    (director.filter (·.member == receiver)).bind fun owner => proposal owner key id text
+  if event.isSome && proposed.isNone then
+    return unchanged state (.error "bound message identity mismatch")
   let processed := if state.processed.contains (identity key) then state.processed
     else identity key :: state.processed
   let successor := {dropPending state key with processed}
-  let effects := [Effect.received key text exact]
-  match director.bind (fun owner => proposal owner key text exact) with
-  | none => ⟨successor, effects, .received⟩
-  | some proposed => ⟨storePending successor {proposal := proposed},
+  let effects := [Effect.received key text true]
+  match proposed with
+  | none => return ⟨successor, effects, .received⟩
+  | some receipt => return ⟨storePending successor {proposal := receipt},
       effects ++ [.persisted key .receipt], .recorded⟩
 
 private def recover (state : State) (director : Option Director) (receiver : Nat) (key : MessageKey)
@@ -332,55 +332,49 @@ private def recover (state : State) (director : Option Director) (receiver : Nat
         throw "message show identity mismatch"
       unless (← nat message "to_member_id") == receiver do
         throw "message show recipient mismatch"
-      str message "text"
+      let association ← field message "event_id"
+      let id ← if association.isNull then pure none else some <$> association.getNat?
+      pure (← str message "text", id)
     match result with
-    | .ok body => received state director key body true
+    | .ok (body, event) => received state director key receiver body event
     | .error cause => unchanged state (.error cause)
-
-private def actionKind (text : String) : Except String ActionKind :=
-  match text with
-  | "review_permission_request" => pure .permission
-  | "review_question" => pure .question
-  | "review_stalled_delivery" => pure .stalled
-  | "reconcile_uncertain_input" => pure .reconcile
-  | _ => throw "unknown Director action"
 
 private def reconcileEvent (proposed : Proposal) (source : String) :
     Except String (Option (VerifiedEvent × Bool)) := do
   let .obj fields ← Wire.parseOrdered source | throw "event show requires a JSON object"
   let some (_, eventValue) := fields.find? (fun field => field.1 == "event")
     | throw "event show requires an event payload"
-  let reference ← Events.Reference.ofPayload eventValue
-  let text ← if proposed.exact then Wire.encode eventValue else reference.encode
+  let facts ← Events.EventIdentity.ofPayload eventValue
+  let text ← Wire.encode eventValue
   let document ← Wire.parse source
   let notification ← str document "notification_state"
   if notification == "archived" then return none
   let event ← field document "event"
   let run ← field document "run"
   let interaction ← field document "interaction"
-  let id := reference.eventId
-  let runId := reference.runId
-  let kind := reference.kind.text
+  let id := facts.eventId
+  let runId := facts.runId
+  let kind := facts.kind.text
   let epoch ← nat run "owner_epoch"
   unless id == proposed.event && (← nat document "message_id") == proposed.key.id &&
       notification == "inbox" && (← nat run "run_id") == runId && text == proposed.text do
     throw "event show association mismatch"
   let currentRun := ["running", "degraded"].contains (← str run "status")
-  let action ← field event "director_action"
-  if action.isNull then return some (⟨proposed, kind, runId, epoch, none, none, [], none⟩, currentRun)
-  let actionType ← (str action "kind").bind actionKind
-  let argv ← (← (← field action "inspect_argv").getArr?).toList.mapM Lean.Json.getStr?
-  match actionType with
-  | .permission | .question =>
+  match facts.kind with
+  | .opened =>
+    let classification ← str event "classification"
+    let action := match classification with
+      | "permission_request" => some ActionKind.permission
+      | "question" => some ActionKind.question
+      | _ => none
+    let some actionType := action
+      | return some (⟨proposed, kind, runId, epoch, none, none, [], none⟩, currentRun)
     let interactionId ← nat event "interaction_id"
-    let classification := if actionType == .permission then "permission_request" else "question"
-    unless kind == "interaction_opened" && (← str event "classification") == classification &&
-        (← nat interaction "interaction_id") == interactionId &&
+    unless interactionId > 0 && (← nat interaction "interaction_id") == interactionId &&
         (← nat interaction "run_id") == runId &&
         (← str interaction "classification") == classification do throw "interaction association mismatch"
-    let expected := ["cafleet", "permission", "inspect", toString interactionId, "--event-id", toString id,
+    let argv := ["cafleet", "permission", "inspect", toString interactionId, "--event-id", toString id,
       "--from-member-id", toString proposed.director.member, "--json"] ++ databaseArgs proposed.key.database
-    unless argv == expected do throw "permission inspection argv mismatch"
     let closed ← field interaction "closed_at"
     let current ← field run "current_interaction_id"
     let evidence ← field interaction "evidence_json"
@@ -390,21 +384,25 @@ private def reconcileEvent (proposed : Proposal) (source : String) :
       throw "invalid interaction opening"
     return some (⟨proposed, kind, runId, epoch, some interactionId, some actionType, argv, some opening⟩,
       currentRun && closed.isNull && current.getNat?.toOption == some interactionId)
-  | .stalled | .reconcile =>
-    unless kind == "input_delivery_stalled" && interaction.isNull do
+  | .stalled =>
+    unless interaction.isNull do
       throw "stalled delivery association mismatch"
-    let (named, absent) := if actionType == .stalled then ("input_id", "blocked_by_input_id")
-      else ("blocked_by_input_id", "input_id")
-    let inputId ← nat event named
-    unless inputId > 0 && (← field event absent).isNull do
+    let head ← field event "input_id"
+    let blocker ← field event "blocked_by_input_id"
+    let (inputId, actionType, endpoint) ←
+      if blocker.isNull then
+        pure (← head.getNat?, ActionKind.stalled, ["member", "capture", toString proposed.key.sender])
+      else if head.isNull then do
+        let id ← blocker.getNat?
+        pure (id, ActionKind.reconcile, ["input", "show", toString id])
+      else throw "stalled delivery requires exactly one input"
+    unless inputId > 0 do
       throw "stalled delivery input association mismatch"
-    let endpoint := if actionType == .stalled then ["member", "capture", toString proposed.key.sender]
-      else ["input", "show", toString inputId]
-    unless argv == ["cafleet"] ++ endpoint ++ ["--json"] ++ databaseArgs proposed.key.database do
-      throw "delivery inspection argv mismatch"
+    let argv := ["cafleet"] ++ endpoint ++ ["--json"] ++ databaseArgs proposed.key.database
     let unresolved ← (← (← field run "unresolved_input_ids").getArr?).toList.mapM Lean.Json.getNat?
     return some (⟨proposed, kind, runId, epoch, none, some actionType, argv, none⟩,
       currentRun && unresolved.contains inputId)
+  | _ => return some (⟨proposed, kind, runId, epoch, none, none, [], none⟩, currentRun)
 
 private def eventShowRequest (proposed : Proposal) : Request :=
   .eventShow proposed.key proposed.event
@@ -412,7 +410,7 @@ private def eventShowRequest (proposed : Proposal) : Request :=
 
 private def receivedProposal (state : State) (proposed : Proposal) : Bool :=
   state.processed.contains (identity proposed.key) &&
-    (proposal proposed.director proposed.key proposed.text proposed.exact == some proposed)
+    (proposal proposed.director proposed.key proposed.event proposed.text == some proposed)
 
 private def Pending.validVerification (pending : Pending) : Bool :=
   match pending.verified, pending.verification with
@@ -606,14 +604,10 @@ def receive (state : State) (input : Input) (host : HostEvidence) : Transition :
     | some (key, rest) =>
       if state.processed.contains (identity key) then unchanged state .ignored
       else match parsePreview rest with
-        | some (.body text) => received state director key text false
-        | some .fetch | none => recover state director receiver key host
+        | some .fetch => recover state director receiver key host
+        | none => unchanged state .ignored
   | .recover director receiver key =>
-    if !state.processed.contains (identity key) ||
-        (findPending state key).any (fun pending =>
-          pending.stage == .receipt && !pending.proposal.exact &&
-            receiver == pending.proposal.director.member &&
-            director == some pending.proposal.director) then
+    if !state.processed.contains (identity key) then
       recover state director receiver key host
     else unchanged state .ignored
   | .verify key => verify state key host

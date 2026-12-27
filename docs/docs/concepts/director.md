@@ -37,7 +37,7 @@ Each launch can host one active fleet at a time. If registration fails, check th
 
 The Director and each live member reconcile delivery on a regular 250 ms cadence. They inspect a newly occupied slot on the next turn, then every 50 ms. The Director continues receiving messages after the last member exits.
 
-Both roles stage the oldest queued message as a [complete body or fetch notice](members.md#pane-size) when the editor is empty and readable. CAFleet marks the message `sent` when it records the complete write. Automatic Enter then requires a fresh match. Check the native transcript to confirm submission.
+Both roles stage a [fetch reference](members.md#pane-size) when the editor is empty and readable. The reserved queued message takes priority. Otherwise the smallest queued message ID for the recipient wins. CAFleet marks the message `sent` when it records the complete write. Automatic Enter then requires a fresh match. Check the native transcript to confirm submission.
 
 When database contention delays recording a complete write, CAFleet keeps the current notification in the slot and retries only the database update. Manual input continues and automatic Enter waits for the result. If you submit manually and CAFleet verifies that the editor has cleared, it saves that observation. A successful retry then releases the slot without another Enter. A permanent recording failure fences automatic delivery for that PTY. See [Missing replies](members.md#missing-replies) for recovery.
 

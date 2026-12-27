@@ -489,8 +489,7 @@ mod tests {
     use crate::runtime::transport::test_support::{FakeDisplay, FakeInput, FakePty, Observer};
     use crate::runtime::{TerminalSize, TransportLimits, test_support::virtual_clock};
 
-    const LITERAL: &str =
-        "[cafleet #42 from #2] resume your work if something was running | body: hello";
+    const LITERAL: &str = "[cafleet #42 from #2] resume your work if something was running | fetch";
 
     struct Editor {
         io: Transport,

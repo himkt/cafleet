@@ -91,6 +91,22 @@ def effortTokens (agent : Agent) (effort : Option String) : Except String (List 
     throw s!"Error: --effort for the {agent.token} backend must be one of {String.intercalate ", " levels} (got '{value}')."
   return if agent == .claude then ["--effort", value] else [s!"--config=model_reasoning_effort={value}"]
 
+private def memberPrefix : Agent → List String
+  | .claude => []
+  | .codex => ["--no-daemon"]
+  | .opencode => ["mini", "--standalone"]
+
+@[spec_entry] def emittedPermissionArgv (agent : Agent) (requested : Option String)
+    (resolved : String) (argv : List String) : Except String (List String) := do
+  let selected ← policy agent requested
+  let nativePrefix := memberPrefix agent
+  let arguments := argv.drop 1
+  let permission := (arguments.drop nativePrefix.length).take selected.argv.length
+  unless !argv.isEmpty && arguments.take nativePrefix.length == nativePrefix &&
+      selected.resolved == resolved && permission == selected.argv do
+    throw "capture emitted permission argv mismatch"
+  pure permission
+
 def launchArgv (agent : Agent) (executable : String) (requested model effort : Option String)
     (displayName prompt : String) : Except String (LaunchPolicy × List String) := do
   validateModel agent model
@@ -98,16 +114,12 @@ def launchArgv (agent : Agent) (executable : String) (requested model effort : O
   let selection ← policy agent requested
   unless executable.startsWith "/" do
     throw s!"native executable must be an absolute UTF-8 path (got {executable})"
-  let nativePrefix := match agent with
-    | .claude => []
-    | .codex => ["--no-daemon"]
-    | .opencode => ["mini", "--standalone"]
   let claudeOptions := if agent == .claude then
     ["--prompt-suggestions", "false", "--allowedTools", "Bash(cafleet message *)", "--name", displayName]
     else []
   let modelArgv := model.map (fun value => ["--model", value]) |>.getD []
   let promptArgv := if agent == .opencode then ["--prompt", prompt] else [prompt]
-  return (selection, [executable] ++ nativePrefix ++ selection.argv ++ claudeOptions ++
+  return (selection, [executable] ++ memberPrefix agent ++ selection.argv ++ claudeOptions ++
     modelArgv ++ effortArgv ++ promptArgv)
 
 def directorArgv : Agent → List String

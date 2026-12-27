@@ -123,7 +123,7 @@ private def requireMessageStatement (evidence : MessageEvidence) : Execution Uni
       modify fun state => { state with messageRollbackUnconfirmed := true }
       throw (Failure.app s!"{brokerDetail cause}\nfailed to roll back message transaction: {brokerDetail cleanupCause}")
 
-private def readPublicMessageSelected (host : CommonHost) (selected : Config.Settings)
+def readPublicMessageSelected (host : CommonHost) (selected : Config.Settings)
     (rows : Storage.Rows) (id : Int) : Execution Storage.Message := do
   let path ← appResult (Config.databasePath selected.databaseURL)
   let database ← databaseEvidence host path
@@ -139,8 +139,59 @@ private def readPublicMessageSelected (host : CommonHost) (selected : Config.Set
   let selected ← appResult (Config.selectDatabase host.environment host.release.version inv.databaseUrl)
   readPublicMessageSelected host selected rows id
 
+def openedDatabaseIdentity (host : CommonHost) (selected : Config.Settings) :
+    Execution Lifecycle.DatabaseIdentity := do
+  let path ← appResult (Config.databasePath selected.databaseURL)
+  let database ← databaseEvidence host path
+  let some identity := database.identity
+    | throw (Failure.missingEvidence "opened database identity")
+  pure identity
+
+private def eventOwnership (rows : Storage.Rows) (run : Events.Run) :
+    Execution Events.HistoricalOwnership := do
+  let readMember (id : Nat) : Execution Storage.MemberRow :=
+    match rows.members.find? (fun row => row.id == Int.ofNat id) with
+    | some member => pure member
+    | none => throw (Failure.app "database error: Query returned no rows")
+  let member ← readMember run.memberId
+  let director ← readMember run.directorId
+  let some fleetRow := rows.fleets.find? (·.id == Int.ofNat run.fleetId)
+    | throw (Failure.app (Events.invalid "member_runs.fleet_id" "fleet missing"))
+  let fleet ← storageResult (Storage.decodeFleet fleetRow)
+  let memberStatus ← storageResult (Storage.memberStatus member.status)
+  let directorStatus ← storageResult (Storage.memberStatus director.status)
+  return ⟨member.fleet.toNat, director.fleet.toNat, fleet.director.toNat, memberStatus == .active,
+    fleet.deletedAt.isNone, directorStatus == .active⟩
+
+def eventReadContext (host : CommonHost) (selected : Config.Settings) (rows : Storage.Rows)
+    (state : Events.State) : Execution Events.ReadContext := do
+  let database ← openedDatabaseIdentity host selected
+  let history ← eventOwnership rows state.run
+  return ⟨database, history, state.inputs.map (·.receipt)⟩
+
+def eventMessage (row : Storage.Message) : Except String Events.Message := do
+  Events.require (0 < row.id && 0 < row.sender && 0 < row.recipient)
+    "message_id" "positive event envelope identifiers required"
+  return ⟨row.id.toNat, row.sender.toNat, row.recipient.toNat, row.text⟩
+
+def eventLinks (runtime : List Events.State) (id : Nat) : List (Events.State × Events.Row) :=
+  runtime.flatMap fun state =>
+    (state.events.filter (·.notification == .inbox id)).map (state, ·)
+
+private def verifiedMessageEvent (host : CommonHost) (selected : Config.Settings)
+    (rows : Storage.Rows) (runtime : List Events.State) (message : Storage.Message) :
+    Execution (Option Nat) := do
+  match eventLinks runtime message.id.toNat with
+  | [] => pure none
+  | [(state, row)] =>
+    let context ← eventReadContext host selected rows state
+    let original ← appResult (eventMessage message)
+    let event ← appResult (Events.validateMessageRead state context row original)
+    return some event.id
+  | _ => throw (Failure.app (Events.invalid "message_id" "event/message association is ambiguous"))
+
 private def messageCommandWithRead (host : CommonHost) (evidence : MessageEvidence) (inv : Invocation)
-    (readMessage : Storage.Rows → Int → Execution Storage.Message) :
+    (selected : Config.Settings) :
     Execution Nat := do
   let db := (← get).storage
   let json := inv.flag "--json"
@@ -148,8 +199,9 @@ private def messageCommandWithRead (host : CommonHost) (evidence : MessageEviden
   | .messageShow =>
     let id ← inv.requiredInteger "<MESSAGE_ID>"
     request "read message" [toString id]
-    let row ← readMessage db id
-    emit host (Formatting.message (messageRow row) json)
+    let row ← readPublicMessageSelected host selected db id
+    let event ← verifiedMessageEvent host selected db (← get).runtime row
+    emit host (Formatting.message (messageRow row) event json)
     return 0
   | .messageSend =>
     let sender ← inv.requiredInteger "--from-member-id"
@@ -184,12 +236,13 @@ private def messageCommandWithRead (host : CommonHost) (evidence : MessageEviden
   | _ => throw (Failure.missingEvidence "message command routing")
 
 def messageCommand (host : CommonHost) (evidence : MessageEvidence) (inv : Invocation) :
-    Execution Nat :=
-  messageCommandWithRead host evidence inv (readPublicMessage host inv)
+    Execution Nat := do
+  let selected ← appResult (Config.selectDatabase host.environment host.release.version inv.databaseUrl)
+  messageCommandWithRead host evidence inv selected
 
 def messageCommandSelected (host : CommonHost) (evidence : MessageEvidence) (inv : Invocation)
     (selected : Config.Settings) : Execution Nat :=
-  messageCommandWithRead host evidence inv (readPublicMessageSelected host selected)
+  messageCommandWithRead host evidence inv selected
 
 structure SetupEvidence where
   fault : Option Release.SetupFault := none

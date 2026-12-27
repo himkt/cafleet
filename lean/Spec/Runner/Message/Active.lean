@@ -35,8 +35,6 @@ theorem resolveNotificationWrite_validated_advance (projection : MessageProjecti
     (owner : authority.owner = state.scenario.owner) (authorized : checked.reservation = active.reservation)
     (target : active.reservation.recipient = projection.key.recipient) (positive : 0 < active.reservation.id)
     (priorRows : ∃ appended, state.queued = checked.rows ++ appended)
-    (covered : ∀ row ∈ Messaging.sqlQueue active.reservation.recipient state.queued,
-      row.createdAt ∈ projection.creationTimestamps)
     (stage : write.stage = .literal)
     (addressed : write.target = .message ⟨projection.key, active.reservation.id⟩)
     (valid : ∃ next, active.write.advance write result = .ok next)
@@ -49,7 +47,7 @@ theorem resolveNotificationWrite_validated_advance (projection : MessageProjecti
     exact Queue.validate_append added checked.reservation checked.validated
   have logged := fun next sameReservation effective => notificationRecord_advance projection state turn id write result
     active next running unfenced idleAccounting inProgress sameReservation effective database recipient authority checked
-    owner authorized target positive priorRows covered stage addressed effectHistory
+    owner authorized target positive priorRows stage addressed effectHistory
   refine resolveNotificationWrite_advance projection state turn active id write result _ addressed valid logged ?_ ?_
   · intro next _
     let completed := { active with write := next, effective := true }
@@ -58,7 +56,7 @@ theorem resolveNotificationWrite_validated_advance (projection : MessageProjecti
       simp [written, completed, notificationRecord, recordWrite, journal, State.messagePhase, running, unfenced,
         idleAccounting]
     exact completeNotification_advance projection written turn completed _ database.symm recipient.symm target
-      running unfenced phase validated covered
+      running unfenced phase validated
   · intro unknown stopped
     let updated := { active with effective := active.effective || (⟨id, write, result⟩ : WriteRecord).possiblyEffective }
     let written := notificationRecord state turn id write result updated
@@ -66,7 +64,7 @@ theorem resolveNotificationWrite_validated_advance (projection : MessageProjecti
       obtain ⟨pin, installed, same⟩ := frozen
       simp [installed, same]
     apply stopNotification_advance projection written turn updated unknown database.symm recipient.symm target running
-      unfenced idleAccounting rfl pinned validated covered
+      unfenced idleAccounting rfl pinned validated
     intro possible _
     have effective := stopped_unknown_effect active.write write result id (possible ▸ stopped)
     simp [updated, effective]
@@ -82,8 +80,6 @@ theorem resolveNotificationWrite_authorized_advance (projection : MessageProject
     (recipient : projection.key.recipient = state.scenario.recipient)
     (target : active.reservation.recipient = projection.key.recipient)
     (authority : state.literalAuthority id active)
-    (covered : ∀ row ∈ Messaging.sqlQueue active.reservation.recipient state.queued,
-      row.createdAt ∈ projection.creationTimestamps)
     (stage : write.stage = .literal) (sameTarget : write.target = active.write.target)
     (attempt : write.attempt = active.write.attempt) (offset : write.offset = active.write.offset)
     (bytes : write.bytes = active.write.literal.bytes.drop active.write.offset)
@@ -102,7 +98,7 @@ theorem resolveNotificationWrite_authorized_advance (projection : MessageProject
   have positive := (checked.snapshot checked.reservation.recipient).generated row member
   rw [exactId, authorized] at positive
   exact resolveNotificationWrite_validated_advance projection state turn active id write result running unfenced
-    idleAccounting inProgress frozen database recipient issued checked owner authorized target positive priorRows covered
+    idleAccounting inProgress frozen database recipient issued checked owner authorized target positive priorRows
     stage (sameTarget.trans addressed) (activeWrite_advance_valid active.write write result sameTarget stage attempt offset bytes valid)
     effectHistory
 
@@ -117,9 +113,7 @@ theorem lateLiteral_advance (projection : MessageProjection) (state : State) (tu
     (operation : reply.request = .ptyWrite write) (waiting : (reply.id, reply.request) ∈ state.awaiting)
     (target : write.target = .message notificationDestination) (stage : write.stage = .literal)
     (observed : writeResult reply.response = some result) (valid : turn.validReplySupply = true)
-    (present : reply ∈ turn.replies)
-    (covered : ∀ row ∈ Messaging.sqlQueue state.scenario.recipient state.queued,
-      row.createdAt ∈ projection.creationTimestamps) :
+    (present : reply ∈ turn.replies) :
     let filtered := { state with awaiting := state.awaiting.filter (· != (reply.id, reply.request)) }
     ∃ active, filtered.notification = some active ∧ projection.Advance filtered
       (resolveNotificationWrite filtered turn active reply.id write result).1 := by
@@ -129,8 +123,6 @@ theorem lateLiteral_advance (projection : MessageProjection) (state : State) (tu
   obtain ⟨pin, frozen, exactReservation⟩ := coherent.activeFrozen active installed
   have activeRecipient := (lineage.frozenValid pin frozen).1
   rw [exactReservation] at activeRecipient
-  have localCoverage : ∀ row ∈ Messaging.sqlQueue active.reservation.recipient state.queued,
-      row.createdAt ∈ projection.creationTimestamps := by simpa only [activeRecipient] using covered
   let projectedDestination : MessageTarget := ⟨projection.key, active.reservation.id⟩
   have projected : state.previewTarget active.reservation = projectedDestination := by
     simp only [State.previewTarget, projectedDestination]
@@ -153,7 +145,7 @@ theorem lateLiteral_advance (projection : MessageProjection) (state : State) (tu
   exact ⟨active, installed,
     resolveNotificationWrite_authorized_advance projection _ turn active reply.id write result running unfenced idle
       installed ⟨pin, frozen, exactReservation⟩ database recipient (activeRecipient.trans recipient.symm)
-      authority localCoverage stage pinned.target pinned.attempt pinned.offset pinned.bytes addressed resultMatches effective⟩
+      authority stage pinned.target pinned.attempt pinned.offset pinned.bytes addressed resultMatches effective⟩
 
 attribute [spec_entry] lateLiteral_advance
 

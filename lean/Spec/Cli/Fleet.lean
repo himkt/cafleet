@@ -529,7 +529,6 @@ private def createdOutput (created : Broker.CreatedFleet) (json : Bool) : Format
       ("mux_window_id", textOrNull (placement.pane.map (·.windowId))),
       ("mux_window_name", textOrNull (placement.pane.map (·.windowName))),
       ("window_ordinal", .num (Lean.JsonNumber.fromInt placement.ordinal)),
-      ("column_side", .str (if placement.side == .left then "left" else "right")),
       ("mux_pane_id", textOrNull (placement.pane.map (·.paneId))),
       ("coding_agent", .str placement.agent), ("created_at", .str placement.createdAt)]
     .json (.obj [("fleet_id", .num (Lean.JsonNumber.fromInt fleet.id)),
@@ -781,6 +780,8 @@ private def cleanupMember (server : Server) (deadline started : Nat)
   let member := placement.member
   let some pane := placement.paneId | throw (Failure.missingEvidence "concrete member pane")
   let some window := placement.windowId | throw (Failure.missingEvidence "concrete member window")
+  unless placement.backend == Multiplexer.token server.kind && placement.server == server.selector do
+    throw (Failure.app s!"pane {pane} belongs to a different registered multiplexer server")
   Cli.request "revalidate member before cleanup" [toString member]
   let mut pinned ← target.revalidate evidence.reads.beforeCleanup "before cleanup"
   scope
@@ -800,7 +801,7 @@ private def cleanupMember (server : Server) (deadline started : Nat)
   let _ ← pinned.revalidate evidence.reads.beforeClose "before pane close"
   scope
   let (close, trace) ← appResult (Multiplexer.runOperation started evidence.close
-    (Multiplexer.closePane server (some deadline) pane))
+    (Multiplexer.closeOwnedPane server (some deadline) ⟨placement.session, window, pane⟩ quoteExtra))
   for request in trace.requests do Cli.request "multiplexer command" request.argv
   for diagnostic in trace.diagnostics do Cli.emitStderr (diagnostic ++ "\n").toUTF8
   let _ ← appResult (close.mapError fun error =>
@@ -813,13 +814,21 @@ private def cleanupMember (server : Server) (deadline started : Nat)
   unless deleted do throw (Failure.app s!"pane {pane} was closed, but deregistration changed no rows")
   modify fun state => { state with storage := updated }
   Cli.record (.commit "member deregistration")
-  let (restored, restoreTrace) ← appResult (Multiplexer.runOperation trace.now evidence.restore
-    (Multiplexer.restoreWindow server (some deadline) window quoteExtra))
-  for request in restoreTrace.requests do Cli.request "multiplexer command" request.argv
-  let warnings := match restored with
-    | .ok () => []
-    | .error cause => [s!"Member {member} was deregistered; optional layout restoration failed: {cause.render}"]
-  return (restoreTrace.now, restoreTrace.diagnostics ++ warnings)
+  let bound := target.member.placement
+  let warning := fun cause => s!"Member {member} was deregistered; optional layout restoration failed: {cause}"
+  let restored := do
+    let placed ← Backend.orError bound.pane "member has no concrete pane"
+    let survivors ← Member.survivingWindow target.member.member.fleet member bound placed updated
+    Multiplexer.runOperation trace.now evidence.restore
+      (Multiplexer.restoreWindow server (some deadline) survivors quoteExtra)
+  match restored with
+  | .error cause => return (trace.now, [warning cause])
+  | .ok (result, restoreTrace) =>
+    for request in restoreTrace.requests do Cli.request "multiplexer command" request.argv
+    let warnings := match result with
+      | .ok () => []
+      | .error cause => [warning cause.render]
+    return (restoreTrace.now, restoreTrace.diagnostics ++ warnings)
 
 private def concrete (db : Storage.Rows) (fleet : Int) : List Storage.PlacementRow :=
   (db.placements.filter fun placement => placement.paneId.isSome &&

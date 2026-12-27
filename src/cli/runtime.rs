@@ -393,7 +393,7 @@ mod tests {
                 "stage":stage,"output_seq":null,"reason":reason
             });
             let mut host = PermissionReplyHost {
-                envelope: Some(json!({"protocol_version":2,"result":{
+                envelope: Some(json!({"protocol_version":3,"result":{
                     "kind":"permission_response","response":response
                 }})),
                 decoder_error: None,

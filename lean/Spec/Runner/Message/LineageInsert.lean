@@ -1,6 +1,5 @@
 import Spec.Runner.Coherence
 import Spec.Runner.Message.Lineage
-import Spec.Runner.TimestampCoverage
 
 namespace Runner
 
@@ -80,51 +79,5 @@ private theorem insertMessage_append_subset (state : State) (turn : Turn) (row :
       · have same : candidate = row := List.mem_singleton.mp (firstSubset earlier)
         simp [same]
       · exact List.mem_cons_of_mem _ (restSubset later)
-
-@[spec_entry] theorem foldl_insertMessage_creationCovered (turn : Turn) (rows : List Storage.MessageRow)
-    (initial : State × List Effect) (covered : CreationCovered timestamps initial.1.queued)
-    (incoming : CreationCovered timestamps rows) :
-    CreationCovered timestamps (rows.foldl (fun accumulated row =>
-      let emitted := insertMessage accumulated.1 turn row
-      (emitted.1, accumulated.2 ++ emitted.2)) initial).1.queued := by
-  obtain ⟨appended, origin, subset⟩ := foldl_insertMessage_append_subset turn rows initial
-  rw [origin]
-  intro row member
-  rcases List.mem_append.mp member with old | new
-  · exact covered row old
-  · exact incoming row (subset new)
-
-@[spec_entry] theorem prepareTransport_beforeReplies_creationCovered (state : State) (turn : Turn)
-    (reopened : CreationCovered timestamps (reopen state turn).1.queued)
-    (incoming : CreationCovered timestamps turn.inserts) :
-    let opening := reopen state turn
-    let housekeeping := serviceHousekeeping opening.1 turn
-    let output := ingest housekeeping.1 turn
-    let observed := if observedLost output.1 turn then
-      { output.1 with input := InputService.retire output.1.input } else output.1
-    let inserted := turn.inserts.foldl (fun accumulated row =>
-      let emitted := insertMessage accumulated.1 turn row
-      (emitted.1, accumulated.2 ++ emitted.2)) (observed, [])
-    CreationCovered timestamps (if opening.1.processLost then opening.1 else inserted.1).queued := by
-  let opening := reopen state turn
-  let housekeeping := serviceHousekeeping opening.1 turn
-  let output := ingest housekeeping.1 turn
-  let observed := if observedLost output.1 turn then
-    { output.1 with input := InputService.retire output.1.input } else output.1
-  have housed : CreationCovered timestamps housekeeping.1.queued := by
-    unfold housekeeping serviceHousekeeping
-    split
-    · exact reopened
-    · split <;> exact reopened
-  have ready : CreationCovered timestamps observed.queued := by
-    unfold observed
-    split <;> exact housed
-  let inserted := turn.inserts.foldl (fun accumulated row =>
-    let emitted := insertMessage accumulated.1 turn row
-    (emitted.1, accumulated.2 ++ emitted.2)) (observed, [])
-  change CreationCovered timestamps (if opening.1.processLost then opening.1 else inserted.1).queued
-  split
-  · exact reopened
-  · exact foldl_insertMessage_creationCovered turn turn.inserts (observed, []) ready incoming
 
 end Runner

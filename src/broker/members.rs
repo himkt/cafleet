@@ -4,7 +4,6 @@ use crate::broker::MemberStatus;
 use crate::broker::Placement;
 use crate::broker::RegisteredMember;
 use crate::error::CafleetError;
-use crate::multiplexer::layout::{ColumnMember, ColumnSide};
 use crate::time::now_stamp;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
@@ -27,7 +26,6 @@ pub(crate) struct NewPlacement {
     pub(crate) backend: String,
     pub(crate) mux_session: String,
     pub(crate) window_ordinal: i64,
-    pub(crate) column_side: ColumnSide,
     pub(crate) coding_agent: String,
     pub(crate) mux_server: String,
     pub(crate) pane: Option<PlacementPane>,
@@ -45,7 +43,6 @@ impl NewPlacement {
             backend,
             mux_session,
             window_ordinal: 0,
-            column_side: ColumnSide::Left,
             coding_agent,
             mux_server,
             pane: Some(pane),
@@ -59,9 +56,6 @@ pub(crate) struct OccupiedWindow {
     pub(crate) window_ordinal: i64,
     pub(crate) mux_window_id: String,
     pub(crate) mux_window_name: String,
-    pub(crate) left: Vec<ColumnMember>,
-    pub(crate) right: Vec<ColumnMember>,
-    /// Every pane of the window, both columns, in registry order.
     pub(crate) panes: Vec<String>,
 }
 
@@ -79,51 +73,50 @@ pub(crate) fn concrete_occupancy(
     fleet_id: i64,
 ) -> Result<Vec<OccupiedWindow>, CafleetError> {
     let mut stmt = conn.prepare(
-        "SELECT p.window_ordinal, p.mux_window_id, p.mux_window_name, p.column_side, p.mux_pane_id, p.coding_agent
+        "SELECT p.window_ordinal, p.mux_window_id, p.mux_window_name, p.mux_pane_id,
+                p.backend=d.backend AND p.mux_session=d.mux_session AND p.mux_server=d.mux_server
          FROM members m JOIN fleets f ON f.fleet_id=m.fleet_id
          JOIN member_placements p ON p.member_id=m.member_id
+         JOIN member_placements d ON d.member_id=f.director_member_id
          WHERE m.fleet_id=?1 AND m.status='active' AND p.mux_pane_id IS NOT NULL
            AND f.director_member_id IS NOT m.member_id
          ORDER BY p.window_ordinal, m.member_id",
     )?;
     let rows = stmt.query_map([fleet_id], |row| {
-        let field = "member_placements.coding_agent";
-        let value: String = crate::db::column(row, 5, field)?;
-        let backend = crate::coding_agent::coding_agent(&value).ok_or_else(|| {
-            crate::db::invalid_column(5, rusqlite::types::Type::Text, field, value)
-        })?;
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
-            row.get::<_, ColumnSide>(3)?,
-            ColumnMember {
-                pane: row.get(4)?,
-                backend,
-            },
+            row.get::<_, String>(3)?,
+            row.get::<_, bool>(4)?,
         ))
     })?;
     let mut windows: Vec<OccupiedWindow> = Vec::new();
     for row in rows {
-        let (window_ordinal, mux_window_id, mux_window_name, side, member) = row?;
+        let (window_ordinal, mux_window_id, mux_window_name, pane, session_matches) = row?;
+        if !session_matches {
+            return Err(CafleetError::App(format!(
+                "window {mux_window_id} (ordinal {window_ordinal}) has a member outside the registered fleet session; inspect the placement with cafleet doctor"
+            )));
+        }
         if windows.last().map(|window| window.window_ordinal) != Some(window_ordinal) {
             windows.push(OccupiedWindow {
                 window_ordinal,
-                mux_window_id,
+                mux_window_id: mux_window_id.clone(),
                 mux_window_name,
-                left: Vec::new(),
-                right: Vec::new(),
                 panes: Vec::new(),
             });
         }
         let window = windows
             .last_mut()
             .expect("the row's window was just pushed");
-        window.panes.push(member.pane.clone());
-        match side {
-            ColumnSide::Left => window.left.push(member),
-            ColumnSide::Right => window.right.push(member),
+        if window.mux_window_id != mux_window_id {
+            return Err(CafleetError::App(format!(
+                "window ordinal {window_ordinal} names both {} and {mux_window_id}; inspect the placement with cafleet doctor",
+                window.mux_window_id
+            )));
         }
+        window.panes.push(pane);
     }
     Ok(windows)
 }
@@ -188,16 +181,15 @@ pub(super) fn insert_placement_row(
     let pane = placement.pane.as_ref();
     conn.execute(
         "INSERT INTO member_placements
-         (member_id, mux_session, mux_window_id, mux_window_name, window_ordinal, column_side,
+         (member_id, mux_session, mux_window_id, mux_window_name, window_ordinal,
           mux_pane_id, backend, mux_server, coding_agent)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             member_id,
             placement.mux_session,
             pane.map(|pane| &pane.mux_window_id),
             pane.map(|pane| &pane.mux_window_name),
             placement.window_ordinal,
-            placement.column_side.as_str(),
             pane.map(|pane| &pane.mux_pane_id),
             placement.backend,
             placement.mux_server,
@@ -370,7 +362,6 @@ pub(crate) mod test_support {
             backend: "tmux".into(),
             mux_session: "main".into(),
             window_ordinal: 0,
-            column_side: ColumnSide::Right,
             coding_agent: "claude".into(),
             mux_server: "/nonexistent/cafleet-test/tmux.sock".into(),
             pane: pane.map(|id| PlacementPane {
@@ -382,10 +373,7 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn director_new_placement(pane: &str) -> NewPlacement {
-        NewPlacement {
-            column_side: ColumnSide::Left,
-            ..placement(Some(pane))
-        }
+        placement(Some(pane))
     }
 
     pub(crate) fn register_in_slot(
@@ -393,12 +381,10 @@ pub(crate) mod test_support {
         fleet: i64,
         name: &str,
         window_ordinal: i64,
-        column_side: ColumnSide,
         concrete: Option<(&str, &str, &str)>,
     ) -> i64 {
         let placement = NewPlacement {
             window_ordinal,
-            column_side,
             pane: concrete.map(|(window_id, window_name, pane_id)| PlacementPane {
                 mux_window_id: window_id.into(),
                 mux_window_name: window_name.into(),
@@ -471,7 +457,7 @@ mod tests {
         let first = register(&mut conn, fleet, "first", Some("%3"));
         let pending = register(&mut conn, fleet, "pending", None);
         let second = register(&mut conn, fleet, "second", Some("%2"));
-        register_in_slot(&mut conn, fleet, "overflow", 1, ColumnSide::Left, None);
+        register_in_slot(&mut conn, fleet, "overflow", 1, None);
         let windows = concrete_occupancy(&conn, fleet).unwrap();
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0].panes, ["%3", "%2"]);
