@@ -577,13 +577,12 @@ theorem applyAccounting_rowEffect (state : State) (pending : Accounting) (reply 
   · exact .accounted committed updated
 
 def notificationOutputCurrent (state : State) : Bool :=
-  resizeOutputCurrent state &&
+  (Terminal.snapshot state.terminal).screenSeq == state.childOutputWatermark && resizeOutputCurrent state &&
     state.drainState.all fun drain => !drain.parserFenced && drain.observationRemainder.isNone
 
 def EnterAuthority.compare (authority : EnterAuthority) (state : State)
     (editor : Editor.Inspection) : ComposerComparison :=
-  if state.childOutputWatermark > authority.literalBoundary && notificationOutputCurrent state &&
-      (!authority.bracketed || editor.frame.bracketedPaste) then
+  if state.childOutputWatermark > authority.literalBoundary && notificationOutputCurrent state then
     editor.compareNotification s!"[cafleet #{authority.part.message} from #{authority.sender}]"
       authority.literal
   else .unreadable
@@ -593,9 +592,9 @@ def inspectOccupied (state : State) (due : Due) (editor : Editor.Inspection) : S
   | some occupied =>
     if due.occupied && occupied.savedClear && state.pending.isNone then
       { state with occupied := none, enter := none }
-    else if due.occupied && occupied.submittedAt.any (· < state.childOutputWatermark) &&
+    else if occupied.submittedAt.any (· < state.childOutputWatermark) &&
         notificationOutputCurrent state && editor.notificationCleared then
-      if state.pending.isSome then
+      if !due.occupied || state.pending.isSome then
         { state with occupied := some { occupied with savedClear := true } }
       else { state with occupied := none, enter := none }
     else if state.enter.any (fun authority => authority.compare state editor == .retained) then
@@ -732,7 +731,11 @@ def writeResult (response : Response) : Option WriteResult :=
 def recordWrite (state : State) (id : RequestId) (write : WriteRequest)
     (result : WriteResult) : State × WriteRecord :=
   let record : WriteRecord := ⟨id, write, result⟩
-  ({ state with writes := state.writes ++ [record] }, record)
+  let zero := write.stage == .literal && !record.possiblyEffective &&
+    state.notification.any (fun active => active.write.target == write.target && !active.effective)
+  ({ state with
+    writes := state.writes ++ [record]
+    attemptEvidence := if zero then none else state.attemptEvidence }, record)
 
 def abandonOutstandingStep (turn : Turn) (state : State) (entry : RequestId × Request) : State :=
   let (id, request) := entry
@@ -1083,7 +1086,8 @@ def serviceEnter (state : State) (turn : Turn) (due : Due) (editor : Editor.Insp
     !OuterInput.manualPending state.outer editor.frame.screenSeq &&
     state.outer.manualOutputBoundary.all (· < editor.frame.screenSeq)
   if !current || state.pending.isSome then return (state, [], false)
-  if authority.compare state editor != .complete then return (state, [], false)
+  if (authority.bracketed && !editor.frame.bracketedPaste) || authority.compare state editor != .complete then
+    return (state, [], false)
   if !turn.paneLocked || !requestDrainReady state turn || state.awaiting.any (fun entry =>
       match entry.2 with | .ptyWrite _ => true | _ => false) then return (state, [], true)
   let role := if state.scenario.role == .member then Detector.Role.member else .director
@@ -1596,7 +1600,8 @@ private def statusFacts (state : State) (turn : Turn) (drainedAtDecision : Bool)
   let editor := inspectEditor state
   let occupied := state.occupied.map (·.part.message)
   let staged := state.frozen.map (·.reservation.id)
-  let affected := (state.attemptEvidence.map (·.reservation.id)).or occupied
+  let affected := (state.attemptEvidence.map (·.reservation.id)).orElse fun _ => occupied.orElse fun _ =>
+    ((Messaging.sqlHead state.scenario.recipient state.queued).filter (fun row => 0 < row.previewTotal)).map (·.id)
   let pasteDisabled := state.scenario.backend == .codex && !editor.frame.bracketedPaste
   let nextFits := match state.frozen with
     | some frozen => (frozen.plan.literal frozen.reservation.written.toNat).any fun literal =>
@@ -1609,7 +1614,7 @@ private def statusFacts (state : State) (turn : Turn) (drainedAtDecision : Bool)
     storageAvailable := state.directorRelay.all (·.status.verified)
     paneBusy := turn.paneBusy
     draining := turn.drain.isSome && !drainedAtDecision && occupied.isNone
-    eligibleChat := editor.verifiedChat && !pasteDisabled && (!editor.queued || occupied.isSome)
+    eligibleChat := if occupied.isSome then editor.verifiedChat else editor.emptyChat && !pasteDisabled
     occupied
     nextFits
     pasteDisabled

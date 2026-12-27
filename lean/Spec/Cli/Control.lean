@@ -738,26 +738,31 @@ private def reconcileLocked (target : ReceiptTarget) (held : HeldControlLock)
     reference, toString held.deadline]
   let beforeSettlement ← appResult observed.beforeSettlement
   validateReceiptSnapshot target held afterQuery.atMs beforeSettlement
-  appResult (Runner.InputService.settlementCheck (settlementRow beforeSettlement.row.receipt.state)
-    (settlementRow r.state) selected observed.activeWriter observed.attemptLeasedOrAvailable)
   let receipt := beforeSettlement.row.receipt
-  let settlementAt ← if receipt.deferred.isSome && receipt.state == .accepted && selected != .submitted then
-    awaitSubmittedResult target held beforeSettlement observed
-  else pure beforeSettlement.atMs
-  appResult observed.commit
-  let updated := { beforeSettlement.row with
-    receipt := {beforeSettlement.row.receipt with state := settledState selected}
-    evidenceRef := some reference
-    updatedAt := stamp }
-  replaceInput r.runId updated
-  record (.commit "settle input")
+  let actual := settlementRow receipt.state
+  if let .settled _ := actual then replaceInput r.runId beforeSettlement.row
+  let replay ← liftExcept ((Runner.InputService.settlementCheck actual (settlementRow r.state)
+    selected observed.activeWriter observed.attemptLeasedOrAvailable).mapError fun cause => Failure.app cause (
+      match actual with
+      | .settled _ => contextLine (some r.runId) none (some id) (some row.operationKey)
+      | _ => ""))
+  let (settlementAt, updated) ← if replay then pure (beforeSettlement.atMs, beforeSettlement.row) else do
+    let atTime ← if Runner.InputService.needsSubmittedResult actual receipt.deferred.isSome selected then
+      awaitSubmittedResult target held beforeSettlement observed else pure beforeSettlement.atMs
+    appResult observed.commit
+    let updated := { beforeSettlement.row with
+      receipt := {receipt with state := settledState selected}
+      evidenceRef := some reference, updatedAt := stamp }
+    replaceInput r.runId updated
+    record (.commit "settle input")
+    pure (atTime, updated)
   let (acknowledgedAt, settledId) ← appResult observed.settledReply
   receiptTime settlementAt acknowledgedAt held.deadline
   if settledId != id then
     throw (Failure.app "receipt settlement acknowledgment has no matching durable settlement")
   let afterCommit ← appResult observed.afterCommit
   validateReceiptSnapshot target held acknowledgedAt afterCommit
-  if afterCommit.row != updated then
+  if afterCommit.row != updated || afterCommit.row.evidenceRef != some reference then
     throw (Failure.app "receipt settlement acknowledgment has no matching durable settlement")
   request "retire runner receipt" [runId, toString id, toString held.deadline]
   let (retiredAt, retiredId) ← appResult observed.retire
@@ -779,14 +784,16 @@ def reconcileInput (rows : Evidence) (row : InputRow) (disposition reference sta
     | "abandoned-uncertain" => pure .abandonedUncertain
     | _ => throw (Failure.usage "unknown input disposition")
   if blank reference then throw (Failure.usage "nonempty reconciliation evidence required")
-  if (inputStatus r.state).2.isSome then
-    let current := settlementRow r.state
-    appResult (Runner.InputService.settlementCheck current current selected false false)
-    return row
-  liftExcept ((ControlFrame.validateEvidenceReference reference).mapError Failure.usage)
   let state ← get
   let some run := state.runtime.find? (fun candidate => candidate.run.owner.runId == r.runId) |
     throw noLiveReceiptRunner
+  if (inputStatus r.state).2.isSome then
+    unless run.inputs.contains row do throw (Failure.app "receipt immutable input identity changed")
+    let current := settlementRow r.state
+    let _ ← liftExcept ((Runner.InputService.settlementCheck current current selected false false).mapError fun cause =>
+      Failure.app cause (contextLine (some r.runId) none (some id) (some row.operationKey)))
+    return row
+  liftExcept ((ControlFrame.validateEvidenceReference reference).mapError Failure.usage)
   let (placement, pane) ← liveControlTarget state.storage run.run noLiveReceiptRunner
   let some (_, observed) := rows.reconcile.find? (fun pair => pair.1 == id)
     | throw (Failure.missingEvidence s!"input {id} owner synchronization")
@@ -1295,10 +1302,18 @@ def execute (host : CommonHost) (evidence : Evidence) (inv : Invocation) : Execu
   | .inputShow | .inputReconcile =>
     let id := (← inv.requiredInteger "<INPUT_ID>").toNat
     let runtime := (← get).runtime
-    let some raw := runtime.findSome? (fun state => state.inputs.find? (fun row => row.receipt.id == id))
+    let some (run, raw) := runtime.findSome? (fun state =>
+        (state.inputs.find? (fun row => row.receipt.id == id)).map (state.run, ·))
       | throw (Failure.app s!"Input {id} not found"
           (if inv.command == .inputReconcile then contextLine none none (some id) else ""))
     let row ← if inv.command == .inputReconcile then do
+      let selected ← appResult (Config.selectDatabase host.environment host.release.version inv.databaseUrl)
+      let path ← appResult (Storage.databasePath selected.databaseURL)
+      let caller ← inv.requiredInteger "--from-member-id"
+      unless run.owner.database.canonicalPath == host.resolvePath (Storage.plainFilename path) &&
+          raw.receipt.runId == run.owner.runId && caller == Int.ofNat run.directorId do
+        throw (Failure.app "receipt database or owner identity changed"
+          (contextLine (some raw.receipt.runId) none (some id) (some raw.operationKey)))
       let disposition ← inv.requiredText "--disposition"
       let reference ← inv.requiredText "--evidence-ref"
       reconcileInput evidence raw disposition reference host.wallTime.stamp

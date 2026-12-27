@@ -333,9 +333,6 @@ fn recover_snapshot(
     if current.is_settled() {
         return completion(current, RecoveryOutcome::Recovered);
     }
-    with_database_deadline(conn, until, |conn| {
-        storage::settle_lost_deferred(conn, &current.owner())
-    })?;
     reconcile_retained_runtime(conn, current, pinned, lock, host, deadlines, until)
 }
 
@@ -382,25 +379,32 @@ impl RecoveryHost for NativeRecoveryHost {
     }
 }
 
-fn delivery_result_transition(
-    run_id: i64,
-    event_seq: i64,
-    receipt: &storage::UnpublishedDeliveryResult,
-    observed_at: String,
-    evidence_json: Value,
-) -> ObservedTransition {
-    let &(input_id, stage, cause) = receipt;
-    ObservedTransition {
-        run_id,
-        event_seq,
-        episode_seq: None,
-        kind: RuntimeEventKind::InputDeliveryResult,
-        classification: None,
-        observed_at,
-        evidence_json,
-        close_reason: None,
-        cause_json: Some(storage::input_delivery_result_cause(input_id, stage, cause)),
+fn persist_results(
+    tx: &Connection,
+    run: &RunRecord,
+    results: impl IntoIterator<Item = storage::UnpublishedDeliveryResult>,
+    clock: &dyn crate::time::Clock,
+) -> Result<()> {
+    let evidence = storage::run_evidence(run, "runtime-recovery", 0)?;
+    for (event_seq, (input_id, stage, cause)) in (next_event_seq(tx, run)?..).zip(results) {
+        storage::persist_transition_in_transaction(
+            tx,
+            run,
+            &ObservedTransition {
+                run_id: run.run_id,
+                event_seq,
+                episode_seq: None,
+                kind: RuntimeEventKind::InputDeliveryResult,
+                classification: None,
+                observed_at: clock.wall_stamp(),
+                evidence_json: evidence.clone(),
+                close_reason: None,
+                cause_json: Some(storage::input_delivery_result_cause(input_id, stage, cause)),
+            },
+            PersistenceMode::Recovery,
+        )?;
     }
+    Ok(())
 }
 
 fn reconcile_missing_runtime(
@@ -422,68 +426,54 @@ fn reconcile_missing_runtime(
         if !matches!(recovery_paths(&tx, &current)?, Err(rechecked) if rechecked == loss) {
             return completion(current, RecoveryOutcome::LiveOrUnreachable);
         }
-        let established = terminal_outcome(&tx, &current)?;
+        let (target, transitions) = recovery_loss(&tx, &current, true, clock)?;
         let run = advance_recovery_owner(&tx, &current, process)?;
-        let mut report = completion(run.clone(), RecoveryOutcome::Recovering)?.report;
+        let mut report = completion(run.clone(), RecoveryOutcome::Recovered)?.report;
         report
             .cleanup_diagnostics
             .push(json!("runtime_path_missing"));
-        tx.execute(
-            "UPDATE member_runs SET cleanup_diagnostics_json=?1 WHERE run_id=?2",
-            params![
-                serde_json::to_string(&report.cleanup_diagnostics).map_err(io_error)?,
-                run.run_id
-            ],
-        )?;
-        let target = match established {
-            Some(status) => status,
-            None => {
-                let first = next_event_seq(&tx, &run)?;
-                for transition in loss_transitions(&tx, &run, first, true, clock)? {
-                    let (_, inserted) = storage::persist_transition_in_transaction(
-                        &tx,
-                        &run,
-                        &transition,
-                        PersistenceMode::Recovery,
-                    )?;
-                    ensure(inserted, "missing-path recovery requires fresh transitions")?;
-                }
-                RunStatus::Lost
-            }
-        };
-        storage::settle_lost_deferred_in_transaction(&tx, &run)?;
-        let unpublished = storage::unpublished_delivery_results(&tx, run.run_id)?;
-        if !unpublished.is_empty() {
-            let evidence = storage::run_evidence(&run, "runtime-recovery", 0)?;
-            for (event_seq, receipt) in (next_event_seq(&tx, &run)?..).zip(unpublished) {
-                let transition = delivery_result_transition(
-                    run.run_id,
-                    event_seq,
-                    &receipt,
-                    clock.wall_stamp(),
-                    evidence.clone(),
-                );
-                storage::persist_transition_in_transaction(
-                    &tx,
-                    &run,
-                    &transition,
-                    PersistenceMode::Recovery,
-                )?;
-            }
+        for transition in transitions {
+            persist_recovery_transition(&tx, &run, &transition)?;
         }
-        tx.execute("UPDATE member_runs SET status=?1,cleanup_state='complete',ended_at=COALESCE(ended_at,?2) WHERE run_id=?3",
-            params![target.as_str(),clock.wall_stamp(),run.run_id])?;
-        let run = storage::get_run(&tx, run.run_id)?;
+        storage::settle_lost_deferred_in_transaction(&tx, &run)?;
+        persist_results(
+            &tx,
+            &run,
+            storage::unpublished_delivery_results(&tx, run.run_id)?,
+            clock,
+        )?;
+        let run = finish_recovery_rows(&tx, &run, &report, target, &clock.wall_stamp())?;
         check_deadline(clock.now(), until)?;
         tx.commit()?;
-        report.outcome = RecoveryOutcome::Recovered;
         report.status = run.status;
         Ok(RecoveryCompletion { report, run })
     })
 }
 
+fn finish_recovery_rows(
+    tx: &Transaction<'_>,
+    run: &RunRecord,
+    report: &RecoveryReport,
+    target: RunStatus,
+    ended_at: &str,
+) -> Result<RunRecord> {
+    tx.execute("UPDATE member_runs SET status=?1,cleanup_state='complete',ended_at=COALESCE(ended_at,?2),cleanup_diagnostics_json=?3 WHERE run_id=?4 AND owner_epoch=?5",
+        params![target.as_str(),ended_at,serde_json::to_string(&report.cleanup_diagnostics).map_err(io_error)?,run.run_id,run.owner_epoch])?;
+    storage::get_run(tx, run.run_id)
+}
+
 fn next_event_seq(conn: &Connection, run: &RunRecord) -> Result<i64> {
     Ok(storage::latest_event_seq(conn, run.run_id)?.unwrap_or(0) + 1)
+}
+
+fn persist_recovery_transition(
+    tx: &Connection,
+    run: &RunRecord,
+    transition: &ObservedTransition,
+) -> Result<()> {
+    let (_, inserted) =
+        storage::persist_transition_in_transaction(tx, run, transition, PersistenceMode::Recovery)?;
+    ensure(inserted, "recovery requires a fresh transition")
 }
 
 fn reconcile_retained_runtime(
@@ -519,43 +509,42 @@ fn reconcile_retained_runtime(
         Err(cause) => Err(cause),
     }
 }
-fn refresh(conn: &mut Connection, result: &mut RecoveryCompletion, until: Instant) -> Result<()> {
-    result.run = with_database_deadline(conn, until, |conn| {
-        storage::get_run(conn, result.run.run_id)
-    })?;
-    result.report.status = result.run.status;
-    Ok(())
-}
-fn persist(
+fn persist_owned<T>(
     conn: &mut Connection,
-    result: &mut RecoveryCompletion,
-    transition: &ObservedTransition,
+    run: &RunRecord,
     host: &mut impl RecoveryHost,
     until: Instant,
-) -> Result<()> {
-    with_database_deadline(conn, until, |conn| {
-        storage::persist_transition(
-            conn,
-            &result.run.owner(),
-            transition,
-            PersistenceMode::Recovery,
-        )
+    publish: impl FnOnce(&Transaction<'_>, &RunRecord) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    let clock = host.clock();
+    let result = with_database_deadline(conn, until, |conn| {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current = storage::validate_owner(&tx, &run.owner())?;
+        let result = publish(&tx, &current)?;
+        if result.is_some() {
+            check_deadline(clock.now(), until)?;
+            tx.commit()?;
+        }
+        Ok(result)
     })?;
-    refresh(conn, result, until)?;
-    check_deadline(host.clock().now(), until)?;
     #[cfg(test)]
-    host.checkpoint(RecoveryBoundary::AfterCommit, &result.run, until)?;
-    Ok(())
+    if result.is_some() {
+        host.checkpoint(RecoveryBoundary::AfterCommit, run, until)?;
+    }
+    check_deadline(clock.now(), until)?;
+    Ok(result)
 }
-fn loss_transitions(
+fn recovery_loss(
     conn: &Connection,
     run: &RunRecord,
-    first: i64,
     missing: bool,
     clock: &dyn crate::time::Clock,
-) -> Result<Vec<ObservedTransition>> {
+) -> Result<(RunStatus, Vec<ObservedTransition>)> {
+    if let Some(status) = terminal_outcome(conn, run)? {
+        return Ok((status, Vec::new()));
+    }
     let snapshot = storage::runtime_snapshot(conn, run.run_id)?;
-    let mut next = first;
+    let mut next = next_event_seq(conn, run)?;
     let now = clock.wall_stamp();
     let mut transitions = Vec::new();
     if let Some(interaction_id) = snapshot.current_interaction_id {
@@ -594,32 +583,31 @@ fn loss_transitions(
             RuntimeCauseKind::MonitorLost
         }.as_str()})),
     });
-    Ok(transitions)
+    Ok((RunStatus::Lost, transitions))
 }
 fn publish_delivery_results(
     conn: &mut Connection,
-    result: &mut RecoveryCompletion,
+    run: &RunRecord,
     host: &mut impl RecoveryHost,
     until: Instant,
-) -> Result<()> {
-    let (unpublished, first) = with_database_deadline(conn, until, |conn| {
-        Ok((
-            storage::unpublished_delivery_results(conn, result.run.run_id)?,
-            next_event_seq(conn, &result.run)?,
-        ))
+) -> Result<bool> {
+    let clock = host.clock();
+    let remaining = persist_owned(conn, run, host, until, |tx, run| {
+        storage::settle_lost_deferred_in_transaction(tx, run)?;
+        let mut results = storage::unpublished_delivery_results(tx, run.run_id)?.into_iter();
+        let Some(first) = results.next() else {
+            return Ok(None);
+        };
+        persist_results(tx, run, [first], clock.as_ref())?;
+        Ok(Some(results))
     })?;
-    let evidence = storage::run_evidence(&result.run, "runtime-recovery", 0)?;
-    for (event_seq, receipt) in (first..).zip(&unpublished) {
-        let transition = delivery_result_transition(
-            result.run.run_id,
-            event_seq,
-            receipt,
-            host.clock().wall_stamp(),
-            evidence.clone(),
-        );
-        persist(conn, result, &transition, host, until)?;
+    let settled = remaining.is_some();
+    for receipt in remaining.into_iter().flatten() {
+        persist_owned(conn, run, host, until, |tx, run| {
+            persist_results(tx, run, [receipt], clock.as_ref()).map(Some)
+        })?;
     }
-    Ok(())
+    Ok(settled)
 }
 fn terminal_outcome(conn: &Connection, run: &RunRecord) -> Result<Option<RunStatus>> {
     let terminal: Option<String> = conn.query_row(
@@ -648,26 +636,15 @@ fn perform(
     #[cfg(test)]
     host.checkpoint(RecoveryBoundary::AfterTakeover, &result.run, until)?;
     let mut descriptor = RecoveryDescriptor::pin(conn, &result.run, &lock, until, &*host.clock())?;
-    let existing = with_database_deadline(conn, until, |conn| terminal_outcome(conn, &result.run))?;
-    let target = match existing {
-        Some(status) => status,
-        None => {
-            let transitions = with_database_deadline(conn, until, |conn| {
-                loss_transitions(
-                    conn,
-                    &result.run,
-                    next_event_seq(conn, &result.run)?,
-                    false,
-                    &*host.clock(),
-                )
-            })?;
-            for transition in transitions {
-                persist(conn, result, &transition, host, until)?;
-            }
-            RunStatus::Lost
-        }
-    };
-    publish_delivery_results(conn, result, host, until)?;
+    let (target, transitions) = with_database_deadline(conn, until, |conn| {
+        recovery_loss(conn, &result.run, false, &*host.clock())
+    })?;
+    for transition in transitions {
+        persist_owned(conn, &result.run, host, until, |tx, run| {
+            persist_recovery_transition(tx, run, &transition).map(Some)
+        })?;
+    }
+    let settled = publish_delivery_results(conn, &result.run, host, until)?;
     let cleanup = host.cleanup_owned(&result.run, deadlines)?;
     for diagnostic in &cleanup.diagnostics {
         result.report.cleanup_diagnostics.push(json!(diagnostic));
@@ -698,10 +675,12 @@ fn perform(
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         check_snapshot(&tx, &result.run, pinned)?;
         lock.validate(&tx, &result.run.owner())?;
-        storage::validate_owner(&tx, &result.run.owner())?;
-        tx.execute("UPDATE member_runs SET status=?1,cleanup_state='complete',ended_at=COALESCE(ended_at,?2),cleanup_diagnostics_json=?3 WHERE run_id=?4 AND owner_epoch=?5",
-            params![target.as_str(),host.clock().wall_stamp(),serde_json::to_string(&result.report.cleanup_diagnostics).map_err(io_error)?,result.run.run_id,result.run.owner_epoch])?;
-        let current = storage::get_run(&tx, result.run.run_id)?;
+        let owned = storage::validate_owner(&tx, &result.run.owner())?;
+        if !settled {
+            storage::settle_lost_deferred_in_transaction(&tx, &owned)?;
+        }
+        let current =
+            finish_recovery_rows(&tx, &owned, &result.report, target, &clock.wall_stamp())?;
         check_deadline(host.clock().now(), until)?;
         tx.commit()?;
         Ok(current)
@@ -1155,7 +1134,7 @@ mod tests {
             } else {
                 case.release();
             }
-            let reader = case.fixture.reopen();
+            let reader = Connection::open(case.fixture.conn.path().unwrap()).unwrap();
             let run_id = case.fixture.run.run_id;
             let before = rows(&reader);
             let faults = [
@@ -1215,69 +1194,63 @@ mod tests {
                 }
                 case.refresh();
             }
-            for _ in 0..2 {
-                let report = case.recover(&mut new_host()).expect(path);
-                assert_eq!(report.status, RunStatus::Lost, "{path}");
-                case.refresh();
-                let conn = &case.fixture.conn;
-                let row = storage::get_input(conn, queued).unwrap();
-                assert_eq!(row.state, InputState::Settled, "{path}");
-                assert_eq!(row.disposition, Some(NotSubmitted), "{path}");
-                assert_eq!(
-                    row.delivery_reason.as_deref(),
-                    Some("runner_lost"),
-                    "{path}"
-                );
-                let prior = storage::get_input(conn, stopped).unwrap();
-                assert_eq!(
-                    prior.delivery_reason.as_deref(),
-                    Some("runner_stopped"),
-                    "{path}"
-                );
-                for id in [queued, stopped, published, attempted] {
-                    assert_one_inbox_result(conn, &case.fixture.run, id);
-                }
-                let replayed: Vec<_> = events(&case)
-                    .into_iter()
-                    .map(|view| view.event)
-                    .filter(|event| event.kind == RuntimeEventKind::InputDeliveryResult)
-                    .collect();
-                assert_eq!(replayed.len(), 4, "{path}");
-                assert_eq!(replayed[0], original, "{path}");
-                assert_eq!(
-                    replayed
-                        .iter()
-                        .map(|event| event.payload_json["input_id"].as_i64().unwrap())
-                        .collect::<Vec<_>>(),
-                    [published, queued, stopped, attempted],
-                    "{path}"
-                );
-                assert_eq!(
-                    broker::get_message(conn, message_id).unwrap(),
-                    original_message,
-                    "{path}"
-                );
-                let result = replayed
-                    .iter()
-                    .find(|event| event.payload_json["input_id"] == attempted)
-                    .expect(path);
-                assert_eq!(result.payload_json["stage"], "unknown", "{path}");
-                assert_eq!(
-                    result.payload_json["cause"],
-                    json!({"kind":"short_write"}),
-                    "{path}"
-                );
-                assert_eq!(
-                    result.payload_json["delivery"],
-                    json!({"status":"uncertain","method":"profile","reason":null}),
-                    "{path}"
-                );
-                assert_eq!(
-                    storage::get_input(conn, attempted).unwrap(),
-                    reconciled,
-                    "{path}"
-                );
+            let report = case.recover_after_release().expect(path);
+            assert_eq!(report.status, RunStatus::Lost, "{path}");
+            case.refresh();
+            let row = storage::get_input(&reader, queued).unwrap();
+            assert_eq!(row.state, InputState::Settled, "{path}");
+            assert_eq!(row.disposition, Some(NotSubmitted), "{path}");
+            assert_eq!(
+                row.delivery_reason.as_deref(),
+                Some("runner_lost"),
+                "{path}"
+            );
+            let prior = storage::get_input(&reader, stopped).unwrap();
+            assert_eq!(
+                prior.delivery_reason.as_deref(),
+                Some("runner_stopped"),
+                "{path}"
+            );
+            for id in [queued, stopped, published, attempted] {
+                assert_one_inbox_result(&reader, &case.fixture.run, id);
             }
+            let results: Vec<_> = events(&case)
+                .into_iter()
+                .map(|view| view.event)
+                .filter(|event| event.kind == RuntimeEventKind::InputDeliveryResult)
+                .collect();
+            let ids: Vec<_> = results
+                .iter()
+                .map(|event| event.payload_json["input_id"].as_i64().unwrap())
+                .collect();
+            assert_eq!(ids, [published, queued, stopped, attempted], "{path}");
+            assert_eq!(results[0], original, "{path}");
+            assert_eq!(
+                broker::get_message(&reader, message_id).unwrap(),
+                original_message,
+                "{path}"
+            );
+            let payload = &results[3].payload_json;
+            assert_eq!(
+                [&payload["stage"], &payload["cause"], &payload["delivery"]],
+                [
+                    &json!("unknown"),
+                    &json!({"kind":"short_write"}),
+                    &json!({"status":"uncertain","method":"profile","reason":null})
+                ],
+                "{path}"
+            );
+            assert_eq!(
+                storage::get_input(&reader, attempted).unwrap(),
+                reconciled,
+                "{path}"
+            );
+            let committed = rows(&reader);
+            assert_eq!(
+                case.recover(&mut new_host()).expect(path).status,
+                RunStatus::Lost
+            );
+            assert_eq!(rows(&reader), committed, "{path}");
         }
     }
 

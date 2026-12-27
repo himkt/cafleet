@@ -89,9 +89,12 @@ theorem activeWrite_complete_has_effect (active : ActiveWrite) (write : WriteReq
     · simp only [ActiveWrite.advance, empty, ite_true] at accepted
       split at accepted <;> (first | contradiction | cases accepted)
     · simp [WriteRecord.possiblyEffective, Nat.pos_of_ne_zero empty]
-  | failed | noIO =>
+  | failed =>
     simp only [ActiveWrite.advance] at accepted
     split at accepted <;> (first | contradiction | cases accepted)
+  | noIO =>
+    cases target : active.target <;> simp [ActiveWrite.advance, target] at accepted <;>
+      split at accepted <;> cases accepted
 
 def notificationRecord (state : State) (turn : Turn) (id : RequestId) (write : WriteRequest)
     (result : WriteResult) (next : Notification) : State :=

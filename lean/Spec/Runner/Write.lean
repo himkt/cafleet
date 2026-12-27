@@ -49,7 +49,9 @@ def ActiveWrite.advance (active : ActiveWrite) (request : WriteRequest) (result 
       request.offset ≠ active.offset || request.bytes ≠ active.literal.bytes.drop active.offset then
     throw "PTY result does not match the pinned literal and offset"
   match result with
-  | .noIO => return .pending active
+  | .noIO => return match active.target with
+    | .message _ => .stopped false
+    | _ => .pending active
   | .accepted count =>
     if count = 0 then return .pending active
     if request.bytes.length < count then throw "PTY accepted more bytes than requested"

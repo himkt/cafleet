@@ -900,15 +900,16 @@ def backoffMs (attempt : Nat) : Nat :=
 def writeDeadline (now : Nat) (shutdown : Option Nat) : Nat :=
   shutdown.elim (now + 5000) (min (now + 5000))
 
-def writeHoldsInput (writer : Writer) : Bool := writer.fenced || writer.gapStarted.isSome
+def writeHoldsInput (writer : Writer) : Bool :=
+  writer.fenced || writer.gapStarted.isSome || writer.writerDiagnostic.isSome
 
-def enqueue (writer : Writer) (now : Nat) (transition : Transition) : Writer × Bool :=
-  if writer.fenced || writer.gapStarted.isSome then (writer, false)
+def enqueue (writer : Writer) (now : Nat) (transition : Transition) (retained : Bool := false) : Writer × Bool :=
+  if writer.fenced || writer.writerDiagnostic.isSome || (writer.gapStarted.isSome && !retained) then (writer, false)
   else if writer.queue.length >= 64 then
     ({
       writer with
-      gapStarted := some now
-      gapCount := writer.gapCount + 1
+      gapStarted := writer.gapStarted <|> some now
+      gapCount := if writer.gapStarted.isSome then writer.gapCount + 1 else 1
       writerDiagnostic := some "runtime observation channel is full or unavailable"
     }, false)
   else ({writer with queue := writer.queue ++ [transition]}, true)
@@ -930,8 +931,6 @@ def writeRetry (w : Writer) (now : Nat) (diagnostic : String) : Except String Wr
     w with
     retryAt := now + backoffMs w.attempts
     attempts := w.attempts + 1
-    gapStarted := w.gapStarted <|> some now
-    gapCount := w.gapCount + 1
     writerDiagnostic := some message
   }
 
@@ -978,7 +977,7 @@ def serviceWriter (state : State) (writer : Writer) (context : Context) (now : N
   if now < writer.retryAt then throw "event writer retry is not due"
   let transition :: rest := writer.queue | throw "event writer has no transition to persist"
   let stopped := match transition.body with | .rejected .. => true | _ => false
-  let clearBackoff := {writer with queue := rest, attempts := 0, retryAt := 0}
+  let clearBackoff := {writer with queue := rest, attempts := 0, retryAt := 0, writerDiagnostic := none}
   match attemptWrite state context transition now (writeDeadline now shutdown) first with
   | .ok updated => return ⟨updated, clearBackoff, .commitNext, none⟩
   | .error failure =>
@@ -1014,26 +1013,41 @@ structure DiagnosticBuffer where
   retryAt : Nat
   deriving Repr
 
+private def Diagnostic.merge (before after : Diagnostic) : Diagnostic :=
+  {before with
+    count := before.count + after.count
+    firstAt := min before.firstAt after.firstAt
+    lastAt := max before.lastAt after.lastAt}
+
+private def mergeDiagnostic (entries : List Diagnostic) (next : Diagnostic) : List Diagnostic :=
+  match entries with
+  | [] => [next]
+  | held :: rest =>
+    if held.source == next.source && held.message == next.message then held.merge next :: rest
+    else held :: mergeDiagnostic rest next
+
+private def diagnosticCount (entries : List Diagnostic) : Nat :=
+  entries.foldl (fun sum e => sum + e.count) 0
+
+private def boundDiagnostics (entries : List Diagnostic) (dropped retryAt : Nat) : DiagnosticBuffer :=
+  let excess := entries.length - 32
+  ⟨entries.drop excess, dropped + diagnosticCount (entries.take excess), retryAt⟩
+
 def bufferDiagnostic (buffer : DiagnosticBuffer) (source message atTime : String) :
     Except String DiagnosticBuffer := do
   let clean ← diagnosticText message
-  let matchesKey := fun (e : Diagnostic) => e.source == source && e.message == clean
-  if buffer.entries.any matchesKey then
-    return {buffer with entries := buffer.entries.map (fun e =>
-      if matchesKey e then {e with count := e.count + 1, lastAt := atTime} else e)}
   let next : Diagnostic := ⟨source, clean, 1, atTime, atTime⟩
-  if buffer.entries.length < 32 then return {buffer with entries := buffer.entries ++ [next]}
-  match buffer.entries with
-  | [] => throw "full diagnostics buffer is empty"
-  | oldest :: rest => return {buffer with entries := rest ++ [next], dropped := buffer.dropped + oldest.count}
+  return boundDiagnostics (mergeDiagnostic buffer.entries next) buffer.dropped buffer.retryAt
 
 def flushDiagnostics (buffer : DiagnosticBuffer) (now : Nat)
-    (result : Except WriteFailure Unit) : DiagnosticBuffer :=
+    (result : Except WriteFailure Unit) (during : DiagnosticBuffer := ⟨[], 0, 0⟩) : DiagnosticBuffer :=
   match result with
-  | .ok () => ⟨[], 0, now⟩
+  | .ok () => {during with retryAt := now}
   | .error failure =>
-    if failure.transient then {buffer with retryAt := now + 1000}
-    else ⟨[], buffer.dropped + buffer.entries.foldl (fun sum e => sum + e.count) 0, now + 1000⟩
+    let dropped := buffer.dropped + during.dropped
+    if failure.transient then
+      boundDiagnostics (during.entries.foldl mergeDiagnostic buffer.entries) dropped (now + 1000)
+    else {during with dropped := dropped + diagnosticCount buffer.entries, retryAt := now + 1000}
 
 def diagnosticFlushDeadline (now : Nat) (shutdown : Option Nat) : Nat :=
   shutdown.elim (now + 500) (min (now + 500))
@@ -1059,7 +1073,7 @@ def persistDiagnostics (existing : List StoredDiagnostic) (nextId runId : Nat)
       row.runId == runId && row.item.source == addition.source && row.item.message == addition.message
     if rows.any same then
       rows := rows.map (fun row => if same row then
-        {row with item := {row.item with lastAt := addition.lastAt, count := row.item.count + addition.count}}
+        {row with item := row.item.merge addition}
         else row)
     else
       rows := rows ++ [⟨sequence, runId, addition⟩]

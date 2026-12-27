@@ -94,13 +94,16 @@ impl NativeIo<'_> {
         coordinator: &mut InputCoordinator,
         deadline: Instant,
     ) -> std::result::Result<InputDrain, InputFailure> {
-        coordinator.progress_with_manual(self.transport, |transport| {
+        coordinator.progress_with_manual(self.transport, |transport, occupied| {
             let (mut input, mut output) = self.terminal.endpoints().map_err(io_error)?;
             transport.quiesce_for_input(
                 &mut input,
                 self.pty,
                 &mut output,
-                &mut self.controller.observer(self.writer, self.clock),
+                &mut super::preview::OccupiedObserver::member(
+                    &mut self.controller.observer(self.writer, self.clock),
+                    occupied,
+                ),
                 deadline,
             )
         })
@@ -399,7 +402,8 @@ impl ShutdownHost for LiveShutdown<'_> {
                 transport.tick(&mut input, self.pty, &mut output, &mut observer)
             };
             let progress = match self.coordinator.as_mut() {
-                Some(coordinator) => coordinator.progress_with_manual(self.transport, tick)?,
+                Some(coordinator) => coordinator
+                    .progress_with_manual(self.transport, |transport, _| tick(transport))?,
                 None => tick(self.transport)?,
             };
             self.poll_shutdown()?;
@@ -1210,15 +1214,19 @@ impl RunnerLoop<'_> {
             }
         }
         let coordinator = started(&mut self.coordinator);
-        let progress = coordinator.progress_with_manual(native.transport, |transport| {
-            let (mut input, mut output) = native.terminal.endpoints().map_err(io_error)?;
-            transport.tick(
-                &mut input,
-                native.pty,
-                &mut output,
-                &mut native.controller.observer(native.writer, native.clock),
-            )
-        })?;
+        let progress =
+            coordinator.progress_with_manual(native.transport, |transport, occupied| {
+                let (mut input, mut output) = native.terminal.endpoints().map_err(io_error)?;
+                transport.tick(
+                    &mut input,
+                    native.pty,
+                    &mut output,
+                    &mut super::preview::OccupiedObserver::member(
+                        &mut native.controller.observer(native.writer, native.clock),
+                        occupied,
+                    ),
+                )
+            })?;
         native
             .controller
             .poll(&native.transport.snapshot(), native.writer, native.clock)?;
@@ -1425,15 +1433,14 @@ impl InputTurns {
             );
             return Ok(self.complete_client(result));
         }
-        let verify_until = coordinator.verification_deadline();
-        let drain_until = verify_until.map_or(deadline, |until| deadline.min(until));
-        let verification_expired = |now| verify_until.is_some_and(|until| now >= until);
-        let drain = (!verification_expired(io.clock().now()))
+        let drain_until = coordinator.composer_drain_deadline(deadline);
+        let stage_expired = |now| drain_until < deadline && now >= drain_until;
+        let drain = (!stage_expired(io.clock().now()))
             .then(|| io.quiesce(coordinator, drain_until))
-            .filter(|_| !verification_expired(io.clock().now()));
+            .filter(|_| !stage_expired(io.clock().now()));
         let result = match drain {
             Some(Err(failure)) => coordinator
-                .pending_attempt_failed(conn, io.controller(), failure)
+                .pending_attempt_failed(conn, io.controller(), deadline, failure)
                 .map(Some)
                 .map_err(CafleetError::from),
             Some(Ok(InputDrain::Pending)) => Ok(None),
@@ -3196,12 +3203,15 @@ pub(crate) mod test_support {
                     deadlines.push(deadline);
                     return Err(InputContext::default().failure(CafleetError::DeadlineExceeded));
                 }
-                coordinator.progress_with_manual(self.transport, |transport| {
+                coordinator.progress_with_manual(self.transport, |transport, occupied| {
                     transport.quiesce_for_input(
                         self.human,
                         self.child,
                         self.display,
-                        &mut self.controller.observer(self.writer, self.clock),
+                        &mut crate::runtime::preview::OccupiedObserver::member(
+                            &mut self.controller.observer(self.writer, self.clock),
+                            occupied,
+                        ),
                         deadline,
                     )
                 })
@@ -3650,12 +3660,15 @@ pub(crate) mod test_support {
                 let clock = self.clock.clone();
                 let progress = self
                     .coordinator
-                    .progress_with_manual(&mut self.transport, |transport| {
+                    .progress_with_manual(&mut self.transport, |transport, occupied| {
                         transport.tick(
                             &mut self.human,
                             &mut self.child,
                             &mut self.display,
-                            &mut self.controller.observer(&self.writer, clock.as_ref()),
+                            &mut crate::runtime::preview::OccupiedObserver::member(
+                                &mut self.controller.observer(&self.writer, clock.as_ref()),
+                                occupied,
+                            ),
                         )
                     })
                     .unwrap();
@@ -5201,102 +5214,65 @@ mod tests {
 
         #[test]
         fn member_paired_busy_reconciliation_records_the_native_boundary() {
-            use crate::runtime::preview::test_support::{BusyTrace, advance_wall_on_next_commit};
+            use crate::runtime::preview::test_support::{
+                BusyCase, BusyTrace, advance_wall_on_next_commit,
+            };
 
-            for (branch, body, edited) in [
-                ("untouched_draft", BODY, false),
-                ("contradiction_between_polls", BODY, true),
-                ("submitted_intermediate", LONG, false),
-            ] {
-                let multipart = body == LONG;
+            for case in BusyCase::ALL {
                 let mut runner = Runner::message_runner(Paint::Whole);
                 runner.child.redraw = None;
-                let head = runner.send(body);
-                let id = head.message_id;
-                let mut trace =
-                    BusyTrace::new(runner.clock.clone(), &mut runner.fixture.conn, &head);
-                let reader = hold_traced_reader_at_literal(&mut runner, id, Some(trace.tape()));
+                let head = runner.send(if case.multipart() { LONG } else { BODY });
+                let trace = BusyTrace::new(runner.clock.clone(), &mut runner.fixture.conn, &head);
+                let reader =
+                    hold_traced_reader_at_literal(&mut runner, head.message_id, Some(trace.tape()));
                 advance_wall_on_next_commit(&mut runner.fixture.conn, runner.clock.clone());
-                let tick = |runner: &mut Runner, trace: &mut BusyTrace, millis| {
-                    runner.clock.advance(Duration::from_millis(millis));
-                    let before = runner.coordinator.message_accounting_pending();
-                    let start = trace.begin_turn();
-                    runner.turn_before_idle_sleep().unwrap();
-                    let after = runner.coordinator.message_accounting_pending();
-                    if let Some(account) = runner.coordinator.retained_busy_account() {
-                        trace.retain(account);
-                    }
-                    trace.observe_turn(start, (before, after), &runner.fixture.conn);
-                };
-                tick(&mut runner, &mut trace, 250);
-                assert!(runner.coordinator.message_accounting_pending(), "{branch}");
-                runner
-                    .fixture
-                    .conn
-                    .commit_hook(None::<fn() -> bool>)
-                    .unwrap();
-                let literal = String::from_utf8(runner.child.written.clone()).unwrap();
-                if multipart {
-                    assert_eq!(multipart_payload(&literal, &head).1, 1);
-                } else {
-                    assert_eq!(literal, runner.message_line(BODY));
+                let literal = runner.message_line(&head.text);
+                trace.replay(&mut runner, &reader, &head, case, &literal, false);
+            }
+        }
+
+        impl crate::runtime::preview::test_support::BusyFixture for Runner {
+            fn view(&self) -> crate::runtime::preview::test_support::BusyView<'_> {
+                crate::runtime::preview::test_support::BusyView {
+                    conn: &self.fixture.conn,
+                    transport: &self.transport,
+                    bytes: &self.child.written,
+                    pending: self.coordinator.message_accounting_pending(),
+                    occupied: self.coordinator.staged_message_id(),
+                    account: self.coordinator.retained_busy_account(),
                 }
-                tick(&mut runner, &mut trace, 0);
-                if multipart {
-                    runner.step(Step::Type(b"\r"));
-                }
-                tick(&mut runner, &mut trace, 50);
-                let pending_bytes = runner.child.written.clone();
-                if multipart {
-                    assert_eq!(pending_bytes, format!("{literal}\r").as_bytes());
-                    runner.repaint(Paint::Whole);
-                    tick(&mut runner, &mut trace, 0);
-                    BusyTrace::assert_manual_paint(&runner.transport, &head, true);
-                    runner.repaint(Paint::Empty);
-                    tick(&mut runner, &mut trace, 10);
-                    BusyTrace::assert_manual_paint(&runner.transport, &head, false);
-                    runner.repaint(Paint::Contradicting);
-                    tick(&mut runner, &mut trace, 40);
-                } else {
-                    assert_eq!(pending_bytes, literal.as_bytes());
-                    if edited {
-                        runner.repaint(Paint::Contradicting);
-                        tick(&mut runner, &mut trace, 10);
-                        runner.repaint(Paint::Whole);
-                    }
-                    tick(&mut runner, &mut trace, if edited { 40 } else { 50 });
-                }
-                tick(&mut runner, &mut trace, 150);
-                tick(&mut runner, &mut trace, 250);
-                assert_eq!(runner.child.written, pending_bytes, "{branch}");
-                assert!(runner.coordinator.message_accounting_pending(), "{branch}");
-                assert_eq!(runner.message(body), head);
-                trace.before_release(&reader);
-                tick(&mut runner, &mut trace, 250);
-                assert!(!runner.coordinator.message_accounting_pending(), "{branch}");
-                assert_eq!(runner.child.written, pending_bytes, "{branch}");
-                if multipart {
-                    tick(&mut runner, &mut trace, 50);
-                    assert_eq!(runner.child.written, pending_bytes, "{branch}");
-                    assert_eq!(runner.coordinator.staged_message_id(), None);
-                    assert_eq!(super::progress(&runner.fixture.conn, id).1, 1);
-                    runner.repaint(Paint::Empty);
-                    for _ in 0..4 {
-                        tick(&mut runner, &mut trace, 50);
-                        if runner.child.written.len() > pending_bytes.len() {
-                            break;
+            }
+
+            fn tick(
+                &mut self,
+                turn: crate::runtime::preview::test_support::BusyTurn<'_>,
+                millis: u64,
+            ) {
+                use crate::runtime::preview::test_support::BusyTurn;
+
+                match turn {
+                    BusyTurn::Idle => {}
+                    BusyTurn::Submit => self.step(Step::Type(b"\r")),
+                    BusyTurn::Paint(text) | BusyTurn::Paste(_, text) => {
+                        if text.is_empty() {
+                            self.repaint(Paint::Empty);
+                        } else {
+                            self.child.draw(synthetic_draft(text));
+                        }
+                        if let BusyTurn::Paste(enabled, _) = turn {
+                            self.child
+                                .screens
+                                .chunks
+                                .back_mut()
+                                .unwrap()
+                                .extend_from_slice(
+                                    crate::runtime::preview::test_support::busy_paste_mode(enabled),
+                                );
                         }
                     }
-                    let continuation =
-                        std::str::from_utf8(&runner.child.written[pending_bytes.len()..]).unwrap();
-                    assert_eq!(multipart_payload(continuation, &head).1, 2);
-                } else if edited {
-                    tick(&mut runner, &mut trace, 50);
-                    assert_eq!(runner.child.written, pending_bytes, "{branch}");
-                    assert_eq!(runner.message_status(BODY), Sent);
-                } else {
-                    assert_eq!(runner.message_status(BODY), Sent);
                 }
+                self.clock.advance(Duration::from_millis(millis));
+                self.turn_before_idle_sleep().unwrap();
             }
         }
 
@@ -5508,12 +5484,9 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert_eq!(retained_attempt.attempted_at, attempted_at);
-                let (account, _, _) = runner.coordinator.retained_busy_account().unwrap();
-                assert_eq!(account["reserved_at"].as_str(), Some(reserved_at));
-                assert_eq!(
-                    account["completed_at"].as_str(),
-                    Some(completed_at.as_str())
-                );
+                let account = runner.coordinator.retained_busy_account().unwrap();
+                assert_eq!(account.reserved_at, reserved_at);
+                assert_eq!(account.completed_at, completed_at);
                 assert_eq!(super::progress(&runner.fixture.conn, id), reserved);
                 assert!(runner.fixture.conn.is_autocommit());
                 assert_eq!(runner.message(BODY), head);
@@ -5590,7 +5563,7 @@ mod tests {
                 let frozen = runner
                     .coordinator
                     .retained_busy_account()
-                    .and_then(|(_, _, next)| next)
+                    .and_then(|account| account.next)
                     .expect("pending multipart retains the next part");
                 let reserved = super::progress(&reader, id);
                 assert_eq!(reserved.0, i64::try_from(total).unwrap());

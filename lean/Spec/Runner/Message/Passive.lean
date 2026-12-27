@@ -1,4 +1,4 @@
-import Spec.Runner.Message.Identity
+import Spec.Runner.Message.Owners
 
 namespace Runner
 
@@ -92,55 +92,14 @@ theorem insertMessage_passive (safe : Passive recipient state) :
     · simpa [passiveRows, action, passiveInsert, own] using safe.valid
 
 
+theorem ofFields {after : State} (same : journalFields state = journalFields after)
+    (safe : Passive recipient state) : Passive recipient after :=
+  Eq.mp (congrArg (fun fields => PassiveFields recipient fields.scenario.recipient fields.pending
+    fields.notification fields.frozen fields.queued fields.messages) same) safe
+
 theorem human_passive (safe : Passive recipient state)
-    (changed : humanWrite state count = .ok next) : Passive recipient next := by
-  cases observed : OuterInput.forward state.outer count (snapshot state).screenSeq
-      (inspectEditor state).verifiedChat with
-  | error cause => simp [humanWrite, observed, Bind.bind, Except.bind] at changed
-  | ok view =>
-    simp only [humanWrite, observed, Bind.bind, Except.bind, Pure.pure, Except.pure] at changed
-    cases changed
-    exact safe
-
-theorem forwardHuman_passive (safe : Passive recipient state) :
-    Passive recipient (forwardHuman state turn).1 := by
-  unfold forwardHuman
-  dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad, recordWrite]
-  repeat' first
-    | exact safe
-    | (apply human_passive _ (by assumption); exact safe)
-    | split
-
-theorem serviceHousekeeping_passive (safe : Passive recipient state) :
-    Passive recipient (serviceHousekeeping state turn).1 := by
-  unfold serviceHousekeeping
-  repeat' first | exact safe | dsimp only | split
-
-theorem inspectOccupied_passive (safe : Passive recipient state) :
-    Passive recipient (inspectOccupied state due editor) := by
-  unfold inspectOccupied
-  repeat' first | exact safe | dsimp only | split
-
-theorem drainTransport_passive (safe : Passive recipient state) :
-    Passive recipient (drainTransport state turn).1 := by
-  unfold drainTransport
-  repeat' first | exact safe | dsimp only | split
-
-theorem beginDirectorStatus_passive (safe : Passive recipient state) :
-    Passive recipient (beginDirectorStatus state turn).1 := by
-  unfold beginDirectorStatus
-  repeat' first | exact safe | dsimp only | split
-
-theorem finishDirectorStatus_passive (safe : Passive recipient state) :
-    Passive recipient (finishDirectorStatus before state turn ready).1 := by
-  unfold finishDirectorStatus
-  repeat' first | exact safe | dsimp only | split
-
-theorem serviceOrdinary_passive (safe : Passive recipient state) :
-    Passive recipient (serviceOrdinary state turn editor owns).1 := by
-  unfold serviceOrdinary
-  repeat' first | exact safe | dsimp only | split
-
+    (changed : humanWrite state count = .ok next) : Passive recipient next :=
+  ofFields (JournalFields.human changed) safe
 
 theorem applyAccounting_passive (safe : Passive recipient state)
     (different : pending.reservation.recipient ≠ recipient) :

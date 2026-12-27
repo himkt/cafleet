@@ -214,15 +214,14 @@ inductive Compensation where
   | inspectAndStopOwnedRun | closeKnownPane | deregisterPending | retainFailedRun | unlinkDescriptor
   deriving DecidableEq, Repr
 
-def creationCompensation (phase : CreationPhase) : List Compensation :=
+def creationCompensation (phase : CreationPhase) (runnerOwned : Bool) : List Compensation :=
   match phase with
   | .initial | .finished => []
   | .reserved => [.deregisterPending, .retainFailedRun]
   | .descriptorWritten => [.unlinkDescriptor, .deregisterPending, .retainFailedRun]
-  | .paneCreated | .prepared | .published =>
-    [.closeKnownPane, .unlinkDescriptor, .deregisterPending, .retainFailedRun]
-  | .startSent | .childSpawned | .running | .started =>
-    [.inspectAndStopOwnedRun, .closeKnownPane, .unlinkDescriptor, .deregisterPending, .retainFailedRun]
+  | .paneCreated | .prepared | .published | .startSent | .childSpawned | .running | .started =>
+    (if runnerOwned then [.inspectAndStopOwnedRun] else []) ++
+      [.closeKnownPane, .unlinkDescriptor, .deregisterPending, .retainFailedRun]
 
 inductive RegistrationReturn where
   | uncommitted (cause : String)

@@ -90,10 +90,10 @@ private def checkDiagnosticExtrema : IO Unit := do
   let stamp (second : String) := "2026-02-03T01:02:" ++ second ++ "+00:00"
   let first ← succeed "buffer diagnostic at 03" (Events.bufferDiagnostic ⟨[], 0, 0⟩ "writer" "retry" (stamp "03"))
   let (stored, next) := Events.persistDiagnostics [] 1 7 first (stamp "03")
-  let second ← succeed "buffer diagnostic at 02" (Events.bufferDiagnostic ⟨[], 0, 0⟩ "writer" "other" (stamp "02"))
-  for (buffer, rows, id) in [(Events.flushDiagnostics first 10 (.error .busy), [], 1), (⟨[], 0, 0⟩, stored, next)] do
-    let retry ← succeed "receive duplicate diagnostic at 01" (Events.bufferDiagnostic buffer "writer" "retry" (stamp "01"))
-    let (persisted, _) := Events.persistDiagnostics rows id 7 { retry with entries := retry.entries ++ second.entries } (stamp "04")
+  let second ← succeed "buffer another diagnostic at 02" (Events.bufferDiagnostic ⟨[], 0, 0⟩ "writer" "other" (stamp "02"))
+  let during ← succeed "receive duplicate diagnostic at 01" (Events.bufferDiagnostic second "writer" "retry" (stamp "01"))
+  for (buffer, rows, id) in [(Events.flushDiagnostics first 10 (.error .busy) during, [], 1), (during, stored, next)] do
+    let (persisted, _) := Events.persistDiagnostics rows id 7 buffer (stamp "04")
     expectExact "coalescing across a busy flush or two commits preserves extrema, counts and order"
       (persisted.map (·.item)) [⟨"writer", "retry", 2, stamp "01", stamp "03"⟩, ⟨"writer", "other", 1, stamp "02", stamp "02"⟩]
 

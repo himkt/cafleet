@@ -849,6 +849,14 @@ impl ObservationController {
                 self.next_deadline = Some(now.monotonic);
             }
         }
+        if self.quiet(writer)
+            && !self.tracker.finished
+            && let Some(exit) = &self.exit
+        {
+            let closure = self.tracker.finish(&exit.at)?;
+            self.retain(closure)?;
+            self.route(writer, &now)?;
+        }
         if self.started
             && !self.terminal_fenced
             && self.quiet(writer)
@@ -883,14 +891,13 @@ impl ObservationController {
             && let Some(exit) = self.exit.take()
         {
             self.terminal_fenced = true;
-            let mut update = self.tracker.finish(&exit.at)?;
-            update.transitions.push(self.lifecycle(
+            let transition = self.lifecycle(
                 RuntimeEventKind::RunnerExited,
                 exit.exit.cause(),
                 &exit.at,
                 exit.screen_seq,
-            )?);
-            self.retain(update)?;
+            )?;
+            self.retain(self.update(vec![transition]))?;
             self.route(writer, &now)?;
         }
         if self.started

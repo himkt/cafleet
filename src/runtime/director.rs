@@ -109,7 +109,7 @@ impl Relay {
         table: &dyn ProcessTable,
     ) -> Result<i32> {
         let mut delivery = None;
-        let result = self.serve(|io, now| {
+        let result = self.serve(&mut delivery, |io, now, delivery| {
             if requested.swap(false, Ordering::AcqRel) {
                 let request = super::director_session::receive_request(|agent, database| {
                     io.attach(
@@ -118,14 +118,14 @@ impl Relay {
                         database_url.clone(),
                         agent,
                         database,
-                        &mut delivery,
+                        delivery,
                     )
                 });
                 if let Err(cause) = request {
                     eprintln!("PTY request failed: {cause}");
                 }
             }
-            if let Some((director, conn)) = &mut delivery {
+            if let Some((director, conn)) = delivery {
                 director.advance(io, conn, now)?;
                 director.service_status(io.clock.now());
             }
@@ -183,7 +183,7 @@ impl<T: RelayTerminal, P: PtyIo> Relay<T, P> {
         delivery: &mut Option<(Director, Connection)>,
     ) -> Result<()> {
         let pty_capability = director_pty(agent, version)?;
-        self.drain(self.clock.now() + Duration::from_millis(200))?;
+        self.drain(self.clock.now() + Duration::from_millis(200), None)?;
         verify_registration_editor(
             agent,
             version,
@@ -291,13 +291,17 @@ impl Relay {
             .map_err(io_error)?;
         Ok(relay)
     }
-    fn serve(&mut self, mut advance: impl FnMut(&mut Self, Instant) -> Result<()>) -> Result<i32> {
+    fn serve(
+        &mut self,
+        delivery: &mut Option<(Director, Connection)>,
+        mut advance: impl FnMut(&mut Self, Instant, &mut Option<(Director, Connection)>) -> Result<()>,
+    ) -> Result<i32> {
         let exit = loop {
             if self.resize.swap(false, Ordering::AcqRel) {
                 let size = self.terminal.size().map_err(io_error)?.into();
                 self.transport.resize(&mut self.pty, size)?;
             }
-            let progress = self.tick()?;
+            let progress = self.tick(delivery.as_mut().map(|(director, _)| director))?;
             let now = self.clock.now();
             if let Some(status) = self.pty.try_wait()? {
                 break status;
@@ -306,7 +310,7 @@ impl Relay {
                 return Ok(1);
             }
             if !progress.child_eof
-                && let Err(cause) = advance(self, now)
+                && let Err(cause) = advance(self, now, delivery)
             {
                 if let Some(status) = self.pty.try_wait()? {
                     break status;
@@ -386,21 +390,44 @@ impl<T: RelayTerminal, P: PtyIo> Relay<T, P> {
     fn stopping(&self) -> bool {
         self.terminate.load(Ordering::Acquire)
     }
-    fn tick(&mut self) -> Result<TransportProgress> {
+    fn tick(&mut self, director: Option<&mut Director>) -> Result<TransportProgress> {
         let (mut input, mut output) = self.terminal.endpoints()?;
-        self.transport
-            .tick(&mut input, &mut self.pty, &mut output, &mut self.observer)
+        self.transport.tick(
+            &mut input,
+            &mut self.pty,
+            &mut output,
+            &mut RelayObserver::occupied(&mut self.observer, director),
+        )
     }
-    fn drain(&mut self, deadline: Instant) -> Result<()> {
+    fn drain(&mut self, deadline: Instant, director: Option<&mut Director>) -> Result<()> {
         let (mut input, mut output) = self.terminal.endpoints()?;
         self.transport.quiesce_for_input(
             &mut input,
             &mut self.pty,
             &mut output,
-            &mut self.observer,
+            &mut RelayObserver::occupied(&mut self.observer, director),
             deadline,
         )?;
         Ok(())
+    }
+}
+
+impl RelayObserver {
+    fn occupied<'a>(
+        inner: &'a mut Self,
+        director: Option<&'a mut Director>,
+    ) -> super::preview::OccupiedObserver<'a, Self> {
+        let (source, occupied) = director.map_or((ComposerSource::Member, None), |director| {
+            (
+                ComposerSource::Director(director.pty_capability),
+                Some((&mut director.marker, &director.detector)),
+            )
+        });
+        super::preview::OccupiedObserver {
+            inner,
+            occupied,
+            source,
+        }
     }
 }
 
@@ -418,7 +445,7 @@ struct Director {
     delivery: DeliveryController,
     next_sample: Instant,
     reason: &'static str,
-    last_error: Option<i64>,
+    last_uncertain: Option<i64>,
 }
 
 impl Director {
@@ -444,7 +471,7 @@ impl Director {
             delivery: DeliveryController::default(),
             next_sample: now,
             reason: "unbound",
-            last_error: None,
+            last_uncertain: None,
         }
     }
 
@@ -500,9 +527,6 @@ impl Director {
         let occupied = self.marker.busy();
         let inbox_due = self.delivery.due(now);
         let draft_due = self.marker.due(now);
-        if draft_due {
-            self.marker.release_saved_clearance();
-        }
         let retry_accounting = inbox_due && self.delivery.pending();
         let mut accounting_owner_loss = None;
         if inbox_due {
@@ -529,7 +553,7 @@ impl Director {
                         } else {
                             self.delivery.binding_changed(&mut self.marker);
                         }
-                        self.last_error = None;
+                        self.last_uncertain = None;
                         self.reason = "composer_busy";
                     }
                     if self.status.is_none()
@@ -579,7 +603,7 @@ impl Director {
                     .expect("accounting owner loss requires pending message evidence")
                     .message_id;
                 self.delivery.binding_changed(&mut self.marker);
-                self.record_delivery_diagnostic(id, cause.message().as_ref());
+                eprintln!("Director message {id}: {}", cause.message());
             } else {
                 let binding = self.binding.as_ref().expect(
                     "pending Director accounting requires a binding or recorded owner loss",
@@ -594,7 +618,7 @@ impl Director {
                     |tx| Ok(self.session.binding(tx)?.as_ref() == Some(binding)),
                 );
                 if let Some((id, diagnostic)) = diagnostic {
-                    self.record_delivery_diagnostic(id, &diagnostic);
+                    eprintln!("Director message {id}: {diagnostic}");
                 } else if !self.delivery.pending() && self.binding_available {
                     self.reason = "waiting_for_clear";
                 }
@@ -622,13 +646,13 @@ impl Director {
                         state: state.as_str(),
                         reason,
                         message_id,
-                        uncertain_message_id: self.last_error,
+                        uncertain_message_id: self.last_uncertain,
                     },
                 )
             })
             .is_ok()
             {
-                self.last_error = None;
+                self.last_uncertain = None;
             }
         }
         Ok(())
@@ -642,7 +666,7 @@ impl Director {
         now: Instant,
     ) -> Result<()> {
         let deadline = now + Duration::from_millis(200);
-        io.drain(deadline)?;
+        io.drain(deadline, Some(self))?;
         let preview = Preview::inspect(
             &self.detector,
             ComposerSource::Director(self.pty_capability),
@@ -711,14 +735,10 @@ impl Director {
             reason => reason,
         };
         if let Some((id, diagnostic)) = report.diagnostic {
-            self.record_delivery_diagnostic(id, &diagnostic);
+            eprintln!("Director message {id}: {diagnostic}");
         }
+        self.last_uncertain = report.uncertain.or(self.last_uncertain);
         Ok(())
-    }
-
-    fn record_delivery_diagnostic(&mut self, id: i64, diagnostic: &str) {
-        eprintln!("Director message {id}: {diagnostic}");
-        self.last_error = Some(id);
     }
 }
 
@@ -806,7 +826,7 @@ mod tests {
             })
             .unwrap();
         let status = relay
-            .serve(|io, _| {
+            .serve(&mut None, |io, _, _| {
                 let deadline = Instant::now() + Duration::from_secs(3);
                 while !Path::new("child-ready").exists() {
                     assert!(Instant::now() < deadline, "native child was not ready");
@@ -1127,7 +1147,7 @@ exit 23"#,
                     .chunks
                     .push_back(codex_composer_frame(SIZE, text));
             }
-            self.io.tick()?;
+            self.io.tick(Some(director))?;
             director.turn(&mut self.io, &mut self.conn, self.clock.now())
         }
 
@@ -1510,176 +1530,72 @@ exit 23"#,
     #[test]
     fn director_paired_busy_reconciliation_records_the_native_boundary() {
         use crate::runtime::preview::test_support::{
-            BusyTrace, advance_wall_on_next_commit, multipart_payload, retained_busy_account,
+            BusyCase, BusyTrace, advance_wall_on_next_commit,
         };
 
-        for (branch, multipart, edited) in [
-            ("untouched_draft", false, false),
-            ("contradiction_between_polls", false, true),
-            ("submitted_intermediate", true, false),
-        ] {
+        for case in BusyCase::ALL.into_iter().chain([BusyCase::LaterClearance]) {
             with_delivery(|fixture, director| {
-                let body = if multipart {
+                let body = if case.multipart() {
                     "word ".repeat(800)
                 } else {
                     "first".into()
                 };
                 let head = fixture.send(&body);
-                let id = head.message_id;
-                let mut trace = BusyTrace::new(fixture.clock.clone(), &mut fixture.conn, &head);
-                let reader = fixture.hold_traced_reader_at_paste(id, Some(trace.tape()));
+                let trace = BusyTrace::new(fixture.clock.clone(), &mut fixture.conn, &head);
+                let reader =
+                    fixture.hold_traced_reader_at_paste(head.message_id, Some(trace.tape()));
                 advance_wall_on_next_commit(&mut fixture.conn, fixture.clock.clone());
-                let tick = |fixture: &mut DeliveryFixture,
-                            director: &mut Director,
-                            trace: &mut BusyTrace,
-                            text: Option<&str>,
-                            millis| {
-                    let before = director.delivery.pending();
-                    let start = trace.begin_turn();
-                    fixture.step(director, text, millis).unwrap();
-                    let after = director.delivery.pending();
-                    if let Some(account) = retained_busy_account(&director.delivery) {
-                        trace.retain(account);
-                    }
-                    trace.observe_turn(start, (before, after), &fixture.conn);
-                };
-                for attempt in 0..6 {
-                    tick(
-                        fixture,
-                        director,
-                        &mut trace,
-                        Some(""),
-                        if attempt == 0 { 0 } else { 250 },
-                    );
-                    if director.delivery.pending() {
-                        break;
-                    }
-                }
-                assert!(director.delivery.pending(), "{branch}");
-                fixture.conn.commit_hook(None::<fn() -> bool>).unwrap();
-                let framed = String::from_utf8(fixture.io.pty.written.clone()).unwrap();
-                let literal = framed
-                    .strip_prefix("\x1b[200~")
-                    .unwrap()
-                    .strip_suffix("\x1b[201~")
-                    .unwrap();
-                if multipart {
-                    assert_eq!(multipart_payload(literal, &head).1, 1);
-                } else {
-                    assert_eq!(literal, fixture.literal(&head));
-                }
-                tick(
-                    fixture,
-                    director,
-                    &mut trace,
-                    Some(literal),
-                    if edited { 0 } else { 40 },
+                let literal = fixture.literal(&head);
+                trace.replay(
+                    &mut BusyDirector { fixture, director },
+                    &reader,
+                    &head,
+                    case,
+                    &literal,
+                    true,
                 );
-                if multipart {
-                    fixture.io.terminal.chunks.push_back(b"\r".to_vec());
-                    tick(fixture, director, &mut trace, None, 50);
-                    tick(fixture, director, &mut trace, Some(literal), 0);
-                    BusyTrace::assert_manual_paint(&fixture.io.transport, &head, true);
-                    fixture
-                        .io
-                        .pty
-                        .output
-                        .chunks
-                        .push_back(b"\x1b[?2004l".to_vec());
-                    tick(fixture, director, &mut trace, Some(""), 10);
-                    BusyTrace::assert_manual_paint(&fixture.io.transport, &head, false);
-                    tick(fixture, director, &mut trace, Some("another draft"), 40);
-                } else if edited {
-                    fixture
-                        .io
-                        .pty
-                        .output
-                        .chunks
-                        .push_back(b"\x1b[?2004l".to_vec());
-                    tick(fixture, director, &mut trace, Some("edited draft"), 10);
-                    fixture
-                        .io
-                        .pty
-                        .output
-                        .chunks
-                        .push_back(b"\x1b[?2004h".to_vec());
-                    tick(fixture, director, &mut trace, Some(literal), 40);
-                    tick(fixture, director, &mut trace, None, 90);
-                } else {
-                    tick(fixture, director, &mut trace, None, 100);
-                }
-                let pending_bytes = fixture.io.pty.written.clone();
-                let expected = if multipart {
-                    format!("{framed}\r")
-                } else {
-                    framed
-                };
-                assert_eq!(pending_bytes, expected.as_bytes(), "{branch}");
-                tick(fixture, director, &mut trace, None, 250);
-                tick(fixture, director, &mut trace, None, 250);
-                assert!(director.delivery.pending(), "{branch}");
-                assert_eq!(fixture.read(&head), head);
-                assert_eq!(fixture.io.pty.written, pending_bytes, "{branch}");
-                trace.before_release(&reader);
-                tick(fixture, director, &mut trace, None, 250);
-                assert!(!director.delivery.pending(), "{branch}");
-                assert_eq!(fixture.io.pty.written, pending_bytes, "{branch}");
-                if multipart {
-                    tick(fixture, director, &mut trace, None, 50);
-                    assert_eq!(fixture.io.pty.written, pending_bytes, "{branch}");
-                    assert_eq!(director.marker.message_id(), None);
-                    assert_eq!(reservation(&fixture.conn, id).1, 1);
-                    fixture
-                        .io
-                        .pty
-                        .output
-                        .chunks
-                        .push_back(b"\x1b[?2004h".to_vec());
-                    tick(fixture, director, &mut trace, Some(""), 0);
-                    for _ in 0..5 {
-                        tick(fixture, director, &mut trace, None, 50);
-                        if fixture.io.pty.written.len() > pending_bytes.len() {
-                            break;
-                        }
-                    }
-                    let continuation =
-                        std::str::from_utf8(&fixture.io.pty.written[pending_bytes.len()..])
-                            .unwrap();
-                    let literal = continuation
-                        .strip_prefix("\x1b[200~")
-                        .unwrap()
-                        .strip_suffix("\x1b[201~")
-                        .unwrap();
-                    assert_eq!(multipart_payload(literal, &head).1, 2);
-                } else {
-                    if edited {
-                        tick(fixture, director, &mut trace, None, 50);
-                        assert_eq!(fixture.io.pty.written, pending_bytes, "{branch}");
-                    } else {
-                        fixture
-                            .io
-                            .pty
-                            .output
-                            .chunks
-                            .push_back(b"\x1b[?2004l".to_vec());
-                        tick(fixture, director, &mut trace, Some(literal), 50);
-                        assert_eq!(fixture.io.pty.written, pending_bytes, "{branch}");
-                        fixture
-                            .io
-                            .pty
-                            .output
-                            .chunks
-                            .push_back(b"\x1b[?2004h".to_vec());
-                        tick(fixture, director, &mut trace, Some(literal), 50);
-                        assert_eq!(
-                            fixture.io.pty.written,
-                            [pending_bytes.as_slice(), b"\r"].concat(),
-                            "{branch}"
-                        );
-                    }
-                    assert_eq!(fixture.read(&head).status, Sent);
-                }
             });
+        }
+    }
+
+    struct BusyDirector<'a> {
+        fixture: &'a mut DeliveryFixture,
+        director: &'a mut Director,
+    }
+
+    impl crate::runtime::preview::test_support::BusyFixture for BusyDirector<'_> {
+        fn view(&self) -> crate::runtime::preview::test_support::BusyView<'_> {
+            use crate::runtime::preview::test_support::{BusyView, retained_busy_account};
+            BusyView {
+                conn: &self.fixture.conn,
+                transport: &self.fixture.io.transport,
+                bytes: &self.fixture.io.pty.written,
+                pending: self.director.delivery.pending(),
+                occupied: self.director.marker.message_id(),
+                account: retained_busy_account(&self.director.delivery),
+            }
+        }
+
+        fn tick(&mut self, turn: crate::runtime::preview::test_support::BusyTurn<'_>, millis: u64) {
+            use crate::runtime::preview::test_support::BusyTurn::*;
+
+            let paint = match turn {
+                Idle => None,
+                Submit => {
+                    self.fixture.io.terminal.chunks.push_back(b"\r".to_vec());
+                    None
+                }
+                Paint(text) => Some(text),
+                Paste(enabled, text) => {
+                    let mut frame = codex_composer_frame(SIZE, text);
+                    frame.extend_from_slice(
+                        crate::runtime::preview::test_support::busy_paste_mode(enabled),
+                    );
+                    self.fixture.io.pty.output.chunks.push_back(frame);
+                    None
+                }
+            };
+            self.fixture.step(self.director, paint, millis).unwrap();
         }
     }
 
@@ -2124,52 +2040,5 @@ exit 23"#,
                 assert_eq!(reservation(&fixture.conn, id), (0, 0, None));
             });
         }
-    }
-
-    #[test]
-    fn director_nonbusy_reconciliation_keeps_frozen_parts_across_manual_clearance() {
-        use crate::runtime::preview::test_support::{multipart_payload, retained_busy_account};
-
-        with_delivery(|fixture, director| {
-            let head = fixture.send(&"word ".repeat(800));
-            let reader = fixture.hold_reader_at_paste(head.message_id);
-            fixture.step(director, Some(""), 0).unwrap();
-            let first = String::from_utf8(fixture.io.pty.written.clone()).unwrap();
-            let literal = first
-                .strip_prefix("\x1b[200~")
-                .unwrap()
-                .strip_suffix("\x1b[201~")
-                .unwrap();
-            assert_eq!(multipart_payload(literal, &head).1, 1);
-            let frozen = retained_busy_account(&director.delivery)
-                .and_then(|(_, _, next)| next)
-                .expect("pending multipart retains the next part");
-            fixture.step(director, Some(literal), 40).unwrap();
-            fixture.io.terminal.chunks.push_back(b"\r".to_vec());
-            fixture.step(director, None, 50).unwrap();
-            assert_eq!(fixture.io.pty.written, format!("{first}\r").as_bytes());
-            assert!(fixture.io.transport.verified_manual_submit().is_some());
-            fixture.step(director, Some("draft"), 50).unwrap();
-            fixture.step(director, Some(""), 50).unwrap();
-            reader.execute_batch("ROLLBACK").unwrap();
-            fixture.step(director, None, 250).unwrap();
-            for _ in 0..4 {
-                if fixture.io.pty.written.len() > first.len() + 1 {
-                    break;
-                }
-                fixture.step(director, None, 50).unwrap();
-            }
-            let output = std::str::from_utf8(&fixture.io.pty.written).unwrap();
-            let continuation = output.strip_prefix(&format!("{first}\r")).unwrap();
-            let part = continuation
-                .strip_prefix("\x1b[200~")
-                .unwrap()
-                .strip_suffix("\x1b[201~")
-                .unwrap();
-            assert_eq!(
-                crate::digest::hex(part.strip_prefix(' ').unwrap_or(part).as_bytes()),
-                frozen
-            );
-        });
     }
 }

@@ -411,7 +411,7 @@ private theorem serviceClosing_stable (state : State) (turn : Turn) :
 
 private theorem forwardHuman_stable (state : State) (turn : Turn) :
     Stable state (forwardHuman state turn).1 := by
-  simp only [forwardHuman, Id.run, idPure, recordWrite]
+  simp only [forwardHuman, Id.run, idPure]
   repeat' first
     | exact Stable.same rfl rfl rfl
     | exact request_stable _ _ _

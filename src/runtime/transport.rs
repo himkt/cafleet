@@ -22,6 +22,7 @@ pub(super) struct DrainedInput {
     human_generation: u64,
     pointer_generation: u64,
     output_seq: u64,
+    acquired_at: Instant,
     child_output_seq: u64,
     resize_seq: u64,
     health: ObservationHealth,
@@ -33,6 +34,10 @@ impl DrainedInput {
     }
     pub(super) fn output_seq(&self) -> u64 {
         self.output_seq
+    }
+
+    pub(super) fn acquired_at(&self) -> Instant {
+        self.acquired_at
     }
 
     pub(super) fn observes_child_output_after(&self, boundary: u64) -> bool {
@@ -81,6 +86,9 @@ pub(crate) trait ScreenObserver {
     }
     fn input_health(&self) -> ObservationHealth;
     fn parser_failure(&mut self) -> Result<()>;
+    fn child_output_complete(&mut self, _: &Transport) -> Result<()> {
+        Ok(())
+    }
 }
 #[derive(Default)]
 pub(crate) struct TransportProgress {
@@ -292,7 +300,7 @@ impl Transport {
         observer: &mut impl ScreenObserver,
     ) -> Result<()> {
         match self.observe_child_bytes(bytes, observer) {
-            Ok(()) => Ok(()),
+            Ok(()) => observer.child_output_complete(self),
             Err(TerminalObservationError::Parser(cause)) => {
                 observer.parser_failure()?;
                 Err(cause)
@@ -930,6 +938,10 @@ impl<O: ScreenObserver> ScreenObserver for DeadlineObserver<'_, O> {
     fn parser_failure(&mut self) -> Result<()> {
         self.bounded(ScreenObserver::parser_failure)
     }
+
+    fn child_output_complete(&mut self, transport: &Transport) -> Result<()> {
+        self.bounded(|inner| inner.child_output_complete(transport))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1079,13 +1091,15 @@ impl Transport {
                     return Ok(self.pending(reason));
                 }
                 let output_seq = self.screen_seq();
-                check_deadline(self.clock.now(), deadline)?;
+                let acquired_at = self.clock.now();
+                check_deadline(acquired_at, deadline)?;
                 self.input_drain = Some(DrainedInput {
                     instance: self.input_instance.clone(),
                     turn: self.input_turn,
                     human_generation: self.human_generation,
                     pointer_generation: self.pointer_generation,
                     output_seq,
+                    acquired_at,
                     child_output_seq: self.terminal.child_output_seq,
                     resize_seq: self.terminal.resize_seq,
                     health,
@@ -1146,7 +1160,7 @@ impl Transport {
             clock: clock.as_ref(),
         };
         match self.observe_child_bytes(bytes, &mut bounded) {
-            Ok(()) => check_deadline(self.clock.now(), deadline),
+            Ok(()) => bounded.child_output_complete(self),
             Err(TerminalObservationError::Observer { cause, .. }) => Err(cause),
             Err(TerminalObservationError::Parser(cause)) => match bounded.parser_failure() {
                 Ok(()) => Err(cause),

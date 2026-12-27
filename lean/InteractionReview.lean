@@ -58,59 +58,6 @@ private def approvalScreen (bracketed : Bool) (draft : String := "") : List UInt
     "  Press enter to confirm or esc to cancel" ++
     s!"\x1b[36;1H{border}\r\n\x1b[1m›\x1b[0m {draft}\r\n{border}\r\n  GPT-6\x1b[26;1H").toUTF8.data.toList
 
-private def checkProfileInteraction : IO Unit := do
-  let fixture := VerifiedSubmit.scenarioCase .prompt .accepted
-  let initial := Checked.start fixture.start []
-  let (written, effects) ← run "profile literal before interaction" initial (rawTurns (fixture.turns.take 2))
-  expectExact "profile wrote the exact literal" ((requestedWrites effects).map (·.2.bytes))
-    ["echo test259".toUTF8.data.toList]
-  let entry ← fixtureItem written.planning.runner.input.entries 0
-  let early ← fixtureItem fixture.turns 2
-  let submit ← fixtureItem fixture.turns 3
-  let (_, unblocked) ← run "clear profile can still submit" written (rawTurns [early, submit])
-  expectExact "clear profile sends exactly Enter" ((requestedWrites unblocked).map (·.2.bytes)) [[13]]
-  let literal ← fixtureItem fixture.turns 1
-  let now := literal.now + 1
-  let (interrupted, denied) ← run "interaction interrupts the written profile" written
-    [(served literal now [approvalScreen false], [])]
-  expectExact "interaction sends no profile suffix or Enter" (requestedWrites denied) []
-  let _ ← recordStop "profile durable interaction stop" interrupted entry (served literal (now + 1))
-    .interactionCandidate
-
-private def checkInterruptedProfilePaste : IO Unit := do
-  let fixture := VerifiedSubmit.scenarioCase .prompt .accepted
-  let initial := Checked.start fixture.start []
-  let proposal ← fixtureItem fixture.turns 0
-  let proposal := { served proposal 0 (proposal.ptyReads ++ ["\x1b[?2004h".toUTF8.data.toList]) with
-    submissions := proposal.submissions
-    replies := proposal.replies }
-  let literal ← fixtureItem fixture.turns 1
-  let original ← fixtureItem literal.replies 0
-  let .ptyWrite unframed := original.request
-    | throw <| IO.userError "profile fixture requires a first literal write"
-  let write := { unframed with bytes := "\x1b[200~echo test259\x1b[201~".toUTF8.data.toList }
-  let prefixWrite := { served literal literal.now with
-    replies := [⟨original.id, .ptyWrite write, .write (.accepted 8)⟩] }
-  let (written, effects) ← run "profile paste through opener and two payload bytes" initial
-    (rawTurns [proposal, prefixWrite])
-  expectExact "profile requests the pinned bracketed frame" (requestedWrites effects) [(original.id, write)]
-  let state := written.planning.runner
-  let observed ← fixtureItem state.writes 0
-  expectExact "profile received an exact positive prefix" observed.result (.accepted 8)
-  let entry ← fixtureItem state.input.entries 0
-  let now := literal.now + 1
-  let (interrupted, effects) ← run "approval preempts the remaining profile literal" written
-    [(served literal now [approvalScreen true], [])]
-  expectExact "approval emits no suffix or submit" (requestedWrites effects) []
-  let closer : WriteRequest := ⟨write.target, .closePaste, write.attempt, 0, [27, 91, 50, 48, 49, 126]⟩
-  let closeId := interrupted.planning.runner.nextId
-  let cleanup := { served literal (now + 1) with
-    replies := [⟨closeId, .ptyWrite closer, .write (.accepted 6)⟩] }
-  let (closed, effects) ← run "approval allows the required paste closer" interrupted [(cleanup, [])]
-  expectExact "cleanup writes exactly the bracketed-paste closer" (requestedWrites effects) [(closeId, closer)]
-  let _ ← recordStop "paste cleanup preserves the original interaction reason" closed entry
-    (served literal (now + 2)) .interactionCandidate
-
 private def checkPostSubmitInteraction : IO Unit := do
   let fixture := VerifiedSubmit.scenarioCase .prompt .accepted
   let (submitted, effects) ← run "verified profile through Enter" (Checked.start fixture.start [])
@@ -341,21 +288,36 @@ private def profilePrefix (body : String) (bracketed : Bool) (count : Nat) :
   expectExact "profile literal deadline" entry.deadline 5000
   return (written, literal, entry, write)
 
-private def checkProfileCutoff (label body : String) (bracketed : Bool) (count : Nat)
-    (cleanup : Bool) (cause : Events.StopCause) : IO Unit := do
+private def checkProfileInteraction : IO Unit := do
+  let fixture := VerifiedSubmit.scenarioCase .prompt .accepted
+  let (written, literal, entry, _) ← profilePrefix "echo test259" false "echo test259".utf8ByteSize
+  let early ← fixtureItem fixture.turns 2
+  let submit ← fixtureItem fixture.turns 3
+  let (_, unblocked) ← run "clear profile can still submit" written (rawTurns [early, submit])
+  expectExact "clear profile sends exactly Enter" ((requestedWrites unblocked).map (·.2.bytes)) [[13]]
+  let now := literal.now + 1
+  let (interrupted, denied) ← run "interaction interrupts the written profile" written
+    [(served literal now [approvalScreen false], [])]
+  expectExact "interaction sends no profile suffix or Enter" (requestedWrites denied) []
+  let _ ← recordStop "profile durable interaction stop" interrupted entry (served literal (now + 1))
+    .interactionCandidate
+
+private def checkProfileInterruption (label body : String) (bracketed : Bool) (count : Nat)
+    (observedAt : Option Nat) (output : List (List UInt8)) (cleanup : Bool) (cause : Events.StopCause) : IO Unit := do
   let (written, literal, entry, write) ← profilePrefix body bracketed count
-  let (stopped, effects) ← run s!"{label}: literal cutoff at 4750 ms" written [(served literal 4750, [])]
-  expectExact s!"{label}: no literal or submit at cutoff" effects []
+  let atMs := observedAt.getD (literal.now + 1)
+  let (stopped, effects) ← run label written [(served literal atMs output, [])]
+  expectExact s!"{label}: interruption forwards only child output" effects (output.map Effect.forwardedOutput)
   let (stopped, now) ← if cleanup then do
     let closer : WriteRequest := ⟨write.target, .closePaste, write.attempt, 0, [27, 91, 50, 48, 49, 126]⟩
     let id := stopped.planning.runner.nextId
-    let turn := { served literal 4751 with replies := [⟨id, .ptyWrite closer, .write (.accepted 6)⟩] }
-    let (closed, effects) ← run s!"{label}: close the already opened paste" stopped [(turn, [])]
+    let turn := { served literal (atMs + 1) with replies := [⟨id, .ptyWrite closer, .write (.accepted 6)⟩] }
+    let (closed, effects) ← run label stopped [(turn, [])]
     expectExact s!"{label}: cleanup writes only the exact closer" (requestedWrites effects) [(id, closer)]
-    pure (closed, 4752)
-  else pure (stopped, 4751)
-  let recorded ← recordStop s!"{label}: durable cutoff cause" stopped entry (served literal now) cause
-  checkReceiptStage s!"{label}: cutoff retains the partial-write stage" recorded literal (now + 1) .partialWrite
+    pure (closed, atMs + 2)
+  else pure (stopped, atMs + 1)
+  let recorded ← recordStop s!"{label}: durable stop cause" stopped entry (served literal now) cause
+  checkReceiptStage s!"{label}: stop retains the partial-write stage" recorded literal (now + 1) .partialWrite
 
 private def checkProfileWaitsForDrain : IO Unit := do
   let (written, literal, entry, write) ← profilePrefix "echo test259" false 1
@@ -411,13 +373,15 @@ private def checkLostBracketedPasteBeforeFirstWrite : IO Unit := do
 #eval checkOrdinaryInteractionGate
 #eval checkNotificationInteractionGate
 #eval checkProfileInteraction
-#eval checkInterruptedProfilePaste
 #eval checkPostSubmitInteraction
 #eval checkReadySuspension true
 #eval checkReadySuspension false
-#eval checkProfileCutoff "complete ASCII prefix" "echo test259" false 1 false .deadlineExpired
-#eval checkProfileCutoff "split UTF-8 scalar" "écho test259" false 1 false .shortWrite
-#eval checkProfileCutoff "split paste opener" "echo test259" true 1 false .shortWrite
-#eval checkProfileCutoff "complete prefix in open paste" "echo test259" true 8 true .deadlineExpired
+#eval checkProfileInterruption "complete ASCII prefix at cutoff" "echo test259" false 1 (some 4750) [] false .deadlineExpired
+#eval checkProfileInterruption "split UTF-8 scalar at cutoff" "écho test259" false 1 (some 4750) [] false .shortWrite
+#eval checkProfileInterruption "split paste opener at cutoff" "echo test259" true 1 (some 4750) [] false .shortWrite
+#eval checkProfileInterruption "complete paste opener at cutoff" "echo test259" true 8 (some 4750) [] true .deadlineExpired
+#eval checkProfileInterruption "approval during bracketed suffix" "echo test259" true 8 none [approvalScreen true] true .interactionCandidate
+#eval checkProfileInterruption "unreadable plain suffix" "echo test259" false 1 none [[27, 91, 50, 74]] false .composerUnreadable
+#eval checkProfileInterruption "unreadable bracketed suffix" "echo test259" true 8 none [[27, 91, 50, 74]] true .composerUnreadable
 #eval checkProfileWaitsForDrain
 #eval checkLostBracketedPasteBeforeFirstWrite

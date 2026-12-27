@@ -2,6 +2,65 @@ import Spec.Runner.Message.Identity
 
 namespace Runner
 
+structure JournalFields where
+  scenario : Scenario
+  pending : Option Accounting
+  notification : Option Notification
+  frozen : Option FrozenNotification
+  queued : List Storage.MessageRow
+  messages : List MessageMicrostep
+
+def journalFields (s : State) : JournalFields :=
+  ⟨s.scenario, s.pending, s.notification, s.frozen, s.queued, s.messages⟩
+
+namespace JournalFields
+
+variable {state : State} {turn : Turn}
+
+theorem human (changed : humanWrite state count = .ok next) :
+    journalFields state = journalFields next := by
+  cases observed : OuterInput.forward state.outer count (snapshot state).screenSeq
+      (inspectEditor state).verifiedChat with
+  | error cause => simp [humanWrite, observed, Bind.bind, Except.bind] at changed
+  | ok view =>
+    simp only [humanWrite, observed, Bind.bind, Except.bind, Pure.pure, Except.pure] at changed
+    cases changed
+    rfl
+
+theorem forward : journalFields state = journalFields (forwardHuman state turn).1 := by
+  unfold forwardHuman
+  dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad, recordWrite]
+  repeat' first | rfl | split
+  rename_i changed
+  have unchanged := human changed
+  exact unchanged
+
+theorem housekeeping : journalFields state = journalFields (serviceHousekeeping state turn).1 := by
+  unfold serviceHousekeeping
+  repeat' first | rfl | dsimp only | split
+
+theorem occupied : journalFields state = journalFields (inspectOccupied state due editor) := by
+  unfold inspectOccupied
+  repeat' first | rfl | dsimp only | split
+
+theorem drain : journalFields state = journalFields (drainTransport state turn).1 := by
+  unfold drainTransport
+  repeat' first | rfl | dsimp only | split
+
+theorem beginStatus : journalFields state = journalFields (beginDirectorStatus state turn).1 := by
+  unfold beginDirectorStatus
+  repeat' first | rfl | dsimp only | split
+
+theorem finishStatus : journalFields state = journalFields (finishDirectorStatus before state turn ready).1 := by
+  unfold finishDirectorStatus
+  repeat' first | rfl | dsimp only | split
+
+theorem ordinary : journalFields state = journalFields (serviceOrdinary state turn editor owns).1 := by
+  unfold serviceOrdinary
+  repeat' first | rfl | dsimp only | split
+
+end JournalFields
+
 structure LocalEntries (key : RecipientKey) (scenario : Scenario) (messages : List MessageMicrostep) : Prop where
   current : (⟨scenario.owner.database, scenario.recipient⟩ : RecipientKey) = key
   entries : ∀ entry ∈ messages, (⟨entry.owner.database, entry.recipient⟩ : RecipientKey) = key
@@ -29,54 +88,13 @@ theorem crash {before after : State} {same : after.queued = before.queued}
     LocalJournal key (journalCrash before after turn same) :=
   append source target
 
+theorem ofFields {after : State} (same : journalFields state = journalFields after)
+    (safe : LocalJournal key state) : LocalJournal key after :=
+  Eq.mp (congrArg (fun fields => LocalEntries key fields.scenario fields.messages) same) safe
+
 theorem human_local (safe : LocalJournal key state)
-    (changed : humanWrite state count = .ok next) : LocalJournal key next := by
-  cases observed : OuterInput.forward state.outer count (snapshot state).screenSeq
-      (inspectEditor state).verifiedChat with
-  | error cause => simp [humanWrite, observed, Bind.bind, Except.bind] at changed
-  | ok view =>
-    simp only [humanWrite, observed, Bind.bind, Except.bind, Pure.pure, Except.pure] at changed
-    cases changed
-    exact safe
-
-theorem forwardHuman_local (safe : LocalJournal key state) :
-    LocalJournal key (forwardHuman state turn).1 := by
-  unfold forwardHuman
-  dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad, recordWrite]
-  repeat' first
-    | exact safe
-    | (apply human_local _ (by assumption); exact safe)
-    | split
-
-theorem serviceHousekeeping_local (safe : LocalJournal key state) :
-    LocalJournal key (serviceHousekeeping state turn).1 := by
-  unfold serviceHousekeeping
-  repeat' first | exact safe | dsimp only | split
-
-theorem inspectOccupied_local (safe : LocalJournal key state) :
-    LocalJournal key (inspectOccupied state due editor) := by
-  unfold inspectOccupied
-  repeat' first | exact safe | dsimp only | split
-
-theorem drainTransport_local (safe : LocalJournal key state) :
-    LocalJournal key (drainTransport state turn).1 := by
-  unfold drainTransport
-  repeat' first | exact safe | dsimp only | split
-
-theorem beginDirectorStatus_local (safe : LocalJournal key state) :
-    LocalJournal key (beginDirectorStatus state turn).1 := by
-  unfold beginDirectorStatus
-  repeat' first | exact safe | dsimp only | split
-
-theorem finishDirectorStatus_local (safe : LocalJournal key state) :
-    LocalJournal key (finishDirectorStatus before state turn ready).1 := by
-  unfold finishDirectorStatus
-  repeat' first | exact safe | dsimp only | split
-
-theorem serviceOrdinary_local (safe : LocalJournal key state) :
-    LocalJournal key (serviceOrdinary state turn editor owns).1 := by
-  unfold serviceOrdinary
-  repeat' first | exact safe | dsimp only | split
+    (changed : humanWrite state count = .ok next) : LocalJournal key next :=
+  ofFields (JournalFields.human changed) safe
 
 theorem applyAccounting_local (safe : LocalJournal key state) :
     LocalJournal key (applyAccounting state pending reply).1 := by

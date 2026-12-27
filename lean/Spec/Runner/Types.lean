@@ -386,6 +386,7 @@ structure Turn where
   housekeeping : Option Housekeeping.Evidence := none
   directorStatus : Option DirectorHost := none
   replies : List Reply := []
+  submittedResults : List Input.Identity := []
 
 def Turn.previewReservationStamp (turn : Turn) : String :=
   (turn.previewWallStamps.map (·.reservation)).getD turn.wallStamp
