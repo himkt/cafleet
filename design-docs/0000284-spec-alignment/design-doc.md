@@ -1,7 +1,7 @@
 # Align observable CAFleet behavior with the executable specification
 
 **Status**: Approved
-**Progress**: 0/4 tasks complete
+**Progress**: 1/4 tasks complete
 **Last Updated**: 2026-12-27
 
 ## Overview
@@ -199,7 +199,20 @@ Preserve the candidate's save and clear before scrolling. Compare width with rem
 
 ### Step 2: Bind answers to observed screens
 
-- [ ] Implement the remaining §1 cases. Consolidate editor matching, numbered forms, answer lookup and stage rebinding. Compare every expanded driver record and retain independent expected bytes. Extend terminal input, approval, composer and stage scenarios. Verify replacement coverage and both size gates. <!-- completed: -->
+- [x] Implement the remaining §1 cases. Consolidate editor matching, numbered forms, answer lookup and stage rebinding. Compare every expanded driver record and retain independent expected bytes. Extend terminal input, approval, composer and stage scenarios. Verify replacement coverage and both size gates. <!-- completed: 2026-12-27T06:10:39Z -->
+
+**Implementation review from `51e6f53c`.** The intervening dependency handoff changed only this design. The formatted diff counts P +504/−606, T +652/−730, L +124/−50 and C +48/−12. Net P −102, combined −70. The reductions come from shared matchers, typed form selection and driver construction. No independent formatting cleanup, data, skill or living documentation changes contribute savings.
+
+| Initial observation | Replacement and evidence |
+|---|---|
+| Rust sampled expiry before reading. Lean retained an ESC intermediate across restart. | Sample completion on both tick and drain. The repeated ESC and focus reply preserve forwarded bytes and distinguish manual and editor generations at 99, 100 and 101 ms. Both restarted paste-mode controls pass. |
+| The partial approval veto hid complete inverse Codex approvals in Lean. Claude explanations and OpenCode gaps admitted mismatched forms. | Match complete forms first, pair each explanation with its control and check the gap. Replay the recorded forms, inspect for a token and both decisions, then clip the footer. Swapped controls and non-space padding fail selection. |
+| A blank redraw could bridge two answer stages. A changed opening rule could still offer a token. Wrong-kind responses lacked the observed sequence. | Compare successive screens and require one authorized change with newer output. Full erase and redraw stops after Ctrl-N, `h` or `h` and CR, with uncertain progress. A single focus change and linked compact confirmation write `h` and two CRs. Preserve opening identity, stale-token, wrong-layout, manual input, changed-episode and one-answer controls. A fresh opening permits its own rule. Wrong-kind rejection carries the current sequence with zero bytes. |
+| Auto provenance alone permitted permanent dismissal. | Lean binds the event, opening, scope and attribution through inherited submission. Both narrow auto choices pass. Permanent dismissal requires matching user evidence. Changed scope, rule and attribution fail. |
+| A tight 117+1 split failed ordinary comparison. Notification fallback could certify unproven rows. | Carry admission visibility, use cell widths and reject uncertain evidence. The exact visible match permits one CR. Partial paint and ambiguous suffixes are unreadable. Optional paste markers remain comparable. |
+| Separate constructors and enumerators duplicated setup. | All 98 driver records matched in order and byte for byte (SHA-256 `21a215840d1c513f4257c7a8aef03d0877f01815b255385f1f0ba34489844381`). Check uniqueness, unknown IDs and registry plans against independent stages and scopes. |
+
+Focused Rust tests, recorded-screen replay, the Lean build, authority, control and specification reviews and Verify passed. Full acceptance and native runs remain shared with the final candidate.
 
 ### Step 3: Unify input deadlines and order durable transitions
 

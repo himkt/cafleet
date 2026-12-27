@@ -171,12 +171,22 @@ impl ObservedRequest {
                 .all(|(a, b)| a.same_request(b))
     }
 }
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct ObservedContinuation {
     pub(super) request_generation: u64,
     pub(super) episode_seq: i64,
     pub(super) rule_id: String,
-    pub(super) fingerprint: SemanticFingerprint,
+    pub(super) request_rule_id: String,
+    pub(super) output_seq: u64,
+    fingerprint: SemanticFingerprint,
+}
+impl ObservedContinuation {
+    pub(super) fn same_screen(&self, other: &Self) -> bool {
+        self.episode_seq == other.episode_seq
+            && self.rule_id == other.rule_id
+            && self.request_rule_id == other.request_rule_id
+            && self.fingerprint == other.fingerprint
+    }
 }
 pub(crate) struct OrderedObservation<'a> {
     controller: &'a mut ObservationController,
@@ -384,16 +394,41 @@ impl ObservationController {
             }))
         })()?;
         self.unplanned_question_episode = unplanned_question_episode;
-        if next.is_none() && self.cursor_transit(screen, observed) {
+        let mut continuation = self
+            .tracker
+            .active_episode()
+            .filter(|_| next.is_none() && self.tracker.continues_active(observed))
+            .map(|(episode_seq, _)| ObservedContinuation {
+                request_generation: self.request_generation,
+                episode_seq,
+                rule_id: observed.rule_id.clone(),
+                request_rule_id: observed
+                    .continues_rule_id
+                    .clone()
+                    .expect("linked continuation"),
+                output_seq: observed.output_seq,
+                fingerprint: observed
+                    .fingerprint
+                    .clone()
+                    .expect("continuation fingerprint"),
+            });
+        if next.is_none() && continuation.is_none() && self.cursor_transit(screen, observed) {
             if let Some(request) = self.current_request.take() {
                 self.transit_request = Some(request);
             }
             return Ok(());
         }
         let resumed = self.transit_request.take();
-        let same = match (self.current_request.as_ref().or(resumed.as_ref()), &next) {
-            (Some(old), Some(new)) => old.same_request(new),
-            (None, None) => true,
+        let same = match (
+            (
+                self.current_request.as_ref().or(resumed.as_ref()),
+                self.current_continuation.as_ref(),
+            ),
+            (next.as_ref(), continuation.as_ref()),
+        ) {
+            ((Some(old), None), (Some(new), None)) => old.same_request(new),
+            ((None, Some(old)), (None, Some(new))) => old.same_screen(new),
+            ((None, None), (None, None)) => true,
             _ => false,
         };
         if !same {
@@ -410,20 +445,10 @@ impl ObservationController {
             request.request_generation = self.request_generation;
             request
         });
-        self.current_continuation = match (&self.current_request, self.tracker.active_episode()) {
-            (None, Some((episode_seq, _))) if self.tracker.continues_active(observed) => {
-                Some(ObservedContinuation {
-                    request_generation: self.request_generation,
-                    episode_seq,
-                    rule_id: observed.rule_id.clone(),
-                    fingerprint: observed
-                        .fingerprint
-                        .clone()
-                        .expect("a continuation observation has its fingerprint"),
-                })
-            }
-            _ => None,
-        };
+        if let Some(continuation) = &mut continuation {
+            continuation.request_generation = self.request_generation;
+        }
+        self.current_continuation = continuation;
         Ok(())
     }
     fn cursor_transit(&self, screen: &ScreenSnapshot, observed: &ScreenObservation) -> bool {

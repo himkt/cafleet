@@ -345,7 +345,7 @@ impl Transport {
     /// a longer terminal reply must reach the child within the same tick: a
     /// child that sees only its first part may parse the rest as keys.
     fn drain_outer(&mut self, human: &mut impl ByteInput) -> Result<usize> {
-        self.expire_reply_prefix();
+        self.expire_reply_prefix(self.clock.now());
         let mut forwarded = 0;
         while !self.outer_eof {
             let capacity =
@@ -481,6 +481,7 @@ impl Transport {
 
     fn retain_human(&mut self, bytes: Vec<u8>) {
         let now = self.clock.now();
+        self.expire_reply_prefix(now);
         let mut counts = InputCounts::default();
         for (index, &byte) in bytes.iter().enumerate() {
             let update = self.input_classifier.push(byte);
@@ -517,10 +518,11 @@ impl Transport {
         self.input.extend(bytes);
     }
 
-    fn expire_reply_prefix(&mut self) {
-        if self.last_prefix_byte.is_some_and(|last| {
-            self.clock.now().saturating_duration_since(last) >= REPLY_PREFIX_BOUND
-        }) {
+    fn expire_reply_prefix(&mut self, now: Instant) {
+        if self
+            .last_prefix_byte
+            .is_some_and(|last| now.saturating_duration_since(last) >= REPLY_PREFIX_BOUND)
+        {
             self.flush_reply_prefix();
         }
     }
@@ -978,8 +980,9 @@ impl Transport {
             display: self.limits.bytes_per_tick,
         };
         for _ in 0..ROUND_LIMIT {
-            check_deadline(self.clock.now(), deadline)?;
-            self.expire_reply_prefix();
+            let now = self.clock.now();
+            check_deadline(now, deadline)?;
+            self.expire_reply_prefix(now);
             let human_read = if self.outer_eof {
                 AvailableRead::Skipped
             } else {
@@ -1780,11 +1783,11 @@ mod tests {
     #[test]
     fn split_reply_and_pointer_reports_are_forwarded_before_classification() {
         let cases = [
-            ("reply", b"\x1b[24;".as_slice(), b"80R".as_slice(), 0, 0),
-            ("X10", b"\x1b[M\xff", b"\x80\x7f", 6, 0),
-            ("restarted focus reply", b"\x1b\x1b", b"[I", 0, 1),
+            ("reply", b"\x1b[24;".as_slice(), b"80R".as_slice(), 0, 0, 0),
+            ("X10", b"\x1b[M\xff", b"\x80\x7f", 6, 0, 1),
+            ("restarted focus reply", b"\x1b\x1b", b"[I", 0, 1, 1),
         ];
-        for (name, prefix, suffix, pointers, manual) in cases {
+        for (name, prefix, suffix, pointers, manual, editor) in cases {
             let mut link = Link::new();
             link.human.chunks.push_back(prefix.to_vec());
             link.pending();
@@ -1797,7 +1800,7 @@ mod tests {
             assert_eq!(link.pty.written, [prefix, suffix].concat(), "{name}");
             assert_eq!(proof.pointer_generation, pointers, "{name}");
             assert_eq!(proof.human_generation(), manual, "{name}");
-            assert_eq!(link.transport.editor_input_generation(), manual, "{name}");
+            assert_eq!(link.transport.editor_input_generation(), editor, "{name}");
         }
     }
 

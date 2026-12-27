@@ -5,7 +5,9 @@ use crate::coding_agent::codex::codex_visible_rows_cap;
 use crate::coding_agent::geometry::ComposerGeometry;
 use crate::coding_agent::geometry::Headroom;
 use crate::coding_agent::geometry::LiveComposer;
-use crate::coding_agent::native_match::{Bounds, FocusStyle as NativeFocusStyle, NativeMatch};
+use crate::coding_agent::native_match::{
+    Bounds, FocusStyle as NativeFocusStyle, NativeMatch, ScreenLines,
+};
 use crate::coding_agent::terminal::CompareOutcome;
 use crate::coding_agent::terminal::ComposerMode;
 use crate::coding_agent::terminal::ComposerOperation;
@@ -502,6 +504,7 @@ pub(super) type Candidate = (usize, usize, ScreenRegion);
 
 pub(super) struct NativeEditor {
     pub(super) locator: DirectorComposerLocator,
+    pub(super) empty: EmptyComposer,
     pub(super) text_rule: &'static str,
     pub(super) bounds: Bounds<'static>,
     pub(super) chat_footer: Option<(u16, &'static regex::Regex)>,
@@ -509,6 +512,54 @@ pub(super) struct NativeEditor {
     pub(super) spec: ComposerTextSpec,
     pub(super) scroll_marker: Option<&'static regex::Regex>,
     pub(super) geometry: ComposerGeometry,
+}
+
+pub(super) struct EmptyComposer {
+    pub(super) idle_rule: &'static str,
+    pub(super) suggestion_rule: &'static str,
+    pub(super) prompt: &'static regex::Regex,
+    pub(super) idle: &'static regex::Regex,
+    pub(super) idle_cursor: CursorRule,
+}
+
+impl NativeEditor {
+    pub(super) fn empty_matches(&self, screen: &ScreenSnapshot) -> Result<Vec<NativeMatch>> {
+        let lines = ScreenLines::new(screen, None)?;
+        let editor = &self.empty;
+        let (max_rows, end) = self.chat_footer.unwrap_or((1, editor.prompt));
+        let match_composer = |rule, pattern, cursor, style| {
+            lines.composer(
+                Bounds {
+                    screen: self.bounds.screen,
+                    start: editor.prompt,
+                    end,
+                    max_rows,
+                    cursor,
+                },
+                style,
+                false,
+                |region| {
+                    region.line(pattern)?;
+                    let mut found =
+                        NativeMatch::new(rule, 50, ObservationKind::ComposerEmpty, region);
+                    found.composer_bottom = Some(found.region.bottom);
+                    Some(found)
+                },
+            )
+        };
+        Ok([
+            match_composer(editor.idle_rule, editor.idle, editor.idle_cursor, None),
+            match_composer(
+                editor.suggestion_rule,
+                editor.prompt,
+                CursorRule::AfterPrompt,
+                Some(self.suggestion),
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2618,6 +2669,22 @@ mod tests {
                     "opencode-shell-permission",
                     Some("opencode-shell-allow-once"),
                 ),
+                (
+                    "claude-2.1.346-bash-ask-tmux-130",
+                    38,
+                    "/permissions to update rules",
+                    "/permissions to let auto mode decide",
+                    "claude-auto-ask-permission",
+                    Some("claude-auto-ask-allow-digit"),
+                ),
+                (
+                    "opencode-2.2.7-deny-pre-stage-3-tmux-120-1",
+                    22,
+                    "differently  ",
+                    "differently x",
+                    "opencode-reject-reason",
+                    None,
+                ),
             ];
             for (id, row, old, new, rule, answer) in cases {
                 let (backend, file) = bundled_file(id);
@@ -3160,21 +3227,47 @@ mod tests {
             let mut rows = vec![String::new(); 44];
             rows[40] = format!("\x1b[1m›\x1b[0m {first}");
             rows[43] = codex_footer();
-            for (name, painted, suffix, expected) in [
-                ("full width", 120, "", CompareOutcome::Complete),
-                ("unproven width", 119, "", CompareOutcome::Unreadable),
-                ("clipped suffix", 120, "↓", CompareOutcome::Unreadable),
-            ] {
-                rows[41] = format!("  {:<117}\x1b[2m{suffix}\x1b[0m", "z");
-                let mut screen = replay(&rows, 44, 0, Some((41, 3)), Some(true));
-                screen.painted_cols = painted;
-                let result = inspect(
-                    backend,
-                    &screen,
-                    ComposerSource::Member,
-                    ComposerPhase::PreSubmit,
+            let plain = format!("  {:<117}", "z");
+            let cases = [
+                (
+                    "full width",
+                    120,
+                    Some((41, 3)),
+                    plain.clone(),
+                    CompareOutcome::Complete,
+                ),
+                (
+                    "unproven width",
+                    119,
                     None,
-                );
+                    plain.clone(),
+                    CompareOutcome::Unreadable,
+                ),
+                (
+                    "scroll gutter",
+                    120,
+                    Some((41, 3)),
+                    format!("{plain}\x1b[2m↓\x1b[0m"),
+                    CompareOutcome::Partial,
+                ),
+                (
+                    "uncertain suffix",
+                    120,
+                    Some((40, 119)),
+                    format!("  z\x1b[31m{}\x1b[0;7m \x1b[0m", " ".repeat(116)),
+                    CompareOutcome::Unreadable,
+                ),
+            ];
+            for (name, painted, cursor, row, expected) in cases {
+                rows[41] = row;
+                let source = if cursor.is_some() {
+                    ComposerSource::Member
+                } else {
+                    ComposerSource::Director(backend.native_director_pty())
+                };
+                let screen = replay(&rows, 44, 0, cursor, Some(true));
+                assert_eq!(screen.painted_cols, painted, "{name}");
+                let result = inspect(backend, &screen, source, ComposerPhase::PreSubmit, None);
                 assert_eq!(result.compare_notification(&literal), expected, "{name}");
             }
         }

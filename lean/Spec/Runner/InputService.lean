@@ -50,6 +50,7 @@ structure Entry where
   deferredAttemptStarted : Bool := false
   literal : Option ActiveWrite := none
   profile : Option Delivery.Program := none
+  requireVisibleLiteral : Bool := false
   literalCompletedAt : Option Nat := none
   closing : Option Closing := none
   verification : Option Verification := none
@@ -148,7 +149,8 @@ structure Context where
   synchronized : Bool
   manualPending : Bool
   fenced : Bool
-  comparison : Submission → ComposerComparison := fun _ => .unreadable
+  requireVisibleLiteral : Bool := false
+  comparison : Submission → Bool → ComposerComparison := fun _ _ => .unreadable
   editorFits : Submission → Bool := fun _ => true
   acquiredAt : Option Nat := none
   drainedChildOutput : Bool := false
@@ -539,7 +541,7 @@ def stopMetadata (entry : Entry) : ReceiptMetadata :=
 private def startDelivery (context : Context) (entry : Entry) (program : Delivery.Program) : Entry :=
   { entry with
     literal := some (pendingLiteral context entry context.occurrence)
-    profile := some program }
+    profile := some program, requireVisibleLiteral := context.requireVisibleLiteral }
 
 private def inputResult (entry : Entry) (reason : Option String := none) : Emission state :=
   .inputResult entry.key entry.current.row reason entry.metadata
@@ -1323,6 +1325,7 @@ private def serviceWriting (state : State) (context : Context) (turn : Turn) (en
     Except String (ChangeSet state) := do
   let replace := fun edit (charge : edit.newGroup = none) => ChangeSet.replace state entry stored edit (charge := charge)
   let stop := fun reason => replace (writerInterrupted entry deadline offset reason source) rfl
+  let comparison := context.comparison entry.payload entry.requireVisibleLiteral
   let keep := fun updated (key ident history current group) =>
     replace ((EntryChange.same entry).update updated key ident history current group) rfl
   let interrupt := fun cause =>
@@ -1370,7 +1373,7 @@ private def serviceWriting (state : State) (context : Context) (turn : Turn) (en
       .accepted
       else if context.interaction != .clear then .wait verification.clearBare
       else verifySubmit verification acquiredAt turn.now context.snapshot.screenSeq
-        (context.comparison entry.payload) context.bareEditor
+        comparison context.bareEditor
     match outcome with
     | .wait next => return keep { entry with verification := some next } rfl rfl rfl rfl rfl
     | .submitUnconfirmed => return stop "submit_unconfirmed"
@@ -1386,8 +1389,7 @@ private def serviceWriting (state : State) (context : Context) (turn : Turn) (en
   if let some blocked := interruption then return interrupt blocked
   let literalDone := active.offset == active.literal.bytes.length
   let drained := context.drain turn
-  let canContinue := drained && !context.notificationOccupied &&
-    context.comparison entry.payload != .unreadable
+  let canContinue := drained && !context.notificationOccupied && comparison != .unreadable
   let check := { context.check turn state entry false with eligible := canContinue }
   let request : Option WriteRequest ←
     if literalDone then do
@@ -1399,7 +1401,7 @@ private def serviceWriting (state : State) (context : Context) (turn : Turn) (en
       let acquiredAfterSettle := context.acquiredAt.any fun acquiredAt =>
         settledAt ≤ acquiredAt && acquiredAt ≤ turn.now
       let comparisonWindow := settledAt ≤ turn.now && turn.now < settledAt + 1000
-      pure (submitRequest active turn.now (context.comparison entry.payload)
+      pure (submitRequest active turn.now comparison
         (canContinue && comparisonWindow && acquiredAfterSettle) stage.bytes)
     else pure (if canContinue then active.request turn.now else none)
   if let some request := request then
@@ -1454,7 +1456,7 @@ private def serviceWriting (state : State) (context : Context) (turn : Turn) (en
       | throw "completed ordinary literal has no completion time"
     let settledAt := completedAt + Detector.literalSettleMs context.scenario.backend
     if settledAt + 1000 ≤ turn.now then
-      let reason := match context.comparison entry.payload with
+      let reason := match comparison with
         | .incomplete => "composer_clipped"
         | .retained | .bare | .suggestion => "literal_mismatch"
         | .complete | .unreadable => "composer_unreadable"

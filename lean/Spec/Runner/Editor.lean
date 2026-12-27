@@ -36,9 +36,11 @@ def renderLiteral (backend : Backend) (role : Runner.Role) (kind : Input.Kind) (
 private def complete (editor : Detector.Editor) : Bool :=
   !editor.clipped && !editor.scrolled
 
-def inspect (backend : Backend) (role : Runner.Role) (snapshot : Terminal.Snapshot) : Inspection :=
-  let screen := Screen.fromSnapshot snapshot snapshot.cols (some snapshot.cursor) (some snapshot.alternateScreen)
-  let blocked := !(Detector.interactionMatches backend screen).isEmpty || Detector.nativeMenu backend screen
+def inspect (backend : Backend) (role : Runner.Role) (snapshot : Terminal.Snapshot)
+    (painted : Nat := snapshot.cols) : Inspection :=
+  let screen := Screen.fromSnapshot snapshot painted (some snapshot.cursor) (some snapshot.alternateScreen)
+  let blocked := painted == 0 || painted > snapshot.cols ||
+    !(Detector.interactionMatches backend screen).isEmpty || Detector.nativeMenu backend screen
   let editor := Detector.inspectEditor backend screen
   let queued := backend == .codex && editor.any (Detector.codexQueued screen)
   let (occupancy, structuralBare) := match editor with
@@ -135,7 +137,9 @@ private structure DraftLine where
   text : String
   caret : Option Nat
   wrapped : Bool
-  extent : Nat
+  remaining : Nat
+  firstWidth : Nat
+  uncertainSuffix : Bool
 
 private def draftLine (inspection : Inspection) (editor : Detector.Editor) (row : Nat) :
     Option DraftLine := do
@@ -147,10 +151,25 @@ private def draftLine (inspection : Inspection) (editor : Detector.Editor) (row 
   let cells ← inspection.frame.grid[row]?.map (·.cells)
   let (cursorRow, cursorCol) := inspection.frame.cursor
   let blockCursor := if inspection.backend == .claude then inspection.screen.claudeBlockCursor row else none
-  let mut extent := start
-  for col in [start:cells.size] do
+  let paintedEnd := min inspection.screen.painted cells.size
+  let textEnd := start + (Detector.geometry inspection.backend).textColumns inspection.columns
+  let editableEnd := min paintedEnd textEnd
+  let mut renderedEnd := start
+  for col in [start:paintedEnd] do
     let cell := cells[col]!
-    if blockCursor != some col && (!cell.contents.isEmpty || cell.continuation) then extent := col + 1
+    if blockCursor != some col && (cell.continuation || (!cell.contents.isEmpty && cell.contents != " ")) then
+      renderedEnd := col + 1
+  let padding := ((List.range' renderedEnd (paintedEnd - renderedEnd)).reverse.find? fun col =>
+    let cell := cells[col]!
+    !cell.continuation && (cell.contents.isEmpty ||
+      (editableEnd ≤ col && cell.contents == " " && !cell.attrs.inverse))).map (cells[·]!.attrs)
+  let suffix := (List.range' renderedEnd (editableEnd - renderedEnd)).filter fun col =>
+    blockCursor != some col && cells[col]!.contents == " "
+  let styledEnd := ((suffix.reverse.find? fun col =>
+    cells[col]!.attrs.inverse || padding.any (· != cells[col]!.attrs)).map (· + 1)).getD renderedEnd
+  let extent := if row == cursorRow && renderedEnd ≤ cursorCol && cursorCol ≤ editableEnd then
+      max styledEnd cursorCol else styledEnd
+  let uncertain := padding.isNone && suffix.any (fun col => extent ≤ col && cells[col]!.attrs != {})
   let mut text := ""
   let mut caret := none
   for col in [start:extent] do
@@ -159,7 +178,8 @@ private def draftLine (inspection : Inspection) (editor : Detector.Editor) (row 
     if !cell.continuation then text := text ++ (if cell.contents.isEmpty then " " else cell.contents)
   if row == cursorRow && cursorCol == extent then caret := some text.length
   let wrapped ← Terminal.rowWrapped inspection.frame row
-  return ⟨text, caret, wrapped, extent⟩
+  let firstWidth := if cells[start]?.any (·.wide) then 2 else 1
+  return ⟨text, caret, wrapped, textEnd - extent, firstWidth, uncertain⟩
 
 private def lines (inspection : Inspection) (editor : Detector.Editor) : Option (List DraftLine) :=
   (List.range' editor.top editor.textRows).mapM (draftLine inspection editor)
@@ -173,15 +193,15 @@ private def joined (inspection : Inspection) (rows : List DraftLine) (notificati
   let mut text := ""
   let mut caret := none
   let mut previous : Option DraftLine := none
-  let textWidth := (Detector.geometry inspection.backend).textColumns inspection.columns
   for row in rows do
     if let some left := previous then
       if !left.wrapped then
         if left.text.isEmpty || row.text.isEmpty then text := text.push '\n'
+        else if row.firstWidth > left.remaining then
+          if notification then return ← none
         else
           let word := (row.text.splitOn " ").head!
-          let remaining := textWidth - Detector.displayWidth left.text
-          if Detector.displayWidth word > remaining then
+          if Detector.displayWidth word > left.remaining then
             if notification then return ← none
             let tight := inspection.backend == .codex &&
               (left.text.endsWith "-" || (left.text.endsWith ":" && row.text.startsWith "{"))
@@ -192,7 +212,8 @@ private def joined (inspection : Inspection) (rows : List DraftLine) (notificati
     previous := some row
   if notification then
     let last ← previous
-    guard (!last.wrapped && last.extent < inspection.frame.cols &&
+    guard (!last.wrapped && last.remaining > 0 && !rows.any (·.uncertainSuffix) &&
+      (rows.length ≤ 1 || inspection.screen.painted == inspection.frame.cols) &&
       (text.splitOn "[Pasted Content ").length ≤ 1)
   return ⟨text, caret⟩
 
@@ -261,7 +282,8 @@ def Inspection.compareWithVisibility (inspection : Inspection) (kind : Input.Kin
   if !complete editor then return if comparison == some .partial then .incomplete else .unreadable
   let some rows := lines inspection editor | return .unreadable
   let some draft := joined inspection rows false | return .unreadable
-  if draft.text == expected then return .complete
+  if draft.text == expected then
+    return if rows.any (·.uncertainSuffix) then .unreadable else .complete
   if draft.text.endsWith "\n" && dropTrailingRows draft.text == expected then return .retained
   let expectedWithoutSpaces := String.ofList (expected.toList.reverse.dropWhile (· == ' ')).reverse
   if expected != expectedWithoutSpaces && draft.text == expectedWithoutSpaces then return .unreadable
@@ -282,6 +304,8 @@ def Inspection.compareNotification (inspection : Inspection) (header literal : S
   if inspection.cleared then return .bare
   let some editor := inspection.editor | return .unreadable
   let some rows := lines inspection editor | return .unreadable
+  if (rows.length > 1 && inspection.screen.painted < inspection.frame.cols) || rows.any (·.uncertainSuffix) then
+    return .unreadable
   let some draft := joined inspection rows false | return .unreadable
   if draft.text == literal then return .complete
   if literal.startsWith draft.text then return .incomplete

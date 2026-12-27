@@ -407,7 +407,7 @@ private def checkReservedRowBoundaries : IO Unit := do
 
 #eval checkReservedRowBoundaries
 
-private def checkCompactPaintedWidth : IO Unit := do
+private def checkInteractionBoundaries : IO Unit := do
   let terminal ← succeed "Terminal.initial" (Terminal.initial 24 80)
   for (rule, paint) in [
       ("opencode-shell-permission-compact",
@@ -433,7 +433,7 @@ private def checkCompactPaintedWidth : IO Unit := do
       expectExact s!"{rule} form pairing, valid={valid}"
         ((Detector.interactionMatches backend screen).map (·.rule.id)) (if valid then [rule] else [])
 
-#eval checkCompactPaintedWidth
+#eval checkInteractionBoundaries
 
 private def checkIndentedWordFit : IO Unit := do
   for (label, literal, rows) in [

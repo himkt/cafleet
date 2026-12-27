@@ -1047,7 +1047,10 @@ impl InputCoordinator {
                     }
                     None => false,
                 };
-                let observed = observation.current_request();
+                let observed = observation.current_request().filter(|observed| {
+                    self.backend
+                        .permission_opening_matches_live(opening_rule_id, &observed.request_rule_id)
+                });
                 if let Some((current, _)) = &self.current_request
                     && (current.observed.request_generation != observation.request_generation()
                         || current.manual_generation != self.manual_generation
@@ -1328,7 +1331,9 @@ impl InputCoordinator {
                     && self.pointer_generation == bound.pointer_generation
                     && observation.gap_count() == selection.gap_count
                     && observation.request_generation() == continuation.request_generation
-                    && observation.current_continuation() == Some(continuation),
+                    && observation
+                        .current_continuation()
+                        .is_some_and(|live| live.same_screen(continuation)),
                 "permission continuation binding changed",
             );
         }
@@ -1374,12 +1379,11 @@ impl InputCoordinator {
         let key = pending
             .attempt()
             .ok_or_else(|| error("permission reservation absent"))?;
-        let RetainedSelection::Permission { next_stage, .. } = &self
+        let retained = self
             .operations
             .get(&key)
-            .ok_or_else(|| error("retained permission selection absent"))?
-            .selection
-        else {
+            .ok_or_else(|| error("retained permission selection absent"))?;
+        let RetainedSelection::Permission { next_stage, .. } = &retained.selection else {
             return Err(error("permission stage target changed"));
         };
         let next_stage = *next_stage;
@@ -1431,27 +1435,40 @@ impl InputCoordinator {
             )
             .map(|()| StageGateProgress::Waiting)
         };
-        let observed = observation.current_request();
-        let unchanged = observed.is_some_and(|observed| {
-            selection.continuation.is_none()
-                && observed.request_generation == bound.observed.request_generation
-                && observed.focus == bound.observed.focus
-        });
-        let rebound = match &gate {
+        let generation = observation.request_generation();
+        let bound_generation = selection
+            .continuation
+            .as_ref()
+            .map_or(bound.observed.request_generation, |continuation| {
+                continuation.request_generation
+            });
+        if generation == bound_generation {
+            return waiting();
+        }
+        ensure(
+            bound_generation.checked_add(1) == Some(generation),
+            "the permission request changed more than once between answer stages",
+        )?;
+        let mut rebound = PermissionSelection {
+            request: selection.request.clone(),
+            binding: bound.clone(),
+            continuation: None,
+            gap_count: selection.gap_count,
+            plan: selection.plan.clone(),
+        };
+        let output_seq = match &gate {
             StageGate::Focus(choice) => {
-                ensure(
-                    observation.current_continuation().is_none(),
-                    "an unexpected continuation screen appeared between answer stages",
-                )?;
-                let Some(observed) = observed.filter(|_| !unchanged) else {
-                    return waiting();
-                };
+                let observed = observation.current_request().ok_or_else(|| {
+                    error("the request changed other than to the next stage's focus")
+                })?;
                 let observed_match = observed
                     .answer_matches
                     .iter()
                     .find(|matched| matched.plan() == &selection.plan);
                 ensure(
-                    observed.episode_seq == bound.observed.episode_seq
+                    selection.continuation.is_none()
+                        && observed.episode_seq == bound.observed.episode_seq
+                        && observed.classification == bound.observed.classification
                         && observed.request_rule_id == bound.observed.request_rule_id
                         && observed.semantic == bound.observed.semantic
                         && observed.choices == bound.observed.choices
@@ -1461,45 +1478,28 @@ impl InputCoordinator {
                             == Some(choice.as_str()),
                     "the request changed other than to the next stage's focus",
                 )?;
-                PermissionSelection {
-                    request: selection.request.clone(),
-                    binding: CurrentRequest {
-                        observed: ObservedRequest {
-                            request_generation: observed.request_generation,
-                            focus: observed.focus.clone(),
-                            output_seq: observed.output_seq,
-                            answer_matches: observed.answer_matches.clone(),
-                            ..bound.observed.clone()
-                        },
-                        ..bound.clone()
-                    },
-                    continuation: None,
-                    gap_count: selection.gap_count,
-                    plan: selection.plan.clone(),
-                }
+                rebound.binding.observed = observed.clone();
+                observed.output_seq
             }
             StageGate::Screen(rule) => {
-                let Some(continuation) = observation.current_continuation() else {
-                    ensure(
-                        observed.is_none() || unchanged,
-                        "the request changed instead of opening its continuation",
-                    )?;
-                    return waiting();
-                };
+                let continuation = observation.current_continuation().ok_or_else(|| {
+                    error("the request changed instead of opening its continuation")
+                })?;
                 ensure(
-                    &continuation.rule_id == rule
-                        && continuation.episode_seq == bound.observed.episode_seq,
+                    selection.continuation.is_none()
+                        && &continuation.rule_id == rule
+                        && continuation.episode_seq == bound.observed.episode_seq
+                        && continuation.request_rule_id == bound.observed.request_rule_id,
                     "a different continuation screen appeared",
                 )?;
-                PermissionSelection {
-                    request: selection.request.clone(),
-                    binding: bound.clone(),
-                    continuation: Some(continuation.clone()),
-                    gap_count: selection.gap_count,
-                    plan: selection.plan.clone(),
-                }
+                rebound.continuation = Some(continuation.clone());
+                continuation.output_seq
             }
         };
+        ensure(
+            output_seq > retained.output_seq,
+            "permission change lacks fresh output",
+        )?;
         let rebound = Arc::new(rebound);
         if rebound.continuation.is_none() {
             let (_, token) = self
@@ -1626,9 +1626,16 @@ impl InputCoordinator {
             )?;
             if let Some(reason) = answer_kind_mismatch(binding.observed.classification, &input.key)
             {
-                return Ok(Some(InputControlReply::PermissionResponse(
-                    self.rejected_response(input, reason),
-                )));
+                let live = observation
+                    .current_request()
+                    .filter(|live| {
+                        live.request_generation == binding.observed.request_generation
+                            && live.same_request(&binding.observed)
+                    })
+                    .ok_or_else(|| error("current permission request unavailable"))?;
+                let mut rejected = self.rejected_response(input, reason);
+                rejected.submission.output_seq = Some(live.output_seq);
+                return Ok(Some(InputControlReply::PermissionResponse(rejected)));
             }
             let Some(matched) = binding
                 .observed
@@ -8463,6 +8470,16 @@ mod tests {
             r.child
                 .draw(inspection_fixture_form(PRIVATE, "synthetic-alt"));
             let changed = inspect(&mut r, ids);
+            assert!(changed.request_token.is_none());
+            assert!(changed.supported_decisions.is_empty());
+            r.clear_synthetic_screen();
+            quiet(&mut r);
+            r.clock.advance(Duration::from_millis(300));
+            quiet(&mut r);
+            let replacement = open(&mut r, inspection_fixture_form(PRIVATE, "synthetic-alt"));
+            assert_ne!(replacement, ids);
+            let changed = inspect(&mut r, replacement);
+            assert!(changed.request_token.is_some());
             assert_ne!(next.request_token, changed.request_token);
             assert_eq!(changed.supported_decisions, [Allow]);
             assert_eq!(
@@ -8576,9 +8593,26 @@ mod tests {
             let mut r = Runner::new("claude-2.1.302-default-permission-1", None);
             let ids = opening(&mut r);
             let input = answer(&inspect(&mut r, ids), AnswerKey::Decision(Allow));
-            r.fixture.conn.execute(
-                "UPDATE member_runtime_events SET payload_json=json_set(payload_json, '$.evidence.rule_id', 'claude-read-file-permission') WHERE event_id=?1",
-                [ids.0],
+            let conn = &r.fixture.conn;
+            let mut payload = storage::get_event(conn, ids.0).unwrap().event.payload_json;
+            let mut evidence = payload["evidence"].clone();
+            evidence["rule_id"] = "claude-read-file-permission".into();
+            let evidence = storage::metadata_evidence(&evidence).unwrap();
+            payload["evidence"] = evidence.clone();
+            let payload = payload.to_string();
+            conn.execute(
+                "UPDATE member_runtime_events SET payload_json=?2 WHERE event_id=?1",
+                rusqlite::params![ids.0, payload],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE messages SET text=?2 WHERE message_id=?1",
+                rusqlite::params![ids.2, payload],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE member_interactions SET evidence_json=?2, evidence_digest=?3 WHERE interaction_id=?1",
+                rusqlite::params![ids.1, evidence.to_string(), evidence["evidence_digest"].as_str().unwrap()],
             ).unwrap();
             let view = inspect(&mut r, ids);
             assert!(view.request_token.is_none());
@@ -8588,13 +8622,17 @@ mod tests {
 
         #[test]
         fn complete_codex_approvals_offer_authority_until_the_footer_is_clipped() {
+            use crate::coding_agent::detector::test_support::{bundled_screen, fixture_bytes};
+
             for (id, footer) in [
                 ("codex-0.177.3-exec-approval-tmux-130", 46),
                 ("codex-0.177.3-exec-approval-herdr-232", 43),
                 ("codex-0.177.3-exec-approval-wrapped-resized-tmux-90", 46),
             ] {
                 let mut r = Runner::new(id, None);
-                let ids = opening(&mut r);
+                let capture = serde_json::from_str(&bundled_screen(id)).unwrap();
+                let frame = fixture_bytes(&capture, |_| {}, true, Some((footer - 1, 2)));
+                let ids = open(&mut r, frame);
                 let view = inspect(&mut r, ids);
                 assert!(view.request_token.is_some(), "{id}");
                 assert_eq!(view.supported_decisions, [Allow, Deny], "{id}");
@@ -8716,6 +8754,11 @@ mod tests {
             AnswerKey::Choice(id.into())
         }
 
+        fn prime_alternate(r: &mut Runner, frame: &[u8]) {
+            r.child
+                .draw([b"\x1b[?47h".as_slice(), frame, b"\x1b[?47l"].concat());
+        }
+
         #[test]
         fn question_lists_tested_choices_and_accepts_one_ungated_answer() {
             let mut r = synthetic(PermissionScenario::Question);
@@ -8759,6 +8802,7 @@ mod tests {
                 (true, SubmissionStatus::Uncertain, b"\x0e"),
             ] {
                 let mut r = synthetic(PermissionScenario::Question);
+                prime_alternate(&mut r, &question_fixture_form(&["decline"]));
                 let ids = open(&mut r, question_fixture_form(&["accept"]));
                 let input = answer(&inspect(&mut r, ids), choice("decline"));
                 respond(&mut r, &input);
@@ -8768,11 +8812,7 @@ mod tests {
                 if blank {
                     r.child.draw(b"\x1b[2J".to_vec());
                 }
-                if blank {
-                    r.child.draw(question_fixture_form(&["decline"]));
-                } else {
-                    r.child.draw(b"\x1b[20;1H \x1b[21;1H>".to_vec());
-                }
+                r.child.draw(b"\x1b[?47h".to_vec());
                 response(&mut r, status);
                 assert_eq!(r.child.written, expected, "{blank}");
             }
@@ -8854,9 +8894,13 @@ mod tests {
         #[test]
         fn continuation_requires_the_same_episode_and_no_intervening_input() {
             for case in ["new episode", "manual input", "nonempty reason", "blank"] {
-                let mut r = gated("allow", Deny);
+                let mut r = synthetic(PermissionScenario::Gated);
+                prime_alternate(&mut r, &gated_fixture_form(PRIVATE, "deny"));
+                let ids = open(&mut r, gated_fixture_form(PRIVATE, "allow"));
+                let input = answer(&inspect(&mut r, ids), AnswerKey::Decision(Deny));
+                respond(&mut r, &input);
                 written(&mut r, b"h");
-                r.child.draw(gated_fixture_form(PRIVATE, "deny"));
+                r.child.draw(b"\x1b[?47h".to_vec());
                 written(&mut r, b"h\r");
                 if case == "new episode" {
                     let old = r.controller.active_episode_seq().unwrap();
@@ -8993,12 +9037,14 @@ mod tests {
                     r.child.draw(focus);
                 } else {
                     let row = focus.rsplit(|&byte| byte == b'\n').next().unwrap();
-                    r.child.draw([b"\x1b[19;1H".as_slice(), row].concat());
+                    r.child
+                        .draw([b"\x1b[40;1H".as_slice(), row, b"\x1b[19;1H\x1b[21M"].concat());
                     written(&mut r, b"h\r");
                     let transition = if redraw_confirmation {
                         format!("\x1b[2J{reason}")
                     } else {
-                        format!("{reason}\x1b[15;1H\x1b[J")
+                        let (top, bottom) = reason.rsplit_once("\r\n\r\n").unwrap();
+                        format!("{top}\x1b[20;1H{bottom}\x1b[15;1H\x1b[5M")
                     };
                     r.child.draw(transition.into_bytes());
                 }

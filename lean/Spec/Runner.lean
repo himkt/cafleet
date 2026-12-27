@@ -1535,9 +1535,10 @@ def ordinaryContext (state : State) (turn : Turn) (editor : Editor.Inspection)
       state.childOutputWatermark == frame.screenSeq
     manualPending := OuterInput.manualPending state.outer frame.screenSeq
     fenced := observedLost state turn || state.housekeeping.fenced
-    comparison := fun input =>
+    requireVisibleLiteral := editor.occupancy == .empty
+    comparison := fun input requireVisible =>
       if editor.occupancy == .suggestion then .suggestion
-      else editor.compare input.kind (rendered input)
+      else editor.compareWithVisibility input.kind (rendered input) requireVisible
   }
 
 def ordinaryRequestTurn (context : InputService.Context) (turn : Turn) : Turn :=

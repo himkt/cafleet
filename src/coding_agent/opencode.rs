@@ -318,6 +318,13 @@ fn draft_end() -> &'static Regex {
 pub(super) fn editor() -> &'static NativeEditor {
     static EDITOR: LazyLock<NativeEditor> = LazyLock::new(|| NativeEditor {
         locator: DirectorComposerLocator::OpencodeMini,
+        empty: super::detector::EmptyComposer {
+            idle_rule: "opencode-idle-composer",
+            suggestion_rule: "opencode-suggestion-composer",
+            prompt: prompt(),
+            idle: native_pattern!(r"^┃  *$"),
+            idle_cursor: CursorRule::AfterPrompt,
+        },
         text_rule: TEXT_RULE,
         bounds: Bounds {
             screen: ScreenSelector::Primary,
@@ -339,55 +346,6 @@ pub(super) fn editor() -> &'static NativeEditor {
         geometry: composer_geometry(),
     });
     &EDITOR
-}
-
-pub(super) fn empty_matches(screen: &ScreenSnapshot) -> Result<Vec<NativeMatch>> {
-    let lines = ScreenLines::new(screen, None)?;
-    let idle = lines.composer(
-        Bounds {
-            screen: ScreenSelector::Primary,
-            start: prompt(),
-            end: chat_footer(),
-            max_rows: 3,
-            cursor: CursorRule::AfterPrompt,
-        },
-        None,
-        false,
-        |region| {
-            region.line(native_pattern!(r"^┃  *$"))?;
-            let mut found = NativeMatch::new(
-                "opencode-idle-composer",
-                50,
-                ObservationKind::ComposerEmpty,
-                region,
-            );
-            found.composer_bottom = Some(found.region.bottom);
-            Some(found)
-        },
-    );
-    let suggestion = lines.composer(
-        Bounds {
-            screen: ScreenSelector::Primary,
-            start: prompt(),
-            end: chat_footer(),
-            max_rows: 3,
-            cursor: CursorRule::AfterPrompt,
-        },
-        Some(SUGGESTION_STYLE),
-        false,
-        |region| {
-            region.line(prompt())?;
-            let mut found = NativeMatch::new(
-                "opencode-suggestion-composer",
-                50,
-                ObservationKind::ComposerEmpty,
-                region,
-            );
-            found.composer_bottom = Some(found.region.bottom);
-            Some(found)
-        },
-    );
-    Ok(idle.into_iter().chain(suggestion).collect())
 }
 
 #[cfg(test)]
@@ -537,7 +495,7 @@ pub(super) fn director_pty() -> &'static DirectorPty {
     &PTY
 }
 
-const ANSWER_REQUESTS: &[&str] = &[SHELL_PERMISSION, SHELL_PERMISSION_COMPACT];
+pub(super) const ANSWER_REQUESTS: &[&str] = &[SHELL_PERMISSION, SHELL_PERMISSION_COMPACT];
 
 pub(super) fn equivalent_permission_layouts(opening: &str, live: &str) -> bool {
     matches!(
@@ -546,58 +504,37 @@ pub(super) fn equivalent_permission_layouts(opening: &str, live: &str) -> bool {
     )
 }
 
-pub(super) fn answer_plans(request: &str) -> Vec<AnswerPlan> {
-    if !ANSWER_REQUESTS.contains(&request) {
-        return Vec::new();
-    }
-    plans_for_request(request)
-}
-
-#[cfg(test)]
-pub(super) fn all_answer_plans() -> impl Iterator<Item = AnswerPlan> {
-    ANSWER_REQUESTS
-        .iter()
-        .flat_map(|request| plans_for_request(request))
-}
-
-fn plans_for_request(request: &str) -> Vec<AnswerPlan> {
-    match request {
-        SHELL_PERMISSION => decision_answers(
-            BACKEND,
-            request,
-            (
-                "opencode-shell-allow-once",
-                &[(b'\r', Some(StageGate::Focus("allow-once".into())))],
-            ),
-            (
-                "opencode-shell-deny-once",
-                &[
-                    (b'h', Some(StageGate::Focus("allow-once".into()))),
-                    (b'\r', Some(StageGate::Focus("deny-once".into()))),
-                    (b'\r', Some(StageGate::Screen(REJECT.into()))),
-                ],
-            ),
-        )
-        .into(),
-        SHELL_PERMISSION_COMPACT => decision_answers(
-            BACKEND,
-            request,
-            (
-                "opencode-shell-compact-allow-once",
-                &[(b'\r', Some(StageGate::Focus("allow-once".into())))],
-            ),
-            (
-                "opencode-shell-compact-deny-once",
-                &[
-                    (b'h', Some(StageGate::Focus("allow-once".into()))),
-                    (b'\r', Some(StageGate::Focus("deny-once".into()))),
-                    (b'\r', Some(StageGate::Screen(REJECT_COMPACT.into()))),
-                ],
-            ),
-        )
-        .into(),
+pub(super) fn plans_for_request(request: &str) -> Vec<AnswerPlan> {
+    let (allow, deny, reject) = match request {
+        SHELL_PERMISSION => (
+            "opencode-shell-allow-once",
+            "opencode-shell-deny-once",
+            REJECT,
+        ),
+        SHELL_PERMISSION_COMPACT => (
+            "opencode-shell-compact-allow-once",
+            "opencode-shell-compact-deny-once",
+            REJECT_COMPACT,
+        ),
         _ => unreachable!("the request has native answer plans"),
-    }
+    };
+    decision_answers(
+        BACKEND,
+        request,
+        (
+            allow,
+            &[(b'\r', Some(StageGate::Focus("allow-once".into())))],
+        ),
+        (
+            deny,
+            &[
+                (b'h', Some(StageGate::Focus("allow-once".into()))),
+                (b'\r', Some(StageGate::Focus("deny-once".into()))),
+                (b'\r', Some(StageGate::Screen(reject.into()))),
+            ],
+        ),
+    )
+    .into()
 }
 
 #[cfg(test)]

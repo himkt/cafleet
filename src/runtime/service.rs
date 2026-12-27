@@ -5959,6 +5959,66 @@ mod tests {
         }
 
         #[test]
+        fn notification_enter_requires_a_readable_full_width_composer() {
+            use crate::coding_agent::detector::ComposerSource;
+            use crate::coding_agent::terminal::CompareOutcome;
+            use crate::coding_agent::{CodingAgent, Detector};
+            use crate::runtime::preview::Preview;
+
+            for (name, submit) in [("full width", true), ("uncertain suffix", false)] {
+                let mut runner = Runner::new(IDLE, Some(IDLE));
+                runner.child.painter = None;
+                let body = "x".repeat(60);
+                runner.send(&body);
+                deferred_deadlines::turn_until(&mut runner, |r| {
+                    r.message_status(&body) == crate::broker::MessageStatus::Sent
+                });
+                let staged = runner.child.written.clone();
+                let literal = runner.message_line(&body);
+                assert!(
+                    staged
+                        .windows(literal.len())
+                        .any(|bytes| bytes == literal.as_bytes())
+                );
+                let (first, last) = literal.split_at(117);
+                let screen = runner.transport.snapshot();
+                assert_eq!(screen.cols, 120);
+                let first_row = screen.rows - 3;
+                let end = screen.rows - 2;
+                let (last, row, col) = if submit {
+                    (last.to_owned(), end, last.len() + 3)
+                } else {
+                    let padding = " ".repeat(117 - last.len());
+                    (
+                        format!("{last}\x1b[31m{padding}\x1b[0;7m \x1b[0m"),
+                        first_row,
+                        120,
+                    )
+                };
+                let footer = screen.rows;
+                runner.child.draw(format!(
+                    "\x1b[?2004h\x1b[2J\x1b[{first_row};1H\x1b[1m›\x1b[0m {first}\r\n  {last}\x1b[{footer};1H  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts\x1b[{row};{col}H"
+                ).into_bytes());
+                runner.run_for(Duration::from_secs(1));
+                let tail = &runner.child.written[staged.len()..];
+                assert_eq!(tail, if submit { b"\r".as_slice() } else { b"" }, "{name}");
+                if !submit {
+                    let preview = Preview::inspect(
+                        &Detector::new(CodingAgent::Codex, None),
+                        ComposerSource::Member,
+                        runner.transport.snapshot(),
+                        true,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        preview.inspection.compare_notification(&literal),
+                        CompareOutcome::Unreadable
+                    );
+                }
+            }
+        }
+
+        #[test]
         fn reconciled_explicit_input_keeps_preview_admission_blocked_until_fresh_empty_chat() {
             const KEY: &str = "prompt:retained-after-reconcile";
             const LITERAL: &str = "explicit draft";

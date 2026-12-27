@@ -66,6 +66,24 @@ private def checkInheritedAuthority : IO Unit := do
     (unchecked.isNone, responseCommands (unchecked.getD []), responseCommands [direct],
       direct.successor.pending.any (fun pending => pending.stage == .decision))
     (true, [], [], false)
+  let questionMetadata (document : String) :=
+    document.replace "permission_request" "question" |>.replace "codex-exec-approval" "claude-auto-startup"
+      |>.replace "codex" "claude"
+  let question := questionMetadata eventShow
+  let choice := "dont-show-again"
+  let report := (questionMetadata inspection).replace r#""supported_decisions":["allow","deny"]"# r#""supported_decisions":[]"#
+    |>.replace r#""supported_choices":[]"# r#""supported_choices":[{"choice_id":"dont-show-again","scope":"persistent"}],"answer_rule_id":null"#
+  let questionHost := { host with
+    inspection := some report
+    reply := fun request => if request == expectedShow then .process 0 question "" else .unavailable "unexpected event show" }
+  let pending := Agent.receive (Agent.receive {} (.preview (some director) database preview 100) questionHost).successor
+    (.verify key) questionHost
+  let binding := { binding with choices := [(choice, "persistent")], opening := ⟨"claude", "claude-auto-startup", 1⟩ }
+  let argv := response.map fun arg => if arg == "--decision" then "--choice" else if arg == "allow" then choice else arg
+  for (provenance, expected) in [(Agent.Attribution.director "local approval mode", []), (.user "reviewed", [argv])] do
+    let decision := Agent.receive pending.successor (.advance key (.decide binding choice provenance facts))
+      { questionHost with userDecision := some (binding, choice, "reviewed") }
+    expectDecision "persistent startup choice requires matching user provenance" (responseCommands [decision]) expected
 
 #eval checkInheritedAuthority
 

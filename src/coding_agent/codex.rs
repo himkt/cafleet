@@ -522,6 +522,13 @@ fn draft_end() -> &'static Regex {
 pub(super) fn editor() -> &'static NativeEditor {
     static EDITOR: LazyLock<NativeEditor> = LazyLock::new(|| NativeEditor {
         locator: DirectorComposerLocator::CodexEditor,
+        empty: super::detector::EmptyComposer {
+            idle_rule: "codex-idle-composer",
+            suggestion_rule: "codex-suggestion-composer",
+            prompt: prompt(),
+            idle: native_pattern!(r"^›  *$"),
+            idle_cursor: CursorRule::AtEnd,
+        },
         text_rule: TEXT_RULE,
         bounds: Bounds {
             screen: ScreenSelector::Alternate,
@@ -545,55 +552,6 @@ pub(super) fn editor() -> &'static NativeEditor {
         geometry: composer_geometry(),
     });
     &EDITOR
-}
-
-pub(super) fn empty_matches(screen: &ScreenSnapshot) -> Result<Vec<NativeMatch>> {
-    let lines = ScreenLines::new(screen, None)?;
-    let idle = lines.composer(
-        Bounds {
-            screen: ScreenSelector::Alternate,
-            start: prompt(),
-            end: prompt(),
-            max_rows: 1,
-            cursor: CursorRule::AtEnd,
-        },
-        None,
-        false,
-        |region| {
-            region.line(native_pattern!(r"^›  *$"))?;
-            let mut found = NativeMatch::new(
-                "codex-idle-composer",
-                50,
-                ObservationKind::ComposerEmpty,
-                region,
-            );
-            found.composer_bottom = Some(found.region.bottom);
-            Some(found)
-        },
-    );
-    let suggestion = lines.composer(
-        Bounds {
-            screen: ScreenSelector::Alternate,
-            start: prompt(),
-            end: prompt(),
-            max_rows: 1,
-            cursor: CursorRule::AfterPrompt,
-        },
-        Some(SUGGESTION_STYLE),
-        false,
-        |region| {
-            region.line(prompt())?;
-            let mut found = NativeMatch::new(
-                "codex-suggestion-composer",
-                50,
-                ObservationKind::ComposerEmpty,
-                region,
-            );
-            found.composer_bottom = Some(found.region.bottom);
-            Some(found)
-        },
-    );
-    Ok(idle.into_iter().chain(suggestion).collect())
 }
 
 #[cfg(test)]
@@ -693,23 +651,9 @@ pub(super) fn director_pty() -> &'static DirectorPty {
     &PTY
 }
 
-const ANSWER_REQUESTS: &[&str] = &["codex-exec-approval"];
+pub(super) const ANSWER_REQUESTS: &[&str] = &["codex-exec-approval"];
 
-pub(super) fn answer_plans(request: &str) -> Vec<AnswerPlan> {
-    if !ANSWER_REQUESTS.contains(&request) {
-        return Vec::new();
-    }
-    plans_for_request(request)
-}
-
-#[cfg(test)]
-pub(super) fn all_answer_plans() -> impl Iterator<Item = AnswerPlan> {
-    ANSWER_REQUESTS
-        .iter()
-        .flat_map(|request| plans_for_request(request))
-}
-
-fn plans_for_request(request: &str) -> Vec<AnswerPlan> {
+pub(super) fn plans_for_request(request: &str) -> Vec<AnswerPlan> {
     match request {
         "codex-exec-approval" => decision_answers(
             BACKEND,
