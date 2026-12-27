@@ -1,6 +1,6 @@
 # Contributing
 
-Develop changes through reviewed designs and the bundled CAFleet workflows, running repository tasks through their full mise monorepo paths. Start at the [specification guide](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md) to find the contracts, release inputs and conformance evidence.
+Develop changes through reviewed designs and the bundled CAFleet workflows, running repository tasks through their full mise monorepo paths. Start at the [specification guide](https://github.com/himkt/cafleet/blob/main/SPEC.md) to find the contracts, release inputs and tests.
 
 ## Project structure
 
@@ -10,7 +10,8 @@ Develop changes through reviewed designs and the bundled CAFleet workflows, runn
 | `crates/cafleet-terminal/` | Portable VT screen model and terminal input classifier. The `pty` feature adds Unix PTYs, attached terminals, and synchronous sessions on Linux and macOS. |
 | `assets/` | The binary embeds installed skills and references in `assets/skills/`, permission presets in `assets/presets/`, Director goal tools in `assets/extensions/` and leaves native recordings in `assets/conformance/screens/` for conformance tests. |
 | `docs/` | Independent operator documentation and its Node/pnpm site tooling |
-| `spec/` | Reader guide, Lean contracts and checks, executable SQLite schema and ordered terminal vectors |
+| `SPEC.md` | Reader guide and database schema |
+| `lean/` | Executable contracts, proofs and conformance checks |
 | `design-docs/` | Numbered design documents and local evidence |
 
 ## Rust boundaries
@@ -41,17 +42,13 @@ cafleet setup
 
 Run `mise //:test`, `mise //:lint`, and `mise //:typecheck` to validate Rust changes. These tasks run workspace tests and formatting checks, enforce terminal dependency and API boundaries, and check the portable library in a separate Cargo invocation. CI runs the same tasks on Linux and macOS. CI sets `CARGO_PROFILE_TEST_OPT_LEVEL=1` for tests. Local tests use opt-level 0 for faster incremental rebuilds. Run `mise //:coverage` for CAFleet line coverage and reinstall the binary to use Rust changes. The [command rule](https://github.com/himkt/cafleet/blob/main/.claude/rules/commands.md) explains argument forwarding and task discovery.
 
-### Proofs and runtime evidence
+### Proofs and runtime tests
 
-Change observable behavior in the owning module under `spec/lean/Spec/` and connect the decision to its public conformance entry point. Import every module through `spec/lean/Spec.lean` and keep imports acyclic. Label checked declarations with `[spec_entry]` in their defining modules. Add `[guide_entry]` to the checked declarations that serve as public starting points, and link each one once by fully qualified name to its defining file in `spec/SPEC.md`. Use the operation's entry to describe its observations and point readers to the relevant guarantees. When adding a CLI command, map it to its entry in `commandEntry` in `spec/lean/check/Verify.lean`.
+Change observable behavior in the owning module under `lean/Spec/` and connect the decision to its public conformance entry point. Import every module through `lean/Spec.lean` and keep imports acyclic. Label checked declarations with `[spec_entry]` in their defining modules. Add `[guide_entry]` to the checked declarations that serve as public starting points, and link each one once by fully qualified name to its defining file in `SPEC.md`. Use the operation's entry to describe its observations and point readers to the relevant guarantees. Group commands by the operation and guarantees they share. Map each command to its public entry in `commandEntry` in `lean/check/Verify.lean`. Commands that share the same operation can point to the same declaration.
 
-State required theorem obligations with independent propositions in the verifier and review the `#print axioms` output when adding a result. Run `mise //:proof` locally on Linux or macOS. CI runs the combined proof on Ubuntu and the Rust tests on both platforms. The task builds a temporary copy of the specification with the Lean and Lake versions selected by `mise.toml` and treats warnings as errors. It checks the module graph, command coverage in the guide, public link names and defining files, and independently stated theorem kinds and full types. Every checked declaration's transitive axiom dependencies must be among `propext`, `Classical.choice` and `Quot.sound`. Run `mise //:proof index` to generate the full checked declaration listing from the Lean environment.
+State required theorem obligations with independent propositions in the verifier and review the `#print axioms` output when adding a result. Run `mise //:proof` locally on Linux or macOS. CI checks the Lean specification on Ubuntu and the Rust tests on both platforms. The task builds a temporary copy of the specification with the Lean and Lake versions selected by `mise.toml` and treats warnings as errors. It checks the module graph, command coverage in the guide, public link names and defining files, and independently stated theorem kinds and full types. Every checked declaration's transitive axiom dependencies must be among `propext`, `Classical.choice` and `Quot.sound`. Run `mise //:proof index` to generate the full checked declaration listing from the Lean environment.
 
-The proof task derives scalar widths and presentation changes from the locked `unicode-width` library before building Lean. The terminal model uses at most two cells per scalar. When updating the library, run both `mise //:proof` and `mise //:test` to check the model and cursor movement in the parser.
-
-The proof task collects Rust observations in a temporary directory and passes them to the Lean checks. The CLI driver exercises the Clap tree, including hidden leaves, against the specification. The delivery checks compare locally observed requests, terminal writes and database changes with the expected outcomes.
-
-The proof task also compares the ordered terminal vector IDs and the set of unique native screen IDs across the successful Rust and Lean replays, including uncited recordings. Keep fixture expectations independent of the observations the checker computes. Run `mise //:test` for independent Rust replay and use observable Rust outcomes to check correspondence whenever a decision, guard or observation changes. The [safety proofs](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#safety-proofs) identify the guarantees to compare.
+Run `mise //:test` separately to check the Rust implementation. Verify command output, database changes and terminal writes in tests that exercise the corresponding behavior. The [safety proofs](https://github.com/himkt/cafleet/blob/main/SPEC.md#safety-proofs) identify the guarantees to compare.
 
 | Model and contract | What to verify in Rust |
 |---|---|
@@ -91,7 +88,7 @@ State intended behavior directly and describe growing groups through their selec
 
 ## Extend a coding-agent backend
 
-Implement launch policy and literal argv in the typed backend adapter. Put native screen predicates, editor behavior, submission plans and answer stages in that backend's Rust module. Member behavior applies across native versions. Update [backend terminal behavior](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#backend-terminal-behavior) and its native evidence together.
+Implement launch policy and literal argv in the typed backend adapter. Put native screen predicates, editor behavior, submission plans and answer stages in that backend's Rust module. Member behavior applies across native versions. Update [backend terminal behavior](https://github.com/himkt/cafleet/blob/main/SPEC.md#backend-terminal-behavior) and its native evidence together.
 
 These herdr references, pinned to commit `5608de0608918aba2f9d501e7793b984a0ca9cfa`, provide implementation patterns; each CAFleet backend still requires its own native contract and acceptance evidence.
 
@@ -115,9 +112,9 @@ Open a candidate design with a `## Role evaluation` section. Record the findings
 | Director | `verdict` | — | `yes` or `no` | Outcome of both requirements and any unmet requirement. |
 | Member | `verdict` | — | `yes` or `no` | Runner lifecycle, default policy, approval-form coverage and layout limits, with installed version and check date. |
 
-Apply [SPEC Role requirements](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#role-requirements). For native host capabilities, use official documentation and the installed `--help` and `--version` output. For the Director PTY requirement, collect native PTY fixtures for the declared frontend at the proposed minimum version and run the [Director delivery probe](#run-a-cafleet-director-delivery-probe). For Member evaluation, exercise each approval form the default mode can render and its request-bound allow and deny plans. Record geometry limits, including clipping and wrapping. Use the table below when claiming optional coverage.
+Apply [SPEC Role requirements](https://github.com/himkt/cafleet/blob/main/SPEC.md#role-requirements). For native host capabilities, use official documentation and the installed `--help` and `--version` output. For the Director PTY requirement, collect native PTY fixtures for the declared frontend at the proposed minimum version and run the [Director delivery probe](#run-a-cafleet-director-delivery-probe). For Member evaluation, exercise each approval form the default mode can render and its request-bound allow and deny plans. Record geometry limits, including clipping and wrapping. Use the table below when claiming optional coverage.
 
-Record `yes` when every applicable requirement is established. Record `no` with the observed failure or the requirement still to establish. Ship each role marked `yes`. In [SPEC Role eligibility](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#role-eligibility), publish the current verdicts and goal mechanism. Declare the preview frontend and minimum version in the shipped `director_pty` capability. Update the backend's Role eligibility rows and runtime bindings in `assets/skills/cafleet/coding-agents.md`. Keep evaluation records in the candidate design.
+Record `yes` when every applicable requirement is established. Record `no` with the observed failure or the requirement still to establish. Ship each role marked `yes`. In [SPEC Role eligibility](https://github.com/himkt/cafleet/blob/main/SPEC.md#role-eligibility), publish the current verdicts and goal mechanism. Declare the preview frontend and minimum version in the shipped `director_pty` capability. Update the backend's Role eligibility rows and runtime bindings in `assets/skills/cafleet/coding-agents.md`. Keep evaluation records in the candidate design.
 
 | Capability | Required native evidence |
 |---|---|
@@ -129,7 +126,7 @@ Every claimed detector/composer/answer capability requires CAFleet-owned positiv
 
 ### Run a CAFleet Director delivery probe
 
-Install the candidate build through `mise //:install`. Run the probe on tmux and herdr against the frontend at the minimum version listed in the candidate's PTY delivery requirements. Use [SPEC PTY delivery requirement](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#pty-delivery-requirement) for selection and [Recipient PTY delivery](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#recipient-pty-delivery) for expected outcomes.
+Install the candidate build through `mise //:install`. Run the probe on tmux and herdr against the frontend at the minimum version listed in the candidate's PTY delivery requirements. Use [SPEC PTY delivery requirement](https://github.com/himkt/cafleet/blob/main/SPEC.md#pty-delivery-requirement) for selection and [Recipient PTY delivery](https://github.com/himkt/cafleet/blob/main/SPEC.md#recipient-pty-delivery) for expected outcomes.
 
 1. Create a fresh short absolute directory, such as one from `mktemp -d`, so the member runtime socket path fits. Run `cafleet setup --database-url <probe-url>` with a SQLite URL for a new database in that directory. Use the same URL on every CAFleet command in the probe.
 2. In the multiplexer under test, start the candidate with `cafleet launch --database-url <probe-url> -- COMMAND [ARG...]` using the [interactive frontend for the backend](concepts/director.md#launch-and-register). Have the agent run `cafleet fleet create --name <name> --coding-agent <backend> --database-url <probe-url>`. Record the returned fleet and Director IDs, confirm the wrapper can bind only once, and verify live Director delivery status before creating a member.
@@ -138,29 +135,25 @@ Install the candidate build through `mise //:install`. Run the probe on tmux and
 5. Open a dialog, send the last ordinary member's report, delete that member and close the dialog. Confirm receipt by message ID with no ordinary runner left. Check self-send through the same PTY path and verify that direct registration fails before naming. After wrapper exit, check terminal restoration and retained messages through known-ID lookup.
 6. Record backend and native version, multiplexer and its version, pane geometry, message IDs and check date in the candidate design. For a backend supporting `bracketed_paste` framing, capture bracketed paste on each multiplexer and check that the Director's turn continues during busy or streaming output without receiving Escape.
 
-For delivery reconciliation changes, follow the [message reconciliation and delivery diagnostics cases](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#message-reconciliation-and-delivery-diagnostics). Record delivery and observation independently, including on the default macOS database path layout. Keep PTY byte and database observations distinct from native receipt, and record any environment coverage gaps.
+For delivery reconciliation changes, follow the [message reconciliation and delivery diagnostics cases](https://github.com/himkt/cafleet/blob/main/SPEC.md#message-reconciliation-and-delivery-diagnostics). Record delivery and observation independently, including on the default macOS database path layout. Keep PTY byte and database observations distinct from native receipt, and record any environment coverage gaps.
 
 ## Testing and release acceptance
 
-[SPEC §9 Testing strategy](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#9-testing-strategy) states the conformance levels; this section covers how the CAFleet test suite and release process check them.
+[SPEC §9 Testing strategy](https://github.com/himkt/cafleet/blob/main/SPEC.md#9-testing-strategy) states the conformance levels; this section covers how the CAFleet test suite and release process check them.
 
 ### Native screen conformance
 
-Run `mise //:proof` and `mise //:test` to replay the files in `assets/conformance/screens/` through the independent Lean and Rust paths for [detection conformance](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#93-detection-conformance). Validate every capture, including uncited screens, and derive required citation subjects from each implementation's backend registry. Keep synthetic Rust cases inline. Test Director registration with a live editor independently of replay.
+Run `mise //:test` to replay the files in `assets/conformance/screens/` for [detection conformance](https://github.com/himkt/cafleet/blob/main/SPEC.md#92-detection-conformance). Validate every capture, including uncited screens, and derive required citation subjects from the backend registry. Keep synthetic Rust cases inline. Test Director registration with a live editor independently of replay.
 
 For every `unsubmitted_literal` fixture, replay the screen, extract the composer text and compare it with `expected_literal`, including the operation prefix.
 
-Use representative runtime scenarios to check [submission proof](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#submission-proof). A draft that persists after the submit key keeps verification pending until the deadline. Check that the runner then records `uncertain` with cause `submit_unconfirmed` at stage `submitted` without sending a second submit key. As a positive control, verify that consistent observations of an empty editor confirm submission before the deadline.
+Use representative runtime scenarios to check [submission proof](https://github.com/himkt/cafleet/blob/main/SPEC.md#submission-proof). A draft that persists after the submit key keeps verification pending until the deadline. Check that the runner then records `uncertain` with cause `submit_unconfirmed` at stage `submitted` without sending a second submit key. As a positive control, verify that consistent observations of an empty editor confirm submission before the deadline.
 
 ### Native screen recording
 
 Use the repository's `cafleet-screen-refresh` skill to record installed frontends in disposable fleets, compare native screens with the detected events and check inbox delivery on each multiplexer. Keep the raw traces private. Review each new layout and its expected result before adding a sanitized recording.
 
-Add each converted screen under its screen ID in `screens` of `assets/conformance/screens/<backend>.json` and reference it under each subject it evidences in `citations`. Record `native_version` and any `composer_evidence` on the screen. Preserve separately captured scenarios even when their cells match. It derives `cell_backgrounds` from the capture grid's per-cell `bg` and `cell_styles` from its per-cell foreground, faint, bold and inverse attributes, and fixture replay writes each row's text first, then applies the background and style runs over the written cells ([SPEC Fixture replay and expected observation](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#fixture-replay-and-expected-observation)). The conversion records `expected_observation` with the values the capturer verified on the live screen, and any change that alters detector output updates the affected screens' `expected_observation` in the same change. The terminal-screen parser gives a continuation cell default attributes whenever its leading cell receives a wide character, both on the runtime screen and in replay, so replay writes a run's attributes onto the leading cell and leaves the continuation cell to the parser. Use the [fixture schema and replay oracle](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#93-detection-conformance) to validate the converted screen.
-
-### Terminal conformance vectors
-
-Keep vectors in the ordered JSON array at [`spec/terminal-vectors.json`](https://github.com/himkt/cafleet/blob/main/spec/terminal-vectors.json). The Lean replay driver and the inline Rust tests in `src/runtime/transport.rs` validate and replay each vector in order. Follow the [terminal conformance guide](https://github.com/himkt/cafleet/blob/main/spec/SPEC.md#92-terminal-conformance-vectors) and use the vector ID and first differing step or field to investigate a failure.
+Add each converted screen under its screen ID in `screens` of `assets/conformance/screens/<backend>.json` and reference it under each subject it evidences in `citations`. Record `native_version` and any `composer_evidence` on the screen. Preserve separately captured scenarios even when their cells match. It derives `cell_backgrounds` from the capture grid's per-cell `bg` and `cell_styles` from its per-cell foreground, faint, bold and inverse attributes, and fixture replay writes each row's text first, then applies the background and style runs over the written cells ([SPEC Fixture replay and expected observation](https://github.com/himkt/cafleet/blob/main/SPEC.md#fixture-replay-and-expected-observation)). The conversion records `expected_observation` with the values the capturer verified on the live screen, and any change that alters detector output updates the affected screens' `expected_observation` in the same change. The terminal-screen parser gives a continuation cell default attributes whenever its leading cell receives a wide character, both on the runtime screen and in replay, so replay writes a run's attributes onto the leading cell and leaves the continuation cell to the parser. Use the [detection contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#92-detection-conformance) to validate the converted screen.
 
 ### Storage deadline mechanisms
 
@@ -168,7 +161,7 @@ A runner SQLite attempt enforces the storage deadlines that SPEC states as outco
 
 ### Release acceptance
 
-Verify release build isolation in a fresh copy with the guide, Lean sources, terminal vectors and recorded screens removed. Run `mise //:build` and exercise the publication workflow's build and packaging commands for each configured target in a clean tool environment with Lean and Lake absent and automatic provisioning disabled. Inspect dependencies and package contents, then run setup from the stripped build and compare the database schema and installed asset bytes with a full-input build.
+Verify release build isolation in a fresh copy without `SPEC.md`, `lean/` or recorded screens. Run `mise //:build` and exercise the publication workflow's build and packaging commands for each configured target in a clean tool environment with Lean and Lake absent and automatic provisioning disabled. Inspect dependencies and package contents, then run setup from the stripped build and compare the database schema and installed asset bytes with a full-input build.
 
 Acceptance evidence for every declared detector, composer and answer capability consists of synthetic terminal replay and real native PTYs on each registered multiplexer.
 

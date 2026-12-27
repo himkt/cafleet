@@ -4,13 +4,13 @@
 
 CAFleet coordinates coding agents in tmux or herdr. A fleet has a Director and its Members. The broker stores their messages, and each attached runner connects the native session to its pane.
 
-[Spec.lean](lean/Spec.lean) is the root of the Lean library. Start with the public contract for your operation and follow its observations and guarantees. Each declaration link gives its fully qualified name and defining file. Run `mise //:proof index` for the full checked declaration listing. Run `mise //:proof` to verify the module graph, guide entries, theorem types, axiom dependencies and recorded evidence. The [contributor guide](../docs/docs/contributing.md#proofs-and-runtime-evidence) explains how to compare the implementation.
+[Spec.lean](lean/Spec.lean) is the root of the Lean library. Start with the public contract for your operation and follow its observations and guarantees. Each declaration link gives its fully qualified name and defining file. Run `mise //:proof index` for the full checked declaration listing. Run `mise //:proof` to verify the module graph, guide entries, theorem types and axiom dependencies. The [contributor guide](docs/docs/contributing.md#proofs-and-runtime-tests) explains how to compare the implementation.
 
 ### 1.1 Conformance
 
 An execution has a scenario, an initial world, a sequence of turns and an observation. The runner path includes the history inherited at invocation. The CLI path includes arguments, streams, environment and release inputs. Session traces follow extension callbacks and agent notifications in order.
 
-For a runner or planning observation, start at creation with the registered owner bindings. Carry the planner's progress and the original write evidence across the inherited prefix. Supply ordered replies and the raw checks for each notification literal and submit request. Both scenarios replay the same turns and require the same effects.
+For a runner or planning observation, start at creation with the registered owner bindings. Carry the planner's progress and the original write results across the inherited prefix. Supply ordered replies and the raw checks for each notification literal and submit request. Both scenarios replay the same turns and require the same effects.
 
 - Operation ownership, host requirements and observable fields — [`Conformance.operationMatches`](lean/Spec/Conformance.lean)
 - Rejection of a changed effect list — [`Conformance.runner_rejects_changed_effects`](lean/Spec/Conformance.lean)
@@ -28,10 +28,10 @@ Host observations describe the filesystem, processes, terminal, multiplexer and 
 
 ## 3. Release inputs
 
-The [release version](../Cargo.toml), [shipped skills](../assets/skills/), [presets](../assets/presets/), [extensions](../assets/extensions/) and [database schema](schema.sql) accompany the executable. The [publication workflow](../.github/workflows/release.yml) identifies the build targets.
+The release version, [shipped skills](assets/skills/), [presets](assets/presets/), [extensions](assets/extensions/) and [database schema](#8-database-schema) accompany the executable. The [publication workflow](.github/workflows/release.yml) identifies the build targets.
 
 - Visible asset files in relative path order — [`Release.collectAssets`](lean/Spec/Release.lean)
-- Embedded SQL and release asset bytes — [`Release.embed`](lean/Spec/Release.lean)
+- Embedded schema and release asset bytes — [`Release.embed`](lean/Spec/Release.lean)
 - Ordered installation effects and retained prefix on failure — [`Release.setupPlan`](lean/Spec/Release.lean)
 - Final target tree after completed installation effects — [`Release.applySetupEffects`](lean/Spec/Release.lean)
 - Final installed bytes from completed installation effects — [`Release.installedFiles`](lean/Spec/Release.lean)
@@ -51,7 +51,7 @@ The storage types distinguish public records, raw SQLite values and in-flight re
 
 ### 5.2 Core entities
 
-A fleet groups a Director and its Members. Messages join a sender to a recipient. A placement describes a pane, and a run identifies the process that owns a PTY. The [schema](schema.sql) gives their storage representation.
+A fleet groups a Director and its Members. Messages join a sender to a recipient. A placement describes a pane, and a run identifies the process that owns a PTY. The [schema](#8-database-schema) gives their storage representation.
 
 ### 5.3 Enums
 
@@ -112,7 +112,7 @@ Follow a command from parsing through its broker, multiplexer and runtime operat
 - Reservation and accounting histories — [`Messaging.Reachable`](lean/Spec/Messaging.lean)
 - Exclusive reservation — [`Messaging.reservation_unique`](lean/Spec/Messaging.lean)
 - Attempt bound per part — [`Messaging.at_most_one_attempt`](lean/Spec/Messaging.lean)
-- Delivery evidence for a sent row — [`Messaging.sent_delivered`](lean/Spec/Messaging.lean)
+- Delivery guarantee for a sent row — [`Messaging.sent_delivered`](lean/Spec/Messaging.lean)
 
 #### Broker errors
 
@@ -122,11 +122,13 @@ Follow a command from parsing through its broker, multiplexer and runtime operat
 
 ### 6.3 CLI
 
+Every command follows the same path through argument parsing, validation and dispatch. Commands that share a protocol use one contract. For example, [member prompt](#member-prompt) and [member exec](#member-exec) both use ordinary input dispatch, which binds a request to a run and records its outcome.
+
 - Byte-level command observations and parser variation — [`Cli.acceptsBytes`](lean/Spec/Cli.lean)
 - Invocation effects and completion — [`Cli.run`](lean/Spec/Cli.lean)
 - Byte argv validation — [`Cli.runBytes`](lean/Spec/Cli.lean)
-- Invocation evidence admissibility — [`Cli.admissible`](lean/Spec/Cli.lean)
-- Transition evidence completeness — [`Cli.Transition.completeEvidence`](lean/Spec/Cli/Execution.lean)
+- Admissible invocation inputs — [`Cli.admissible`](lean/Spec/Cli.lean)
+- Required host observations for a transition — [`Cli.Transition.completeEvidence`](lean/Spec/Cli/Execution.lean)
 - Ordered execution and process completion — [`Cli.runExecution`](lean/Spec/Cli/Execution.lean)
 
 #### Subcommand summary
@@ -595,7 +597,6 @@ The runner connects a child PTY, its outer terminal and durable state. Screen sn
 - Probe argv — [`Backend.probeArgv`](lean/Spec/Backend.lean)
 - Probe budget — [`Backend.probeBudget`](lean/Spec/Backend.lean)
 - Native version observation and warning — [`Backend.interpretProbe`](lean/Spec/Backend.lean)
-- Capture version syntax — [`Evidence.Screens.canonicalVersion`](lean/Spec/Screens/Raw.lean)
 
 ##### Backend terminal behavior
 
@@ -648,7 +649,6 @@ The runner connects a child PTY, its outer terminal and durable state. Screen sn
 - Reconstructed screen observation — [`Detector.observeScreen`](lean/Spec/Detector.lean)
 - Required citation subjects — [`Detector.citationSubjects`](lean/Spec/Detector/Registry.lean)
 - Admissible citation subjects — [`Detector.admissibleCitation`](lean/Spec/Detector/Registry.lean)
-- Independent observation comparison — [`Evidence.Screens.compareObservation`](lean/Spec/Screens/Replay.lean)
 
 ##### Diff sidebar clipping
 
@@ -670,7 +670,7 @@ The runner connects a child PTY, its outer terminal and durable state. Screen sn
 - Existence of the observed successor — [`Runner.InterruptedPaste.checked_successor`](lean/Spec/Runner/Interrupted.lean)
 - Submit suppression on every interrupted trace — [`Runner.InterruptedPaste.checked_no_submit`](lean/Spec/Runner/Interrupted.lean)
 - Verified prompt and exec submit-key bound — [`Runner.VerifiedSubmit.checked_no_second_enter`](lean/Spec/Runner/Submission.lean)
-- Fresh compositor evidence after submission — [`Runner.verifySubmit`](lean/Spec/Runner/Timing.lean)
+- Fresh editor observation after submission — [`Runner.verifySubmit`](lean/Spec/Runner/Timing.lean)
 
 ###### Submission proof
 
@@ -735,7 +735,7 @@ Arm compensation for a committed registration before checking the remaining laun
 - Prefix expiration interval — [`OuterInput.prefixTimeoutMs`](lean/Spec/OuterInput.lean)
 - Pending drain reason — [`OuterInput.pendingBlocker`](lean/Spec/OuterInput.lean)
 - Outer-input proof validation — [`OuterInput.validateQuiescence`](lean/Spec/OuterInput.lean)
-- Byte forwarding and submit evidence — [`OuterInput.forward`](lean/Spec/OuterInput.lean)
+- Byte forwarding and submit detection — [`OuterInput.forward`](lean/Spec/OuterInput.lean)
 
 #### Classification and episode identity
 
@@ -914,7 +914,7 @@ Require the staged literal or its verified paste representation before automatic
 ##### Delivery reporting
 
 - Receipt-derived delivery status, method and reason — [`Events.projectDelivery`](lean/Spec/Events.lean)
-- Stage after cached evidence is retired — [`Events.cachedStage`](lean/Spec/Events.lean)
+- Stage after cached observations expire — [`Events.cachedStage`](lean/Spec/Events.lean)
 
 ###### Stop cause
 
@@ -940,7 +940,7 @@ Require the staged literal or its verified paste representation before automatic
 
 #### Director consumption and continuation
 
-- Request-bound command and risk evidence — [`Agent.observedOperation`](lean/Spec/Agent.lean)
+- Command and risk associated with a request — [`Agent.observedOperation`](lean/Spec/Agent.lean)
 - Message reception, durable association and request-bound consumption — [`Agent.receive`](lean/Spec/Agent.lean)
 - Event verification required for inherited response authority — [`Agent.State.inheritedAuthority`](lean/Spec/Agent.lean)
 - Current inspection and response binding — [`Agent.inspectionBinding`](lean/Spec/Agent.lean)
@@ -988,7 +988,7 @@ Close the input gate and signal the child before storage work. Keep the child cu
 - Release archive name — [`Release.archiveName`](lean/Spec/Release.lean)
 - Tag and packaged executable bytes — [`Release.packageMatches`](lean/Spec/Release.lean)
 - Build artifact and release-input isolation — [`Release.buildMatches`](lean/Spec/Release.lean)
-- Offline setup evidence and database schema — [`Release.setupMatches`](lean/Spec/Release.lean)
+- Offline setup results and database schema — [`Release.setupMatches`](lean/Spec/Release.lean)
 - Release conformance entry point — [`Release.Accepts`](lean/Spec/Release.lean)
 
 ### 7.7 Agent-operation contract — one-shot command isolation
@@ -1001,19 +1001,235 @@ Close the input gate and signal the child before storage work. Keep the child cu
 
 ## 8. Database schema
 
-The [SQLite schema](schema.sql) contains the executable DDL. File compatibility, row decoding, operation-specific validation and reachable protocol states have separate entry points.
+SQLite files use application ID `1128351299`. The tables below list columns in storage order. A `?` marks a nullable column. Foreign keys reference the target table’s primary key. A referenced row must remain present unless the relationship specifies cascading deletion.
 
 - SQLite file classification — [`Storage.classify`](lean/Spec/Storage.lean)
 - Initialization decision under the write lock — [`Storage.initializeSchema`](lean/Spec/Storage.lean)
 - Physical preview counter and timestamp checks — [`Storage.previewConstraint`](lean/Spec/Storage.lean)
 
+### `members`
+
+A member belongs to one fleet. Index the roster by fleet and status.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `member_id` | integer | Auto-incrementing primary key |
+| `fleet_id` | integer | References `fleets` |
+| `name` | text | — |
+| `description` | text | — |
+| `status` | text | — |
+| `registered_at` | text | — |
+
+### `fleets`
+
+The Director link is optional during registration. The window ordinal starts at zero and stays nonnegative.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `fleet_id` | integer | Auto-incrementing primary key |
+| `name` | text | — |
+| `created_at` | text | — |
+| `deleted_at` | text? | — |
+| `director_member_id` | integer? | References `members` |
+| `last_window_ordinal` | integer | Default 0 |
+
+### `member_placements`
+
+Each member has at most one placement. A pending placement has no window ID, window name or pane ID. Publish all three together. Window ordinals are nonnegative. Deleting a member removes its placement.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `member_id` | integer | Primary key. References `members` |
+| `mux_session` | text | — |
+| `mux_window_id` | text? | — |
+| `mux_window_name` | text? | — |
+| `window_ordinal` | integer | — |
+| `column_side` | text | `left`, `right` |
+| `mux_pane_id` | text? | — |
+| `backend` | text | — |
+| `mux_server` | text | — |
+| `coding_agent` | text | — |
+| `created_at` | text | — |
+
+### `director_sessions`
+
+A runner process and its start time identify one session. Each fleet binds at most one session. Record the native PID and start time together before binding. A sample requires a bound fleet. Record the sample time, delivery state and reason together. Each geometry pair is complete or absent. The last uncertain timestamp and message ID also form a pair.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `session_id` | text | Primary key. Defaults to 16 random bytes in lowercase hexadecimal |
+| `runner_pid` | integer | Positive |
+| `runner_started_at` | text | Nonempty |
+| `executable_identity` | text | Nonempty |
+| `native_pid` | integer? | Positive |
+| `native_started_at` | text? | Nonempty |
+| `database_identity` | text | Valid JSON |
+| `coding_agent` | text | — |
+| `mux_backend` | text | — |
+| `mux_server` | text | — |
+| `mux_session` | text | — |
+| `mux_window_id` | text | — |
+| `mux_pane_id` | text | — |
+| `fleet_id` | integer? | References `fleets`. Unique |
+| `observed_at` | text? | — |
+| `rows` | integer? | Positive |
+| `columns` | integer? | Positive |
+| `min_rows` | integer? | Positive |
+| `min_columns` | integer? | Positive |
+| `delivery_state` | text? | `ready`, `held`, `unavailable` |
+| `reason` | text? | `ready`, `paste_disabled`, `waiting_for_clear`, `composer_busy`, `composer_too_small`, `storage_unavailable`, `draining`, `pane_busy`, `accounting_pending`, `fenced` |
+| `message_id` | integer? | References `messages` |
+| `last_uncertain_at` | text? | — |
+| `last_uncertain_message_id` | integer? | References `messages` |
+
+### `messages`
+
+Index each sender’s and recipient’s history by creation time. Order queued messages for a recipient by creation time and then message ID. Both preview counters store integers starting at zero. The written count lies between zero and the total. A positive total requires a queued message and a reservation timestamp. A zero total has no reservation timestamp. Each recipient has at most one reservation.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `message_id` | integer | Auto-incrementing primary key |
+| `from_member_id` | integer | References `members` |
+| `to_member_id` | integer | References `members` |
+| `created_at` | text | — |
+| `status_state` | text | `queued`, `sent`, `uncertain` |
+| `status_timestamp` | text | — |
+| `text` | text | — |
+| `preview_total` | integer | Default 0 |
+| `preview_written` | integer | Default 0 |
+| `preview_reserved_at` | text? | — |
+
+### `runtime_database_identity`
+
+Initialize the single row with key 1 and a fresh random instance ID. The ID distinguishes separate databases created at the same path.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `singleton_id` | integer | Primary key. Always 1 |
+| `instance_id` | text | 32 lowercase hexadecimal digits |
+
+### `cafleet_database`
+
+Store the creating release’s version in the single row with key 1.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `singleton_id` | integer | Primary key. Always 1 |
+| `cafleet_version` | text | Nonblank |
+
+### `member_runs`
+
+Each member has at most one run outside the terminal states `exited`, `failed` and `lost`. The owner epoch identifies the current generation of ownership.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `run_id` | integer | Auto-incrementing primary key |
+| `member_id` | integer | References `members` |
+| `fleet_id` | integer | References `fleets` |
+| `director_member_id` | integer | References `members` |
+| `backend` | text | Registered [backend name](#backend-terminal-behavior) |
+| `database_identity_json` | text | JSON object |
+| `launch_nonce` | text | 64 lowercase hexadecimal digits |
+| `runtime_path` | text | Nonblank |
+| `requested_mode` | text? | — |
+| `resolved_mode` | text | Nonblank |
+| `permission_argv_json` | text | JSON array |
+| `status` | text | `starting`, `prepared`, `running`, `degraded`, `recovering`, `exited`, `failed`, `lost` |
+| `native_version` | text? | — |
+| `owner_epoch` | integer | Positive |
+| `owner_kind` | text | `creator`, `runner`, `reconciler` |
+| `owner_pid` | integer | Positive |
+| `owner_start_identity` | text | Nonblank |
+| `cleanup_state` | text | `complete`, `incomplete` |
+| `runtime_dir_identity_json` | text? | JSON object |
+| `run_lock_identity_json` | text? | JSON object |
+| `runner_pid` | integer? | Positive |
+| `runner_start_identity` | text? | — |
+| `child_pid` | integer? | Positive |
+| `child_start_identity` | text? | — |
+| `started_at` | text? | — |
+| `last_health_at` | text? | — |
+| `ended_at` | text? | — |
+| `exit_code` | integer? | — |
+| `cleanup_diagnostics_json` | text? | JSON array |
+| `recovery_origin_status` | text? | Same domain as `status` |
+
+### `member_interactions`
+
+Episode numbers are unique within a run. Each run has at most one open interaction. Set the closing time and reason together.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `interaction_id` | integer | Auto-incrementing primary key |
+| `run_id` | integer | References `member_runs` |
+| `episode_seq` | integer | Positive |
+| `classification` | text | `permission_request`, `question`, `unknown_interaction` |
+| `evidence_digest` | text | — |
+| `opened_at` | text | — |
+| `closed_at` | text? | — |
+| `close_reason` | text? | `not_visible`, `superseded`, `process_exited`, `monitor_lost` |
+| `evidence_json` | text | JSON object |
+
+### `member_runtime_events`
+
+Event numbers are unique within a run. An inbox event links to a unique message and has no archive reason. An archived event has an archive reason and no message link.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `event_id` | integer | Auto-incrementing primary key |
+| `run_id` | integer | References `member_runs` |
+| `event_seq` | integer | Positive |
+| `interaction_id` | integer? | References `member_interactions` |
+| `kind` | text | `interaction_opened`, `interaction_closed`, `input_delivery_result`, `input_delivery_stalled`, `runner_degraded`, `runner_lost`, `runner_exited` |
+| `observed_at` | text | — |
+| `payload_json` | text | JSON object |
+| `notification_state` | text | `inbox`, `archived` |
+| `message_id` | integer? | References `messages`. Unique |
+| `archive_reason` | text? | `member_inactive`, `fleet_deleted`, `director_inactive`, `head_not_ready`, `duplicate_delivery` |
+
+### `member_input_operations`
+
+Operation keys are unique within a run. Only settled operations have a disposition and every settled operation has one. Record the deferral time and reason together. Only uncertain or settled operations may carry a stop cause.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `input_id` | integer | Auto-incrementing primary key |
+| `run_id` | integer | References `member_runs` |
+| `operation_key` | text | Nonblank |
+| `kind` | text | `prompt`, `exec` |
+| `payload_digest` | text | 64 lowercase hexadecimal digits |
+| `state` | text | `ready`, `in_progress`, `accepted`, `uncertain`, `settled` |
+| `created_at` | text | — |
+| `updated_at` | text | — |
+| `disposition` | text? | `submitted`, `not_submitted`, `abandoned_uncertain` |
+| `evidence_ref` | text? | — |
+| `delivery_method` | text? | — |
+| `delivery_reason` | text? | Nonblank |
+| `deferred_at` | text? | — |
+| `defer_reason` | text? | — |
+| `stop_cause` | text? | `interaction_open`, `interaction_candidate`, `literal_mismatch`, `composer_clipped`, `composer_unreadable`, `submit_unconfirmed`, `deadline_expired`, `short_write`, `write_failed`, `runner_stopped` |
+
+### `member_runner_diagnostics`
+
+Group occurrences by run, source and message. Index recent diagnostics by run and last occurrence.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `diagnostic_id` | integer | Auto-incrementing primary key |
+| `run_id` | integer | References `member_runs` |
+| `source` | text | `event_writer`, `observation`, `deferred_input`, `queue_housekeeping`, `preview_sweep`, `input_result`, `permission_answer`, `shutdown` |
+| `message` | text | Nonblank, at most 512 bytes |
+| `first_at` | text | — |
+| `last_at` | text | — |
+| `count` | integer | Positive |
+
 ## 9. Testing strategy
 
-The [Lean checks](lean/check/) and the Rust tests exercise the same inputs. The [testing guide](../docs/docs/contributing.md) covers the execution environments and observed effects.
+Use the [Lean checks](lean/check/) to verify the contracts. Test each implementation independently against the observable behavior described here. The [testing guide](docs/docs/contributing.md) covers the execution environments and observed effects.
 
 ### 9.1 Conformance levels
 
-Command evidence includes output bytes, exit status and durable rows. Function evidence includes parsed frames and decisions. Runtime evidence links actual writes to receipts and events. Operating-system evidence covers PTYs, locks, processes and shutdown. Release evidence covers packaging, asset installation and schema initialization.
+Check command output bytes, exit status and durable rows. Check how runtime writes affect receipts and events. Exercise PTYs, locks, processes and shutdown on the host. Verify packaging, asset installation and schema initialization on release builds.
 
 - Message lineage and freshness on reachable histories — [`Runner.Reachable.lineage`](lean/Spec/Runner/Message/History.lean)
 - Retained messaging transitions from a concrete runner history — [`Runner.message_projection`](lean/Spec/Runner/Message/History.lean)
@@ -1021,19 +1237,10 @@ Command evidence includes output bytes, exit status and durable rows. Function e
 - Absence of actual PTY requests before binding — [`Runner.input_unbound_no_requests`](lean/Spec/Runner/InputProjection.lean)
 - Preserved settlement and absence of actual PTY requests across a Runner continuation — [`Runner.settled_input_continuation`](lean/Spec/Runner/InputProjection.lean)
 - Projection of a bound operation's trace — [`Runner.input_projection`](lean/Spec/Runner/InputProjection.lean)
-- Agreement between replay and acceptance — [`Evidence.check_iff_accepts`](lean/Spec/Evidence.lean)
 
 #### Message reconciliation and delivery diagnostics
 
-Start with the required comparisons and use each case's observables to select evidence. Match CLI observations to the invocation and runtime observations to the checked turn sequence. The busy-commit checks pair a separate reader's transaction history with the accounting request and its later retries.
-
-- Required message reconciliation and delivery diagnostics comparisons — [`Evidence.requiredDeliveryComparisons`](lean/Spec/Evidence/Delivery.lean)
-- Compare CLI results byte for byte — [`Evidence.checkCliBytes`](lean/Spec/Evidence/Delivery.lean)
-- Compare exit status, streams and host arguments — [`Evidence.checkCliExchange`](lean/Spec/Evidence/Delivery.lean)
-- Replay the checked runtime and compare accepted child bytes — [`Evidence.checkRuntime`](lean/Spec/Evidence/Delivery.lean)
-- Distinguish a busy commit after a successful update and require rollback — [`Evidence.checkCommitBusy`](lean/Spec/Evidence/Delivery.lean)
-- Check zero-wait retries, manual forwarding and exact-once progress — [`Evidence.checkBusyReconciliation`](lean/Spec/Evidence/Delivery.lean)
-- Require both branches for each role — [`Evidence.checkBusyReconciliationSuite`](lean/Spec/Evidence/Delivery.lean)
+Hold a separate reader transaction through a busy commit. Verify that accounting rolls back and retries without repeating the terminal write. Compare the final stored status with the visible diagnostics for both roles.
 
 #### Safety proofs
 
@@ -1154,39 +1361,6 @@ The [obligation checker](lean/check/Verify.lean) pairs theorem names with indepe
 
 - Inherited histories — [`Runner.Reachable`](lean/Spec/Runner.lean)
 
-### 9.2 Terminal conformance vectors
+### 9.2 Detection conformance
 
-Compare the ordered IDs from both successful replays. For the native recordings, compare the complete set of unique IDs across implementations.
-
-The [ordered terminal vectors](terminal-vectors.json) contain read boundaries, resize operations and expected observations. The [replay driver](lean/check/Replay.lean) supplies their bytes to the checker.
-
-- Ordered terminal vector validation and replay — [`Evidence.checkVectors`](lean/Spec/Vectors.lean)
-
-### 9.3 Detection conformance
-
-The [native recordings](../assets/conformance/screens/) pair captured terminal data with observations and measurements. The replay and citation entries below describe how the two sides are compared.
-
-- Backend registry and citations — [`Evidence.Screens.decodeCorpus`](lean/Spec/Screens.lean)
-- Native recording corpus conformance — [`Evidence.checkScreens`](lean/Spec/Screens.lean)
-
-#### Fixture shape
-
-- Native recording validation — [`Evidence.Screens.decodeRecording`](lean/Spec/Screens/Raw.lean)
-- Pending wrap as a recorded coordinate — [`Evidence.Screens.pendingWrapCoordinate`](lean/Spec/Screens/Raw.lean)
-- Pending wrap beyond physical cells — [`Evidence.Screens.pendingWrapNotCell`](lean/Spec/Screens/Raw.lean)
-
-#### Replay oracle
-
-- Answer requests, focus and continuation gates — [`Evidence.Screens.checkAnswerCitation`](lean/Spec/Screens.lean)
-
-#### Composer measurements
-
-- Measurement record validation — [`Evidence.Screens.decodeClaims`](lean/Spec/Screens/Claims.lean)
-- Native editor provenance — [`Evidence.Screens.checkMeasurements`](lean/Spec/Screens/Measurements.lean)
-- Operation and Director boundary coverage — [`Evidence.Screens.checkPlanCitations`](lean/Spec/Screens/Measurements.lean)
-- Geometry axis and scenario coverage — [`Evidence.Screens.checkGeometryMatrix`](lean/Spec/Screens/Coverage.lean)
-
-#### Notification boundary evidence
-
-- Notification measurement record validation — [`Evidence.Screens.decodeNotificationClaim`](lean/Spec/Screens/Claims.lean)
-- Notification size, retained text and part reconstruction — [`Evidence.Screens.checkNotificationCitations`](lean/Spec/Screens/Coverage.lean)
+Compare the [detector’s observations](#fixture-replay-and-expected-observation) with the [native recordings](assets/conformance/screens/). Check each recording at its captured geometry, including cursor position, styling and wrap state. Verify that the selected rule, extracted text and available answers match the observed interaction.

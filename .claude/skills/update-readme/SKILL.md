@@ -16,6 +16,6 @@ Retain the title, demo, pitch, Install, Documentation and License. Sync the pitc
 
 ## SPEC maintenance
 
-Apply [documentation ownership and update order](../../rules/documentation-maintenance.md#documentation-owners-and-update-triggers). Use [the specification guide](../../../spec/SPEC.md) to locate the Lean contracts and release inputs. Compare the shipped binary and code with the applicable declarations and executable inputs. Route any discrepancy through the design workflow before changing the contract or its implementation.
+Apply [documentation ownership and update order](../../rules/documentation-maintenance.md#documentation-owners-and-update-triggers). Use [the specification guide](../../../SPEC.md) to locate the Lean contracts and release inputs. Compare the shipped binary and code with the applicable declarations and executable inputs. Route any discrepancy through the design workflow before changing the contract or its implementation.
 
 Preserve numbered navigation and link each guide entry to its fully qualified declaration. Verify section links and run the proof and corresponding runtime checks for contract changes. Report the focused validation performed and material limitations. Write all maintained artifacts in English.

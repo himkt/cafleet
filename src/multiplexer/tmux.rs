@@ -400,14 +400,6 @@ mod tests {
             runner.respond(Ok(raw.into()));
             let captured = mux.capture_pane("%5", lines).unwrap();
             assert_eq!(captured, expected, "{lines}");
-            if lines == i64::MAX {
-                crate::multiplexer::test_support::record_adapter_case(
-                    "tmux-capture",
-                    serde_json::json!({
-                        "raw": raw, "argv": runner.run_argvs().last().unwrap(), "output": captured,
-                    }),
-                );
-            }
         }
         assert_eq!(
             runner.run_argvs(),
@@ -435,18 +427,11 @@ mod tests {
         );
         runner.respond(Ok("@2|a|b\r\nc\n".into()));
         assert!(mux.window_name("@1").is_err());
-        let mut recordings = Vec::new();
         for (reply, expected) in [("@1\n", None), ("@1|\n", Some(""))] {
             runner.respond(Ok(reply.into()));
             let result = mux.window_name("@1").ok();
             assert_eq!(result.as_deref(), expected, "{reply:?}");
-            recordings.push(serde_json::json!({"raw": reply, "output": result,
-                "argv": runner.run_argvs().last().unwrap()}));
         }
-        crate::multiplexer::test_support::record_adapter_case(
-            "tmux-window",
-            serde_json::json!(recordings),
-        );
         runner.respond(Ok("0".into()));
         assert!(mux.window_height("@1", &[]).is_err());
     }
@@ -576,7 +561,6 @@ mod tests {
                 tmux(&["select-layout", "-E", "-t", "%20"]),
             ]
         );
-        let first = runner.run_argvs()[1..].to_vec();
         let previous = runner.run_argvs().len();
         let malformed = "%20\n%21\n";
         runner.respond(Ok(malformed.into()));
@@ -584,13 +568,6 @@ mod tests {
         assert_eq!(
             runner.run_argvs()[previous..],
             [tmux(&["list-panes", "-t", "@4", "-F", LIST_FORMAT])]
-        );
-        crate::multiplexer::test_support::record_adapter_case(
-            "tmux-restore",
-            serde_json::json!([
-                {"raw": mixed, "argv": first, "ok": true},
-                {"raw": malformed, "argv": &runner.run_argvs()[previous..], "ok": false},
-            ]),
         );
     }
 }

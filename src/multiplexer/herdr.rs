@@ -753,14 +753,6 @@ mod tests {
             runner.respond(Ok(raw.into()));
             let captured = mux.capture_pane("p", lines).unwrap();
             assert_eq!(captured, expected, "{lines}");
-            if lines == i64::MAX {
-                crate::multiplexer::test_support::record_adapter_case(
-                    "herdr-capture",
-                    json!({
-                        "raw": raw, "argv": runner.run_argvs().last().unwrap(), "output": captured,
-                    }),
-                );
-            }
         }
         assert_eq!(
             runner.run_argvs(),
@@ -897,7 +889,6 @@ mod tests {
         let panes = vec![pane("a", 0, 0), pane("b", 0, 20), pane("c", 0, 40)];
         let first = json!({"direction":"down","rect":{"x":0,"y":0,"width":60},"ratio":0.25});
         let second = json!({"direction":"down","rect":{"x":0,"y":20,"width":60}});
-        let mut recordings = Vec::new();
         for (case, ratio, host_failure, expected) in [
             ("missing later ratio", None, false, vec![]),
             (
@@ -922,13 +913,7 @@ mod tests {
             let splits = [first.clone(), second];
             let error = mux.equalize_columns(&panes, &splits).unwrap_err();
             assert_eq!(runner.run_argvs(), expected, "{case}: {error}");
-            recordings.push(json!({
-                "raw": layout(panes.clone(), splits.to_vec()).unwrap(),
-                "argv": runner.run_argvs(),
-                "host_error": host_failure.then(|| herdr_error_stderr("resize_failed")),
-            }));
         }
-        crate::multiplexer::test_support::record_adapter_case("herdr-resize", json!(recordings));
     }
 
     #[test]

@@ -17,8 +17,8 @@ response to it. Provider behavior and model quality are outside the measurement.
 ## Plan and run
 
 1. From the checkout root read [the recording procedure](../../../docs/docs/contributing.md#native-screen-recording),
-   [the backend contracts](../../../spec/SPEC.md#67-coding-agent-backends) and
-   [the replay contract](../../../spec/SPEC.md#93-detection-conformance).
+   [the backend contracts](../../../SPEC.md#67-coding-agent-backends) and
+   [the replay contract](../../../SPEC.md#92-detection-conformance).
    Compare the backend files under `assets/conformance/screens/` and their
    citations with the registered behaviors. Identify the installed frontend
    versions and any Director version gates before interpreting failures.

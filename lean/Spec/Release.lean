@@ -67,8 +67,8 @@ private def schemaWhitespace (character : Char) : Bool :=
     n == 12288
 
 def embed (inputs : Inputs) : Except String Embedded := do
-  let some sql := String.fromUTF8? inputs.schema | throw "spec/schema.sql: invalid UTF-8"
-  if sql.toList.all schemaWhitespace then throw "spec/schema.sql: empty SQL"
+  let some sql := String.fromUTF8? inputs.schema | throw "schema: invalid UTF-8"
+  if sql.toList.all schemaWhitespace then throw "schema: empty SQL"
   return ⟨inputs.schema, ← collectAssets inputs.skills, ← collectAssets inputs.presets,
     ← collectAssets inputs.extensions⟩
 
@@ -100,9 +100,8 @@ structure Build where
   automaticProvisioning : Bool
 
 private def excludedPath (path : String) : Bool :=
-  path == "SPEC.md" || path == "spec/SPEC.md" || path == "spec/terminal-vectors.json" ||
-    ["spec/lean", "assets/conformance/screens", "docs/build"].any
-      (fun root => path == root || path.startsWith (root ++ "/"))
+  path == "SPEC.md" || ["lean", "assets/conformance/screens", "docs/build"].any
+    (fun root => path == root || path.startsWith (root ++ "/"))
 
 private def proofTool (tool : String) : Bool :=
   tool == "lean" || tool == "lake"

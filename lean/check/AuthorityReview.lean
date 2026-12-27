@@ -1,5 +1,4 @@
 import Spec.Conformance
-import Spec.Evidence.Delivery
 
 private def expect [BEq α] [Repr α] (label : String) (actual expected : α) : IO Unit :=
   unless actual == expected do
@@ -129,59 +128,6 @@ example (before : Runtime.ControlSocket.ServerState) (event : Runtime.ControlSoc
       (.controlServer (Runtime.ControlSocket.serverStep before event)) :=
   rfl
 
-private def commitBusyEvidence : Evidence.CommitBusy := {
-    database := ⟨"/cafleet.db", "0123456789abcdef0123456789abcdef", ⟨1, 2⟩⟩
-    fileBacked := true, rollbackJournal := true, writer := 1, reader := 2
-    reservedAt := 1, readerAt := 2, frameAt := 3, updateAt := 4
-    commitAt := 5, rollbackAt := 6, readerReleasedAt := 7, updatedRows := 1
-    commit := .failure .commit .busy false (.succeeded true) }
-
-private def checkCommitBusyEvidence : IO Unit := do
-  let evidence := commitBusyEvidence
-  succeed "second reader blocks a commit after one successful update" (Evidence.checkCommitBusy evidence)
-  for (label, changed) in [
-      ("same connection cannot be the blocking reader", { evidence with reader := 1 }),
-      ("non-file database cannot demonstrate rollback-journal contention", { evidence with fileBacked := false }),
-      ("WAL does not demonstrate rollback-journal contention", { evidence with rollbackJournal := false }),
-      ("reader must hold its transaction through the failed commit", { evidence with readerReleasedAt := 4 }),
-      ("the failed commit must follow one updated row", { evidence with updatedRows := 0 }),
-      ("busy begin does not demonstrate busy commit", { evidence with commit := .failure .begin .busy false (.succeeded true) }),
-      ("busy commit must leave the transaction active", { evidence with commit := .failure .commit .busy true (.succeeded true) }),
-      ("rollback must restore autocommit", { evidence with commit := .failure .commit .busy false (.succeeded false) })] do
-    if (Evidence.checkCommitBusy changed).isOk then
-      throw <| IO.userError s!"{label}: invalid evidence was accepted"
-
-private def checkExactDiagnosticEvidence : IO Unit := do
-  let host : Cli.HostEvidence := {
-    common := {
-      release := ⟨"0.43.0", ByteArray.empty, .ok [], .ok [], .ok [], []⟩
-      wallTime := ⟨2026, 2, 3, 1, 2, 0, 0⟩
-      canonicalExecutable := "/bin/cafleet" }
-    setup := {}, messages := {}, control := {}, fleet := {}, member := {}
-    doctor := {
-      mux := ⟨[], .complete, .ok "", .ok (), .ok none, .ok false, .ok none⟩
-      databaseIdentity := .error "doctor is not used by this invocation" } }
-  let raw := ByteArray.mk #[255]
-  let argv := [raw]
-  let diagnostic := "error: unrecognized subcommand '�'\n\nUsage: cafleet [OPTIONS] <COMMAND>\n"
-  let actual : Evidence.CliBytes := ⟨2, ByteArray.empty, diagnostic.toUTF8⟩
-  succeed "invalid subcommand renders the original subject lossily" (Evidence.checkCliBytes argv host actual)
-  succeed "invalid subcommand precedes version"
-    (Evidence.checkCliBytes (argv ++ ["--version".toUTF8]) host actual)
-  let host := { host with common.stdoutWrites := [.written] }
-  let version : Evidence.CliBytes := ⟨0, "cafleet 0.43.0\n".toUTF8, ByteArray.empty⟩
-  succeed "version precedes an unused invalid argument"
-    (Evidence.checkCliBytes ["--version".toUTF8, raw] host version)
-  for (label, changed) in [
-      ("different status", { actual with exitCode := 1 }),
-      ("unexpected stdout", { actual with stdout := "unexpected".toUTF8 }),
-      ("missing final newline", { actual with stderr := (diagnostic.dropEnd 1).toString.toUTF8 })] do
-    if (Evidence.checkCliBytes argv host changed).isOk then
-      throw <| IO.userError s!"{label}: inexact diagnostic evidence was accepted"
-
-#eval checkCommitBusyEvidence
-#eval checkExactDiagnosticEvidence
-
 private def controlNonce : String := String.ofList (List.replicate 64 'a')
 
 private def controlOwner : Lifecycle.Ownership :=
@@ -190,24 +136,6 @@ private def controlOwner : Lifecycle.Ownership :=
 
 private def controlRun : Events.Run :=
   ⟨controlOwner, 2, 1, 1, "codex", some "0.177.3", .running, none, none⟩
-
-private def checkRuntimeEvidence : IO Unit := do
-  let scenario : Runner.Scenario := ⟨.member, .codex, controlOwner, 2, 1, 8, 80⟩
-  let start ← succeed "initialize the evidence comparison runner" (Runner.create scenario)
-  let replay : Evidence.RuntimeComparison := ⟨scenario, [], [], ⟨[], start.visible, start.status⟩, []⟩
-  succeed "no accepted child bytes agrees with the checked empty runtime" (Evidence.checkRuntime replay)
-  match Evidence.checkRuntime { replay with childBytes := [65] } with
-  | .error cause =>
-    expect "unobserved accepted child bytes reject the comparison" cause "accepted child bytes differ from the checked writes"
-  | .ok () => throw <| IO.userError "the comparison accepted fabricated child bytes"
-  let missingRuntime : Evidence.BusyReconciliation :=
-    ⟨replay, commitBusyEvidence, ⟨1, 0⟩, .untouchedDraft, 0, 0⟩
-  if (Evidence.checkBusyReconciliation missingRuntime).isOk then
-    throw <| IO.userError "transaction evidence cannot stand in for the missing runtime retry observations"
-  succeed "submitted intermediate replays the frozen continuation after settlement"
-    Evidence.checkSubmittedIntermediate
-
-#eval checkRuntimeEvidence
 
 private def controlIdentity : String :=
   r#"{"database_identity_json":{"canonical_path":"/cafleet.db","instance_id":"0123456789abcdef0123456789abcdef","device":1,"inode":2},"fleet_id":1,"member_id":2,"director_member_id":1,"run_id":9,"owner_epoch":4,"launch_nonce":"TOKEN"}"#.replace "TOKEN" controlNonce
