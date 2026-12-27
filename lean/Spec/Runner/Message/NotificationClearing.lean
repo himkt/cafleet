@@ -10,9 +10,6 @@ namespace Runner
   · rw [ite_eq_left retired]
     rfl
   rw [ite_eq_right retired]
-  by_cases retained : (!(unknown || active.effective) && decide (active.reservation.written > 0)) = true
-  · rw [ite_eq_left retained]
-  rw [ite_eq_right retained]
   by_cases missing : ((unknown || active.effective) &&
       (if unknown || active.effective then active.attemptedAt else none).isNone) = true
   · rw [ite_eq_left missing]
@@ -34,7 +31,7 @@ namespace Runner
   have occupied (next : State) (empty : next.notification = none) :
       (if unknown || active.effective then
         match active.write.target with
-        | .message part => { next with occupied := some {part}, enter := none }
+        | .message notificationDestination => { next with occupied := some { target := notificationDestination }, enter := none }
         | _ => next
         else next).notification = none := by
     split
@@ -60,7 +57,7 @@ private theorem account_notification_none (empty : state.notification = none) :
   repeat' first | exact empty | rfl | split
 
 @[spec_entry] theorem complete_notification_none :
-    (completeNotification state turn active part).1.notification = none := by
+    (completeNotification state turn active notificationDestination).1.notification = none := by
   unfold completeNotification
   dsimp only
   split

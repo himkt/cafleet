@@ -754,7 +754,6 @@ impl Director {
         self.reason = match report.reason {
             _ if !self.binding_available => "storage_unavailable",
             "ready" | "composer_busy" if self.marker.busy() => "waiting_for_clear",
-            "planning" => "ready",
             reason => reason,
         };
         if let Some((id, diagnostic)) = report.diagnostic {

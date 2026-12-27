@@ -87,17 +87,17 @@ theorem message_projection (history : Reachable turns effects state) (key : Reci
   messaging_projection (history.projected (MessageProjection.forHistory key turns state) (fun _ h => h))
 
 theorem message_attempt_count (history : Reachable turns effects state) (key : RecipientKey)
-    (id : Int) (positive : 0 < id) (part : Nat) :
-    countAttempts (messageTarget key id part) state.writes =
-      Messaging.attempts id.toNat part ((MessageProjection.forHistory key turns state).events state) :=
+    (id : Int) (positive : 0 < id) :
+    countAttempts (messageTarget key id) state.writes =
+      Messaging.attempts id.toNat ((MessageProjection.forHistory key turns state).events state) :=
   messaging_attempt_count (history.projected (MessageProjection.forHistory key turns state) (fun _ h => h))
-    id positive part
+    id positive
 
 theorem message_attempt_bound (history : Reachable turns effects state) (key : RecipientKey)
-    (id : Int) (positive : 0 < id) (part : Nat) :
-    countAttempts (messageTarget key id part) state.writes ≤ 1 := by
-  rw [message_attempt_count history key id positive part]
-  exact Messaging.at_most_one_attempt (message_projection history key) id.toNat part
+    (id : Int) (positive : 0 < id) :
+    countAttempts (messageTarget key id) state.writes ≤ 1 := by
+  rw [message_attempt_count history key id positive]
+  exact Messaging.at_most_one_attempt (message_projection history key) id.toNat
 
 attribute [spec_entry] MessageProjection.forHistory Reachable.step_lineage Reachable.lineage Reachable.message_advance
   Reachable.projected Reachable.projected_prefix message_projection message_attempt_count message_attempt_bound

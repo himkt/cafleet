@@ -29,10 +29,6 @@ private theorem installedActive {state : State} {active : Notification}
   intro other found
   exact ⟨frozen, backed, same.trans (congrArg Notification.reservation (Option.some.inj (present.symm.trans found)))⟩
 
-private theorem ReservationCoherent.dropActive {state : State} (consistent : ReservationCoherent state) :
-    ReservationCoherent { state with notification := none } :=
-  ⟨consistent.pendingFrozen, by simp, fun _ _ => rfl⟩
-
 private theorem ReservationCoherent.pendingOfActive {state : State} (consistent : ReservationCoherent state)
     (active : state.notification = some notification) : state.pending = none := by
   cases present : state.pending with
@@ -82,35 +78,29 @@ private theorem ReservationCoherent.pendingOfActive {state : State} (consistent 
     | split
 
 @[spec_entry] theorem accounting_committed_frozen (state : State) (pending : Accounting)
-    (prior : FrozenNotification) (rows : List Storage.MessageRow)
-    (present : state.pending = some pending) (frozen : state.frozen = some prior)
+    (rows : List Storage.MessageRow) (present : state.pending = some pending)
     (consistent : ReservationCoherent state)
     (committed : Queue.complete state.queued pending.reservation pending.completedAt = .ok rows) :
     let next := (applyAccounting state pending (.accounting (.committed true))).1
-    next.pending = none ∧ next.notification = none ∧
-      next.frozen = (if pending.reservation.written + 1 < pending.reservation.total then
-        some { prior with reservation := { pending.reservation with written := pending.reservation.written + 1 } }
-      else none) := by
-  obtain ⟨actual, backing, agreement⟩ := consistent.pendingFrozen pending present
-  have equal : actual = prior := Option.some.inj (backing.symm.trans frozen)
-  subst actual
+    next.pending = none ∧ next.notification = none ∧ next.frozen = none ∧
+      next.occupied = state.occupied ∧ next.enter = state.enter := by
   simp only [applyAccounting, Response.accountingDecision, AccountingObservation.classify]
   split
   · rename_i cause rejected
     rw [committed] at rejected
     contradiction
-  · simp [frozen, agreement, consistent.exclusive pending present]
+  · simp [consistent.exclusive pending present]
 
 @[spec_entry] theorem completion_coherent (state : State) (turn : Turn) (active : Notification)
-    (part : MessagePart) (backed : ∃ frozen, state.frozen = some frozen ∧ frozen.reservation = active.reservation) :
-    ReservationCoherent (completeNotification state turn active part).1 := by
+    (target : MessageTarget) (backed : ∃ frozen, state.frozen = some frozen ∧ frozen.reservation = active.reservation) :
+    ReservationCoherent (completeNotification state turn active target).1 := by
   obtain ⟨frozen, backing, same⟩ := backed
   unfold completeNotification
   dsimp only
   split
   · let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
-    let occupied : Occupied := { part }
-    let enter := notificationEnterAuthority state active part
+    let occupied : Occupied := { target }
+    let enter := notificationEnterAuthority state active target
     let installed :=
       journal state { state with notification := none, pending := some pending, occupied := some occupied, enter } turn
         (.complete pending)
@@ -167,7 +157,7 @@ private theorem abandoned_step (state : State) (turn : Turn) (entry : RequestId 
 set_option maxRecDepth 4096 in
 set_option maxHeartbeats 2000000 in
 @[spec_entry] theorem stop_coherent (state : State) (turn : Turn) (active : Notification)
-    (unknown : Bool) (consistent : ReservationCoherent state) (idle : state.pending = none) :
+    (unknown : Bool) (idle : state.pending = none) :
     ReservationCoherent (stopNotification state turn active unknown).1 := by
   unfold stopNotification
   rw [Id.run]
@@ -176,10 +166,6 @@ set_option maxHeartbeats 2000000 in
   · rw [ite_eq_left lost]
     exact noOperations rfl rfl
   rw [ite_eq_right lost]
-  by_cases partialKnown : (!(unknown || active.effective) && decide (active.reservation.written > 0)) = true
-  · rw [ite_eq_left partialKnown]
-    exact consistent.dropActive
-  rw [ite_eq_right partialKnown]
   let attempt := if unknown || active.effective then active.attemptedAt else none
   by_cases missing : ((unknown || active.effective) && attempt.isNone) = true
   · rw [ite_eq_left missing]
@@ -209,7 +195,7 @@ set_option maxHeartbeats 2000000 in
 
 @[spec_entry] theorem resolve_literal_coherent (state : State) (turn : Turn) (active : Notification)
     (id : RequestId) (write : WriteRequest) (result : WriteResult)
-    (consistent : ReservationCoherent state) (idle : state.pending = none)
+    (idle : state.pending = none)
     (backed : ∃ frozen, state.frozen = some frozen ∧ frozen.reservation = active.reservation) :
     ReservationCoherent (resolveNotificationWrite state turn active id write result).1 := by
   obtain ⟨frozen, backing, same⟩ := backed
@@ -220,8 +206,8 @@ set_option maxHeartbeats 2000000 in
     split
     · exact completion_coherent _ _ _ _ ⟨frozen, backing, same⟩
     · exact installedActive rfl idle backing same
-  · exact stop_coherent _ _ _ _ (installedActive rfl idle backing same) idle
-  · exact stop_coherent _ _ _ _ consistent idle
+  · exact stop_coherent _ _ _ _ idle
+  · exact stop_coherent _ _ _ _ idle
 
 @[spec_entry] theorem advance_literal_coherent (state : State) (turn : Turn) (active : Notification)
     (echoChecked : Bool) (consistent : ReservationCoherent state) (idle : state.pending = none)
@@ -268,9 +254,9 @@ set_option maxHeartbeats 2000000 in
       split
       · exact (abandoned_step sent.state turn (sent.id, .ptyWrite write) next).1
       split
-      · exact resolve_literal_coherent _ _ _ _ _ _ next idle ⟨frozen, backing, sameStamp⟩
+      · exact resolve_literal_coherent _ _ _ _ _ _ idle ⟨frozen, backing, sameStamp⟩
       · exact next
-    · exact stop_coherent _ _ _ _ consistent idle
+    · exact stop_coherent _ _ _ _ idle
   unfold advanceNotification
   dsimp only [Id.run, Pure.pure, Bind.bind]
   split
@@ -281,7 +267,7 @@ set_option maxHeartbeats 2000000 in
     · exact consistent
   split
   · split
-    · exact stop_coherent _ _ _ _ consistent idle
+    · exact stop_coherent _ _ _ _ idle
     · exact consistent
   split
   · exact noOperations rfl rfl
@@ -289,15 +275,15 @@ set_option maxHeartbeats 2000000 in
   · exact issue active same _
   · generalize echoed : active.echoedPrefix state = kept
     cases kept with
-    | none => exact stop_coherent _ _ _ _ consistent idle
+    | none => exact stop_coherent _ _ _ _ idle
     | some count =>
       dsimp only [Option.bind]
       exact issue { active with echoed := count } same _
 
-@[spec_entry] theorem start_part_coherent (state : State) (turn : Turn) (frozen : FrozenNotification)
+@[spec_entry] theorem start_literal_coherent (state : State) (turn : Turn) (frozen : FrozenNotification)
     (insertion : String) (idle : state.pending = none) (backing : state.frozen = some frozen) :
-    ReservationCoherent (startPart state turn frozen insertion).1 := by
-  unfold startPart
+    ReservationCoherent (startLiteral state turn frozen insertion).1 := by
+  unfold startLiteral
   apply advance_literal_coherent
   · exact installedActive rfl idle backing rfl
   · exact idle
@@ -312,9 +298,9 @@ set_option maxHeartbeats 2000000 in
     | exact consistent
     | exact ⟨consistent.pendingFrozen, consistent.activeFrozen, consistent.exclusive⟩
     | exact noOperations rfl rfl
-    | apply start_part_coherent
+    | apply start_literal_coherent
       · exact idle
-      · first | rfl | assumption
+      · rfl
     | split
 
 theorem service_pending_coherent (state : State) (turn : Turn) (due : Due)
@@ -371,7 +357,6 @@ theorem late_reply_coherent (state : State) (turn : Turn) (reply : Reply)
     | exact (abandoned_step stopped turn (reply.id, reply.request) stoppedCoherent).1
     | exact resolvedEnter_coherent coherent
     | apply resolve_literal_coherent
-      · exact coherent
       · exact coherent.pendingOfActive (by assumption)
       · exact coherent.activeFrozen _ (by assumption)
     | apply humanWrite_coherent (state := (recordWrite filtered _ _ _).1)
@@ -548,10 +533,10 @@ theorem ordinary_fields (state : State) (turn : Turn) (editor : Editor.Inspectio
   have reached := (closing_fields state turn).trans
     (forward.trans (drain.trans surface))
   let scheduled := { surfaced with deadlines :=
-    (schedule surfaced.deadlines (surfaced.occupied.map (fun row : Occupied => row.part)) turn.now turn.service).2 }
+    (schedule surfaced.deadlines (surfaced.occupied.map (fun row : Occupied => row.target)) turn.now turn.service).2 }
   let editor := inspectEditor scheduled
   let inspected := inspectOccupied scheduled
-    (schedule surfaced.deadlines (surfaced.occupied.map (fun row : Occupied => row.part)) turn.now turn.service).1 editor
+    (schedule surfaced.deadlines (surfaced.occupied.map (fun row : Occupied => row.target)) turn.now turn.service).1 editor
   have middle : SameReservationFields state scheduled := ⟨reached.pending, reached.active, reached.frozen⟩
   have settled : SameReservationFields state inspected := middle.trans (occupied_fields _ _ _)
   change SameReservationFields state (if ordinaryBarrierCleared inspected editor

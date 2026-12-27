@@ -152,9 +152,9 @@ private def message : Storage.MessageRow :=
   { id := 1, sender := 3, recipient := 2, createdAt := stamp, status := "queued", statusTimestamp := stamp,
     text := literalBody }
 
-private def reservation : Queue.Reservation := ⟨2, 1, 1, 0, stamp⟩
+private def reservation : Queue.Reservation := ⟨2, 1, stamp⟩
 
-private def messagePart : MessagePart := ⟨⟨owner.database, 2⟩, 1, 1⟩
+private def notificationTarget : MessageTarget := ⟨⟨owner.database, 2⟩, 1⟩
 
 private def messageBody : String := "[cafleet #1 from #3] resume your work if something was running | body: 界a"
 
@@ -177,7 +177,7 @@ private def relaySuffix (branch : Branch) : RelaySuffix :=
   if branch == .splitOpener then
     ⟨[], [.diagnostic "interrupted paste opening marker", .exit 1], [], .completed 1⟩
   else
-    let target := WriteTarget.message messagePart
+    let target := WriteTarget.message notificationTarget
     let offset := if branch == .utf8Split then 0 else 2
     let closer : List UInt8 := if branch == .utf8Split then [27, 91, 50, 48, 49, 126] else [50, 48, 49, 126]
     let short := branch == .closeShort || branch == .closeTimeout
@@ -205,7 +205,7 @@ private def notificationCase (branch : Branch) : Example :=
   let start := (created .notification).val
   let seq := paintedSeq start
   let frame := framed "" messageBody
-  let target := WriteTarget.message messagePart
+  let target := WriteTarget.message notificationTarget
   let interruptedOffset := if branch == .utf8Split then 6 + (bytes "[cafleet #1 from #3] resume your work if something was running | body: ").length + 1
     else frame.length - 4
   let reserve := Request.reserve owner reservation
@@ -230,7 +230,7 @@ private def notificationCase (branch : Branch) : Example :=
     [.request ⟨1, 0⟩ reserve, writeEffect first] ++ firstPublication ++
     (if opened then [writeEffect more] else []) ++ [.request ⟨1, transactionId⟩ transaction] ++ suffix.effects
   let uncertain := { message with status := "uncertain" }
-  let occupancy : Occupied := { part := messagePart }
+  let occupancy : Occupied := { target := notificationTarget }
   ⟨start.scenario, start, turns,
     ⟨effects, ⟨[uncertain], some occupancy, none, false, [], [], writes ++ suffix.writes⟩, suffix.status⟩⟩
 

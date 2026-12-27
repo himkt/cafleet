@@ -7,9 +7,9 @@ theorem MessageWriteOrder.transport {before after : State} (ordered : MessageWri
     (writes : after.writes = before.writes)
     (progress : before.nextId = after.nextId ∨ before.nextId.precedes after.nextId) :
     MessageWriteOrder after := by
-  intro record member part target
+  intro record member notificationDestination target
   rw [writes] at member
-  obtain ⟨attempt, issued⟩ := ordered record member part target
+  obtain ⟨attempt, issued⟩ := ordered record member notificationDestination target
   refine ⟨attempt, ?_⟩
   rcases progress with same | later
   · exact same ▸ issued
@@ -21,40 +21,40 @@ theorem MessageWriteOrder.request {preview : Option (ValidatedPreview state.scen
   exact .inr (.inr ⟨rfl, Nat.lt_succ_self _⟩)
 
 theorem MessageWriteOrder.record {id : RequestId} (ordered : MessageWriteOrder state)
-    (issued : ∀ part, write.target = .message part →
+    (issued : ∀ notificationDestination, write.target = .message notificationDestination →
       write.attempt ≤ id.occurrence ∧ id.precedes state.nextId) :
     MessageWriteOrder (recordWrite state id write result).1 := by
-  intro record member part target
+  intro record member notificationDestination target
   simp only [recordWrite, List.mem_append, List.mem_singleton] at member
   rcases member with prior | rfl
-  · exact ordered record prior part target
-  · exact issued part target
+  · exact ordered record prior notificationDestination target
+  · exact issued notificationDestination target
 
 theorem MessageWriteOrder.recordAwaited {id : RequestId} {write : WriteRequest}
     (ordered : MessageWriteOrder state) (awaiting : AwaitingMessageOrder state)
     (present : (id, Request.ptyWrite write) ∈ state.awaiting) :
     MessageWriteOrder (recordWrite state id write result).1 := by
   apply ordered.record
-  intro part target
-  obtain ⟨attempt, channel, occurrence⟩ := awaiting id write part present target
+  intro notificationDestination target
+  obtain ⟨attempt, channel, occurrence⟩ := awaiting id write notificationDestination present target
   exact ⟨attempt, .inr ⟨channel, occurrence⟩⟩
 
 theorem MessageWriteOrder.recordAllocated {write : WriteRequest}
     {preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)}
     (ordered : MessageWriteOrder state)
-    (attempt : ∀ part, write.target = .message part → write.attempt ≤ state.occurrence) :
+    (attempt : ∀ notificationDestination, write.target = .message notificationDestination → write.attempt ≤ state.occurrence) :
     let sent := Runner.request state turn (.ptyWrite write) preview
     MessageWriteOrder (recordWrite sent.state sent.id write result).1 := by
   apply (ordered.request (turn := turn) (operation := .ptyWrite write) (preview := preview)).record
-  intro part target
-  exact ⟨attempt part target, .inr ⟨rfl, Nat.lt_succ_self _⟩⟩
+  intro notificationDestination target
+  exact ⟨attempt notificationDestination target, .inr ⟨rfl, Nat.lt_succ_self _⟩⟩
 
-theorem MessageWriteOrder.freshPreview (ordered : MessageWriteOrder state) (part : MessagePart) :
-    state.previewSeen part state.requestChannel state.occurrence = false := by
+theorem MessageWriteOrder.freshPreview (ordered : MessageWriteOrder state) (notificationDestination : MessageTarget) :
+    state.previewSeen notificationDestination state.requestChannel state.occurrence = false := by
   unfold State.previewSeen
   apply messageAttemptSeen_fresh
   intro prior member target channel
-  obtain ⟨attempt, issued⟩ := ordered prior member part target
+  obtain ⟨attempt, issued⟩ := ordered prior member notificationDestination target
   have earlier : prior.requestId.occurrence < state.occurrence := by
     change prior.requestId.invocation = state.requestChannel at channel
     rcases issued with previous | current
@@ -88,13 +88,13 @@ theorem MessageFresh.same {before after : State} (fresh : MessageFresh before)
 private theorem MessageFresh.requestWithDue
     {preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)}
     (fresh : MessageFresh state)
-    (attempt : ∀ write part, operation = .ptyWrite write → write.target = .message part →
+    (attempt : ∀ write notificationDestination, operation = .ptyWrite write → write.target = .message notificationDestination →
       write.attempt ≤ state.occurrence) (due : Due) :
     MessageFresh (request state turn operation preview (due := due)).state := by
   have ordered : MessageWriteOrder (request state turn operation preview (due := due)).state :=
     fresh.writes.transport rfl (.inr (.inr ⟨rfl, Nat.lt_succ_self _⟩))
   refine ⟨ordered, ?_, ?_, ?_, ?_, fresh.channel⟩
-  · intro id write part member target
+  · intro id write notificationDestination member target
     let response := (turn.replies.find? (fun entry => entry.id == state.nextId &&
       entry.request == operation)).elim Response.noResponse (·.response)
     change (id, Request.ptyWrite write) ∈
@@ -102,7 +102,7 @@ private theorem MessageFresh.requestWithDue
     have earlier (present : (id, Request.ptyWrite write) ∈ state.awaiting) :
         write.attempt ≤ id.occurrence ∧ id.invocation = state.requestChannel ∧
           id.occurrence < state.occurrence + 1 := by
-      obtain ⟨stage, channel, issued⟩ := fresh.awaiting id write part present target
+      obtain ⟨stage, channel, issued⟩ := fresh.awaiting id write notificationDestination present target
       exact ⟨stage, channel, Nat.lt_trans issued (Nat.lt_succ_self _)⟩
     split at member
     · simp only [List.mem_append, List.mem_singleton] at member
@@ -110,7 +110,7 @@ private theorem MessageFresh.requestWithDue
       · exact earlier prior
       · obtain ⟨issued, sameRequest⟩ := Prod.mk.inj allocated
         subst id
-        exact ⟨attempt write part sameRequest.symm target, rfl, Nat.lt_succ_self _⟩
+        exact ⟨attempt write notificationDestination sameRequest.symm target, rfl, Nat.lt_succ_self _⟩
     · exact earlier member
   · intro active found
     exact Nat.le_trans (fresh.active active found) (Nat.le_succ _)
@@ -121,13 +121,13 @@ private theorem MessageFresh.requestWithDue
 
 theorem MessageFresh.request {preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)}
     (fresh : MessageFresh state)
-    (attempt : ∀ write part, operation = .ptyWrite write → write.target = .message part →
+    (attempt : ∀ write notificationDestination, operation = .ptyWrite write → write.target = .message notificationDestination →
       write.attempt ≤ state.occurrence) :
     MessageFresh (request state turn operation preview).state :=
   fresh.requestWithDue attempt ⟨false, false⟩
 
 theorem MessageFresh.record {id : RequestId} (fresh : MessageFresh state)
-    (issued : ∀ part, write.target = .message part →
+    (issued : ∀ notificationDestination, write.target = .message notificationDestination →
       write.attempt ≤ id.occurrence ∧ id.precedes state.nextId) :
     MessageFresh (recordWrite state id write result).1 :=
   ⟨fresh.writes.record issued, fresh.awaiting, fresh.active, fresh.closing, fresh.enter, fresh.channel⟩
@@ -144,14 +144,14 @@ theorem MessageFresh.stage {active : Notification} (fresh : MessageFresh state)
 theorem MessageFresh.stagePreview {active : Notification} (fresh : MessageFresh state)
     (attempt : active.write.attempt = state.occurrence) :
     MessageFresh {state with notification := some active} ∧
-      state.previewSeen (state.previewPart active.reservation) state.requestChannel active.write.attempt = false := by
+      state.previewSeen (state.previewTarget active.reservation) state.requestChannel active.write.attempt = false := by
   exact ⟨fresh.stage attempt, attempt.symm ▸ fresh.writes.freshPreview _⟩
 
 theorem MessageFresh.filterAwaiting (fresh : MessageFresh state) (keep : RequestId × Request → Bool) :
     MessageFresh {state with awaiting := state.awaiting.filter keep} := by
   refine ⟨fresh.writes, ?_, fresh.active, fresh.closing, fresh.enter, fresh.channel⟩
-  intro id write part member target
-  exact fresh.awaiting id write part (List.mem_filter.mp member).1 target
+  intro id write notificationDestination member target
+  exact fresh.awaiting id write notificationDestination (List.mem_filter.mp member).1 target
 
 theorem MessageFresh.recordAwaited {state : State} {id : RequestId} {write : WriteRequest}
     (fresh : MessageFresh state) (present : (id, Request.ptyWrite write) ∈ state.awaiting) :
@@ -159,8 +159,8 @@ theorem MessageFresh.recordAwaited {state : State} {id : RequestId} {write : Wri
       {state with awaiting := state.awaiting.filter (· != (id, Request.ptyWrite write))}
       id write result).1 := by
   apply (fresh.filterAwaiting _).record
-  intro part target
-  obtain ⟨attempt, channel, occurrence⟩ := fresh.awaiting id write part present target
+  intro notificationDestination target
+  obtain ⟨attempt, channel, occurrence⟩ := fresh.awaiting id write notificationDestination present target
   exact ⟨attempt, .inr ⟨channel, occurrence⟩⟩
 
 theorem MessageFresh.requestLiteral {active : ActiveWrite} {write : WriteRequest}
@@ -204,7 +204,7 @@ theorem MessageFresh.created {state : State} (created : create scenario = .ok st
       constructor <;> simp [MessageWriteOrder, AwaitingMessageOrder]
 
 private theorem abandonStepFresh {entry : RequestId × Request} (fresh : MessageFresh state)
-    (issued : ∀ id write part, entry = (id, Request.ptyWrite write) → write.target = .message part →
+    (issued : ∀ id write notificationDestination, entry = (id, Request.ptyWrite write) → write.target = .message notificationDestination →
       write.attempt ≤ id.occurrence ∧ id.precedes state.nextId) :
     MessageFresh (abandonOutstandingStep turn state entry) ∧
       (abandonOutstandingStep turn state entry).nextId = state.nextId := by
@@ -231,7 +231,7 @@ theorem MessageFresh.abandon (fresh : MessageFresh state) :
     MessageFresh (abandonOutstanding state turn) ∧
       (abandonOutstanding state turn).nextId = state.nextId := by
   have loop (entries : List (RequestId × Request)) (before : State) (valid : MessageFresh before)
-      (issued : ∀ id write part, (id, Request.ptyWrite write) ∈ entries → write.target = .message part →
+      (issued : ∀ id write notificationDestination, (id, Request.ptyWrite write) ∈ entries → write.target = .message notificationDestination →
         write.attempt ≤ id.occurrence ∧ id.precedes before.nextId) :
       MessageFresh (entries.foldl (abandonOutstandingStep turn) before) ∧
         (entries.foldl (abandonOutstandingStep turn) before).nextId = before.nextId := by
@@ -239,17 +239,17 @@ theorem MessageFresh.abandon (fresh : MessageFresh state) :
     | nil => exact ⟨valid, rfl⟩
     | cons entry rest ih =>
       have first := abandonStepFresh (turn := turn) valid (entry := entry) (by
-        intro id write part same target
-        exact issued id write part (List.mem_cons.mpr (.inl same.symm)) target)
+        intro id write notificationDestination same target
+        exact issued id write notificationDestination (List.mem_cons.mpr (.inl same.symm)) target)
       have remaining := ih _ first.1 (by
-        intro id write part prior target
+        intro id write notificationDestination prior target
         rw [first.2]
-        exact issued id write part (.tail _ prior) target)
+        exact issued id write notificationDestination (.tail _ prior) target)
       exact ⟨remaining.1, remaining.2.trans first.2⟩
   exact loop state.awaiting {state with awaiting := []}
     ⟨fresh.writes, by simp [AwaitingMessageOrder], fresh.active, fresh.closing, fresh.enter, fresh.channel⟩
-    (fun id write part member target =>
-      let ordered := fresh.awaiting id write part member target
+    (fun id write notificationDestination member target =>
+      let ordered := fresh.awaiting id write notificationDestination member target
       ⟨ordered.1, .inr ordered.2⟩)
 
 private theorem reopenInvocation {scenario : Scenario}
@@ -325,11 +325,11 @@ theorem MessageFresh.forwardHuman (fresh : MessageFresh state) :
   let write : WriteRequest := ⟨.human, .forward, state.occurrence, 0, state.outer.retained⟩
   let sent := Runner.request state turn (.ptyWrite write)
   have ready : MessageFresh sent.state := fresh.request (by
-    intro other part issued target
+    intro other notificationDestination issued target
     cases Request.ptyWrite.inj issued
     contradiction)
   have recorded (result : WriteResult) : MessageFresh (recordWrite sent.state sent.id write result).1 :=
-    ready.record (by intro part impossible; contradiction)
+    ready.record (by intro notificationDestination impossible; contradiction)
   repeat' first
     | exact ready
     | exact recorded _
@@ -346,7 +346,7 @@ private theorem resumedAttempt {before after : Closing} {write : WriteRequest} {
 
 theorem MessageFresh.resolveClosing {id : RequestId} {closing : Closing} (fresh : MessageFresh state)
     (attempt : closing.attempt ≤ state.occurrence)
-    (issued : ∀ part, write.target = .message part →
+    (issued : ∀ notificationDestination, write.target = .message notificationDestination →
       write.attempt ≤ id.occurrence ∧ id.precedes state.nextId) :
     MessageFresh (Runner.resolveClosing state turn closing id write result).1 := by
   let logged := recordWrite state id write result
@@ -370,7 +370,7 @@ private theorem journalFresh {before after : State} {action : MessageAction}
   fresh.same rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
 
 theorem MessageFresh.resolveEnter {id : RequestId} (fresh : MessageFresh state)
-    (issued : ∀ part, write.target = .message part →
+    (issued : ∀ notificationDestination, write.target = .message notificationDestination →
       write.attempt ≤ id.occurrence ∧ id.precedes state.nextId) :
     MessageFresh (Runner.resolveEnter state turn id write result) := by
   let logged := recordWrite state id write result
@@ -411,11 +411,11 @@ private theorem accountFresh (fresh : MessageFresh state) :
 
 theorem MessageFresh.completeNotification {active : Notification} (fresh : MessageFresh state)
     (attempt : active.write.attempt ≤ state.occurrence) :
-    MessageFresh (Runner.completeNotification state turn active part).1 := by
+    MessageFresh (Runner.completeNotification state turn active notificationDestination).1 := by
   let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
-  let enter := notificationEnterAuthority state active part
+  let enter := notificationEnterAuthority state active notificationDestination
   let installed := journal state
-    {state with pending := some pending, notification := none, occupied := some {part}, enter}
+    {state with pending := some pending, notification := none, occupied := some { target := notificationDestination }, enter}
     turn (.complete pending)
   have installedFresh : MessageFresh installed := by
     refine ⟨fresh.writes, fresh.awaiting, (by intro _ impossible; cases impossible),
@@ -457,10 +457,6 @@ theorem MessageFresh.stopNotification {active : Notification} {unknown : Bool}
   · rw [ite_eq_left unowned]
     exact journalFresh (fenceFresh (state := state) (owner := state.scenario.owner) fresh)
   rw [ite_eq_right unowned]
-  by_cases retained : (!(unknown || active.effective) && decide (active.reservation.written > 0)) = true
-  · rw [ite_eq_left retained]
-    exact ⟨fresh.writes, fresh.awaiting, by simp, fresh.closing, fresh.enter, fresh.channel⟩
-  rw [ite_eq_right retained]
   by_cases missing : ((unknown || active.effective) &&
       (if unknown || active.effective then active.attemptedAt else none).isNone) = true
   · rw [ite_eq_left missing]
@@ -489,7 +485,7 @@ theorem MessageFresh.stopNotification {active : Notification} {unknown : Bool}
   have occupiedStable (next : State) (valid : ready next) :
       ready (if unknown || active.effective then
         match active.write.target with
-        | .message part => {next with occupied := some {part}, enter := none}
+        | .message notificationDestination => {next with occupied := some { target := notificationDestination }, enter := none}
         | _ => next
         else next) := by
     split
@@ -557,7 +553,7 @@ private theorem replaceNotificationFresh {active : Notification} (fresh : Messag
 
 theorem MessageFresh.resolveNotification {id : RequestId} {active : Notification}
     (fresh : MessageFresh state) (activeBound : active.write.attempt ≤ state.occurrence)
-    (issued : ∀ part, write.target = .message part →
+    (issued : ∀ notificationDestination, write.target = .message notificationDestination →
       write.attempt ≤ id.occurrence ∧ id.precedes state.nextId) :
     MessageFresh (resolveNotificationWrite state turn active id write result).1 := by
   let logged := recordWrite state id write result
@@ -575,7 +571,7 @@ theorem MessageFresh.resolveNotification {id : RequestId} {active : Notification
     have ready : MessageFresh staged :=
       journalFresh (replaceNotificationFresh (state := logged.1) recorded bound)
     cases target : write.target
-    case message part => exact ready.completeNotification bound
+    case message notificationDestination => exact ready.completeNotification bound
     all_goals exact ready
   · let updated := {active with effective := active.effective || logged.2.possiblyEffective}
     let staged := journal state {logged.1 with notification := some updated} turn (.write logged.2)
@@ -601,17 +597,17 @@ theorem MessageFresh.lateReply {reply : Reply} (fresh : MessageFresh state) :
   · have filteredLost : MessageFresh {current with processLost := true} :=
       filtered.same rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
     exact (abandonStepFresh (turn := turn) (entry := (reply.id, reply.request)) filteredLost (by
-      intro id write part issued target
+      intro id write notificationDestination issued target
       have member : (id, .ptyWrite write) ∈ state.awaiting := by simpa only [← issued] using present
-      obtain ⟨attempt, channel, occurrence⟩ := fresh.awaiting id write part member target
+      obtain ⟨attempt, channel, occurrence⟩ := fresh.awaiting id write notificationDestination member target
       exact ⟨attempt, .inr ⟨channel, occurrence⟩⟩)).1
   split
   · rename_i write issued
-    have earlier : ∀ part, write.target = .message part →
+    have earlier : ∀ notificationDestination, write.target = .message notificationDestination →
         write.attempt ≤ reply.id.occurrence ∧ reply.id.precedes current.nextId := by
-      intro part target
+      intro notificationDestination target
       have member : (reply.id, .ptyWrite write) ∈ state.awaiting := by simpa only [issued] using present
-      obtain ⟨attempt, channel, occurrence⟩ := fresh.awaiting reply.id write part member target
+      obtain ⟨attempt, channel, occurrence⟩ := fresh.awaiting reply.id write notificationDestination member target
       exact ⟨attempt, .inr ⟨channel, occurrence⟩⟩
     have recorded (result : WriteResult) : MessageFresh (recordWrite current reply.id write result).1 :=
       filtered.record earlier
@@ -690,7 +686,7 @@ theorem MessageFresh.serviceClosing (fresh : MessageFresh state) :
       have sentFresh : MessageFresh sent.state := fresh.requestClosing bound selected
       split
       · exact (abandonStepFresh (turn := turn) (entry := (sent.id, .ptyWrite write)) sentFresh (by
-          intro id operation part issued target
+          intro id operation notificationDestination issued target
           obtain ⟨rfl, same⟩ := Prod.mk.inj issued
           cases Request.ptyWrite.inj same
           exact ⟨Nat.le_trans (Nat.le_of_eq (closingRequestAttempt selected)) bound,
@@ -764,7 +760,7 @@ theorem MessageFresh.prepareInbox (fresh : MessageFresh state) :
     split
     · exact drainedFresh
     · exact drainedFresh.beginStatus
-  let scheduled := schedule started.1.deadlines (started.1.occupied.map (·.part)) turn.now turn.service
+  let scheduled := schedule started.1.deadlines (started.1.occupied.map (·.target)) turn.now turn.service
   let prepared := {started.1 with deadlines := scheduled.2}
   let editor := inspectEditor prepared
   let inspected := inspectOccupied prepared scheduled.1 editor
@@ -818,7 +814,7 @@ theorem MessageFresh.advanceNotification {active : Notification} (fresh : Messag
       ⟨Nat.le_trans (Nat.le_of_eq (ActiveWrite.request_matches selected).2.2.1) originalBound,
         .inr ⟨rfl, Nat.lt_succ_self _⟩⟩
     have abandoned := (abandonStepFresh (turn := turn) (entry := (sent.id, .ptyWrite write)) sentFresh (by
-      intro id candidate part issued _
+      intro id candidate notificationDestination issued _
       obtain ⟨rfl, same⟩ := Prod.mk.inj issued
       cases Request.ptyWrite.inj same
       exact ordered)).1
@@ -881,9 +877,9 @@ theorem MessageFresh.advanceNotification {active : Notification} (fresh : Messag
         · exact fresh.stopNotification observedBound
       · exact fresh.stopNotification bound
 
-private theorem startPartFresh {insertion : String} (fresh : MessageFresh state) :
-    MessageFresh (startPart state turn frozen insertion).1 := by
-  unfold startPart
+private theorem startLiteralFresh {insertion : String} (fresh : MessageFresh state) :
+    MessageFresh (startLiteral state turn frozen insertion).1 := by
+  unfold startLiteral
   apply MessageFresh.advanceNotification
   · exact fresh.stage rfl
   · exact Nat.le_refl _
@@ -897,9 +893,9 @@ private theorem startNotificationFresh (fresh : MessageFresh state) :
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   repeat' first
     | exact fresh
-    | exact startPartFresh fresh
+    | exact startLiteralFresh fresh
     | exact reserve _
-    | (apply startPartFresh; apply journalFresh
+    | (apply startLiteralFresh; apply journalFresh
        exact (reserve _).same rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _))
     | (apply journalFresh; apply fenceFresh
        exact (reserve _).same rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _))
@@ -923,10 +919,10 @@ theorem MessageFresh.serviceOrdinary (fresh : MessageFresh state) :
     let count := effects.countP (fun effect => match effect with | .request .. => true | _ => false)
     have monotone : state.occurrence ≤ state.occurrence + count := Nat.le_add_right _ _
     refine ⟨?_, ?_, ?_, ?_, ?_, fresh.channel⟩
-    · intro record member part target
+    · intro record member notificationDestination target
       change record ∈ state.writes ++ writes at member
       rcases List.mem_append.mp member with earlier | appended
-      · obtain ⟨attempt, issued⟩ := fresh.writes record earlier part target
+      · obtain ⟨attempt, issued⟩ := fresh.writes record earlier notificationDestination target
         refine ⟨attempt, ?_⟩
         rcases issued with previous | current
         · exact .inl previous
@@ -934,8 +930,8 @@ theorem MessageFresh.serviceOrdinary (fresh : MessageFresh state) :
       · have addressed := ordinary record appended
         simp only [target, Frame.isOrdinary] at addressed
         contradiction
-    · intro id write part member target
-      obtain ⟨attempt, channel, issued⟩ := fresh.awaiting id write part member target
+    · intro id write notificationDestination member target
+      obtain ⟨attempt, channel, issued⟩ := fresh.awaiting id write notificationDestination member target
       exact ⟨attempt, channel, Nat.lt_of_lt_of_le issued monotone⟩
     · intro active present
       exact Nat.le_trans (fresh.active active present) monotone
@@ -953,7 +949,7 @@ theorem MessageFresh.serviceEnter (fresh : MessageFresh state) :
     have attempt := fresh.enter authority present
     let role := if state.scenario.role == .member then Detector.Role.member else .director
     let submit := (Detector.submissionPlan state.scenario.backend role .prompt).submit
-    let write : WriteRequest := ⟨.message authority.part, .submit, authority.attempt, 0, submit⟩
+    let write : WriteRequest := ⟨.message authority.target, .submit, authority.attempt, 0, submit⟩
     let sent := Runner.request state turn (.ptyWrite write) (due := due)
     have sentFresh : MessageFresh sent.state := fresh.requestWithDue (due := due) (by
       intro candidate _ issued _
@@ -1049,8 +1045,8 @@ private theorem shutdownFresh (fresh : MessageFresh state) :
     · rcases Nat.eq_or_lt_of_le monotone with same | later
       · exact .inl (congrArg (RequestId.mk canceled.requestChannel) same)
       · exact .inr (.inr ⟨rfl, later⟩)
-    · intro id write part present target
-      obtain ⟨attempt, channel, issued⟩ := abandoned.awaiting id write part present target
+    · intro id write notificationDestination present target
+      obtain ⟨attempt, channel, issued⟩ := abandoned.awaiting id write notificationDestination present target
       exact ⟨attempt, channel, Nat.lt_of_lt_of_le issued monotone⟩
     · intro active present
       exact Nat.le_trans (abandoned.active active present) monotone

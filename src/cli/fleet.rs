@@ -23,7 +23,6 @@ use crate::multiplexer::layout::fleet_window_name;
 use crate::output::format_fleet_create;
 use crate::output::format_fleet_delete;
 use crate::output::format_fleet_list;
-use crate::output::format_fleet_show;
 use crate::pane_lock::PaneLock;
 use crate::pane_lock::lock_deletion;
 use crate::pane_lock::lock_path;
@@ -55,13 +54,6 @@ pub(crate) enum FleetCommand {
     },
     /// List non-deleted fleets.
     List {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show one fleet.
-    Show {
-        #[arg(value_name = "FLEET_ID")]
-        fleet_id: i64,
         #[arg(long)]
         json: bool,
     },
@@ -106,14 +98,6 @@ pub(crate) fn run(
                     )
                 },
                 || format_fleet_list(&fleets),
-            )
-        }
-        FleetCommand::Show { fleet_id, json } => {
-            let fleet = broker::require_fleet(conn, fleet_id)?;
-            emit(
-                json,
-                || crate::output::json::fleet(&fleet),
-                || format_fleet_show(&fleet),
             )
         }
         FleetCommand::Delete { fleet_id, json } => {

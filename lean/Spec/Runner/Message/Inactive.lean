@@ -52,7 +52,7 @@ private theorem passive_events (projection : MessageProjection) (state : State)
 private theorem removeLast {rows : List MessageRow} {row : MessageRow} {recipient : Int}
     (valid : ValidInsertions recipient (rows ++ [row])) :
     ValidInsertions recipient rows ∧ row.recipient = recipient ∧ 0 < row.id ∧
-      (∀ previous ∈ rows, previous.id ≠ row.id) ∧ row.status = "queued" ∧ row.previewTotal = 0 := by
+      (∀ previous ∈ rows, previous.id ≠ row.id) ∧ row.status = "queued" ∧ row.previewReservedAt = none := by
   generalize equal : rows ++ [row] = allRows at valid
   cases valid with
   | empty => simp at equal
@@ -109,9 +109,9 @@ theorem Reachable.inactive_advance (projection : MessageProjection)
   rw [List.reverse_reverse, ← rows, ← passive_view projection after db current,
     ← passive_view projection before database old] at first
   have rest := MessageSegment.foreignRecords projection.key (projection.view after) before.writes records (by
-    intro record member part target
+    intro record member notificationDestination target
     have sameKey := next.message_writes_recipient record (by rw [written]; exact List.mem_append_right _ member)
-      part target
+      notificationDestination target
     intro equal
     exact other (congrArg RecipientKey.recipient (sameKey.symm.trans equal)))
   rw [written]

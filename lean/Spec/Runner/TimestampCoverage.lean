@@ -109,70 +109,47 @@ private theorem expectedMember {rows : List MessageRow} {r : Queue.Reservation} 
 private theorem coverageReserve {timestamps : List String} {rows after : List MessageRow}
     {r : Queue.Reservation} (changeRows : Queue.reserve rows r = .ok after)
     (covered : ScopedCoverage scope timestamps rows) : ScopedCoverage scope timestamps after := by
-  cases progress : Queue.checkProgress r true with
-  | error _ => simp only [Queue.reserve, progress] at changeRows; nomatch changeRows
-  | ok _ =>
-    cases head : Messaging.sqlHead r.recipient rows with
-    | none => simp only [Queue.reserve, progress, head] at changeRows; nomatch changeRows
-    | some row =>
-      by_cases changed : (row.id != r.id || row.previewTotal != 0 || row.previewWritten != 0) = true
-      · simp only [Queue.reserve, progress, head, changed, ite_true] at changeRows
-        nomatch changeRows
-      · simp only [Queue.reserve, progress, head, changed] at changeRows
-        let replacement := { row with previewTotal := r.total, previewReservedAt := some r.reservedAt }
-        change Except.ok (Queue.replace rows replacement) = Except.ok after at changeRows
-        rw [← Except.ok.inj changeRows]
-        exact coveredReplace covered (sqlHeadMember head).1 (sqlHeadMember head).2 rfl rfl
+  obtain ⟨_, head, _, _, rfl⟩ := Queue.reserve_result changeRows
+  exact coveredReplace covered (sqlHeadMember head).1 (sqlHeadMember head).2 rfl rfl
+
+private theorem coverageExpectedUpdate {timestamps : List String} {rows after : List MessageRow}
+    {r : Queue.Reservation} (update : MessageRow → MessageRow)
+    (recipient : ∀ row, (update row).recipient = row.recipient)
+    (created : ∀ row, (update row).createdAt = row.createdAt)
+    (changeRows : (do
+        let row ← Queue.expected rows r
+        pure (Queue.replace rows (update row))) = .ok after)
+    (covered : ScopedCoverage scope timestamps rows) : ScopedCoverage scope timestamps after := by
+  cases head : Queue.expected rows r with
+  | error _ => rw [head] at changeRows; nomatch changeRows
+  | ok row =>
+    rw [head] at changeRows
+    change Except.ok (Queue.replace rows (update row)) = Except.ok after at changeRows
+    rw [← Except.ok.inj changeRows]
+    exact coveredReplace covered (expectedMember head).1 (expectedMember head).2 (recipient row) (created row)
 
 private theorem coverageRelease {timestamps : List String} {rows after : List MessageRow}
     {r : Queue.Reservation} (changeRows : Queue.release rows r = .ok after)
-    (covered : ScopedCoverage scope timestamps rows) : ScopedCoverage scope timestamps after := by
-  cases progress : Queue.checkProgress r true with
-  | error _ => simp only [Queue.release, progress] at changeRows; nomatch changeRows
-  | ok _ =>
-    cases head : Queue.expected rows r with
-    | error _ => simp only [Queue.release, progress, head] at changeRows; nomatch changeRows
-    | ok row =>
-      simp only [Queue.release, progress, head] at changeRows
-      change Except.ok (Queue.replace rows (Queue.clear row)) = Except.ok after at changeRows
-      rw [← Except.ok.inj changeRows]
-      exact coveredReplace covered (expectedMember head).1 (expectedMember head).2 rfl rfl
+    (covered : ScopedCoverage scope timestamps rows) : ScopedCoverage scope timestamps after :=
+  coverageExpectedUpdate Queue.clear (fun _ => rfl) (fun _ => rfl) changeRows covered
 
 private theorem coverageComplete {timestamps : List String} {rows after : List MessageRow}
     {r : Queue.Reservation} {completedAt : String} (changeRows : Queue.complete rows r completedAt = .ok after)
-    (covered : ScopedCoverage scope timestamps rows) : ScopedCoverage scope timestamps after := by
-  cases progress : Queue.checkProgress r false with
-  | error _ => simp only [Queue.complete, progress] at changeRows; nomatch changeRows
-  | ok _ =>
-    cases head : Queue.expected rows r with
-    | error _ => simp only [Queue.complete, progress, head] at changeRows; nomatch changeRows
-    | ok row =>
-      simp only [Queue.complete, progress, head] at changeRows
-      change Except.ok (Queue.replace rows (if r.written + 1 == r.total then Queue.settle row .sent completedAt
-        else { row with previewWritten := r.written + 1 })) = Except.ok after at changeRows
-      rw [← Except.ok.inj changeRows]
-      apply coveredReplace covered (expectedMember head).1 (expectedMember head).2
-      all_goals split <;> rfl
+    (covered : ScopedCoverage scope timestamps rows) : ScopedCoverage scope timestamps after :=
+  coverageExpectedUpdate (fun row => Queue.settle row .sent completedAt) (fun _ => rfl) (fun _ => rfl)
+    changeRows covered
 
 private theorem coverageUncertain {timestamps : List String} {rows after : List MessageRow}
     {r : Queue.Reservation} {attemptedAt : String} (changeRows : Queue.uncertain rows r attemptedAt = .ok after)
-    (covered : ScopedCoverage scope timestamps rows) : ScopedCoverage scope timestamps after := by
-  cases progress : Queue.checkProgress r false with
-  | error _ => simp only [Queue.uncertain, progress] at changeRows; nomatch changeRows
-  | ok _ =>
-    cases head : Queue.expected rows r with
-    | error _ => simp only [Queue.uncertain, progress, head] at changeRows; nomatch changeRows
-    | ok row =>
-      simp only [Queue.uncertain, progress, head] at changeRows
-      change Except.ok (Queue.replace rows (Queue.settle row .uncertain attemptedAt)) = Except.ok after at changeRows
-      rw [← Except.ok.inj changeRows]
-      exact coveredReplace covered (expectedMember head).1 (expectedMember head).2 rfl rfl
+    (covered : ScopedCoverage scope timestamps rows) : ScopedCoverage scope timestamps after :=
+  coverageExpectedUpdate (fun row => Queue.settle row .uncertain attemptedAt) (fun _ => rfl) (fun _ => rfl)
+    changeRows covered
 
 private theorem coverageRetire {timestamps : List String} {rows after : List MessageRow}
     {recipient : Int} {attempt : Option Queue.Attempt} {id : Option Int}
     (changeRows : Queue.retire rows recipient attempt = .ok (after, id))
     (covered : ScopedCoverage scope timestamps rows) : ScopedCoverage scope timestamps after := by
-  cases found : rows.find? (fun row => Messaging.queuedFor recipient row && 0 < row.previewTotal) with
+  cases found : rows.find? (fun row => Messaging.queuedFor recipient row && row.previewReservedAt.isSome) with
   | none =>
     simp only [Queue.retire, found] at changeRows
     change Except.ok (rows, none) = Except.ok (after, id) at changeRows
@@ -189,7 +166,7 @@ private theorem coverageRetire {timestamps : List String} {rows after : List Mes
       have same : Queue.replace rows (Queue.settle row .uncertain time) = after :=
         congrArg Prod.fst (Except.ok.inj changeRows)
       rw [← same]
-      have selected : (row.recipient = recipient ∧ row.status = "queued") ∧ 0 < row.previewTotal := by
+      have selected : (row.recipient = recipient ∧ row.status = "queued") ∧ row.previewReservedAt.isSome := by
         simpa [Messaging.queuedFor] using List.find?_some found
       exact coveredReplace covered (List.mem_of_find?_eq_some found) selected.1.2 rfl rfl
 
@@ -249,9 +226,9 @@ private theorem journalCovered {timestamps : List String} {before after : State}
     ScopedCoverage scope timestamps (journal before after turn action rows).queued :=
   rows.scopedCreationCovered previous (fun row same _ => False.elim (noninsert row same))
 
-private theorem completionCovered (state : State) (turn : Turn) (active : Notification) (part : MessagePart)
+private theorem completionCovered (state : State) (turn : Turn) (active : Notification) (target : MessageTarget)
     (previous : ScopedCoverage scope timestamps state.queued) :
-    ScopedCoverage scope timestamps (completeNotification state turn active part).1.queued := by
+    ScopedCoverage scope timestamps (completeNotification state turn active target).1.queued := by
   unfold completeNotification
   dsimp only
   split
@@ -270,10 +247,6 @@ private theorem stopCovered (state : State) (turn : Turn) (active : Notification
   · rw [ite_eq_left lost]
     exact previous
   rw [ite_eq_right lost]
-  by_cases partialKnown : (!(unknown || active.effective) && decide (active.reservation.written > 0)) = true
-  · rw [ite_eq_left partialKnown]
-    exact previous
-  rw [ite_eq_right partialKnown]
   let attempt := if unknown || active.effective then active.attemptedAt else none
   by_cases missing : ((unknown || active.effective) && attempt.isNone) = true
   · rw [ite_eq_left missing]
@@ -300,7 +273,7 @@ private theorem stopCovered (state : State) (turn : Turn) (active : Notification
   have occupied (next : State) (covered : ScopedCoverage scope timestamps next.queued) :
       ScopedCoverage scope timestamps (if unknown || active.effective then
         match active.write.target with
-        | .message part => { next with occupied := some { part }, enter := none }
+        | .message target => { next with occupied := some { target }, enter := none }
         | _ => next
       else next).queued := by
     split
@@ -395,10 +368,10 @@ private theorem advanceNotificationCovered (state : State) (turn : Turn) (active
       dsimp only [Option.bind]
       exact issue { active with echoed := count } _
 
-private theorem startPartCovered (state : State) (turn : Turn) (frozen : FrozenNotification) (insertion : String)
+private theorem startLiteralCovered (state : State) (turn : Turn) (frozen : FrozenNotification) (insertion : String)
     (previous : ScopedCoverage scope timestamps state.queued) :
-    ScopedCoverage scope timestamps (startPart state turn frozen insertion).1.queued := by
-  unfold startPart
+    ScopedCoverage scope timestamps (startLiteral state turn frozen insertion).1.queued := by
+  unfold startLiteral
   exact advanceNotificationCovered _ _ _ _ previous
 
 private theorem startNotificationCovered (state : State) (turn : Turn) (editor : Editor.Inspection)
@@ -408,11 +381,11 @@ private theorem startNotificationCovered (state : State) (turn : Turn) (editor :
   dsimp only [Id.run, Pure.pure, Bind.bind]
   repeat' first
     | exact previous
-    | exact startPartCovered _ _ _ _ previous
+    | exact startLiteralCovered _ _ _ _ previous
     | split
   all_goals
     first
-    | exact startPartCovered _ _ _ _ (coverageReserve (by assumption) previous)
+    | exact startLiteralCovered _ _ _ _ (coverageReserve (by assumption) previous)
     | exact coverageReserve (by assumption) previous
 
 private theorem pendingCovered (state : State) (turn : Turn) (due : Due)
@@ -666,9 +639,9 @@ private theorem preparedCovered (state : State) (turn : Turn)
     split
     · rfl
     · exact directorBeginQueued drained turn
-  let due := (schedule surfaced.deadlines (surfaced.occupied.map (fun row : Occupied => row.part)) turn.now turn.service).1
+  let due := (schedule surfaced.deadlines (surfaced.occupied.map (fun row : Occupied => row.target)) turn.now turn.service).1
   let scheduled := { surfaced with deadlines :=
-    (schedule surfaced.deadlines (surfaced.occupied.map (fun row : Occupied => row.part)) turn.now turn.service).2 }
+    (schedule surfaced.deadlines (surfaced.occupied.map (fun row : Occupied => row.target)) turn.now turn.service).2 }
   let editor := inspectEditor scheduled
   let inspected := inspectOccupied scheduled due editor
   have inspectedRows : inspected.queued = surfaced.queued := by

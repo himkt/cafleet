@@ -27,10 +27,10 @@ theorem literalRequest_membership (state : State) (turn : Turn) (write : WriteRe
   let sent := request state turn (.ptyWrite write) (some checked)
   change MessageLineage sent.state
   obtain ⟨address, stage, attempt, offset, bytes⟩ := ActiveWrite.request_matches issued
-  have noOlderLiteral (id : RequestId) (prior : WriteRequest) (part : MessagePart)
+  have noOlderLiteral (id : RequestId) (prior : WriteRequest) (notificationDestination : MessageTarget)
       (member : (id, Request.ptyWrite prior) ∈ state.awaiting)
-      (target : prior.target = .message part) (isLiteral : prior.stage = .literal) : False := by
-    obtain ⟨pinned, current, _, _, pin⟩ := lineage.awaitingLiteral id prior part member target isLiteral
+      (target : prior.target = .message notificationDestination) (isLiteral : prior.stage = .literal) : False := by
+    obtain ⟨pinned, current, _, _, pin⟩ := lineage.awaitingLiteral id prior notificationDestination member target isLiteral
     have same := Option.some.inj (current.symm.trans live)
     have blocked : state.awaiting.any (fun entry => match entry.2 with
         | .ptyWrite prior => prior.target == active.write.target
@@ -47,36 +47,36 @@ theorem literalRequest_membership (state : State) (turn : Turn) (write : WriteRe
     · exact .inr ⟨congrArg Prod.fst exactPair, Request.ptyWrite.inj (congrArg Prod.snd exactPair)⟩
   refine ⟨lineage.frozenValid, lineage.pendingOwner, lineage.activeTarget, lineage.activeEffect,
     lineage.activeProgress, ?_, ?_, lineage.closingSeen, lineage.enterSeen, ?_, ?_, ?_, ?_⟩
-  · intro id prior part member target isLiteral
+  · intro id prior notificationDestination member target isLiteral
     rcases awaiting id prior member with older | ⟨sameId, sameWrite⟩
-    · exact False.elim (noOlderLiteral id prior part older target isLiteral)
+    · exact False.elim (noOlderLiteral id prior notificationDestination older target isLiteral)
     · subst id prior
       exact ⟨active, live, request_literalAuthority state turn write active checked frontier reservation rows,
         rfl, ⟨address, stage, attempt, offset, bytes⟩⟩
-  · intro id prior part member target nonliteral
+  · intro id prior notificationDestination member target nonliteral
     rcases awaiting id prior member with older | ⟨_, sameWrite⟩
-    · exact lineage.awaitingKey id prior part older target nonliteral
+    · exact lineage.awaitingKey id prior notificationDestination older target nonliteral
     · subst prior
       simp [stage] at nonliteral
-  · intro id prior part member target
+  · intro id prior notificationDestination member target
     rcases awaiting id prior member with older | ⟨sameId, sameWrite⟩
-    · obtain ⟨attemptOrder, channel, occurrence⟩ := lineage.awaitingOrder id prior part older target
+    · obtain ⟨attemptOrder, channel, occurrence⟩ := lineage.awaitingOrder id prior notificationDestination older target
       exact ⟨attemptOrder, channel, Nat.lt_succ_of_lt occurrence⟩
     · subst id prior
       exact ⟨attempt.symm ▸ order, rfl, Nat.lt_succ_self _⟩
-  · intro id prior part member target
+  · intro id prior notificationDestination member target
     rcases awaiting id prior member with older | ⟨_, sameWrite⟩
-    · exact lineage.awaitingStage id prior part older target
+    · exact lineage.awaitingStage id prior notificationDestination older target
     · subst prior
       exact .inl stage
-  · intro id first otherId other firstPart otherPart firstMember otherMember firstTarget otherTarget firstStage otherStage
+  · intro id first otherId other firstDestination otherDestination firstMember otherMember firstTarget otherTarget firstStage otherStage
     rcases awaiting id first firstMember with older | ⟨firstId, firstWrite⟩
-    · exact False.elim (noOlderLiteral id first firstPart older firstTarget firstStage)
+    · exact False.elim (noOlderLiteral id first firstDestination older firstTarget firstStage)
     rcases awaiting otherId other otherMember with older | ⟨secondId, secondWrite⟩
-    · exact False.elim (noOlderLiteral otherId other otherPart older otherTarget otherStage)
+    · exact False.elim (noOlderLiteral otherId other otherDestination older otherTarget otherStage)
     · exact ⟨firstId.trans secondId.symm, firstWrite.trans secondWrite.symm⟩
-  · intro record member part target
-    obtain ⟨previousAttempt, previousOrder⟩ := lineage.messageWriteOrder record member part target
+  · intro record member notificationDestination target
+    obtain ⟨previousAttempt, previousOrder⟩ := lineage.messageWriteOrder record member notificationDestination target
     refine ⟨previousAttempt, ?_⟩
     rcases previousOrder with invocation | ⟨same, occurrence⟩
     · exact .inl invocation
@@ -94,21 +94,21 @@ theorem notificationEdit_messageLineage (state : State) (active edited : Notific
   · intro current selected
     have same : edited = current := Option.some.inj selected
     subst current
-    change edited.write.target = .message (state.previewPart edited.reservation)
+    change edited.write.target = .message (state.previewTarget edited.reservation)
     simpa only [write, reservation] using lineage.activeTarget active live
   · intro current selected
     have same : edited = current := Option.some.inj selected
     subst current
     change edited.effective =
-      state.previewSeen (state.previewPart edited.reservation) state.requestChannel edited.write.attempt
+      state.previewSeen (state.previewTarget edited.reservation) state.requestChannel edited.write.attempt
     simpa only [effective, write, reservation] using lineage.activeEffect active live
   · intro current selected progress
     have same : edited = current := Option.some.inj selected
     subst current
     rw [effective]
     exact lineage.activeProgress active live (write ▸ progress)
-  · intro id prior part member target stage
-    obtain ⟨initial, selected, certified, channel, pin⟩ := lineage.awaitingLiteral id prior part member target stage
+  · intro id prior notificationDestination member target stage
+    obtain ⟨initial, selected, certified, channel, pin⟩ := lineage.awaitingLiteral id prior notificationDestination member target stage
     have same := Option.some.inj (selected.symm.trans live)
     subst initial
     obtain ⟨address, literal, attempt, offset, bytes⟩ := pin
@@ -154,7 +154,7 @@ theorem notificationEdit_messageLineage (state : State) (active edited : Notific
           (next, sent.effect :: effects)) ∧
       MessageLineage sent.state ∧ sent.state.notification = some stamped ∧
       sent.state.literalAuthority sent.id stamped ∧ LiteralPin stamped write ∧
-      (∀ result, stamped.effective = messageAttemptSeen (state.previewPart stamped.reservation)
+      (∀ result, stamped.effective = messageAttemptSeen (state.previewTarget stamped.reservation)
         sent.state.writes ⟨sent.id, write, result⟩) := by
   intro preview stamped attemptEvidence issuing sent
   obtain ⟨sameReservation, sameWrite, sameEffect, _⟩ :=
@@ -190,18 +190,18 @@ theorem notificationEdit_messageLineage (state : State) (active edited : Notific
   rw [post.activeEffect stamped rfl]
   exact messageAttemptSeen_reissue _ _ _ _ rfl attempt.symm
 
-@[spec_entry] theorem startPart_messageLineage (state : State) (turn : Turn) (frozen : FrozenNotification)
+@[spec_entry] theorem startLiteral_messageLineage (state : State) (turn : Turn) (frozen : FrozenNotification)
     (insertion : String) (lineage : MessageLineage state) (idle : state.notification = none) :
     let reservation := frozen.reservation
     let frame := snapshot state
     let active : Notification := ⟨reservation,
-      { target := .message (state.previewPart reservation)
+      { target := .message (state.previewTarget reservation)
         attempt := state.occurrence
         literal := Literal.pin frame (state.scenario.backend == .codex) insertion
         deadline := turn.now + 200 },
       frame, insertion, state.outer.editorGeneration, 0, false, none⟩
     let started := { state with notification := some active }
-    startPart state turn frozen insertion = advanceNotification started turn active true ∧
+    startLiteral state turn frozen insertion = advanceNotification started turn active true ∧
       MessageLineage started ∧ active.write.attempt = started.occurrence := by
   intro reservation frame active started
   refine ⟨rfl, ?_, rfl⟩
@@ -215,11 +215,11 @@ theorem notificationEdit_messageLineage (state : State) (active edited : Notific
   · intro current selected
     have eq : active = current := Option.some.inj selected
     subst current
-    change false = state.previewSeen (state.previewPart reservation) state.requestChannel state.occurrence
+    change false = state.previewSeen (state.previewTarget reservation) state.requestChannel state.occurrence
     symm
     apply messageAttemptSeen_fresh
     intro prior member target sameChannel
-    obtain ⟨within, past⟩ := lineage.messageWriteOrder prior member (state.previewPart reservation) target
+    obtain ⟨within, past⟩ := lineage.messageWriteOrder prior member (state.previewTarget reservation) target
     simp only [RequestId.precedes, State.nextId] at past
     change prior.requestId.invocation = state.requestChannel at sameChannel
     change prior.request.attempt < state.occurrence
@@ -228,8 +228,8 @@ theorem notificationEdit_messageLineage (state : State) (active edited : Notific
     have eq : active = current := Option.some.inj selected
     subst current
     exact False.elim (Nat.lt_irrefl 0 progress)
-  · intro id write part member target stage
-    obtain ⟨_, current, _⟩ := lineage.awaitingLiteral id write part member target stage
+  · intro id write notificationDestination member target stage
+    obtain ⟨_, current, _⟩ := lineage.awaitingLiteral id write notificationDestination member target stage
     rw [idle] at current
     contradiction
 

@@ -47,7 +47,7 @@ response to it. Provider behavior and model quality are outside the measurement.
    empty-only staging, exact pre-Enter text, edit disarm, manual submit and fresh
    clearance. Compare each compact event reference with its full inbox row.
    Exercise prompt and native exec independently. Check Member and Director inbox
-   boundaries and reassembly one scalar above the measured limit. For each supported
+   boundaries and exact fetch by ID one scalar above the measured limit. For each supported
    question and permission layout, compare the visible form, durable opening,
    associated inbox message and inspection. Exercise allow and deny on separate
    requests and verify the specific result, file effect, closure and queued

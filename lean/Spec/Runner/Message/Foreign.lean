@@ -22,11 +22,11 @@ theorem Reachable.foreign_advance (projection : MessageProjection)
   obtain ⟨entries, records, appended, written⟩ :=
     (Frame.evaluate_factor (Frame.reachableNonordinary history) transition).1
   apply MessageProjection.Advance.foreign otherDatabase different entries appended _ records written
-  · intro record member part target
+  · intro record member notificationDestination target
     have recorded : record ∈ after.writes := by
       rw [written]
       exact List.mem_append_right _ member
-    rw [next.message_writes_local record recorded part target]
+    rw [next.message_writes_local record recorded notificationDestination target]
     exact Ne.symm different
   · intro entry member
     have recorded : entry ∈ after.messages := by

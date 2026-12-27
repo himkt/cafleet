@@ -7,7 +7,7 @@ namespace Queue
 theorem ranked_insert (history : List String) (shift : Int) (clock : String → Int)
     (rows : List MessageRow) (row : MessageRow)
     (positive : 0 < row.id) (fresh : ∀ old ∈ rows, old.id ≠ row.id)
-    (queued : row.status = "queued") (unreserved : row.previewTotal = 0) :
+    (queued : row.status = "queued") (unreserved : row.previewReservedAt = none) :
     rankedRows history shift clock row.recipient (rows ++ [row]) =
       Messaging.put (rankedRows history shift clock row.recipient rows) row.id.toNat
         ⟨rank history shift row.createdAt, .queued, none⟩ := by
@@ -110,58 +110,25 @@ theorem reserve_projects (history : List String) (shift : Int) (clock : String �
       let plan := r.plan owner clock
       let projected := rankedRows history shift clock r.recipient rows
       Messaging.Head projected plan.id ∧ projected plan.id = some ⟨timestamp, .queued, none⟩ ∧
-        0 < plan.reservation.total ∧ plan.reservation.written = 0 ∧
         rankedRows history shift clock r.recipient after =
           Messaging.put projected plan.id ⟨timestamp, .queued, some plan.reservation⟩ := by
-  have successful : 0 < r.total ∧ r.written = 0 := by
-    by_cases h : r.written < 0 ∨ r.total ≤ r.written ∨ r.written ≠ 0
-    · rcases h with neg | invalid | nonzero
-      · simp [reserve, checkProgress, neg] at result; contradiction
-      · simp [reserve, checkProgress, invalid] at result; contradiction
-      · simp [reserve, checkProgress, nonzero] at result; contradiction
-    · omega
-  obtain ⟨total, written⟩ := successful
+  obtain ⟨old, head, sameId, unset, rfl⟩ := reserve_result result
+  have selection := Messaging.sqlHead_agrees r.recipient rows
+  rw [head] at selection
+  have oldQueued := selection.1
+  have fields : old ∈ rows ∧ old.recipient = r.recipient ∧ old.status = "queued" := by
+    simpa [Messaging.sqlQueue, Messaging.queuedFor] using oldQueued
   have projected := select_ranked shift clock snapshot covered
-  cases head : Messaging.sqlHead r.recipient rows with
-  | none =>
-    simp [reserve, checkProgress, head, written, Int.not_le.mpr total] at result
-    contradiction
-  | some old =>
-    have selection := Messaging.sqlHead_agrees r.recipient rows
-    rw [head] at selection
-    have oldQueued := selection.1
-    have fields : old ∈ rows ∧ old.recipient = r.recipient ∧ old.status = "queued" := by
-      simpa [Messaging.sqlQueue, Messaging.queuedFor] using oldQueued
-    by_cases valid : old.id = r.id ∧ old.previewTotal = 0 ∧ old.previewWritten = 0
-    · obtain ⟨sameId, oldTotal, oldWritten⟩ := valid
-      let updated := { old with previewTotal := r.total, previewReservedAt := some r.reservedAt }
-      have replaced : replace rows updated = after := by
-        simp [reserve, checkProgress, written, Int.not_le.mpr total, head, sameId, oldTotal, oldWritten] at result
-        let normalized := { old with
-          id := r.id
-          previewTotal := r.total
-          previewWritten := 0
-          previewReservedAt := some r.reservedAt }
-        change Except.ok (replace rows normalized) = Except.ok after at result
-        simpa only [updated, normalized, sameId, oldWritten] using Except.ok.inj result
-      have projectedHead : Messaging.Head (rankedRows history shift clock r.recipient rows) r.id.toNat := by
-        simpa [Messaging.select, head, sameId, Messaging.Select] using projected
-      have oldRow := queued_ranked (history := history) (shift := shift) (clock := clock) snapshot oldQueued
-      refine ⟨rank history shift old.createdAt, projectedHead, ?_, ?_, ?_, ?_⟩
-      · simpa [Reservation.plan, sameId, oldTotal, rankedReservation] using oldRow
-      · simp [Reservation.plan]; omega
-      · simp [Reservation.plan, written]
-      · rw [← replaced]
-        have decoded : rankedRow history shift clock updated = some
-            ⟨rank history shift old.createdAt, .queued, some (r.plan owner clock).reservation⟩ := by
-          simp [rankedRow, fields.2.2, Storage.status, Except.toOption, rankedReservation,
-            Reservation.plan, total, oldWritten, written, updated]
-        simpa [Reservation.plan, sameId] using
-          ranked_replace history shift clock (after := updated) snapshot oldQueued rfl fields.2.1 decoded
-    · have mismatch : (¬old.id = r.id ∨ ¬old.previewTotal = 0) ∨ ¬old.previewWritten = 0 := by
-        grind
-      simp [reserve, checkProgress, head, written, Int.not_le.mpr total, mismatch] at result
-      contradiction
+  have oldRow := queued_ranked (history := history) (shift := shift) (clock := clock) snapshot oldQueued
+  refine ⟨rank history shift old.createdAt, ?_, ?_, ?_⟩
+  · simpa [Messaging.select, head, sameId, Messaging.Select, Reservation.plan] using projected
+  · simpa [Reservation.plan, sameId, unset, rankedReservation] using oldRow
+  · let updated := { old with previewReservedAt := some r.reservedAt }
+    have decoded : rankedRow history shift clock updated = some
+        ⟨rank history shift old.createdAt, .queued, some (r.plan owner clock).reservation⟩ := by
+      simp [rankedRow, fields.2.2, Storage.status, Except.toOption, rankedReservation, Reservation.plan, updated]
+    simpa [Reservation.plan, sameId, updated] using
+      ranked_replace history shift clock (after := updated) snapshot oldQueued rfl fields.2.1 decoded
 
 theorem validate_projects (history : List String) (shift : Int) (clock : String → Int) (owner : Nat)
     {rows : List MessageRow} (r : Reservation) (snapshot : Snapshot rows r.recipient)
@@ -173,34 +140,21 @@ theorem validate_projects (history : List String) (shift : Int) (clock : String 
       Messaging.Head projected plan.id ∧
         projected plan.id = some ⟨timestamp, .queued, some plan.reservation⟩ := by
   have projected := select_ranked shift clock snapshot covered
-  have progress : r.written ≥ 0 ∧ r.written < r.total := by
-    by_cases negative : r.written < 0
-    · simp [validate, checkProgress, negative] at result
-      contradiction
-    by_cases invalid : r.total ≤ r.written
-    · simp [validate, checkProgress, invalid] at result
-      contradiction
-    omega
-  have good : checkProgress r false = .ok () := by
-    simp [checkProgress, Int.not_lt.mpr progress.1, Int.not_le.mpr progress.2]
   cases head : Messaging.sqlHead r.recipient rows with
-  | none =>
-    simp [validate, good, expected, head] at result
-    contradiction
+  | none => simp only [validate, expected, head] at result; nomatch result
   | some row =>
     have spec := Messaging.sqlHead_agrees r.recipient rows
     rw [head] at spec
     have found := queued_ranked (history := history) (shift := shift) (clock := clock) snapshot spec.1
     by_cases matched : matchesReservation r row
-    · have facts : row.id = r.id ∧ row.recipient = r.recipient ∧ row.previewTotal = r.total ∧
-          row.previewWritten = r.written ∧ row.previewReservedAt = some r.reservedAt := by
+    · have facts : row.id = r.id ∧ row.recipient = r.recipient ∧
+          row.previewReservedAt = some r.reservedAt := by
         simpa [matchesReservation, and_assoc] using matched
-      have positive : 0 < r.total := by omega
       refine ⟨rank history shift row.createdAt, ?_, ?_⟩
       · simpa [Messaging.Select, Messaging.select, head, facts.1, Reservation.plan] using projected
-      · simpa [Reservation.plan, rankedReservation, facts, positive] using found
-    · simp [validate, good, expected, head, matched] at result
-      contradiction
+      · simpa [Reservation.plan, rankedReservation, facts] using found
+    · simp only [validate, expected, head, matched] at result
+      nomatch result
 
 theorem retire_projects (history : List String) (shift : Int) (clock : String → Int)
     {rows after : List MessageRow} {recipient id : Int} {attempt : Option Attempt}
@@ -210,19 +164,19 @@ theorem retire_projects (history : List String) (shift : Int) (clock : String �
       before id.toNat = some ⟨timestamp, .queued, some reservation⟩ ∧
         rankedRows history shift clock recipient after =
           Messaging.put before id.toNat ⟨timestamp, .uncertain, none⟩ := by
-  let predicate := fun row : MessageRow => Messaging.queuedFor recipient row && 0 < row.previewTotal
+  let predicate := fun row : MessageRow => Messaging.queuedFor recipient row && row.previewReservedAt.isSome
   cases found : rows.find? predicate with
   | none =>
-    have noneFound : rows.find? (fun row => Messaging.queuedFor recipient row && 0 < row.previewTotal) = none := found
+    have noneFound : rows.find? (fun row => Messaging.queuedFor recipient row && row.previewReservedAt.isSome) = none := found
     simp only [retire, noneFound] at result
     change Except.ok (rows, (none : Option Int)) = Except.ok (after, some id) at result
     have fields : (rows, (none : Option Int)) = (after, some id) := Except.ok.inj result
     have impossible : (none : Option Int) = some id := (Prod.mk.inj fields).2
     nomatch impossible
   | some row =>
-    have someFound : rows.find? (fun row => Messaging.queuedFor recipient row && 0 < row.previewTotal) = some row := found
+    have someFound : rows.find? (fun row => Messaging.queuedFor recipient row && row.previewReservedAt.isSome) = some row := found
     have predicateTrue := List.find?_some found
-    have properties : (row.recipient = recipient ∧ row.status = "queued") ∧ 0 < row.previewTotal := by
+    have properties : (row.recipient = recipient ∧ row.status = "queued") ∧ row.previewReservedAt.isSome := by
       simpa [predicate, Messaging.queuedFor, and_assoc] using predicateTrue
     have membership : row ∈ Messaging.sqlQueue recipient rows := by
       simp [Messaging.sqlQueue, Messaging.queuedFor, List.mem_of_find?_eq_some found, properties.1]
@@ -235,10 +189,10 @@ theorem retire_projects (history : List String) (shift : Int) (clock : String �
       change Except.ok (replace rows updated, some row.id) = Except.ok (after, some id) at result
       obtain ⟨stored, identity⟩ := Prod.mk.inj (Except.ok.inj result)
       have messageId := Option.some.inj identity
-      let projected : Messaging.Reservation := ⟨row.previewTotal.toNat, row.previewWritten.toNat, clock original⟩
+      let projected : Messaging.Reservation := ⟨clock original⟩
       refine ⟨rank history shift row.createdAt, projected, ?_, ?_⟩
       · rw [← messageId]
-        simpa [rankedReservation, properties.2, stamp, projected] using
+        simpa [rankedReservation, stamp, projected] using
           queued_ranked (history := history) (shift := shift) (clock := clock) snapshot membership
       · rw [← stored, ← messageId]
         apply ranked_replace history shift clock (after := updated) snapshot membership rfl properties.1.1
@@ -247,8 +201,7 @@ theorem retire_projects (history : List String) (shift : Int) (clock : String �
 private theorem expected_row {rows : List MessageRow} {r : Reservation} {row : MessageRow}
     (found : expected rows r = .ok row) :
     row ∈ Messaging.sqlQueue r.recipient rows ∧ row.id = r.id ∧ row.recipient = r.recipient ∧
-      row.status = "queued" ∧ row.previewTotal = r.total ∧ row.previewWritten = r.written ∧
-      row.previewReservedAt = some r.reservedAt := by
+      row.status = "queued" ∧ row.previewReservedAt = some r.reservedAt := by
   unfold expected at found
   cases head : Messaging.sqlHead r.recipient rows with
   | none =>
@@ -264,8 +217,7 @@ private theorem expected_row {rows : List MessageRow} {r : Reservation} {row : M
         have h : candidate ∈ rows ∧ candidate.recipient = r.recipient ∧ candidate.status = "queued" := by
           simpa [Messaging.sqlQueue, Messaging.queuedFor] using member
         exact h.2.2
-      have facts : candidate.id = r.id ∧ candidate.recipient = r.recipient ∧ candidate.previewTotal = r.total ∧
-          candidate.previewWritten = r.written ∧ candidate.previewReservedAt = some r.reservedAt := by
+      have facts : candidate.id = r.id ∧ candidate.recipient = r.recipient ∧ candidate.previewReservedAt = some r.reservedAt := by
         simpa [matchesReservation, and_assoc] using matched
       simp only [matched, ite_true] at found
       change Except.ok candidate = Except.ok row at found
@@ -282,61 +234,23 @@ theorem complete_projects (history : List String) (shift : Int) (clock : String 
       let plan := r.plan owner clock
       let projected := rankedRows history shift clock r.recipient rows
       projected plan.id = some ⟨timestamp, .queued, some plan.reservation⟩ ∧
-      ((plan.part = plan.reservation.total ∧ rankedRows history shift clock r.recipient after =
-          Messaging.put projected plan.id ⟨timestamp, .sent, none⟩) ∨
-      (plan.part < plan.reservation.total ∧ rankedRows history shift clock r.recipient after =
-          Messaging.put projected plan.id ⟨timestamp, .queued, some plan.next.reservation⟩)) := by
-  have progress : 0 ≤ r.written ∧ r.written < r.total := by
-    by_cases negative : r.written < 0
-    · simp [complete, checkProgress, negative] at result
-      nomatch result
-    by_cases invalid : r.total ≤ r.written
-    · simp [complete, checkProgress, invalid] at result
-      nomatch result
-    omega
-  have good : checkProgress r false = .ok () := by
-    simp [checkProgress, Int.not_lt.mpr progress.1, Int.not_le.mpr progress.2]
+      rankedRows history shift clock r.recipient after =
+        Messaging.put projected plan.id ⟨timestamp, .sent, none⟩ := by
   cases found : expected rows r with
-  | error cause =>
-    simp only [complete, good, found] at result
-    nomatch result
+  | error _ => simp only [complete, found] at result; nomatch result
   | ok row =>
-    obtain ⟨member, id, recipient, status, total, written, atTime⟩ := expected_row found
-    have positive : 0 < r.total := by omega
+    obtain ⟨member, id, recipient, _, atTime⟩ := expected_row found
+    let updated := settle row .sent completedAt
+    simp only [complete, found] at result
+    change Except.ok (replace rows updated) = Except.ok after at result
+    rw [← Except.ok.inj result]
     refine ⟨rank history shift row.createdAt, ?_, ?_⟩
-    · simpa [Reservation.plan, rankedReservation, id, total, written, atTime, positive] using
+    · simpa [Reservation.plan, rankedReservation, id, atTime] using
         queued_ranked (history := history) (shift := shift) (clock := clock) snapshot member
-    by_cases final : r.written + 1 = r.total
-    · let updated := settle row .sent completedAt
-      have replacement : replace rows updated = after := by
-        simp only [complete, good, found, final, beq_self_eq_true, ite_true] at result
-        change Except.ok (replace rows updated) = Except.ok after at result
-        exact Except.ok.inj result
-      refine Or.inl ⟨?_, ?_⟩
-      · simp only [Reservation.plan, Messaging.Plan.part]
-        omega
-      · rw [← replacement]
-        have decoded : rankedRow history shift clock updated = some ⟨rank history shift row.createdAt, .sent, none⟩ := rfl
-        simpa [Reservation.plan, id] using ranked_replace history shift clock (after := updated)
-          snapshot member rfl recipient decoded
-
-    · let updated := { row with previewWritten := r.written + 1 }
-      have replacement : replace rows updated = after := by
-        have notFinal : (r.written + 1 == r.total) = false := by simpa using final
-        simp only [complete, good, found, notFinal, Bool.false_eq_true, ite_false] at result
-        change Except.ok (replace rows updated) = Except.ok after at result
-        exact Except.ok.inj result
-      refine Or.inr ⟨?_, ?_⟩
-      · simp only [Reservation.plan, Messaging.Plan.part]
-        omega
-      · rw [← replacement]
-        have nextPart : (r.written + 1).toNat = r.written.toNat + 1 := by omega
-        have decoded : rankedRow history shift clock updated = some
-            ⟨rank history shift row.createdAt, .queued, some (r.plan owner clock).next.reservation⟩ := by
-          simp [rankedRow, updated, status, Storage.status, Except.toOption, rankedReservation,
-            total, positive, atTime, Reservation.plan, Messaging.Plan.next, Messaging.Plan.part, nextPart]
-        simpa [Reservation.plan, id] using ranked_replace history shift clock (after := updated)
-          snapshot member rfl recipient decoded
+    · have decoded : rankedRow history shift clock updated =
+          some ⟨rank history shift row.createdAt, .sent, none⟩ := rfl
+      simpa [Reservation.plan, id] using ranked_replace history shift clock (after := updated)
+        snapshot member rfl recipient decoded
 
 theorem stop_projects (history : List String) (shift : Int) (clock : String → Int) (owner : Nat)
     {rows after : List MessageRow} (r : Reservation) (attemptedAt : Option String)
@@ -346,108 +260,74 @@ theorem stop_projects (history : List String) (shift : Int) (clock : String → 
       let plan := r.plan owner clock
       let previous := rankedRows history shift clock r.recipient rows
       previous plan.id = some ⟨timestamp, .queued, some plan.reservation⟩ ∧
-      (attemptedAt = none → plan.reservation.written = 0) ∧
       rankedRows history shift clock r.recipient after = Messaging.put previous plan.id
         ⟨timestamp, attemptedAt.elim .queued (fun _ => .uncertain), none⟩ := by
-  let zeroRequired := attemptedAt.isNone
   let update := fun row : MessageRow => attemptedAt.elim (clear row) (settle row .uncertain)
   have updated : (do
-      checkProgress r zeroRequired
       let row ← expected rows r
       pure (replace rows (update row))) = .ok after := by
     cases attemptedAt <;> exact result
-  cases progress : checkProgress r zeroRequired with
-  | error cause =>
-    rw [progress] at updated
-    nomatch updated
-  | ok marker =>
-    have bounds : 0 ≤ r.written ∧ r.written < r.total := by
-      by_cases negative : r.written < 0
-      · simp [checkProgress, negative] at progress
-      by_cases invalid : r.total ≤ r.written
-      · simp [checkProgress, invalid] at progress
-      omega
-    cases found : expected rows r with
-    | error cause =>
-      rw [progress, found] at updated
-      nomatch updated
-    | ok row =>
-      obtain ⟨member, id, recipient, status, total, written, atTime⟩ := expected_row found
-      have positive : 0 < r.total := by omega
-      rw [progress, found] at updated
-      change Except.ok (replace rows (update row)) = Except.ok after at updated
-      refine ⟨rank history shift row.createdAt, ?_, ?_, ?_⟩
-      · simpa [Reservation.plan, rankedReservation, id, total, written, atTime, positive] using
-          queued_ranked (history := history) (shift := shift) (clock := clock) snapshot member
-      · intro noStamp
-        have zero : r.written = 0 := by
-          by_cases wrong : r.written ≠ 0
-          · simp [zeroRequired, noStamp, checkProgress, wrong] at progress
-          · exact Classical.byContradiction wrong
-        simp [Reservation.plan, zero]
-      · rw [← Except.ok.inj updated]
-        have identity : (update row).id = row.id := by cases attemptedAt <;> rfl
-        have recipientStable : (update row).recipient = r.recipient := by
-          cases attemptedAt <;> exact recipient
-        have decoded : rankedRow history shift clock (update row) = some
-            ⟨rank history shift row.createdAt, attemptedAt.elim .queued (fun _ => .uncertain), none⟩ := by
-          cases attemptedAt <;> simp [update, rankedRow, clear, settle, status, Storage.status,
-            Storage.Status.asText, Except.toOption, rankedReservation]
-        simpa [Reservation.plan, id] using ranked_replace history shift clock snapshot member identity recipientStable decoded
+  cases found : expected rows r with
+  | error _ => rw [found] at updated; nomatch updated
+  | ok row =>
+    obtain ⟨member, id, recipient, status, atTime⟩ := expected_row found
+    rw [found] at updated
+    change Except.ok (replace rows (update row)) = Except.ok after at updated
+    rw [← Except.ok.inj updated]
+    refine ⟨rank history shift row.createdAt, ?_, ?_⟩
+    · simpa [Reservation.plan, rankedReservation, id, atTime] using
+        queued_ranked (history := history) (shift := shift) (clock := clock) snapshot member
+    · have identity : (update row).id = row.id := by cases attemptedAt <;> rfl
+      have recipientStable : (update row).recipient = r.recipient := by
+        cases attemptedAt <;> exact recipient
+      have decoded : rankedRow history shift clock (update row) = some
+          ⟨rank history shift row.createdAt, attemptedAt.elim .queued (fun _ => .uncertain), none⟩ := by
+        cases attemptedAt <;> simp [update, rankedRow, clear, settle, status, Storage.status,
+          Storage.Status.asText, Except.toOption, rankedReservation]
+      simpa [Reservation.plan, id] using ranked_replace history shift clock snapshot member identity recipientStable decoded
 
 theorem clean_projects (history : List String) (shift : Int) (clock : String → Int)
     (rows : List MessageRow) (recipient : Int)
-    (clean : ∀ row ∈ Messaging.sqlQueue recipient rows, row.previewTotal ≤ 0) :
+    (clean : ∀ row ∈ Messaging.sqlQueue recipient rows, row.previewReservedAt = none) :
     ∀ id r, ¬Messaging.Reserved (rankedRows history shift clock recipient rows) id r := by
   intro id r hasReservation
   obtain ⟨_, found⟩ := hasReservation
   obtain ⟨row, member, _, _, projected⟩ := ranked_queued found
   have nonpositive := clean row member
-  simp [rankedReservation, Int.not_lt.mpr nonpositive] at projected
+  simp [rankedReservation, nonpositive] at projected
 
 theorem validate_append {rows : List MessageRow} (extra : List MessageRow) (r : Reservation)
     (validated : validate rows r = .ok ()) : validate (rows ++ extra) r = .ok () := by
-  have progress : 0 ≤ r.written ∧ r.written < r.total := by
-    by_cases negative : r.written < 0
-    · simp [validate, checkProgress, negative] at validated
-      nomatch validated
-    by_cases invalid : r.total ≤ r.written
-    · simp [validate, checkProgress, invalid] at validated
-      nomatch validated
-    omega
-  have good : checkProgress r false = .ok () := by
-    simp [checkProgress, Int.not_lt.mpr progress.1, Int.not_le.mpr progress.2]
   cases chosen : Messaging.sqlHead r.recipient rows with
   | none =>
-    simp [validate, good, expected, chosen] at validated
+    simp [validate, expected, chosen] at validated
     nomatch validated
   | some row =>
     by_cases matched : matchesReservation r row
-    · have totals : row.previewTotal = r.total := by
-        have facts : row.id = r.id ∧ row.recipient = r.recipient ∧ row.previewTotal = r.total ∧
-            row.previewWritten = r.written ∧ row.previewReservedAt = some r.reservedAt := by
-          simpa [matchesReservation, and_assoc] using matched
-        exact facts.2.2.1
-      have positive : 0 < row.previewTotal := by rw [totals]; omega
+    · have fields : row.id = r.id ∧ row.recipient = r.recipient ∧
+          row.previewReservedAt = some r.reservedAt := by
+        simpa [matchesReservation, and_assoc] using matched
+      have positive : row.previewReservedAt.isSome := by simp [fields.2.2]
       have member : row ∈ Messaging.sqlQueue r.recipient rows := by
         have selected := Messaging.sqlHead_agrees r.recipient rows
         rw [chosen] at selected
         exact selected.1
-      have oldReserved : (Messaging.sqlQueue r.recipient rows).find? (fun candidate => decide (0 < candidate.previewTotal)) = some row := by
+      have oldReserved : (Messaging.sqlQueue r.recipient rows).find? (fun candidate => candidate.previewReservedAt.isSome) = some row := by
         unfold Messaging.sqlHead at chosen
-        cases found : (Messaging.sqlQueue r.recipient rows).find? (fun candidate => decide (0 < candidate.previewTotal)) with
+        cases found : (Messaging.sqlQueue r.recipient rows).find? (fun candidate => candidate.previewReservedAt.isSome) with
         | none =>
-          exact False.elim ((List.find?_eq_none.mp found row member) (decide_eq_true positive))
+          exact False.elim ((List.find?_eq_none.mp found row member) positive)
         | some selected =>
           simp only [found] at chosen
           exact chosen
       have reserveStill : (Messaging.sqlQueue r.recipient (rows ++ extra)).find?
-          (fun candidate => decide (0 < candidate.previewTotal)) = some row := by
+          (fun candidate => candidate.previewReservedAt.isSome) = some row := by
         simp only [Messaging.sqlQueue, List.filter_append] at oldReserved ⊢
         rw [List.find?_append, oldReserved]
         rfl
-      simp [validate, good, expected, Messaging.sqlHead, reserveStill, matched]
-    · simp [validate, good, expected, chosen, matched] at validated
+      simp [validate, expected, Messaging.sqlHead, reserveStill, matched]
+      rfl
+    · simp [validate, expected, chosen, matched] at validated
       nomatch validated
 
 theorem ranked_filter (history : List String) (shift : Int) (clock : String → Int)

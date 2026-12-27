@@ -73,7 +73,7 @@ theorem prepareInbox
     split
     · exact drainedSafe
     · exact same JournalFields.beginStatus drainedSafe
-  let scheduleResult := schedule started.deadlines (started.occupied.map (·.part)) turn.now turn.service
+  let scheduleResult := schedule started.deadlines (started.occupied.map (·.target)) turn.now turn.service
   let scheduled := { started with deadlines := scheduleResult.2 }
   let editor := inspectEditor scheduled
   let inspected := inspectOccupied scheduled scheduleResult.1 editor

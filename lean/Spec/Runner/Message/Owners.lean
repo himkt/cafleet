@@ -123,7 +123,7 @@ theorem abandon_step_local {entry : RequestId × Request} (safe : LocalJournal k
     all_goals first | exact safe | (apply append <;> exact safe)
 
 theorem completeNotification_local (safe : LocalJournal key state) :
-    LocalJournal key (completeNotification state turn active part).1 := by
+    LocalJournal key (completeNotification state turn active notificationDestination).1 := by
   unfold completeNotification
   dsimp only
   split
@@ -144,10 +144,6 @@ theorem stopNotification_local (safe : LocalJournal key state) :
   · rw [ite_eq_left unowned]
     exact append safe safe
   rw [ite_eq_right unowned]
-  by_cases retained : (!(ambiguous || active.effective) && decide (active.reservation.written > 0)) = true
-  · rw [ite_eq_left retained]
-    exact safe
-  rw [ite_eq_right retained]
   by_cases missing : ((ambiguous || active.effective) &&
       (if ambiguous || active.effective then active.attemptedAt else none).isNone) = true
   · rw [ite_eq_left missing]
@@ -177,7 +173,7 @@ theorem stopNotification_local (safe : LocalJournal key state) :
   have occupied (next : State) (stable : LocalJournal key next) :
       LocalJournal key (if ambiguous || active.effective then
         match active.write.target with
-        | .message part => {next with occupied := some {part}, enter := none}
+        | .message notificationDestination => {next with occupied := some { target := notificationDestination }, enter := none}
         | _ => next
         else next) := by
     split
@@ -217,9 +213,9 @@ theorem advanceNotification_local (safe : LocalJournal key state) :
     | apply selected
     | split
 
-theorem startPart_local (safe : LocalJournal key state) :
-    LocalJournal key (startPart state turn frozen text).1 := by
-  unfold startPart
+theorem startLiteral_local (safe : LocalJournal key state) :
+    LocalJournal key (startLiteral state turn frozen text).1 := by
+  unfold startLiteral
   apply advanceNotification_local
   exact safe
 
@@ -230,7 +226,7 @@ theorem startNotification_local (safe : LocalJournal key state) :
   repeat' first
     | exact safe
     | (apply append <;> exact safe)
-    | apply startPart_local
+    | apply startLiteral_local
     | split
 
 theorem resolveClosing_local (safe : LocalJournal key state) :

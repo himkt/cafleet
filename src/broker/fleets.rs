@@ -14,7 +14,6 @@ use rusqlite::Transaction;
 use rusqlite::params;
 
 const DIRECTOR_NAME: &str = "Director";
-const DIRECTOR_DESCRIPTION: &str = "Root Director for this fleet";
 
 fn read_director_id(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<i64> {
     crate::db::column(row, column, "fleets.director_member_id")
@@ -60,8 +59,7 @@ pub(crate) fn register_fleet(
                 && director.column_side == crate::multiplexer::layout::ColumnSide::Left,
             "the Director placement records its pane in the Director window's left column"
         );
-        let director_id =
-            insert_member_row(&tx, fleet_id, DIRECTOR_NAME, DIRECTOR_DESCRIPTION, &now)?;
+        let director_id = insert_member_row(&tx, fleet_id, DIRECTOR_NAME, &now)?;
         insert_placement_row(&tx, director_id, &director, &now)?;
         tx.execute(
             "UPDATE fleets SET director_member_id=?1 WHERE fleet_id=?2",

@@ -10,7 +10,6 @@ def Command.summary : Command → String
   | .doctor => "Report independent environment, database and backend checks."
   | .fleetCreate => "Register the calling Director atomically."
   | .fleetList => "List non-deleted fleets."
-  | .fleetShow => "Show one fleet."
   | .fleetDelete => "End a fleet's ordinary members, then deregister the fleet."
   | .memberCreate => "Register and spawn an independent agent."
   | .memberDelete => "Tear down a member's pane and deregister it."
@@ -54,7 +53,6 @@ private def optionSummary (selected : Option Command) (argument : Argument) : St
     | "--from-member-id" => "Identify the sending member."
     | "--to-member-id" => "Identify the recipient member."
     | "--name" => "Set the display name."
-    | "--description" => "Set the member's purpose."
     | "--model" => "Set the native model."
     | "--effort" => "Set the native reasoning effort."
     | "--permission-mode" => permissionHelp

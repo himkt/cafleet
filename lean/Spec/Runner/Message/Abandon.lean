@@ -4,7 +4,7 @@ import Spec.Runner.Message.Requests
 namespace Runner
 
 structure AbandonedLiteral (projection : MessageProjection) (state : State) (id : RequestId)
-    (write : WriteRequest) (part : MessagePart) (active : Notification) : Prop where
+    (write : WriteRequest) (notificationDestination : MessageTarget) (active : Notification) : Prop where
   running : state.status = .running
   unfenced : state.fenced = false
   noPending : state.pending = none
@@ -16,40 +16,39 @@ structure AbandonedLiteral (projection : MessageProjection) (state : State) (id 
   positive : 0 < active.reservation.id
   covered : ∀ row ∈ Messaging.sqlQueue active.reservation.recipient state.queued,
     row.createdAt ∈ projection.creationTimestamps
-  pinnedPart : part = ⟨projection.key, active.reservation.id,
-    (active.reservation.plan (projection.owner state.scenario.owner) projection.reservationTime).part⟩
-  pinnedTarget : active.write.target = .message part
-  effectHistory : active.effective = messageAttemptSeen part state.writes ⟨id, write, .possibleIO⟩
+  pinnedDestination : notificationDestination = ⟨projection.key, active.reservation.id⟩
+  pinnedTarget : active.write.target = .message notificationDestination
+  effectHistory : active.effective = messageAttemptSeen notificationDestination state.writes ⟨id, write, .possibleIO⟩
 
 def AbandonEntryProvenance (projection : MessageProjection) (state : State) : RequestId × Request → Prop
   | (id, .ptyWrite write) =>
     match write.target with
-    | .message part =>
-      if write.stage = .literal then ∃ active, AbandonedLiteral projection state id write part active
-      else messageAttemptSeen part state.writes ⟨id, write, .possibleIO⟩ = true
+    | .message notificationDestination =>
+      if write.stage = .literal then ∃ active, AbandonedLiteral projection state id write notificationDestination active
+      else messageAttemptSeen notificationDestination state.writes ⟨id, write, .possibleIO⟩ = true
     | _ => True
   | _ => True
 
 private theorem abandonLiteral_advance (projection : MessageProjection) (state : State) (turn : Turn)
-    (id : RequestId) (write : WriteRequest) (part : MessagePart) (active : Notification)
-    (target : write.target = .message part) (stage : write.stage = .literal)
-    (provenance : AbandonedLiteral projection state id write part active) :
+    (id : RequestId) (write : WriteRequest) (notificationDestination : MessageTarget) (active : Notification)
+    (target : write.target = .message notificationDestination) (stage : write.stage = .literal)
+    (provenance : AbandonedLiteral projection state id write notificationDestination active) :
     projection.Advance state (abandonOutstandingStep turn state (id, .ptyWrite write)) := by
   obtain ⟨authority, checked, _, _, reservation, owner, previousRows⟩ := provenance.authority
   have recorded := notificationRecord_advance projection state turn id write .possibleIO active
     { active with effective := true } provenance.running provenance.unfenced provenance.noPending
     provenance.activeNotification rfl (by simp [WriteRecord.possiblyEffective]) provenance.database
     provenance.recipient authority checked owner reservation provenance.reservationRecipient provenance.positive
-    previousRows provenance.covered stage (target.trans (congrArg WriteTarget.message provenance.pinnedPart))
+    previousRows provenance.covered stage (target.trans (congrArg WriteTarget.message provenance.pinnedDestination))
     (provenance.effectHistory.trans (congrArg
-      (fun p => messageAttemptSeen p state.writes ⟨id, write, .possibleIO⟩) provenance.pinnedPart))
+      (fun p => messageAttemptSeen p state.writes ⟨id, write, .possibleIO⟩) provenance.pinnedDestination))
   simpa [abandonOutstandingStep, notificationRecord, recordWrite, target, stage,
     provenance.activeNotification, provenance.pinnedTarget] using recorded
 
 private theorem abandonLaterStage_advance (projection : MessageProjection) (state : State) (turn : Turn)
-    (id : RequestId) (write : WriteRequest) (part : MessagePart) (target : write.target = .message part)
+    (id : RequestId) (write : WriteRequest) (notificationDestination : MessageTarget) (target : write.target = .message notificationDestination)
     (stage : write.stage ≠ .literal)
-    (seen : messageAttemptSeen part state.writes ⟨id, write, .possibleIO⟩ = true) :
+    (seen : messageAttemptSeen notificationDestination state.writes ⟨id, write, .possibleIO⟩ = true) :
     projection.Advance state (abandonOutstandingStep turn state (id, .ptyWrite write)) := by
   let record : WriteRecord := ⟨id, write, .possibleIO⟩
   let after := (recordWrite state id write .possibleIO).1
@@ -71,15 +70,15 @@ theorem abandonOutstandingStep_advance (projection : MessageProjection) (state :
   cases operation <;> try exact MessageProjection.Advance.refl projection state
   case ptyWrite write =>
     cases target : write.target with
-    | message part =>
+    | message notificationDestination =>
       by_cases stage : write.stage = .literal
-      · have certified : ∃ active, AbandonedLiteral projection state id write part active := by
+      · have certified : ∃ active, AbandonedLiteral projection state id write notificationDestination active := by
           simpa [AbandonEntryProvenance, target, stage] using provenance
         obtain ⟨active, backed⟩ := certified
-        exact abandonLiteral_advance projection state turn id write part active target stage backed
-      · have seen : messageAttemptSeen part state.writes ⟨id, write, .possibleIO⟩ = true := by
+        exact abandonLiteral_advance projection state turn id write notificationDestination active target stage backed
+      · have seen : messageAttemptSeen notificationDestination state.writes ⟨id, write, .possibleIO⟩ = true := by
           simpa [AbandonEntryProvenance, target, stage] using provenance
-        exact abandonLaterStage_advance projection state turn id write part target stage seen
+        exact abandonLaterStage_advance projection state turn id write notificationDestination target stage seen
     | ordinary _ _ | permission _ _ | human =>
       have first : firstMessageEffect projection.key state.writes ⟨id, write, .possibleIO⟩ = none := by
         simp [firstMessageEffect, target]

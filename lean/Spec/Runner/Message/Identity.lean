@@ -55,7 +55,7 @@ theorem finishDirectorStatus_scenario (state : State) (current : State) (turn : 
   repeat' first | rfl | (dsimp only) | split
 
 theorem completeNotification_scenario (state : State) (turn : Turn) (active : Notification)
-    (part : MessagePart) : (completeNotification state turn active part).1.scenario = state.scenario := by
+    (notificationDestination : MessageTarget) : (completeNotification state turn active notificationDestination).1.scenario = state.scenario := by
   unfold completeNotification
   dsimp only
   split
@@ -72,9 +72,6 @@ theorem stopNotification_scenario (state : State) (turn : Turn) (active : Notifi
   · rw [ite_eq_left unowned]
     rfl
   rw [ite_eq_right unowned]
-  by_cases retained : (!(unknown || active.effective) && decide (active.reservation.written > 0)) = true
-  · rw [ite_eq_left retained]
-  rw [ite_eq_right retained]
   by_cases missing : ((unknown || active.effective) &&
       (if unknown || active.effective then active.attemptedAt else none).isNone) = true
   · rw [ite_eq_left missing]
@@ -102,7 +99,7 @@ theorem stopNotification_scenario (state : State) (turn : Turn) (active : Notifi
   have occupied (next : State) (stable : next.scenario = state.scenario) :
       (if unknown || active.effective then
         match active.write.target with
-        | .message part => {next with occupied := some {part}, enter := none}
+        | .message notificationDestination => {next with occupied := some { target := notificationDestination }, enter := none}
         | _ => next
         else next).scenario = state.scenario := by
     split
@@ -129,16 +126,16 @@ theorem advanceNotification_scenario (state : State) (turn : Turn) (active : Not
   repeat' first | rfl | rw [stopNotification_scenario] | rw [abandonOutstandingStep_scenario] |
     rw [resolveNotificationWrite_scenario] | apply selected | (dsimp only) | split
 
-theorem startPart_scenario (state : State) (turn : Turn) (frozen : FrozenNotification) (insertion : String) :
-    (startPart state turn frozen insertion).1.scenario = state.scenario := by
-  unfold startPart
+theorem startLiteral_scenario (state : State) (turn : Turn) (frozen : FrozenNotification) (insertion : String) :
+    (startLiteral state turn frozen insertion).1.scenario = state.scenario := by
+  unfold startLiteral
   repeat' first | rfl | (rw [advanceNotification_scenario]) | (dsimp only) | split
 
 theorem startNotification_scenario (state : State) (turn : Turn) (editor : Editor.Inspection) :
     (startNotification state turn editor).1.scenario = state.scenario := by
   unfold startNotification
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  repeat' first | rfl | (rw [startPart_scenario]) | (dsimp only) | split
+  repeat' first | rfl | (rw [startLiteral_scenario]) | (dsimp only) | split
 
 theorem resolveClosing_scenario (state : State) (turn : Turn) (closing : Closing) (id : RequestId) (write : WriteRequest) (result : WriteResult) :
     (resolveClosing state turn closing id write result).1.scenario = state.scenario := by

@@ -50,7 +50,7 @@ def send (db : Rows) (senderId recipientId : Int) (body stamp : String) : Except
   if sender.fleet != destination.fleet then
     throw (.application s!"members {senderId} and {recipientId} are not in the same fleet.")
   let id ← allocate db.messageSequence (db.messages.map (·.id))
-  let message : MessageRow := ⟨id, senderId, recipientId, stamp, "queued", stamp, body, 0, 0, none⟩
+  let message : MessageRow := ⟨id, senderId, recipientId, stamp, "queued", stamp, body, none⟩
   let decoded ← read (Storage.decode .message message.publicValues)
   return ({ db with messages := db.messages ++ [message], messageSequence := id }, decoded)
 
@@ -163,7 +163,7 @@ def registerFleet (db : Rows) (boot : FleetBootstrap) (launch : LaunchIdentity)
   if boot.id != expectId then
     throw (.broker (.application "fleet allocation changed during registration"))
   let memberId ← (allocate db.memberSequence (db.members.map (·.id))).mapError .broker
-  let director : MemberRow := ⟨memberId, boot.id, "Director", "Root Director for this fleet", boot.stamp, "active"⟩
+  let director : MemberRow := ⟨memberId, boot.id, "Director", boot.stamp, "active"⟩
   let raw : PlacementRow := ⟨memberId, launch.session, launch.server, launch.backend, launch.agent, boot.stamp,
     0, "left", some launch.windowId, some boot.windowName, some launch.paneId⟩
   let fleet : FleetRow := ⟨boot.id, boot.name, boot.stamp, none, some memberId, 0⟩
@@ -198,7 +198,6 @@ inductive WindowAllocation where
 
 structure MemberRegistration where
   name : String
-  description : String
   stamp : String
   target : PendingPlacement
   allocation : WindowAllocation
@@ -219,7 +218,7 @@ def registerMember (db : Rows) (fleetId : Int) (registration : MemberRegistratio
         throw (.application s!"fleet {fleetId} window ordinal changed under the layout lock")
       else pure (db.fleets.map fun f => if priorOrdinal f then { f with lastWindowOrdinal := target.ordinal } else f)
   let id ← allocate db.memberSequence (db.members.map (·.id))
-  let member : MemberRow := ⟨id, fleetId, registration.name, registration.description, registration.stamp, "active"⟩
+  let member : MemberRow := ⟨id, fleetId, registration.name, registration.stamp, "active"⟩
   let placement : PlacementRow := ⟨id, target.session, director.server, target.backend, target.agent,
     registration.stamp, target.ordinal, columnSideName target.side, none, none, none⟩
   let run : RunIntent := ⟨id, registration.generation, registration.owner, registration.intent⟩
@@ -300,7 +299,6 @@ structure MemberActivity where
   member : MemberRecord
   lastSent : Option String
   lastReceived : Option String
-  idleSeconds : Option Int
   deriving DecidableEq, Repr
 
 private def maxText (a b : Option String) : Option String :=
@@ -309,25 +307,22 @@ private def maxText (a b : Option String) : Option String :=
   | a, none => a
   | some a, some b => some (if a < b then b else a)
 
-def memberActivity (messages : List MessageRow) (member : MemberRecord) (nowNs : Int) : Except Error MemberActivity := do
+def memberActivity (messages : List MessageRow) (member : MemberRecord) : Except Error MemberActivity := do
   let maximum := fun predicate => (messages.filter predicate).foldl
     (fun latest row => maxText latest (some row.createdAt)) none
   let sent := maximum (·.sender == member.member.id)
   let received := maximum (·.recipient == member.member.id)
-  let idle ← match maxText sent received with
-    | none => pure none
-    | some latest => do
-      let timestamp ← read (Storage.parseAgeTimestamp latest)
-      pure (some (max 0 (nowNs - timestamp) / 1000000000))
-  return ⟨member, sent, received, idle⟩
+  let _ ← sent.mapM (read ∘ Storage.parseAgeTimestamp)
+  let _ ← received.mapM (read ∘ Storage.parseAgeTimestamp)
+  return ⟨member, sent, received⟩
 
-def listMembers (db : Rows) (id nowNs : Int) : Except Error (List MemberActivity) := do
+def listMembers (db : Rows) (id : Int) : Except Error (List MemberActivity) := do
   let fleet ← requireLiveFleet db id
   let members := (db.members.filter fun m => m.fleet == id && m.status == "active").mergeSort (fun a b => a.id ≤ b.id)
   let joined := members.filterMap fun m => (db.placements.find? (·.member == m.id)).map (m, ·)
   joined.mapM fun (member, placement) => do
     let record ← memberRecord fleet member placement
-    memberActivity db.messages record nowNs
+    memberActivity db.messages record
 
 attribute [spec_entry] requireFleet requireLiveFleet directorPlacement showMessage send finish
   sendTransaction allocateFleet verifyUnbound registerFleet registerMember publishPlacement deregisterMember

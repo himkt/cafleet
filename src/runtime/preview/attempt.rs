@@ -191,8 +191,6 @@ impl<'a> LiteralAttempt<'a> {
                         let completed_at = io.clock.wall_stamp();
                         let evidence = WriteEvidence::capture(
                             reservation.message_id,
-                            usize::try_from(reservation.written)
-                                .expect("written count fits the part index"),
                             sender,
                             self.framing,
                             io.transport,

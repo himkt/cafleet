@@ -49,7 +49,6 @@ CREATE TABLE members (
     member_id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
     fleet_id INTEGER NOT NULL REFERENCES fleets (fleet_id) ON DELETE RESTRICT,
     name TEXT NOT NULL,
-    description TEXT NOT NULL,
     status TEXT NOT NULL,
     registered_at TEXT NOT NULL
 );
@@ -128,16 +127,13 @@ CREATE TABLE messages (
     status_state TEXT NOT NULL CHECK(status_state IN ('queued', 'sent', 'uncertain')),
     status_timestamp TEXT NOT NULL,
     text TEXT NOT NULL,
-    preview_total INTEGER NOT NULL DEFAULT 0 CHECK(typeof(preview_total) = 'integer' AND preview_total >= 0),
-    preview_written INTEGER NOT NULL DEFAULT 0 CHECK(typeof(preview_written) = 'integer' AND preview_written BETWEEN 0 AND preview_total),
     preview_reserved_at TEXT,
-    CHECK((preview_total > 0) = (preview_reserved_at IS NOT NULL)),
-    CHECK(preview_total = 0 OR status_state = 'queued')
+    CHECK(preview_reserved_at IS NULL OR status_state = 'queued')
 );
 CREATE INDEX idx_messages_to_member_created_at ON messages (to_member_id, created_at);
 CREATE INDEX idx_messages_from_member_created_at ON messages (from_member_id, created_at);
 CREATE INDEX idx_messages_queued_head ON messages (to_member_id, created_at, message_id) WHERE status_state = 'queued';
-CREATE UNIQUE INDEX idx_messages_preview_reservation ON messages (to_member_id) WHERE status_state = 'queued' AND preview_total > 0;
+CREATE UNIQUE INDEX idx_messages_preview_reservation ON messages (to_member_id) WHERE status_state = 'queued' AND preview_reserved_at IS NOT NULL;
 
 CREATE TABLE runtime_database_identity (
     singleton_id INTEGER PRIMARY KEY CHECK(singleton_id = 1),

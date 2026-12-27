@@ -32,18 +32,18 @@ private theorem mandatorySupported (projection : MessageProjection)
   have unfenced := accountingRequest_prepareInbox_unfenced selected admitted
   have inactive := coherent.exclusive pending waiting
   have frozen := coherent.pendingFrozen pending waiting
-  have matching : ∀ part, state.frozen = some part → part.reservation = pending.reservation := by
-    intro part present
+  have matching : ∀ notificationDestination, state.frozen = some notificationDestination → notificationDestination.reservation = pending.reservation := by
+    intro notificationDestination present
     obtain ⟨actual, installed, same⟩ := frozen
     exact (congrArg FrozenNotification.reservation (Option.some.inj (present.symm.trans installed))).trans same
   refine ⟨serviceMandatory_messageLineage prepared turn pending safe inactive matching, ?_⟩
-  obtain ⟨part, present, same⟩ := frozen
-  have checked := safe.frozenValid part present
+  obtain ⟨notificationDestination, present, same⟩ := frozen
+  have checked := safe.frozenValid notificationDestination present
   rw [same] at checked
   exact serviceMandatory_advance projection prepared turn pending database.symm recipient.symm
     (checked.1.trans recipient.symm) (safe.pendingOwner pending waiting)
     (observed.trans (congrArg OwnerObservation.verified owner.symm))
-    running unfenced waiting inactive ⟨part, present, same⟩ checked.2 (by rw [checked.1]; exact covered)
+    running unfenced waiting inactive checked.2 (by rw [checked.1]; exact covered)
 
 private theorem serviceSupported (projection : MessageProjection)
     (history : Reachable turns effects before) (turn : Turn) (admitted : Admissible before turn)

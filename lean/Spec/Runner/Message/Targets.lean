@@ -90,15 +90,15 @@ private theorem advanceLocal {active : Notification} (safe : At key state)
       | apply chooseLocal
       | split
 
-private theorem startPartLocal {insertion : String} (safe : At key state)
+private theorem startLiteralLocal {insertion : String} (safe : At key state)
     (recipient : state.scenario.owner.database = key.database)
     (reservation : frozen.reservation.recipient = key.recipient) :
-    At key (startPart state turn frozen insertion).1 := by
+    At key (startLiteral state turn frozen insertion).1 := by
   have target : (⟨state.scenario.owner.database, frozen.reservation.recipient⟩ : RecipientKey) = key := by
     cases key
     simp only [RecipientKey.mk.injEq]
     exact ⟨recipient, reservation⟩
-  unfold startPart
+  unfold startLiteral
   apply advanceLocal
   · exact withNotification (state := state) safe target
   · exact target
@@ -130,11 +130,7 @@ private theorem startLocal (safe : At key state) (recipient : state.recipientKey
   split
   · exact safe
   split
-  · rename_i frozen observed
-    repeat' first
-      | exact safe
-      | exact startPartLocal safe database (safe.frozen frozen observed)
-      | split
+  · exact safe
   · split
     · split
       · rename_i row found
@@ -146,7 +142,7 @@ private theorem startLocal (safe : At key state) (recipient : state.recipientKey
         repeat' first
           | exact safe
           | exact reserved _
-          | (apply startPartLocal
+          | (apply startLiteralLocal
              · apply journalLocal
                exact installed _ _ rowKey
              · exact database
@@ -245,17 +241,17 @@ theorem Reachable.message_targets (history : Reachable turns effects state) :
     · simp [step, evaluate, allowed] at advanced
 
 theorem Reachable.message_writes_recipient (history : Reachable turns effects state) :
-    ∀ record ∈ state.writes, ∀ part, record.request.target = .message part →
-      part.recipient = state.recipientKey := by
-  intro record present part target
+    ∀ record ∈ state.writes, ∀ notificationDestination, record.request.target = .message notificationDestination →
+      notificationDestination.key = state.recipientKey := by
+  intro record present notificationDestination target
   have localTarget := history.message_targets.writes record present
   simpa only [target, Message.Targets.TargetLocal] using localTarget
 
 theorem Reachable.message_writes_local (history : Reachable turns effects state) :
-    ∀ record ∈ state.writes, ∀ part, record.request.target = .message part →
-      part.recipient.database = state.scenario.owner.database := by
-  intro record present part target
-  exact congrArg RecipientKey.database (history.message_writes_recipient record present part target)
+    ∀ record ∈ state.writes, ∀ notificationDestination, record.request.target = .message notificationDestination →
+      notificationDestination.key.database = state.scenario.owner.database := by
+  intro record present notificationDestination target
+  exact congrArg RecipientKey.database (history.message_writes_recipient record present notificationDestination target)
 
 attribute [spec_entry] Reachable.message_targets Reachable.message_writes_recipient Reachable.message_writes_local
 

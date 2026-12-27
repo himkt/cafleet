@@ -3,7 +3,7 @@ import Spec.Runner
 namespace Runner.Message.Targets
 
 def TargetLocal (key : RecipientKey) : WriteTarget → Prop
-  | .message part => part.recipient = key
+  | .message notificationDestination => notificationDestination.key = key
   | _ => True
 
 def RequestLocal (key : RecipientKey) : Request → Prop
@@ -16,8 +16,8 @@ structure Fields (key : RecipientKey) (requests : List (RequestId × Request))
   awaiting : ∀ entry ∈ requests, RequestLocal key entry.2
   closing : ∀ closing, closer = some closing → TargetLocal key closing.target
   notification : ∀ active, preview = some active → TargetLocal key active.write.target
-  enter : ∀ authority, submit = some authority → authority.part.recipient = key
-  occupied : ∀ current, slot = some current → current.part.recipient = key
+  enter : ∀ authority, submit = some authority → authority.target.key = key
+  occupied : ∀ current, slot = some current → current.target.key = key
   writes : ∀ record ∈ log, TargetLocal key record.request.target
   frozen : ∀ current, plan = some current → current.reservation.recipient = key.recipient
 
@@ -112,26 +112,11 @@ theorem fenceLocal (safe : At key state) : At key (fence state owner).1 :=
 
 theorem accountLocal (safe : At key state) : At key (applyAccounting state pending reply).1 := by
   unfold applyAccounting
-  have frozenLocal (current : FrozenNotification)
-      (present : (state.frozen.bind fun prior =>
-        let next := {prior.reservation with written := prior.reservation.written + 1}
-        if next.written < next.total then some {prior with reservation := next} else none) = some current) :
-      current.reservation.recipient = key.recipient := by
-    cases prior : state.frozen with
-    | none => simp [prior] at present
-    | some old =>
-      have recipient := safe.frozen old prior
-      rw [prior] at present
-      dsimp only [Option.bind] at present
-      split at present
-      · cases present
-        exact recipient
-      · contradiction
   repeat' first
     | exact safe
     | exact fenceLocal (state := state) (owner := pending.owner) safe
     | exact ⟨safe.awaiting, safe.closing, safe.notification, safe.enter, safe.occupied,
-        safe.writes, frozenLocal⟩
+        safe.writes, by simp⟩
     | split
 
 theorem withNoNotification (safe : At key state) :
@@ -159,8 +144,8 @@ theorem withClosing {closer : Closing} (safe : At key state) (target : TargetLoc
   subst other
   exact target
 
-theorem withOccupied {part : MessagePart} (safe : At key state) (target : part.recipient = key) :
-    At key {state with occupied := some {part}, enter := none} := by
+theorem withOccupied {notificationDestination : MessageTarget} (safe : At key state) (target : notificationDestination.key = key) :
+    At key {state with occupied := some { target := notificationDestination }, enter := none} := by
   refine ⟨safe.awaiting, safe.closing, safe.notification, by simp, ?_, safe.writes, safe.frozen⟩
   intro other eq
   have same := Option.some.inj eq

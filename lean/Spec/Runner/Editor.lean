@@ -243,9 +243,6 @@ def Inspection.notificationInsertion (inspection : Inspection) (literal : String
   guard (inspection.emptyChat && inspection.notificationFit literal)
   return literal
 
-def Inspection.projectedInsertion (inspection : Inspection) (literal : String) : Bool :=
-  (inspection.notificationInsertion literal).isSome
-
 def Inspection.continuationPrefix (initial current : Inspection) (insertion : String)
     (previous acceptedBytes : Nat) : Option Nat := do
   guard (initial.backend == current.backend && initial.role == current.role &&
@@ -333,7 +330,7 @@ def Inspection.compareNotification (inspection : Inspection) (header literal : S
 
 attribute [spec_entry] renderLiteral inspect Inspection.verifiedChat Inspection.cleared
   Inspection.ordinaryEligible Inspection.fitsOrdinary Inspection.notificationInsertion
-  Inspection.projectedInsertion Inspection.continuationPrefix
+  Inspection.continuationPrefix
   Inspection.compareWithVisibility Inspection.compare
 
 end Runner.Editor

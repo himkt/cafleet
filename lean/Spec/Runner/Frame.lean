@@ -77,11 +77,11 @@ private theorem accountJournal_stable (state : State) (turn : Turn) (pending : A
   exact ((request_stable state turn _).trans (applyAccounting_stable _ pending _)).journal _ _ _
 
 theorem completeNotification_stable (state : State) (turn : Turn) (active : Notification)
-    (part : MessagePart) : Stable state (completeNotification state turn active part).1 := by
+    (target : MessageTarget) : Stable state (completeNotification state turn active target).1 := by
   let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
-  let enter := notificationEnterAuthority state active part
+  let enter := notificationEnterAuthority state active target
   let installed := journal state
-    { state with pending := some pending, notification := none, occupied := some { part }, enter }
+    { state with pending := some pending, notification := none, occupied := some { target }, enter }
     turn (.complete pending)
   have staged : Stable state installed := (Stable.same rfl rfl rfl).journal state turn (.complete pending)
   simp only [completeNotification]
@@ -98,10 +98,6 @@ theorem stopNotification_stable (state : State) (turn : Turn) (active : Notifica
   · rw [ite_eq_left unowned]
     exact Stable.journal (Stable.same rfl rfl rfl) _ _ _
   rw [ite_eq_right unowned]
-  by_cases retained : (!(unknown || active.effective) && decide (active.reservation.written > 0)) = true
-  · rw [ite_eq_left retained]
-    exact Stable.same rfl rfl rfl
-  rw [ite_eq_right retained]
   by_cases missing : ((unknown || active.effective) &&
       (if unknown || active.effective then active.attemptedAt else none).isNone) = true
   · rw [ite_eq_left missing]
@@ -122,7 +118,7 @@ theorem stopNotification_stable (state : State) (turn : Turn) (active : Notifica
   have occupiedStable (next : State) (stable : Stable state next) :
       Stable state (if unknown || active.effective then
         match active.write.target with
-        | .message part => { next with occupied := some { part }, enter := none }
+        | .message target => { next with occupied := some { target }, enter := none }
         | _ => next
         else next) := by
     split
@@ -469,7 +465,7 @@ private theorem prepareInbox_stable (state : State) (turn : Turn) :
     · exact Stable.same rfl rfl rfl
   let drained := drainInbox forwarded.1 turn
   let status := beginInboxStatus drained.1 turn
-  let deadlines := schedule status.1.deadlines (status.1.occupied.map (·.part)) turn.now turn.service
+  let deadlines := schedule status.1.deadlines (status.1.occupied.map (·.target)) turn.now turn.service
   let scheduled := { status.1 with deadlines := deadlines.2 }
   let editor := inspectEditor scheduled
   let inspected := inspectOccupied scheduled deadlines.1 editor

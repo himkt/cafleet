@@ -89,7 +89,7 @@ private theorem accountSlots (safe : Slots state) : Slots (applyAccounting state
     | split
 
 private theorem completeSlots (closing : state.closing = none) :
-    Slots (completeNotification state turn active part).1 := by
+    Slots (completeNotification state turn active notificationDestination).1 := by
   unfold completeNotification
   dsimp only
   split
@@ -108,10 +108,6 @@ private theorem stopSlots {active : Notification} (idle : state.pending = none)
   · rw [ite_eq_left unowned]
     exact fenceSlots state state.scenario.owner
   rw [ite_eq_right unowned]
-  by_cases retained : (!(unknown || active.effective) && decide (active.reservation.written > 0)) = true
-  · rw [ite_eq_left retained]
-    exact emptySlots idle rfl
-  rw [ite_eq_right retained]
   by_cases missing : ((unknown || active.effective) &&
       (if unknown || active.effective then active.attemptedAt else none).isNone) = true
   · rw [ite_eq_left missing]
@@ -172,9 +168,9 @@ private theorem advanceSlots {active : Notification} (idle : state.pending = non
     | apply chooseSlots
     | split
 
-private theorem startPartSlots {insertion : String} (idle : state.pending = none) (closing : state.closing = none) :
-    Slots (startPart state turn frozen insertion).1 := by
-  unfold startPart
+private theorem startLiteralSlots {insertion : String} (idle : state.pending = none) (closing : state.closing = none) :
+    Slots (startLiteral state turn frozen insertion).1 := by
+  unfold startLiteral
   exact advanceSlots idle closing
 
 private theorem startSlots (idle : state.pending = none) (closing : state.closing = none) :
@@ -184,7 +180,7 @@ private theorem startSlots (idle : state.pending = none) (closing : state.closin
   repeat' first
     | exact activeSlots idle closing
     | exact emptySlots rfl rfl
-    | (apply startPartSlots <;> assumption)
+    | (apply startLiteralSlots <;> assumption)
     | split
 
 private structure SlotFrame (before after : State) : Prop where
@@ -359,7 +355,7 @@ private theorem prepareInboxSlots (safe : Slots state) : Slots (prepareInbox sta
     split
     · exact third
     · exact beginStatusSlots third
-  let scheduled := schedule ready.deadlines (ready.occupied.map (·.part)) turn.now turn.service
+  let scheduled := schedule ready.deadlines (ready.occupied.map (·.target)) turn.now turn.service
   let timed := {ready with deadlines := scheduled.2}
   let editor := inspectEditor timed
   let inspected := inspectOccupied timed scheduled.1 editor

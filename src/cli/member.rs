@@ -72,9 +72,6 @@ pub(crate) struct CreateArgs {
     /// Display name.
     #[arg(long)]
     pub(super) name: String,
-    /// One-sentence purpose.
-    #[arg(long)]
-    pub(super) description: String,
     /// Backend binary to spawn / record [default: inherits the Director's backend].
     #[arg(long = "coding-agent", value_enum)]
     pub(super) coding_agent: Option<CodingAgent>,
@@ -562,7 +559,6 @@ fn create_guarded(
     let pending = runner::PendingMemberSpec {
         fleet_id,
         name: name.into(),
-        description: args.description.clone(),
         placement: NewPlacement {
             backend: mux.name().into(),
             mux_session: director.mux_session.clone(),
@@ -1257,7 +1253,6 @@ fn write_member_capture(
             capture.lines,
             &content,
             &time::format_utc(timestamp),
-            &crate::digest::sha256_hex(content.as_bytes()),
         );
         writeln!(out, "{}", output::format_json(&value))
     } else {

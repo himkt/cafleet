@@ -16,7 +16,7 @@ inductive ValidInsertions (recipient : Int) : List Storage.MessageRow → Prop
       (prior : ValidInsertions recipient rows)
       (own : row.recipient = recipient) (positive : 0 < row.id)
       (fresh : ∀ previous ∈ rows, previous.id ≠ row.id)
-      (queued : row.status = "queued") (unused : row.previewTotal = 0) :
+      (queued : row.status = "queued") (unused : row.previewReservedAt = none) :
       ValidInsertions recipient (rows ++ [row])
 
 structure PassiveFields (recipient activeRecipient : Int)
@@ -153,12 +153,12 @@ theorem servicePending_passive (safe : Passive recipient state) :
 
 theorem completeNotification_passive (safe : Passive recipient state)
     (different : active.reservation.recipient ≠ recipient) :
-    Passive recipient (completeNotification state turn active part).1 := by
+    Passive recipient (completeNotification state turn active notificationDestination).1 := by
   have installed (enter : Option EnterAuthority) :
       Passive recipient (journal state { state with
         pending := some ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
         notification := none
-        occupied := some { part }
+        occupied := some { target := notificationDestination }
         enter }
         turn (.complete ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩)) := by
     apply journal_passive

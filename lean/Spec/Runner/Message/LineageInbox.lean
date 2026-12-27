@@ -7,10 +7,10 @@ namespace Runner
 
 private theorem requestHuman_lineage (safe : MessageLineage state) (human : write.target = .human) :
     MessageLineage (request state turn (.ptyWrite write)).state := by
-  have old {id : RequestId} {pendingWrite : WriteRequest} {part : MessagePart}
+  have old {id : RequestId} {pendingWrite : WriteRequest} {notificationDestination : MessageTarget}
       (pending : (id, Request.ptyWrite pendingWrite) ∈
       (request state turn (.ptyWrite write)).state.awaiting)
-      (target : pendingWrite.target = .message part) :
+      (target : pendingWrite.target = .message notificationDestination) :
       (id, Request.ptyWrite pendingWrite) ∈ state.awaiting := by
     unfold request at pending
     dsimp only at pending
@@ -30,23 +30,23 @@ private theorem requestHuman_lineage (safe : MessageLineage state) (human : writ
     awaitingStage := ?_
     singleLiteral := ?_
     messageWriteOrder := ?_}
-  · intro id pending part member target literal
+  · intro id pending notificationDestination member target literal
     obtain ⟨active, installed, authority, channel, pinned⟩ :=
-      safe.awaitingLiteral id pending part (old member target) target literal
+      safe.awaitingLiteral id pending notificationDestination (old member target) target literal
     exact ⟨active, installed, request_preserves_literalAuthority state turn (.ptyWrite write) none id active authority,
       channel, pinned⟩
-  · intro id pending part member target stage
-    exact safe.awaitingKey id pending part (old member target) target stage
-  · intro id pending part member target
-    obtain ⟨attempt, channel, occurrence⟩ := safe.awaitingOrder id pending part (old member target) target
+  · intro id pending notificationDestination member target stage
+    exact safe.awaitingKey id pending notificationDestination (old member target) target stage
+  · intro id pending notificationDestination member target
+    obtain ⟨attempt, channel, occurrence⟩ := safe.awaitingOrder id pending notificationDestination (old member target) target
     exact ⟨attempt, channel, Nat.lt_succ_of_lt occurrence⟩
-  · intro id pending part member target
-    exact safe.awaitingStage id pending part (old member target) target
-  · intro id prior otherId other part otherPart member otherMember target otherTarget literal otherLiteral
-    exact safe.singleLiteral id prior otherId other part otherPart (old member target)
+  · intro id pending notificationDestination member target
+    exact safe.awaitingStage id pending notificationDestination (old member target) target
+  · intro id prior otherId other notificationDestination otherDestination member otherMember target otherTarget literal otherLiteral
+    exact safe.singleLiteral id prior otherId other notificationDestination otherDestination (old member target)
       (old otherMember otherTarget) target otherTarget literal otherLiteral
-  · intro record member part target
-    obtain ⟨attempt, earlier⟩ := safe.messageWriteOrder record member part target
+  · intro record member notificationDestination target
+    obtain ⟨attempt, earlier⟩ := safe.messageWriteOrder record member notificationDestination target
     rcases earlier with previous | ⟨channel, occurrence⟩
     · exact ⟨attempt, .inl previous⟩
     · exact ⟨attempt, .inr ⟨channel, Nat.lt_succ_of_lt occurrence⟩⟩
@@ -55,7 +55,7 @@ private theorem recordHuman_lineage {id : RequestId} (safe : MessageLineage stat
     (human : write.target = .human) : MessageLineage (recordWrite state id write result).1 := by
   refine safe.reframe ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ installed => installed,
     fun _ present => present, rfl, rfl, Nat.le_refl _, ⟨[⟨id, write, result⟩], rfl, ?_⟩⟩
-  intro record member part target
+  intro record member notificationDestination target
   rw [List.mem_singleton.mp member] at target
   simp [human] at target
 
@@ -162,7 +162,7 @@ private theorem inspectOccupied_lineage (safe : MessageLineage state) (due : Due
     split
     · exact drain
     · exact beginDirectorStatus_lineage drain turn
-  let scheduled := schedule ready.deadlines (ready.occupied.map (·.part)) turn.now turn.service
+  let scheduled := schedule ready.deadlines (ready.occupied.map (·.target)) turn.now turn.service
   let timed := {ready with deadlines := scheduled.2}
   let editor := inspectEditor timed
   let inspected := inspectOccupied timed scheduled.1 editor
@@ -249,7 +249,7 @@ private theorem prepareInbox_afterClosing (state : State) (turn : Turn) :
   let ready := (beginInboxStatus drained turn).1
   have settled : InboxFrame closed ready :=
     forward.trans ((drainInbox_frame human turn).trans (beginInboxStatus_frame drained turn))
-  let scheduled := schedule ready.deadlines (ready.occupied.map (·.part)) turn.now turn.service
+  let scheduled := schedule ready.deadlines (ready.occupied.map (·.target)) turn.now turn.service
   let timed := {ready with deadlines := scheduled.2}
   let editor := inspectEditor timed
   let inspected := inspectOccupied timed scheduled.1 editor

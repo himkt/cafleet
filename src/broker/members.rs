@@ -152,13 +152,12 @@ pub(crate) fn register_member_rows(
     conn: &Connection,
     fleet_id: i64,
     name: &str,
-    description: &str,
     placement: &NewPlacement,
 ) -> Result<(RegisteredMember, i64), CafleetError> {
     let director_member_id =
         crate::broker::fleets::require_live_fleet(conn, fleet_id)?.director_member_id;
     let now = now_stamp();
-    let member_id = insert_member_row(conn, fleet_id, name, description, &now)?;
+    let member_id = insert_member_row(conn, fleet_id, name, &now)?;
     insert_placement_row(conn, member_id, placement, &now)?;
     let member = RegisteredMember {
         member_id,
@@ -172,13 +171,12 @@ pub(super) fn insert_member_row(
     conn: &Connection,
     fleet_id: i64,
     name: &str,
-    description: &str,
     now: &str,
 ) -> Result<i64, CafleetError> {
     conn.query_row(
-        "INSERT INTO members (fleet_id, name, description, status, registered_at)
-         VALUES (?1, ?2, ?3, 'active', ?4) RETURNING member_id",
-        params![fleet_id, name, description, now],
+        "INSERT INTO members (fleet_id, name, status, registered_at)
+         VALUES (?1, ?2, 'active', ?3) RETURNING member_id",
+        params![fleet_id, name, now],
         |row| row.get(0),
     )
     .map_err(CafleetError::from)
@@ -213,12 +211,12 @@ pub(super) fn insert_placement_row(
     Ok(())
 }
 
-const MEMBER_FIELDS: usize = 7;
+const MEMBER_FIELDS: usize = 5;
 const ACTIVITY_OFFSET: usize = MEMBER_FIELDS + crate::broker::PLACEMENT_COLUMN_COUNT;
 
 fn member_columns() -> String {
     format!(
-        "m.member_id, m.fleet_id, m.name, m.description, m.status,
+        "m.member_id, m.fleet_id, m.name,
          m.registered_at, f.director_member_id=m.member_id, {}",
         crate::broker::PLACEMENT_COLUMNS
     )
@@ -232,10 +230,8 @@ fn member_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemberRecord> {
         member_id: row.get(0)?,
         fleet_id: row.get(1)?,
         name: row.get(2)?,
-        description: row.get(3)?,
-        status: row.get(4)?,
-        registered_at: row.get(5)?,
-        kind: if row.get(6)? {
+        registered_at: row.get(3)?,
+        kind: if row.get(4)? {
             MemberKind::Director
         } else {
             MemberKind::Member
@@ -306,8 +302,8 @@ pub(crate) fn deregister_member_rows(
         ));
     }
     let changed = conn.execute(
-        "UPDATE members SET status='deregistered' WHERE member_id=?1 AND status='active'",
-        [member_id],
+        "UPDATE members SET status=?2 WHERE member_id=?1 AND status='active'",
+        params![member_id, MemberStatus::Deregistered.as_str()],
     )?;
     if changed == 0 {
         return Ok(false);
@@ -319,28 +315,11 @@ pub(crate) fn deregister_member_rows(
     Ok(true)
 }
 
-fn idle_seconds(row: &MemberActivity, now: jiff::Timestamp) -> Result<Option<i64>, CafleetError> {
-    let latest = row.last_sent.iter().chain(&row.last_recv).max();
-    let Some(latest) = latest else {
-        return Ok(None);
-    };
-    let parsed = parse_rfc3339(latest).map_err(|_| CafleetError::InvalidStoredValue {
-        field: "messages.created_at".into(),
-        value: latest.clone(),
-    })?;
-    let age = now
-        .as_duration()
-        .checked_sub(parsed.utc_since_epoch)
-        .expect("member activity age fits in a signed duration");
-    Ok(Some(age.as_secs().max(0)))
-}
-
 pub(crate) fn list_members(
     conn: &Connection,
     fleet_id: i64,
 ) -> Result<Vec<MemberActivity>, CafleetError> {
     crate::broker::fleets::require_live_fleet(conn, fleet_id)?;
-    let now = jiff::Timestamp::now();
     let mut stmt = conn.prepare(&format!(
         "SELECT {},
                 (SELECT MAX(created_at) FROM messages WHERE from_member_id=m.member_id),
@@ -355,12 +334,16 @@ pub(crate) fn list_members(
             member: member_row(row)?,
             last_sent: row.get(ACTIVITY_OFFSET)?,
             last_recv: row.get(ACTIVITY_OFFSET + 1)?,
-            idle: None,
         })
     })?;
     rows.map(|row| {
-        let mut activity = row?;
-        activity.idle = idle_seconds(&activity, now)?;
+        let activity = row?;
+        for timestamp in activity.last_sent.iter().chain(&activity.last_recv) {
+            parse_rfc3339(timestamp).map_err(|_| CafleetError::InvalidStoredValue {
+                field: "messages.created_at".into(),
+                value: timestamp.clone(),
+            })?;
+        }
         Ok(activity)
     })
     .collect()

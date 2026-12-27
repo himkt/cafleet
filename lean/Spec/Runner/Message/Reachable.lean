@@ -20,7 +20,7 @@ theorem humanRecord_advance (projection : MessageProjection) (state : State) (id
     projection.Advance state (recordWrite state id write result).1 := by
   apply MessageProjection.Advance.unrelated (before := state) (after := (recordWrite state id write result).1)
     rfl rfl [⟨id, write, result⟩] rfl
-  intro record member part
+  intro record member notificationDestination
   rw [List.mem_singleton.mp member]
   simp [target]
 
@@ -49,7 +49,7 @@ theorem lateReply_advance (projection : MessageProjection) (state : State) (turn
     (stagePath :
       let filtered := { state with awaiting := state.awaiting.filter (· != (reply.id, reply.request)) }
       ∀ write result, reply.request = .ptyWrite write → writeResult reply.response = some result →
-        ∀ part, write.target = .message part →
+        ∀ notificationDestination, write.target = .message notificationDestination →
         (∀ active, write.stage = .literal → allowLiteralCompletion = true → filtered.notification = some active →
           projection.Advance filtered (resolveNotificationWrite filtered turn active reply.id write result).1) ∧
         (∀ closing, write.stage = .closePaste → filtered.closing = some closing →
@@ -73,20 +73,20 @@ theorem lateReply_advance (projection : MessageProjection) (state : State) (turn
         cases target : write.target <;> cases stage : write.stage <;>
           simp [lateReply, running, outstanding, notLost, resolved, target, stage, Id.run, Pure.pure]
         all_goals try exact removed
-        case message.literal part =>
+        case message.literal notificationDestination =>
           cases allow : allowLiteralCompletion with
           | false => simpa [allow] using removed
           | true =>
             cases active : state.notification with
             | none => simpa [allow, active, filtered] using removed
             | some current =>
-              simpa [allow, active] using removed.trans ((stagePath write result rfl resolved part target).1 current stage allow active)
-        case message.submit part => exact removed.trans ((stagePath write result rfl resolved part target).2.2 stage)
-        case message.closePaste part =>
+              simpa [allow, active] using removed.trans ((stagePath write result rfl resolved notificationDestination target).1 current stage allow active)
+        case message.submit notificationDestination => exact removed.trans ((stagePath write result rfl resolved notificationDestination target).2.2 stage)
+        case message.closePaste notificationDestination =>
           cases closing : state.closing with
           | none => simpa [closing, filtered] using removed
           | some current =>
-            simpa [closing] using removed.trans ((stagePath write result rfl resolved part target).2.1 current stage closing)
+            simpa [closing] using removed.trans ((stagePath write result rfl resolved notificationDestination target).2.1 current stage closing)
         case human.forward =>
           have recorded := removed.trans (humanRecord_advance projection filtered id write result target)
           cases result with
@@ -117,7 +117,7 @@ theorem serviceOrdinary_advance (projection : MessageProjection) (state : State)
   apply MessageProjection.Advance.unrelated (messages := messages) (writes := writes) (previousPrefix := appended)
   · unfold MessageProjection.view
     rw [scenario, phase, queued]
-  · intro record belongs part addressed
+  · intro record belongs notificationDestination addressed
     have kind := ordinary record belongs
     simp [Frame.isOrdinary, addressed] at kind
 
@@ -129,7 +129,6 @@ theorem serviceMandatory_advance (projection : MessageProjection) (prepared : Pr
     (owner : pending.owner = prepared.state.scenario.owner) (observed : turn.owner = .verified prepared.state.scenario.owner)
     (running : prepared.state.status = .running) (live : prepared.state.fenced = false)
     (waiting : prepared.state.pending = some pending) (notification : prepared.state.notification = none)
-    (frozen : ∃ part, prepared.state.frozen = some part ∧ part.reservation = pending.reservation)
     (validated : Queue.validate prepared.state.queued pending.reservation = .ok ())
     (covered : ∀ row ∈ Messaging.sqlQueue pending.reservation.recipient prepared.state.queued,
       row.createdAt ∈ projection.creationTimestamps) :
@@ -140,7 +139,7 @@ theorem serviceMandatory_advance (projection : MessageProjection) (prepared : Pr
     (applyAccounting_rowEffect sent.state pending sent.response)
   have recorded : projection.Advance sent.state installed :=
     journalApplyAccounting_advance projection sent.state turn pending sent.response database localRecipient recipient
-      owner observed running live waiting notification frozen validated covered
+      owner observed running live waiting notification validated covered
   exact (request_advance projection prepared.state turn (.account pending 0)).trans
     (recorded.trans (serviceOrdinary_advance projection installed turn prepared.editor true))
 
@@ -210,7 +209,7 @@ theorem prepareInbox_advance (projection : MessageProjection) (state : State) (t
     split
     · exact .refl projection drained
     · exact beginDirectorStatus_advance projection drained turn
-  let scheduleResult := schedule ready.deadlines (ready.occupied.map (·.part)) turn.now turn.service
+  let scheduleResult := schedule ready.deadlines (ready.occupied.map (·.target)) turn.now turn.service
   let scheduled := { ready with deadlines := scheduleResult.2 }
   let editor := inspectEditor scheduled
   let inspected := inspectOccupied scheduled scheduleResult.1 editor

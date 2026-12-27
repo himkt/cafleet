@@ -27,6 +27,8 @@ Run `cafleet doctor` before registering a Director. The `<agent>.version` row co
 | `codex` | Joins the turn without interrupting it | Native `/goal` |
 | `opencode` | Waits for the turn to end | [CAFleet plugin](#opencode-configuration) command `/cafleet-goal` |
 
+Use `message send` for assignments. To submit an authorized slash command, pass the entire line to `member prompt` so the command starts at the beginning of the editor. The backend interprets the command. Use `member exec` for an authorized shell command. Check the [delivery receipt and native result](members.md#command-routing) before retrying.
+
 CAFleet stages previews using bracketed paste for Codex and plain text for Claude Code and OpenCode. Dialogs and unrecognized layouts hold [automatic submission](director.md#automatic-submission).
 
 ## Launch modes

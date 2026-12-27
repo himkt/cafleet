@@ -14,7 +14,7 @@ pub(crate) const MESSAGE_COLUMNS: &str =
     "message_id, from_member_id, to_member_id, created_at, status_state, status_timestamp, text";
 
 const QUEUED_HEAD: &str = "SELECT COALESCE(
-    (SELECT message_id FROM messages WHERE to_member_id=?1 AND status_state='queued' AND preview_total>0),
+    (SELECT message_id FROM messages WHERE to_member_id=?1 AND status_state='queued' AND preview_reserved_at IS NOT NULL),
     (SELECT message_id FROM messages WHERE to_member_id=?1 AND status_state='queued' ORDER BY created_at, message_id LIMIT 1)
 )";
 
@@ -22,8 +22,6 @@ const QUEUED_HEAD: &str = "SELECT COALESCE(
 pub(crate) struct PreviewReservation {
     pub(crate) recipient: i64,
     pub(crate) message_id: i64,
-    pub(crate) total: i64,
-    pub(crate) written: i64,
 }
 
 pub(crate) struct PreviewAttempt {
@@ -40,24 +38,13 @@ impl PreviewReservation {
         ))
     }
 
-    fn check_progress(&self, zero_required: bool) -> Result<(), CafleetError> {
-        if self.written < 0 || self.written >= self.total || (zero_required && self.written != 0) {
-            return Err(CafleetError::App(format!(
-                "invalid preview progress {} of {} for message {}",
-                self.written, self.total, self.message_id
-            )));
-        }
-        Ok(())
-    }
-
     pub(crate) fn reserve(&self, tx: &Transaction<'_>, stamp: &str) -> Result<(), CafleetError> {
-        self.check_progress(true)?;
         let changed = tx.execute(
             &format!(
-                "UPDATE messages SET preview_total=?3, preview_reserved_at=?4
-                 WHERE message_id=?2 AND message_id=({QUEUED_HEAD}) AND preview_total=0 AND preview_written=0"
+                "UPDATE messages SET preview_reserved_at=?3
+                 WHERE message_id=?2 AND message_id=({QUEUED_HEAD}) AND preview_reserved_at IS NULL"
             ),
-            params![self.recipient, self.message_id, self.total, stamp],
+            params![self.recipient, self.message_id, stamp],
         )?;
         if changed != 1 {
             return Err(self.changed());
@@ -70,19 +57,12 @@ impl PreviewReservation {
         tx: &Transaction<'_>,
         reserved_at: &str,
     ) -> Result<(), CafleetError> {
-        self.check_progress(false)?;
         let present: bool = tx.query_row(
             &format!(
-                "SELECT EXISTS(SELECT 1 FROM messages WHERE {} AND preview_reserved_at=?5)",
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE {})",
                 Self::expected()
             ),
-            params![
-                self.recipient,
-                self.message_id,
-                self.total,
-                self.written,
-                reserved_at
-            ],
+            params![self.recipient, self.message_id, reserved_at],
             |row| row.get(0),
         )?;
         if !present {
@@ -96,8 +76,7 @@ impl PreviewReservation {
         tx: &Transaction<'_>,
         reserved_at: &str,
     ) -> Result<(), CafleetError> {
-        self.check_progress(true)?;
-        self.update(tx, 0, 0, None, reserved_at)
+        self.update(tx, reserved_at, None)
     }
 
     pub(crate) fn complete(
@@ -106,18 +85,7 @@ impl PreviewReservation {
         reserved_at: &str,
         completed_at: &str,
     ) -> Result<(), CafleetError> {
-        self.check_progress(false)?;
-        if self.written + 1 == self.total {
-            self.update(
-                tx,
-                0,
-                0,
-                Some((MessageStatus::Sent, completed_at)),
-                reserved_at,
-            )
-        } else {
-            self.update(tx, self.total, self.written + 1, None, reserved_at)
-        }
+        self.update(tx, reserved_at, Some((MessageStatus::Sent, completed_at)))
     }
 
     pub(crate) fn uncertain(
@@ -126,48 +94,36 @@ impl PreviewReservation {
         reserved_at: &str,
         attempted_at: &str,
     ) -> Result<(), CafleetError> {
-        self.check_progress(false)?;
         self.update(
             tx,
-            0,
-            0,
-            Some((MessageStatus::Uncertain, attempted_at)),
             reserved_at,
+            Some((MessageStatus::Uncertain, attempted_at)),
         )
     }
 
     fn expected() -> String {
-        format!(
-            "message_id=?2 AND message_id=({QUEUED_HEAD}) AND preview_total=?3 AND preview_written=?4"
-        )
+        format!("message_id=?2 AND message_id=({QUEUED_HEAD}) AND preview_reserved_at=?3")
     }
 
     fn update(
         &self,
         tx: &Transaction<'_>,
-        total: i64,
-        written: i64,
-        settlement: Option<(MessageStatus, &str)>,
         reserved_at: &str,
+        settlement: Option<(MessageStatus, &str)>,
     ) -> Result<(), CafleetError> {
         let changed = tx.execute(
             &format!(
-                "UPDATE messages SET preview_total=?5, preview_written=?6,
-                 preview_reserved_at=CASE WHEN ?5>0 THEN preview_reserved_at END,
-                 status_state=COALESCE(?7, status_state), status_timestamp=COALESCE(?8, status_timestamp)
-                 WHERE {} AND preview_reserved_at=?9",
+                "UPDATE messages SET preview_reserved_at=NULL,
+                 status_state=COALESCE(?4, status_state), status_timestamp=COALESCE(?5, status_timestamp)
+                 WHERE {}",
                 Self::expected(),
             ),
             params![
                 self.recipient,
                 self.message_id,
-                self.total,
-                self.written,
-                total,
-                written,
+                reserved_at,
                 settlement.map(|(status, _)| status.as_str()),
                 settlement.map(|(_, stamp)| stamp),
-                reserved_at,
             ],
         )?;
         if changed != 1 {
@@ -186,15 +142,14 @@ pub(crate) fn retire_preview(
     Ok(conn
         .query_row(
             "UPDATE messages SET status_state='uncertain',
-         status_timestamp=CASE WHEN message_id=?2 AND preview_total=?3 AND preview_written=?4
-              AND preview_reserved_at=?5 THEN ?6 ELSE preview_reserved_at END,
-         preview_total=0, preview_written=0, preview_reserved_at=NULL
-         WHERE to_member_id=?1 AND status_state='queued' AND preview_total>0 RETURNING message_id",
+         status_timestamp=CASE WHEN message_id=?2 AND preview_reserved_at=?3
+              THEN ?4 ELSE preview_reserved_at END,
+         preview_reserved_at=NULL
+         WHERE to_member_id=?1 AND status_state='queued' AND preview_reserved_at IS NOT NULL
+         RETURNING message_id",
             params![
                 recipient,
                 live.map(|attempt| attempt.reservation.message_id),
-                live.map(|attempt| attempt.reservation.total),
-                live.map(|attempt| attempt.reservation.written),
                 live.map(|attempt| attempt.reserved_at.as_str()),
                 live.map(|attempt| attempt.attempted_at.as_str()),
             ],

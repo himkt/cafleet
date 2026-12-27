@@ -12,7 +12,7 @@ private theorem humanRecord_lineage {id : RequestId} (safe : MessageLineage stat
   · exact fun _ installed => installed
   · exact fun _ member => member
   · refine ⟨[⟨id, write, result⟩], rfl, ?_⟩
-    intro record member part
+    intro record member notificationDestination
     rw [List.mem_singleton.mp member]
     simp [target]
 
@@ -43,8 +43,8 @@ private def LiteralReplyPreserver (turn : Turn) : Prop :=
     LiteralPin active write → Response.matches (.ptyWrite write) (.write result) = true →
     id.invocation = state.requestChannel → id.occurrence < state.occurrence →
     write.attempt ≤ id.occurrence →
-    (∀ otherId other part, (otherId, .ptyWrite other) ∈ state.awaiting →
-      other.target = .message part → other.stage ≠ .literal) →
+    (∀ otherId other notificationDestination, (otherId, .ptyWrite other) ∈ state.awaiting →
+      other.target = .message notificationDestination → other.stage ≠ .literal) →
     MessageLineage (resolveNotificationWrite state turn active id write result).1
 
 private theorem abandon_reply_state (state : State) (turn : Turn) (entry : RequestId × Request)
@@ -111,20 +111,20 @@ private theorem lateReply_lineage_of_resolver (state : State) (turn : Turn) (rep
         cases target : write.target <;> cases stage : write.stage <;>
           simp [lateReply, stopped, outstanding, survives, observed, target, stage, Id.run, Pure.pure]
         all_goals try exact filteredSafe
-        case message.literal part =>
+        case message.literal notificationDestination =>
           cases allow : allowLiteralCompletion with
           | false => simpa [allow] using filteredSafe
           | true =>
-            obtain ⟨active, installed, _, _, pin⟩ := safe.awaitingLiteral id write part outstanding target stage
-            obtain ⟨attempt, channel, past⟩ := safe.awaitingOrder id write part outstanding target
+            obtain ⟨active, installed, _, _, pin⟩ := safe.awaitingLiteral id write notificationDestination outstanding target stage
+            obtain ⟨attempt, channel, past⟩ := safe.awaitingOrder id write notificationDestination outstanding target
             have consumed := safe.consumeLiteral outstanding target stage
             have matched := writeResult_matches write response result valid observed
             simpa [allow, installed, filtered, keep] using
               resolve filtered active id write result filteredSafe filteredCoherent
                 installed pin matched channel past attempt consumed
-        case message.submit part =>
+        case message.submit notificationDestination =>
           exact resolveEnter_lineage filteredSafe (key (.inr stage)) turn result
-        case message.closePaste part =>
+        case message.closePaste notificationDestination =>
           cases closing : state.closing with
           | none => simpa [closing, filtered, keep] using filteredSafe
           | some active =>

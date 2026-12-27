@@ -164,7 +164,7 @@ theorem prepareInbox_ordinary (state : State) (turn : Turn) (safe : Nonordinary 
       simp only [status, beginInboxStatus, beginDirectorStatus, Id.run]
       repeat' first | rfl | split
     rw [statusWrites, drainedClean.1, forwarded.1, closing.1]
-  let due := (schedule status.1.deadlines (status.1.occupied.map (·.part)) turn.now turn.service)
+  let due := (schedule status.1.deadlines (status.1.occupied.map (·.target)) turn.now turn.service)
   let scheduled := { status.1 with deadlines := due.2 }
   let editor := inspectEditor scheduled
   let inspected := inspectOccupied scheduled due.1 editor
@@ -246,8 +246,8 @@ private theorem accountExchange_ordinary (state : State) (turn : Turn) (pending 
   rfl
 
 private theorem completeNotification_ordinary (state : State) (turn : Turn)
-    (active : Notification) (part : MessagePart) :
-    OrdinaryClean state (completeNotification state turn active part) := by
+    (active : Notification) (target : MessageTarget) :
+    OrdinaryClean state (completeNotification state turn active target) := by
   unfold completeNotification
   dsimp only
   split
@@ -265,10 +265,6 @@ private theorem stopNotification_ordinary (state : State) (turn : Turn)
   · rw [ite_eq_left unowned]
     exact ⟨rfl, rfl⟩
   rw [ite_eq_right unowned]
-  by_cases retained : (!(unknown || active.effective) && decide (active.reservation.written > 0)) = true
-  · rw [ite_eq_left retained]
-    exact ⟨rfl, rfl⟩
-  rw [ite_eq_right retained]
   by_cases missing : ((unknown || active.effective) &&
       (if unknown || active.effective then active.attemptedAt else none).isNone) = true
   · rw [ite_eq_left missing]
@@ -294,7 +290,7 @@ private theorem stopNotification_ordinary (state : State) (turn : Turn)
   have occupiedStable (next : State) (same : ordinaryWrites next.writes = ordinaryWrites state.writes) :
       ordinaryWrites (if unknown || active.effective then
         match active.write.target with
-        | .message part => {next with occupied := some {part}, enter := none}
+        | .message target => {next with occupied := some {target}, enter := none}
         | _ => next
         else next).writes = ordinaryWrites state.writes := by
     split

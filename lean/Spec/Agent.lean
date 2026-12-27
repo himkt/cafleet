@@ -20,7 +20,7 @@ structure MessageKey where
 
 inductive Preview where
   | body (text : String)
-  | part (text : String) (index count : Nat)
+  | fetch
   deriving BEq, Repr
 
 private def decimal (text : String) : Option Nat := do
@@ -45,23 +45,8 @@ def parsePreview (rest : String) : Option Preview := do
   guard (lead == " resume your work if something was running")
   if payload.startsWith "body: " then
     return .body (String.ofList (payload.toList.drop "body: ".length))
-  guard (payload.startsWith "part: ")
-  let parts := (String.ofList (payload.toList.drop "part: ".length)).splitOn " ["
-  let suffix ← parts.getLast?
-  guard (parts.length >= 2 && suffix.endsWith "]")
-  let (index, count) ← cut (String.ofList (suffix.toList.dropLast)) "/"
-  let i ← decimal index
-  let n ← decimal count
-  let text := String.intercalate " [" parts.dropLast
-  guard (n >= 2 && i <= n && !text.isEmpty)
-  return .part text i n
-
-structure Assembly where
-  key : MessageKey
-  total : Nat
-  parts : List (Nat × String)
-  lastNewMs : Nat
-  deriving BEq, Repr
+  guard (payload == "fetch")
+  return .fetch
 
 inductive ShellInvocation where
   | command (environment : List (String × String)) (argv : List String)
@@ -216,7 +201,6 @@ structure Pending where
   verification : Option String := none
 
 structure State where
-  assemblies : List Assembly := []
   processed : List (String × Nat) := []
   pending : List Pending := []
   routes : List Route := []
@@ -242,9 +226,8 @@ structure HostEvidence where
 
 inductive Input where
   | command (invocation : ShellInvocation)
-  | preview (director : Option Director) (database : Database) (line : String) (nowMs : Nat)
-  | recover (director : Option Director) (key : MessageKey)
-  | service (director : Option Director) (key : MessageKey) (nowMs : Nat) (needed : Bool)
+  | preview (director : Option Director) (receiver : Nat) (database : Database) (line : String)
+  | recover (director : Option Director) (receiver : Nat) (key : MessageKey)
   | verify (key : MessageKey)
   | advance (key : MessageKey) (progress : Progress)
   | routedRefusal (route : Route)
@@ -265,7 +248,7 @@ def Effect.commandInvocation : Effect → Option ShellInvocation
   | _ => none
 
 inductive Outcome where
-  | ignored | waiting | received | recorded | historical | inspected
+  | ignored | received | recorded | historical | inspected
   | error (cause : String)
   deriving BEq, Repr
 
@@ -275,16 +258,6 @@ structure Transition where
   outcome : Outcome
 
 private def identity (key : MessageKey) := (key.database.identity, key.id)
-
-private def sameAssembly (left right : MessageKey) : Bool :=
-  identity left == identity right && left.sender == right.sender
-
-private def replaceAssembly (state : State) (assembly : Assembly) : State :=
-  let others := state.assemblies.filter (fun current => !sameAssembly current.key assembly.key)
-  {state with assemblies := assembly :: others}
-
-private def findAssembly (state : State) (key : MessageKey) : Option Assembly :=
-  state.assemblies.find? fun assembly => sameAssembly assembly.key key
 
 private def unchanged (state : State) (outcome : Outcome) : Transition := ⟨state, [], outcome⟩
 
@@ -329,9 +302,9 @@ private def readBroker (state : State) (key : MessageKey) (request : Request) (h
       let missingEvent := match request with
         | .eventShow _ event _ => reply == Reply.process 1 "" s!"Error: Event {event} not found\n"
         | .messageShow .. => false
-      let invalid := match reply with
-        | .process 1 "" stderr => stderr.startsWith "Error: invalid stored value for "
-        | _ => false
+      let invalid := match request, reply with
+        | .eventShow .., .process 1 "" stderr => stderr.startsWith "Error: invalid stored value for "
+        | _, _ => false
       if missingEvent then unchanged retired .received
       else if invalid then unchanged retired (.error cause)
       else unchanged state (.error cause)
@@ -339,19 +312,16 @@ private def readBroker (state : State) (key : MessageKey) (request : Request) (h
 
 private def received (state : State) (director : Option Director) (key : MessageKey)
     (text : String) (exact : Bool) : Transition :=
-  let assemblies := state.assemblies.filter (fun assembly => identity assembly.key != identity key)
   let processed := if state.processed.contains (identity key) then state.processed
     else identity key :: state.processed
-  let successor := {dropPending state key with
-    processed
-    assemblies}
+  let successor := {dropPending state key with processed}
   let effects := [Effect.received key text exact]
   match director.bind (fun owner => proposal owner key text exact) with
   | none => ⟨successor, effects, .received⟩
   | some proposed => ⟨storePending successor {proposal := proposed},
       effects ++ [.persisted key .receipt], .recorded⟩
 
-private def recover (state : State) (director : Option Director) (key : MessageKey)
+private def recover (state : State) (director : Option Director) (receiver : Nat) (key : MessageKey)
     (host : HostEvidence) : Transition :=
   let request := Request.messageShow key
     (["cafleet", "message", "show", toString key.id, "--json"] ++ databaseArgs key.database)
@@ -360,24 +330,12 @@ private def recover (state : State) (director : Option Director) (key : MessageK
       let message ← (← Wire.parse output).getObjVal? "message"
       unless (← nat message "message_id") == key.id && (← nat message "from_member_id") == key.sender do
         throw "message show identity mismatch"
-      if let some owner := director then
-        unless (← nat message "to_member_id") == owner.member do
-          throw "message show recipient mismatch"
+      unless (← nat message "to_member_id") == receiver do
+        throw "message show recipient mismatch"
       str message "text"
     match result with
     | .ok body => received state director key body true
-    | .error cause => unchanged (dropPending state key) (.error cause)
-
-private def addPart (state : State) (director : Option Director) (key : MessageKey)
-    (text : String) (index count nowMs : Nat) (host : HostEvidence) : Transition :=
-  let assembly := (findAssembly state key).getD ⟨key, count, [], nowMs⟩
-  if assembly.total != count || nowMs < assembly.lastNewMs ||
-      assembly.parts.any (fun part => part.1 == index) then recover state director key host
-  else
-    let parts := ((index, text) :: assembly.parts).mergeSort (fun a b => a.1 <= b.1)
-    if parts.length == count then
-      received state none key (String.join (parts.map Prod.snd)) false
-    else ⟨replaceAssembly state {assembly with parts, lastNewMs := nowMs}, [], .waiting⟩
+    | .error cause => unchanged state (.error cause)
 
 private def actionKind (text : String) : Except String ActionKind :=
   match text with
@@ -642,29 +600,22 @@ def receive (state : State) (input : Input) (host : HostEvidence) : Transition :
   | .command invocation => match host.commandPolicy with
     | some policy => ⟨state, [.commandAuthorization invocation (authorizeCommand invocation policy)], .inspected⟩
     | none => unchanged state (.error "command policy evidence is missing")
-  | .preview director database line nowMs =>
+  | .preview director receiver database line =>
     match parseEnvelope database line with
     | none => unchanged state .ignored
     | some (key, rest) =>
       if state.processed.contains (identity key) then unchanged state .ignored
       else match parsePreview rest with
-        | none => recover state director key host
-        | some (.body text) =>
-          if (findAssembly state key).isSome then recover state director key host
-          else received state director key text false
-        | some (.part text index count) => addPart state director key text index count nowMs host
-  | .recover director key =>
+        | some (.body text) => received state director key text false
+        | some .fetch | none => recover state director receiver key host
+  | .recover director receiver key =>
     if !state.processed.contains (identity key) ||
         (findPending state key).any (fun pending =>
-          pending.stage == .receipt && director == some pending.proposal.director) then
-      recover state director key host
+          pending.stage == .receipt && !pending.proposal.exact &&
+            receiver == pending.proposal.director.member &&
+            director == some pending.proposal.director) then
+      recover state director receiver key host
     else unchanged state .ignored
-  | .service director key nowMs needed =>
-    match findAssembly state key with
-    | some assembly =>
-      if needed || assembly.lastNewMs + 30000 <= nowMs then recover state director key host
-      else unchanged state .waiting
-    | none => unchanged state .ignored
   | .verify key => verify state key host
   | .advance key progress =>
     match findPending state key with

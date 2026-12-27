@@ -152,7 +152,6 @@ def agentTrace (state : Agent.State) (turns : List Turn) : Option (List Agent.Tr
   session (fun current turn => match turn with
     | .agent now input host => do
       match input with
-      | .preview _ _ _ timestamp | .service _ _ timestamp _ => guard (now = timestamp)
       | .command _ => guard host.commandPolicy.isSome
       | _ => pure ()
       return (now, Agent.receive current input host)

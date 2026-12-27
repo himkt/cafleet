@@ -18,10 +18,10 @@ structure QueueHeadRow where
   recipient : Int
   createdAt : QueueCreation
   status : String
-  previewTotal : Int
+  reserved : Bool
 
 def QueueHeadRow.ofMessageRow (row : MessageRow) : QueueHeadRow :=
-  ⟨row.id, row.recipient, .text row.createdAt.toByteArray, row.status, row.previewTotal⟩
+  ⟨row.id, row.recipient, .text row.createdAt.toByteArray, row.status, row.previewReservedAt.isSome⟩
 
 end Storage
 
@@ -43,7 +43,7 @@ private def rawQueuedFor (recipient : Int) (row : QueueHeadRow) : Bool :=
 
 def selectRaw (recipient : Int) (rows : List QueueHeadRow) : Option Int :=
   let queued := rows.filter (rawQueuedFor recipient)
-  match queued.find? (fun row => 0 < row.previewTotal) with
+  match queued.find? (·.reserved) with
   | some reserved => some reserved.id
   | none => (queued.mergeSort fun a b => decide (sqlRawOrder a b)).head?.map (·.id)
 
@@ -70,12 +70,12 @@ theorem selectRaw_typed (recipient : Int) (rows : List MessageRow) :
   rw [filtered]
   dsimp only
   rw [List.find?_map]
-  change (match ((sqlQueue recipient rows).find? (fun row => 0 < row.previewTotal)).map
+  change (match ((sqlQueue recipient rows).find? (fun row => row.previewReservedAt.isSome)).map
       QueueHeadRow.ofMessageRow with
     | some row => some row.id
     | none => (((sqlQueue recipient rows).map QueueHeadRow.ofMessageRow).mergeSort
       (fun a b => decide (sqlRawOrder a b))).head?.map QueueHeadRow.id) = _
-  cases (sqlQueue recipient rows).find? (fun row => decide (0 < row.previewTotal)) with
+  cases (sqlQueue recipient rows).find? (fun row => row.previewReservedAt.isSome) with
   | some row => rfl
   | none => simp [sorted, QueueHeadRow.ofMessageRow, Option.map_map, Function.comp_def]
 

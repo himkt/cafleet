@@ -38,8 +38,8 @@ namespace Runner
     · intro frozen present
       obtain ⟨recipient, validated⟩ := lineage.frozenValid frozen present
       exact ⟨recipient, Queue.validate_append [row] frozen.reservation validated⟩
-    · intro id write part awaiting target stage
-      obtain ⟨active, present, certified, channel, pinned⟩ := lineage.awaitingLiteral id write part awaiting target stage
+    · intro id write notificationDestination awaiting target stage
+      obtain ⟨active, present, certified, channel, pinned⟩ := lineage.awaitingLiteral id write notificationDestination awaiting target stage
       exact ⟨active, present, literalAuthority_transport certified rfl rfl ⟨[row], rfl⟩, channel, pinned⟩
 
 @[spec_entry] theorem foldl_insertMessage_lineage (turn : Turn) (rows : List Storage.MessageRow)

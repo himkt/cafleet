@@ -247,7 +247,6 @@ pub(crate) fn shutdown(
 pub(crate) struct PendingMemberSpec {
     pub(crate) fleet_id: i64,
     pub(crate) name: String,
-    pub(crate) description: String,
     pub(crate) placement: NewPlacement,
     /// The chosen slot's window name, published with the pane.
     pub(crate) window_name: String,
@@ -283,7 +282,6 @@ fn register_pending_run(
             &tx,
             member.fleet_id,
             &member.name,
-            &member.description,
             &member.placement,
         )?;
         if let Some(read) = member.advances_window_ordinal_from {

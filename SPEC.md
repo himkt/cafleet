@@ -10,7 +10,7 @@ CAFleet coordinates coding agents in tmux or herdr. A fleet has a Director and i
 
 An execution has a scenario, an initial world, a sequence of turns and an observation. The runner path includes the history inherited at invocation. The CLI path includes arguments, streams, environment and release inputs. Session traces follow extension callbacks and agent notifications in order.
 
-For a runner or planning observation, start at creation with the registered owner bindings. Carry the planner's progress and the original write results across the inherited prefix. Supply ordered replies and the raw checks for each notification literal and submit request. Both scenarios replay the same turns and require the same effects.
+For a runner or planning observation, start at creation with the registered owner bindings. Carry the notification state and the original write results across the inherited prefix. Supply ordered replies and the raw checks for each notification literal and submit request. Both scenarios replay the same turns and require the same effects.
 
 - Operation ownership, host requirements and observable fields — [`Conformance.operationMatches`](lean/Spec/Conformance.lean)
 - Rejection of a changed effect list — [`Conformance.runner_rejects_changed_effects`](lean/Spec/Conformance.lean)
@@ -100,7 +100,7 @@ Follow a command from parsing through its broker, multiplexer and runtime operat
 - Concrete placement publication — [`Broker.publishPlacement`](lean/Spec/Broker.lean)
 - Ordinary member deregistration — [`Broker.deregisterMember`](lean/Spec/Broker.lean)
 - Joined active member lookup — [`Broker.getMember`](lean/Spec/Broker.lean)
-- Selected activity age — [`Broker.memberActivity`](lean/Spec/Broker.lean)
+- Selected outgoing and incoming creation timestamps — [`Broker.memberActivity`](lean/Spec/Broker.lean)
 - Active roster — [`Broker.listMembers`](lean/Spec/Broker.lean)
 
 #### Messaging
@@ -111,7 +111,7 @@ Follow a command from parsing through its broker, multiplexer and runtime operat
 - Queue head and empty queue — [`Messaging.Select`](lean/Spec/Messaging.lean)
 - Reservation and accounting histories — [`Messaging.Reachable`](lean/Spec/Messaging.lean)
 - Exclusive reservation — [`Messaging.reservation_unique`](lean/Spec/Messaging.lean)
-- Attempt bound per part — [`Messaging.at_most_one_attempt`](lean/Spec/Messaging.lean)
+- Attempt bound per message — [`Messaging.at_most_one_attempt`](lean/Spec/Messaging.lean)
 - Delivery guarantee for a sent row — [`Messaging.sent_delivered`](lean/Spec/Messaging.lean)
 
 #### Broker errors
@@ -234,10 +234,6 @@ Every command follows the same path through argument parsing, validation and dis
 
 - List result — [`Cli.Fleet.listResult`](lean/Spec/Cli/Fleet.lean)
 
-##### `fleet show`
-
-- Show result — [`Cli.Fleet.showResult`](lean/Spec/Cli/Fleet.lean)
-
 ##### `fleet delete`
 
 - Fleet teardown, deregistration and signal handling during cleanup — [`Cli.Fleet.delete`](lean/Spec/Cli/Fleet.lean)
@@ -314,7 +310,7 @@ The [ordinary input dispatch](#member-prompt) covers both prompts and native exe
 
 ##### `member capture`
 
-- Capture on the registered server, output rendering and digest — [`Cli.Control.captureMember`](lean/Spec/Cli/Control.lean)
+- Capture on the registered server, content rendering and capture time — [`Cli.Control.captureMember`](lean/Spec/Cli/Control.lean)
 
 #### Runtime presentation
 
@@ -373,7 +369,6 @@ The [ordinary input dispatch](#member-prompt) covers both prompts and native exe
 
 #### Formatter helper semantics
 
-- Idle units — [`Formatting.idle`](lean/Spec/Formatting.lean)
 
 ##### Quoted text
 
@@ -436,10 +431,12 @@ The [ordinary input dispatch](#member-prompt) covers both prompts and native exe
 
 #### Push notifications
 
-The inbox retains the full event. The PTY carries its identifiers and kind in one notification. Verify the envelope and the original database association through `event show --json` before using the durable action. Ordinary messages retain their usual fitting rules, including text identical to an event.
+Each ordinary message produces one notification. Use `body: ` followed by the complete rendered text when the envelope and text fit the live editor, framing and 512-scalar limit. Otherwise use the exact tag `fetch` and retrieve `message.text` immediately with `cafleet message show MESSAGE_ID --json` in the original database. Verify both endpoints and the message ID before handling it once. Failed or mismatched lookups remain retryable.
+
+The inbox retains the full runtime event. Its notification carries compact identifiers and kind. Verify the envelope and the original database association through `event show --json` before using the durable action. A reference that cannot fit waits for a larger editor.
 
 - Envelope and message identity — [`Agent.parseEnvelope`](lean/Spec/Agent.lean)
-- Body and multipart syntax — [`Agent.parsePreview`](lean/Spec/Agent.lean)
+- Inline body and fetch syntax — [`Agent.parsePreview`](lean/Spec/Agent.lean)
 
 #### Multiplexer context
 
@@ -880,31 +877,28 @@ A queued reply describes admission even if the receipt has since advanced. Keep 
 - Literal reply preservation — [`Runner.resolve_literal_coherent`](lean/Spec/Runner/Coherence.lean)
 - Reachable reservation coherence — [`Runner.Reachable.reservation_coherent`](lean/Spec/Runner/Coherence.lean)
 - Inbox and occupied-slot deadlines — [`Runner.schedule`](lean/Spec/Runner/Timing.lean)
-- Bound event reference and ordinary multipart fitting — [`Runner.planNotification`](lean/Spec/Runner/Notification.lean)
+- Bound event references and selection of inline text or fetch — [`Runner.planNotification`](lean/Spec/Runner/Notification.lean)
 - Literal request from the saved offset — [`Runner.ActiveWrite.request`](lean/Spec/Runner/Write.lean)
 - Notification admission and fit in verified empty chat — [`Runner.Editor.Inspection.notificationInsertion`](lean/Spec/Runner/Editor.lean)
 
 ###### Notification submission and release
 
-Require the staged literal or its verified paste representation before automatic Enter. An editor-affecting input or confirmed content conflict revokes that authority for the part. After submission, wait for fresh verified empty chat before advancing.
+Require the staged literal or its verified paste representation before automatic Enter. An editor-affecting input or confirmed content conflict revokes that authority for the notification. After submission, wait for fresh verified empty chat before advancing.
 
 - Resume after observing fresh child output — [`Runner.resizeOutputCurrent_after_child`](lean/Spec/Runner/Resize.lean)
 
-- Constrain every successor of an accepted prefix or release trace — [`Runner.Multipart.accepted_successor`](lean/Spec/Runner/Multipart.lean)
-- Check before-submit trace and construct its acceptance proof — [`Runner.Multipart.verifyBeforeSubmit`](lean/Spec/Runner/Multipart.lean)
-- Check either whole history and construct its acceptance proof — [`Runner.Multipart.verify`](lean/Spec/Runner/Multipart.lean)
-- Check either release turn against the reachable common state — [`Runner.Multipart.verifyRelease`](lean/Spec/Runner/Multipart.lean)
+- Commit notification accounting before automatic submission — [`Runner.NotificationTrace.accounting_before_submission`](lean/Spec/Runner/NotificationTrace.lean)
 - Verified empty editor after submission — [`Runner.Editor.Inspection.cleared`](lean/Spec/Runner/Editor.lean)
 
 ###### Message accounting
 
 - Exactly one zero-wait transaction in a due turn — [`Runner.pending_accounting_exact`](lean/Spec/Runner.lean)
 - Required accounting in composed effects — [`Runner.pending_accounting_evaluate`](lean/Spec/Runner.lean)
-- Multipart crash after submission and editor clearance — [`Runner.Crash.multipart_crash_retirement`](lean/Spec/Runner/Crash.lean)
-- Takeover after possible first write with zero recorded parts — [`Runner.Crash.takeover_zero_recorded_parts`](lean/Spec/Runner/Crash.lean)
+- Retire a reserved notification after a crash — [`Runner.Crash.notification_crash_retirement`](lean/Spec/Runner/Crash.lean)
+- Takeover after a possible notification write — [`Runner.Crash.takeover_reserved_attempt`](lean/Spec/Runner/Crash.lean)
 - Required zero-wait accounting request — [`Runner.accountingRequest`](lean/Spec/Runner.lean)
 - Accounting outcome and durable rows — [`Runner.applyAccounting`](lean/Spec/Runner.lean)
-- Progress accounting and sent settlement — [`Queue.complete`](lean/Spec/Queue.lean)
+- Complete write accounting and sent settlement — [`Queue.complete`](lean/Spec/Queue.lean)
 - Teardown retirement — [`Queue.retire`](lean/Spec/Queue.lean)
 
 ##### Composer diagnostics
@@ -1005,7 +999,7 @@ SQLite files use application ID `1128351299`. The tables below list columns in s
 
 - SQLite file classification — [`Storage.classify`](lean/Spec/Storage.lean)
 - Initialization decision under the write lock — [`Storage.initializeSchema`](lean/Spec/Storage.lean)
-- Physical preview counter and timestamp checks — [`Storage.previewConstraint`](lean/Spec/Storage.lean)
+- Reservation timestamp constraint — [`Storage.previewConstraint`](lean/Spec/Storage.lean)
 
 ### `members`
 
@@ -1016,7 +1010,6 @@ A member belongs to one fleet. Index the roster by fleet and status.
 | `member_id` | integer | Auto-incrementing primary key |
 | `fleet_id` | integer | References `fleets` |
 | `name` | text | — |
-| `description` | text | — |
 | `status` | text | — |
 | `registered_at` | text | — |
 
@@ -1084,7 +1077,7 @@ A runner process and its start time identify one session. Each fleet binds at mo
 
 ### `messages`
 
-Index each sender’s and recipient’s history by creation time. Order queued messages for a recipient by creation time and then message ID. Both preview counters store integers starting at zero. The written count lies between zero and the total. A positive total requires a queued message and a reservation timestamp. A zero total has no reservation timestamp. Each recipient has at most one reservation.
+Index each sender’s and recipient’s history by creation time. Serve a recipient’s reserved message first, then other queued messages by creation time and message ID. A non-null reservation timestamp requires a queued message. A partial unique index permits one reservation per recipient.
 
 | Column | Type | Constraints |
 |---|---|---|
@@ -1095,8 +1088,6 @@ Index each sender’s and recipient’s history by creation time. Order queued m
 | `status_state` | text | `queued`, `sent`, `uncertain` |
 | `status_timestamp` | text | — |
 | `text` | text | — |
-| `preview_total` | integer | Default 0 |
-| `preview_written` | integer | Default 0 |
 | `preview_reserved_at` | text? | — |
 
 ### `runtime_database_identity`
@@ -1253,7 +1244,7 @@ The [obligation checker](lean/Verify.lean) pairs theorem names with independent 
 - Preservation of write identity and request order across a runner step — [`Runner.Reachable.step_lineage`](lean/Spec/Runner/Message/History.lean)
 - Fixed timestamp ranks and owner identities for a complete history — [`Runner.MessageProjection.forHistory`](lean/Spec/Runner/Message/History.lean)
 - Projected recipient trace under a common timestamp domain — [`Runner.Reachable.projected`](lean/Spec/Runner/Message/History.lean)
-- At most one potentially effective attempt per message part — [`Runner.message_attempt_bound`](lean/Spec/Runner/Message/History.lean)
+- At most one potentially effective attempt per message — [`Runner.message_attempt_bound`](lean/Spec/Runner/Message/History.lean)
 
 ##### Queue order and timestamp coverage
 
@@ -1326,7 +1317,7 @@ The [obligation checker](lean/Verify.lean) pairs theorem names with independent 
 
 ##### Message views and attempt counts
 
-- Earlier effective writes for a part and request group — [`Runner.messageAttemptSeen`](lean/Spec/Runner/MessagingProjection.lean)
+- Earlier effective writes for a message and request group — [`Runner.messageAttemptSeen`](lean/Spec/Runner/MessagingProjection.lean)
 - Rank-projected queue and phase — [`Runner.MessageView.ofRows`](lean/Spec/Runner/MessagingProjection.lean)
 - Queue and phase projection from Runner state — [`Runner.MessageProjection.view`](lean/Spec/Runner/MessagingProjection.lean)
 - Journal projection into the retained model — [`Runner.messaging_projection`](lean/Spec/Runner/MessagingProjection.lean)
@@ -1335,7 +1326,7 @@ The [obligation checker](lean/Verify.lean) pairs theorem names with independent 
 
 ##### Changes to a reservation
 
-- Projection of durable part progress — [`Runner.MessageMove.account`](lean/Spec/Runner/MessagingProjection.lean)
+- Projection of durable write accounting — [`Runner.MessageMove.account`](lean/Spec/Runner/MessagingProjection.lean)
 - Release after zero progress — [`Runner.MessageMove.release`](lean/Spec/Runner/MessagingProjection.lean)
 - Abstract message microstep — [`Runner.MessageMove`](lean/Spec/Runner/MessagingProjection.lean)
 - Reservation microstep — [`Runner.MessageMove.reserve`](lean/Spec/Runner/MessagingProjection.lean)

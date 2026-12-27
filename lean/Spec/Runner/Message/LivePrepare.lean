@@ -91,7 +91,7 @@ private theorem prepareInbox_notification (state : State) (turn : Turn) (live : 
     forwardHuman closed turn else (closed, [])).1
   let drained := (drainInbox forwarded turn).1
   let started := (beginInboxStatus drained turn).1
-  let scheduled := schedule started.deadlines (started.occupied.map (·.part)) turn.now turn.service
+  let scheduled := schedule started.deadlines (started.occupied.map (·.target)) turn.now turn.service
   let timed := { started with deadlines := scheduled.2 }
   let editor := inspectEditor timed
   let inspected := inspectOccupied timed scheduled.1 editor

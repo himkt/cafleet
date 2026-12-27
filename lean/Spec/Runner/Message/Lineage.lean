@@ -2,11 +2,11 @@ import Spec.Runner.Message.Requests
 
 namespace Runner
 
-def State.previewPart (state : State) (reservation : Queue.Reservation) : MessagePart :=
-  ⟨⟨state.scenario.owner.database, reservation.recipient⟩, reservation.id, (reservation.written + 1).toNat⟩
+def State.previewTarget (state : State) (reservation : Queue.Reservation) : MessageTarget :=
+  ⟨⟨state.scenario.owner.database, reservation.recipient⟩, reservation.id⟩
 
-def State.previewSeen (state : State) (part : MessagePart) (channel attempt : Nat) : Bool :=
-  messageAttemptSeen part state.writes ⟨⟨channel, 0⟩, ⟨.message part, .literal, attempt, 0, []⟩, .noIO⟩
+def State.previewSeen (state : State) (notificationDestination : MessageTarget) (channel attempt : Nat) : Bool :=
+  messageAttemptSeen notificationDestination state.writes ⟨⟨channel, 0⟩, ⟨.message notificationDestination, .literal, attempt, 0, []⟩, .noIO⟩
 
 structure LiteralPin (active : Notification) (write : WriteRequest) : Prop where
   target : write.target = active.write.target
@@ -16,11 +16,11 @@ structure LiteralPin (active : Notification) (write : WriteRequest) : Prop where
   bytes : write.bytes = active.write.literal.bytes.drop active.write.offset
 
 @[spec_entry, guide_entry] def MessageWriteOrder (state : State) : Prop :=
-  ∀ record ∈ state.writes, ∀ part, record.request.target = .message part →
+  ∀ record ∈ state.writes, ∀ notificationDestination, record.request.target = .message notificationDestination →
     record.request.attempt ≤ record.requestId.occurrence ∧ record.requestId.precedes state.nextId
 
 def AwaitingMessageOrder (state : State) : Prop :=
-  ∀ id write part, (id, Request.ptyWrite write) ∈ state.awaiting → write.target = .message part →
+  ∀ id write notificationDestination, (id, Request.ptyWrite write) ∈ state.awaiting → write.target = .message notificationDestination →
     write.attempt ≤ id.occurrence ∧ id.invocation = state.requestChannel ∧ id.occurrence < state.occurrence
 
 @[spec_entry] structure MessageLineage (state : State) : Prop where
@@ -28,26 +28,26 @@ def AwaitingMessageOrder (state : State) : Prop :=
     frozen.reservation.recipient = state.scenario.recipient ∧ Queue.validate state.queued frozen.reservation = .ok ()
   pendingOwner : ∀ pending, state.pending = some pending → pending.owner = state.scenario.owner
   activeTarget : ∀ active, state.notification = some active →
-    active.write.target = .message (state.previewPart active.reservation)
+    active.write.target = .message (state.previewTarget active.reservation)
   activeEffect : ∀ active, state.notification = some active →
-    active.effective = state.previewSeen (state.previewPart active.reservation) state.requestChannel active.write.attempt
+    active.effective = state.previewSeen (state.previewTarget active.reservation) state.requestChannel active.write.attempt
   activeProgress : ∀ active, state.notification = some active → 0 < active.write.offset → active.effective = true
-  awaitingLiteral : ∀ id write part, (id, Request.ptyWrite write) ∈ state.awaiting →
-    write.target = .message part → write.stage = .literal →
+  awaitingLiteral : ∀ id write notificationDestination, (id, Request.ptyWrite write) ∈ state.awaiting →
+    write.target = .message notificationDestination → write.stage = .literal →
     ∃ active, state.notification = some active ∧ state.literalAuthority id active ∧
       id.invocation = state.requestChannel ∧ LiteralPin active write
-  awaitingKey : ∀ id write part, (id, Request.ptyWrite write) ∈ state.awaiting →
-    write.target = .message part → (write.stage = .closePaste ∨ write.stage = .submit) →
-    state.previewSeen part id.invocation write.attempt = true
-  closingSeen : ∀ closing part, state.closing = some closing → closing.target = .message part →
-    state.previewSeen part state.requestChannel closing.attempt = true
-  enterSeen : ∀ enter, state.enter = some enter → state.previewSeen enter.part state.requestChannel enter.attempt = true
+  awaitingKey : ∀ id write notificationDestination, (id, Request.ptyWrite write) ∈ state.awaiting →
+    write.target = .message notificationDestination → (write.stage = .closePaste ∨ write.stage = .submit) →
+    state.previewSeen notificationDestination id.invocation write.attempt = true
+  closingSeen : ∀ closing notificationDestination, state.closing = some closing → closing.target = .message notificationDestination →
+    state.previewSeen notificationDestination state.requestChannel closing.attempt = true
+  enterSeen : ∀ enter, state.enter = some enter → state.previewSeen enter.target state.requestChannel enter.attempt = true
   awaitingOrder : AwaitingMessageOrder state
-  awaitingStage : ∀ id write part, (id, Request.ptyWrite write) ∈ state.awaiting →
-    write.target = .message part → write.stage = .literal ∨ write.stage = .closePaste ∨ write.stage = .submit
-  singleLiteral : ∀ id first otherId other firstPart otherPart,
+  awaitingStage : ∀ id write notificationDestination, (id, Request.ptyWrite write) ∈ state.awaiting →
+    write.target = .message notificationDestination → write.stage = .literal ∨ write.stage = .closePaste ∨ write.stage = .submit
+  singleLiteral : ∀ id first otherId other firstDestination otherDestination,
     (id, Request.ptyWrite first) ∈ state.awaiting → (otherId, Request.ptyWrite other) ∈ state.awaiting →
-    first.target = .message firstPart → other.target = .message otherPart →
+    first.target = .message firstDestination → other.target = .message otherDestination →
     first.stage = .literal → other.stage = .literal → id = otherId ∧ first = other
   messageWriteOrder : MessageWriteOrder state
 
@@ -65,15 +65,15 @@ structure LineageFrame (before after : State) : Prop where
   channel : after.requestChannel = before.requestChannel
   occurrence : before.occurrence ≤ after.occurrence
   writes : ∃ added, after.writes = before.writes ++ added ∧
-    ∀ record ∈ added, ∀ part, record.request.target ≠ .message part
+    ∀ record ∈ added, ∀ notificationDestination, record.request.target ≠ .message notificationDestination
 
-theorem messageAttemptSeen_unrelated (part : MessagePart) (before added : List WriteRecord) (record : WriteRecord)
+theorem messageAttemptSeen_unrelated (notificationDestination : MessageTarget) (before added : List WriteRecord) (record : WriteRecord)
     (unrelated : ∀ entry ∈ added, ∀ target, entry.request.target ≠ .message target) :
-    messageAttemptSeen part (before ++ added) record = messageAttemptSeen part before record := by
+    messageAttemptSeen notificationDestination (before ++ added) record = messageAttemptSeen notificationDestination before record := by
   induction added generalizing before with
   | nil => simp only [List.append_nil]
   | cons first rest induction =>
-    have omitted : messageTarget part.recipient part.message part.part first.request.target = false := by
+    have omitted : messageTarget notificationDestination.key notificationDestination.id first.request.target = false := by
       cases target : first.request.target with
       | message key => exact False.elim (unrelated first List.mem_cons_self key target)
       | ordinary _ _ | permission _ _ | human => rfl
@@ -83,21 +83,21 @@ theorem messageAttemptSeen_unrelated (part : MessagePart) (before added : List W
 theorem MessageLineage.reframe {before after : State} (lineage : MessageLineage before)
     (frame : LineageFrame before after) : MessageLineage after := by
   obtain ⟨added, addedWrites, unrelated⟩ := frame.writes
-  have seen (part : MessagePart) (channel attempt : Nat) :
-      after.previewSeen part channel attempt = before.previewSeen part channel attempt := by
+  have seen (notificationDestination : MessageTarget) (channel attempt : Nat) :
+      after.previewSeen notificationDestination channel attempt = before.previewSeen notificationDestination channel attempt := by
     unfold State.previewSeen
     rw [addedWrites]
-    exact messageAttemptSeen_unrelated part before.writes added _ unrelated
-  have part (reservation : Queue.Reservation) : after.previewPart reservation = before.previewPart reservation := by
-    simp only [State.previewPart, frame.owner]
+    exact messageAttemptSeen_unrelated notificationDestination before.writes added _ unrelated
+  have notificationDestination (reservation : Queue.Reservation) : after.previewTarget reservation = before.previewTarget reservation := by
+    simp only [State.previewTarget, frame.owner]
   have authority (id : RequestId) (active : Notification) :
       after.literalAuthority id active ↔ before.literalAuthority id active := by
     simp only [State.literalAuthority, State.authorityFor, frame.authorities, frame.owner, frame.queued]
   constructor
   · simpa only [frame.frozen, frame.recipient, frame.queued] using lineage.frozenValid
   · simpa only [frame.pending, frame.owner] using lineage.pendingOwner
-  · simpa only [frame.notification, part] using lineage.activeTarget
-  · simpa only [frame.notification, seen, part, frame.channel] using lineage.activeEffect
+  · simpa only [frame.notification, notificationDestination] using lineage.activeTarget
+  · simpa only [frame.notification, seen, notificationDestination, frame.channel] using lineage.activeEffect
   · simpa only [frame.notification] using lineage.activeProgress
   · intro id write target member addressed stage
     obtain ⟨active, installed, pinned, channel, raw⟩ := lineage.awaitingLiteral id write target
@@ -116,8 +116,8 @@ theorem MessageLineage.reframe {before after : State} (lineage : MessageLineage 
     exact ⟨attempt, by simpa only [frame.channel] using channel, Nat.lt_of_lt_of_le occurrence frame.occurrence⟩
   · intro id write target member addressed
     exact lineage.awaitingStage id write target (frame.awaiting _ member) addressed
-  · intro id first otherId other firstPart otherPart firstMem otherMem firstTarget otherTarget firstStage otherStage
-    exact lineage.singleLiteral id first otherId other firstPart otherPart
+  · intro id first otherId other firstDestination otherDestination firstMem otherMem firstTarget otherTarget firstStage otherStage
+    exact lineage.singleLiteral id first otherId other firstDestination otherDestination
       (frame.awaiting _ firstMem) (frame.awaiting _ otherMem) firstTarget otherTarget firstStage otherStage
   · intro record member target addressed
     rw [addedWrites, List.mem_append] at member
@@ -134,15 +134,15 @@ theorem MessageLineage.filterAwaiting {state : State} (lineage : MessageLineage 
     fun _ member => (List.mem_filter.mp member).1, rfl, rfl, Nat.le_refl _, ⟨[], by simp, by simp⟩⟩
 
 theorem MessageLineage.consumeLiteral {state : State} (lineage : MessageLineage state)
-    {id : RequestId} {write : WriteRequest} {part : MessagePart}
+    {id : RequestId} {write : WriteRequest} {notificationDestination : MessageTarget}
     (pending : (id, Request.ptyWrite write) ∈ state.awaiting)
-    (target : write.target = .message part) (stage : write.stage = .literal) :
-    ∀ otherId other otherPart,
+    (target : write.target = .message notificationDestination) (stage : write.stage = .literal) :
+    ∀ otherId other otherDestination,
       (otherId, Request.ptyWrite other) ∈ state.awaiting.filter (· != (id, Request.ptyWrite write)) →
-      other.target = .message otherPart → other.stage ≠ .literal := by
-  intro otherId other otherPart listed addressed literal
+      other.target = .message otherDestination → other.stage ≠ .literal := by
+  intro otherId other otherDestination listed addressed literal
   obtain ⟨present, remains⟩ := List.mem_filter.mp listed
-  obtain ⟨sameId, sameWrite⟩ := lineage.singleLiteral id write otherId other part otherPart
+  obtain ⟨sameId, sameWrite⟩ := lineage.singleLiteral id write otherId other notificationDestination otherDestination
     pending present target addressed stage literal
   subst otherId
   subst other
@@ -163,7 +163,7 @@ theorem create_messageLineage {scenario : Scenario} {state : State} (created : c
       cases created
       constructor <;> simp [AwaitingMessageOrder, MessageWriteOrder]
 
-attribute [spec_entry] State.previewPart State.previewSeen LiteralPin LineageFrame MessageLineage.reframe
+attribute [spec_entry] State.previewTarget State.previewSeen LiteralPin LineageFrame MessageLineage.reframe
   MessageLineage.filterAwaiting create_messageLineage
 
 end Runner

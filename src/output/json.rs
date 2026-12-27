@@ -15,8 +15,7 @@ pub(crate) fn placement(row: &Placement) -> Value {
 }
 
 pub(crate) fn member(row: &MemberRecord) -> Value {
-    json!({"member_id":row.member_id,"name":row.name,"description":row.description,
-        "status":row.status.as_str(),"registered_at":row.registered_at,
+    json!({"member_id":row.member_id,"name":row.name,"registered_at":row.registered_at,
         "kind":row.kind.as_str(),
         "placement":placement(&row.placement),
         "runtime":row.runtime.as_ref().map(runtime_snapshot)})
@@ -57,7 +56,7 @@ pub(crate) fn input_operation(row: &crate::broker::runtime::InputOperation) -> V
 pub(crate) fn member_activity(row: &MemberActivity) -> Value {
     json!({"member_id":row.member.member_id,"name":row.member.name,
         "kind":row.member.kind.as_str(),"placement":placement(&row.member.placement),
-        "last_sent":row.last_sent,"last_recv":row.last_recv,"idle":row.idle})
+        "last_sent":row.last_sent,"last_recv":row.last_recv})
 }
 
 pub(crate) fn message(row: &MessageRecord) -> Value {
@@ -78,8 +77,6 @@ pub(crate) fn member_input(row: &super::MemberInputReceipt<'_>) -> Value {
         MemberInput::Exec(command) => {
             result["coding_agent"] = json!(row.coding_agent);
             result["command"] = json!(command);
-            result["dispatched"] =
-                json!(row.delivery.status == crate::broker::runtime::DeliveryStatus::Submitted);
         }
     }
     result["input_id"] = json!(row.input_id);
@@ -93,15 +90,9 @@ pub(crate) fn member_capture(
     lines: i64,
     content: &str,
     captured_at: &str,
-    content_sha256: &str,
 ) -> Value {
     json!({"member_id":member_id,"pane_id":pane_id,"lines":lines,
-        "content":content,"captured_at":captured_at,"content_sha256":content_sha256})
-}
-
-pub(crate) fn fleet(row: &FleetRecord) -> Value {
-    json!({"fleet_id":row.fleet_id, "name":row.name, "created_at":row.created_at,
-        "deleted_at":row.deleted_at, "director_member_id":row.director_member_id})
+        "content":content,"captured_at":captured_at})
 }
 
 pub(crate) fn fleet_summary(row: &FleetSummary) -> Value {

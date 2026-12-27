@@ -8,57 +8,26 @@ private theorem reserve_result {rows stored : List Storage.MessageRow} {reservat
     Queue.validate stored reservation = .ok () ∧
       ∀ row ∈ Messaging.sqlQueue reservation.recipient stored,
         ∃ original ∈ Messaging.sqlQueue reservation.recipient rows, row.createdAt = original.createdAt := by
-  have progress : 0 < reservation.total ∧ reservation.written = 0 := by
-    by_cases h : reservation.written < 0 ∨ reservation.total ≤ reservation.written ∨ reservation.written ≠ 0
-    · rcases h with negative | over | nonzero
-      · simp [Queue.reserve, Queue.checkProgress, negative] at written <;> cases written
-      · simp [Queue.reserve, Queue.checkProgress, over] at written <;> cases written
-      · simp [Queue.reserve, Queue.checkProgress, nonzero] at written <;> cases written
-    · omega
-  obtain ⟨positive, zero⟩ := progress
-  have check : Queue.checkProgress reservation true = .ok () := by
-    simp [Queue.checkProgress, zero, Int.not_le.mpr positive]
-  cases head : Messaging.sqlHead reservation.recipient rows with
-  | none =>
-    simp only [Queue.reserve, check, head] at written
-    cases written
-  | some original =>
-    have selected := Messaging.sqlHead_agrees reservation.recipient rows
-    rw [head] at selected
-    have queued : original ∈ rows ∧ original.recipient = reservation.recipient ∧ original.status = "queued" := by
-      simpa [Messaging.sqlQueue, Messaging.queuedFor] using selected.1
-    have identity : original.id = reservation.id ∧ original.previewTotal = 0 ∧ original.previewWritten = 0 := by
-      by_cases known : original.id = reservation.id ∧ original.previewTotal = 0 ∧ original.previewWritten = 0
-      · exact known
-      have invalid : (original.id != reservation.id || original.previewTotal != 0 ||
-          original.previewWritten != 0) = true := by
-        have : (¬original.id = reservation.id ∨ ¬original.previewTotal = 0) ∨
-            ¬original.previewWritten = 0 := by grind
-        simpa using this
-      simp only [Queue.reserve, check, head, invalid, ↓reduceIte] at written
-      cases written
-    let reserved := { original with
-      previewTotal := reservation.total, previewReservedAt := some reservation.reservedAt }
-    have replaced : Queue.replace rows reserved = stored := by
-      have ok : (original.id != reservation.id || original.previewTotal != 0 || original.previewWritten != 0) =
-          false := by simp [identity.1, identity.2.1, identity.2.2]
-      simp only [Queue.reserve, check, head, ok, Bool.false_eq_true, ↓reduceIte] at written
-      exact Except.ok.inj written
-    have membership : reserved ∈ Messaging.sqlQueue reservation.recipient stored := by
-      rw [← replaced]
-      exact List.mem_filter.mpr
-        ⟨List.mem_map.mpr ⟨original, queued.1, by simp [reserved]⟩, (List.mem_filter.mp selected.1).2⟩
-    refine ⟨Queue.validate_of_reserved_row (Queue.reserve_preserves_snapshot reservation before written)
-      membership (by simp [Queue.matchesReservation, reserved, identity.1, queued.2.1, identity.2.2, zero])
-      (by omega) (by omega), ?_⟩
-    intro row member
-    rw [← replaced] at member
-    obtain ⟨rowIn, rowQueued⟩ := List.mem_filter.mp member
-    obtain ⟨old, oldIn, rfl⟩ := List.mem_map.mp rowIn
-    by_cases same : old.id = original.id
-    · exact ⟨original, selected.1, by simp [same, reserved]⟩
-    · exact ⟨old, List.mem_filter.mpr ⟨oldIn, by simpa [same, reserved] using rowQueued⟩,
-        by simp [same, reserved]⟩
+  obtain ⟨original, head, identity, _, replaced⟩ := Queue.reserve_result written
+  have selected := Messaging.sqlHead_agrees reservation.recipient rows
+  rw [head] at selected
+  have queued : original ∈ rows ∧ original.recipient = reservation.recipient ∧ original.status = "queued" := by
+    simpa [Messaging.sqlQueue, Messaging.queuedFor] using selected.1
+  let reserved := { original with previewReservedAt := some reservation.reservedAt }
+  have membership : reserved ∈ Messaging.sqlQueue reservation.recipient stored := by
+    rw [replaced]
+    exact List.mem_filter.mpr
+      ⟨List.mem_map.mpr ⟨original, queued.1, by simp [reserved]⟩, (List.mem_filter.mp selected.1).2⟩
+  refine ⟨Queue.validate_of_reserved_row (Queue.reserve_preserves_snapshot reservation before written)
+    membership (by simp [Queue.matchesReservation, reserved, identity, queued.2.1]), ?_⟩
+  intro row member
+  rw [replaced] at member
+  obtain ⟨rowIn, rowQueued⟩ := List.mem_filter.mp member
+  obtain ⟨old, oldIn, rfl⟩ := List.mem_map.mp rowIn
+  by_cases same : old.id = original.id
+  · exact ⟨original, selected.1, by simp [same]⟩
+  · exact ⟨old, List.mem_filter.mpr ⟨oldIn, by simpa [same, reserved] using rowQueued⟩,
+      by simp [same]⟩
 
 private theorem requestReserve_messageLineage (state : State) (turn : Turn) (reservation : Queue.Reservation)
     (lineage : MessageLineage state) :
@@ -80,20 +49,20 @@ private theorem requestReserve_messageLineage (state : State) (turn : Turn) (res
     activeTarget := lineage.activeTarget
     activeEffect := lineage.activeEffect
     activeProgress := lineage.activeProgress
-    awaitingLiteral := fun id write part found => lineage.awaitingLiteral id write part (existing id write found)
-    awaitingKey := fun id write part found => lineage.awaitingKey id write part (existing id write found)
+    awaitingLiteral := fun id write startLiteralLineage found => lineage.awaitingLiteral id write startLiteralLineage (existing id write found)
+    awaitingKey := fun id write startLiteralLineage found => lineage.awaitingKey id write startLiteralLineage (existing id write found)
     closingSeen := lineage.closingSeen
     enterSeen := lineage.enterSeen
     awaitingOrder := by
-      intro id write part found target
-      obtain ⟨attempt, channel, occurrence⟩ := lineage.awaitingOrder id write part (existing id write found) target
+      intro id write startLiteralLineage found target
+      obtain ⟨attempt, channel, occurrence⟩ := lineage.awaitingOrder id write startLiteralLineage (existing id write found) target
       exact ⟨attempt, channel, Nat.lt_succ_of_lt occurrence⟩
-    awaitingStage := fun id write part found => lineage.awaitingStage id write part (existing id write found)
-    singleLiteral := fun id first otherId other firstPart otherPart found also =>
-      lineage.singleLiteral id first otherId other firstPart otherPart (existing id first found) (existing otherId other also)
+    awaitingStage := fun id write startLiteralLineage found => lineage.awaitingStage id write startLiteralLineage (existing id write found)
+    singleLiteral := fun id first otherId other firstDestination otherDestination found also =>
+      lineage.singleLiteral id first otherId other firstDestination otherDestination (existing id first found) (existing otherId other also)
     messageWriteOrder := by
-      intro record found part target
-      obtain ⟨attempt, older | ⟨channel, occurrence⟩⟩ := lineage.messageWriteOrder record found part target
+      intro record found startLiteralLineage target
+      obtain ⟨attempt, older | ⟨channel, occurrence⟩⟩ := lineage.messageWriteOrder record found startLiteralLineage target
       · exact ⟨attempt, .inl older⟩
       · exact ⟨attempt, .inr ⟨channel, Nat.lt_succ_of_lt occurrence⟩⟩ }
 
@@ -112,8 +81,8 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
   activeTarget := lineage.activeTarget
   activeEffect := lineage.activeEffect
   activeProgress := lineage.activeProgress
-  awaitingLiteral id write part found target stage :=
-    (lineage.noAwaitingLiteral inactive id write part found target stage).elim
+  awaitingLiteral id write startLiteralLineage found target stage :=
+    (lineage.noAwaitingLiteral inactive id write startLiteralLineage found target stage).elim
   awaitingKey := lineage.awaitingKey
   closingSeen := lineage.closingSeen
   enterSeen := lineage.enterSeen
@@ -124,9 +93,9 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
 
 @[spec_entry] theorem startNotification_messageLineage (state : State) (turn : Turn) (editor : Editor.Inspection)
     (lineage : MessageLineage state) (idleAccounting : state.pending = none) (idle : state.notification = none)
-    (part : ∀ (ready : State) (frozen : FrozenNotification) (insertion : String),
+    (startLiteralLineage : ∀ (ready : State) (frozen : FrozenNotification) (insertion : String),
       MessageLineage ready → ready.frozen = some frozen → ready.pending = none → ready.notification = none →
-      MessageLineage (startPart ready turn frozen insertion).1) :
+      MessageLineage (startLiteral ready turn frozen insertion).1) :
     MessageLineage (startNotification state turn editor).1 := by
   unfold startNotification
   simp only [Id.run, Pure.pure]
@@ -135,12 +104,7 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
   split
   · exact lineage
   split
-  · rename_i frozen present
-    split
-    · split
-      · exact part state frozen _ lineage present idleAccounting idle
-      · exact lineage
-    · exact lineage
+  · exact lineage
   · split
     · rename_i id selected
       split
@@ -152,7 +116,7 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
         · rename_i plan planned
           split
           · rename_i insertion inserted
-            let reservation : Queue.Reservation := ⟨row.recipient, row.id, plan.parts.length, 0, turn.previewReservationStamp⟩
+            let reservation : Queue.Reservation := ⟨row.recipient, row.id, turn.previewReservationStamp⟩
             let sent := request state turn (.reserve state.scenario.owner reservation)
             have issued := requestReserve_messageLineage state turn reservation lineage
             split
@@ -171,7 +135,7 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
                   have validated := (reserve_result (state.queueSnapshot reservation.recipient) committed).1
                   have secured : MessageLineage next := installedReserve_messageLineage issued idle recipient validated
                   split
-                  · exact part _ frozen insertion secured.journal rfl idleAccounting idle
+                  · exact startLiteralLineage _ frozen insertion secured.journal rfl idleAccounting idle
                   · exact (fence_messageLineage secured (secured.noAwaitingLiteral idle)).journal
                 · exact issued
               · exact issued
@@ -209,15 +173,12 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
   split
   · exact unchanged
   split
-  · rename_i frozen present
-    split
-    · split
-      · exact startPart_supported projection state turn frozen _ lineage frontier present idleAccounting idle
-          running live valid database recipient covered
-      · exact unchanged
-    · exact unchanged
-  · have idlePhase : state.messagePhase = .idle := by
-      simp [State.messagePhase, *]
+  · exact unchanged
+  · rename_i frozenGuard
+    have unfrozen : state.frozen = none := by
+      cases present : state.frozen <;> simp_all
+    have idlePhase : state.messagePhase = .idle := by
+      simp [State.messagePhase, running, live, idleAccounting, idle, unfrozen]
     split
     · rename_i id selected
       split
@@ -229,7 +190,7 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
         · rename_i plan planned
           split
           · rename_i insertion inserted
-            let reservation : Queue.Reservation := ⟨row.recipient, row.id, plan.parts.length, 0, turn.previewReservationStamp⟩
+            let reservation : Queue.Reservation := ⟨row.recipient, row.id, turn.previewReservationStamp⟩
             let sent := request state turn (.reserve state.scenario.owner reservation)
             have issued : MessageLineage sent.state ∧ projection.Advance state sent.state :=
               ⟨requestReserve_messageLineage state turn reservation lineage, .frame projection rfl rfl rfl rfl rfl⟩
@@ -269,7 +230,7 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
                       obtain ⟨original, member, stamp⟩ := carried row queued
                       rw [stamp]
                       exact priorCoverage original member
-                    obtain ⟨finished, advanced⟩ := startPart_supported projection _ turn frozen insertion
+                    obtain ⟨finished, advanced⟩ := startLiteral_supported projection _ turn frozen insertion
                       secured.journal nextFrontier rfl idleAccounting idle running live valid database recipient
                       (by
                         intro queuedRow member

@@ -125,14 +125,13 @@ inductive Action where
 
 end Housekeeping
 
-structure MessagePart where
-  recipient : RecipientKey
-  message : Int
-  part : Nat
+structure MessageTarget where
+  key : RecipientKey
+  id : Int
   deriving DecidableEq, Repr
 
 inductive WriteTarget where
-  | message (part : MessagePart)
+  | message (target : MessageTarget)
   | ordinary (key : OperationKey) (inputId : Nat)
   | permission (owner : Lifecycle.Ownership) (event : Nat)
   | human
@@ -331,10 +330,6 @@ inductive Effect where
   | exit (status : Int)
   deriving DecidableEq, Repr
 
-structure PlanningClock where
-  deadline : Nat
-  fitSamples : List Nat
-
 structure PreviewWallStamps where
   reservation : String
   attempt : String
@@ -377,8 +372,6 @@ structure Turn where
   drain : Option DrainInput := none
   resizePending : Bool := false
   resize : Option (Nat × Nat) := none
-  planningPending : Bool := false
-  planningClock : Option PlanningClock := none
   reopen : Option Scenario := none
   submissions : List Submission := []
   receiptControl : Option ReceiptControl := none
@@ -397,7 +390,7 @@ def Turn.previewAttemptStamp (turn : Turn) : String :=
 def Turn.previewCompletionStamp (turn : Turn) : String :=
   (turn.previewWallStamps.map (·.completion)).getD turn.wallStamp
 
-attribute [spec_entry] Scenario RecipientKey OperationKey MessagePart WriteRequest WriteResult
+attribute [spec_entry] Scenario RecipientKey OperationKey MessageTarget WriteRequest WriteResult
   ReceiptMetadata Receipt Receipt.eventReceipt ReceiptRequest Accounting Request RequestId Response Effect
   ReceiptControl ReceiptControlResult
   DrainInput DrainInput.quiescent DirectorHost NativeCapability PreviewWallStamps Turn

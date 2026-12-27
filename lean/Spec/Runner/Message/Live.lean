@@ -71,7 +71,7 @@ private theorem pending_operational {state : State} (operational : NotificationO
 private theorem enter_operational {state : State} (operational : NotificationOperational state)
     (turn : Turn) (due : Due) (editor : Editor.Inspection) :
     NotificationOperational (serviceEnter state turn due editor).1 := by
-  have resolved (part : MessagePart) (write : WriteRequest) (target : write.target = .message part)
+  have resolved (notificationDestination : MessageTarget) (write : WriteRequest) (target : write.target = .message notificationDestination)
       (id : RequestId) (result : WriteResult) :
       NotificationOperational
         (resolveEnter (request state turn (.ptyWrite write) (due := due)).state turn id write result) := by
@@ -83,9 +83,9 @@ private theorem enter_operational {state : State} (operational : NotificationOpe
     unfold resolveEnter
     dsimp only
     split <;> exact operational_frame requested rfl rfl rfl rfl rfl (fun _ found => found)
-  have issued (part : MessagePart) (attempt : Nat) (bytes : List UInt8) :
+  have issued (notificationDestination : MessageTarget) (attempt : Nat) (bytes : List UInt8) :
       NotificationOperational
-        (request state turn (.ptyWrite ⟨.message part, .submit, attempt, 0, bytes⟩) (due := due)).state := by
+        (request state turn (.ptyWrite ⟨.message notificationDestination, .submit, attempt, 0, bytes⟩) (due := due)).state := by
     apply request_operational operational turn _ due
     intro other human same
     have equal := Request.ptyWrite.inj same

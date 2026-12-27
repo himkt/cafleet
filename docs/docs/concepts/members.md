@@ -67,11 +67,11 @@ See the [doctor checks](https://github.com/himkt/cafleet/blob/main/SPEC.md#cafle
 sqlite3 -readonly '/tmp/director-example.db' 'SELECT message_id, from_member_id, status_state, status_timestamp FROM messages WHERE to_member_id = 42 ORDER BY created_at DESC, message_id DESC LIMIT 20;'
 ```
 
-For `waiting_for_clear`, inspect the editor for the staged message. If you resized the pane, wait for chat to repaint first. Compare the full draft with the corresponding part of the stored message and check the native transcript for prior submission. Press Enter from verified chat only when you intend to send everything in the editor.
+For `waiting_for_clear`, inspect the editor for the staged message. If you resized the pane, wait for chat to repaint first. Compare the full draft with the rendered body or fetch notice for the stored message and check the native transcript for prior submission. Press Enter from verified chat only when you intend to send everything in the editor.
 
-To discard a staged notification, replace it with a request to read the original by ID and **submit the request manually**. If the header is gone, submit a request to identify the missing message. Confirm the ID with the sender or the lookup above and check both endpoints before acting. Clearing alone keeps the slot occupied. A fresh empty editor after verified submission lets [delivery resume](director.md#automatic-submission). Use a fresh PTY if the frontend supplies no usable release evidence.
+To discard a staged notification, replace it with a request to read the original by ID and **submit the request manually**. If the header is gone, submit a request to identify the missing message. Confirm the ID with the sender or the lookup above and check both endpoints before acting. Clearing alone keeps the slot occupied. [Delivery resumes](director.md#automatic-submission) once CAFleet has recorded the write and verified a fresh, empty editor after submission. Use a fresh PTY if the frontend supplies no usable release evidence.
 
-For `accounting_pending`, restore write access to the original database and rerun the check. The same PTY owner retries recording automatically while the row remains reserved and queued. Inspect the pane and stored message before submitting the draft or arranging a resend.
+For `accounting_pending`, restore write access to the original database and rerun the check. The same PTY owner retries recording automatically while the row remains reserved and queued. If CAFleet already verified manual submission and saw the editor clear, a successful retry uses that observation to release the slot without another Enter. Inspect the pane and stored message before submitting the draft or arranging a resend.
 
 For `fenced`, inspect the stored message and native pane or transcript, then end or recover the affected runner or Director session through CAFleet to retire any abandoned reservation as `uncertain`. Later queued messages remain in the original database under the original recipient ID. Check them before arranging a resend. A replacement member has a new recipient ID, and a fresh Director launch registers a new fleet. Confirm prior native submission with the transcript.
 
@@ -104,12 +104,12 @@ The runner tracks [one answer per episode](https://github.com/himkt/cafleet/blob
 
 ### Deliver generated input
 
-A successful `cafleet message send` stores the message. The runner waits for earlier explicit input to clear before [automatic submission](director.md#automatic-submission). Once delivery starts, later prompts and commands wait for the last part to clear.
+A successful `cafleet message send` stores the message. The runner waits for earlier explicit input to clear before [automatic submission](director.md#automatic-submission). Once delivery starts, later prompts and commands wait for the notification to clear.
 
 | Message state | Recipient action |
 |---|---|
-| `queued` | Delivery may be in progress. Wait for all parts or recover the original by ID. |
-| `sent` | The PTY accepted the [last part](#pane-size) and CAFleet recorded it. Check any retained draft before submitting or clearing it. |
+| `queued` | Delivery may be in progress. Wait for the notification or recover the original by ID. |
+| `sent` | The PTY accepted the [notification](#pane-size) and CAFleet recorded it. Check any retained draft before submitting or clearing it. |
 | `uncertain` | Check the affected editor and transcript. The runner leaves Enter disarmed and excludes this row from future delivery attempts. |
 
 Follow [Missing replies](#missing-replies) to inspect a message by ID and resolve a missing or retained preview.
@@ -145,15 +145,12 @@ When the rendered body fits, the recipient sees a line like this one.
 [cafleet #42 from #3] resume your work if something was running | body: Review the changes
 ```
 
-Each notification fits the editor and contains at most 512 Unicode scalar values including the header and numbering. Long messages use numbered parts under one ID. A runtime event reference must fit in one part. Enlarge the pane if it cannot fit.
+The full line must fit the editor, the backend's input limit and 512 Unicode scalar values. When a message exceeds any of those limits, the recipient sees one short notice.
 
 ```text
-[cafleet #43 from #3] resume your work if something was running | part: Review the [1/2]
-[cafleet #43 from #3] resume your work if something was running | part:  changes [2/2]
+[cafleet #43 from #3] resume your work if something was running | fetch
 ```
 
-Read the tag after the first ` | `. A `body:` line is complete. For `part:` lines with the same message and sender IDs, remove the repeated prefix and the final space and number, then join the pieces in order. Preserve spaces at the cuts. The example above reads `Review the changes`.
+Read the tag after the first ` | `. A `body: ` prefix introduces the entire rendered message, even when the text itself says `fetch`. For the exact tag `fetch`, immediately run `cafleet message show 43 --json` using the ID in the header. For a non-default database, append the original `--database-url URL`. Check that the returned message ID, sender and recipient match the header and your own member ID. Use `message.text` for the exact body, including newlines, tabs and trailing spaces.
 
-Wait for the full message before acting. If a part is missing, repeated or inconsistent, [retrieve the original](#missing-replies) by ID. If the tail stops arriving, check by ID on the next turn after 30 seconds of silence, or sooner if you need the message. Use the original for exact newlines, tabs and trailing spaces. Ignore late parts after handling the message.
-
-CAFleet sizes all parts before typing and keeps the numbering fixed once delivery begins. If the pane shrinks or the smallest part cannot fit, enlarge it to resume. [Composer geometry](https://github.com/himkt/cafleet/blob/main/SPEC.md#composer-geometry-and-fit) describes how the visible area is measured.
+If lookup fails or the IDs disagree, keep the message pending and [retry in the original database](#missing-replies). Handle each message ID once per database. If even the short notice or a runtime event reference cannot fit, enlarge the pane to resume delivery. See [Composer geometry](https://github.com/himkt/cafleet/blob/main/SPEC.md#composer-geometry-and-fit).

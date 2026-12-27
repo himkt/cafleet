@@ -5,19 +5,13 @@ namespace Runner
 private theorem complete_exists {rows : List Storage.MessageRow} {reservation : Queue.Reservation}
     (validated : Queue.validate rows reservation = .ok ()) (stamp : String) :
     ∃ after, Queue.complete rows reservation stamp = .ok after := by
-  cases progress : Queue.checkProgress reservation false with
+  cases found : Queue.expected rows reservation with
   | error cause =>
-    simp only [Queue.validate, progress] at validated
+    simp only [Queue.validate, found] at validated
     nomatch validated
-  | ok done =>
-    cases done
-    cases found : Queue.expected rows reservation with
-    | error cause =>
-      simp only [Queue.validate, progress, found] at validated
-      nomatch validated
-    | ok row =>
-      simp only [Queue.complete, progress, found]
-      exact ⟨_, rfl⟩
+  | ok row =>
+    simp only [Queue.complete, found]
+    exact ⟨_, rfl⟩
 
 private theorem complete_changes {rows after : List Storage.MessageRow}
     {reservation : Queue.Reservation} {stamp : String}
@@ -26,17 +20,9 @@ private theorem complete_changes {rows after : List Storage.MessageRow}
   intro same
   obtain ⟨timestamp, previous, changed⟩ :=
     Queue.complete_projects [] 0 (fun _ => 0) 0 reservation stamp snapshot completed
-  rcases changed with ⟨_, replaced⟩ | ⟨_, replaced⟩
-  · rw [← same] at replaced
-    have atId := congrFun replaced (reservation.plan 0 (fun _ => 0)).id
-    simp [Messaging.put, previous] at atId
-  · rw [← same] at replaced
-    have atId := congrFun replaced (reservation.plan 0 (fun _ => 0)).id
-    simp only [Messaging.put, ite_true, previous] at atId
-    have progress := congrArg Messaging.Reservation.written
-      (Option.some.inj (congrArg Messaging.Row.reservation (Option.some.inj atId)))
-    simp only [Messaging.Plan.next, Messaging.Plan.part] at progress
-    omega
+  rw [← same] at changed
+  have atId := congrFun changed (reservation.plan 0 (fun _ => 0)).id
+  simp [Messaging.put, previous] at atId
 
 private theorem accountCommit_advance (projection : MessageProjection) (state : State)
     (turn : Turn) (pending : Accounting) (ack : Messaging.Ack) (reply : Response)
@@ -48,7 +34,6 @@ private theorem accountCommit_advance (projection : MessageProjection) (state : 
     (owner : pending.owner = state.scenario.owner) (observed : turn.owner = .verified state.scenario.owner)
     (running : state.status = .running) (live : state.fenced = false)
     (waiting : state.pending = some pending) (notification : state.notification = none)
-    (frozen : ∃ part, state.frozen = some part ∧ part.reservation = pending.reservation)
     (validated : Queue.validate state.queued pending.reservation = .ok ())
     (covered : ∀ row ∈ Messaging.sqlQueue pending.reservation.recipient state.queued,
       row.createdAt ∈ projection.creationTimestamps) :
@@ -69,23 +54,10 @@ private theorem accountCommit_advance (projection : MessageProjection) (state : 
     simp [State.messagePhase, running, live, waiting]
   have phaseAfter : after.messagePhase = match ack with
       | .lost => .fenced
-      | .confirmed => if (pending.reservation.written + 1).toNat = pending.reservation.total.toNat then .idle
-        else .reserved { pending.reservation with written := pending.reservation.written + 1 } := by
-    obtain ⟨part, existsPart, sameReservation⟩ := frozen
-    obtain ⟨_, _, _, nonneg, progress⟩ := Queue.validated_reservation validated
-    cases ack with
-    | lost =>
-      simp only [after, applyAccounting, decision]
+      | .confirmed => .idle := by
+    cases ack <;>
+      simp only [after, applyAccounting, decision] <;>
       split <;> simp_all [fence, State.messagePhase]
-    | confirmed =>
-      by_cases final : pending.reservation.written + 1 = pending.reservation.total
-      · have projected := congrArg Int.toNat final
-        simp only [after, applyAccounting, decision]
-        split <;> simp_all [State.messagePhase]
-      · have more : pending.reservation.written + 1 < pending.reservation.total := by omega
-        have projected : (pending.reservation.written + 1).toNat ≠ pending.reservation.total.toNat := by omega
-        simp only [after, applyAccounting, decision]
-        split <;> simp_all [State.messagePhase]
   have saved : Queue.complete state.queued pending.reservation pending.completedAt = .ok after.queued := by
     rw [rowsMatch]
     exact completed
@@ -148,7 +120,7 @@ private theorem accountFence_advance (projection : MessageProjection) (state : S
     rw [ite_eq_left localRecipient.symm, phase]
     rfl
   rw [selected, fenced, view]
-  exact .quiet .fence (by intro id part impossible; nomatch impossible)
+  exact .quiet .fence (by intro id impossible; nomatch impossible)
 
 theorem journalApplyAccounting_advance (projection : MessageProjection) (state : State)
     (turn : Turn) (pending : Accounting) (reply : Response)
@@ -158,7 +130,6 @@ theorem journalApplyAccounting_advance (projection : MessageProjection) (state :
     (owner : pending.owner = state.scenario.owner) (observed : turn.owner = .verified state.scenario.owner)
     (running : state.status = .running) (live : state.fenced = false)
     (waiting : state.pending = some pending) (notification : state.notification = none)
-    (frozen : ∃ part, state.frozen = some part ∧ part.reservation = pending.reservation)
     (validated : Queue.validate state.queued pending.reservation = .ok ())
     (covered : ∀ row ∈ Messaging.sqlQueue pending.reservation.recipient state.queued,
       row.createdAt ∈ projection.creationTimestamps) :
@@ -177,10 +148,10 @@ theorem journalApplyAccounting_advance (projection : MessageProjection) (state :
   cases decision : reply.accountingDecision with
   | committed =>
     exact accountCommit_advance projection state turn pending .confirmed reply decision database localRecipient
-      recipient owner observed running live waiting notification frozen validated covered
+      recipient owner observed running live waiting notification validated covered
   | committedWithoutReply =>
     exact accountCommit_advance projection state turn pending .lost reply decision database localRecipient
-      recipient owner observed running live waiting notification frozen validated covered
+      recipient owner observed running live waiting notification validated covered
   | retry =>
     refine accountStable_advance projection state turn pending reply (some .contention) ?_ ?_ contention
     · simp [applyAccounting, decision]
@@ -193,20 +164,19 @@ theorem journalApplyAccounting_advance (projection : MessageProjection) (state :
         applyAccounting, decision, fence, State.messagePhase, running]
 
 theorem completeNotification_advance (projection : MessageProjection) (state : State)
-    (turn : Turn) (active : Notification) (part : MessagePart)
+    (turn : Turn) (active : Notification) (notificationDestination : MessageTarget)
     (database : state.scenario.owner.database = projection.key.database)
     (localRecipient : state.scenario.recipient = projection.key.recipient)
     (recipient : active.reservation.recipient = projection.key.recipient)
     (running : state.status = .running) (live : state.fenced = false)
     (writing : state.messagePhase = .writing active.reservation)
-    (frozen : ∃ next, state.frozen = some next ∧ next.reservation = active.reservation)
     (validated : Queue.validate state.queued active.reservation = .ok ())
     (covered : ∀ row ∈ Messaging.sqlQueue active.reservation.recipient state.queued,
       row.createdAt ∈ projection.creationTimestamps) :
-    projection.Advance state (completeNotification state turn active part).1 := by
+    projection.Advance state (completeNotification state turn active notificationDestination).1 := by
   let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
-  let occupied : Occupied := { part }
-  let enter := notificationEnterAuthority state active part
+  let occupied : Occupied := { target := notificationDestination }
+  let enter := notificationEnterAuthority state active notificationDestination
   let next := { state with pending := some pending, notification := none, occupied := some occupied, enter }
   let installed := journal state next turn (.complete pending)
   let owner := projection.owner state.scenario.owner
@@ -236,7 +206,7 @@ theorem completeNotification_advance (projection : MessageProjection) (state : S
       · simp [sent, request]
       · simp
     have accounted := journalApplyAccounting_advance projection sent.state turn pending sent.response
-      database localRecipient recipient rfl observed running live rfl rfl frozen validated covered
+      database localRecipient recipient rfl observed running live rfl rfl validated covered
     exact advance.trans (requested.trans accounted)
   · exact advance
 

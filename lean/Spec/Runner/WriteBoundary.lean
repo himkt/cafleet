@@ -97,11 +97,11 @@ def validateLiteral (state : State) (write : WriteRequest) (anchor : Anchor) (tr
   let some frozen := state.frozen | throw .changedReservation
   if state.ordinaryBarrier.isSome then throw .writeBlocked
   if frozen.reservation ≠ active.reservation then throw .changedReservation
-  let part : MessagePart := ⟨⟨state.scenario.owner.database, state.scenario.recipient⟩,
-    active.reservation.id, (active.reservation.written + 1).toNat⟩
+  let notificationDestination : MessageTarget := ⟨⟨state.scenario.owner.database, state.scenario.recipient⟩,
+    active.reservation.id⟩
   if active.reservation.recipient ≠ state.scenario.recipient then throw .changedReservation
   let pinned := Literal.pin active.initialFrame (state.scenario.backend == .codex) active.insertion
-  if write.target ≠ .message part || active.write.literal ≠ pinned || active.write.deadline ≠ anchor.deadline ||
+  if write.target ≠ .message notificationDestination || active.write.literal ≠ pinned || active.write.deadline ≠ anchor.deadline ||
       active.write.request syscallAt ≠ some write then throw .requestMismatch
   if state.awaiting.any (fun entry => match entry.2 with
     | .ptyWrite pending => pending.target == write.target

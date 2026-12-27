@@ -195,7 +195,7 @@ Run each submission probe separately for every bundled backend on both tmux and 
 | Uncertain prompt or exec | A queued exec and a notification both wait for receipt reconciliation. After a possible explicit literal write, notification admission also waits for fresh, verified empty chat. |
 | Staged message, pointer or keyboard at 0.3 s | Verify that editing disarms Enter, motion alone preserves eligibility and the recorded row stays `sent`. |
 | Message write boundaries | Zero bytes leave the message `queued`, a short or uncertain write yields `uncertain`, and a complete write becomes `sent` before Enter. Finish a known open paste frame before forwarding human input. |
-| Codex messages at 1007 and 1037 bytes | Check each numbered part and its framing, verify exact reassembly and confirm the next message arrives. |
+| Codex messages at 1007 and 1037 bytes | Check one framed notification per message. For overflow, verify the fetch notice, exact lookup by ID and delivery of the next message. |
 
 Unit tests also exercise interaction stops, close-stage failures, schema constraints, projection and recovery. Measurements establish submitted native input separately from model consumption, permission decisions and command completion.
 
