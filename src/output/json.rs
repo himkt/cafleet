@@ -163,7 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn exec_dispatch_depends_on_submission() {
+    fn exec_receipt_reports_submitted_and_queued_delivery() {
         use crate::output::MemberInput;
         use crate::output::test_support::receipt;
 
@@ -173,11 +173,11 @@ mod tests {
             |delivery| member_input(&receipt(MemberInput::Exec("ls"), 6, delivery)).to_string();
         assert_eq!(
             render(&submitted),
-            r#"{"member_id":7,"pane_id":"%2","coding_agent":"codex","command":"ls","dispatched":true,"input_id":6,"delivery":{"status":"submitted","method":"profile","reason":null}}"#
+            r#"{"member_id":7,"pane_id":"%2","coding_agent":"codex","command":"ls","input_id":6,"delivery":{"status":"submitted","method":"profile","reason":null}}"#
         );
         assert_eq!(
             render(&queued),
-            r#"{"member_id":7,"pane_id":"%2","coding_agent":"codex","command":"ls","dispatched":false,"input_id":6,"delivery":{"status":"queued","method":null,"reason":"interaction_open"}}"#
+            r#"{"member_id":7,"pane_id":"%2","coding_agent":"codex","command":"ls","input_id":6,"delivery":{"status":"queued","method":null,"reason":"interaction_open"}}"#
         );
     }
 
@@ -185,20 +185,34 @@ mod tests {
     fn activity_keeps_pending_placement_fields_in_order() {
         let mut f = Fixture::new();
         members::test_support::register(&mut f.conn, f.fleet, "pending", None);
+        send_message(&mut f.conn, f.director, f.member, "activity").unwrap();
+        let stamp = "2026-01-01 08:00:00+09:00";
+        f.conn
+            .execute("UPDATE messages SET created_at=?1", [stamp])
+            .unwrap();
         let rows = list_members(&f.conn, f.fleet).unwrap();
         let activity = member_activity(&rows[1]);
         ordered(
             &activity,
-            "member_id name kind placement last_sent last_recv idle",
+            "member_id name kind placement last_sent last_recv",
         );
         let place = &activity["placement"];
+        assert_eq!(activity["last_sent"], Value::Null);
+        assert_eq!(activity["last_recv"], stamp);
         let fields = "backend mux_session mux_window_id mux_window_name window_ordinal column_side mux_pane_id coding_agent created_at";
         ordered(place, fields);
         assert_eq!(place["mux_window_id"], "@1");
         assert_eq!(place["mux_window_name"], "main");
         assert_eq!(place["mux_pane_id"], "%2");
-        let pending = placement(&rows[2].member.placement);
-        ordered(&pending, fields);
+        let pending = member_activity(&rows[2]);
+        ordered(
+            &pending,
+            "member_id name kind placement last_sent last_recv",
+        );
+        assert_eq!(pending["last_sent"], Value::Null);
+        assert_eq!(pending["last_recv"], Value::Null);
+        let pending = &pending["placement"];
+        ordered(pending, fields);
         for key in ["mux_window_id", "mux_window_name", "mux_pane_id"] {
             assert_eq!(pending[key], Value::Null, "{key}");
         }
@@ -223,7 +237,7 @@ mod tests {
         let output = member(&record);
         ordered(
             &output,
-            "member_id name description status registered_at kind placement runtime",
+            "member_id name registered_at kind placement runtime",
         );
         let run = &output["runtime"];
         ordered(
@@ -231,6 +245,7 @@ mod tests {
             "run_id resolved_mode status owner_epoch last_health_at current_interaction_id unresolved_input_ids owner_kind owner_pid owner_start_identity runner_pid runner_start_identity child_pid child_start_identity",
         );
         assert_eq!(run["run_id"], owner.run_id);
+        assert_eq!(run["status"], "running");
         assert_eq!(run["current_interaction_id"], event.interaction_id.unwrap());
         assert_eq!(run["owner_start_identity"], "fixture-start-identity");
         assert_eq!(
@@ -240,7 +255,7 @@ mod tests {
         assert_eq!(
             crate::output::format_member_detail(&record),
             format!(
-                "{} worker active window=main\nRuntime: run={} mode=never status=running",
+                "{} worker window=main\nRuntime: run={} mode=never status=running",
                 f.member, owner.run_id
             )
         );

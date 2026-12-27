@@ -164,14 +164,13 @@ impl SubmissionController {
         self.occupy(
             WriteEvidence::capture(
                 message_id,
-                0,
                 sender_id,
                 framing,
                 transport,
                 Some(transport.screen_seq()),
             ),
             transport,
-            WrittenPart::Committed(literal.to_owned()),
+            WrittenNotification::Committed(literal.to_owned()),
         );
     }
 
@@ -185,9 +184,9 @@ impl SubmissionController {
         verified_chat: Option<u64>,
     ) {
         self.occupy(
-            WriteEvidence::capture(message_id, 0, sender_id, framing, transport, verified_chat),
+            WriteEvidence::capture(message_id, sender_id, framing, transport, verified_chat),
             transport,
-            WrittenPart::Disarmed,
+            WrittenNotification::Disarmed,
         );
     }
 

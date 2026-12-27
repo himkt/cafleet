@@ -1919,8 +1919,8 @@ pub(crate) mod test_support {
     #[derive(Deserialize)]
     #[serde(rename_all = "snake_case")]
     enum NotificationKind {
-        Single,
-        Part,
+        Inline,
+        Fetch,
         Hold,
     }
 
@@ -1930,16 +1930,13 @@ pub(crate) mod test_support {
         role: String,
         multiplexer: EvidenceMultiplexer,
         kind: NotificationKind,
+        message_id: u64,
+        sender_id: u64,
+        body_scalars: usize,
+        inline_scalars: usize,
         literal: String,
     }
 
-    static NOTIFICATION_ENVELOPE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(\[cafleet #[1-9][0-9]* from #[1-9][0-9]*\] resume your work if something was running) \| (body|part): (.+)\z")
-            .expect("notification envelope pattern")
-    });
-    static NOTIFICATION_PART: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(.+) \[([1-9][0-9]*)/([1-9][0-9]*)\]\z").expect("notification part pattern")
-    });
     const NOTIFICATION_SCALARS: usize = 512;
 
     const MULTIPLEXERS: [EvidenceMultiplexer; 2] =
@@ -1948,10 +1945,8 @@ pub(crate) mod test_support {
     #[derive(Default)]
     struct NotificationBoundary {
         geometry: Option<(u16, u16)>,
-        single: bool,
-        hold: bool,
-        series: Option<(String, usize)>,
-        parts: BTreeMap<usize, String>,
+        inline: bool,
+        overflow: bool,
     }
 
     impl NotificationBoundary {
@@ -1961,55 +1956,50 @@ pub(crate) mod test_support {
             boundary: usize,
             allowed: bool,
             id: &str,
-        ) -> Result<String> {
-            let parsed = NOTIFICATION_ENVELOPE
-                .captures(&record.literal)
-                .ok_or_else(|| invalid(id))?;
-            let (envelope, tag, body) = (&parsed[1], &parsed[2], &parsed[3]);
-            let size = record.literal.chars().count();
+        ) -> Result<()> {
+            require(record.message_id > 0 && record.sender_id > 0, id)?;
+            let envelope = format!(
+                "[cafleet #{} from #{}] resume your work if something was running",
+                record.message_id, record.sender_id,
+            );
+            let inline_prefix = format!("{envelope} | body: ");
+            let inline_prefix_scalars = inline_prefix.chars().count();
+            require(
+                record.body_scalars > 0 && record.inline_scalars > inline_prefix_scalars,
+                id,
+            )?;
             match record.kind {
-                NotificationKind::Single => {
-                    require(
-                        !self.single && tag == "body" && allowed && size == boundary,
-                        id,
-                    )?;
-                    self.single = true;
-                }
-                NotificationKind::Hold => {
-                    require(!self.hold && tag == "body" && size == boundary + 1, id)?;
-                    self.hold = true;
-                }
-                NotificationKind::Part => {
-                    require(tag == "part" && allowed && size <= boundary, id)?;
-                    let suffix = NOTIFICATION_PART
-                        .captures(body)
+                NotificationKind::Inline => {
+                    let body = record
+                        .literal
+                        .strip_prefix(&inline_prefix)
                         .ok_or_else(|| invalid(id))?;
-                    let index: usize = suffix[2].parse().map_err(|_| invalid(id))?;
-                    let total: usize = suffix[3].parse().map_err(|_| invalid(id))?;
-                    require(total >= 2 && index <= total, id)?;
-                    let series = (envelope.to_owned(), total);
                     require(
-                        self.series.get_or_insert_with(|| series.clone()) == &series,
+                        !self.inline
+                            && allowed
+                            && record.literal.chars().count() == boundary
+                            && record.inline_scalars == boundary
+                            && body.chars().count() == record.body_scalars,
                         id,
                     )?;
-                    require(self.parts.insert(index, suffix[1].to_owned()).is_none(), id)?;
+                    self.inline = true;
+                }
+                NotificationKind::Fetch | NotificationKind::Hold => {
+                    require(
+                        !self.overflow
+                            && (allowed || matches!(record.kind, NotificationKind::Hold))
+                            && record.inline_scalars == boundary + 1
+                            && record.literal == format!("{envelope} | fetch"),
+                        id,
+                    )?;
+                    self.overflow = true;
                 }
             }
-            let first = body.chars().next().expect("nonempty body");
-            Ok(format!("{envelope} | part: {first} [1/2]"))
+            Ok(())
         }
 
-        fn validate(&self, boundary: usize, label: &str) -> Result<()> {
-            require(self.single, label)?;
-            let Some((envelope, total)) = &self.series else {
-                return require(self.hold, label);
-            };
-            require(!self.hold && self.parts.len() == *total, label)?;
-            let mut single = format!("{envelope} | body: ");
-            for payload in self.parts.values() {
-                single.push_str(payload);
-            }
-            require(single.chars().count() == boundary + 1, label)
+        fn validate(&self, label: &str) -> Result<()> {
+            require(self.inline && self.overflow, label)
         }
     }
 
@@ -2019,7 +2009,6 @@ pub(crate) mod test_support {
         source: ComposerSource<'_>,
         evidence: &NotificationEvidence,
         frame: LiteralFraming,
-        minimum_part: &str,
         label: &str,
     ) -> Result<(u16, u16)> {
         let snapshot = replay_captured_value(screen);
@@ -2049,7 +2038,7 @@ pub(crate) mod test_support {
             .ok_or_else(|| invalid(format!("{label}: expected a native editor")))?;
         verify_unmasked_composer(label, screen, editor.editable)?;
         let matching = match evidence.kind {
-            NotificationKind::Single | NotificationKind::Part => {
+            NotificationKind::Inline | NotificationKind::Fetch => {
                 if inspected.comparison == CompareOutcome::Complete {
                     true
                 } else if let Some(text) = detector.composer_text(&snapshot)? {
@@ -2076,7 +2065,6 @@ pub(crate) mod test_support {
                         .notification()
                         .is_some_and(|draft| draft.admission && draft.text.is_empty())
                     && inspected.insertion(&evidence.literal, frame).is_none()
-                    && inspected.insertion(minimum_part, frame).is_none()
             }
         };
         require(
@@ -2144,10 +2132,9 @@ pub(crate) mod test_support {
                             }
                         };
                     let group = groups.entry(record.multiplexer).or_default();
-                    let minimum = group.record(&record, boundary, allowed, id)?;
-                    let geometry = replay_notification(
-                        *backend, screen, source, &record, frame, &minimum, id,
-                    )?;
+                    group.record(&record, boundary, allowed, id)?;
+                    let geometry =
+                        replay_notification(*backend, screen, source, &record, frame, id)?;
                     require(*group.geometry.get_or_insert(geometry) == geometry, id)?;
                 }
                 for mux in MULTIPLEXERS {
@@ -2155,7 +2142,7 @@ pub(crate) mod test_support {
                     groups
                         .get(&mux)
                         .ok_or_else(|| invalid(&label))?
-                        .validate(boundary, &label)?;
+                        .validate(&label)?;
                 }
             }
             for (id, screen) in screens(file)? {

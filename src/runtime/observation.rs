@@ -6246,7 +6246,6 @@ pub(crate) mod native_capture {
                 let member = PendingMemberSpec {
                     fleet_id: fleet.fleet_id,
                     name: approved.member_name(),
-                    description: format!("private {} capture", case.mode),
                     placement: crate::broker::NewPlacement {
                         backend: "tmux".into(),
                         mux_session: context.session.clone(),

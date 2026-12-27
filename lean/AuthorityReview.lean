@@ -35,7 +35,7 @@ private def checkInheritedAuthority : IO Unit := do
   let preview := "[cafleet #42 from #8] resume your work if something was running | body: " ++ reference
   let turn := Conformance.Turn.agent 102 (.advance key approval) host
   let some [_, verified] := Conformance.agentTrace {}
-    [.agent 100 (.preview (some director) database preview 100) host, .agent 101 (.verify key) host]
+    [.agent 100 (.preview (some director) director.member database preview) host, .agent 101 (.verify key) host]
     | throw <| IO.userError "the correlated receive and event show must reach a verified start"
   let [pending] := verified.successor.pending
     | throw <| IO.userError "the successful event show must verify exactly one pending action"
@@ -76,7 +76,8 @@ private def checkInheritedAuthority : IO Unit := do
   let questionHost := { host with
     inspection := some report
     reply := fun request => if request == expectedShow then .process 0 question "" else .unavailable "unexpected event show" }
-  let pending := Agent.receive (Agent.receive {} (.preview (some director) database preview 100) questionHost).successor
+  let pending := Agent.receive
+    (Agent.receive {} (.preview (some director) director.member database preview) questionHost).successor
     (.verify key) questionHost
   let binding := { binding with choices := [(choice, "persistent")], opening := ⟨"claude", "claude-auto-startup", 1⟩ }
   let argv := response.map fun arg => if arg == "--decision" then "--choice" else if arg == "allow" then choice else arg

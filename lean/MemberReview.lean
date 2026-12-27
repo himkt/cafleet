@@ -5,7 +5,7 @@ namespace MemberReview
 
 open ReviewSupport
 
-private def version := "0.43.0"
+private def version := "0.44.0"
 private def database := "/cafleet.db"
 private def databaseUrl := "sqlite:////cafleet.db"
 private def time : Storage.WallTime := ⟨2026, 1, 1, 0, 0, 0, 0⟩
@@ -15,8 +15,8 @@ private def current : Storage.FileObservation :=
   .existing ⟨.readable, .ok 1128351299, .ok [⟨.table, "cafleet_database"⟩],
     .ok (some (.text version))⟩
 
-private def director : Storage.MemberRow := ⟨1, 1, "director", "root", time.stamp, "active"⟩
-private def worker : Storage.MemberRow := ⟨2, 1, "worker", "observe", time.stamp, "active"⟩
+private def director : Storage.MemberRow := ⟨1, 1, "director", time.stamp, "active"⟩
+private def worker : Storage.MemberRow := ⟨2, 1, "worker", time.stamp, "active"⟩
 
 private def directorPlacement : Storage.PlacementRow :=
   ⟨1, "session", "/tmp/tmux.sock", "tmux", "codex", time.stamp, 0, "left",
@@ -118,6 +118,43 @@ private def checkShowRecordedRun : IO Unit := do
   require s!"show did not project ordered unresolved IDs for run 7: {stdout result}"
     (contains (stdout result) "\"unresolved_input_ids\":[3,5,9]")
 
+private def checkRoster : IO Unit := do
+  let sent := "2026-01-01 08:00:00+09:00"
+  let received := "2025-12-31T23:59:50Z"
+  let outgoing : Storage.MessageRow := {
+    id := 1, sender := 1, recipient := 2, createdAt := sent,
+    status := "sent", statusTimestamp := time.stamp, text := "outgoing" }
+  let incoming : Storage.MessageRow := {
+    id := 2, sender := 2, recipient := 1, createdAt := received,
+    status := "queued", statusTimestamp := time.stamp, text := "incoming" }
+  let rows := { recordedFleet with
+    placements := [directorPlacement,
+      { workerPlacement with windowId := none, windowName := none, paneId := none }]
+    messages := [outgoing, incoming,
+      { outgoing with id := 3, createdAt := "2025-12-31T23:59:49-01:00" }] }
+  let text := run ["list", "1"] (host rows {})
+  complete "roster text" text 0
+  expectExact "roster text aligns six columns for active and pending placements" (stdout text)
+    ("2 members:\n  member_id  name           kind      backend   window         pane_id\n" ++
+      "  1          director       director  codex     window         %1\n" ++
+      "  2          worker         member    codex     (pending)      (pending)\n")
+  let json := run ["list", "1", "--json"] (host rows {})
+  complete "roster JSON" json 0
+  require s!"roster lost the exact directional maxima: {stdout json}"
+    (contains (stdout json) (s!"\"last_sent\":\"{sent}\",\"last_recv\":\"{received}\"" ++ "}"))
+  for (direction, invalid) in [("last_sent", "1900-invalid-sent"), ("last_recv", "1900-invalid-recv")] do
+    let corrupt := { rows with
+      members := [director, {worker with status := "deregistered"}]
+      placements := [directorPlacement]
+      messages := [
+        { outgoing with createdAt := if direction == "last_sent" then invalid else sent },
+        { incoming with createdAt := if direction == "last_recv" then invalid else received }] }
+    for mode in [[], ["--json"]] do
+      let result := run (["list", "1"] ++ mode) (host corrupt {})
+      complete s!"roster {direction} {mode}" result 1
+      expectExact s!"roster {direction} {mode} rejects the invalid stored value"
+        (stdout result, stderr result) ("", s!"Error: invalid stored value for messages.created_at: {invalid}\n")
+
 private def goodHealth : Cli.Member.Health :=
   { identity := memberIdentity, runner, child := some child
     observation := some { visibility := "not_visible", eligibility := "composer_empty", degraded := false }
@@ -180,7 +217,7 @@ private def checkShowSuffix : IO Unit := do
     let result := showMember [] (runtime status) { probe }
     complete s!"show text: {suffix}" result 0
     expectExact s!"show text: {suffix}" (stdout result)
-      s!"2 worker active window=window\nRuntime: run=7 mode=approve-for-me status={status} observation={suffix}\n"
+      s!"2 worker window=window\nRuntime: run=7 mode=approve-for-me status={status} observation={suffix}\n"
 
 private def checkDirectorDelivery : IO Unit := do
   let identity : Cli.Doctor.DirectorIdentity :=
@@ -191,7 +228,7 @@ private def checkDirectorDelivery : IO Unit := do
     ⟨.ok true, .ok true, ⟨0, 1000000, .ok (identity, ⟨"unavailable", "fenced", some 41⟩)⟩, 0⟩
   let observed : Cli.Member.ShowEvidence :=
     { directorBinding := .ok (some binding), directorProbe := some probe, databaseIdentity := some databaseIdentity
-      canonicalDefault := some ⟨"/home/test/.local/share/cafleet/cafleet_0.43.0.db", .ok "/default.db"⟩ }
+      canonicalDefault := some ⟨"/home/test/.local/share/cafleet/cafleet_0.44.0.db", .ok "/default.db"⟩ }
   let showDirector := fun sample =>
     run ["show", "1", "--json"] (host recordedFleet { showMember := fun _ => some sample })
   let good := showDirector observed
@@ -222,7 +259,7 @@ private def createEvidence (beforeProbeMs : Nat) : Cli.Member.CreateEvidence :=
     preset := fun _ => .ok ByteArray.empty, readHeight := fun _ _ => .ok 1
     beforeProbeMs, versionProbe := .exited 0 "0" ("codex 0.177.3\n".toUTF8) ByteArray.empty
     canonicalDatabase := .ok database
-    defaultDatabase := ⟨"/home/test/.local/share/cafleet/cafleet_0.43.0.db", .ok database⟩
+    defaultDatabase := ⟨"/home/test/.local/share/cafleet/cafleet_0.44.0.db", .ok database⟩
     artifactsCheck := .ok (), size := .ok (24, 80), nonce := .ok nonce, creator := .ok "creator"
     registered := .ok creatorOwner, descriptor := .ok "/descriptor", spawnStartsMs := 1
     spawn := [
@@ -238,7 +275,7 @@ private def createEvidence (beforeProbeMs : Nat) : Cli.Member.CreateEvidence :=
 
 private def createWith (evidence : Cli.Member.CreateEvidence) (options : List String := []) :
     Cli.Transition :=
-  run (["create", "--fleet-id", "1", "--name", "worker", "--description", "observe"] ++
+  run (["create", "--fleet-id", "1", "--name", "worker"] ++
     options ++ ["work"]) (host emptyFleet { create := some evidence })
 
 private def create (beforeProbeMs : Nat) (options : List String := []) : Cli.Transition :=
@@ -510,7 +547,8 @@ private def checkTmuxRightColumnArgv : IO Unit :=
       "-P", "-F", "#{pane_id}", "/bin/cafleet", "__member-run"])
 
 #eval show IO Unit from do
-  let cases := [("show recorded run", checkShowRecordedRun), ("show health validation", checkShowMalformedHealth),
+  let cases := [("roster", checkRoster),
+    ("show recorded run", checkShowRecordedRun), ("show health validation", checkShowMalformedHealth),
     ("show diagnostics", checkShowDiagnostics), ("show suffixes", checkShowSuffix),
     ("show Director delivery", checkDirectorDelivery),
     ("creation deadline", checkCreateDeadline), ("creation handshake", checkCreateHandshake),

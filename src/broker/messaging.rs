@@ -425,81 +425,77 @@ mod tests {
         }
     }
 
-    fn counters(conn: &Connection, id: i64) -> (i64, i64, Option<String>) {
+    fn reserved_at(conn: &Connection, id: i64) -> Option<String> {
         conn.query_row(
-            "SELECT preview_total,preview_written,preview_reserved_at FROM messages WHERE message_id=?1",
+            "SELECT preview_reserved_at FROM messages WHERE message_id=?1",
             [id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| row.get(0),
         )
         .unwrap()
     }
 
     fn enqueue(conn: &mut Connection) -> (MessageRecord, PreviewReservation) {
         let (_, recipient) = create_fleet_fixture(conn, "preview");
-        let head = send_message(conn, recipient, recipient, "multipart body").unwrap();
+        let head = send_message(conn, recipient, recipient, "queued body").unwrap();
         let reservation = PreviewReservation {
             recipient,
             message_id: head.message_id,
-            total: 2,
-            written: 0,
         };
         (head, reservation)
     }
 
     #[test]
-    fn stale_reservations_cannot_validate_or_settle_a_partial_delivery() {
+    fn stale_reservations_cannot_validate_or_settle_a_delivery() {
         let mut conn = initialized_memory_conn();
         let (head, reservation) = enqueue(&mut conn);
         let (_, other) = create_fleet_fixture(&mut conn, "other");
         let tx = conn.transaction_with_behavior(Immediate).unwrap();
         reservation.reserve(&tx, RESERVED).unwrap();
-        assert!(reservation.release(&tx, WRITTEN).is_err());
-        reservation.complete(&tx, RESERVED, WRITTEN).unwrap();
-        assert!(reservation.release(&tx, RESERVED).is_err());
-        let mut owner = reservation;
-        owner.written = 1;
-        owner.validate(&tx, RESERVED).unwrap();
-        let progress = (2, 1, Some(RESERVED.into()));
-        for (name, recipient, total, written, reserved_at) in [
-            ("wrong recipient", other, 2, 1, RESERVED),
-            ("wrong total", owner.recipient, 3, 1, RESERVED),
-            ("stale progress", owner.recipient, 2, 0, RESERVED),
-            ("stale timestamp", owner.recipient, 2, 1, WRITTEN),
+        let expected_reservation = Some(RESERVED.into());
+        for (name, recipient, message_id, stamp) in [
+            ("wrong recipient", other, head.message_id, RESERVED),
+            (
+                "wrong message",
+                reservation.recipient,
+                head.message_id + 1,
+                RESERVED,
+            ),
+            (
+                "stale timestamp",
+                reservation.recipient,
+                head.message_id,
+                WRITTEN,
+            ),
         ] {
             let stale = PreviewReservation {
                 recipient,
-                total,
-                written,
-                ..owner
+                message_id,
             };
-            assert!(stale.validate(&tx, reserved_at).is_err(), "{name}");
-            assert!(
-                stale.complete(&tx, reserved_at, COMPLETED).is_err(),
-                "{name}"
-            );
-            assert!(
-                stale.uncertain(&tx, reserved_at, WRITTEN).is_err(),
-                "{name}"
-            );
+            assert!(stale.release(&tx, stamp).is_err(), "{name}");
+            assert!(stale.validate(&tx, stamp).is_err(), "{name}");
+            assert!(stale.complete(&tx, stamp, COMPLETED).is_err(), "{name}");
+            assert!(stale.uncertain(&tx, stamp, WRITTEN).is_err(), "{name}");
             assert_eq!(get_message(&tx, head.message_id).unwrap(), head, "{name}");
-            assert_eq!(counters(&tx, head.message_id), progress, "{name}");
+            assert_eq!(
+                reserved_at(&tx, head.message_id),
+                expected_reservation,
+                "{name}"
+            );
         }
     }
 
     #[test]
-    fn failed_final_commit_reopens_with_one_part_to_retire_at_reservation_time() {
+    fn failed_delivery_commit_reopens_with_a_reservation_to_retire() {
         let dir = tempfile::tempdir().unwrap();
         let mut conn = initialized_file_conn(&dir);
-        let (mut head, mut reservation) = enqueue(&mut conn);
+        let (mut head, reservation) = enqueue(&mut conn);
         let id = head.message_id;
         let recipient = reservation.recipient;
         let next = send_message(&mut conn, recipient, recipient, "next").unwrap();
         let tx = conn.transaction_with_behavior(Immediate).unwrap();
         reservation.reserve(&tx, RESERVED).unwrap();
-        reservation.complete(&tx, RESERVED, WRITTEN).unwrap();
         tx.commit().unwrap();
 
-        reservation.written = 1;
         let mode: String = conn
             .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
             .unwrap();
@@ -507,7 +503,7 @@ mod tests {
         conn.busy_timeout(std::time::Duration::ZERO).unwrap();
         let reader = Connection::open(conn.path().unwrap()).unwrap();
         reader.execute_batch("BEGIN").unwrap();
-        assert_eq!(counters(&reader, id), (2, 1, Some(RESERVED.into())));
+        assert_eq!(reserved_at(&reader, id), Some(RESERVED.into()));
         let tx = conn.transaction_with_behavior(Immediate).unwrap();
         reservation.complete(&tx, RESERVED, COMPLETED).unwrap();
         let updated = get_message(&tx, id).unwrap();
@@ -527,82 +523,24 @@ mod tests {
 
         let conn = crate::db::connect(&url).unwrap();
         assert_eq!(get_message(&conn, id).unwrap(), head);
-        assert_eq!(counters(&conn, id), (2, 1, Some(RESERVED.into())));
+        assert_eq!(reserved_at(&conn, id), Some(RESERVED.into()));
         assert_eq!(retire_preview(&conn, recipient, None).unwrap(), Some(id));
         assert_eq!(retire_preview(&conn, recipient, None).unwrap(), None);
         head.status = MessageStatus::Uncertain;
         head.status_timestamp = RESERVED.into();
         assert_eq!(get_message(&conn, id).unwrap(), head);
-        assert_eq!(counters(&conn, id), (0, 0, None));
-        assert_eq!(counters(&conn, next.message_id), (0, 0, None));
+        assert_eq!(reserved_at(&conn, id), None);
+        assert_eq!(reserved_at(&conn, next.message_id), None);
         assert_eq!(oldest_queued_message(&conn, recipient).unwrap(), Some(next));
     }
 
     #[test]
-    fn equal_preview_counters_decode_and_retire_but_fail_live_validation() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
-        let (mut head, mut reservation) = enqueue(&mut conn);
-        let id = head.message_id;
-        assert_eq!(
-            conn.execute(
-                "UPDATE messages SET preview_total=1, preview_written=1, preview_reserved_at=?1 WHERE message_id=?2",
-                params![RESERVED, id],
-            )
-            .unwrap(),
-            1
-        );
-        let url = format!("sqlite:///{}", conn.path().unwrap());
-        drop(conn);
-
-        let mut conn = crate::db::connect(&url).unwrap();
-        assert_eq!(get_message(&conn, id).unwrap(), head);
-        reservation.total = 1;
-        reservation.written = 1;
-        let changes = conn.total_changes();
-        let tx = conn.transaction_with_behavior(Immediate).unwrap();
-        let error = reservation.validate(&tx, RESERVED).unwrap_err();
-        assert_eq!(
-            error.message(),
-            format!("invalid preview progress 1 of 1 for message {id}")
-        );
-        assert_eq!(tx.total_changes(), changes);
-        assert_eq!(counters(&tx, id), (1, 1, Some(RESERVED.into())));
-        assert_eq!(get_message(&tx, id).unwrap(), head);
-
-        let evidence = PreviewAttempt {
-            reservation,
-            reserved_at: RESERVED.into(),
-            attempted_at: WRITTEN.into(),
-        };
-        assert_eq!(
-            retire_preview(&tx, reservation.recipient, Some(&evidence)).unwrap(),
-            Some(id)
-        );
-        tx.commit().unwrap();
-        head.status = MessageStatus::Uncertain;
-        head.status_timestamp = WRITTEN.into();
-        assert_eq!(get_message(&conn, id).unwrap(), head);
-        assert_eq!(counters(&conn, id), (0, 0, None));
-    }
-
-    #[test]
     fn retiring_a_preview_uses_the_attempt_time_for_matching_live_evidence() {
-        for (name, evidence_recipient, evidence_message, total, written, reserved_at, expected) in [
-            ("exact reservation", 0, 0, 2, 1, RESERVED, WRITTEN),
-            ("different recipient", 1, 0, 2, 1, RESERVED, RESERVED),
-            ("different message", 0, 1, 2, 1, RESERVED, RESERVED),
-            ("different part count", 0, 0, 3, 1, RESERVED, RESERVED),
-            ("different progress", 0, 0, 2, 0, RESERVED, RESERVED),
-            (
-                "different reservation time",
-                0,
-                0,
-                2,
-                1,
-                COMPLETED,
-                RESERVED,
-            ),
+        for (name, evidence_recipient, evidence_message, stamp, expected) in [
+            ("exact reservation", 0, 0, RESERVED, WRITTEN),
+            ("different recipient", 1, 0, RESERVED, RESERVED),
+            ("different message", 0, 1, RESERVED, RESERVED),
+            ("different reservation time", 0, 0, COMPLETED, RESERVED),
         ] {
             let mut conn = initialized_memory_conn();
             let (mut head, reservation) = enqueue(&mut conn);
@@ -611,15 +549,12 @@ mod tests {
             let next = send_message(&mut conn, recipient, recipient, "next").unwrap();
             let tx = conn.transaction_with_behavior(Immediate).unwrap();
             reservation.reserve(&tx, RESERVED).unwrap();
-            reservation.complete(&tx, RESERVED, WRITTEN).unwrap();
             let evidence = PreviewAttempt {
                 reservation: PreviewReservation {
                     recipient: recipient + evidence_recipient,
                     message_id: id + evidence_message,
-                    total,
-                    written,
                 },
-                reserved_at: reserved_at.into(),
+                reserved_at: stamp.into(),
                 attempted_at: WRITTEN.into(),
             };
             assert_eq!(
@@ -631,7 +566,7 @@ mod tests {
             head.status = MessageStatus::Uncertain;
             head.status_timestamp = expected.into();
             assert_eq!(get_message(&conn, id).unwrap(), head, "{name}");
-            assert_eq!(counters(&conn, id), (0, 0, None), "{name}");
+            assert_eq!(reserved_at(&conn, id), None, "{name}");
             assert_eq!(
                 oldest_queued_message(&conn, recipient).unwrap(),
                 Some(next),
@@ -705,7 +640,7 @@ mod tests {
         );
         reservation.release(&tx, RESERVED).unwrap();
         assert_eq!(get_message(&tx, head.message_id).unwrap(), head);
-        assert_eq!(counters(&tx, head.message_id), (0, 0, None));
+        assert_eq!(reserved_at(&tx, head.message_id), None);
         assert_eq!(queued_head_id(&tx, recipient).unwrap(), Some(first));
         assert!(reservation.reserve(&tx, RESERVED).is_err());
     }

@@ -1358,7 +1358,6 @@ mod tests {
             "create",
             &format!("--fleet-id={fleet}"),
             "--name=next",
-            "--description=task",
             "{database_url}",
         ];
         let tmux = r#"case " $* " in
@@ -1413,9 +1412,8 @@ case " $* " in
     /bin/cp "$2" "$CAFLEET_TEST_DESCRIPTOR_COPY"
     exit 1 ;;
 esac"#;
-        let create = format!(
-            "member create --fleet-id={fleet} --name=worker --description=task --model=sonnet --effort=high"
-        );
+        let create =
+            format!("member create --fleet-id={fleet} --name=worker --model=sonnet --effort=high");
         let launch = |body| {
             let mut args = create.split_whitespace().collect::<Vec<_>>();
             args.push(body);
@@ -1579,7 +1577,6 @@ exec /bin/sleep 8"#,
             "create",
             &format!("--fleet-id={fleet}"),
             "--name=worker",
-            "--description=task",
             "--json",
             if starts {
                 "selected {database_url}"
@@ -1781,7 +1778,7 @@ exec /bin/sleep 8"#,
             (fleet, "high", "default", "{oops", 1, "layout remained busy"),
         ] {
             let cmd = format!(
-                "member create --fleet-id={id} --name=w --description=task --effort={effort} --permission-mode={mode}"
+                "member create --fleet-id={id} --name=w --effort={effort} --permission-mode={mode}"
             );
             let mut args = cmd.split_whitespace().collect::<Vec<_>>();
             args.push(body);
@@ -1842,25 +1839,32 @@ exec /bin/sleep 8"#,
 
     #[test]
     fn member_list_emits_no_partial_roster_when_activity_cannot_be_read() {
-        let cases = [
-            (
-                "missing activity relation",
-                "DROP TABLE messages",
-                "no such table: messages",
-            ),
-            (
-                "invalid activity maximum",
-                "UPDATE messages SET created_at='invalid'",
-                "invalid stored value for messages.created_at",
-            ),
-        ];
-        for (name, damage, expected) in cases {
+        for name in ["missing activity relation", "last_sent", "last_recv"] {
             let dir = tempfile::tempdir().unwrap();
             let mut conn = initialized_file_conn(&dir);
-            let (fleet, _) = create_fleet_fixture(&mut conn, "roster");
+            let (fleet, director) = create_fleet_fixture(&mut conn, "roster");
             let worker = register(&mut conn, fleet, "worker", Some("%2"));
-            broker::send_message(&mut conn, worker, worker, "activity").unwrap();
-            conn.execute_batch(damage).unwrap();
+            broker::send_message(&mut conn, director, worker, "outgoing").unwrap();
+            broker::send_message(&mut conn, worker, director, "incoming").unwrap();
+            assert!(broker::members::test_support::deregister_member(&mut conn, worker).unwrap());
+            let expected = if name == "missing activity relation" {
+                conn.execute_batch("DROP TABLE messages").unwrap();
+                "no such table: messages".to_owned()
+            } else {
+                let sender = if name == "last_sent" {
+                    director
+                } else {
+                    worker
+                };
+                let invalid = format!("1900-invalid-{name}");
+                conn.execute(
+                    "UPDATE messages SET created_at=CASE WHEN from_member_id=?1 THEN ?2
+                     ELSE '2026-01-01T00:00:00Z' END",
+                    rusqlite::params![sender, invalid],
+                )
+                .unwrap();
+                format!("invalid stored value for messages.created_at: {invalid}")
+            };
             let id = fleet.to_string();
             for args in [
                 vec!["member", "list", &id],
@@ -1868,7 +1872,7 @@ exec /bin/sleep 8"#,
             ] {
                 let (stdout, stderr) = cli(&conn, &args, 1);
                 assert!(stdout.is_empty(), "{name}: {stdout}");
-                assert!(stderr.contains(expected), "{name}: {stderr}");
+                assert!(stderr.contains(&expected), "{name}: {stderr}");
             }
         }
     }
@@ -2555,7 +2559,6 @@ exec /bin/sleep 8"#,
             "create",
             &fleet_flag,
             "--name=next",
-            "--description=task",
             "{database_url}",
         ];
         let unexpected = r#"printf '%s\n' "$0 $*" >> "$CAFLEET_TEST_PANE_LOG"; exit 1"#;
@@ -2645,31 +2648,17 @@ exec /bin/sleep 8"#,
         use io::ErrorKind::{BrokenPipe, Other};
 
         let plain = "雪\n緑";
-        let json = |content: &str, digest: &str| {
+        let json = |content: &str| {
             let content = serde_json::to_string(content).unwrap();
             format!(
                 "{{\"member_id\":7,\"pane_id\":\"%9\",\"lines\":12,\"content\":{content},\
-                 \"captured_at\":\"2026-09-06T01:02:03.000007+00:00\",\"content_sha256\":\"{digest}\"}}\n"
+                 \"captured_at\":\"2026-09-06T01:02:03.000007+00:00\"}}\n"
             )
         };
         let cases = [
             (false, false, plain.to_owned()),
-            (
-                true,
-                false,
-                json(
-                    plain,
-                    "526a35d455e79594452b17d2378d09d811ce0fb0ece884ac1198c3fc619c10f4",
-                ),
-            ),
-            (
-                true,
-                true,
-                json(
-                    RAW,
-                    "b9bd2b04f3d96774f4916e31055b70707a34e21a07fb96125c9214df2b1ad191",
-                ),
-            ),
+            (true, false, json(plain)),
+            (true, true, json(RAW)),
         ];
         for (json, ansi, expected) in cases {
             for fault in [
@@ -2868,11 +2857,17 @@ exec /bin/sleep 8"#,
                         .as_object()
                         .unwrap()
                         .keys()
-                        .rev()
-                        .take(2)
                         .map(String::as_str)
                         .collect::<Vec<_>>(),
-                    ["message_delivery", "runtime"],
+                    [
+                        "member_id",
+                        "name",
+                        "registered_at",
+                        "kind",
+                        "placement",
+                        "runtime",
+                        "message_delivery"
+                    ],
                     "{state}"
                 );
                 let expected = json!({

@@ -299,8 +299,8 @@ private def checkCliReconciliation : IO Unit := do
     evidenceRef := some reference }
   let pane : Storage.Pane := ⟨"@2", "cafleet-1-0", "%2"⟩
   let placement : Storage.Placement := ⟨2, "$1", "server", "tmux", "codex", stamp, 0, .right, some pane⟩
-  let members : List Storage.MemberRow := [⟨1, 1, "director", "", stamp, "active"⟩,
-    ⟨2, 1, "member", "", stamp, "active"⟩]
+  let members : List Storage.MemberRow := [⟨1, 1, "director", stamp, "active"⟩,
+    ⟨2, 1, "member", stamp, "active"⟩]
   let storage : Storage.Rows := {
     fleets := [{ id := 1, name := "review", createdAt := stamp, director := some 1 }]
     members

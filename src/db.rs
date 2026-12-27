@@ -1092,7 +1092,7 @@ pub(crate) mod test_support {
 
             // The main file still records the current version while the WAL commits the prior version.
             writer
-                .execute("UPDATE cafleet_database SET cafleet_version='0.40.2'", [])
+                .execute("UPDATE cafleet_database SET cafleet_version='0.43.0'", [])
                 .unwrap();
             assert_eq!(text(&reader, version), crate::cli::VERSION);
             let before = wal_snapshot(&path);
@@ -1128,6 +1128,22 @@ mod tests {
 
     fn integer(conn: &Connection, sql: &str) -> i64 {
         conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn member_schema_has_only_registration_columns() {
+        let conn = test_support::initialized_memory_conn();
+        let columns = conn
+            .prepare("SELECT name FROM pragma_table_info('members') ORDER BY cid")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            columns,
+            ["member_id", "fleet_id", "name", "status", "registered_at"]
+        );
     }
 
     #[test]
@@ -1388,9 +1404,8 @@ mod tests {
                 .unwrap()
                 .message_id
         });
-        let hold = "UPDATE messages SET preview_total=2, preview_reserved_at=created_at WHERE message_id=?1";
-        let release =
-            "UPDATE messages SET preview_total=0, preview_reserved_at=NULL WHERE message_id=?1";
+        let hold = "UPDATE messages SET preview_reserved_at=created_at WHERE message_id=?1";
+        let release = "UPDATE messages SET preview_reserved_at=NULL WHERE message_id=?1";
         let reserve = |id| fixture.conn.execute(hold, [id]);
         let [first, separate, second] = ids;
         assert_eq!(reserve(first).unwrap(), 1);
@@ -1402,6 +1417,14 @@ mod tests {
         );
         assert_eq!(fixture.conn.execute(release, [first]).unwrap(), 1);
         assert_eq!(reserve(second).unwrap(), 1);
+        let terminal = fixture.conn.execute(
+            "UPDATE messages SET status_state='sent' WHERE message_id=?1",
+            [second],
+        );
+        assert_eq!(
+            terminal.unwrap_err().sqlite_error_code(),
+            Some(ErrorCode::ConstraintViolation)
+        );
     }
 
     #[test]

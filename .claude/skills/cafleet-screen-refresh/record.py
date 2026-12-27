@@ -478,8 +478,7 @@ class Case:
         self.director = fleets[0]["director_member_id"]
         flags = ["--model", "opencode-go/gpt-6-luna"] if self.backend == "opencode" else []
         member = self.cli("member", "create", "--fleet-id", self.fleet, "--name", "Probe",
-                          "--description", "Synthetic verification client.", "--coding-agent",
-                          self.backend, "--permission-mode", self.policy, *flags,
+                          "--coding-agent", self.backend, "--permission-mode", self.policy, *flags,
                           "SCREEN_READY. Reply with a short word. Use no tools. Local database {database_url}.",
                           environment=self.member_launch_environment())
         self.member = member["member_id"]
@@ -626,9 +625,11 @@ class Case:
                 record = json.loads(line)
                 if record["step"] != "provider":
                     continue
-                for item in user_items(record["content"], prefix):
-                    if item.startswith(prefix) and item not in seen:
-                        seen.append(item)
+                items = list(user_items(record["content"], prefix))
+                if len(items) > len(seen):
+                    seen = items
+                elif items and items != seen[-len(items):]:
+                    raise RuntimeError(f"Conflicting provider history for {prefix}: {items!r}")
         return seen
 
     def observe_chain(self, after_seq):
@@ -895,33 +896,28 @@ class Case:
         self.journal("verified_native_command", command=join(["/usr/bin/touch", target]),
                      displayed_operation=operation)
 
-    def verify_parts(self, message_id, items, body, limit):
-        pieces = []
-        for index, item in enumerate(items, start=1):
-            match = re.fullmatch(r"[^|]+\| part: (.*) \[([1-9][0-9]*)/([1-9][0-9]*)\]", item)
-            if (match is None or len(item) > limit or len(items) < 2
-                    or tuple(map(int, match.groups()[1:])) != (index, len(items))):
-                raise RuntimeError(f"Invalid multipart literal {message_id}/{index}: {item!r}")
-            pieces.append(match[1])
-        if "".join(pieces) != body:
-            raise RuntimeError(f"Native message {message_id} did not reassemble exactly")
-
-    def boundary_trial(self, role, scalar_target):
-        sender = self.member if role == "director" else self.director
+    def boundary_trial(self, role, scalar_target, kind):
+        sender, recipient = (self.member, self.director) if role == "director" else (
+            self.director, self.member)
         latest, = self.query(
             "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='messages'),0)")[0]
         expected_id = latest + 1
-        envelope = (f"[cafleet #{expected_id} from #{sender}] "
-                    "resume your work if something was running | body: ")
         prefix = f"[cafleet #{expected_id} from #{sender}] "
+        envelope = prefix + "resume your work if something was running"
+        inline_prefix = envelope + " | body: "
         start = f"SCREEN_{role.upper()}_{scalar_target}_"
-        fill = scalar_target - len(envelope) - len(start) - len("_END")
+        fill = scalar_target - len(inline_prefix) - len(start) - len(" END")
         if fill < 0:
             raise RuntimeError("The requested boundary cannot fit the synthetic body marker")
-        body = start + ("abcdefghi" * ((fill + 8) // 9))[:fill] + "_END"
-        assert len(envelope + body) == scalar_target
+        stem = start + ("abcdefghi" * ((fill + 8) // 9))[:fill]
+        inline = inline_prefix + stem + " END"
+        body = stem + " END" if kind == "inline" else stem[:-2] + "\r\nEND\t "
+        literal = inline if kind == "inline" else envelope + " | fetch"
+        assert len(inline) == scalar_target
         label = f"boundary-{scalar_target}"
         self.snapshot(role, label + "-before")
+        input_log = self.directory / "member.input"
+        offset = input_log.stat().st_size if role == "member" else None
         message = self.send(role, body)
         if message != expected_id:
             raise RuntimeError(f"Message IDs changed while preparing the measuring literal: {message}")
@@ -936,68 +932,65 @@ class Case:
                 self.journal("boundary_frame", role=role, label=label, frame=target.name)
                 previous = live
                 captured += 1
-            items = self.inputs_seen(prefix)
-            if not items:
-                return False
-            if items[0].startswith(envelope):
-                return items
-            last_part = re.search(r" \[([1-9][0-9]*)/([1-9][0-9]*)\]$", items[-1])
-            if last_part and int(last_part[1]) == int(last_part[2]):
-                return items
-            return False
+            return self.inputs_seen(prefix)
         try:
             items = wait_for(received, f"{role} native delivery for {scalar_target} scalars")
         finally:
             self.journal("boundary_state", role=role, scalar_target=scalar_target,
                          message=message, state=self.message_state(message))
-        if self.cli("message", "show", message)["message"]["text"] != body:
-            raise RuntimeError(f"Lookup did not preserve exact body of message {message}")
+        stored = self.cli("message", "show", message)["message"]
+        if (stored["message_id"], stored["from_member_id"], stored["to_member_id"],
+                stored["text"], stored["status_state"]) != (message, sender, recipient, body, "sent"):
+            raise RuntimeError(f"Lookup did not verify the identity, exact body and sent state of {message}")
         self.snapshot(role, label + "-after")
-        mode = "single" if items == [envelope + body] else "multipart"
-        if mode == "multipart":
-            self.verify_parts(message, items, body, self.options.limit)
-        if scalar_target > 512 and mode != "multipart":
-            raise RuntimeError(f"Native receipt exceeded 512 scalars: {items}")
-        self.journal("boundary_receipt", role=role, scalar_target=scalar_target, mode=mode,
-                     message=message, literals=items, scalar_counts=list(map(len, items)))
-        return mode, items
+        if items != [literal] or self.inputs_seen(prefix) != [literal]:
+            raise RuntimeError(f"Expected one {kind} notification for {message}: {items!r}")
+        if offset is not None:
+            payload = input_log.read_bytes()[offset:]
+            if payload.count(prefix.encode()) != 1 or payload.count(literal.encode()) != 1:
+                raise RuntimeError(f"Member PTY trace did not contain exactly one literal for {message}")
+        evidence = dict(role=role, multiplexer=self.mux, kind=kind, message_id=message,
+                        sender_id=sender, body_scalars=len(body), inline_scalars=scalar_target,
+                        literal=literal)
+        self.journal("boundary_receipt", **evidence)
+        return evidence
 
-    def capture_native_literals(self, role, size, items):
-        for index, literal in enumerate(items, start=1):
-            label = f"fixture-{size}-{index}"
-            def idle_editor():
-                frame = self.capture(role)
-                active = self.active_editor(frame)
-                if active is None or re.search(r"Working\s*\(", self.plain_frame(frame)):
-                    return False
-                return active == "" or active.startswith(("Ask ", "Build ", "Type "))
-            wait_for(idle_editor, f"{role} idle native composer before {label}")
-            payload = literal if self.backend != "codex" else "\x1b[200~" + literal + "\x1b[201~"
-            self.text(role, payload)
-            def painted():
-                return self.editor_matches(self.capture(role), literal)
-            wait_for(painted, f"{role} native staged fixture {label}")
-            captured = self.snapshot(role, label + "-pre-enter")
-            if not self.editor_matches(captured, literal):
-                raise RuntimeError(f"Pre-Enter capture {role}/{label} lost the active draft")
-            (self.evidence / f"{role}-{label}.literal.txt").write_text(literal)
-            submitted = time.monotonic_ns()
-            self.key(role, "Enter")
-            def current_native_turn():
-                with self.records:
-                    for line in (self.evidence / "journal.jsonl").read_text().splitlines():
-                        record = json.loads(line)
-                        if record["step"] != "provider" or record["monotonic_ns"] <= submitted:
-                            continue
-                        texts = list(user_items(record["content"]))
-                        if texts and texts[-1] == literal:
-                            return True
+    def capture_native_literal(self, role, evidence):
+        literal = evidence["literal"]
+        label = f"fixture-{evidence['inline_scalars']}"
+
+        def idle_editor():
+            frame = self.capture(role)
+            active = self.active_editor(frame)
+            if active is None or re.search(r"Working\s*\(", self.plain_frame(frame)):
                 return False
-            wait_for(current_native_turn, f"{role} manual fixture submission {label}")
-            self.journal("native_fixture", role=role, trial=size, part=index,
-                         scalars=len(literal), label=label, staging="manual_native",
-                         framing="bracketed_paste" if self.backend == "codex" else "plain")
-            time.sleep(0.6)
+            return active == "" or active.startswith(("Ask ", "Build ", "Type "))
+
+        wait_for(idle_editor, f"{role} idle native composer before {label}")
+        payload = literal if self.backend != "codex" else "\x1b[200~" + literal + "\x1b[201~"
+        self.text(role, payload)
+        wait_for(lambda: self.editor_matches(self.capture(role), literal),
+                 f"{role} native staged fixture {label}")
+        captured = self.snapshot(role, label + "-pre-enter")
+        if not self.editor_matches(captured, literal):
+            raise RuntimeError(f"Pre-Enter capture {role}/{label} lost the active draft")
+        self.journal("native_fixture", label=label + "-pre-enter", evidence=evidence)
+        submitted = time.monotonic_ns()
+        self.key(role, "Enter")
+
+        def current_native_turn():
+            with self.records:
+                for line in (self.evidence / "journal.jsonl").read_text().splitlines():
+                    record = json.loads(line)
+                    if record["step"] != "provider" or record["monotonic_ns"] <= submitted:
+                        continue
+                    texts = list(user_items(record["content"]))
+                    if texts and texts[-1] == literal:
+                        return True
+            return False
+
+        wait_for(current_native_turn, f"{role} manual fixture submission {label}")
+        wait_for(idle_editor, f"{role} empty native composer after {label}")
 
     @staticmethod
     def plain_frame(frame):
@@ -1037,11 +1030,9 @@ class Case:
         for role in ("director", "member"):
             if self.mux == "herdr":
                 self.herdr_zoom(role, self.zoom)
-            for size in (self.options.limit, self.options.limit + 1):
-                mode, items = self.boundary_trial(role, size)
-                if mode != ("single" if size == self.options.limit else "multipart"):
-                    raise RuntimeError(f"Unexpected notification {mode} at {size}")
-                self.capture_native_literals(role, size, items)
+            for size, kind in ((self.options.limit, "inline"), (self.options.limit + 1, "fetch")):
+                evidence = self.boundary_trial(role, size, kind)
+                self.capture_native_literal(role, evidence)
 
     def composer(self):
         for operation, command in [("prompt", "SCREEN_PROMPT"), ("exec", "/usr/bin/touch SCREEN_EXEC")]:
@@ -1072,8 +1063,9 @@ def cases(args):
         raise RuntimeError(f"Check recording support for {registered}")
     for backend in args.backend or NATIVE:
         screens = json.loads(Path(f"assets/conformance/screens/{backend}.json").read_text())
-        limits = {len(s["notification_evidence"]["literal"]) for s in screens["screens"].values()
-                  if s.get("notification_evidence", {}).get("kind") == "single"}
+        limits = {len(evidence["literal"]) for screen in screens["screens"].values()
+                  if (evidence := screen.get("notification_evidence"))
+                  and evidence["kind"] == "inline"}
         limit, = limits
         for mux in args.mux or MULTIPLEXERS:
             for form in (*FORMS[backend], "composer", "notification"):

@@ -265,7 +265,7 @@ mod tests {
         let head = broker::send_message(&mut conn, id, id, "head").unwrap();
         let next = broker::send_message(&mut conn, id, id, "next").unwrap();
         let stamp = "2026-01-01T00:00:00Z";
-        let sql = "UPDATE messages SET preview_total=2, preview_reserved_at=?1 WHERE message_id=?2";
+        let sql = "UPDATE messages SET preview_reserved_at=?1 WHERE message_id=?2";
         conn.execute(sql, params![stamp, head.message_id]).unwrap();
         let tx = conn.transaction().unwrap();
         let (_, retired) = delete_fleet_rows(&tx, bound.fleet_id).unwrap();

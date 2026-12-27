@@ -637,16 +637,11 @@ mod tests {
         let reservation = broker::PreviewReservation {
             recipient: director,
             message_id: head.message_id,
-            total: 2,
-            written: 0,
         };
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .unwrap();
         reservation.reserve(&tx, reserved_at).unwrap();
-        reservation
-            .complete(&tx, reserved_at, "2026-12-19T00:00:02+00:00")
-            .unwrap();
         tx.commit().unwrap();
         let reader = Connection::open(conn.path().unwrap()).unwrap();
         let durable = || crate::db::test_support::table_snapshot(&reader, |_| true);
@@ -683,14 +678,10 @@ mod tests {
         let settled = broker::get_message(&reader, head.message_id).unwrap();
         assert_eq!(settled.status, broker::MessageStatus::Uncertain);
         assert_eq!(settled.status_timestamp, reserved_at);
-        let counters = reader
-            .query_row(
-                "SELECT preview_total,preview_written,preview_reserved_at FROM messages WHERE message_id=?1",
-                [head.message_id],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<String>>(2)?)),
-            )
-            .unwrap();
-        assert_eq!(counters, (0, 0, None));
+        assert_eq!(
+            crate::runtime::preview::test_support::reservation(&reader, head.message_id),
+            None
+        );
         assert_eq!(
             broker::oldest_queued_message(&reader, director).unwrap(),
             Some(follow_up)

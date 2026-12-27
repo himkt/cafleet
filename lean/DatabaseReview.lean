@@ -9,7 +9,7 @@ private def asset (path : List String) (body : String) : Release.Entry :=
 private def modes : List String := (Backend.choices .opencode).map Prod.fst
 
 private def releaseInputs : Release.Inputs := {
-  version := "0.43.0"
+  version := "0.44.0"
   schema := "CREATE TABLE cafleet_database(singleton_id INTEGER, cafleet_version TEXT);".toUTF8
   skills := .ok [asset ["cafleet", "SKILL.md"] "skill"]
   presets := .ok ([asset ["codex", "cafleet.rules"] "codex rules"] ++
@@ -24,20 +24,20 @@ private def environment : Config.Environment := [("HOME", "/review-home".toUTF8)
 
 private def currentFile : Storage.FileObservation := .existing
   ⟨.readable, .ok 1128351299, .ok [⟨.table, "cafleet_database"⟩, ⟨.table, "messages"⟩],
-    .ok (some (.text "0.43.0"))⟩
+    .ok (some (.text "0.44.0"))⟩
 
 private def emptyFile : Storage.FileObservation := .existing
   ⟨.readable, .ok 0, .ok [], .ok none⟩
 
 private def foreignFile : Storage.FileObservation := .existing
-  ⟨.readable, .ok 1128351299, .ok [⟨.table, "cafleet_database"⟩], .ok (some (.text "foreign"))⟩
+  ⟨.readable, .ok 1128351299, .ok [⟨.table, "cafleet_database"⟩], .ok (some (.text "0.43.0"))⟩
 
 private def currentDatabase : Cli.DatabaseEvidence := {
   path := dbPath, preflight := currentFile, opened := currentFile, initialized := currentFile
   liveRead := some currentFile }
 
 private def sampleMessage : Storage.MessageRow :=
-  ⟨7, 2, 3, stamp.stamp, "queued", stamp.stamp, "test", 1, 1, some stamp.stamp⟩
+  ⟨7, 2, 3, stamp.stamp, "queued", stamp.stamp, "test", some stamp.stamp⟩
 
 private def host (database : Cli.DatabaseEvidence) (inputs : Release.Inputs := releaseInputs) :
     Cli.HostEvidence := {
@@ -107,7 +107,7 @@ private def checkMessageStatementFailure : IO Unit := do
   let base := host currentDatabase
   let rows : Storage.Rows := { base.common.rows with
     fleets := [⟨1, "fleet", stamp.stamp, none, some 2, 0⟩]
-    members := [⟨2, 1, "sender", "", stamp.stamp, "active"⟩, ⟨3, 1, "recipient", "", stamp.stamp, "active"⟩]
+    members := [⟨2, 1, "sender", stamp.stamp, "active"⟩, ⟨3, 1, "recipient", stamp.stamp, "active"⟩]
     messageSequence := 7 }
   let args := ["message", "send", "--from-member-id", "2", "--to-member-id", "3", "new message"]
   let input := { base with common := { base.common with rows } }
@@ -151,23 +151,23 @@ private def checkDirectorRetirement : IO Unit := do
     ⟨2, "main", "/tmux", "tmux", "codex", stamp.stamp, 0, "left", some "@1", some "main", some "%5"⟩
   let session : Storage.DirectorSession := ⟨"launch", dbPath, "%5", some "native", some 1, none⟩
   let head : Storage.MessageRow := { sampleMessage with
-    sender := 3, recipient := 2, previewTotal := 2, previewWritten := 1, previewReservedAt := some reserved }
+    sender := 3, recipient := 2, previewReservedAt := some reserved }
   let successor : Storage.MessageRow := { head with
-    id := 8, text := "successor", previewTotal := 0, previewWritten := 0, previewReservedAt := none }
+    id := 8, text := "successor", previewReservedAt := none }
   let rows : Storage.Rows := {
     fleets := [⟨1, "fleet", stamp.stamp, none, some 2, 0⟩]
-    members := [⟨2, 1, "director", "", stamp.stamp, "active"⟩, ⟨3, 1, "worker", "", stamp.stamp, "active"⟩]
+    members := [⟨2, 1, "director", stamp.stamp, "active"⟩, ⟨3, 1, "worker", stamp.stamp, "active"⟩]
     placements := [placement], sessions := [session], messages := [head, successor] }
   let base := host currentDatabase
   let input := { base with common := { base.common with
     rows, environment := environment ++ [("TMUX", "tmux".toUTF8)], stdinTerminal := true, stdoutTerminal := true } }
   let retired (time : String) : Storage.MessageRow := { head with
-    status := "uncertain", statusTimestamp := time, previewTotal := 0, previewWritten := 0, previewReservedAt := none }
+    status := "uncertain", statusTimestamp := time, previewReservedAt := none }
   let launch : Cli.Fleet.LaunchEvidence := {
     executables := [("/bin/codex", .usable)], prepare := .ok (), rawMode := .ok (), terminalSize := .ok (5, 40)
     spawn := .ok 20, turns := [{ monotonicMs := 1, childExit := some (.exited 0), childEOF := true }],
     wrapperGeneration := some "launch" }
-  let attempt : Queue.Attempt := ⟨⟨2, 7, 2, 1, reserved⟩, attempted⟩
+  let attempt : Queue.Attempt := ⟨⟨2, 7, reserved⟩, attempted⟩
   let launchCases : List (String × Cli.Fleet.LaunchEvidence × String) := [
     ("no live attempt", launch, reserved),
     ("matching live attempt", { launch with sessionPreviewAttempt := some (placement, attempt) }, attempted),
@@ -268,7 +268,7 @@ private def checkDirectorRetirement : IO Unit := do
       ].contains entry.1), commits missing, missing.storage.placements, missing.storage.messages)
     ([("preflight fleet multiplexer", ["1", "tmux", "/tmux"])], [], workerRows.placements, rows.messages)
   let additionalRows := { workerRows with
-    members := workerRows.members ++ [⟨4, 1, "late", "", stamp.stamp, "active"⟩]
+    members := workerRows.members ++ [⟨4, 1, "late", stamp.stamp, "active"⟩]
     placements := workerRows.placements ++ [{ worker with member := 4, paneId := some "%7" }] }
   let beforeClose := invoke args { workerInput with fleet := { delete := some {
     deleteWithWorker with cleanup := [(3, { cleanup with

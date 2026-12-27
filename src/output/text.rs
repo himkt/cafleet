@@ -365,17 +365,24 @@ Input: 5"#
     }
 
     #[test]
-    fn roster_shows_placement_and_idle_units() {
+    fn roster_shows_exact_columns_for_active_and_pending_placement() {
         let mut f = Fixture::new();
         crate::broker::members::test_support::register(&mut f.conn, f.fleet, "pending", None);
-        let mut rows = crate::broker::list_members(&f.conn, f.fleet).unwrap();
-        rows[1].idle = Some(60);
-        let roster = format_member_list(&rows);
-        assert!(roster.contains("main           %2       1m"));
-        assert!(roster.ends_with("(pending)      (pending)  -"));
-        assert_eq!(format_idle(Some(59)), "59s");
-        assert_eq!(format_idle(Some(3599)), "59m");
-        assert_eq!(format_idle(Some(3600)), "1h");
+        let rows = crate::broker::list_members(&f.conn, f.fleet).unwrap();
+        assert_eq!(format_member_list(&[]), "0 members.");
+        assert_eq!(
+            format_member_list(&rows[1..]),
+            concat!(
+                "2 members:\n",
+                "  member_id  name           kind      backend   window         pane_id\n",
+                "  2          worker         member    claude    main           %2\n",
+                "  3          pending        member    claude    (pending)      (pending)",
+            )
+        );
+        assert_eq!(
+            format_member_detail(&rows[2].member),
+            "3 pending window=(pending)"
+        );
     }
 
     #[test]

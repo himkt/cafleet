@@ -193,8 +193,8 @@ mod tests {
             String::from_utf8(out.stdout).unwrap()
         };
         let path = dir.path().join("body.txt");
-        let prefix = "界🦀".repeat(100);
-        let body = format!("{prefix}\n\"quoted\" \x1b\r\n");
+        let prefix = "界🦀".repeat(300);
+        let body = format!("{prefix}\n\"quoted\"\t\x1b\x7f\r\n  ");
         std::fs::write(&path, &body).unwrap();
         let send = [
             "message",
@@ -221,7 +221,7 @@ mod tests {
         assert_eq!(queued.status_timestamp, created);
         let envelope = |state: &str, timestamp: &str| {
             format!(
-                "{{\"message\":{{\"message_id\":{id},\"from_member_id\":{from},\"to_member_id\":{to},\"created_at\":\"{created}\",\"status_state\":\"{state}\",\"status_timestamp\":\"{timestamp}\",\"text\":\"{prefix}\\n\\\"quoted\\\" \\u001b\\r\\n\"}}}}\n"
+                "{{\"message\":{{\"message_id\":{id},\"from_member_id\":{from},\"to_member_id\":{to},\"created_at\":\"{created}\",\"status_state\":\"{state}\",\"status_timestamp\":\"{timestamp}\",\"text\":\"{prefix}\\n\\\"quoted\\\"\\t\\u001b\x7f\\r\\n  \"}}}}\n"
             )
         };
         assert_eq!(output, envelope("queued", &created));
@@ -240,10 +240,11 @@ mod tests {
         );
         assert_eq!(
             run(&show),
-            format!("[{id} | from:{from} | {stamp}]\n{prefix}…\n")
+            format!("[{id} | from:{from} | {stamp}]\n{}…\n", "界🦀".repeat(100))
         );
         assert_eq!(get_message(&conn, id).unwrap(), persisted);
 
+        let prefix = "界🦀".repeat(100);
         std::fs::write(&path, &prefix).unwrap();
         let text = run(&send);
         let next = get_message(&conn, latest()).unwrap();

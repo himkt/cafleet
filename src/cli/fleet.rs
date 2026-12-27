@@ -810,22 +810,18 @@ mod tests {
         )
         .unwrap();
         let settings = Settings::for_database(std::path::Path::new(conn.path().unwrap()));
-        let id = corrupt.to_string();
-        for mut args in [vec!["fleet", "show", id.as_str()], vec!["fleet", "list"]] {
-            for json in [false, true] {
-                if json {
-                    args.push("--json");
-                }
-                let (output, _) =
-                    crate::cli::test_support::isolated_cli_with(&settings, &args, &[], &[]);
-                assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
-                assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
-                let stderr = String::from_utf8(output.stderr).unwrap();
-                assert!(
-                    stderr.contains("invalid stored value for fleets.director_member_id: unexpected SQLite value"),
-                    "{args:?}: {stderr}"
-                );
-            }
+        for args in [vec!["fleet", "list"], vec!["fleet", "list", "--json"]] {
+            let (output, _) =
+                crate::cli::test_support::isolated_cli_with(&settings, &args, &[], &[]);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+            assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                stderr.contains(
+                    "invalid stored value for fleets.director_member_id: unexpected SQLite value"
+                ),
+                "{args:?}: {stderr}"
+            );
         }
         assert!(broker::get_fleet(&conn, valid).unwrap().is_some());
     }
@@ -1028,7 +1024,7 @@ mod tests {
         let next = broker::send_message(&mut conn, director, director, "next").unwrap();
         let reserved = "2026-12-19T00:00:01+00:00";
         conn.execute(
-            "UPDATE messages SET preview_total=2,preview_written=1,preview_reserved_at=?1 WHERE message_id=?2",
+            "UPDATE messages SET preview_reserved_at=?1 WHERE message_id=?2",
             rusqlite::params![reserved, head.message_id],
         )
         .unwrap();
@@ -1095,7 +1091,13 @@ mod tests {
             expected
         );
         assert_eq!(broker::get_message(&reader, next.message_id).unwrap(), next);
-        assert!(table_rows(&reader, "SELECT message_id FROM messages WHERE preview_total != 0 OR preview_written != 0 OR preview_reserved_at IS NOT NULL").is_empty());
+        assert!(
+            table_rows(
+                &reader,
+                "SELECT message_id FROM messages WHERE preview_reserved_at IS NOT NULL"
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -1621,6 +1623,18 @@ mod tests {
                 assert_eq!(name, Some("cafleet-2-0"), "{backend:?}");
                 assert_eq!(pane.window_ordinal, 0, "{backend:?}");
                 assert_eq!(pane.column_side, ColumnSide::Left, "{backend:?}");
+                assert_eq!(crate::output::format_fleet_create(&fleet), "2 director=2");
+                let expected = serde_json::json!({
+                    "fleet_id":2,"name":fleet.name,"created_at":stored.created_at,
+                    "director":{"member_id":2,"name":director.name,
+                        "registered_at":director.registered_at,"kind":"director",
+                        "placement":crate::output::json::placement(pane),"runtime":null}
+                });
+                assert_eq!(
+                    crate::output::json::created_fleet(&fleet).to_string(),
+                    expected.to_string(),
+                    "{backend:?}"
+                );
                 let old = broker::director_placement(&other, legacy).unwrap();
                 assert_eq!(old, previous, "{backend:?}");
                 let empty = FakeRunner::with_binary(backend.name());

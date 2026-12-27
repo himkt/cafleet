@@ -1017,7 +1017,6 @@ mod tests {
         let member = PendingMemberSpec {
             fleet_id: fixture.run.fleet_id,
             name: "pending-worker".into(),
-            description: "assignment".into(),
             placement: slot,
             window_name: "overflow".into(),
             advances_window_ordinal_from: Some(0),

@@ -664,7 +664,7 @@ mod tests {
     #[test]
     fn member_and_message_require_exactly_one_body_source() {
         for line in [
-            "member create --fleet-id 1 --name a --description b",
+            "member create --fleet-id 1 --name a",
             "message send --from-member-id 1 --to-member-id 2",
             "member exec 2 --from-member-id 1",
         ] {
@@ -800,6 +800,7 @@ mod tests {
     fn create_help_lists_the_registered_modes_and_defaults() {
         use crate::coding_agent::CodingAgent;
         let help = usage_error(&["member", "create", "--help"]).to_string();
+        assert!(!help.contains("--description"), "{help}");
         let text = help.split_whitespace().collect::<Vec<_>>().join(" ");
         for agent in CodingAgent::all() {
             let default = agent.resolve_policy(None).unwrap().resolved_mode();
@@ -807,6 +808,20 @@ mod tests {
             let entry = format!("{}: {modes} (default {default})", agent.name());
             assert!(text.contains(&entry), "{entry} in {text}");
         }
+    }
+
+    #[test]
+    fn fleet_help_lists_the_live_registry() {
+        let help = usage_error(&["fleet", "--help"]).to_string();
+        let commands = help
+            .lines()
+            .skip_while(|line| *line != "Commands:")
+            .skip(1)
+            .take_while(|line| !line.is_empty())
+            .map(|line| line.split_whitespace().next().unwrap())
+            .collect::<Vec<_>>();
+        assert!(commands.contains(&"list"), "{help}");
+        assert!(!commands.contains(&"show"), "{help}");
     }
 
     #[test]
