@@ -104,33 +104,11 @@ private def commandAt (path : List String) : Option Command :=
 private def subcommandAt (path : List String) : Bool :=
   Command.all.any (fun command => command.path.take path.length == path)
 
-private def displayArgument (command : Command) (argument : Argument) : String :=
-  if !argument.name.startsWith "--" then
-    if argument.required then argument.name
-    else "[" ++ ((argument.name.drop 1).toString.dropEnd 1).toString ++ "]"
-  else if argument.kind == .flag then argument.name else
-    let token :=
-      match command, argument.name with
-      | .setup, "--coding-agent" => "AGENT"
-      | _, "--file" => "PATH"
-      | _, "--fleet-id" => "INT"
-      | _, "--permission-mode" => "MODE"
-      | _, "--descriptor" => "ABSOLUTE_PATH"
-      | .memberPrompt, "--from-member-id"
-      | .memberExec, "--from-member-id"
-      | .memberPress, "--from-member-id"
-      | .permissionInspect, "--from-member-id"
-      | .permissionRespond, "--from-member-id"
-      | .inputReconcile, "--from-member-id" => "DIRECTOR_MEMBER_ID"
-      | _, name => String.ofList (name.toList.drop 2 |>.map fun c =>
-          if c == '-' then '_' else c.toUpper)
-    argument.name ++ " <" ++ token ++ ">" ++
-      (if command.syntax.repeated == some argument.name then "..." else "")
-
 private structure State where
   path : List String := []
   args : List (String × ArgumentValue) := []
   db : DatabaseOptions := {}
+  duplicateDb : Bool := false
   separated : Bool := false
 
 private def State.level (state : State) : Level :=
@@ -162,22 +140,24 @@ private def optionValue (name : String) (attached : Option ByteArray) (tail : Li
       if looksLikeOption next then .error (.missingValue name) else .ok (next, rest)
   | none, [] => .error (.missingValue name)
 
+private def databaseLabel := "--database-url " ++ optionMetavar none "--database-url"
+
 private def consumeOption (state : State) (token : ByteArray) (tail : List ByteArray) :
     Except Diagnostic (State × List ByteArray) := do
   let (name, attached) := splitOption token
   if name == "--database-url" then
-    let label := "--database-url <URL>"
-    let (url, rest) ← optionValue label attached tail
+    let (url, rest) ← (optionValue databaseLabel attached tail).mapError fun _ =>
+      .invalidValue databaseLabel ""
     let url ← decodeArgument url
     match state.db.add state.level url with
     | some db => return ({ state with db }, rest)
-    | none => throw (.conflict label label)
+    | none => return ({ state with duplicateDb := true }, rest)
   else
-    let some command := commandAt state.path | throw (.unexpected (String.fromUTF8Lossy token))
+    let some command := commandAt state.path | throw (.unexpected name)
     let some argument := command.syntax.options.find? (fun arg => arg.name == name)
-      | throw (.unexpected (String.fromUTF8Lossy token))
+      | throw (.unexpected name)
     let repeated := command.syntax.repeated == some name
-    let label := displayArgument command argument
+    let label := optionSpelling (some command) argument
     let displayed := { argument with name := label }
     if !repeated && state.seen name then throw (.conflict label label)
     if argument.kind == .flag then
@@ -186,7 +166,8 @@ private def consumeOption (state : State) (token : ByteArray) (tail : List ByteA
       | none => return (state.push name .flag, tail)
     else
       let (first, rest) ← optionValue label attached tail
-      let first ← if name == "--descriptor" then pure (.path first.data.toList)
+      let first ← if name == "--descriptor" then
+          if first.isEmpty then throw (.invalidValue label "") else pure (.path first.data.toList)
         else value displayed (← decodeArgument first)
       let state := state.push name first
       if repeated && attached.isNone then
@@ -208,24 +189,20 @@ private def consumePositional (state : State) (token : ByteArray) (command : Com
   return state.push position.argument.name parsed
 
 private def finish (state : State) : Except Diagnostic Invocation := do
+  if state.duplicateDb then throw (.conflict databaseLabel databaseLabel)
   let some command := commandAt state.path |
     if !state.path.isEmpty && (state.db.atLevel .group).isNone then throw (.help state.path false)
     else throw (.missingCommand state.path)
-  let arguments := command.syntax.options ++ command.syntax.positions.map (·.argument)
-  let display (name : String) := match arguments.find? (·.name == name) with
-    | none => name
-    | some argument => displayArgument command argument
+  let display (name : String) :=
+    ((command.syntax.options.find? (·.name == name)).map (optionSpelling (some command))).getD name
   for (first, second) in command.syntax.exclusive do
     if state.seen first && state.seen second then throw (.conflict (display first) (display second))
-  let required := command.syntax.positions.map (·.argument) ++ command.syntax.options
-  let missing := required.filter (fun arg => arg.required && !state.seen arg.name)
-  let sources := command.syntax.exclusive.filterMap (fun (first, second) =>
-    if !state.seen first && !state.seen second then
-      let label (name : String) :=
-        if name.startsWith "<" then ((name.drop 1).toString.dropEnd 1).toString else display name
-      some ("<" ++ label first ++ "|" ++ label second ++ ">")
-    else none)
-  let names := missing.map (displayArgument command) ++ sources
+  let missing (arg : Argument) := arg.required && !state.seen arg.name
+  let options := (command.syntax.options.filter missing).map (optionSpelling (some command))
+  let sources := (command.syntax.exclusive.filter fun (first, second) => !state.seen first && !state.seen second)
+    |>.map (alternativeSpelling command)
+  let positions := (command.syntax.positions.filter (missing ·.argument)).map positionalSpelling
+  let names := options ++ sources ++ positions
   if !names.isEmpty then throw (.missing names)
   let args := state.args.reverse
   let args := if command == .memberCapture && !state.seen "--lines" then

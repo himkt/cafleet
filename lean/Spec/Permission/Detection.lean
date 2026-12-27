@@ -166,7 +166,6 @@ private def project (expected : Association) (track : Track) (frame : Frame)
   let screen := frame.screen
   let candidates := Detector.interactionMatches backend screen
   let observed := Detector.selectRaw screen candidates
-  if Detector.nativeMenu backend screen then return (.absent, none, [])
   if observed.evidence == "complete" && episode.visible &&
       frame.episode.candidate.isNone && frame.episode.clearSince.isNone then
     let matched := candidates.find? (·.rule.id == observed.ruleId)
@@ -180,6 +179,7 @@ private def project (expected : Association) (track : Track) (frame : Frame)
         return (.request request, some (visibleRegion screen matched), metadata)
       if matched.rule.kind == .continuation && episode.opening.kind == .permission then
         return (← continuationScreen backend matched semantic episode.liveRule, none, [])
+  if Detector.nativeMenu backend screen then return (.absent, none, [])
   let outsideInteraction := observed.kind == .unknown && observed.evidence != "conflicting"
   if outsideInteraction && frame.episode.candidate.isNone && frame.episode.clearSince.isNone &&
       track.region.any (·.unchanged screen) then

@@ -93,9 +93,8 @@ private theorem pendingWrite_data (active : Notification) (write : WriteRequest)
   obtain ⟨target, stage, attempt, offset, bytes⟩ := pin
   cases result with
   | noIO =>
-    simp [ActiveWrite.advance, target, stage, attempt, offset, bytes] at produced
-    cases produced
-    exact ⟨rfl, rfl, fun progress => by simp [prior progress]⟩
+    cases shape : active.write.target <;> simp [ActiveWrite.advance, target, stage, attempt, offset, bytes, shape] at produced
+    all_goals cases produced <;> exact ⟨shape, rfl, fun progress => by simp [prior progress]⟩
   | failed | possibleIO =>
     simp [ActiveWrite.advance, target, stage, attempt, offset, bytes] at produced
     cases produced
@@ -120,7 +119,10 @@ private theorem completeWrite_data (active : Notification) (write : WriteRequest
     next.target = active.write.target ∧ next.attempt = active.write.attempt := by
   obtain ⟨target, stage, attempt, offset, bytes⟩ := pin
   cases result with
-  | noIO | failed | possibleIO =>
+  | noIO =>
+    cases shape : active.write.target <;> simp [ActiveWrite.advance, target, stage, attempt, offset, bytes, shape] at produced
+    all_goals cases produced
+  | failed | possibleIO =>
     simp [ActiveWrite.advance, target, stage, attempt, offset, bytes] at produced
     cases produced
   | accepted count =>

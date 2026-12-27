@@ -170,7 +170,8 @@ private def checkReconciliation : IO Unit := do
   let id := row.receipt.id
   let reconcile (host : CommonHost) (input : Events.InputRow) (facts : Control.Evidence) :=
     call { host with runtime := [⟨activeRun, [], [], [], [input]⟩] } facts
-      ["input", "reconcile", toString id, "--from-member-id", "1", "--disposition", "submitted",
+      ["--database-url", "sqlite:////cafleet.db", "input", "reconcile", toString id,
+        "--from-member-id", "1", "--disposition", "submitted",
         "--evidence-ref", "operator-confirmed"]
   let settled := { row with
     receipt := { row.receipt with state := .settledSubmitted }
@@ -476,7 +477,7 @@ private def permissionFixture : IO PermissionFixture := do
   let initial ← succeed "initialize Codex permission viewport" (Terminal.initial 12 120)
   let approval := "\x1b[?1049h\x1b[2J\x1b[1;1H  Would you like to run the following command?\r\n" ++
     "  Environment: local\r\n  Reason: Confirm the native permission form\r\n  $ true\r\n\r\n\r\n" ++
-    "› 1. Yes, proceed (y)\r\n  3. No, and tell Codex what to do differently (esc)\r\n" ++
+    "\x1b[1;7m› 1. Yes, proceed (y)\x1b[0m\r\n  3. No, and tell Codex what to do differently (esc)\r\n" ++
     "  Press enter to confirm or esc to cancel"
   let terminal := (Terminal.feed initial approval.toUTF8).1
   let snapshot := Terminal.snapshot terminal
@@ -584,10 +585,11 @@ private def checkPermissionVisibility : IO Unit := do
   for json in [false, true] do
     let live ← permission fixture facts false json
     let text ← inspectionText live json
-    expectExact "tested inspection projects the visible live request and token"
+    expectExact "tested inspection projects the visible styled request, decisions and token"
       (live.exitCode, live.missingEvidence, text.contains fixture.token,
-        text.contains (if json then "\"visibility\":\"visible\"" else "visibility=visible"))
-      (0, none, true, true)
+        text.contains (if json then "\"visibility\":\"visible\"" else "visibility=visible"),
+        text.contains (if json then "\"supported_decisions\":[\"allow\",\"deny\"]" else "answers=allow,deny"))
+      (0, none, true, true, true)
     let hidden ← permission fixture current false json
     let text ← inspectionText hidden json
     expectExact "obscured inspection reports no tested token or answers"

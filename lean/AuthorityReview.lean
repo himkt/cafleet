@@ -17,10 +17,11 @@ private def checkInheritedAuthority : IO Unit := do
   let reference := r#"{"event_id":27,"run_id":9,"member_id":8,"fleet_id":3,"director_member_id":11,"kind":"interaction_opened"}"#
   let event := r#"{"event_id":27,"run_id":9,"kind":"interaction_opened","member_id":8,"fleet_id":3,"director_member_id":11,"interaction_id":3,"classification":"permission_request","director_action":{"kind":"review_permission_request","inspect_argv":["cafleet","permission","inspect","3","--event-id","27","--from-member-id","11","--json"]}}"#
   let eventShow := "{\"event\":" ++ event ++
-    r#","message_id":42,"notification_state":"inbox","run":{"run_id":9,"owner_epoch":4,"current_interaction_id":3,"status":"running"},"interaction":{"interaction_id":3,"run_id":9,"classification":"permission_request","closed_at":null}}"#
+    r#","message_id":42,"notification_state":"inbox","run":{"run_id":9,"owner_epoch":4,"current_interaction_id":3,"status":"running"},"interaction":{"interaction_id":3,"run_id":9,"classification":"permission_request","episode_seq":1,"evidence_json":{"backend":"codex","rule_id":"codex-exec-approval"},"closed_at":null}}"#
   let inspection :=
-    r#"{"request":{"message_id":42,"member_id":8,"fleet_id":3,"director_member_id":11,"episode_seq":1,"visibility":"visible","answer_capability":"tested","capability_reason":null,"supported_decisions":["allow","deny"],"supported_choices":[],"classification":"permission_request","event_id":27,"run_id":9,"interaction_id":3,"owner_epoch":4,"request_token":"TOKEN","output_seq":55}}"#.replace "TOKEN" token
-  let binding : Agent.RequestBinding := ⟨"database", 27, 9, 3, 4, token, ["allow", "deny"]⟩
+    r#"{"request":{"message_id":42,"member_id":8,"fleet_id":3,"director_member_id":11,"episode_seq":1,"visibility":"visible","answer_capability":"tested","capability_reason":null,"supported_decisions":["allow","deny"],"supported_choices":[],"classification":"permission_request","backend":"codex","evidence":{"backend":"codex","rule_id":"codex-exec-approval"},"event_id":27,"run_id":9,"interaction_id":3,"owner_epoch":4,"request_token":"TOKEN","output_seq":55}}"#.replace "TOKEN" token
+  let binding : Agent.RequestBinding := ⟨"database", 27, 9, 3, 4, token,
+    [("allow", "single_request"), ("deny", "single_request")], ⟨"codex", "codex-exec-approval", 1⟩⟩
   let facts : Agent.OperationEvidence :=
     ⟨"cargo test", ["cargo", "test"], "/project", [], ["workspace"], "current_user", "off", "single_request"⟩
   let approval : Agent.Progress := .decide binding "allow" (.director "local approval mode") facts
@@ -65,6 +66,24 @@ private def checkInheritedAuthority : IO Unit := do
     (unchecked.isNone, responseCommands (unchecked.getD []), responseCommands [direct],
       direct.successor.pending.any (fun pending => pending.stage == .decision))
     (true, [], [], false)
+  let questionMetadata (document : String) :=
+    document.replace "permission_request" "question" |>.replace "codex-exec-approval" "claude-auto-startup"
+      |>.replace "codex" "claude"
+  let question := questionMetadata eventShow
+  let choice := "dont-show-again"
+  let report := (questionMetadata inspection).replace r#""supported_decisions":["allow","deny"]"# r#""supported_decisions":[]"#
+    |>.replace r#""supported_choices":[]"# r#""supported_choices":[{"choice_id":"dont-show-again","scope":"persistent"}],"answer_rule_id":null"#
+  let questionHost := { host with
+    inspection := some report
+    reply := fun request => if request == expectedShow then .process 0 question "" else .unavailable "unexpected event show" }
+  let pending := Agent.receive (Agent.receive {} (.preview (some director) database preview 100) questionHost).successor
+    (.verify key) questionHost
+  let binding := { binding with choices := [(choice, "persistent")], opening := ⟨"claude", "claude-auto-startup", 1⟩ }
+  let argv := response.map fun arg => if arg == "--decision" then "--choice" else if arg == "allow" then choice else arg
+  for (provenance, expected) in [(Agent.Attribution.director "local approval mode", []), (.user "reviewed", [argv])] do
+    let decision := Agent.receive pending.successor (.advance key (.decide binding choice provenance facts))
+      { questionHost with userDecision := some (binding, choice, "reviewed") }
+    expectDecision "persistent startup choice requires matching user provenance" (responseCommands [decision]) expected
 
 #eval checkInheritedAuthority
 

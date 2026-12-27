@@ -310,6 +310,15 @@ mod tests {
     }
 
     #[test]
+    fn restarted_escape_dispatches_bracketed_paste_mode() {
+        let mut model = ScreenModel::new(Size { rows: 2, cols: 8 }).unwrap();
+        for (sequence, enabled) in [(b"\x1b(\x1b[?2004h", true), (b"\x1b(\x1b[?2004l", false)] {
+            model.feed(sequence);
+            assert_eq!(model.view().bracketed_paste(), enabled, "{sequence:?}");
+        }
+    }
+
+    #[test]
     fn insert_and_delete_cells_clear_a_cut_wide_pair_across_split_input() {
         use super::Color::{Default, Indexed};
 

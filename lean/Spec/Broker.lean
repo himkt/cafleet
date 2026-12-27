@@ -120,12 +120,20 @@ structure LaunchIdentity where
   paneId : String
   deriving DecidableEq, Repr
 
+private def launchBindingChanged : Error :=
+  .application "cafleet launch binding changed during registration"
+
+def directorSession (db : Rows) (generation : String) : Except Error (Option Storage.DirectorSession) :=
+  match db.sessions.filter (·.generation == generation) with
+  | [] => .ok none
+  | [session] => .ok (some session)
+  | _ => .error launchBindingChanged
+
 def verifyUnbound (db : Rows) (launch : LaunchIdentity) : Except Error Unit := do
-  let eligible := fun (s : Storage.DirectorSession) =>
-    s.generation == launch.generation && s.database == launch.database && s.pane == launch.paneId &&
-      s.nativeGeneration == some launch.nativeGeneration && s.fleet.isNone
-  if db.sessions.countP eligible != 1 then
-    throw (.application "cafleet launch binding changed during registration")
+  let some session ← directorSession db launch.generation | throw launchBindingChanged
+  unless session.database == launch.database && session.pane == launch.paneId &&
+      session.nativeGeneration == some launch.nativeGeneration && session.fleet.isNone do
+    throw launchBindingChanged
 
 structure NamingResult where
   windowName : String

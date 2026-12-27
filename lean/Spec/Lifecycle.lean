@@ -214,15 +214,14 @@ inductive Compensation where
   | inspectAndStopOwnedRun | closeKnownPane | deregisterPending | retainFailedRun | unlinkDescriptor
   deriving DecidableEq, Repr
 
-def creationCompensation (phase : CreationPhase) : List Compensation :=
+def creationCompensation (phase : CreationPhase) (runnerOwned : Bool) : List Compensation :=
   match phase with
   | .initial | .finished => []
   | .reserved => [.deregisterPending, .retainFailedRun]
   | .descriptorWritten => [.unlinkDescriptor, .deregisterPending, .retainFailedRun]
-  | .paneCreated | .prepared | .published =>
-    [.closeKnownPane, .unlinkDescriptor, .deregisterPending, .retainFailedRun]
-  | .startSent | .childSpawned | .running | .started =>
-    [.inspectAndStopOwnedRun, .closeKnownPane, .unlinkDescriptor, .deregisterPending, .retainFailedRun]
+  | .paneCreated | .prepared | .published | .startSent | .childSpawned | .running | .started =>
+    (if runnerOwned then [.inspectAndStopOwnedRun] else []) ++
+      [.closeKnownPane, .unlinkDescriptor, .deregisterPending, .retainFailedRun]
 
 inductive RegistrationReturn where
   | uncommitted (cause : String)
@@ -398,11 +397,13 @@ def checkStarted (expected observed : StartupBinding) (reply committed : Process
 
 def validateChildInvocation (argv : List String) (cwd : String)
     (environment : List (String × String)) : Except String Unit := do
-  if argv.head?.all String.isEmpty || !cwd.startsWith "/" then
-    throw "invalid launch descriptor child invocation"
+  if argv.head?.all String.isEmpty then throw "native argv requires an executable"
+  if argv.any (·.contains '\x00') then throw "native argv contains a NUL"
+  unless cwd.startsWith "/" && !cwd.contains '\x00' do
+    throw "native cwd must be an existing absolute directory"
   if environment.any (fun (key, value) => key.isEmpty || key.contains '=' ||
       key.contains '\x00' || value.contains '\x00') then
-    throw "invalid launch descriptor child environment"
+    throw "invalid native environment override"
 
 def inputHealth (pinned current : Ownership) (databaseAndLockMatch freshHealth : Bool) : Bool :=
   pinned == current && current.kind == .runner && databaseAndLockMatch && freshHealth

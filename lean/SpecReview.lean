@@ -211,24 +211,6 @@ private def checkAccountingTransport : IO Unit := do
 
 #eval checkAccountingTransport
 
-private def checkCliSyntax : IO Unit := do
-  let root := ["--database-url", "sqlite:root.db"]
-  let group := ["member", "--database-url", "sqlite:group.db", "show"]
-  let leaf := ["--database-url", "sqlite:leaf.db"]
-  expectSuccess "Cli.parse: deepest database URL wins"
-    (Cli.parse (root ++ group ++ leaf ++ ["42"])) ⟨.memberShow, [("<MEMBER_ID>", .integer 42)],
-      some "sqlite:leaf.db"⟩
-  match Cli.parse (root ++ group ++ leaf ++ ["--database-url", "sqlite:duplicate.db", "42"]) with
-  | .error (.conflict "--database-url <URL>" "--database-url <URL>") => pure ()
-  | other => throw <| IO.userError s!"Cli.parse: expected a same-level database URL conflict, got {repr other}"
-  match Cli.parse ["member", "show"] with
-  | .error diagnostic =>
-    expectDecision "Cli.parse: missing member ID diagnostic" diagnostic.headline
-      (some "the following required arguments were not provided: <MEMBER_ID>")
-  | .ok inv => throw <| IO.userError s!"Cli.parse: expected missing member ID, got {repr inv}"
-
-#eval checkCliSyntax
-
 private def checkTerminationSpan (host : Cli.CommonHost) : IO Unit := do
   let work := Cli.request "complete protected work" []
   let mask : Multiplexer.Lock.SignalMask := ⟨0, []⟩
@@ -277,13 +259,59 @@ private def checkCliDiagnostics : IO Unit := do
     doctor := {
       mux := ⟨[], .complete, .ok "", .ok (), .ok none, .ok false, .ok none⟩
       databaseIdentity := .error "no doctor command was supplied" } }
-  let observed := Cli.runBytes ["member".toUTF8, "show".toUTF8] host
-  expectDecision "Cli.runBytes: missing required positional exit status" observed.exitCode 2
-  expectDecision "Cli.runBytes: missing required positional stdout" observed.stdout.data #[]
-  expectDecision "Cli.runBytes: missing required positional stderr"
-    observed.stderr.data
-    "error: the following required arguments were not provided: <MEMBER_ID>\n".toUTF8.data
-  expectDecision "Cli.runBytes: parser failure has complete evidence" observed.completeEvidence true
+  let selector := ["--database-url", "sqlite:root.db"]
+  let duplicate := selector ++ ["--database-url", "sqlite:duplicate.db"]
+  let nested := selector ++ ["member", "--database-url", "sqlite:group.db", "show", "--database-url", "sqlite:leaf.db"]
+  expectSuccess "deepest database selector wins"
+    (Cli.parse (nested ++ ["42"])) ⟨.memberShow, [("<MEMBER_ID>", .integer 42)], some "sqlite:leaf.db"⟩
+  let director := "--from-member-id <DIRECTOR_MEMBER_ID>"
+  let execUsage := "cafleet member exec [OPTIONS] " ++ director ++ " <MEMBER_ID> <COMMAND|--file <PATH>>"
+  for (argv, diagnostic) in [
+      (nested ++ ["--database-url", "sqlite:duplicate.db", "42"], Cli.Diagnostic.conflict "--database-url <URL>" "--database-url <URL>"),
+      (["__member-run", "--descriptor=", "--help"], .invalidValue "--descriptor <ABSOLUTE_PATH>" ""),
+      (["--database-url"], .invalidValue "--database-url <URL>" ""),
+      (["--bogus=x"], .unexpected "--bogus")] do
+    expectExact s!"{argv}: parser diagnosis" (Cli.parse argv) (.error diagnostic)
+    let some headline := diagnostic.headline | throw <| IO.userError "expected a syntax diagnostic"
+    let observed := Cli.run argv host
+    expectExact s!"{argv}: diagnostic stream, status and evidence"
+      (observed.exitCode, observed.stdout.data, observed.stderr.data, observed.completeEvidence)
+      (2, #[], (Formatting.parseError headline).toUTF8.data, true)
+  for (argv, fields, usage) in [
+      (["member", "show"], ["<MEMBER_ID>"], ""),
+      (["launch"], ["<COMMAND>..."], "cafleet launch [--database-url URL] -- COMMAND [ARG...]"),
+      (["member", "press", "1"], [director, "<KEY>..."], "cafleet member press " ++ director ++ " <MEMBER_ID> <KEY>..."),
+      (["member", "prompt"], [director, "<MEMBER_ID>", "<TEXT>"], "cafleet member prompt " ++ director ++ " <MEMBER_ID> <TEXT>"),
+      (["member", "exec"], [director, "<COMMAND|--file <PATH>>", "<MEMBER_ID>"], execUsage)] do
+    let observed := Cli.run argv host
+    let header := "error: the following required arguments were not provided:"
+    let expected := if usage.isEmpty then "error: the following required arguments were not provided: <MEMBER_ID>\n"
+      else header ++ "\n  " ++ String.intercalate "\n  " fields ++ "\n\nUsage: " ++ usage ++ "\n"
+    expectExact s!"{argv}: required arguments in parser order" (Cli.parse argv) (.error (.missing fields))
+    let stderr := expected.toUTF8
+    let hostReport := { observed with stderr }
+    let rendered ← succeed s!"{argv}: compare independent stderr and Usage"
+      (Cli.compareOutput (argv.map String.toUTF8) host hostReport)
+    expectExact s!"{argv}: exit 2 with exact stderr and empty stdout"
+      (rendered.exitCode, rendered.stdout.data, rendered.stderr.data) (2, #[], stderr.data)
+    if usage.isEmpty then expectExact "member show preserves the compact diagnostic" observed.stderr.data stderr.data
+  let help := (Cli.help []).toUTF8
+  let prefixBytes := help.extract 0 9
+  expectExact "broken-pipe fixture ends within the UTF-8 em dash" prefixBytes.data #[67, 65, 70, 108, 101, 101, 116, 32, 226]
+  for (writer, code, output, error) in [(Formatting.WriteResult.written, 0, help, ""),
+      (.brokenPipe 9, 0, prefixBytes, ""), (.failed "disconnected stdout" 9, 1, prefixBytes,
+        "Error: failed to write output: disconnected stdout\n")] do
+    let host := { host with common := { common with stdoutWrites := [writer] } }
+    let argv := (duplicate ++ ["help"]).map String.toUTF8
+    let observed := Cli.runBytes argv host
+    expectExact "root help short-circuits duplicate selectors and records accepted raw bytes"
+      (observed.exitCode, observed.stdout.data, observed.stderr.data, observed.completeEvidence)
+      (code, output.data, error.toUTF8.data, true)
+    let actual ← succeed "compare rendered root help" (Cli.compareOutput argv host observed)
+    expectExact "help comparison uses the complete original attempt"
+      (actual.effects.filterMap fun | .stdoutAttempt bytes => some bytes.data | _ => none) [help.data]
+  expectDecision "member exec help includes required Director and body alternative"
+    (((Cli.help ["member", "exec"]).splitOn "\n").contains ("Usage: " ++ execUsage)) true
   checkTerminationSpan common
 
 #eval checkCliDiagnostics
@@ -304,6 +332,9 @@ private def checkCellBoundaries : IO Unit := do
     (Terminal.pendingWrap 3 3 1) true
   expectDecision "Terminal.pendingWrap: width two exactly fits"
     (Terminal.pendingWrap 3 1 2) false
+  for (before, after, enabled) in [("l", "h", true), ("h", "l", false)] do
+    let frame := Terminal.snapshot (Terminal.feedFinal initial s!"\x1b[?2004{before}\x1b(\x1b[?2004{after}".toUTF8)
+    expectExact s!"a new ESC restarts parsing before DEC mode {after}" frame.bracketedPaste enabled
 
 #eval checkCellBoundaries
 
@@ -404,7 +435,7 @@ private def checkReservedRowBoundaries : IO Unit := do
 
 #eval checkReservedRowBoundaries
 
-private def checkCompactPaintedWidth : IO Unit := do
+private def checkInteractionBoundaries : IO Unit := do
   let terminal ← succeed "Terminal.initial" (Terminal.initial 24 80)
   for (rule, paint) in [
       ("opencode-shell-permission-compact",
@@ -417,8 +448,20 @@ private def checkCompactPaintedWidth : IO Unit := do
       let ruleIds := (Detector.interactionMatches .opencode screen).map (·.rule.id)
       expectExact s!"{rule} at {painted} painted columns" ruleIds
         (if painted == 36 then [rule] else [])
+  let prompt := "  Tell OpenCode what to do differently"
+  let reject := s!"  △ Reject permission\r\n{prompt}\r\n{prompt}         enter confirm  esc cancel"
+  let ask := " Bash command\r\n╌╌╌\r\n true\r\n╌╌╌\r\n Rule Bash from user settings says to ask.\r\n /permissions to update rules\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. No\r\n Esc to cancel · Tab to amend"
+  for (backend, rule, paint, original, changed) in [
+      (Detector.Backend.opencode, "opencode-reject-reason", reject, "         ", "  x      "),
+      (.claude, "claude-auto-ask-permission", ask, "update rules", "let auto mode decide")] do
+    for valid in [true, false] do
+      let frame := Terminal.snapshot (Terminal.feedFinal terminal
+        (if valid then paint else paint.replace original changed).toUTF8)
+      let screen := Detector.Screen.fromSnapshot frame 80 none (some false)
+      expectExact s!"{rule} form pairing, valid={valid}"
+        ((Detector.interactionMatches backend screen).map (·.rule.id)) (if valid then [rule] else [])
 
-#eval checkCompactPaintedWidth
+#eval checkInteractionBoundaries
 
 private def checkIndentedWordFit : IO Unit := do
   for (label, literal, rows) in [
@@ -492,6 +535,18 @@ private def checkExtension : IO Unit := do
     superseded.effects.getLast?
     (some (.log "[cafleet goal] persisted status for session session:"
       "{\"objective\":\"new objective\",\"status\":\"active\",\"generation\":2,\"continuations\":4,\"idle_streak\":1}"))
+  let generationKey := ("storage", "goal-generation/session")
+  let concurrent : Extension.HostEvidence := fun request occurrence =>
+    match request with
+    | .readGoal "storage" "goal/session" => .goalObserved (some newer)
+    | .readGeneration "storage" "goal-generation/session" => .generationObserved (some 2)
+    | _ => normalHost request occurrence
+  let resumed := Extension.step { state with goals := [], generations := [(generationKey, 1)] }
+    (.command session (some "resume")) concurrent
+  let context := Extension.step resumed.successor (.context session [{ stale with metadataGeneration := some 2 }]) normalHost
+  expectDecision "resume stores observed counter plus one and drops the old continuation"
+    (resumed.outcome, resumed.successor.generations, resumed.successor.goals.map (fun (_, goal) => (goal.objective, goal.generation)),
+      context.outcome) (.commandDone, [(generationKey, 3)], [("new objective", 3)], .contextMessages [])
 
   let beforeEnqueue : Extension.State :=
     { state with goals := [(key, ⟨"finish", .active, 7, 8, 0⟩)] }
@@ -500,19 +555,15 @@ private def checkExtension : IO Unit := do
     | .synthetic _ _ _ _ none _ => .failed "enqueue unavailable"
     | .storeGeneration .. => if recovery then .done else .failed "pause unavailable"
     | _ => normalHost request occurrence
-  let recovered := Extension.step beforeEnqueue (.event session .succeeded) (failedEnqueue true)
-  expectDecision "Extension.step: failed enqueue recovers by pausing the stored goal"
-    recovered.successor.goals [(key, ⟨"finish", .paused, 8, 9, 1⟩)]
   let recoveryNotice := "[cafleet goal] paused: the goal cannot continue (enqueue unavailable); " ++
     "the operator resumes it with /cafleet-goal resume"
-  expectDecision "Extension.step: failed enqueue recovery notice"
-    recovered.effects.getLast?
-    (some (.queueCommitted (.synthetic "server" "session" recoveryNotice "queue" (some false) []) "queued"))
-  let unrecovered := Extension.step beforeEnqueue (.event session .succeeded) (failedEnqueue false)
-  expectDecision "Extension.step: failed enqueue and recovery preserve the last durable active goal"
-    unrecovered.successor.goals [(key, ⟨"finish", .active, 7, 9, 1⟩)]
-  expectDecision "Extension.step: enqueue recovery failure is logged"
-    unrecovered.effects.getLast? (some (.log "[cafleet goal] pausing session session failed:" "pause unavailable"))
+  for (recovery, goal, event) in [
+      (true, ⟨"finish", .paused, 8, 9, 1⟩,
+        Extension.Effect.queueCommitted (.synthetic "server" "session" recoveryNotice "queue" (some false) []) "queued"),
+      (false, ⟨"finish", .active, 7, 9, 1⟩, .log "[cafleet goal] pausing session session failed:" "pause unavailable")] do
+    let result := Extension.step beforeEnqueue (.event session .succeeded) (failedEnqueue recovery)
+    expectDecision s!"failed enqueue with pause recovery={recovery} preserves the exact goal and final report"
+      (result.successor.goals, result.effects.getLast?) ([(key, goal)], some event)
 
 #eval checkExtension
 
@@ -554,7 +605,7 @@ private def checkAgentReceive : IO Unit := do
     proposal.effects [.received key reference false, .persisted key .receipt]
   let showRequest := Agent.Request.eventShow key 27 ["cafleet", "event", "show", "27", "--json"]
   let document := "{\"event\":" ++ body ++
-    r#","message_id":42,"notification_state":"inbox","run":{"run_id":9,"owner_epoch":4,"current_interaction_id":3,"status":"running"},"interaction":{"interaction_id":3,"run_id":9,"classification":"permission_request","closed_at":null}}"#
+    r#","message_id":42,"notification_state":"inbox","run":{"run_id":9,"owner_epoch":4,"current_interaction_id":3,"status":"running"},"interaction":{"interaction_id":3,"run_id":9,"classification":"permission_request","episode_seq":1,"evidence_json":{"backend":"codex","rule_id":"codex-exec-approval"},"closed_at":null}}"#
   let inspect := ["cafleet", "permission", "inspect", "3", "--event-id", "27", "--from-member-id", "11", "--json"]
   let waiting := Agent.receive proposal.successor (.verify key) host
   expectDecision "Agent.receive: transient broker failure requests only event show"
@@ -610,7 +661,8 @@ private def checkAgentReceive : IO Unit := do
   expectDecision "Agent.receive: matching compact fields cannot validate altered full event bytes"
     (inspected mismatched.effects) []
   let token := String.ofList (List.replicate 64 'a')
-  let binding : Agent.RequestBinding := ⟨"database", 27, 9, 3, 4, token, ["allow", "deny"]⟩
+  let binding : Agent.RequestBinding := ⟨"database", 27, 9, 3, 4, token,
+    [("allow", "single_request"), ("deny", "single_request")], ⟨"codex", "codex-exec-approval", 1⟩⟩
   let facts : Agent.OperationEvidence :=
     ⟨"cargo test", ["cargo", "test"], "/project", [], ["workspace"], "current_user", "off", "single_request"⟩
   let capture : Agent.OperationObservation := ⟨binding, 8, .authorizedCapture "capture-1" 55, facts⟩
@@ -962,15 +1014,12 @@ private def checkNotificationSubmitAuthority : IO Unit := do
       match reply.request with
       | .account .. => { reply with response := .accounting (.committed true) }
       | _ => reply }
-  let run (label : String) (state : Runner.State) (turn : Runner.Turn) :
-      IO (Runner.State × List Runner.Effect) := do
-    match Runner.evaluate state turn with
-    | .ok result => pure result
-    | .error cause => throw <| IO.userError s!"Runner.evaluate: {label}: {cause}"
+  let run label state turn := succeed label (Runner.evaluate state turn)
+  let paint (state : Runner.State) (reads : List (List UInt8)) :=
+    Terminal.snapshot (reads.foldl (fun term raw => (Terminal.feed term ⟨raw.toArray⟩).1) state.terminal)
   let observe (state : Runner.State) (now : Nat) (reads : List (List UInt8)) : Runner.Turn :=
-    let terminal := reads.foldl (fun term raw => (Terminal.feed term ⟨raw.toArray⟩).1) state.terminal
     { now, owner := opening.owner, wallStamp := opening.wallStamp, ptyReads := reads
-      paneLocked := true, drainedAt := some (Terminal.snapshot terminal).screenSeq
+      paneLocked := true, drainedAt := some (paint state reads).screenSeq
       drainAcquiredAt := some now, drain := some (Runner.DrainInput.quiescent now) }
   let (occupied, _) ← run "open accounted preview" fixture.start opening
   let some enter := occupied.enter
@@ -979,9 +1028,7 @@ private def checkNotificationSubmitAuthority : IO Unit := do
     [s!"\x1b[8;1H\x1b[2K  \x1b[1mtab\x1b[0m to queue message\x1b[6;{column}H".toUTF8.data.toList]
   let queuedDraft := withQueueHint submit.ptyReads 24
   let queuedEmpty := withQueueHint clear.ptyReads 3
-  let inspect (role : Runner.Role) (reads : List (List UInt8)) :=
-    let terminal := reads.foldl (fun term raw => (Terminal.feed term ⟨raw.toArray⟩).1) fixture.start.terminal
-    Runner.Editor.inspect .codex role (Terminal.snapshot terminal)
+  let inspect role reads := Runner.Editor.inspect .codex role (paint fixture.start reads)
   for role in [Runner.Role.member, .director] do
     let draft := inspect role queuedDraft
     expectDecision "the styled native queue hint is present in the occupied frame" draft.queued true
@@ -1013,12 +1060,13 @@ private def checkNotificationSubmitAuthority : IO Unit := do
     expectExact "automatic Enter requires its occupied inspection checkpoint"
       cause s!"notification write boundary rejected the issued request: {repr Failure.requestMismatch}"
   | .ok _ => throw <| IO.userError "accepted an automatic Enter checkpoint with occupied due false"
-  let edited := "\x1b[6;1H\x1b[2K\x1b[1m›\x1b[0m revised\x1b[6;10H".toUTF8.data.toList
-  let (conflict, effects) ← run "verified draft conflicts with the staged literal" occupied
-    (observe occupied 50 [edited])
-  expectExact "verified content conflict forwards only child output" effects [.forwardedOutput edited]
+  let edited := "\x1b[?2004l\x1b[6;1H\x1b[2K\x1b[1m›\x1b[0m revised\x1b[6;10H".toUTF8.data.toList
+  let (conflict, effects) ← run "off-poll draft conflicts while paste is disabled" occupied
+    (observe occupied 10 [edited])
+  expectExact "off-poll conflict forwards output and disarms Enter"
+    (effects, conflict.enter.isNone) ([.forwardedOutput edited], true)
   let (restored, effects) ← run "original literal reappears after the conflict" conflict
-    (observe conflict 600050 submit.ptyReads)
+    (observe conflict 50 submit.ptyReads)
   expectExact "restoring the literal leaves automatic Enter disarmed" effects
     (submit.ptyReads.map Runner.Effect.forwardedOutput)
   let (cleared, effects) ← run "editor is cleared without a manual submit" restored
@@ -1033,10 +1081,15 @@ private def checkNotificationSubmitAuthority : IO Unit := do
     (submit.ptyReads.map Runner.Effect.forwardedOutput ++ [.request cleared.nextId (.ptyWrite manual)])
   expectDecision "manual Enter establishes a verified submit boundary"
     (submitted.outer.verifiedSubmit.isSome && submitted.occupied.any (·.submittedAt.isSome)) true
-  let (released, _) ← run "a new empty repaint follows manual Enter" submitted
-    (observe submitted 600200 queuedEmpty)
-  expectExact "post-submit empty repaint releases the slot with the styled native queue hint"
-    released.occupied none
+  let pasteOff := queuedEmpty ++ ["\x1b[?2004l".toUTF8.data.toList]
+  let (latched, _) ← run "off-poll empty repaint follows manual Enter with paste disabled" submitted
+    (observe submitted 600151 pasteOff)
+  expectDecision "the off-poll repaint latches occupied clearance"
+    (latched.occupied.any (·.savedClear)) true
+  let (released, effects) ← run "a later draft follows the saved clearance" latched
+    (observe latched 600200 [edited])
+  expectExact "saved clearance releases the slot without typing over the later draft"
+    (released.occupied, effects) (none, [.forwardedOutput edited])
 
 #eval checkNotificationSubmitAuthority
 

@@ -230,6 +230,7 @@ structure CreateEvidence where
   deferredSignals : List Multiplexer.Lock.Signal := []
   killAt : Option CreateInterruption := none
   times : CreateTimes := {}
+  layoutRetriesMs : List Nat := []
 
 structure LockAttempt where
   timeMs : Nat
@@ -304,10 +305,11 @@ private def persist (rows : Storage.Rows) (operation : String) : Execution Unit 
   record (.commit operation)
 
 private def active (rows : Storage.Rows) (id : Int) : Execution Broker.MemberRecord := do
-  let some member := rows.members.find? (fun row => row.id == id && row.status == "active")
-    | throw (Failure.app s!"Member {id} not found")
+  let missing := Failure.app s!"Member {id} not found"
+  let some member := rows.members.find? (·.id == id) | throw missing
+  unless (← storageResult (Storage.memberStatus member.status)) == .active do throw missing
   let some decoded ← brokerResult (Broker.getMember rows id member.fleet)
-    | throw (Failure.app s!"Member {id} not found")
+    | throw missing
   return decoded
 
 private def nowNs (host : CommonHost) : Execution Int := do
@@ -323,7 +325,7 @@ private def list (host : CommonHost) (inv : Invocation) : Execution Nat := do
 private def deliveryRecovery (delivery : Delivery) (database : Option String) : Option String := do
   guard (delivery.message > 0)
   let lookup := s!"cafleet message show {delivery.message} --json" ++
-    ((database.map fun url => " --database-url " ++ Formatting.shellWord url).getD "")
+    Formatting.databaseOption database
   match delivery.state with
   | "accounting_pending" => some ("Restore write access to the original database and rerun this check. " ++
       "The same PTY owner retries recording automatically. Inspect " ++ lookup ++
@@ -568,7 +570,7 @@ private def validated (result : Except String α) : Execution α :=
       else Failure.usage detail)
 
 private def creationTarget (fleet : Storage.Fleet) (director : Storage.Placement)
-    (latestOrdinal : Nat) (agent : Backend.Agent) (observed : CreateEvidence) :
+    (latestOrdinal : Nat) (agent : Backend.Agent) (observed : CreateEvidence) (database : Option String) :
     Execution (Broker.PendingPlacement × Broker.WindowAllocation × Multiplexer.Server × Multiplexer.SlotPlacement) := do
   let kind ← appResult (Multiplexer.recorded director.backend)
   let server : Multiplexer.Server := ⟨kind, director.server⟩
@@ -577,18 +579,16 @@ private def creationTarget (fleet : Storage.Fleet) (director : Storage.Placement
   let rows ← currentRows
   let members := (rows.members.filter fun row => row.fleet == fleet.id && row.id != fleet.director &&
     row.status == "active").mergeSort (fun left right => left.id <= right.id)
-  let mut residents : List Multiplexer.Resident := []
-  for member in members do
-    let some raw := rows.placements.find? (·.member == member.id) | continue
+  let residents : List Multiplexer.Resident ← members.filterMapM fun member => do
+    let some raw := rows.placements.find? (·.member == member.id) | return none
     let placement ← storageResult (Storage.decodePlacement raw)
-    if let some pane := placement.pane then
-      let backend ← appResult (Backend.stored placement.agent)
-      let side := match placement.side with | .left => Layout.Side.left | .right => .right
-      residents := residents ++ [⟨member.id, placement.ordinal.toNat, side, backend,
-        some (pane.windowId, pane.windowName, pane.paneId)⟩]
+    let some pane := placement.pane | return none
+    let backend ← appResult (Backend.stored placement.agent)
+    let side := match placement.side with | .left => Layout.Side.left | .right => .right
+    return some ⟨member.id, placement.ordinal.toNat, side, backend, some (pane.windowId, pane.windowName, pane.paneId)⟩
   let choice ← appResult (Multiplexer.choosePlacement fleet.id server
     ⟨director.session, directorPane.windowId, directorPane.paneId⟩ directorPane.windowName latestOrdinal agent
-    residents observed.readHeight)
+    residents observed.readHeight database)
   let side := match choice.side with | .left => Storage.ColumnSide.left | .right => .right
   let allocation := (choice.advanceFrom.map (fun ordinal => Broker.WindowAllocation.new ordinal)).getD .existing
   return (⟨director.session, director.backend, agent.token, choice.ordinal, side⟩, allocation, server, choice)
@@ -673,23 +673,24 @@ private def launch (host : CommonHost) (observed : CreateEvidence) (member : Sto
   let id := member.id
   let deadline := creationDeadline
   let times := observed.times
-  let (registered, descriptor) ← try
+  let (registered, child, descriptor) ← try
     let registered ← phaseTime registrationStarted deadline times.registeredMs "member registration result"
     let rows ← currentRows
     let some intent := rows.latestRunIntent id | throw (Failure.missingEvidence "registered startup run")
     unless allocated.database.canonicalPath == canonical && allocated.runId > 0 && allocated.epoch == 1 &&
         allocated.kind == .creator && allocated.nonce == nonce && allocated.process.started == intent.owner do
       throw (Failure.app "allocated creator run differs from the registered launch intent")
-    let descriptor ← stepResult "prepare launch descriptor" [toString id] observed.descriptor
-    pure (registered, descriptor)
-    catch failure => compensate observed id nonce none none none [] failure
-  let (_, child, spawnStarted) ← try
-    let descriptorReady ← phaseTime registered deadline times.descriptorFinishedMs "launch descriptor"
-    let (selection, child) ← appResult (Backend.launchArgv agent executable mode model effort
+    let (_, child) ← appResult (Backend.launchArgv agent executable mode model effort
       (Multiplexer.paneName id member.name) (prompt.render id))
     appResult (Lifecycle.validateChildInvocation child host.cwd forwarded.toList)
-    let spawnStarted ← phaseTime descriptorReady deadline (some observed.spawnStartsMs) "member pane spawn"
-    pure (selection, child, spawnStarted)
+    unless 0 < terminalSize.1 && terminalSize.1 ≤ 65535 && 0 < terminalSize.2 && terminalSize.2 ≤ 65535 do
+      throw (Failure.app "terminal dimensions must be positive")
+    let descriptor ← stepResult "prepare launch descriptor" [toString id] observed.descriptor
+    pure (registered, child, descriptor)
+    catch failure => compensate observed id nonce none none none [] failure
+  let spawnStarted ← try
+    let descriptorReady ← phaseTime registered deadline times.descriptorFinishedMs "launch descriptor"
+    phaseTime descriptorReady deadline (some observed.spawnStartsMs) "member pane spawn"
     catch failure => compensate observed id nonce (some descriptor) none none [] failure
   let runner := [host.canonicalExecutable, "--database-url", "sqlite:///" ++ canonical,
     "__member-run", "--descriptor", descriptor]
@@ -783,10 +784,17 @@ structure LaunchIntent where
   let policy ← validated (Backend.policy backend mode)
   let body ← resolveBody host inv "<PROMPT>"
   let observed ← need evidence.create "member creation"
-  let locked ← stepResult "acquire fleet layout lock" [observed.tentativeDatabase, toString fleetId, "60000"]
-    observed.layoutLock
-  unless locked && observed.lockWaitMs < 60000 do
-    throw (Failure.app s!"fleet {fleetId} pane layout remained busy for 60 seconds; member was not created.")
+  let lockArgs := [observed.tentativeDatabase, toString fleetId, "60000"]
+  let lockTimeout := Failure.app s!"fleet {fleetId} pane layout remained busy for 60 seconds; member was not created."
+  request "acquire fleet layout lock" lockArgs
+  let mut previous := 0
+  for retry in observed.layoutRetriesMs do
+    if 60000 ≤ retry then throw lockTimeout
+    unless previous ≤ retry && retry ≤ observed.lockWaitMs do
+      throw (Failure.missingEvidence "fleet layout retry before acquisition")
+    request "retry fleet layout lock" lockArgs
+    previous := retry
+  unless (← appResult observed.layoutLock) && observed.lockWaitMs < 60000 do throw lockTimeout
   let action : Execution (Option String × Except Failure Storage.MemberRow) := do
     checkInterruption observed.killAt .spanStarted
     let director ← brokerResult (Broker.directorPlacement (← currentRows) fleet)
@@ -795,7 +803,7 @@ structure LaunchIntent where
       (host.environment.lookup "HOME") (host.environment.lookup backend.configBackend.variable) observed.path
       observed.executableStat observed.preset)
     let row ← need (rows.fleets.find? (·.id == fleetId)) "fleet ordinal"
-    let (target, allocation, server, slot) ← creationTarget fleet director row.lastWindowOrdinal.toNat backend observed
+    let (target, allocation, server, slot) ← creationTarget fleet director row.lastWindowOrdinal.toNat backend observed inv.databaseUrl
     let deadline := creationDeadline
     let probeStart ← phaseTime 0 deadline (some observed.beforeProbeMs) "native version probe"
     let probeBudget := Backend.probeBudget (deadline - probeStart)

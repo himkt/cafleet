@@ -20,9 +20,16 @@ def parseError (detail : String) : String := "error: " ++ detail ++ "\n"
 
 inductive WriteResult where
   | written
-  | brokenPipe
-  | failed (detail : String)
+  | brokenPipe (accepted : Nat := 0)
+  | failed (detail : String) (accepted : Nat := 0)
   deriving Repr
+
+def WriteResult.prefix (writer : WriteResult) (bytes : ByteArray) : Except String (Option ByteArray) :=
+  match writer with
+  | .written => .ok (some bytes)
+  | .brokenPipe count | .failed _ count => do
+    if bytes.size < count then throw "stdout accepted more bytes than attempted"
+    return if count == 0 then none else some (bytes.extract 0 count)
 
 structure Completion where
   exitCode : Nat
@@ -31,8 +38,8 @@ structure Completion where
 
 def finish (status : Nat) (diagnostics : String) (writer : WriteResult) : Completion :=
   match writer with
-  | .written | .brokenPipe => ⟨status, diagnostics⟩
-  | .failed detail => ⟨1, applicationError ("failed to write output: " ++ detail)⟩
+  | .written | .brokenPipe _ => ⟨status, diagnostics⟩
+  | .failed detail _ => ⟨1, applicationError ("failed to write output: " ++ detail)⟩
 
 inductive Effect where
   | stdout (bytes : ByteArray)
@@ -47,8 +54,8 @@ def output (result : Option Result) (status : Nat) (diagnostics : String)
   let (effects, done) ← (match result with
     | none => pure ([], ⟨status, diagnostics⟩)
     | some payload => do
-      let bytes ← render payload
-      pure ([.stdout bytes], finish status diagnostics writer)
+      let acceptedBytes ← writer.prefix (← render payload)
+      pure (acceptedBytes.toList.map Effect.stdout, finish status diagnostics writer)
     : Except String (List Effect × Completion))
   let effects := if done.stderr.isEmpty then effects else effects ++ [.stderr done.stderr.toUTF8]
   return ⟨prior ++ effects, done.exitCode⟩
@@ -105,12 +112,18 @@ def doctorDetail (detail : String) : String := Id.run do
   return out
 
 def shellWord (word : String) : String := Id.run do
-  let safe := fun c : Char => c.isAlphanum || "_./:~@%+=,-".contains c
-  if word.toList.all safe then return word
+  let safe := fun c : Char => (c.toNat < 128 && c.isAlphanum) || "_./:~@%+=,-".contains c
+  if !word.isEmpty && word.toList.all safe then return word
+  if word.contains '\r' || word.contains '\n' then
+    return word.toList.foldl (fun out ch => out ++ match ch with
+      | '\r' => "\\r" | '\n' => "\\n" | '\\' => "\\\\" | '\'' => "\\'" | _ => String.singleton ch) "$'" |>.push '\''
   let mut out := "'"
   for c in word do
     out := if c == '\'' then out ++ "'\\''" else out.push c
   return out.push '\''
+
+def databaseOption (selector : Option String) : String :=
+  selector.elim "" (fun value => " --database-url " ++ shellWord value)
 
 private def skipRange (input : Array Char) (start low high : Nat) : Nat := Id.run do
   let mut endIndex := start

@@ -344,17 +344,7 @@ pub(crate) fn unpublished_delivery_results(
     Ok(results)
 }
 
-/// Settles every queued receipt of a run whose runner was lost, after ownership fencing has
-/// established that its in-memory payload and writer are gone.
-pub(crate) fn settle_lost_deferred(
-    conn: &mut Connection,
-    owner: &RunOwner,
-) -> Result<(), CafleetError> {
-    owned_transaction(conn, owner, settle_lost_deferred_in_transaction)
-}
-
-/// `settle_lost_deferred` inside a caller's transaction that already holds the run's reconciler
-/// ownership.
+/// Settles queued receipts in the transaction that publishes recovery results or completes cleanup.
 pub(crate) fn settle_lost_deferred_in_transaction(
     conn: &Connection,
     run: &RunRecord,

@@ -13,8 +13,7 @@ use super::native_match::{
 use super::native_plan::{bytes, decision_answers, submission};
 use super::terminal::{
     AnswerPlan, ComposerMode, ComposerOperation, ComposerPlan, ComposerTextSpec, CursorRule,
-    DirectorComposerLocator, DirectorPty, LiteralFraming, ScreenSelector, SuggestionStyle,
-    TextWrap,
+    DirectorComposerLocator, LiteralFraming, ScreenSelector, SuggestionStyle, TextWrap,
 };
 use crate::broker::runtime::InteractionClass;
 use crate::error::Result;
@@ -522,6 +521,16 @@ fn draft_end() -> &'static Regex {
 pub(super) fn editor() -> &'static NativeEditor {
     static EDITOR: LazyLock<NativeEditor> = LazyLock::new(|| NativeEditor {
         locator: DirectorComposerLocator::CodexEditor,
+        minimum_version: semver::Version::new(0, 177, 3),
+        literal_framing: LiteralFraming::BracketedPaste,
+        plain_limit: None,
+        empty: super::detector::EmptyComposer {
+            idle_rule: "codex-idle-composer",
+            suggestion_rule: "codex-suggestion-composer",
+            prompt: prompt(),
+            idle: native_pattern!(r"^›  *$"),
+            idle_cursor: CursorRule::AtEnd,
+        },
         text_rule: TEXT_RULE,
         bounds: Bounds {
             screen: ScreenSelector::Alternate,
@@ -545,55 +554,6 @@ pub(super) fn editor() -> &'static NativeEditor {
         geometry: composer_geometry(),
     });
     &EDITOR
-}
-
-pub(super) fn empty_matches(screen: &ScreenSnapshot) -> Result<Vec<NativeMatch>> {
-    let lines = ScreenLines::new(screen, None)?;
-    let idle = lines.composer(
-        Bounds {
-            screen: ScreenSelector::Alternate,
-            start: prompt(),
-            end: prompt(),
-            max_rows: 1,
-            cursor: CursorRule::AtEnd,
-        },
-        None,
-        false,
-        |region| {
-            region.line(native_pattern!(r"^›  *$"))?;
-            let mut found = NativeMatch::new(
-                "codex-idle-composer",
-                50,
-                ObservationKind::ComposerEmpty,
-                region,
-            );
-            found.composer_bottom = Some(found.region.bottom);
-            Some(found)
-        },
-    );
-    let suggestion = lines.composer(
-        Bounds {
-            screen: ScreenSelector::Alternate,
-            start: prompt(),
-            end: prompt(),
-            max_rows: 1,
-            cursor: CursorRule::AfterPrompt,
-        },
-        Some(SUGGESTION_STYLE),
-        false,
-        |region| {
-            region.line(prompt())?;
-            let mut found = NativeMatch::new(
-                "codex-suggestion-composer",
-                50,
-                ObservationKind::ComposerEmpty,
-                region,
-            );
-            found.composer_bottom = Some(found.region.bottom);
-            Some(found)
-        },
-    );
-    Ok(idle.into_iter().chain(suggestion).collect())
 }
 
 #[cfg(test)]
@@ -678,38 +638,9 @@ fn exec_approval(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
     })
 }
 
-pub(super) fn director_pty() -> &'static DirectorPty {
-    static PTY: LazyLock<DirectorPty> = LazyLock::new(|| {
-        DirectorPty::native(
-            DirectorComposerLocator::CodexEditor,
-            semver::Version::new(0, 177, 3),
-            "codex-idle-composer",
-            "codex-suggestion-composer",
-            "codex-composer-text",
-            LiteralFraming::BracketedPaste,
-            None,
-        )
-    });
-    &PTY
-}
+pub(super) const ANSWER_REQUESTS: &[&str] = &["codex-exec-approval"];
 
-const ANSWER_REQUESTS: &[&str] = &["codex-exec-approval"];
-
-pub(super) fn answer_plans(request: &str) -> Vec<AnswerPlan> {
-    if !ANSWER_REQUESTS.contains(&request) {
-        return Vec::new();
-    }
-    plans_for_request(request)
-}
-
-#[cfg(test)]
-pub(super) fn all_answer_plans() -> impl Iterator<Item = AnswerPlan> {
-    ANSWER_REQUESTS
-        .iter()
-        .flat_map(|request| plans_for_request(request))
-}
-
-fn plans_for_request(request: &str) -> Vec<AnswerPlan> {
+pub(super) fn plans_for_request(request: &str) -> Vec<AnswerPlan> {
     match request {
         "codex-exec-approval" => decision_answers(
             BACKEND,

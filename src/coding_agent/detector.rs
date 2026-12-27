@@ -5,7 +5,9 @@ use crate::coding_agent::codex::codex_visible_rows_cap;
 use crate::coding_agent::geometry::ComposerGeometry;
 use crate::coding_agent::geometry::Headroom;
 use crate::coding_agent::geometry::LiveComposer;
-use crate::coding_agent::native_match::{Bounds, FocusStyle as NativeFocusStyle, NativeMatch};
+use crate::coding_agent::native_match::{
+    Bounds, FocusStyle as NativeFocusStyle, NativeMatch, ScreenLines,
+};
 use crate::coding_agent::terminal::CompareOutcome;
 use crate::coding_agent::terminal::ComposerMode;
 use crate::coding_agent::terminal::ComposerOperation;
@@ -17,6 +19,7 @@ use crate::coding_agent::terminal::DirectorPty;
 use crate::coding_agent::terminal::EditorTextEvidence;
 use crate::coding_agent::terminal::LiteralFraming;
 use crate::coding_agent::terminal::NotificationDraft;
+use crate::coding_agent::terminal::PlainLiteralLimit;
 use crate::coding_agent::terminal::ScreenSelector;
 use crate::coding_agent::terminal::SuggestionStyle;
 #[cfg(test)]
@@ -500,8 +503,12 @@ pub(super) fn panel_clips(screen: &ScreenSnapshot, separator: char) -> BTreeMap<
 /// The unclipped logical lines and, per declared separator glyph, the clipped ones.
 pub(super) type Candidate = (usize, usize, ScreenRegion);
 
-pub(super) struct NativeEditor {
+pub(crate) struct NativeEditor {
     pub(super) locator: DirectorComposerLocator,
+    pub(super) minimum_version: semver::Version,
+    pub(super) literal_framing: LiteralFraming,
+    pub(super) plain_limit: Option<PlainLiteralLimit>,
+    pub(super) empty: EmptyComposer,
     pub(super) text_rule: &'static str,
     pub(super) bounds: Bounds<'static>,
     pub(super) chat_footer: Option<(u16, &'static regex::Regex)>,
@@ -509,6 +516,54 @@ pub(super) struct NativeEditor {
     pub(super) spec: ComposerTextSpec,
     pub(super) scroll_marker: Option<&'static regex::Regex>,
     pub(super) geometry: ComposerGeometry,
+}
+
+pub(super) struct EmptyComposer {
+    pub(super) idle_rule: &'static str,
+    pub(super) suggestion_rule: &'static str,
+    pub(super) prompt: &'static regex::Regex,
+    pub(super) idle: &'static regex::Regex,
+    pub(super) idle_cursor: CursorRule,
+}
+
+impl NativeEditor {
+    pub(super) fn empty_matches(&self, screen: &ScreenSnapshot) -> Result<Vec<NativeMatch>> {
+        let lines = ScreenLines::new(screen, None)?;
+        let editor = &self.empty;
+        let (max_rows, end) = self.chat_footer.unwrap_or((1, editor.prompt));
+        let match_composer = |rule, pattern, cursor, style| {
+            lines.composer(
+                Bounds {
+                    screen: self.bounds.screen,
+                    start: editor.prompt,
+                    end,
+                    max_rows,
+                    cursor,
+                },
+                style,
+                false,
+                |region| {
+                    region.line(pattern)?;
+                    let mut found =
+                        NativeMatch::new(rule, 50, ObservationKind::ComposerEmpty, region);
+                    found.composer_bottom = Some(found.region.bottom);
+                    Some(found)
+                },
+            )
+        };
+        Ok([
+            match_composer(editor.idle_rule, editor.idle, editor.idle_cursor, None),
+            match_composer(
+                editor.suggestion_rule,
+                editor.prompt,
+                CursorRule::AfterPrompt,
+                Some(self.suggestion),
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1626,7 +1681,7 @@ impl Detector {
     pub(crate) fn observe_director(
         &self,
         screen: &ScreenSnapshot,
-        composer_rules: &[String],
+        composer_rules: [&str; 3],
     ) -> Result<ScreenObservation> {
         let mut matched = self.interactions(screen)?;
         let mut composers = self.empty_matches(screen)?;
@@ -1634,7 +1689,7 @@ impl Detector {
         matched.extend(
             composers
                 .into_iter()
-                .filter(|matched| composer_rules.iter().any(|id| id == matched.id)),
+                .filter(|matched| composer_rules.contains(&matched.id)),
         );
         Ok(self.native_observation(screen, matched))
     }
@@ -2054,7 +2109,7 @@ mod tests {
             ComposerContext, ComposerPhase, ComposerSource, Detector, DirectorRows,
             ObservationKind, ScreenRegion,
         };
-        use crate::broker::runtime::InteractionClass;
+        use crate::broker::runtime::{InteractionClass, PermissionDecision};
         use crate::coding_agent::CodingAgent;
         use crate::coding_agent::detector::test_support::replay_captured_value;
         use crate::coding_agent::terminal::test_support::{
@@ -2063,7 +2118,9 @@ mod tests {
             validate_notification_fixtures, validate_pre_submit_fixtures, validate_provenance,
             verify_bundled_screen,
         };
-        use crate::coding_agent::terminal::{AnswerPlan, ComposerOperation, LiteralFraming};
+        use crate::coding_agent::terminal::{
+            AnswerKey, AnswerPlan, ChoiceScope, ComposerOperation, LiteralFraming,
+        };
         use crate::runtime::ScreenSnapshot;
         use cafleet_terminal::screen::Color;
 
@@ -2494,19 +2551,33 @@ mod tests {
         #[test]
         fn declared_answers_preserve_staged_bytes_and_cite_each_gate() {
             for (backend, file) in bundled_corpus() {
-                let detector = Detector::new(*backend, None);
+                let mut cited = file["citations"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .filter_map(|subject| subject.strip_prefix("answer/"))
+                    .collect::<BTreeSet<_>>();
                 for plan in backend.conformance_answer_plans() {
-                    let request = plan.capability().request_rule_id();
                     let answer = plan.capability().answer_rule_id();
                     let (choice, stages, expects_empty) = expected_answer(answer);
                     assert!(
-                        detector
-                            .answer_plans(request)
-                            .into_iter()
-                            .any(|active| { active.capability().answer_rule_id() == answer }),
-                        "{} / {answer}: missing active plan",
-                        backend.name()
+                        cited.remove(answer),
+                        "{answer}: duplicate or unexpected answer"
                     );
+                    assert_eq!(plan.capability().backend(), *backend, "{answer}");
+                    let (key, scope) = match choice {
+                        "allow-once" => (
+                            AnswerKey::Decision(PermissionDecision::Allow),
+                            ChoiceScope::SingleRequest,
+                        ),
+                        "deny-once" => (
+                            AnswerKey::Decision(PermissionDecision::Deny),
+                            ChoiceScope::SingleRequest,
+                        ),
+                        _ => (AnswerKey::Choice(choice.into()), ChoiceScope::Persistent),
+                    };
+                    assert_eq!(plan.capability().key(), &key, "{answer}");
+                    assert_eq!(plan.choice_scope(), scope, "{answer}");
                     assert_eq!(plan.choice_id(), choice, "{answer}");
                     assert_eq!(plan.stages().len(), stages.len(), "{answer}");
                     for (index, (stage, declared)) in plan.stages().iter().zip(stages).enumerate() {
@@ -2518,6 +2589,11 @@ mod tests {
                     }
                     validate_answer_citations(*backend, file, &plan, expects_empty).unwrap();
                 }
+                assert!(
+                    cited.is_empty(),
+                    "{}: uncataloged answers {cited:?}",
+                    backend.name()
+                );
             }
         }
 
@@ -2596,6 +2672,22 @@ mod tests {
                     "X",
                     "opencode-shell-permission",
                     Some("opencode-shell-allow-once"),
+                ),
+                (
+                    "claude-2.1.346-bash-ask-tmux-130",
+                    38,
+                    "/permissions to update rules",
+                    "/permissions to let auto mode decide",
+                    "claude-auto-ask-permission",
+                    Some("claude-auto-ask-allow-digit"),
+                ),
+                (
+                    "opencode-2.2.7-deny-pre-stage-3-tmux-120-1",
+                    22,
+                    "differently  ",
+                    "differently x",
+                    "opencode-reject-reason",
+                    None,
                 ),
             ];
             for (id, row, old, new, rule, answer) in cases {
@@ -3127,6 +3219,60 @@ mod tests {
                     CompareOutcome::Contradicts,
                     "{backend:?}"
                 );
+            }
+        }
+
+        #[test]
+        fn codex_notification_comparison_requires_proven_width_and_suffix() {
+            let backend = CodingAgent::Codex;
+            let header = "[cafleet #42 from #2] resume your work if something was running | body: ";
+            let first = format!("{header}{}", "x".repeat(117 - header.len()));
+            let literal = format!("{first}z");
+            let mut rows = vec![String::new(); 44];
+            rows[40] = format!("\x1b[1m›\x1b[0m {first}");
+            rows[43] = codex_footer();
+            let plain = format!("  {:<117}", "z");
+            let cases = [
+                (
+                    "full width",
+                    120,
+                    Some((41, 3)),
+                    plain.clone(),
+                    CompareOutcome::Complete,
+                ),
+                (
+                    "unproven width",
+                    119,
+                    None,
+                    plain.clone(),
+                    CompareOutcome::Unreadable,
+                ),
+                (
+                    "scroll gutter",
+                    120,
+                    Some((41, 3)),
+                    format!("{plain}\x1b[2m↓\x1b[0m"),
+                    CompareOutcome::Partial,
+                ),
+                (
+                    "uncertain suffix",
+                    120,
+                    Some((40, 119)),
+                    format!("  z\x1b[31m{}\x1b[0;7m \x1b[0m", " ".repeat(116)),
+                    CompareOutcome::Unreadable,
+                ),
+            ];
+            for (name, painted, cursor, row, expected) in cases {
+                rows[41] = row;
+                let source = if cursor.is_some() {
+                    ComposerSource::Member
+                } else {
+                    ComposerSource::Director(backend.native_director_pty())
+                };
+                let screen = replay(&rows, 44, 0, cursor, Some(true));
+                assert_eq!(screen.painted_cols, painted, "{name}");
+                let result = inspect(backend, &screen, source, ComposerPhase::PreSubmit, None);
+                assert_eq!(result.compare_notification(&literal), expected, "{name}");
             }
         }
 

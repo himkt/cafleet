@@ -293,45 +293,43 @@ def attachRelay (host : CommonHost) (wrapper : String) (childPid : Int) (now : N
     (observed : AttachEvidence) : Execution Unit := do
   let agent ← appResult (Backend.stored observed.agent)
   Cli.request "verify Director native child" [toString childPid, observed.executable.path]
-  unless observed.executable.matches observed.nativeExecutable do
-    throw (Failure.app "the launch child does not match the requested coding agent")
+  unless Backend.directorLaunchEligible agent (identityText observed.executable)
+      (identityText observed.nativeExecutable) observed.nativeArgv do
+    throw (Failure.app (if observed.executable.matches observed.nativeExecutable then
+      "cafleet launch does not have a supported Director editor"
+      else "the launch child does not match the requested coding agent"))
   Cli.request "probe Director native version" (Backend.probeArgv observed.executable.path)
   let (version, _) ← appResult (Multiplexer.probeProcess agent now 2000 observed.versionProbe)
   let version ← appResult version
-  unless Backend.directorPTYEligible agent (identityText observed.executable)
-      (identityText observed.nativeExecutable) observed.nativeArgv version observed.editorVerified do
+  unless Backend.supportsDirectorVersion agent version && observed.editorVerified do
     throw (Failure.app "cafleet launch does not have a supported Director editor")
   Cli.request "check Director attachment database" [observed.canonicalDatabase]
   storageResult (Storage.requireCurrent observed.canonicalDatabase host.release.version observed.databaseObservation)
   Cli.request "verify Director attachment pane" (Multiplexer.paneProcessArgs observed.server observed.context.pane)
   appResult (verifyCaller observed.caller observed.server observed.context.pane observed.panePid observed.nested)
-  let sessions := (← get).storage.sessions
-  let sameWrapper := fun (session : Storage.DirectorSession) => session.generation == wrapper
-  let prior := sessions.find? sameWrapper
-  if let some session := prior then
+  let prior ← brokerResult (Broker.directorSession (← get).storage wrapper)
+  let session ← if let some session := prior then do
     unless session.database == observed.databaseIdentity && session.pane == observed.context.pane do
       throw (Failure.app "runtime database identity changed")
-    if let some previous := session.nativeGeneration then
-      unless previous == observed.generation do throw (Failure.app "Director launch identity changed")
-      return ()
-  else
+    pure session
+  else do
     Cli.request "insert unbound Director session" [wrapper, observed.databaseIdentity,
       Multiplexer.token observed.server.kind, observed.server.selector, observed.context.session,
       observed.context.window, observed.context.pane, observed.agent]
     appResult observed.insert
-    let row : Storage.DirectorSession := ⟨wrapper, observed.databaseIdentity, observed.context.pane,
-      none, none, none⟩
-    modify fun state => { state with storage := {
-      state.storage with sessions := state.storage.sessions ++ [row] } }
-    Cli.record (.commit "Director session insertion")
+    pure ⟨wrapper, observed.databaseIdentity, observed.context.pane, none, none, none⟩
+  if let some previous := session.nativeGeneration then
+    unless previous == observed.generation do throw (Failure.app "Director launch identity changed")
+    return ()
   Cli.request "publish Director child generation" [wrapper, toString childPid, observed.generation]
   appResult observed.publish
+  let published := {session with nativeGeneration := some observed.generation}
   modify fun state =>
-    let sessions := state.storage.sessions.map fun session =>
-      if sameWrapper session then { session with nativeGeneration := some observed.generation }
-      else session
+    let sessions := if prior.isSome then state.storage.sessions.map fun row =>
+      if row.generation == wrapper then published else row
+      else state.storage.sessions ++ [published]
     { state with storage := { state.storage with sessions } }
-  Cli.record (.commit "Director child publication")
+  Cli.record (.commit "publish Director attachment")
 
 structure RelayTurn where
   monotonicMs : Nat
@@ -352,20 +350,22 @@ def relay (host : CommonHost) (wrapper : Option String) (childPid : Int)
   let mut size := initialSize
   let mut previous := 0
   let mut exited : Option (ChildOutcome × Nat) := none
+  let mut childEOF := false
   for turn in turns do
     unless previous ≤ turn.monotonicMs do
       throw (Failure.missingEvidence "monotonic launch relay turns")
     previous := turn.monotonicMs
+    childEOF := childEOF || turn.childEOF
     if let some (outcome, deadline) := exited then
       if turn.monotonicMs > deadline then return outcome
     if let some outcome := turn.childExit then
       if exited.isNone then exited := some (outcome, turn.monotonicMs + 250)
     if !turn.ptyOutput.isEmpty then Cli.emitBytes host turn.ptyOutput
     if let some (outcome, deadline) := exited then
-      if turn.childEOF || turn.monotonicMs ≥ deadline then return outcome
+      if childEOF || turn.monotonicMs ≥ deadline then return outcome
     else
       if turn.outerEOF || turn.disconnected || turn.termination then return .unobserved
-      if turn.childEOF then return .unobserved
+      if childEOF then continue
       if let some attachment := turn.attach then
         let some wrapper := wrapper | throw (Failure.missingEvidence "launch wrapper generation")
         try
@@ -479,11 +479,11 @@ structure CreateEvidence where
   callerPid : Int
   processes : Int → ProcessObservation
   selectedDatabaseIdentity : String
+  attachment : Option (Nat × Int × AttachEvidence) := none
   attach : Except String (Option LaunchSnapshot)
   reread : Except String (Option LaunchSnapshot)
   liveWrapper : Except String (Option String)
   liveChild : Except String (Option String)
-  callerMux : MuxDiscovery
   muxAvailable : Except String Unit
   verifyPaneAt : Nat
   paneVerification : List HostObservation
@@ -561,6 +561,11 @@ def create (host : CommonHost) (evidence : CreateEvidence) (inv : Invocation) : 
     throw (Failure.app "cafleet launch ancestor exited")
   Cli.request "attach Director relay" [toString wrapper.pid, generation, requested,
     evidence.selectedDatabaseIdentity]
+  if let some (now, childPid, observed) := evidence.attachment then
+    unless observed.databaseIdentity == evidence.selectedDatabaseIdentity do
+      throw (Failure.app "runtime database identity changed")
+    unless observed.agent == requested do throw (Failure.app "coding agent does not match cafleet launch")
+    attachRelay host generation childPid now observed
   let launch ← checkSnapshot evidence.own evidence.selectedDatabaseIdentity evidence.attach
   let some nativePid := launch.nativePid |
     throw (Failure.app "cafleet launch is still starting; retry fleet create")
@@ -585,9 +590,10 @@ def create (host : CommonHost) (evidence : CreateEvidence) (inv : Invocation) : 
   let kind ← appResult (Multiplexer.recorded launch.identity.backend)
   let server : Server := ⟨kind, launch.identity.server⟩
   let expected : Context := ⟨launch.identity.session, launch.identity.windowId, launch.identity.paneId⟩
-  let (callerServer, callerPane) ← discoverMux host.environment evidence.callerMux
-  unless callerServer == server && callerPane == expected.pane do
-    throw (Failure.app "cafleet fleet create pane context does not match cafleet launch")
+  if let some (_, childPid, observed) := evidence.attachment then
+    unless childPid == nativePid && observed.generation == launch.identity.nativeGeneration &&
+        observed.server == server && observed.context == expected do
+      throw (Failure.app "Director launch identity changed")
   Cli.request "check multiplexer availability" [Multiplexer.token server.kind, server.selector]
   appResult evidence.muxAvailable
   let inspectPane : Multiplexer.Operation (Option Int) := do

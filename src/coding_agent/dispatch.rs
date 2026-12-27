@@ -35,11 +35,7 @@ impl CodingAgent {
     }
 
     pub(super) fn native_director_pty(self) -> &'static DirectorPty {
-        match self {
-            Self::Claude => claude::director_pty(),
-            Self::Codex => codex::director_pty(),
-            Self::Opencode => opencode::director_pty(),
-        }
+        self.native_editor()
     }
 
     fn native_composer_geometry(self) -> ComposerGeometry {
@@ -59,11 +55,7 @@ impl CodingAgent {
     }
 
     pub(super) fn native_empty_matches(self, screen: &ScreenSnapshot) -> Result<Vec<NativeMatch>> {
-        match self {
-            Self::Claude => claude::empty_matches(screen),
-            Self::Codex => codex::empty_matches(screen),
-            Self::Opencode => opencode::empty_matches(screen),
-        }
+        self.native_editor().empty_matches(screen)
     }
 
     #[cfg(test)]
@@ -83,21 +75,31 @@ impl CodingAgent {
         }
     }
 
-    pub(super) fn native_answer_plans(self, request: &str) -> Vec<AnswerPlan> {
+    pub(crate) fn answer_requests(self) -> &'static [&'static str] {
         match self {
-            Self::Claude => claude::answer_plans(request),
-            Self::Codex => codex::answer_plans(request),
-            Self::Opencode => opencode::answer_plans(request),
+            Self::Claude => claude::ANSWER_REQUESTS,
+            Self::Codex => codex::ANSWER_REQUESTS,
+            Self::Opencode => opencode::ANSWER_REQUESTS,
+        }
+    }
+
+    pub(super) fn native_answer_plans(self, request: &str) -> Vec<AnswerPlan> {
+        if !self.answer_requests().contains(&request) {
+            return Vec::new();
+        }
+        match self {
+            Self::Claude => claude::plans_for_request(request),
+            Self::Codex => codex::plans_for_request(request),
+            Self::Opencode => opencode::plans_for_request(request),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn conformance_answer_plans(self) -> Vec<AnswerPlan> {
-        match self {
-            Self::Claude => claude::all_answer_plans().collect(),
-            Self::Codex => codex::all_answer_plans().collect(),
-            Self::Opencode => opencode::all_answer_plans().collect(),
-        }
+        self.answer_requests()
+            .iter()
+            .flat_map(|id| self.native_answer_plans(id))
+            .collect()
     }
 
     #[cfg(test)]

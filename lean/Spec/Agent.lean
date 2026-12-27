@@ -1,6 +1,8 @@
 import Spec.Backend
+import Spec.Detector.Registry
 import Spec.Events
 import Spec.Guide
+import Spec.Permission
 import Spec.Wire
 
 namespace Agent
@@ -130,6 +132,12 @@ structure Proposal where
   exact : Bool
   deriving BEq
 
+structure Opening where
+  backend : String
+  rule : String
+  episode : Nat
+  deriving BEq, Repr
+
 structure VerifiedEvent where
   proposal : Proposal
   kind : String
@@ -138,6 +146,7 @@ structure VerifiedEvent where
   interaction : Option Nat
   stage : Option ActionKind
   inspectArgv : List String
+  opening : Option Opening := none
   deriving BEq
 
 structure RequestBinding where
@@ -147,7 +156,8 @@ structure RequestBinding where
   interaction : Nat
   ownerEpoch : Nat
   token : String
-  choices : List String
+  choices : List (String × String)
+  opening : Opening
   deriving BEq, Repr
 
 inductive ApprovalMode where
@@ -399,7 +409,7 @@ private def reconcileEvent (proposed : Proposal) (source : String) :
     throw "event show association mismatch"
   let currentRun := ["running", "degraded"].contains (← str run "status")
   let action ← field event "director_action"
-  if action.isNull then return some (⟨proposed, kind, runId, epoch, none, none, []⟩, currentRun)
+  if action.isNull then return some (⟨proposed, kind, runId, epoch, none, none, [], none⟩, currentRun)
   let actionType ← (str action "kind").bind actionKind
   let argv ← (← (← field action "inspect_argv").getArr?).toList.mapM Lean.Json.getStr?
   match actionType with
@@ -415,7 +425,12 @@ private def reconcileEvent (proposed : Proposal) (source : String) :
     unless argv == expected do throw "permission inspection argv mismatch"
     let closed ← field interaction "closed_at"
     let current ← field run "current_interaction_id"
-    return some (⟨proposed, kind, runId, epoch, some interactionId, some actionType, argv⟩,
+    let evidence ← field interaction "evidence_json"
+    let opening : Opening := ⟨← str evidence "backend", ← str evidence "rule_id",
+      ← nat interaction "episode_seq"⟩
+    unless opening.episode > 0 && !opening.backend.isEmpty && !opening.rule.isEmpty do
+      throw "invalid interaction opening"
+    return some (⟨proposed, kind, runId, epoch, some interactionId, some actionType, argv, some opening⟩,
       currentRun && closed.isNull && current.getNat?.toOption == some interactionId)
   | .stalled | .reconcile =>
     unless kind == "input_delivery_stalled" && interaction.isNull do
@@ -430,7 +445,7 @@ private def reconcileEvent (proposed : Proposal) (source : String) :
     unless argv == ["cafleet"] ++ endpoint ++ ["--json"] ++ databaseArgs proposed.key.database do
       throw "delivery inspection argv mismatch"
     let unresolved ← (← (← field run "unresolved_input_ids").getArr?).toList.mapM Lean.Json.getNat?
-    return some (⟨proposed, kind, runId, epoch, none, some actionType, argv⟩,
+    return some (⟨proposed, kind, runId, epoch, none, some actionType, argv, none⟩,
       currentRun && unresolved.contains inputId)
 
 private def eventShowRequest (proposed : Proposal) : Request :=
@@ -487,16 +502,21 @@ private def tokenValid (token : String) : Bool :=
 private def matchingBinding (verified : VerifiedEvent) (binding : RequestBinding) : Bool :=
   binding.database == verified.proposal.key.database.identity && binding.event == verified.proposal.event &&
   binding.run == verified.run && some binding.interaction == verified.interaction &&
-  binding.ownerEpoch == verified.ownerEpoch && tokenValid binding.token
+  binding.ownerEpoch == verified.ownerEpoch && some binding.opening == verified.opening &&
+  tokenValid binding.token
 
 def inspectionBinding (verified : VerifiedEvent) (source : String) : Except String RequestBinding := do
   let request ← (← Wire.parse source).getObjVal? "request"
   let proposal := verified.proposal
+  let some opening := verified.opening | throw "event has no interaction opening"
+  let evidence ← field request "evidence"
+  let rule ← str evidence "rule_id"
   unless (← nat request "message_id") == proposal.key.id &&
       (← nat request "member_id") == proposal.key.sender &&
       (← nat request "fleet_id") == proposal.director.fleet &&
       (← nat request "director_member_id") == proposal.director.member &&
-      (← nat request "episode_seq") > 0 &&
+      (← nat request "episode_seq") == opening.episode && (← str request "backend") == opening.backend &&
+      (← str evidence "backend") == opening.backend && Permission.openingMatches opening.rule rule &&
       (← str request "visibility") == "visible" && (← str request "answer_capability") == "tested" &&
       (← field request "capability_reason").isNull do
     throw "inspection association or capability mismatch"
@@ -508,22 +528,24 @@ def inspectionBinding (verified : VerifiedEvent) (source : String) : Except Stri
       unless classification == "permission_request" && questionChoices.isEmpty &&
           (decisions == ["allow"] || decisions == ["deny"] || decisions == ["allow", "deny"]) do
         throw "invalid supported permission decisions"
-      pure decisions
+      pure (decisions.map (·, "single_request"))
     | some .question => do
-      unless classification == "question" && decisions.isEmpty do throw "invalid supported question choices"
+      unless classification == "question" && decisions.isEmpty && rule == opening.rule do
+        throw "invalid supported question choices"
+      let backend ← Detector.Backend.parse opening.backend
       questionChoices.mapM fun choice => do
         let id ← str choice "choice_id"
         let scope ← str choice "scope"
-        let validWord (word : String) := !word.isEmpty && word.toList.all
-          (fun c => c.isDigit || ('a' <= c && c <= 'z'))
-        unless id.utf8ByteSize <= 64 && (id.splitOn "-").all validWord &&
-            ["single_request", "persistent"].contains scope do throw "invalid choice shape"
-        pure id
+        unless (Detector.answerPlans backend).any (fun plan => plan.request == rule && plan.choice == id &&
+            scope == if plan.persistent then "persistent" else "single_request") do
+          throw "invalid choice shape"
+        pure (id, scope)
     | _ => throw "event has no answerable inspection"
   let binding : RequestBinding := ⟨proposal.key.database.identity, ← nat request "event_id",
     ← nat request "run_id", ← nat request "interaction_id", ← nat request "owner_epoch",
-    ← str request "request_token", choices⟩
-  unless matchingBinding verified binding && !choices.isEmpty && choices.eraseDups == choices do
+    ← str request "request_token", choices, opening⟩
+  let ids := choices.map Prod.fst
+  unless matchingBinding verified binding && !ids.isEmpty && ids.eraseDups == ids do
     throw "inspection request binding mismatch"
   return binding
 
@@ -533,6 +555,15 @@ private def attributionValid (host : HostEvidence) (binding : RequestBinding) (c
   | .director reference => !reference.isEmpty && match host.approvalMode with
     | .auto provenance => provenance == reference
     | _ => false
+
+private def decisionValid (host : HostEvidence) (binding : RequestBinding) (choice : String)
+    (attribution : Attribution) (question : Bool) : Bool :=
+  attributionValid host binding choice attribution && binding.choices.any (·.1 == choice) &&
+    (!question || match attribution with
+      | .user _ => true
+      | .director _ => binding.opening.backend == "claude" &&
+        [("claude-auto-default-nudge", "decline"), ("claude-auto-startup", "not-now")].contains
+          (binding.opening.rule, choice))
 
 def observedOperation (host : HostEvidence) (verified : VerifiedEvent) (binding : RequestBinding)
     (facts : OperationEvidence) : Option OperationObservation := do
@@ -552,13 +583,16 @@ private def progressPending (pending : Pending) (progress : Progress) (host : Ho
   let some verified := pending.verified | throw "verify the durable event before acting"
   let bound (binding : RequestBinding) := matchingBinding verified binding
   let current := host.inspection.bind fun source => (inspectionBinding verified source).toOption
+  let question := verified.stage == some .question
   let sameDecision (binding : RequestBinding) :=
-    pending.decision.any fun (recorded, _, _, _) => recorded == binding
+    pending.decision.any fun (recorded, choice, attribution, _) => recorded == binding &&
+      (!question || (current == some binding && decisionValid host binding choice attribution question))
   match progress with
   | .decide binding choice attribution operation =>
     let observed := observedOperation host verified binding operation
-    unless pending.stage == .verified && current == some binding && binding.choices.contains choice &&
-        attributionValid host binding choice attribution && (verified.stage == some .question ||
+    unless pending.stage == .verified && current == some binding &&
+        decisionValid host binding choice attribution question &&
+        (question ||
           (verified.stage == some .permission && ["allow", "deny"].contains choice && observed.isSome)) do
       throw "no authority for this request-specific decision"
     return {pending with

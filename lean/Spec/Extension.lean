@@ -123,6 +123,7 @@ inductive Response where
   | item (id : String)
   | itemAcknowledgementLost (id cause : String)
   | goalObserved (goal : Option Goal)
+  | generationObserved (generation : Option Nat)
   | goalStoredAcknowledgementLost (cause : String)
   | failed (cause : String)
   | noResponse
@@ -237,8 +238,11 @@ private def writeGoal (host : HostEvidence) (session : Session) (goal : Goal) : 
 
 private def nextGeneration (host : HostEvidence) (session : Session) : Action Nat := do
   let (storage, key) := generationKey session
-  requireDone host (.readGeneration storage key)
-  let generation := (lookup (← state).generations (storage, key)).getD 0 + 1
+  let observed ← match ← query host (.readGeneration storage key) with
+    | .done => pure (lookup (← state).generations (storage, key))
+    | .generationObserved value => pure value
+    | _ => throw "unexpected host response"
+  let generation := observed.getD 0 + 1
   requireDone host (.storeGeneration storage key generation)
   update fun current =>
     {current with generations := store current.generations (storage, key) generation}

@@ -164,13 +164,24 @@ private def claudeBash (screen : Screen) (lines : Array LogicalLine) : List Rule
    permission "auto-ask-permission" (fun rows => do
      let (operation, tail) ← boxed rows
      let choices := nativeChoices rows
-     let explainsRule (s : String) :=
-       (s.startsWith " Rule Bash" && (s.endsWith "says to ask." || s.endsWith "overrides auto mode.")) ||
-       (s.startsWith " Ask rule Bash(" && s.endsWith " overrides auto mode for this command.")
-     let explains := one tail explainsRule || one rows (·.startsWith " │ Ask rule ")
-     let controls := one tail (fun s => [" /permissions to let auto mode decide",
-       " /permissions to update rules"].contains s)
-     guard (explains && controls && line tail question && focusedNumber choices)
+     let auto := " /permissions to let auto mode decide"
+     let afterPattern (text : String) := do
+       let pattern :: [suffix] := text.splitOn ")" | none
+       guard (pattern.toList.head?.any (!whitespace ·) && !pattern.contains '(')
+       some suffix
+     let paired := match tail.dropWhile (·.isEmpty) with
+       | explanation :: control :: _ =>
+         let userRule := (stripStart explanation " Rule Bash(").bind afterPattern <|>
+           (stripStart explanation " Rule Bash" >>= fun suffix =>
+             if suffix.startsWith " " then some suffix else none)
+         (userRule == some " from user settings says to ask." && control == " /permissions to update rules") ||
+         (control == auto && (userRule == some " from user settings overrides auto mode." ||
+           (stripStart explanation " Ask rule Bash(" >>= afterPattern) ==
+             some " overrides auto mode for this command."))
+       | _ => false
+     let gutter := one rows (fun row => (stripStart row " │ Ask rule ").any fun s =>
+       s.toList.head?.any (!whitespace ·)) && line tail auto
+     guard ((paired || gutter) && line tail question && focusedNumber choices)
      guard (optionIs choices '1' "Yes" && optionIs choices '2' "No")
      return (some operation, labels, none)),
    permission "auto-check-permission" (fun rows => do
@@ -360,7 +371,8 @@ private def opencodeContinuation (screen : Screen) (lines : Array LogicalLine) (
     guard (if compact then contents == [heading, prompt, ending]
       else contents == [heading, prompt, prompt, ending] ||
         (match contents with
-         | [a, b, c] => a == heading && b == prompt && c.startsWith (prompt ++ "  ") && c.endsWith ending
+         | [a, b, c] => a == heading && b == prompt && c.endsWith ending &&
+             (stripStart ((c.dropEnd ending.length).toString) prompt).any (fun gap => gap.toList.all (· == ' '))
          | _ => false))
     return (none, [], none))
 

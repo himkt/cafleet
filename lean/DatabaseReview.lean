@@ -481,6 +481,11 @@ private def targetFile (targets : List Release.SetupTarget) (path : String) : Op
   | .file bytes => some bytes.data
   | _ => none
 
+private def setupFaultAt (plan : Release.SetupResult) (fault : Release.SetupFault) : IO Release.SetupFault := do
+  let some (_, index) := plan.effects.zipIdx.find? (fun pair => pair.1 == fault.effect)
+    | throw <| IO.userError s!"successful setup omitted the effect for {fault.cause}"
+  return { fault with index }
+
 private def checkSetupSymlink : IO Unit := do
   let embedded ← succeed "embed release assets" (Release.embed releaseInputs)
   let path := "/review-home/.codex/rules/cafleet.rules"
@@ -497,10 +502,8 @@ private def checkSetupSymlink : IO Unit := do
       targetFile successful.targets referent)
     (none, ["remove", "replace"], some "codex rules".toUTF8.data, some original.data)
   let replacement : Release.SetupEffect := .replace ⟨path, "codex rules".toUTF8⟩
-  let some atWrite := (successful.effects.zipIdx.find? (fun pair => pair.1 == replacement)).map Prod.snd
-    | throw <| IO.userError "setup: successful install omitted the preset write"
-  let interrupted := Release.setupPlan releaseInputs embedded setup false
-    (some { index := atWrite, effect := replacement, cause := "disk full" }) targets
+  let fault ← setupFaultAt successful ⟨0, replacement, "disk full", .none⟩
+  let interrupted := Release.setupPlan releaseInputs embedded setup false (some fault) targets
   expectExact "setup: completed unlink survives a later failed write"
     (interrupted.error, changedTargets interrupted.effects path,
       interrupted.targets.any (·.path == path), targetFile interrupted.targets referent)
@@ -529,11 +532,10 @@ private def checkPartialExtensionSetup : IO Unit := do
     ("remove", { index := 0, effect := remove, cause := "injected partial effect", residue := .removedPaths [removed] },
       none, some original.data)]
   for (label, fault, expectedPlugin, expectedRemaining) in cases do
-    let some (_, index) := full.effects.zipIdx.find? (fun pair => pair.1 == fault.effect)
-      | throw <| IO.userError s!"partial {label}: full setup omitted its effect"
-    let failed := Release.setupPlan releaseInputs embedded setup true (some { fault with index }) targets
+    let fault ← setupFaultAt full fault
+    let failed := Release.setupPlan releaseInputs embedded setup true (some fault) targets
     expectExact s!"partial {label}: exact completed prefix and failure"
-      (failed.effects == full.effects.take index, failed.error)
+      (failed.effects == full.effects.take fault.index, failed.error)
       (true, some s!"failed to install extension into {plugin}: injected partial effect")
     expectExact s!"partial {label}: exact affected paths and preserved neighbors"
       ([plugin, removed, remaining, outside, record].map (targetFile failed.targets))
@@ -542,6 +544,26 @@ private def checkPartialExtensionSetup : IO Unit := do
     expectExact s!"partial {label}: retry installs the final plugin and executable record"
       (retry.error, targetFile retry.targets plugin, targetFile retry.targets record, targetFile retry.targets outside)
       (none, some "extension".toUTF8.data, some "/bin/cafleet\n".toUTF8.data, some original.data)
+  let initial : List Release.SetupTarget := [⟨"/review-home", .directory⟩,
+    ⟨"/review-home/.config", .symlink "/operator/config"⟩, ⟨"/operator", .directory⟩, ⟨"/operator/config", .directory⟩]
+  let install fault targets := Release.setupPlan releaseInputs embedded setup false fault targets
+  let complete := install none initial
+  let parent := "/operator/config/opencode"
+  let mkdir : Release.SetupEffect := .createParents "/review-home/.config/opencode/skills/cafleet/SKILL.md"
+  let fault ← setupFaultAt complete ⟨0, mkdir, "ENOSPC", .createdParents [parent]⟩
+  let failed := install (some fault) initial
+  let added := failed.targets.filter (fun target => !(initial.contains target))
+  expectDecision "partial mkdir retains exactly the resolved first new ancestor and the completed effect prefix"
+    (failed.faultApplied, failed.effects == complete.effects.take fault.index, added, failed.error)
+    (true, true, [Release.SetupTarget.mk parent .directory],
+      some "failed to install skills into /review-home/.config/opencode/skills: ENOSPC")
+  let retry := install none failed.targets
+  expectExact "retry from the partial mkdir produces the full install"
+    (retry.error, retry.targets == complete.targets) (none, true)
+  for invalid in [[parent ++ "/skills"], [parent, "/unrelated"]] do
+    let rejected := install (some { fault with residue := .createdParents invalid }) initial
+    expectExact s!"partial mkdir rejects a non-prefix or unrelated path: {invalid}"
+      (rejected.faultApplied, rejected.targets.any (·.path == parent), rejected.error.isSome) (false, false, true)
 
 #eval checkPartialExtensionSetup
 

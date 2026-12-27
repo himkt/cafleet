@@ -1,4 +1,5 @@
 import Spec.Backend
+import Spec.Formatting
 import Spec.Layout
 import Spec.Multiplexer.Lock
 import Spec.Multiplexer.Process
@@ -374,7 +375,8 @@ def editorMinimum : Backend.Agent → Option Nat
 
 def choosePlacement (fleet : Int) (server : Server) (director : Context) (directorName : String)
     (lastOrdinal : Nat) (creating : Backend.Agent) (membersInRegistryOrder : List Resident)
-    (readHeight : String → List String → Except String Nat) : Except String SlotPlacement := do
+    (readHeight : String → List String → Except String Nat) (database : Option String := none) :
+    Except String SlotPlacement := do
   let occupied := membersInRegistryOrder.filter (·.concrete.isSome)
   let ordinals := (0 :: occupied.map (·.ordinal)).mergeSort.eraseDups
   let inWindow := fun n => occupied.filter (·.ordinal == n)
@@ -390,9 +392,10 @@ def choosePlacement (fleet : Int) (server : Server) (director : Context) (direct
     let height ← (readHeight id anchors).mapError fun cause =>
       if n == 0 then cause else
         let ids := String.intercalate ", " ((residents.map (·.id)).mergeSort.map toString)
-        let detail := String.intercalate "; " ((cause.splitOn "\n").dropLast ++
-          (if cause.endsWith "\n" then [] else (cause.splitOn "\n").getLast?.toList))
-        s!"window {name} (ordinal {n}) of fleet {fleet} cannot be read: {detail}. Its active members {ids} may have lost their panes; run 'cafleet member delete MEMBER_ID' for each, then retry."
+        let detail := (cause.dropSuffix? "\n").map String.Slice.toString |>.getD cause
+        let detail := String.intercalate "; " (detail.splitOn "\n")
+        let command := "cafleet member delete MEMBER_ID" ++ Formatting.databaseOption database
+        s!"window {name} (ordinal {n}) of fleet {fleet} cannot be read: {detail}. Its active members {ids} may have lost their panes; run '{command}' for each, then retry."
     let sizes := fun side => (onSide n side).map (fun m => editorMinimum m.agent)
     return (⟨n, id, name, height, sizes .left, sizes .right⟩ : Layout.Window)
   match Layout.chooseSlot fleet lastOrdinal server.kind (editorMinimum creating) windows with
@@ -504,14 +507,13 @@ private def arrayAt (value : Value) (context : String) (path : List String) (key
     Except String (List Value) :=
   orError ((value.path (path ++ [key])).bind Value.items) (missing context key)
 
-def paneContext (result : Value) : Except String Context := do
+def paneContext (expected : String) (result : Value) : Except String Context := do
   let read := fun key => do
     let value ← textAt result "pane current" ["pane"] key
     if (trim value).isEmpty then throw s!"pane current returned blank {key}" else return value
-  let workspace ← read "workspace_id"
-  let tab ← read "tab_id"
   let pane ← read "pane_id"
-  return ⟨workspace, tab, pane⟩
+  unless pane == expected do throw "pane current returned a different pane ID"
+  return ⟨← read "workspace_id", ← read "tab_id", pane⟩
 
 def panePid (result : Value) : Except String Int :=
   orError ((result.path ["process_info", "shell_pid"]).bind Value.int64)
@@ -846,12 +848,7 @@ def readPaneContext (server : Server) (deadline : Option Nat) (pane : String)
   if server.kind == .herdr && isMissingPane server call.2.2 then return none
   let raw ← renderedCall server call
   if server.kind == .tmux then liftResult (tmuxContext pane raw extra)
-  else do
-    let result ← liftResult (Herdr.envelope raw extra)
-    let context ← liftResult (Herdr.paneContext result)
-    if context.pane != pane then
-      liftResult (.error "pane current returned a different pane ID")
-    else return some context
+  else return some (← liftResult (Herdr.envelope raw extra >>= Herdr.paneContext pane))
 
 def readPanePid (server : Server) (deadline : Option Nat) (pane : String)
     (extra : Char → Bool) : Operation (Option Int) := do

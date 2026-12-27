@@ -328,21 +328,15 @@ private def checkCliReconciliation : IO Unit := do
   let call db facts := callWithReference db facts reference
   expectExact "maximum evidence length" reference.utf8ByteSize 2048
   let (finished, durable) := call storage evidence
-  match finished with
-  | .ok result => expectExact "live receipt reconciliation" result settled
-  | .error failure => throw <| IO.userError s!"live receipt reconciliation: {failure.diagnostics}"
-  expectExact "successful reconciliation persists the exact settlement" (durable.runtime.flatMap (·.inputs)) [settled]
-  expectExact "live settlement queries the owner" (durable.effects.any fun
-    | .request "query runner receipt" _ => true
-    | _ => false) true
+  expectExact "live settlement queries the owner and persists the original receipt"
+    (finished.toOption, durable.runtime.flatMap (·.inputs), durable.effects.any fun
+      | .request "query runner receipt" _ => true
+      | _ => false) (some settled, [settled], true)
   let (repeated, durable) := (Cli.Control.reconcileInput {} settled "not-submitted"
     "second review" "2026-02-03T01:02:02+00:00").run.run
     { storage, runtime := [⟨run, [], [], [], [settled]⟩] }
-  match repeated with
-  | .ok result => expectExact "same-disposition reconciliation returns the existing settlement" result settled
-  | .error failure => throw <| IO.userError s!"same-disposition reconciliation: {failure.diagnostics}"
-  expectExact "same-disposition reconciliation preserves the row without any host effect"
-    (durable.runtime.flatMap (·.inputs), durable.effects.length) ([settled], 0)
+  expectExact "already settled input returns the unchanged receipt without a host effect"
+    (repeated.toOption, durable.runtime.flatMap (·.inputs), durable.effects.length) (some settled, [settled], 0)
   let deregistered := { storage with members := members.take 1, placements := [] }
   for (label, db, facts, reason) in [
       ("deregistered target", deregistered, evidence,
@@ -366,24 +360,39 @@ private def checkCliReconciliation : IO Unit := do
   let health := "synchronize input owner"
   let query := "query runner receipt"
   let reconcile := "reconcile runner receipt"
+  let retire := "retire runner receipt"
   let controlEffects := fun (transition : Cli.Transition) =>
     transition.effects.filterMap fun
       | .request operation _ =>
-        if [health, query, reconcile, "retire runner receipt"].contains operation then some operation else none
+        if [health, query, reconcile, retire].contains operation then some operation else none
       | _ => none
   for (label, facts, exchanges, reason) in [
       ("before health", { evidence with afterLock := .ok (observed 12 changed) }, [], "settlement CAS failed"),
       ("before query", { evidence with beforeQuery := .ok (observed 14 changed) }, [health],
         "settlement CAS failed"),
       ("after query", { evidence with afterQuery := .ok (observed 16 changed) }, [health, query],
-        "settlement CAS failed"),
-      ("before settlement", { evidence with beforeSettlement := .ok (observed 16 changed) },
-        [health, query, reconcile], "input state changed")] do
+        "settlement CAS failed")] do
     let (result, durable) := call storage facts
     let .error failure := result | throw <| IO.userError s!"{label}: changed receipt was reconciled"
-    expectExact s!"{label}: compare-and-set error" failure.diagnostics (Formatting.applicationError reason)
-    expectExact s!"{label}: ordered exchanges stop at the changed receipt" (controlEffects durable) exchanges
-    expectExact s!"{label}: no settlement of the changed receipt" (durable.runtime.flatMap (·.inputs)) [row]
+    expectExact s!"{label}: stop in order at the compare-and-set failure"
+      (failure.diagnostics, controlEffects durable, durable.runtime.flatMap (·.inputs))
+      (Formatting.applicationError reason, exchanges, [row])
+  let winner := { settled with updatedAt := "2026-02-03T01:02:02+00:00" }
+  for (row, refusal) in [(winner, none),
+      ({ winner with evidenceRef := some "concurrent evidence" },
+        some "receipt settlement acknowledgment has no matching durable settlement"),
+      (changed, some "settled input disposition changed")] do
+    let (result, durable) := call storage { evidence with
+      commit := .error "unexpected second commit"
+      beforeSettlement := .ok (observed 16 row), afterCommit := .ok (observed 18 row), afterRetire := .ok (observed 20 row) }
+    expectExact s!"late settlement winner: {repr refusal}"
+      (result.toOption == (if refusal.isNone then some row else none),
+        durable.runtime.flatMap (·.inputs) == [row], controlEffects durable)
+      (true, true, [health, query, reconcile] ++ (if refusal.isNone then [retire] else []))
+    if let some reason := refusal then
+      let .error failure := result | throw <| IO.userError "late conflicting settlement returned success"
+      expectExact s!"{reason}: primary failure then ordered input context" failure.diagnostics
+        (Formatting.applicationError reason ++ "run_id=3 input_id=1 operation_key=\"prompt:head\"\n")
   let accepted : Events.InputRow := { row with
     receipt := { row.receipt with state := .accepted, deferred := some (stamp, "composer_busy"), stopCause := none } }
   let eventContext : Events.Context := ⟨owner, owner.database, .live, ⟨1, 1, 1, true, true, true⟩,
@@ -979,6 +988,10 @@ private def checkRunnerReconciliation : IO Unit := do
     [(target.key, .settled target.identity .notSubmitted)]
   expectExact "the reconciled row keeps its immutable identity and stop metadata" settled.input.receipts
     [{ target with row := settlement }, ⟨followerKey, follower, .ready, queuedMetadata⟩]
+  let (replayed, effects) ← evaluate "repeat raw settlement with the original expected state" settled settleTurn
+  expectExact "raw replay acknowledges the same receipt without another transaction, write or result"
+    (replayed.input.receipts, (requests effects).isEmpty && (publications effects).isEmpty, controlResults effects)
+    (settled.input.receipts, true, [(target.key, .settled target.identity .notSubmitted)])
   let retireControl := ReceiptControl.retire target.key target.identity .notSubmitted 5600
   let retireTurn := { quietTurn settled 603 stamp with receiptControl := some retireControl }
   let retireRead := Request.receipt (.read target.identity 4997)

@@ -304,15 +304,12 @@ structure Evidence where
   nativeFileMetadata : List (List UInt8 × Except String (Option Backend.ExecutableStat)) := []
   nativeVersions : List (List UInt8 × Timed Backend.ProbeResult) := []
 
-private def escapeDatabase (database : Option String) : String :=
-  (database.map (fun url => " --database-url " ++ Formatting.shellWord url)).getD ""
-
 private def recoveryHint (member : Int) (database : Option String) : String :=
-  let suffix := escapeDatabase database
+  let suffix := Formatting.databaseOption database
   s!"inspect with `cafleet member show {member} --json{suffix}`; if it does not recover, run `cafleet member delete {member}{suffix}` and create a replacement member"
 
 private def deliveryRecovery (delivery : ExceptionalDelivery) (database : Option String) : String :=
-  let lookup := s!"cafleet message show {delivery.message} --json" ++ escapeDatabase database
+  let lookup := s!"cafleet message show {delivery.message} --json" ++ Formatting.databaseOption database
   match delivery.state with
   | .accountingPending =>
     s!"Restore write access to the original database and rerun this check. The same PTY owner retries recording automatically. Inspect {lookup} and the pane before submitting the draft or arranging a resend."

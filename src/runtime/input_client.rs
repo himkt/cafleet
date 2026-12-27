@@ -1306,6 +1306,15 @@ mod tests {
             }
             settings
         }
+
+        fn mock_health(&mut self, run: &RunRecord) {
+            let mut host = PermissionReplyHost {
+                envelope: None,
+                decoder_error: None,
+            };
+            let (_, _, until) = self.target.expect("mock health requires a live target");
+            self.health = Some(host.health(run, until).unwrap());
+        }
     }
 
     impl InputCommandHost for Probe<'_> {
@@ -1554,56 +1563,116 @@ mod tests {
     }
 
     #[test]
-    fn reconciliation_revalidates_receipt_state_before_health_and_query() {
-        for before_health in [true, false] {
+    fn reconciliation_validates_the_winning_receipt_at_each_race_boundary() {
+        use InputDisposition::Submitted;
+        for (phase, evidence, legs, failed) in [
+            ("lock", "audit:concurrent", 0, Some("settlement CAS failed")),
+            (
+                "health",
+                "audit:concurrent",
+                0,
+                Some("settlement CAS failed"),
+            ),
+            (
+                "query",
+                "audit:concurrent",
+                1,
+                Some("settlement CAS failed"),
+            ),
+            (
+                "reconcile",
+                "audit:concurrent",
+                2,
+                Some("receipt settlement acknowledgment has no matching durable settlement"),
+            ),
+            ("reconcile", "audit:requested", 3, None),
+        ] {
             let mut case = Case::new();
             let run = &case.fixture.run;
             let conn = &mut case.fixture.conn;
             let placement = permission_placement(conn, run).unwrap();
             let input = reserve(conn, run, &ordinary(run, "receipt-race"));
+            let id = input.input_id;
             conn.execute(
-                "UPDATE member_input_operations SET state='accepted', delivery_method='profile'
-                 WHERE input_id=?1",
-                [input.input_id],
+                "UPDATE member_input_operations SET state='accepted', delivery_method='profile' WHERE input_id=?1",
+                [id],
             )
             .unwrap();
             let settle = format!(
                 "UPDATE member_input_operations SET state='settled', disposition='submitted',
-                 evidence_ref='concurrent' WHERE input_id={}",
-                input.input_id
+                 evidence_ref='{evidence}' WHERE input_id={id}"
             );
+            let accepted = storage::get_input(conn, id).unwrap();
+            let mut reader = crate::db::connect(&case.settings.database_url).unwrap();
+            let mut winner = None;
+            let mut actions = Vec::new();
+            let mut exchange = |req: &InputControlRequest| -> Result<InputControlReply> {
+                let InputControlOperation::Receipt(action) = &req.operation else {
+                    panic!("receipt exchange required");
+                };
+                let (stage, reply) = match action {
+                    ReceiptAction::Query { .. } => (
+                        "query",
+                        ReceiptReply::Present {
+                            input_id: id,
+                            submission: historical_submission(&accepted).unwrap(),
+                        },
+                    ),
+                    ReceiptAction::Reconcile { expected, .. } => {
+                        assert_eq!(*expected, InputState::Accepted, "{phase} {evidence}");
+                        ("reconcile", ReceiptReply::Settled { input_id: id })
+                    }
+                    ReceiptAction::Retire { .. } => {
+                        ("retire", ReceiptReply::Retired { input_id: id })
+                    }
+                };
+                actions.push(stage);
+                if stage == phase {
+                    winner = Some(
+                        storage::test_support::settle_input(
+                            &mut reader,
+                            &run.owner(),
+                            id,
+                            InputState::Accepted,
+                            Submitted,
+                            evidence,
+                        )
+                        .unwrap(),
+                    );
+                }
+                Ok(InputControlReply::Receipt(reply))
+            };
             let deadline = Deadline::new();
             let mut host = Probe::live(&case.settings, &placement, deadline.instant());
-            host.health = Some(
-                PermissionReplyHost {
-                    envelope: None,
-                    decoder_error: None,
-                }
-                .health(run, deadline.instant())
-                .unwrap(),
-            );
-            if before_health {
-                host.after_lock = Some(&settle);
-            } else {
-                host.after_health = Some(&settle);
-            }
-            let mut exchange = |_: &InputControlRequest| Err(error("unexpected receipt query"));
+            host.mock_health(run);
+            host.after_lock = (phase == "lock").then_some(settle.as_str());
+            host.after_health = (phase == "health").then_some(settle.as_str());
             host.exchange = Some(&mut exchange);
             let result = reconcile_receipt_with_host(
                 conn,
                 &case.settings,
-                input.input_id,
-                InputDisposition::Submitted,
-                "requested",
+                id,
+                Submitted,
+                "audit:requested",
                 deadline,
                 &mut host,
             );
-            assert!(result.is_err(), "before health: {before_health}");
-            assert_eq!(host.health.is_some(), before_health);
-            assert!(!host.exchanged, "before health: {before_health}");
-            let retained = storage::get_input(conn, input.input_id).unwrap();
-            assert_eq!(retained.state, InputState::Settled);
-            assert_eq!(retained.evidence_ref.as_deref(), Some("concurrent"));
+            assert_eq!(host.health.is_some(), phase == "lock", "{phase}");
+            assert_eq!(host.exchanged, legs > 0, "{phase}");
+            assert_eq!(actions, ["query", "reconcile", "retire"][..legs], "{phase}");
+            let recorded = storage::get_input(&reader, id).unwrap();
+            assert_eq!(recorded.state, InputState::Settled, "{phase}");
+            assert_eq!(recorded.evidence_ref.as_deref(), Some(evidence), "{phase}");
+            if let Some(winner) = winner {
+                assert_eq!(recorded, winner, "{phase}");
+            }
+            if let Some(message) = failed {
+                let failure = result.unwrap_err();
+                assert_eq!(failure.context.input_id, Some(id), "{phase}");
+                assert_eq!(failure.source.message(), message, "{phase}");
+            } else {
+                assert_eq!(result.unwrap(), recorded, "{phase}");
+            }
         }
     }
 
@@ -1830,12 +1899,12 @@ mod tests {
     }
 
     #[test]
-    fn external_input_ready_history_reaches_live_service_without_inventing_zero_byte_authority() {
+    fn external_input_ready_and_disconnected_history_preserve_live_write_authority() {
         with_input_service(|fixture, outer| {
             let (settings, run, placement) = service_target(fixture);
-            let request = ordinary(&run, "ready-without-live-proof");
             let conn = &mut fixture.fixture.conn;
-            let reserved = reserve(conn, &run, &request);
+            let ready = ordinary(&run, "ready-without-live-proof");
+            let reserved = reserve(conn, &run, &ready);
             let row = storage::record_input_state(
                 conn,
                 &run.owner(),
@@ -1848,7 +1917,7 @@ mod tests {
             let deadline = Deadline::until(until);
             let mut host = Probe::live(&settings, &placement, until);
             let result = submit_wrapped_input_with_host(
-                conn, &settings, &run, &placement, &request, deadline, &mut host,
+                conn, &settings, &run, &placement, &ready, deadline, &mut host,
             )
             .unwrap();
             assert!(host.exchanged);
@@ -1856,15 +1925,7 @@ mod tests {
             assert_eq!(result.stage, SubmissionStage::ZeroBytes);
             assert_eq!(result.input_id, Some(row.input_id));
             assert_eq!(storage::get_input(conn, row.input_id).unwrap(), row);
-            input_service_barrier(fixture, outer);
-            assert_eq!(input_service_records(fixture).len(), 1);
-        });
-    }
 
-    #[test]
-    fn external_input_disconnected_reply_is_discoverable_and_matching_history_never_retypes() {
-        with_input_service(|fixture, outer| {
-            let (settings, run, placement) = service_target(fixture);
             let request = ordinary(&run, "lost\"reply");
             let deadline = Deadline::until(outer);
             let mut disconnect = |req: &InputControlRequest| {
@@ -1887,7 +1948,6 @@ mod tests {
             };
             let mut host = Probe::live(&settings, &placement, outer);
             host.exchange = Some(&mut disconnect);
-            let conn = &mut fixture.fixture.conn;
             let mut submit = |input: &SubmitInput, host: &mut Probe<'_>| {
                 submit_wrapped_input_with_host(
                     conn, &settings, &run, &placement, input, deadline, host,
@@ -1972,14 +2032,7 @@ mod tests {
             };
             let deadline = Deadline::new();
             let mut host = Probe::live(&case.settings, &placement, deadline.instant());
-            host.health = Some(
-                PermissionReplyHost {
-                    envelope: None,
-                    decoder_error: None,
-                }
-                .health(run, deadline.instant())
-                .unwrap(),
-            );
+            host.mock_health(run);
             host.exchange = Some(&mut exchange);
             let failure = submit_wrapped_input_with_host(
                 &mut case.fixture.conn,
@@ -2030,14 +2083,7 @@ mod tests {
         };
         let deadline = Deadline::until(Instant::now() + Duration::from_secs(2));
         let mut host = Probe::live(&settings, &placement, deadline.instant());
-        host.health = Some(
-            PermissionReplyHost {
-                envelope: None,
-                decoder_error: None,
-            }
-            .health(run, deadline.instant())
-            .unwrap(),
-        );
+        host.mock_health(run);
         host.exchange = Some(&mut exchange);
         let failure = submit_wrapped_input_with_host(
             &mut case.fixture.conn,
@@ -2154,15 +2200,7 @@ mod tests {
                 Ok(InputControlReply::Submission(reply))
             };
             let mut host = Probe::live(&case.settings, &placement, deadline.instant());
-            let process = ProcessIdentity::current().unwrap();
-            host.health = Some(HealthSnapshot {
-                identity: ControlIdentity::from_run(run),
-                runner: process.clone(),
-                child: Some(process),
-                output_seq: 1,
-                observation: None,
-                message_delivery: None,
-            });
+            host.mock_health(run);
             host.exchange = Some(&mut exchange);
             let result = submit_wrapped_input_with_host(
                 &mut case.fixture.conn,

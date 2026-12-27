@@ -339,7 +339,7 @@ private def descriptorValid (config : Creation) (path : String) (descriptor : Cr
 
 private def creationFailure (state : State) (creation : CreationState) (path cause : String)
     (effects : List Effect) : State × List Effect :=
-  let pending := Lifecycle.creationCompensation creation.phase
+  let pending := Lifecycle.creationCompensation creation.phase (state.durable.run.owner.kind == .runner)
   if pending.isEmpty then finish state (.creationFailed cause []) effects
   else ({state with phase := .compensating ⟨path, pending, cause, []⟩}, effects)
 
@@ -409,7 +409,7 @@ private def createStep (config : Creation) (state : State) (pending : CreationSt
     match outcome with
     | .error cause => return fail cause [request]
     | .ok owner =>
-      let owned := setRun state {run with owner, status := .prepared}
+      let owned := setRun state {run with owner}
       let effects := [request, .acquireOwnership owner.runId owner.lock,
         .transferOwnership owner.runId owner.epoch .runner]
       let reply := do
@@ -425,7 +425,10 @@ private def createStep (config : Creation) (state : State) (pending : CreationSt
     let some pane := pending.pane | throw "placement has no concrete pane"
     let effects := [Effect.publishPlacement pane]
     match rows with
-    | .ok 1 => advance (.publication 1) effects
+    | .ok 1 =>
+      check (run.owner.kind == .runner && run.status == .starting) "prepared publication lost run ownership"
+      let published := setRun state {run with status := .prepared}
+      return (← nextCreation published pending (.publication 1), effects)
     | .ok _ => return fail "pending placement vanished or changed before start" effects
     | .error cause => return fail cause effects
   | .start bytes =>
@@ -498,11 +501,11 @@ private def compensationStep (state : State) (cleanup : FailureCleanup) (result 
   if rest.isEmpty then return finish state (.creationFailed cleanup.cause errors) effects
   return ({state with phase := .compensating {cleanup with remaining := rest, errors := errors}}, effects)
 
-private def queueEvent (state : State) (transition : Events.Transition) :
+private def queueEvent (state : State) (transition : Events.Transition) (retained : Bool := false) :
     Except String (State × List Effect) := do
   check (transition.runId == state.durable.run.owner.runId) "event run identity changed"
   let held := Events.writeHoldsInput state.writer
-  let (writer, queued) := Events.enqueue state.writer state.now transition
+  let (writer, queued) := Events.enqueue state.writer state.now transition retained
   let effects := if queued then [Effect.eventQueued transition.body.kind]
     else if !held && Events.writeHoldsInput writer then [.holdProgrammaticInput]
     else []
@@ -549,8 +552,7 @@ private def flushScreenTransitions (state : State) : Except String (State × Lis
   let mut remaining := state.screen.pending
   let mut effects := []
   for transition in state.screen.pending do
-    if Events.writeHoldsInput next.writer then break
-    let (updated, emitted) ← queueEvent next transition
+    let (updated, emitted) ← queueEvent next transition true
     effects := effects ++ emitted
     next := updated
     if !emitted.contains (.eventQueued transition.body.kind) then
@@ -638,13 +640,14 @@ private def transport (state : State) (reads : List Lifecycle.OuterRead) (writte
       emitted := emitted ++ frameEffects
   return (next, emitted)
 
-private def freshGapEvent (state : State) (wall : String) :
-    Except String Events.Transition := do
+private def freshGapEvents (state : State) (wall : String) :
+    Except String (List Events.Transition) := do
   let run := state.durable.run
   let evidence ← Events.lifecycleEvidence run "runner-lifecycle" state.outputSeq
   let some started := state.gapWall | throw "pending observation gap lacks its start time"
-  return ⟨run.owner.runId, 0, wall, evidence,
-    .gap .storageRecovered (some state.writer.gapCount) (some started) (some wall)⟩
+  let count := some state.writer.gapCount
+  return [⟨run.owner.runId, 0, started, evidence, .gap .storagePressure count (some started) none⟩,
+    ⟨run.owner.runId, 0, wall, evidence, .gap .storageRecovered count (some started) (some wall)⟩]
 
 private def serviceWriter (state : State) (observation : Option WorkerEvidence)
     (stopAt : Option Nat) (wall : String) : Except String (State × List Effect) := do
@@ -665,14 +668,16 @@ private def serviceWriter (state : State) (observation : Option WorkerEvidence)
   let deadline := Events.writeDeadline state.now stopAt
   let result ← Events.serviceWriter state.durable writer context state.now stopAt observed.reply
     observed.replacement wall
+  let opensGap := stopAt.isNone && result.effect == .retrySame && writer.gapStarted.isNone
   let counted := if result.writer.fenced then
     {result.writer with unsaved := result.writer.unsaved + state.screen.pending.length}
+    else if opensGap then {result.writer with gapStarted := some state.now, gapCount := 1}
     else result.writer
   let replacementEffects := if result.replacement.isSome then
     [Effect.eventTransaction sequence (Events.writeDeadline (max state.now observed.reply.responseAt) stopAt)]
     else []
   let hasHold := Events.writeHoldsInput result.writer
-  let newHold := !Events.writeHoldsInput writer && hasHold
+  let newHold := stopAt.isNone && !Events.writeHoldsInput writer && hasHold
   let diagnostic := match result.effect with
     | .fenceAndCount =>
       counted.writerDiagnostic.toList.map (Effect.writerFenced counted.unsaved)
@@ -694,11 +699,12 @@ private def serviceWriter (state : State) (observation : Option WorkerEvidence)
   }
   let effects := [Effect.eventTransaction sequence deadline] ++ replacementEffects ++
     eventEffects state.durable result.state ++ diagnostic ++ heldEffects
-  if !result.writer.fenced && result.writer.queue.isEmpty && stopAt.isNone then
-    if result.writer.gapStarted.isSome then
-      let gap ← freshGapEvent next wall
-      let clean := {result.writer with queue := [gap], gapStarted := none, writerDiagnostic := none}
-      return ({next with writer := clean, gapWall := none}, effects ++ [.eventQueued .degraded, .resumeClassification])
+  if !counted.fenced && counted.queue.isEmpty && next.screen.pending.isEmpty && stopAt.isNone then
+    if counted.gapStarted.isSome then
+      let gap ← freshGapEvents next wall
+      let clean := {counted with queue := gap, gapStarted := none}
+      return ({next with writer := clean, gapWall := none},
+        effects ++ [.eventQueued .degraded, .eventQueued .degraded, .resumeClassification])
   return (next, effects)
 
 private def diagnosticResult (outcome : Except String α) : List String :=

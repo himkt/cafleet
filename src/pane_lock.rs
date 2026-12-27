@@ -122,7 +122,13 @@ impl LayoutLock {
         fleet_id: i64,
         lock_deadline: Deadline,
     ) -> Result<Option<Self>, CafleetError> {
-        retry_until(lock_deadline, || Self::try_acquire(database_url, fleet_id))
+        retry_until(lock_deadline, || {
+            if lock_deadline.remaining().is_err() {
+                return Ok(None);
+            }
+            Self::try_acquire(database_url, fleet_id)
+                .map(|lock| lock.filter(|_| lock_deadline.remaining().is_ok()))
+        })
     }
 }
 

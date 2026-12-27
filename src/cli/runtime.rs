@@ -42,11 +42,11 @@ pub(crate) enum EventCommand {
     },
 }
 
-#[derive(Debug, Clone, Copy, clap::ValueEnum)]
-pub(crate) enum Disposition {
-    Submitted,
-    NotSubmitted,
-    AbandonedUncertain,
+fn input_disposition() -> impl TypedValueParser<Value = runtime::InputDisposition> {
+    PossibleValuesParser::new(["submitted", "not-submitted", "abandoned-uncertain"]).map(|value| {
+        runtime::InputDisposition::try_from(value.replace('-', "_").as_str())
+            .expect("every CLI disposition has a stored value")
+    })
 }
 
 #[derive(Subcommand)]
@@ -69,8 +69,8 @@ pub(crate) enum InputCommand {
         #[arg(long = "from-member-id", value_name = "DIRECTOR_MEMBER_ID", value_parser = clap::value_parser!(i64).range(1..))]
         director_member_id: i64,
         /// The observed input disposition to record.
-        #[arg(long, value_enum)]
-        disposition: Disposition,
+        #[arg(long, value_parser = input_disposition())]
+        disposition: runtime::InputDisposition,
         /// Reference to the Director's recorded evidence for the disposition.
         #[arg(long, value_parser = nonblank("a nonempty evidence reference is required"))]
         evidence_ref: String,
@@ -99,15 +99,8 @@ pub(crate) fn input(
     command: InputCommand,
     deadline: crate::time::Deadline,
 ) -> Result<(), CafleetError> {
-    match command {
-        InputCommand::Show { input_id, json } => {
-            let input = runtime::get_input(conn, input_id)?;
-            emit(
-                json,
-                || crate::output::json::input_operation(&input),
-                || crate::output::format_input_operation(&input),
-            )
-        }
+    let (input, json) = match command {
+        InputCommand::Show { input_id, json } => (runtime::get_input(conn, input_id)?, json),
         InputCommand::Reconcile {
             input_id,
             director_member_id: _,
@@ -115,11 +108,6 @@ pub(crate) fn input(
             evidence_ref,
             json,
         } => {
-            let disposition = match disposition {
-                Disposition::Submitted => runtime::InputDisposition::Submitted,
-                Disposition::NotSubmitted => runtime::InputDisposition::NotSubmitted,
-                Disposition::AbandonedUncertain => runtime::InputDisposition::AbandonedUncertain,
-            };
             let input = crate::runtime::reconcile_input(
                 conn,
                 settings,
@@ -129,13 +117,14 @@ pub(crate) fn input(
                 deadline,
             )
             .map_err(CafleetError::from)?;
-            emit(
-                json,
-                || crate::output::json::input_operation(&input),
-                || crate::output::format_input_operation(&input),
-            )
+            (input, json)
         }
-    }
+    };
+    emit(
+        json,
+        || crate::output::json::input_operation(&input),
+        || crate::output::format_input_operation(&input),
+    )
 }
 
 fn stored_enum<T>(values: &'static [&'static str]) -> impl TypedValueParser<Value = T>
@@ -354,7 +343,7 @@ mod tests {
             let first = InputCommand::Reconcile {
                 input_id: id,
                 director_member_id: f.run.director_member_id,
-                disposition: Disposition::AbandonedUncertain,
+                disposition: storage::InputDisposition::AbandonedUncertain,
                 evidence_ref: "audit:original".into(),
                 json: true,
             };

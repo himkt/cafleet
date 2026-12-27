@@ -5,7 +5,7 @@ use crate::broker::MemberStatus;
 use crate::broker::Placement;
 use crate::broker::RegisteredMember;
 use crate::error::CafleetError;
-use crate::multiplexer::layout::ColumnSide;
+use crate::multiplexer::layout::{ColumnMember, ColumnSide};
 use crate::time::now_stamp;
 use crate::time::parse_rfc3339;
 use rusqlite::Connection;
@@ -55,20 +55,14 @@ impl NewPlacement {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OccupiedPane {
-    pub(crate) pane: String,
-    pub(crate) coding_agent: String,
-}
-
 /// An overflow or Director window holding at least one active concrete ordinary member.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OccupiedWindow {
     pub(crate) window_ordinal: i64,
     pub(crate) mux_window_id: String,
     pub(crate) mux_window_name: String,
-    pub(crate) left: Vec<OccupiedPane>,
-    pub(crate) right: Vec<OccupiedPane>,
+    pub(crate) left: Vec<ColumnMember>,
+    pub(crate) right: Vec<ColumnMember>,
     /// Every pane of the window, both columns, in registry order.
     pub(crate) panes: Vec<String>,
 }
@@ -95,14 +89,19 @@ pub(crate) fn concrete_occupancy(
          ORDER BY p.window_ordinal, m.member_id",
     )?;
     let rows = stmt.query_map([fleet_id], |row| {
+        let field = "member_placements.coding_agent";
+        let value: String = crate::db::column(row, 5, field)?;
+        let backend = crate::coding_agent::coding_agent(&value).ok_or_else(|| {
+            crate::db::invalid_column(5, rusqlite::types::Type::Text, field, value)
+        })?;
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
             row.get::<_, ColumnSide>(3)?,
-            OccupiedPane {
+            ColumnMember {
                 pane: row.get(4)?,
-                coding_agent: row.get(5)?,
+                backend,
             },
         ))
     })?;
@@ -480,6 +479,7 @@ mod tests {
         let (other, _) = create_fleet_fixture(&mut conn, "other");
         let worker = register(&mut conn, fleet, "worker", Some("%2"));
         let sent = send_message(&mut conn, root, worker, "history").unwrap();
+        assert_eq!(active_member(&conn, worker).unwrap().member_id, worker);
         assert!(get_member(&conn, worker, other).unwrap().is_none());
         assert!(deregister_member(&mut conn, root).is_err());
         assert!(deregister_member(&mut conn, worker).unwrap());
@@ -489,6 +489,18 @@ mod tests {
         let count: i64 = conn.query_row(sql, [worker], |row| row.get(0)).unwrap();
         assert_eq!(count, 0);
         assert_eq!(get_message(&conn, sent.message_id).unwrap(), sent);
+        let inactive = active_member(&conn, worker).unwrap_err();
+        assert_eq!(inactive.message(), format!("Member {worker} not found"));
+        conn.execute(
+            "UPDATE members SET status='corrupt' WHERE member_id=?1",
+            [worker],
+        )
+        .unwrap();
+        assert!(matches!(
+            active_member(&conn, worker),
+            Err(CafleetError::InvalidStoredValue { field, value })
+                if field == "members.status" && value == "corrupt"
+        ));
     }
 
     #[test]

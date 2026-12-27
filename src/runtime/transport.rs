@@ -22,6 +22,7 @@ pub(super) struct DrainedInput {
     human_generation: u64,
     pointer_generation: u64,
     output_seq: u64,
+    acquired_at: Instant,
     child_output_seq: u64,
     resize_seq: u64,
     health: ObservationHealth,
@@ -33,6 +34,10 @@ impl DrainedInput {
     }
     pub(super) fn output_seq(&self) -> u64 {
         self.output_seq
+    }
+
+    pub(super) fn acquired_at(&self) -> Instant {
+        self.acquired_at
     }
 
     pub(super) fn observes_child_output_after(&self, boundary: u64) -> bool {
@@ -81,6 +86,9 @@ pub(crate) trait ScreenObserver {
     }
     fn input_health(&self) -> ObservationHealth;
     fn parser_failure(&mut self) -> Result<()>;
+    fn child_output_complete(&mut self, _: &Transport) -> Result<()> {
+        Ok(())
+    }
 }
 #[derive(Default)]
 pub(crate) struct TransportProgress {
@@ -292,7 +300,7 @@ impl Transport {
         observer: &mut impl ScreenObserver,
     ) -> Result<()> {
         match self.observe_child_bytes(bytes, observer) {
-            Ok(()) => Ok(()),
+            Ok(()) => observer.child_output_complete(self),
             Err(TerminalObservationError::Parser(cause)) => {
                 observer.parser_failure()?;
                 Err(cause)
@@ -345,7 +353,7 @@ impl Transport {
     /// a longer terminal reply must reach the child within the same tick: a
     /// child that sees only its first part may parse the rest as keys.
     fn drain_outer(&mut self, human: &mut impl ByteInput) -> Result<usize> {
-        self.expire_reply_prefix();
+        self.expire_reply_prefix(self.clock.now());
         let mut forwarded = 0;
         while !self.outer_eof {
             let capacity =
@@ -481,6 +489,7 @@ impl Transport {
 
     fn retain_human(&mut self, bytes: Vec<u8>) {
         let now = self.clock.now();
+        self.expire_reply_prefix(now);
         let mut counts = InputCounts::default();
         for (index, &byte) in bytes.iter().enumerate() {
             let update = self.input_classifier.push(byte);
@@ -517,10 +526,11 @@ impl Transport {
         self.input.extend(bytes);
     }
 
-    fn expire_reply_prefix(&mut self) {
-        if self.last_prefix_byte.is_some_and(|last| {
-            self.clock.now().saturating_duration_since(last) >= REPLY_PREFIX_BOUND
-        }) {
+    fn expire_reply_prefix(&mut self, now: Instant) {
+        if self
+            .last_prefix_byte
+            .is_some_and(|last| now.saturating_duration_since(last) >= REPLY_PREFIX_BOUND)
+        {
             self.flush_reply_prefix();
         }
     }
@@ -928,6 +938,10 @@ impl<O: ScreenObserver> ScreenObserver for DeadlineObserver<'_, O> {
     fn parser_failure(&mut self) -> Result<()> {
         self.bounded(ScreenObserver::parser_failure)
     }
+
+    fn child_output_complete(&mut self, transport: &Transport) -> Result<()> {
+        self.bounded(|inner| inner.child_output_complete(transport))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -978,8 +992,9 @@ impl Transport {
             display: self.limits.bytes_per_tick,
         };
         for _ in 0..ROUND_LIMIT {
-            check_deadline(self.clock.now(), deadline)?;
-            self.expire_reply_prefix();
+            let now = self.clock.now();
+            check_deadline(now, deadline)?;
+            self.expire_reply_prefix(now);
             let human_read = if self.outer_eof {
                 AvailableRead::Skipped
             } else {
@@ -1076,13 +1091,15 @@ impl Transport {
                     return Ok(self.pending(reason));
                 }
                 let output_seq = self.screen_seq();
-                check_deadline(self.clock.now(), deadline)?;
+                let acquired_at = self.clock.now();
+                check_deadline(acquired_at, deadline)?;
                 self.input_drain = Some(DrainedInput {
                     instance: self.input_instance.clone(),
                     turn: self.input_turn,
                     human_generation: self.human_generation,
                     pointer_generation: self.pointer_generation,
                     output_seq,
+                    acquired_at,
                     child_output_seq: self.terminal.child_output_seq,
                     resize_seq: self.terminal.resize_seq,
                     health,
@@ -1143,7 +1160,7 @@ impl Transport {
             clock: clock.as_ref(),
         };
         match self.observe_child_bytes(bytes, &mut bounded) {
-            Ok(()) => check_deadline(self.clock.now(), deadline),
+            Ok(()) => bounded.child_output_complete(self),
             Err(TerminalObservationError::Observer { cause, .. }) => Err(cause),
             Err(TerminalObservationError::Parser(cause)) => match bounded.parser_failure() {
                 Ok(()) => Err(cause),
@@ -1780,21 +1797,53 @@ mod tests {
     #[test]
     fn split_reply_and_pointer_reports_are_forwarded_before_classification() {
         let cases = [
-            ("reply", b"\x1b[24;".as_slice(), b"80R".as_slice(), 0),
-            ("X10", b"\x1b[M\xff", b"\x80\x7f", 6),
+            ("reply", b"\x1b[24;".as_slice(), b"80R".as_slice(), 0, 0, 0),
+            ("X10", b"\x1b[M\xff", b"\x80\x7f", 6, 0, 1),
+            ("restarted focus reply", b"\x1b\x1b", b"[I", 0, 1, 1),
         ];
-        for (name, prefix, suffix, pointers) in cases {
+        for (name, prefix, suffix, pointers, manual, editor) in cases {
             let mut link = Link::new();
             link.human.chunks.push_back(prefix.to_vec());
             link.pending();
             assert_eq!(link.pty.written, prefix, "{name}");
             assert_eq!(link.transport.pointer_generation(), 0, "{name}");
-            assert_eq!(link.transport.human_generation(), 0, "{name}");
+            assert_eq!(link.transport.human_generation(), manual, "{name}");
+            assert_eq!(link.transport.editor_input_generation(), manual, "{name}");
             link.human.chunks.push_back(suffix.to_vec());
             let proof = link.proof();
             assert_eq!(link.pty.written, [prefix, suffix].concat(), "{name}");
             assert_eq!(proof.pointer_generation, pointers, "{name}");
-            assert_eq!(proof.human_generation(), 0, "{name}");
+            assert_eq!(proof.human_generation(), manual, "{name}");
+            assert_eq!(link.transport.editor_input_generation(), editor, "{name}");
+        }
+    }
+
+    #[test]
+    fn split_reply_expires_at_read_completion_in_tick_and_drain() {
+        for drain in [false, true] {
+            for (delay, manual, editor) in [(99, 0, 0), (100, 3, 2), (101, 3, 2)] {
+                let mut link = Link::new();
+                link.human.chunks.push_back(b"\x1b[".to_vec());
+                link.pending();
+                let clock = link.clock.clone();
+                link.human.after_read = Some(Box::new(move || {
+                    clock.advance(Duration::from_millis(delay));
+                }));
+                link.human.chunks.push_back(b"I".to_vec());
+                if drain {
+                    link.drain().unwrap();
+                } else {
+                    link.tick().unwrap();
+                }
+                assert_eq!(link.pty.written, b"\x1b[I", "{drain} {delay}");
+                assert!(!link.transport.manual_input_pending(), "{drain} {delay}");
+                assert_eq!(link.transport.human_generation(), manual, "{drain} {delay}");
+                assert_eq!(
+                    link.transport.editor_input_generation(),
+                    editor,
+                    "{drain} {delay}"
+                );
+            }
         }
     }
 

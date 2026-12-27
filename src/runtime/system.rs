@@ -243,8 +243,7 @@ pub(crate) struct BoundedOutput {
 /// Why a bounded run returned no [`BoundedOutput`].
 pub(crate) enum BoundedFailure {
     NotStarted(io::Error),
-    /// The deadline passed; `exited` tells whether the child had already exited and only its
-    /// output pipes were still open.
+    /// The deadline passed; `exited` records whether the child's status was observed.
     Deadline {
         exited: bool,
     },
@@ -339,7 +338,7 @@ fn collect_until(
         owned,
         deadline,
         cap,
-        &crate::time::SystemClock,
+        || crate::time::SystemClock.now(),
         |fds, timeout| {
             poll(fds, timeout)?;
             Ok(())
@@ -351,7 +350,7 @@ fn collect_until_with(
     owned: &mut OwnedChild,
     deadline: Instant,
     cap: usize,
-    clock: &dyn crate::time::Clock,
+    now: impl Fn() -> Instant,
     mut wait_for_pipes: impl FnMut(&mut [PollFd<'_>], u16) -> io::Result<()>,
 ) -> Result<BoundedOutput, BoundedFailure> {
     let mut stdout = owned.child.stdout.take();
@@ -367,7 +366,7 @@ fn collect_until_with(
     let mut status = None;
     let remaining = |exited| {
         deadline
-            .checked_duration_since(clock.now())
+            .checked_duration_since(now())
             .filter(|left| !left.is_zero())
             .ok_or(BoundedFailure::Deadline { exited })
     };
@@ -379,6 +378,7 @@ fn collect_until_with(
         }
         drain_pipe(&mut stdout, &mut out, cap).map_err(BoundedFailure::Io)?;
         drain_pipe(&mut stderr, &mut err, cap).map_err(BoundedFailure::Io)?;
+        let left = remaining(status.is_some())?;
         if stdout.is_none()
             && stderr.is_none()
             && let Some(status) = status
@@ -402,7 +402,7 @@ fn collect_until_with(
         } else {
             Duration::from_millis(20)
         }
-        .min(remaining(status.is_some())?);
+        .min(left);
         // Floor the sub-millisecond remainder so poll never exceeds the budget.
         match wait_for_pipes(&mut fds, wait.as_millis() as u16) {
             Ok(()) => {}
@@ -663,19 +663,63 @@ mod tests {
             let clock = TestClock::starting_at(Instant::now());
             let until = clock.now() + Duration::from_millis(14);
             let mut waits = Vec::new();
-            let result = collect_until_with(&mut child, until, 0, &clock, |_, timeout| {
-                waits.push((clock.elapsed().as_millis(), timeout));
-                if clock.now() >= until {
-                    return Ok(());
-                }
-                clock.advance(Duration::from_millis(5));
-                Err(io::ErrorKind::Interrupted.into())
-            });
+            let result = collect_until_with(
+                &mut child,
+                until,
+                0,
+                || clock.now(),
+                |_, timeout| {
+                    waits.push((clock.elapsed().as_millis(), timeout));
+                    if clock.now() >= until {
+                        return Ok(());
+                    }
+                    clock.advance(Duration::from_millis(5));
+                    Err(io::ErrorKind::Interrupted.into())
+                },
+            );
             assert!(matches!(
                 result,
                 Err(BoundedFailure::Deadline { exited: false })
             ));
             assert_eq!(waits, [(0, 14), (5, 9), (10, 4)]);
+        }
+
+        #[test]
+        fn reaped_status_and_both_pipe_eofs_must_precede_the_cutoff() {
+            use std::cell::Cell;
+
+            for elapsed in [4999, 5000, 5001] {
+                let mut child =
+                    spawn_piped(&["/bin/sh", "-c", "printf out; printf err >&2"].map(String::from))
+                        .unwrap();
+                assert!(child.wait().unwrap().success());
+                let mut owned = OwnedChild {
+                    child,
+                    reaped: true,
+                };
+                let start = Instant::now();
+                let observed = Cell::new(start);
+                let result = collect_until_with(
+                    &mut owned,
+                    start + Duration::from_secs(5),
+                    3,
+                    || observed.replace(start + Duration::from_millis(elapsed)),
+                    |_, _| panic!("a reaped child with closed pipes requires no poll"),
+                );
+                if elapsed == 4999 {
+                    let output = result.unwrap_or_else(|_| panic!("pipes closed before cutoff"));
+                    assert!(output.status.success());
+                    assert_eq!(
+                        (output.stdout.as_slice(), output.stderr.as_slice()),
+                        (b"out".as_slice(), b"err".as_slice())
+                    );
+                } else {
+                    assert!(
+                        matches!(result, Err(BoundedFailure::Deadline { exited: true })),
+                        "{elapsed}"
+                    );
+                }
+            }
         }
 
         fn run(script: &str, bound: Duration, cap: usize) -> Result<BoundedOutput, BoundedFailure> {

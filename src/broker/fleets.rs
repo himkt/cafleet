@@ -17,7 +17,7 @@ const DIRECTOR_NAME: &str = "Director";
 const DIRECTOR_DESCRIPTION: &str = "Root Director for this fleet";
 
 fn read_director_id(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<i64> {
-    crate::broker::read_required_identity(row, column, "fleets.director_member_id")
+    crate::db::column(row, column, "fleets.director_member_id")
 }
 
 pub(crate) fn get_fleet(

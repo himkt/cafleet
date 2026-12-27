@@ -699,7 +699,8 @@ private def consume (state : State) (raw : UInt8) : State :=
       else printGlyph reset (Char.ofNat code)
   | .escape intermediate =>
     if abort then reset
-    else if byte == 27 || byte == 127 then state
+    else if byte == 27 then { state with parser := .escape false }
+    else if byte == 127 then state
     else if byte < 32 then c0 state byte
     else if byte < 48 then { state with parser := .escape true }
     else if byte > 126 then state

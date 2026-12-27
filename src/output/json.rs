@@ -70,28 +70,21 @@ pub(crate) fn message_envelope(row: &MessageRecord) -> Value {
     json!({"message":message(row)})
 }
 
-pub(crate) fn member_prompt(
-    member_id: i64,
-    pane_id: &str,
-    text: &str,
-    input_id: Option<i64>,
-    delivery: &crate::broker::runtime::DeliveryProjection,
-) -> Value {
-    json!({"member_id":member_id,"pane_id":pane_id,"text":text,"input_id":input_id,
-        "delivery":delivery})
-}
-
-pub(crate) fn member_exec(
-    member_id: i64,
-    pane_id: &str,
-    coding_agent: &str,
-    command: &str,
-    input_id: Option<i64>,
-    delivery: &crate::broker::runtime::DeliveryProjection,
-) -> Value {
-    json!({"member_id":member_id,"pane_id":pane_id,"coding_agent":coding_agent,"command":command,
-        "dispatched":delivery.status == crate::broker::runtime::DeliveryStatus::Submitted,
-        "input_id":input_id,"delivery":delivery})
+pub(crate) fn member_input(row: &super::MemberInputReceipt<'_>) -> Value {
+    use super::MemberInput;
+    let mut result = json!({"member_id":row.member_id,"pane_id":row.pane_id});
+    match row.input {
+        MemberInput::Prompt(text) => result["text"] = json!(text),
+        MemberInput::Exec(command) => {
+            result["coding_agent"] = json!(row.coding_agent);
+            result["command"] = json!(command);
+            result["dispatched"] =
+                json!(row.delivery.status == crate::broker::runtime::DeliveryStatus::Submitted);
+        }
+    }
+    result["input_id"] = json!(row.input_id);
+    result["delivery"] = json!(row.delivery);
+    result
 }
 
 pub(crate) fn member_capture(
@@ -171,9 +164,13 @@ mod tests {
 
     #[test]
     fn exec_dispatch_depends_on_submission() {
+        use crate::output::MemberInput;
+        use crate::output::test_support::receipt;
+
         let submitted = projection(Submitted, Some(Profile), None);
         let queued = projection(Queued, None, Some("interaction_open"));
-        let render = |delivery| member_exec(7, "%2", "codex", "ls", Some(6), delivery).to_string();
+        let render =
+            |delivery| member_input(&receipt(MemberInput::Exec("ls"), 6, delivery)).to_string();
         assert_eq!(
             render(&submitted),
             r#"{"member_id":7,"pane_id":"%2","coding_agent":"codex","command":"ls","dispatched":true,"input_id":6,"delivery":{"status":"submitted","method":"profile","reason":null}}"#

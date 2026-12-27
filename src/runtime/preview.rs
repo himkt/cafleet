@@ -21,10 +21,10 @@ use crate::time::{Clock, Deadline};
 
 use super::director_session::{Binding, Session};
 use super::marker::{
-    AccountingResolution, Activity, SubmissionController, SubmissionOutcome, WriteEvidence,
-    WrittenPart,
+    AccountingResolution, Activity, SubmissionController, WriteEvidence, WrittenPart,
 };
-use super::transport::{DrainedInput, InputDrain, PreviewReadiness};
+use super::observation::{GateReason, InputEligibility, ObservationHealth, Visibility};
+use super::transport::{DrainedInput, InputDrain, PreviewReadiness, ScreenObserver};
 use super::{ByteInput, PtyIo, Result, ScreenSnapshot, Transport};
 use accounting::{Accounting, OwnedAttempt, PendingAccounting};
 use attempt::{LiteralAttempt, LiteralResult};
@@ -304,11 +304,91 @@ impl Preview {
     }
 }
 
+pub(super) struct OccupiedObserver<'a, O> {
+    pub(super) inner: &'a mut O,
+    pub(super) occupied: Option<(&'a mut SubmissionController, &'a Detector)>,
+    pub(super) source: ComposerSource<'a>,
+}
+
+impl<'a, O> OccupiedObserver<'a, O> {
+    pub(super) fn member(
+        inner: &'a mut O,
+        occupied: Option<(&'a mut SubmissionController, &'a Detector)>,
+    ) -> Self {
+        Self {
+            inner,
+            occupied,
+            source: ComposerSource::Member,
+        }
+    }
+}
+
+impl<O: ScreenObserver> ScreenObserver for OccupiedObserver<'_, O> {
+    fn observe(&mut self, screen: &ScreenSnapshot) -> Result<()> {
+        self.inner.observe(screen)
+    }
+
+    fn observe_step(&mut self, snapshot: impl FnOnce() -> ScreenSnapshot) -> Result<()> {
+        self.inner.observe_step(snapshot)
+    }
+
+    fn input_health(&self) -> ObservationHealth {
+        self.inner.input_health()
+    }
+
+    fn parser_failure(&mut self) -> Result<()> {
+        self.inner.parser_failure()
+    }
+
+    fn child_output_complete(&mut self, transport: &Transport) -> Result<()> {
+        let Some((marker, detector)) = self.occupied.as_mut().filter(|(marker, _)| marker.busy())
+        else {
+            return Ok(());
+        };
+        let health = self.inner.input_health();
+        marker.track_observation_gaps(health.gap_count);
+        if health.degraded
+            || health.pending_count != 0
+            || matches!(
+                health.visibility,
+                Visibility::Visible | Visibility::Obscured
+            )
+            || matches!(
+                health.eligibility,
+                InputEligibility::Hold(GateReason::Candidate | GateReason::Interaction)
+            )
+        {
+            marker.invalidate_chat();
+        } else {
+            let preview = Preview::inspect(detector, self.source, transport.snapshot(), true)?;
+            marker.observe_preview(transport, &preview);
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct MessagePty<'a, I, P> {
     pub(super) transport: &'a mut Transport,
     pub(super) outer: &'a mut I,
     pub(super) pty: &'a mut P,
     pub(super) clock: &'a dyn Clock,
+}
+
+impl<I: ByteInput, P: PtyIo> MessagePty<'_, I, P> {
+    pub(super) fn ready(
+        &mut self,
+        proof: &DrainedInput,
+        deadline: Instant,
+        blocked: &impl Fn() -> bool,
+    ) -> Result<bool> {
+        Ok(!blocked()
+            && matches!(
+                self.transport
+                    .preview_ready(proof, self.outer, self.pty, deadline)?,
+                PreviewReadiness::Ready
+            )
+            && !blocked())
+    }
 }
 
 pub(super) struct Continuation {
@@ -342,6 +422,7 @@ impl Continuation {
 pub(super) struct DeliveryReport {
     pub(super) reason: &'static str,
     pub(super) diagnostic: Option<(i64, String)>,
+    pub(super) uncertain: Option<i64>,
     written: Option<(WriteEvidence, WrittenPart)>,
 }
 
@@ -375,6 +456,7 @@ impl DeliveryReport {
         Self {
             reason,
             diagnostic: None,
+            uncertain: None,
             written: None,
         }
     }
@@ -424,26 +506,25 @@ impl Delivery<'_> {
             delivery.clear_planning();
             return Ok(DeliveryReport::held("draining"));
         }
-        if submission.busy() && submission.requires_paste() && !io.transport.bracketed_paste() {
-            submission.invalidate_chat();
-            return Ok(DeliveryReport::held("paste_disabled"));
-        }
         let result = (|| {
-            if submission.busy() {
-                match submission
-                    .reconcile(&self, conn, &mut io, preview, &proof, &mut valid, &blocked)?
-                {
-                    SubmissionOutcome::Enter(report) => return Ok(report),
-                    SubmissionOutcome::Occupied => {
-                        let reason = if delivery.fenced() {
-                            "storage_unavailable"
-                        } else {
-                            "composer_busy"
-                        };
-                        return Ok(DeliveryReport::held(reason));
-                    }
-                    SubmissionOutcome::Released => {}
-                }
+            let occupied_reason = if delivery.fenced() {
+                "storage_unavailable"
+            } else {
+                "composer_busy"
+            };
+            if submission.busy()
+                && let Some(report) = submission.reconcile(
+                    &self,
+                    conn,
+                    &mut io,
+                    preview,
+                    &proof,
+                    &mut valid,
+                    &blocked,
+                    occupied_reason,
+                )?
+            {
+                return Ok(report);
             }
             if !self.allow_stage {
                 return Ok(DeliveryReport::held("composer_busy"));
@@ -562,14 +643,7 @@ impl DeliveryController {
                     HeadSelection::Held(report) => return Ok(Err(report)),
                     _ => return Ok(Err(DeliveryReport::held("draining"))),
                 }
-                if blocked()
-                    || !matches!(
-                        io.transport
-                            .preview_ready(&proof, io.outer, io.pty, turn.deadline)?,
-                        PreviewReadiness::Ready
-                    )
-                    || blocked()
-                {
+                if !io.ready(&proof, turn.deadline, blocked)? {
                     return Ok(Err(DeliveryReport::held("draining")));
                 }
                 let stamp = io.clock.wall_stamp();
@@ -741,8 +815,6 @@ impl DeliveryController {
                 if let Err(cause) = released {
                     self.fence(id, None);
                     return Ok(DeliveryReport {
-                        reason: "storage_unavailable",
-                        written: None,
                         diagnostic: Some((
                             id,
                             format!(
@@ -750,6 +822,7 @@ impl DeliveryController {
                                 cause.message()
                             ),
                         )),
+                        ..DeliveryReport::held("storage_unavailable")
                     });
                 }
                 self.owner = None;
@@ -764,7 +837,6 @@ impl DeliveryController {
             && io.transport.observation_complete())
         .then_some(attempt.verified_chat);
         let mut report = DeliveryReport {
-            reason: "ready",
             written: Some((
                 WriteEvidence::capture(
                     id,
@@ -783,6 +855,7 @@ impl DeliveryController {
                     attempt.offset
                 ),
             )),
+            ..DeliveryReport::held("ready")
         };
         if let Err(cause) = result {
             report.diagnostic = Some((
@@ -802,6 +875,8 @@ impl DeliveryController {
                 id,
                 format!("message write could not be recorded: {}", cause.message()),
             ));
+        } else {
+            report.uncertain = Some(id);
         }
         let cleanup = attempt.close_interrupted(io.pty, io.clock);
         cleanup.map_err(|cause| {
@@ -863,11 +938,48 @@ fn settle_reservation(
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use crate::broker;
     use crate::time::{Clock, test_support::TestClock};
     use rusqlite::Connection;
     use serde_json::{Value, json};
+    use std::rc::Rc;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+
+    pub(crate) fn reservation(conn: &Connection, id: i64) -> (i64, i64, Option<String>) {
+        conn.query_row(
+            "SELECT preview_total,preview_written,preview_reserved_at FROM messages WHERE message_id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    pub(crate) fn held_reader(
+        conn: &Connection,
+        id: i64,
+        tape: Option<BusyTape>,
+        clock: Arc<TestClock>,
+    ) -> (Rc<Connection>, impl FnOnce() + use<>) {
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        let reader = Rc::new(Connection::open(conn.path().unwrap()).unwrap());
+        reader.busy_timeout(Duration::ZERO).unwrap();
+        let locked = reader.clone();
+        (reader, move || {
+            locked.execute_batch("BEGIN").unwrap();
+            let (total, written, stamp) = reservation(&locked, id);
+            assert!(total > 0);
+            assert_eq!(written, 0);
+            assert!(stamp.is_some());
+            if let Some(tape) = tape {
+                tape.reader_locked();
+                clock.advance_wall(Duration::from_secs(1));
+            }
+        })
+    }
 
     #[derive(Clone)]
     pub(crate) struct BusyTape {
@@ -946,12 +1058,238 @@ pub(crate) mod test_support {
 
     pub(crate) struct BusyTrace {
         tape: BusyTape,
-        account: Option<Value>,
-        frozen_initial_hex: Option<String>,
-        frozen_next_hex: Option<String>,
+        account: Option<RetainedAccount>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) struct RetainedAccount {
+        reservation: broker::PreviewReservation,
+        pub(crate) reserved_at: String,
+        attempted_at: String,
+        pub(crate) completed_at: String,
+        initial: String,
+        pub(crate) next: Option<String>,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum BusyCase {
+        Untouched,
+        Edited,
+        Multipart,
+        LaterClearance,
+    }
+
+    impl BusyCase {
+        pub(crate) const ALL: [Self; 3] = [Self::Untouched, Self::Edited, Self::Multipart];
+
+        pub(crate) fn multipart(self) -> bool {
+            matches!(self, Self::Multipart | Self::LaterClearance)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum BusyTurn<'a> {
+        Idle,
+        Paint(&'a str),
+        Paste(bool, &'a str),
+        Submit,
+    }
+
+    pub(crate) fn busy_paste_mode(enabled: bool) -> &'static [u8] {
+        if enabled {
+            b"\x1b[?2004h"
+        } else {
+            b"\x1b[?2004l"
+        }
+    }
+
+    pub(crate) trait BusyFixture {
+        fn view(&self) -> BusyView<'_>;
+        fn tick(&mut self, turn: BusyTurn<'_>, millis: u64);
+    }
+
+    pub(crate) struct BusyView<'a> {
+        pub(crate) conn: &'a Connection,
+        pub(crate) transport: &'a super::Transport,
+        pub(crate) bytes: &'a [u8],
+        pub(crate) pending: bool,
+        pub(crate) occupied: Option<i64>,
+        pub(crate) account: Option<RetainedAccount>,
+    }
+
+    fn busy_literal(bytes: &[u8], bracketed: bool) -> &str {
+        let text = std::str::from_utf8(bytes).unwrap();
+        if bracketed {
+            text.strip_prefix("\x1b[200~")
+                .unwrap()
+                .strip_suffix("\x1b[201~")
+                .unwrap()
+        } else {
+            text
+        }
     }
 
     impl BusyTrace {
+        fn assert_manual_paint(
+            transport: &super::Transport,
+            head: &crate::broker::MessageRecord,
+            showing: bool,
+        ) {
+            let header =
+                super::super::marker::notification_header(head.message_id, head.from_member_id);
+            let (_, watermark) = transport.verified_manual_submit().unwrap();
+            if !showing {
+                assert!(transport.screen_seq() > watermark);
+            }
+            assert_eq!(
+                transport.snapshot().view().contents().contains(&header),
+                showing
+            );
+        }
+
+        fn tick(&mut self, fixture: &mut impl BusyFixture, turn: BusyTurn<'_>, millis: u64) {
+            let start = self.begin_turn();
+            let before = fixture.view().pending;
+            fixture.tick(turn, millis);
+            let view = fixture.view();
+            if let BusyTurn::Paste(enabled, _) = turn {
+                assert_eq!(view.transport.bracketed_paste(), enabled);
+            }
+            if let Some(account) = view.account {
+                self.retain(account);
+            }
+            self.observe_turn(start, (before, view.pending), view.conn);
+        }
+
+        pub(crate) fn replay(
+            mut self,
+            fixture: &mut impl BusyFixture,
+            reader: &Connection,
+            head: &crate::broker::MessageRecord,
+            case: BusyCase,
+            expected_literal: &str,
+            bracketed: bool,
+        ) {
+            use BusyTurn::{Idle, Paint, Paste, Submit};
+            let id = head.message_id;
+            let edited = matches!(case, BusyCase::Edited);
+            let later = matches!(case, BusyCase::LaterClearance);
+            if bracketed {
+                for delay in [0, 250, 250, 250, 250, 250] {
+                    self.tick(fixture, Paint(""), delay);
+                    if fixture.view().pending {
+                        break;
+                    }
+                }
+            } else {
+                self.tick(fixture, Idle, 250);
+            }
+            assert!(fixture.view().pending, "{case:?}");
+            let staged = fixture.view().bytes.to_vec();
+            let literal = busy_literal(&staged, bracketed);
+            if case.multipart() {
+                assert_eq!(multipart_payload(literal, head).1, 1);
+            } else {
+                assert_eq!(literal, expected_literal, "{case:?}");
+            }
+            if bracketed {
+                self.tick(fixture, Paint(literal), if edited { 0 } else { 40 });
+            } else {
+                self.tick(fixture, Idle, 0);
+            }
+            let mut expected = staged.clone();
+            if case.multipart() {
+                expected.push(b'\r');
+                self.tick(fixture, Submit, 50);
+                assert_eq!(fixture.view().bytes, expected, "{case:?}");
+                if later {
+                    assert!(fixture.view().transport.verified_manual_submit().is_some());
+                    self.tick(fixture, Paint("draft"), 50);
+                    self.tick(fixture, Paint(""), 50);
+                } else {
+                    self.tick(fixture, Paint(literal), 0);
+                    Self::assert_manual_paint(fixture.view().transport, head, true);
+                    self.tick(fixture, Paste(false, ""), 10);
+                    Self::assert_manual_paint(fixture.view().transport, head, false);
+                    self.tick(fixture, Paint("another draft"), 40);
+                }
+            } else {
+                if !bracketed {
+                    self.tick(fixture, Idle, 50);
+                }
+                if edited {
+                    self.tick(fixture, Paste(false, "edited draft"), 10);
+                    let screen = fixture.view().transport.snapshot();
+                    assert!(
+                        screen.view().contents().contains("edited draft"),
+                        "{case:?}"
+                    );
+                    self.tick(fixture, Paste(true, literal), 40);
+                    if bracketed {
+                        self.tick(fixture, Idle, 90);
+                    }
+                } else {
+                    self.tick(fixture, Idle, if bracketed { 100 } else { 50 });
+                }
+            }
+            assert_eq!(fixture.view().bytes, expected, "{case:?}");
+            if !later {
+                self.tick(fixture, Idle, if bracketed { 250 } else { 150 });
+                self.tick(fixture, Idle, 250);
+                assert!(fixture.view().pending, "{case:?}");
+                assert_eq!(broker::get_message(fixture.view().conn, id).unwrap(), *head);
+                assert_eq!(fixture.view().bytes, expected, "{case:?}");
+            }
+            self.before_release(reader);
+            self.tick(fixture, Idle, 250);
+            assert!(!fixture.view().pending, "{case:?}");
+            if !later {
+                assert_eq!(fixture.view().bytes, expected, "{case:?}");
+            }
+            if case.multipart() {
+                if !later {
+                    self.tick(fixture, Idle, 50);
+                    assert_eq!(fixture.view().bytes, expected, "{case:?}");
+                    assert_eq!(fixture.view().occupied, None, "{case:?}");
+                    assert_eq!(reservation(fixture.view().conn, id).1, 1, "{case:?}");
+                    self.tick(fixture, Paste(true, ""), 0);
+                }
+                for _ in 0..5 {
+                    if fixture.view().bytes.len() > expected.len() {
+                        break;
+                    }
+                    self.tick(fixture, Idle, 50);
+                }
+                let tail = fixture
+                    .view()
+                    .bytes
+                    .strip_prefix(expected.as_slice())
+                    .unwrap();
+                let continuation = busy_literal(tail, bracketed);
+                if !later {
+                    assert_eq!(multipart_payload(continuation, head).1, 2, "{case:?}");
+                }
+                let part = continuation.strip_prefix(' ').unwrap_or(continuation);
+                let frozen = self.account.as_ref().unwrap().next.as_deref().unwrap();
+                assert_eq!(crate::digest::hex(part.as_bytes()), frozen, "{case:?}");
+                return;
+            }
+            if edited {
+                self.tick(fixture, Idle, 50);
+            } else if bracketed {
+                self.tick(fixture, Paste(false, literal), 50);
+                assert_eq!(fixture.view().bytes, expected, "{case:?}");
+                self.tick(fixture, Paste(true, literal), 50);
+                expected.push(b'\r');
+            }
+            assert_eq!(fixture.view().bytes, expected, "{case:?}");
+            assert_eq!(
+                broker::get_message(fixture.view().conn, id).unwrap().status,
+                broker::MessageStatus::Sent,
+                "{case:?}"
+            );
+        }
+
         pub(crate) fn new(
             clock: Arc<TestClock>,
             conn: &mut Connection,
@@ -966,8 +1304,6 @@ pub(crate) mod test_support {
             Self {
                 tape,
                 account: None,
-                frozen_initial_hex: None,
-                frozen_next_hex: None,
             }
         }
 
@@ -975,16 +1311,11 @@ pub(crate) mod test_support {
             self.tape.clone()
         }
 
-        pub(crate) fn begin_turn(&self) -> usize {
+        fn begin_turn(&self) -> usize {
             self.tape.len()
         }
 
-        pub(crate) fn observe_turn(
-            &mut self,
-            start: usize,
-            pending: (bool, bool),
-            writer: &Connection,
-        ) {
+        fn observe_turn(&mut self, start: usize, pending: (bool, bool), writer: &Connection) {
             let events = self.tape.since(start);
             if events
                 .iter()
@@ -1012,14 +1343,15 @@ pub(crate) mod test_support {
                 .as_ref()
                 .expect("accounting has retained its request");
             let sql = events[accounting]["sql"].as_str().unwrap();
-            let recipient = account["recipient"].as_i64().unwrap();
-            let id = account["id"].as_i64().unwrap();
-            let total = account["total"].as_i64().unwrap();
-            let written = account["written"].as_i64().unwrap();
-            let reserved_at = account["reserved_at"].as_str().unwrap();
+            let broker::PreviewReservation {
+                recipient,
+                message_id: id,
+                total,
+                written,
+            } = account.reservation;
+            let reserved_at = &account.reserved_at;
             let timestamp = if written + 1 == total {
-                let completed_at = account["completed_at"].as_str().unwrap();
-                format!("status_timestamp=COALESCE('{completed_at}',")
+                format!("status_timestamp=COALESCE('{}',", account.completed_at)
             } else {
                 "status_timestamp=COALESCE(NULL,".to_owned()
             };
@@ -1046,29 +1378,23 @@ pub(crate) mod test_support {
             );
         }
 
-        pub(crate) fn retain(&mut self, evidence: (Value, String, Option<String>)) {
+        fn retain(&mut self, evidence: RetainedAccount) {
             if let Some(previous) = &self.account {
-                assert_eq!(previous, &evidence.0);
-                assert_eq!(self.frozen_initial_hex.as_ref(), Some(&evidence.1));
-                assert_eq!(self.frozen_next_hex, evidence.2);
+                assert_eq!(previous, &evidence);
             } else {
                 let events = self.tape.since(0);
                 let lock = events
                     .iter()
                     .find(|event| event["kind"] == "reader_locked")
                     .expect("reader acquired the lock at the first PTY write");
-                let reserved_at = evidence.0["reserved_at"].as_str().unwrap();
-                let attempted_at = evidence.0["attempted_at"].as_str().unwrap();
-                let completed_at = evidence.0["completed_at"].as_str().unwrap();
-                assert_eq!(lock["wall_at"], attempted_at);
-                assert!(reserved_at < attempted_at && attempted_at < completed_at);
-                self.account = Some(evidence.0);
-                self.frozen_initial_hex = Some(evidence.1);
-                self.frozen_next_hex = evidence.2;
+                assert_eq!(lock["wall_at"], evidence.attempted_at.as_str());
+                assert!(evidence.reserved_at < evidence.attempted_at);
+                assert!(evidence.attempted_at < evidence.completed_at);
+                self.account = Some(evidence);
             }
         }
 
-        pub(crate) fn before_release(&mut self, reader: &Connection) {
+        fn before_release(&self, reader: &Connection) {
             assert!(!reader.is_autocommit());
             assert!(self.account.is_some());
             reader.execute_batch("ROLLBACK").unwrap();
@@ -1078,9 +1404,10 @@ pub(crate) mod test_support {
 
     pub(in crate::runtime) fn retained_busy_account(
         delivery: &super::DeliveryController,
-    ) -> Option<(Value, String, Option<String>)> {
+    ) -> Option<RetainedAccount> {
         let pending = delivery.pending.as_ref()?;
-        let reservation = &pending.write.evidence.reservation;
+        let attempt = &pending.write.evidence;
+        let reservation = attempt.reservation;
         let index = usize::try_from(reservation.written + 1).unwrap();
         let owner = delivery
             .owner
@@ -1089,15 +1416,14 @@ pub(crate) mod test_support {
         let initial = crate::digest::hex(owner.plan.literal(index - 1).as_bytes());
         let next = (index < owner.plan.len())
             .then(|| crate::digest::hex(owner.plan.literal(index).as_bytes()));
-        Some((
-            json!({
-                "recipient":reservation.recipient, "id":reservation.message_id, "total":reservation.total,
-                "written":reservation.written, "reserved_at":pending.write.evidence.reserved_at,
-                "attempted_at":pending.write.evidence.attempted_at, "completed_at":pending.completed_at,
-            }),
+        Some(RetainedAccount {
+            reservation,
+            reserved_at: attempt.reserved_at.clone(),
+            attempted_at: attempt.attempted_at.clone(),
+            completed_at: pending.completed_at.clone(),
             initial,
             next,
-        ))
+        })
     }
 
     pub(crate) fn multipart_payload<'a>(

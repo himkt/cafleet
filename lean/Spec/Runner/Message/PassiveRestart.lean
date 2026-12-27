@@ -6,13 +6,11 @@ variable {recipient : Int} {state : State} {turn : Turn}
 
 @[spec_entry] theorem abandonOutstanding_passive (safe : Passive recipient state) :
     Passive recipient (abandonOutstanding state turn) := by
-  have loop (entries : List (RequestId × Request)) (base : State) (valid : Passive recipient base) :
-      Passive recipient (entries.foldl (abandonOutstandingStep turn) base) := by
-    induction entries generalizing base with
-    | nil => exact valid
-    | cons entry rest induction =>
-      exact induction _ (abandonOutstandingStep_passive valid)
-  exact loop state.awaiting { state with awaiting := [] } safe
+  unfold abandonOutstanding
+  apply List.foldlRecOn (motive := Passive recipient)
+  · exact safe
+  · intro _ preserved _ _
+    exact abandonOutstandingStep_passive preserved
 
 @[spec_entry] theorem finishProcessLoss_passive (safe : Passive recipient state) :
     Passive recipient (finishProcessLoss state turn) := by

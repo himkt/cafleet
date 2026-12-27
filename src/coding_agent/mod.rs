@@ -332,11 +332,11 @@ impl CodingAgent {
             "member create validates model and effort before argv construction"
         );
         let mut argv = vec![self.name().into()];
-        match self {
-            Self::Opencode => argv.extend(["mini".into(), "--standalone".into()]),
-            Self::Codex => argv.push("--no-daemon".into()),
-            Self::Claude => {}
-        }
+        argv.extend(
+            self.native_argv_prefix()
+                .iter()
+                .map(|arg| (*arg).to_owned()),
+        );
         argv.extend(policy.permission_argv.clone());
         if self == Self::Claude {
             argv.extend([
@@ -534,6 +534,14 @@ pub(crate) fn run_bounded_output(
 }
 
 impl CodingAgent {
+    pub(crate) fn native_argv_prefix(self) -> &'static [&'static str] {
+        match self {
+            Self::Claude => &[],
+            Self::Codex => &["--no-daemon"],
+            Self::Opencode => &["mini", "--standalone"],
+        }
+    }
+
     pub(crate) fn probe_native_version(
         self,
         executable: &Path,

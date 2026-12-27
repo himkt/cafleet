@@ -1,3 +1,4 @@
+import Spec.Runner.Message.Journal
 import Spec.Runner.Message.PassiveRestart
 import Spec.Runner.Message.PassiveNotification
 
@@ -24,111 +25,29 @@ theorem lateReply_passive {reply : Reply} {allowLiteralCompletion : Bool}
     apply human_passive (changed := changed)
     exact safe
 
-private theorem fold_passive {α : Type} (rows : List α) (effects : List Effect)
-    (emit : State → α → State × List Effect)
-    (preserves : ∀ s row, Passive recipient s → Passive recipient (emit s row).1)
-    (safe : Passive recipient state) :
-    Passive recipient (rows.foldl (fun acc row =>
-      ((emit acc.1 row).1, acc.2 ++ (emit acc.1 row).2)) (state, effects)).1 := by
-  induction rows generalizing state effects with
-  | nil => exact safe
-  | cons row rows ih =>
-    exact ih _ (preserves _ row safe)
-
 theorem prepareTransport_passive (safe : Passive recipient state)
     (admitted : entryAdmissible state turn = true) :
-    Passive recipient (prepareTransport state turn).1 := by
-  let opening := reopen state turn
-  let housekeeping := serviceHousekeeping opening.1 turn
-  let output := ingest housekeeping.1 turn
-  let observed := if observedLost output.1 turn then
-    { output.1 with input := InputService.retire output.1.input } else output.1
-  have kept : Passive recipient housekeeping.1 :=
-    serviceHousekeeping_passive (turn := turn) (reopen_passive safe admitted)
-  have ingested : Passive recipient output.1 := kept
-  have retained : Passive recipient observed := by
-    unfold observed
-    split <;> exact ingested
-  unfold prepareTransport
-  dsimp only
-  split
-  · exact reopen_passive safe admitted
-  apply fold_passive _ _ (fun s reply => lateReply s turn reply state.pending.isNone)
-  · intro s reply replySafe
-    exact lateReply_passive replySafe
-  · exact fold_passive _ _ (fun s row => insertMessage s turn row)
-      (fun _ _ rowSafe => insertMessage_passive rowSafe) retained
+    Passive recipient (prepareTransport state turn).1 :=
+  JournalTraversal.prepareTransport ofFields
+    (reopen_passive safe admitted) insertMessage_passive lateReply_passive
 
 theorem prepareInbox_passive (safe : Passive recipient state) :
-    Passive recipient (prepareInbox state turn).state := by
-  let closed := serviceClosing state turn
-  let human := if closed.1.status == .running && !closed.1.transportStopped && !closed.1.processLost then
-    forwardHuman closed.1 turn else (closed.1, [])
-  have closedSafe : Passive recipient closed.1 := serviceClosing_passive safe
-  have humanSafe : Passive recipient human.1 := by
-    unfold human
-    split
-    · exact forwardHuman_passive closedSafe
-    · exact closedSafe
-  let drained := (drainInbox human.1 turn).1
-  have drainedSafe : Passive recipient drained := by
-    unfold drained drainInbox
-    split
-    · exact humanSafe
-    · exact drainTransport_passive humanSafe
-  let started := (beginInboxStatus drained turn).1
-  have statusSafe : Passive recipient started := by
-    unfold started beginInboxStatus
-    split
-    · exact drainedSafe
-    · exact beginDirectorStatus_passive drainedSafe
-  let scheduleResult := schedule started.deadlines (started.occupied.map (·.part)) turn.now turn.service
-  let scheduled := { started with deadlines := scheduleResult.2 }
-  let editor := inspectEditor scheduled
-  let inspected := inspectOccupied scheduled scheduleResult.1 editor
-  have scheduledSafe : Passive recipient scheduled := statusSafe
-  have inspectedSafe : Passive recipient inspected := inspectOccupied_passive scheduledSafe
-  change Passive recipient (if ordinaryBarrierCleared inspected editor
-    then { inspected with ordinaryBarrier := none } else inspected)
-  split <;> exact inspectedSafe
+    Passive recipient (prepareInbox state turn).state :=
+  JournalTraversal.prepareInbox ofFields
+    serviceClosing_passive safe
 
 theorem serviceMandatory_passive {prepared : PreparedInbox} {pending : Accounting}
     (safe : Passive recipient prepared.state) (different : pending.reservation.recipient ≠ recipient) :
     Passive recipient (serviceMandatory prepared turn pending).1 := by
   unfold serviceMandatory
-  apply serviceOrdinary_passive
+  apply ofFields JournalFields.ordinary
   apply journal_passive _ rfl
   exact applyAccounting_passive safe different
 
 theorem serviceInbox_passive {prepared : PreparedInbox} (safe : Passive recipient prepared.state) :
-    Passive recipient (serviceInbox prepared turn).1 := by
-  rcases prepared with ⟨state, effects, due, editor, released, drainReady⟩
-  simp only [serviceInbox, Id.run, Pure.pure]
-  split
-  · exact safe
-  split
-  · exact serviceOrdinary_passive (servicePending_passive safe)
-  split
-  · split
-    · exact serviceOrdinary_passive safe
-    · exact safe
-  split
-  · exact serviceOrdinary_passive safe
-  let entered := serviceEnter state turn due editor
-  have entering : Passive recipient entered.1 := serviceEnter_passive safe
-  split
-  · exact entering
-  let ordinary := serviceOrdinary entered.1 turn editor
-    (entered.1.notification.isSome || entered.1.occupied.isSome || entered.1.frozen.isSome)
-  have served : Passive recipient ordinary.1 := serviceOrdinary_passive entering
-  split
-  · exact served
-  split
-  · rename_i active present
-    exact advanceNotification_passive served (served.notification active present)
-  split
-  · exact startNotification_passive served
-  · exact served
+    Passive recipient (serviceInbox prepared turn).1 :=
+  JournalTraversal.serviceInbox ofFields servicePending_passive serviceEnter_passive
+    (fun safe found => advanceNotification_passive safe (safe.notification _ found)) startNotification_passive safe
 
 theorem finishPrepared_passive {before : State} {drainedAtDecision : Bool}
     (safe : Passive recipient state) :
@@ -138,29 +57,19 @@ theorem finishPrepared_passive {before : State} {drainedAtDecision : Bool}
   · exact finishProcessLoss_passive safe
   split
   · have started : Passive recipient (beginDirectorStatus state {turn with shutdown := true}).1 :=
-      beginDirectorStatus_passive safe
+      ofFields JournalFields.beginStatus safe
     apply crash_passive <;> first | exact started | rfl
-  · exact finishDirectorStatus_passive safe
+  · exact ofFields JournalFields.finishStatus safe
 
 private theorem accountingRequest_pending {due : Due} {pending : Accounting} {wait : Nat}
     (chosen : accountingRequest state turn due = some (.account pending wait)) :
     state.pending = some pending := by
-  change (state.pending.bind fun item =>
-    if state.status == .running && due.regular && !turn.shutdown && state.owns turn &&
-      turn.owner == .verified item.owner then
-      some (Request.account item 0) else none) = some (Request.account pending wait) at chosen
   cases waiting : state.pending with
-  | none =>
-    rw [waiting] at chosen
-    contradiction
-  | some current =>
-    rw [waiting] at chosen
-    change (if state.status == .running && due.regular && !turn.shutdown && state.owns turn &&
-      turn.owner == .verified current.owner then some (Request.account current 0) else none) =
-        some (Request.account pending wait) at chosen
+  | none => simp [accountingRequest, waiting] at chosen
+  | some _ =>
+    simp only [accountingRequest, waiting, Bind.bind, Option.bind] at chosen
     split at chosen
-    · cases chosen
-      rfl
+    · cases chosen; rfl
     · contradiction
 
 theorem service_passive (safe : Passive recipient state) (admitted : entryAdmissible state turn = true) :
@@ -171,7 +80,7 @@ theorem service_passive (safe : Passive recipient state) (admitted : entryAdmiss
   split
   · exact finishProcessLoss_passive transported
   split
-  · exact shutdown_passive (beginDirectorStatus_passive transported)
+  · exact shutdown_passive (ofFields JournalFields.beginStatus transported)
   · apply finishPrepared_passive
     have prepared := prepareInbox_passive (turn := turn) transported
     by_cases dead : (prepareInbox (prepareTransport state turn).1 turn).state.processLost = true

@@ -17,9 +17,12 @@ private theorem stopped_unknown_effect (active : ActiveWrite) (write : WriteRequ
     · simp only [ActiveWrite.advance, empty, ite_true] at stopped
       split at stopped <;> (first | contradiction | cases stopped)
     · simp [WriteRecord.possiblyEffective, Nat.pos_of_ne_zero empty]
-  | failed | noIO =>
+  | failed =>
     simp only [ActiveWrite.advance] at stopped
     split at stopped <;> (first | contradiction | cases stopped)
+  | noIO =>
+    cases target : active.target <;> simp [ActiveWrite.advance, target] at stopped <;>
+      split at stopped <;> cases stopped
 
 theorem resolveNotificationWrite_validated_advance (projection : MessageProjection) (state : State) (turn : Turn)
     (active : Notification) (id : RequestId) (write : WriteRequest) (result : WriteResult)

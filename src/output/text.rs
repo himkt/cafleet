@@ -86,38 +86,28 @@ fn with_delivery(
     text
 }
 
-pub(crate) fn format_member_prompt(
-    member_id: i64,
-    text: &str,
-    name: &str,
-    pane: &str,
-    input_id: Option<i64>,
-    delivery: &DeliveryProjection,
+pub(crate) fn format_member_input(
+    row: &super::MemberInputReceipt<'_>,
     database_url: Option<&str>,
 ) -> String {
-    let first = if delivery.status == DeliveryStatus::Queued {
-        format!("Queued prompt for member {member_id} ({pane}).")
-    } else {
-        format!("Sent prompt {text:?} to member {name} ({pane}).")
-    };
-    with_delivery(first, input_id, delivery, database_url)
-}
-
-pub(crate) fn format_member_exec(
-    member_id: i64,
-    pane: &str,
-    input_id: Option<i64>,
-    delivery: &DeliveryProjection,
-    database_url: Option<&str>,
-) -> String {
-    let first = if delivery.status == DeliveryStatus::Queued {
-        format!("Queued native command for member {member_id} ({pane}).")
-    } else {
+    use super::MemberInput;
+    let (member_id, pane) = (row.member_id, row.pane_id);
+    let first = if row.delivery.status == DeliveryStatus::Queued {
         format!(
-            "Dispatched native command to member {member_id} ({pane}). Inspect the pane for its result."
+            "Queued {} for member {member_id} ({pane}).",
+            row.input.label()
         )
+    } else {
+        match row.input {
+            MemberInput::Prompt(text) => {
+                format!("Sent prompt {text:?} to member {} ({pane}).", row.name)
+            }
+            MemberInput::Exec(_) => format!(
+                "Dispatched native command to member {member_id} ({pane}). Inspect the pane for its result."
+            ),
+        }
     };
-    with_delivery(first, input_id, delivery, database_url)
+    with_delivery(first, row.input_id, row.delivery, database_url)
 }
 
 pub(crate) fn format_member_press(value: &crate::runtime::KeyAcknowledgment) -> String {
@@ -343,20 +333,23 @@ mod tests {
     use crate::broker::DeletedMember;
     use crate::broker::runtime::DeliveryMethod::Profile;
     use crate::broker::runtime::test_support::{Fixture, projection};
+    use crate::output::MemberInput;
+    use crate::output::test_support::receipt;
     use crate::runtime::control::test_support::{inspection, question_inspection};
 
     #[test]
     fn queued_prompt_and_exec_name_the_receipt_and_retry() {
         let queued = projection(DeliveryStatus::Queued, None, Some("interaction_open"));
         let retry = "\nDelivery: status=queued method=- reason=interaction_open\nInput: 8\nThe member's runner will retry it after the blocking work ends; run cafleet input show 8 --json for its result.";
-        assert_eq!(
-            format_member_prompt(7, "do it", "worker", "%2", Some(8), &queued, None),
-            format!("Queued prompt for member 7 (%2).{retry}")
-        );
-        assert_eq!(
-            format_member_exec(7, "%2", Some(8), &queued, None),
-            format!("Queued native command for member 7 (%2).{retry}")
-        );
+        for (input, noun) in [
+            (MemberInput::Prompt("do it"), "prompt"),
+            (MemberInput::Exec("do it"), "native command"),
+        ] {
+            assert_eq!(
+                format_member_input(&receipt(input, 8, &queued), None),
+                format!("Queued {noun} for member 7 (%2).{retry}")
+            );
+        }
     }
 
     #[test]
@@ -364,7 +357,7 @@ mod tests {
         let sent = projection(DeliveryStatus::Submitted, Some(Profile), None);
         let prompt = "界🦀 \"\\\n\t\x1b\u{200b}e\u{301}";
         assert_eq!(
-            format_member_prompt(7, prompt, "worker", "%2", Some(5), &sent, None),
+            format_member_input(&receipt(MemberInput::Prompt(prompt), 5, &sent), None),
             r#"Sent prompt "界🦀 \"\\\n\t\u{1b}\u{200b}e\u{301}" to member worker (%2).
 Delivery: status=submitted method=profile reason=-
 Input: 5"#

@@ -498,16 +498,20 @@ pub(crate) fn latest_runner_diagnostics(
     run_id: i64,
 ) -> Result<Vec<RunnerDiagnosticEntry>, CafleetError> {
     conn.prepare(
-        "SELECT source,message,first_at,last_at,count FROM member_runner_diagnostics
+        "SELECT MIN(diagnostic_id) OVER (),source,message,first_at,last_at,count FROM member_runner_diagnostics
          WHERE run_id=?1 ORDER BY last_at DESC, diagnostic_id DESC LIMIT ?2",
     )?
     .query_map(params![run_id, LATEST_RUNNER_DIAGNOSTICS], |row| {
+        if row.get::<_, i64>(0)? <= 0 {
+            return Err(crate::db::invalid_column(0, rusqlite::types::Type::Integer,
+                "member_runner_diagnostics.diagnostic_id", "expected a positive integer".into()));
+        }
         Ok(RunnerDiagnosticEntry {
-            source: row.get(0)?,
-            message: row.get(1)?,
-            first_at: row.get(2)?,
-            last_at: row.get(3)?,
-            count: row.get(4)?,
+            source: row.get(1)?,
+            message: row.get(2)?,
+            first_at: row.get(3)?,
+            last_at: row.get(4)?,
+            count: row.get(5)?,
         })
     })?
     .collect::<rusqlite::Result<_>>()
