@@ -480,6 +480,7 @@ mod tests {
         let (other, _) = create_fleet_fixture(&mut conn, "other");
         let worker = register(&mut conn, fleet, "worker", Some("%2"));
         let sent = send_message(&mut conn, root, worker, "history").unwrap();
+        assert_eq!(active_member(&conn, worker).unwrap().member_id, worker);
         assert!(get_member(&conn, worker, other).unwrap().is_none());
         assert!(deregister_member(&mut conn, root).is_err());
         assert!(deregister_member(&mut conn, worker).unwrap());
@@ -489,6 +490,18 @@ mod tests {
         let count: i64 = conn.query_row(sql, [worker], |row| row.get(0)).unwrap();
         assert_eq!(count, 0);
         assert_eq!(get_message(&conn, sent.message_id).unwrap(), sent);
+        let inactive = active_member(&conn, worker).unwrap_err();
+        assert_eq!(inactive.message(), format!("Member {worker} not found"));
+        conn.execute(
+            "UPDATE members SET status='corrupt' WHERE member_id=?1",
+            [worker],
+        )
+        .unwrap();
+        assert!(matches!(
+            active_member(&conn, worker),
+            Err(CafleetError::InvalidStoredValue { field, value })
+                if field == "members.status" && value == "corrupt"
+        ));
     }
 
     #[test]

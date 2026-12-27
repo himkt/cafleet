@@ -171,9 +171,22 @@ mod tests {
 
     #[test]
     fn exec_dispatch_depends_on_submission() {
+        use crate::output::{MemberInput, MemberInputReceipt};
+
         let submitted = projection(Submitted, Some(Profile), None);
         let queued = projection(Queued, None, Some("interaction_open"));
-        let render = |delivery| member_exec(7, "%2", "codex", "ls", Some(6), delivery).to_string();
+        let render = |delivery| {
+            member_input(&MemberInputReceipt {
+                member_id: 7,
+                pane_id: "%2",
+                name: "worker",
+                coding_agent: "codex",
+                input: MemberInput::Exec("ls"),
+                input_id: Some(6),
+                delivery,
+            })
+            .to_string()
+        };
         assert_eq!(
             render(&submitted),
             r#"{"member_id":7,"pane_id":"%2","coding_agent":"codex","command":"ls","dispatched":true,"input_id":6,"delivery":{"status":"submitted","method":"profile","reason":null}}"#

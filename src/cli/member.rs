@@ -1346,14 +1346,27 @@ mod tests {
         Settings::for_database(std::path::Path::new(conn.path().unwrap()))
     }
 
-    fn recovery_command_words(output: &str, base: &str, settings: &Settings) -> Vec<String> {
-        let quoted = settings.database_url.replace('\'', r"'\''");
-        let expected = format!("{base} --database-url '{quoted}'");
+    fn recovery_selector(conn: &Connection) -> Settings {
+        let path = std::path::Path::new(conn.path().unwrap());
+        let alias = path.with_file_name("O'Brien\\team\r\nregistry.db");
+        std::os::unix::fs::symlink(path, &alias).unwrap();
+        Settings::for_database(&alias)
+    }
+
+    fn recovery_command<'a>(output: &'a str, base: &str, end: &str) -> &'a str {
+        let expected = format!("{base} --database-url ");
         let offset = output
             .find(&expected)
             .unwrap_or_else(|| panic!("{expected}: {output}"));
-        let command = &output[offset..offset + expected.len()];
-        let args = std::process::Command::new("/bin/sh")
+        let (command, _) = output[offset..]
+            .split_once(end)
+            .expect("recovery command terminator");
+        assert!(!command.contains(['\r', '\n']), "{command:?}");
+        command
+    }
+
+    fn command_words(command: &str) -> Vec<String> {
+        let args = std::process::Command::new("/bin/bash")
             .args(["-c", &format!(r#"set -- {command}; printf '%s\000' "$@""#)])
             .output()
             .unwrap();
@@ -1369,7 +1382,7 @@ mod tests {
     fn unreadable_window_delete_hint_targets_the_explicit_registry_with_overlapping_ids() {
         use crate::multiplexer::layout::ColumnSide;
 
-        let (dir, mut conn, _, fleet, _, _) = fixture(Some("%9"));
+        let (_dir, mut conn, _, fleet, _, _) = fixture(Some("%9"));
         let (_other_dir, mut other, _, other_fleet, _, _) = fixture(Some("%9"));
         let add_overflow = |conn: &mut Connection, fleet| {
             conn.execute(
@@ -1389,9 +1402,7 @@ mod tests {
         let worker = add_overflow(&mut conn, fleet);
         let other_worker = add_overflow(&mut other, other_fleet);
         assert_eq!((fleet, worker), (other_fleet, other_worker));
-        let alias = dir.path().join("O'Brien team.db");
-        std::os::unix::fs::symlink(conn.path().unwrap(), &alias).unwrap();
-        let explicit = Settings::for_database(&alias);
+        let explicit = recovery_selector(&conn);
         let argv = [
             "member",
             "create",
@@ -1412,7 +1423,11 @@ esac"#;
         );
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         let stderr = String::from_utf8(output.stderr).unwrap();
-        let words = recovery_command_words(&stderr, "cafleet member delete MEMBER_ID", &explicit);
+        let words = command_words(recovery_command(
+            &stderr,
+            "cafleet member delete MEMBER_ID",
+            "' for each",
+        ));
         assert_eq!(
             words,
             [
@@ -1872,7 +1887,11 @@ exec /bin/sleep 8"#,
     }
 
     fn cli(conn: &Connection, args: &[&str], exit: i32) -> (String, String) {
-        let (out, _) = isolated_cli_with(&settings(conn), args, &[], &[]);
+        cli_at(&settings(conn), args, exit)
+    }
+
+    fn cli_at(settings: &Settings, args: &[&str], exit: i32) -> (String, String) {
+        let (out, _) = isolated_cli_with(settings, args, &[], &[]);
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert_eq!(out.status.code(), Some(exit), "{args:?}: {stderr}");
         if exit == 0 {
@@ -2161,10 +2180,7 @@ exec /bin/sleep 8"#,
                 pause(outer);
             }
             let conn = &service.fixture.conn;
-            let path = std::path::Path::new(conn.path().unwrap());
-            let alias = path.with_file_name("O'Brien team.db");
-            std::os::unix::fs::symlink(path, &alias).unwrap();
-            let explicit = Settings::for_database(&alias);
+            let explicit = recovery_selector(conn);
             let run = &service.fixture.run;
             let member = run.member_id.to_string();
             let caller = format!("--from-member-id={}", run.director_member_id);
@@ -2179,7 +2195,7 @@ exec /bin/sleep 8"#,
                 );
                 let input_id = *input_ids(conn, run.run_id).last().unwrap();
                 let command = format!("cafleet input show {input_id} --json");
-                let words = recovery_command_words(&stdout, &command, &explicit);
+                let words = command_words(recovery_command(&stdout, &command, " for its result."));
                 assert_eq!(
                     words,
                     [
@@ -2571,11 +2587,6 @@ exec /bin/sleep 8"#,
             }
         );
 
-        conn.execute(
-            "UPDATE member_placements SET coding_agent='broken' WHERE member_id=?1",
-            [first],
-        )
-        .unwrap();
         let fit = choose(&["30"]).unwrap();
         assert_eq!(fit.window_ordinal, 0);
         assert_eq!(fit.column_side, Right);
@@ -2588,6 +2599,56 @@ exec /bin/sleep 8"#,
             err.contains(&format!("active members {first}, {second}")),
             "{err}"
         );
+        conn.execute(
+            "UPDATE member_placements SET coding_agent='broken' WHERE member_id=?1",
+            [first],
+        )
+        .unwrap();
+        let err = choose(&[]).err().unwrap();
+        assert!(
+            err.message().contains("member_placements.coding_agent"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn member_create_rejects_pending_or_missing_director_placement_before_probing() {
+        let (_dir, conn, settings, fleet, director, _) = fixture(Some("%9"));
+        let fleet_flag = format!("--fleet-id={fleet}");
+        let argv = [
+            "member",
+            "create",
+            &fleet_flag,
+            "--name=next",
+            "--description=task",
+            "{database_url}",
+        ];
+        let unexpected = r#"printf '%s\n' "$0 $*" >> "$CAFLEET_TEST_PANE_LOG"; exit 1"#;
+        for (sql, words) in [
+            (
+                "UPDATE member_placements SET mux_window_id=NULL,mux_window_name=NULL,mux_pane_id=NULL WHERE member_id=?1",
+                ["Director", "window"],
+            ),
+            (
+                "DELETE FROM member_placements WHERE member_id=?1",
+                ["no recorded Director placement", "re-create the fleet"],
+            ),
+        ] {
+            assert_eq!(conn.execute(sql, [director]).unwrap(), 1);
+            let before = table_snapshot(&conn, |_| true);
+            let (output, probes) = isolated_cli_with(
+                &settings,
+                &argv,
+                &[("tmux", unexpected), ("claude", unexpected)],
+                &[],
+            );
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(output.stdout.is_empty(), "{output:?}");
+            let stderr = std::str::from_utf8(&output.stderr).unwrap();
+            assert!(words.iter().all(|word| stderr.contains(word)), "{stderr}");
+            assert!(probes.is_empty(), "{probes}");
+            assert_eq!(table_snapshot(&conn, |_| true), before);
+        }
     }
 
     const RAW: &str = "old\r\x1b[31m雪\x1b[0m\nold\r緑";
@@ -2645,107 +2706,83 @@ exec /bin/sleep 8"#,
         }
     }
 
-    #[test]
-    fn only_a_broken_pipe_ends_capture_successfully_on_write_failure() {
-        const DETAIL: &str = "output unavailable";
+    #[derive(Default)]
+    struct CaptureSink {
+        write_failure: Option<io::ErrorKind>,
+        flush_failure: Option<io::ErrorKind>,
+        attempts: Vec<Vec<u8>>,
+        bytes: Vec<u8>,
+        flushed: bool,
+    }
 
-        struct Fail {
-            error: io::ErrorKind,
-            attempts: Vec<Vec<u8>>,
-            accepted: Vec<u8>,
-        }
-
-        impl Write for Fail {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.attempts.push(bytes.to_vec());
-                if self.attempts.len() == 1 {
-                    self.accepted.push(bytes[0]);
-                    return Ok(1);
+    impl Write for CaptureSink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.attempts.push(bytes.to_vec());
+            if let Some(kind) = self.write_failure {
+                if !self.bytes.is_empty() {
+                    return Err(io::Error::new(kind, "output unavailable"));
                 }
-                Err(io::Error::new(self.error, DETAIL))
+                return self.bytes.write(&bytes[..1]);
             }
-            fn flush(&mut self) -> io::Result<()> {
-                panic!("capture flushed after a failed write")
-            }
+            self.bytes.write(bytes)
         }
 
-        let expected = "雪\n緑".as_bytes();
-        for (fault, error, expected_status, expected_stderr) in [
-            ("broken-pipe", io::ErrorKind::BrokenPipe, 0, ""),
-            (
-                "other",
-                io::ErrorKind::Other,
-                1,
-                "Error: failed to write output: output unavailable\n",
-            ),
-        ] {
-            let mut out = Fail {
-                error,
-                attempts: Vec::new(),
-                accepted: Vec::new(),
-            };
-            let (status, stderr) = match write_member_capture(&mut out, capture(false), false, now)
-            {
-                Ok(()) => (0, String::new()),
-                Err(error) => (error.exit_code(), format!("Error: {}\n", error.message())),
-            };
-            assert_eq!(out.attempts, [expected, &expected[1..]], "{fault}");
-            assert_eq!(out.accepted, expected[..1], "{fault}");
-            assert_eq!(status, expected_status, "{fault}");
-            assert_eq!(stderr, expected_stderr, "{fault}");
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushed = true;
+            match self.flush_failure {
+                Some(kind) => Err(io::Error::new(kind, "flush unavailable")),
+                None => Ok(()),
+            }
         }
     }
 
     #[test]
-    fn capture_flushes_text_and_json_and_reports_flush_failures() {
-        struct FlushProbe {
-            bytes: Vec<u8>,
-            flushed: bool,
-            failure: Option<io::ErrorKind>,
-        }
-        impl Write for FlushProbe {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.bytes.write(bytes)
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                self.flushed = true;
-                match self.failure {
-                    Some(kind) => Err(io::Error::new(kind, "flush unavailable")),
-                    None => Ok(()),
-                }
-            }
-        }
-
+    fn capture_preserves_written_bytes_and_reports_write_and_flush_failures() {
+        use io::ErrorKind::{BrokenPipe, Other};
+        let expected = "雪\n緑".as_bytes();
         for json in [false, true] {
-            for failure in [
-                None,
-                Some(io::ErrorKind::BrokenPipe),
-                Some(io::ErrorKind::Other),
+            for (write_failure, flush_failure) in [
+                (None, None),
+                (None, Some(BrokenPipe)),
+                (None, Some(Other)),
+                (Some(BrokenPipe), None),
+                (Some(Other), None),
             ] {
-                let mut out = FlushProbe {
-                    bytes: Vec::new(),
-                    flushed: false,
-                    failure,
+                if json && write_failure.is_some() {
+                    continue;
+                }
+                let case = (json, write_failure, flush_failure);
+                let mut out = CaptureSink {
+                    write_failure,
+                    flush_failure,
+                    ..Default::default()
                 };
                 let result = write_member_capture(&mut out, capture(false), json, now);
-                assert!(out.flushed, "json={json}, failure={failure:?}");
-                if json {
-                    let value: serde_json::Value = serde_json::from_slice(&out.bytes).unwrap();
-                    assert_eq!(value["content"], "雪\n緑", "{failure:?}");
+                assert_eq!(out.flushed, write_failure.is_none(), "{case:?}");
+                if write_failure.is_some() {
+                    assert_eq!(out.attempts, [expected, &expected[1..]], "{case:?}");
+                    assert_eq!(out.bytes, expected[..1], "{case:?}");
+                } else if json {
+                    let value: Value = serde_json::from_slice(&out.bytes).unwrap();
+                    assert_eq!(value["content"], "雪\n緑", "{case:?}");
                 } else {
-                    assert_eq!(out.bytes, "雪\n緑".as_bytes(), "{failure:?}");
+                    assert_eq!(out.bytes, expected, "{case:?}");
                 }
-                if failure == Some(io::ErrorKind::Other) {
+                let failure = match (write_failure, flush_failure) {
+                    (Some(Other), _) => Some("output unavailable"),
+                    (_, Some(Other)) => Some("flush unavailable"),
+                    _ => None,
+                };
+                if let Some(detail) = failure {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.exit_code(), 1, "{case:?}");
                     assert_eq!(
-                        result.unwrap_err().message(),
-                        "failed to write output: flush unavailable",
-                        "json={json}"
+                        format!("Error: {}\n", error.message()),
+                        format!("Error: failed to write output: {detail}\n"),
+                        "{case:?}"
                     );
                 } else {
-                    assert!(
-                        result.is_ok(),
-                        "json={json}, failure={failure:?}: {result:?}"
-                    );
+                    assert!(result.is_ok(), "{case:?}: {result:?}");
                 }
             }
         }
@@ -2818,14 +2855,30 @@ exec /bin/sleep 8"#,
         ]));
         assert!(value["runtime"]["current_interaction_id"].is_null());
 
-        conn.execute(
-            "UPDATE member_runner_diagnostics SET last_at=X'FF' WHERE message='newest'",
-            [],
-        )
-        .unwrap();
-        let (stdout, stderr) = cli(conn, &args, 1);
-        assert!(stdout.is_empty(), "{stdout}");
-        assert!(stderr.contains("last_at"), "{stderr}");
+        for (mutation, field) in [
+            (
+                "INSERT INTO member_runner_diagnostics (diagnostic_id,run_id,source,message,first_at,last_at,count)
+                 VALUES (0,?1,'observation','invalid old ID',?2,?2,1)",
+                "diagnostic_id",
+            ),
+            (
+                "UPDATE member_runner_diagnostics SET last_at=X'FF'
+                 WHERE run_id=?1 AND first_at=?2 AND message='newest'",
+                "last_at",
+            ),
+        ] {
+            assert_eq!(conn.execute(mutation, rusqlite::params![run_id, at(0)]).unwrap(), 1);
+            for json in [false, true] {
+                let (stdout, stderr) = cli(conn, if json { &args[..] } else { &args[..3] }, 1);
+                assert!(stdout.is_empty(), "{field}: {stdout}");
+                assert!(stderr.contains(field), "{field}: {stderr}");
+                OBSERVATION_PROBES.set(0);
+                let error = show(conn, &settings(conn), fixture.run.member_id, json).unwrap_err();
+                assert!(error.message().contains(field), "{error}");
+                assert_eq!(OBSERVATION_PROBES.get(), 0, "{field}");
+            }
+            conn.execute("DELETE FROM member_runner_diagnostics WHERE diagnostic_id=0", []).unwrap();
+        }
     }
 
     #[test]
@@ -2844,14 +2897,15 @@ exec /bin/sleep 8"#,
             )
             .unwrap()
             .message_id;
-            let url = settings(&fixture.conn).database_url;
-            let lookup = format!("cafleet message show {message} --json --database-url {url}");
-            let recovery = expected_recovery(state, &lookup);
+            let explicit = recovery_selector(&fixture.conn);
+            let base = format!("cafleet message show {message} --json");
             let reply = json!({"state":state,"message_id":message});
-            with_health_reply(&mut fixture, reply, |fixture| {
+            with_health_reply(&mut fixture, reply, |_| {
                 let member = member.to_string();
                 let show = ["member", "show", &member];
-                let (text, _) = cli(&fixture.conn, &show, 0);
+                let (text, _) = cli_at(&explicit, &show, 0);
+                let lookup = recovery_command(&text, &base, " and the pane");
+                let recovery = expected_recovery(state, lookup);
                 let line = format!(
                     "Message delivery: state={state} message={message} source=live. {recovery}"
                 );
@@ -2860,7 +2914,7 @@ exec /bin/sleep 8"#,
                     !text.contains("private notification body"),
                     "{state}: {text}"
                 );
-                let (json, _) = cli(&fixture.conn, &[show.as_slice(), &["--json"]].concat(), 0);
+                let (json, _) = cli_at(&explicit, &[show.as_slice(), &["--json"]].concat(), 0);
                 let value: Value = serde_json::from_str(&json).unwrap();
                 assert_eq!(
                     value["runtime"]["observation"]["degraded"], false,
@@ -2886,6 +2940,22 @@ exec /bin/sleep 8"#,
                     expected.to_string(),
                     "{state}"
                 );
+                let decoded = value["message_delivery"]["recovery"].as_str().unwrap();
+                for hint in [text.as_str(), decoded] {
+                    assert_eq!(
+                        command_words(recovery_command(hint, &base, " and the pane")),
+                        [
+                            "cafleet",
+                            "message",
+                            "show",
+                            &message.to_string(),
+                            "--json",
+                            "--database-url",
+                            &explicit.database_url
+                        ],
+                        "{state}: {hint}"
+                    );
+                }
                 assert!(
                     !json.contains("private notification body"),
                     "{state}: {json}"

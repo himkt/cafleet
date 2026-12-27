@@ -343,20 +343,38 @@ mod tests {
     use crate::broker::DeletedMember;
     use crate::broker::runtime::DeliveryMethod::Profile;
     use crate::broker::runtime::test_support::{Fixture, projection};
+    use crate::output::{MemberInput, MemberInputReceipt};
     use crate::runtime::control::test_support::{inspection, question_inspection};
 
     #[test]
     fn queued_prompt_and_exec_name_the_receipt_and_retry() {
         let queued = projection(DeliveryStatus::Queued, None, Some("interaction_open"));
         let retry = "\nDelivery: status=queued method=- reason=interaction_open\nInput: 8\nThe member's runner will retry it after the blocking work ends; run cafleet input show 8 --json for its result.";
-        assert_eq!(
-            format_member_prompt(7, "do it", "worker", "%2", Some(8), &queued, None),
-            format!("Queued prompt for member 7 (%2).{retry}")
-        );
-        assert_eq!(
-            format_member_exec(7, "%2", Some(8), &queued, None),
-            format!("Queued native command for member 7 (%2).{retry}")
-        );
+        for (input, noun) in [
+            (MemberInput::Prompt("do it"), "prompt"),
+            (MemberInput::Exec("do it"), "native command"),
+        ] {
+            assert_eq!(
+                format_member_input(&receipt(input, 8, &queued), None),
+                format!("Queued {noun} for member 7 (%2).{retry}")
+            );
+        }
+    }
+
+    fn receipt<'a>(
+        input: MemberInput<'a>,
+        id: i64,
+        delivery: &'a DeliveryProjection,
+    ) -> MemberInputReceipt<'a> {
+        MemberInputReceipt {
+            member_id: 7,
+            pane_id: "%2",
+            name: "worker",
+            coding_agent: "codex",
+            input,
+            input_id: Some(id),
+            delivery,
+        }
     }
 
     #[test]
@@ -364,7 +382,7 @@ mod tests {
         let sent = projection(DeliveryStatus::Submitted, Some(Profile), None);
         let prompt = "界🦀 \"\\\n\t\x1b\u{200b}e\u{301}";
         assert_eq!(
-            format_member_prompt(7, prompt, "worker", "%2", Some(5), &sent, None),
+            format_member_input(&receipt(MemberInput::Prompt(prompt), 5, &sent), None),
             r#"Sent prompt "界🦀 \"\\\n\t\u{1b}\u{200b}e\u{301}" to member worker (%2).
 Delivery: status=submitted method=profile reason=-
 Input: 5"#

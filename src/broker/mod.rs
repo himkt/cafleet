@@ -314,6 +314,17 @@ mod tests {
         expected.mux_window_name = None;
         expected.mux_pane_id = None;
         assert_eq!(read(&conn, control).unwrap(), expected);
+        conn.execute_batch(
+            "PRAGMA ignore_check_constraints=ON;
+             UPDATE member_placements SET mux_window_id='@4', mux_window_name='window-λ'
+             WHERE mux_session='session-λ';
+             PRAGMA ignore_check_constraints=OFF;",
+        )
+        .unwrap();
+        assert!(matches!(
+            read(&conn, control),
+            Err(CafleetError::InvalidStoredValue { field, .. }) if field == "member_placements.pane"
+        ));
 
         for field in [
             "backend",

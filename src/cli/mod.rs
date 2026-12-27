@@ -537,15 +537,23 @@ pub(crate) mod test_support {
         executables: &[(&str, &str)],
         environment: &[(&str, &str)],
     ) -> (Output, String) {
+        let mut argv = vec!["--database-url", settings.database_url.as_str()];
+        argv.extend_from_slice(args);
+        isolated_cli_args(&argv, executables, environment)
+    }
+
+    pub(super) fn isolated_cli_args(
+        argv: &[&str],
+        executables: &[(&str, &str)],
+        environment: &[(&str, &str)],
+    ) -> (Output, String) {
         let dir = tempfile::tempdir().unwrap();
         let pane_log = dir.path().join("pane.log");
         for (name, body) in executables {
             crate::coding_agent::test_support::executable_stub(dir.path(), name, body);
         }
         std::fs::write(&pane_log, "").unwrap();
-        let mut argv = vec!["--database-url", settings.database_url.as_str()];
-        argv.extend_from_slice(args);
-        let encoded = serde_json::to_string(&argv).unwrap();
+        let encoded = serde_json::to_string(argv).unwrap();
         let mut output = run_test_child(
             Process::new(std::env::current_exe().unwrap())
                 .env_clear()
@@ -683,6 +691,27 @@ mod tests {
                 ));
             }
         }
+        let (output, _) = isolated_cli_args(&["--database-url"], &[], &[]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let stderr = std::str::from_utf8(&output.stderr).unwrap();
+        assert_eq!(
+            stderr.lines().next(),
+            Some("error: invalid value '' for '--database-url <URL>'"),
+            "{stderr}"
+        );
+        let (output, _) = isolated_cli_with(&settings, &words("member exec 2"), &[], &[]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let stderr = std::str::from_utf8(&output.stderr).unwrap();
+        let usage = stderr
+            .lines()
+            .find(|line| line.starts_with("Usage:"))
+            .unwrap();
+        assert!(
+            usage.contains("--from-member-id <DIRECTOR_MEMBER_ID>"),
+            "{usage}"
+        );
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 

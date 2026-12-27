@@ -354,7 +354,7 @@ mod tests {
             let first = InputCommand::Reconcile {
                 input_id: id,
                 director_member_id: f.run.director_member_id,
-                disposition: Disposition::AbandonedUncertain,
+                disposition: storage::InputDisposition::AbandonedUncertain,
                 evidence_ref: "audit:original".into(),
                 json: true,
             };

@@ -701,4 +701,50 @@ mod tests {
         )));
         assert_eq!(broker::list_fleets(&other).unwrap().len(), 1);
     }
+
+    #[test]
+    fn a_failed_child_publication_leaves_attachment_uncommitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = initialized_file_conn(&dir);
+        broker::fleets::test_support::create_fleet_fixture(&mut conn, "existing");
+        let reader = Connection::open(conn.path().unwrap()).unwrap();
+        let rows = || crate::db::test_support::table_snapshot(&reader, |_| true);
+        let before = rows();
+        let child = ProcessIdentity::current().unwrap();
+        let attach = |conn: &mut Connection| {
+            Session::attach(
+                conn,
+                CodingAgent::Codex,
+                "tmux",
+                "/tmp/test.sock".into(),
+                MultiplexerContext {
+                    session: "main".into(),
+                    window_id: "@1".into(),
+                    pane_id: "%5".into(),
+                },
+                &child,
+            )
+        };
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER reject_publication BEFORE UPDATE OF native_pid ON director_sessions
+             BEGIN SELECT RAISE(ABORT, 'injected child publication fault'); END",
+        ).unwrap();
+        let failure = attach(&mut conn)
+            .err()
+            .expect("publication must abort attachment");
+        assert!(
+            failure
+                .message()
+                .contains("injected child publication fault"),
+            "{failure}"
+        );
+        assert_eq!(rows(), before);
+        conn.execute_batch("DROP TRIGGER reject_publication")
+            .unwrap();
+        let attached = attach(&mut conn).unwrap();
+        let (stored, fleet) = Session::read(&reader, &attached.runner).unwrap();
+        assert_eq!(stored.id, attached.id);
+        assert_eq!(stored.native.get(), Some(&child));
+        assert_eq!(fleet, None);
+    }
 }

@@ -1134,6 +1134,11 @@ mod tests {
                 "UPDATE cafleet_database SET cafleet_version='0.0.0'",
             ),
             (
+                "blob version",
+                true,
+                "UPDATE cafleet_database SET cafleet_version=X'3030'",
+            ),
+            (
                 "malformed",
                 false,
                 "PRAGMA application_id=42; CREATE TABLE broken(x);
@@ -1165,6 +1170,15 @@ mod tests {
                     assert!(
                         failure.message().contains("malformed database schema"),
                         "{name}: {failure}"
+                    );
+                } else if name == "blob version" {
+                    assert!(
+                        matches!(
+                            failure,
+                            CafleetError::InvalidStoredValue { field, value }
+                                if field == "cafleet_database.cafleet_version" && value == "unexpected SQLite value"
+                        ),
+                        "{name}"
                     );
                 } else {
                     let expected = format!(

@@ -782,6 +782,37 @@ mod tests {
     }
 
     #[test]
+    fn director_probes_only_the_eligible_argv_prefix_within_two_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let fast = executable_stub(
+            dir.path(),
+            "fast-codex",
+            r#"test "$#" = 1 && test "$1" = --version || exit 2
+: > "$0.started"
+printf 'codex-cli 0.177.4\n'"#,
+        );
+        let probe = |argv: &[String], executable: &Path| {
+            probe_director_version(CodingAgent::Codex, argv, executable, Instant::now())
+        };
+        let reversed = ["codex", "--model", "M", "--no-daemon"].map(String::from);
+        assert!(probe(&reversed, &fast).is_err());
+        assert!(!dir.path().join("fast-codex.started").exists());
+        let ordered = ["codex", "--no-daemon", "--model", "M"].map(String::from);
+        assert_eq!(probe(&ordered, &fast).unwrap(), VERSION);
+        assert!(dir.path().join("fast-codex.started").exists());
+        let slow = executable_stub(
+            dir.path(),
+            "slow-codex",
+            "/bin/sleep 2.5\nprintf 'codex-cli 0.177.4\\n'",
+        );
+        let failure = probe(&ordered, &slow).unwrap_err();
+        assert!(
+            failure.message().contains("within its deadline"),
+            "{failure}"
+        );
+    }
+
+    #[test]
     #[ignore = "owned launch subprocess entry"]
     fn launch_test_child() {
         let args: Vec<String> =

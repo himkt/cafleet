@@ -825,7 +825,7 @@ mod tests {
                 assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
                 let stderr = String::from_utf8(output.stderr).unwrap();
                 assert!(
-                    stderr.contains("invalid stored value for fleets.director_member_id"),
+                    stderr.contains("invalid stored value for fleets.director_member_id: unexpected SQLite value"),
                     "{args:?}: {stderr}"
                 );
             }
@@ -1102,39 +1102,75 @@ mod tests {
     }
 
     #[test]
-    fn fleet_deletion_resumes_at_first_failed_close_in_lock_order() {
-        let mut f = LockFixture::new();
-        let fleet = f.member.fleet_id;
-        let pending = register(&mut f.conn, fleet, "pending", None);
-        let mut order = [
-            f.member.member_id,
-            register(&mut f.conn, fleet, "second", Some("%6")),
-            register(&mut f.conn, fleet, "third", Some("%7")),
-        ]
-        .map(|id| active_member(&f.conn, id).unwrap());
-        order.sort_by_key(|m| lock_path(&f.settings.database_url, &m.placement).unwrap());
-        let panes = order
-            .each_ref()
-            .map(|m| m.placement.mux_pane_id.clone().unwrap());
-        let mut host = Host::new(&f.settings, Fault::SecondClose);
-        let error = host.delete(&mut f.conn, fleet).unwrap_err();
-        assert_eq!(host.panes, panes[..2]);
-        let ended = order[0].member_id;
-        let failed = order[1].member_id;
-        let diagnostic = error.message();
-        assert!(diagnostic.contains(&format!("member {failed}: pane {}", panes[1])));
-        assert!(diagnostic.contains(&format!("Members already deleted: {ended}.")));
-        assert!(broker::get_member(&f.conn, ended, fleet).unwrap().is_none());
-        for m in &order[1..] {
-            assert_eq!(active_member(&f.conn, m.member_id).unwrap(), *m);
-        }
+    fn fleet_deletion_reports_prior_cleanup_and_resumes_in_lock_order() {
+        for changed in [false, true] {
+            let mut f = LockFixture::new();
+            let fleet = f.member.fleet_id;
+            let pending = register(&mut f.conn, fleet, "pending", None);
+            let mut order = [
+                f.member.member_id,
+                register(&mut f.conn, fleet, "second", Some("%6")),
+                register(&mut f.conn, fleet, "third", Some("%7")),
+            ]
+            .map(|id| active_member(&f.conn, id).unwrap());
+            order.sort_by_key(|m| lock_path(&f.settings.database_url, &m.placement).unwrap());
+            let panes = order
+                .each_ref()
+                .map(|m| m.placement.mux_pane_id.clone().unwrap());
+            let [ended, failed, _] = order.each_ref().map(|m| m.member_id);
+            if changed {
+                f.conn
+                    .execute_batch(&format!(
+                        "CREATE TEMP TRIGGER change_scope AFTER UPDATE OF status ON members
+                     WHEN NEW.member_id={ended} AND NEW.status='deregistered'
+                     BEGIN UPDATE member_placements SET mux_pane_id='%9', mux_window_id='@1',
+                     mux_window_name='main' WHERE member_id={pending}; END"
+                    ))
+                    .unwrap();
+            }
+            let fault = if changed {
+                Fault::Clean
+            } else {
+                Fault::SecondClose
+            };
+            let mut host = Host::new(&f.settings, fault);
+            let error = host.delete(&mut f.conn, fleet).unwrap_err();
+            let diagnostic = error.message();
+            if changed {
+                assert_eq!(host.panes, panes[..1]);
+                assert!(
+                    diagnostic.contains(&format!("member {failed}:")),
+                    "{diagnostic}"
+                );
+                assert!(
+                    diagnostic.contains("placement or runtime ownership changed during cleanup"),
+                    "{diagnostic}"
+                );
+                f.conn.execute_batch("DROP TRIGGER change_scope").unwrap();
+                f.conn
+                    .execute(
+                        "UPDATE member_placements SET mux_pane_id=NULL, mux_window_id=NULL,
+                     mux_window_name=NULL WHERE member_id=?1",
+                        [pending],
+                    )
+                    .unwrap();
+            } else {
+                assert_eq!(host.panes, panes[..2]);
+                assert!(diagnostic.contains(&format!("member {failed}: pane {}", panes[1])));
+            }
+            assert!(diagnostic.contains(&format!("Members already deleted: {ended}.")));
+            assert!(broker::get_member(&f.conn, ended, fleet).unwrap().is_none());
+            for m in &order[1..] {
+                assert_eq!(active_member(&f.conn, m.member_id).unwrap(), *m);
+            }
 
-        let mut retry = Host::new(&f.settings, Fault::Clean);
-        let deleted = retry.delete(&mut f.conn, fleet).unwrap();
-        assert_eq!(retry.panes, panes[1..]);
-        assert_eq!(deleted.deregistered_count, 4);
-        let pending = deleted.members.iter().find(|m| m.member_id == pending);
-        assert_eq!(pending.unwrap().pane_status, "(pending — no pane)");
+            let mut retry = Host::new(&f.settings, Fault::Clean);
+            let deleted = retry.delete(&mut f.conn, fleet).unwrap();
+            assert_eq!(retry.panes, panes[1..]);
+            assert_eq!(deleted.deregistered_count, 4);
+            let pending = deleted.members.iter().find(|m| m.member_id == pending);
+            assert_eq!(pending.unwrap().pane_status, "(pending — no pane)");
+        }
     }
 
     #[test]
@@ -1250,13 +1286,20 @@ mod tests {
             let conn = &mut case.fixture.conn;
             let other = register(conn, run.fleet_id, "other", Option::None);
             let mut host = Host::new(&case.settings, fault);
-            host.delete(conn, run.fleet_id).unwrap_err();
+            let failure = host.delete(conn, run.fleet_id).unwrap_err();
             let expected = ["shutdown", "recover", "close"];
             assert_eq!(host.calls, expected[..calls], "{fault:?}");
             let current = get_run(conn, run.run_id).unwrap();
             assert_eq!(current.owner_epoch, run.owner_epoch + epochs, "{fault:?}");
             assert!(active_member(conn, run.member_id).is_ok(), "{fault:?}");
             if fault == Publish {
+                assert!(
+                    failure
+                        .message()
+                        .contains(&format!("member {}:", run.member_id)),
+                    "{failure}"
+                );
+                assert!(host.panes.is_empty());
                 let pane = active_member(conn, other).unwrap().placement;
                 assert_eq!(pane.mux_pane_id.as_deref(), Some("%foreign"), "{fault:?}");
             }
@@ -1596,28 +1639,6 @@ mod tests {
             }
         }
 
-        #[test]
-        fn a_generation_change_at_fleet_id_allocation_rolls_back_before_naming() {
-            let (_dir, mut conn) = database();
-            let launch = Launch::new(&conn);
-            conn.execute_batch(
-                "CREATE TRIGGER change_native_generation AFTER INSERT ON fleets
-                 BEGIN UPDATE director_sessions SET native_started_at='different generation'; END;",
-            )
-            .unwrap();
-
-            let before = rows(&conn);
-            let runner = replies(MuxBackend::Tmux, "cafleet-1-0");
-            let error = create_with(&mut conn, REQUEST, runner.clone(), &launch.table).unwrap_err();
-            assert!(
-                error.message().contains("launch identity changed"),
-                "{error}"
-            );
-            assert_eq!(runner.run_argvs(), calls(MuxBackend::Tmux)[..2]);
-            assert_eq!(rows(&conn), before);
-            assert!(launch.session.binding(&conn).unwrap().is_none());
-        }
-
         struct Probe {
             launch: Rc<Launch>,
             replies: Rc<FakeRunner>,
@@ -1662,18 +1683,26 @@ mod tests {
         }
 
         #[test]
-        fn post_insert_naming_shares_one_budget_and_releases_the_writer_on_failure() {
+        fn registration_rolls_back_generation_changes_and_naming_failures() {
             let (_dir, mut conn) = database();
             create_fleet_fixture(&mut conn, "legacy");
             let launch = Rc::new(Launch::new(&conn));
             let before = rows(&conn);
             let expected = calls(MuxBackend::Tmux);
             for (cause, count) in [
+                ("launch identity changed", 2),
                 ("rename denied", 3),
                 ("timed out", 4),
                 ("context changed", 5),
                 ("launch identity changed", 5),
             ] {
+                let before_naming = count == 2;
+                if before_naming {
+                    conn.execute_batch(
+                        "CREATE TEMP TRIGGER change_native_generation AFTER INSERT ON fleets
+                         BEGIN UPDATE director_sessions SET native_started_at='different generation'; END;"
+                    ).unwrap();
+                }
                 let probe = Rc::new(Probe {
                     launch: launch.clone(),
                     replies: replies(MuxBackend::Tmux, "cafleet-2-0"),
@@ -1683,8 +1712,15 @@ mod tests {
                 });
                 let error =
                     create_with(&mut conn, REQUEST, probe.clone(), &launch.table).unwrap_err();
-                for part in [cause, "fleet_id=2", "cafleet-2-0", "%5"] {
-                    assert!(error.message().contains(part), "{cause}: {part}: {error}");
+                assert!(error.message().contains(cause), "{cause}: {error}");
+                if before_naming {
+                    conn.execute_batch("DROP TRIGGER change_native_generation")
+                        .unwrap();
+                    assert!(launch.session.binding(&probe.observer).unwrap().is_none());
+                } else {
+                    for part in ["fleet_id=2", "cafleet-2-0", "%5"] {
+                        assert!(error.message().contains(part), "{cause}: {part}: {error}");
+                    }
                 }
                 assert_eq!(probe.replies.run_argvs(), expected[..count], "{cause}");
                 rolled_back(&conn, &probe.observer, &before);
