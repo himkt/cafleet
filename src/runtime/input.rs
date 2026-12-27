@@ -6783,9 +6783,10 @@ mod tests {
                 rows: 40,
                 cols: 120,
             };
+            const IDLE: &str = "codex-0.177.3-composer-259-tmux-member-clear-120";
 
             fn armed_exec() -> Runner {
-                let mut r = Runner::new("codex-0.177.3-composer-259-tmux-member-clear-120", None);
+                let mut r = Runner::new(IDLE, None);
                 r.settle();
                 r.step(Step::Exec {
                     key: "exec:verify",
@@ -6807,41 +6808,124 @@ mod tests {
             }
 
             #[test]
-            fn verified_enter_requires_at_least_two_seconds_and_a_write_margin() {
-                for (name, remaining, submits) in [
-                    ("exact margin", Duration::from_millis(2250), true),
-                    ("below margin", Duration::from_millis(2249), false),
-                ] {
+            fn immediate_and_deferred_enter_share_comparison_cutoff_and_write_margin() {
+                const KEY: &str = "prompt:submit-window";
+                const DRAFT: &str = "codex-0.177.3-composer-259-tmux-member-draft-120";
+                for (label, deferred) in [("immediate", false), ("deferred", true)] {
+                    for (at, deadline, stop) in [
+                        (2099, 5000, None),
+                        (2100, 5000, Some(StopCause::ComposerUnreadable)),
+                        (2500, 5000, Some(StopCause::ComposerUnreadable)),
+                        (1500, 3750, None),
+                        (1500, 3749, Some(StopCause::DeadlineExpired)),
+                    ] {
+                        let mut r = Runner::new(if deferred { DRAFT } else { IDLE }, Some(IDLE));
+                        r.settle();
+                        r.step(Step::Prompt {
+                            key: KEY,
+                            literal: TEXT,
+                        });
+                        if deferred {
+                            assert_eq!(reply(&mut r).status, SubmissionStatus::Queued);
+                            r.step(Step::Screen(IDLE));
+                        }
+                        until(&mut r, armed);
+                        let id = pending_id(&r);
+                        let start = r.clock.now() - Duration::from_millis(100);
+                        let at_ms = |ms| start + Duration::from_millis(ms);
+                        r.coordinator.pending.as_mut().unwrap().deadline = at_ms(deadline);
+                        r.turn_before_idle_sleep().unwrap();
+                        assert_eq!(r.child.written, TEXT.as_bytes(), "{label} {at}/{deadline}");
+                        r.clock.advance(at_ms(1100) - r.clock.now());
+                        r.turn_before_idle_sleep().unwrap();
+                        assert!(armed(&r), "{label} {at}/{deadline}");
+                        r.clock.advance(at_ms(at) - r.clock.now());
+                        r.turn_before_idle_sleep().unwrap();
+                        let expected = if stop.is_some() {
+                            TEXT.into()
+                        } else {
+                            format!("{TEXT}\r")
+                        };
+                        assert_eq!(
+                            r.child.written,
+                            expected.as_bytes(),
+                            "{label} {at}/{deadline}"
+                        );
+                        until(&mut r, |r| {
+                            matches!(
+                                row(r, id).state,
+                                InputState::Accepted | InputState::Uncertain
+                            )
+                        });
+                        let stored = row(&r, id);
+                        assert_eq!(stored.stop_cause, stop, "{label} {at}/{deadline}");
+                        assert_eq!(
+                            stored.state,
+                            if stop.is_some() {
+                                InputState::Uncertain
+                            } else {
+                                InputState::Accepted
+                            },
+                            "{label} {at}/{deadline}"
+                        );
+                        if !deferred {
+                            let result = reply(&mut r);
+                            assert_eq!(result.input_id, Some(id), "{label} {at}/{deadline}");
+                            assert_eq!(
+                                result.stage,
+                                if stop.is_some() {
+                                    SubmissionStage::Partial
+                                } else {
+                                    SubmissionStage::Submitted
+                                },
+                                "{label} {at}/{deadline}"
+                            );
+                        }
+                        assert_eq!(
+                            r.child.written,
+                            expected.as_bytes(),
+                            "{label} {at}/{deadline}"
+                        );
+                    }
+                }
+            }
+
+            #[test]
+            fn verified_exec_releases_the_pane_at_both_sides_of_the_write_margin() {
+                for (remaining, submits) in [(2250, true), (2249, false)] {
                     let mut r = armed_exec();
-                    let deadline = r.coordinator.pending_deadline().unwrap();
                     let id = pending_id(&r);
                     let url = r.coordinator.database_url.clone();
                     let placement = r.coordinator.placement.clone();
                     assert!(PaneLock::try_acquire(&url, &placement).unwrap().is_none());
-                    r.clock.advance(deadline - remaining - r.clock.now());
+                    r.coordinator.pending.as_mut().unwrap().deadline =
+                        r.clock.now() + Duration::from_millis(remaining);
                     r.turn_before_idle_sleep().unwrap();
                     if submits {
-                        assert_eq!(r.child.written, PROGRAM, "{name}");
-                        assert_eq!(row(&r, id).state, InputState::InProgress, "{name}");
+                        assert_eq!(r.child.written, PROGRAM);
+                        assert_eq!(row(&r, id).state, InputState::InProgress);
                         bare(&mut r);
                         r.clock.advance(Duration::from_millis(50));
                         observe(&mut r, frame("", 3));
-                        let result = reply(&mut r);
-                        assert_eq!(result.input_id, Some(id), "{name}");
+                        assert_eq!(reply(&mut r).input_id, Some(id));
                         let stored = row(&r, id);
-                        assert_eq!(stored.state, InputState::Accepted, "{name}");
+                        assert_eq!(stored.state, InputState::Accepted);
                         assert_eq!(
                             stored.delivery_method,
-                            Some(storage::DeliveryMethod::Profile),
-                            "{name}"
+                            Some(storage::DeliveryMethod::Profile)
                         );
                         assert_eq!(stored.delivery_reason, None);
                     } else {
                         uncertain(&mut r, StopCause::DeadlineExpired, SubmissionStage::Partial);
-                        assert_eq!(r.child.written, b"! echo test259", "{name}");
-                        assert_eq!(row(&r, id).state, InputState::Uncertain, "{name}");
+                        assert_eq!(r.child.written, b"! echo test259");
+                        assert_eq!(row(&r, id).state, InputState::Uncertain);
                     }
-                    assert!(PaneLock::try_acquire(&url, &placement).unwrap().is_some());
+                    assert!(
+                        PaneLock::acquire_released(&url, &placement)
+                            .unwrap()
+                            .is_some(),
+                        "{remaining}"
+                    );
                 }
             }
 
@@ -7018,19 +7102,33 @@ mod tests {
         }
 
         #[test]
-        fn short_writes_resume_at_the_exact_suffix_before_the_settle() {
-            let mut r = runner();
-            r.child.write_limit = Some(TEXT.len() - 1);
-            start(&mut r);
-            until(&mut r, |r| !r.child.written.is_empty());
-            assert_eq!(r.child.written, &TEXT.as_bytes()[..TEXT.len() - 1]);
-            let first = r.clock.now();
-            r.child.before_next_write = Some(Box::new(|| Err(ErrorKind::Interrupted.into())));
-            until(&mut r, |r| r.child.written.len() >= TEXT.len());
-            assert!(r.clock.now() - first < STAGE_SETTLE);
-            assert_eq!(r.child.written, TEXT.as_bytes());
-            assert_eq!(reply(&mut r).status, SubmissionStatus::Accepted);
-            assert_eq!(r.child.written, format!("{TEXT}\r").as_bytes());
+        fn short_writes_resume_the_exact_suffix_only_with_readable_composer_evidence() {
+            let prefix = &TEXT.as_bytes()[..TEXT.len() - 1];
+            for readable in [true, false] {
+                let mut r = runner();
+                r.child.write_limit = Some(prefix.len());
+                start(&mut r);
+                until(&mut r, |r| !r.child.written.is_empty());
+                assert_eq!(r.child.written, prefix, "{readable}");
+                if readable {
+                    let first = r.clock.now();
+                    r.child.before_next_write =
+                        Some(Box::new(|| Err(ErrorKind::Interrupted.into())));
+                    until(&mut r, |r| r.child.written.len() >= TEXT.len());
+                    assert!(r.clock.now() - first < STAGE_SETTLE);
+                    assert_eq!(r.child.written, TEXT.as_bytes());
+                    assert_eq!(reply(&mut r).status, SubmissionStatus::Accepted);
+                    assert_eq!(r.child.written, format!("{TEXT}\r").as_bytes());
+                } else {
+                    r.child.draw(b"\x1b[2J\x1b[H".to_vec());
+                    uncertain(
+                        &mut r,
+                        StopCause::ComposerUnreadable,
+                        SubmissionStage::Partial,
+                    );
+                    assert_eq!(r.child.written, prefix);
+                }
+            }
         }
 
         fn limited() -> Runner {
@@ -7177,6 +7275,47 @@ mod tests {
             until(&mut r, |r| !r.child.written.is_empty());
             assert_eq!(r.child.written, TEXT.as_bytes());
             r
+        }
+
+        #[test]
+        fn a_fatal_drain_retains_the_remaining_immediate_bookkeeping_budget() {
+            let mut r = after_literal();
+            let id = pending_id(&r);
+            let deadline = r.clock.now() + Duration::from_secs(3);
+            r.coordinator.pending.as_mut().unwrap().deadline = deadline;
+            let clock = r.clock.clone();
+            r.fixture
+                .conn
+                .update_hook(Some(move |_, _: &str, table: &str, row| {
+                    if table == "member_input_operations" && row == id {
+                        clock.advance(Duration::from_millis(1250));
+                    }
+                }))
+                .unwrap();
+            let mut reads = crate::db::test_support::record_read_budgets(
+                &mut r.fixture.conn,
+                "member_input_operations",
+            );
+            let failure = InputContext::default().failure(error("fixture fatal drain"));
+            let result =
+                r.coordinator
+                    .pending_attempt_failed(&mut reads, &r.controller, deadline, failure);
+            assert_eq!(
+                result.err().unwrap().source.message(),
+                "fixture fatal drain"
+            );
+            assert!(reads.take().contains(&deadline));
+            drop(reads);
+            r.fixture
+                .conn
+                .update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>)
+                .unwrap();
+            let row = storage::get_input(&independent(&r), id).unwrap();
+            assert_eq!(
+                (row.state, row.stop_cause),
+                (InputState::Uncertain, Some(StopCause::WriteFailed))
+            );
+            assert_eq!(r.child.written, TEXT.as_bytes());
         }
 
         #[test]
@@ -7834,24 +7973,54 @@ mod tests {
             }
 
             #[test]
-            fn a_busy_composer_requeues_immediate_and_started_deferred_heads_in_place() {
-                let mut r = runner();
-                start(&mut r);
-                let last = queued(&mut r, "prompt:last", "later");
-                r.child.draw(DRAFT.to_vec());
-                let result = reply(&mut r);
-                assert_eq!(result.status, SubmissionStatus::Queued);
-                let first = result.input_id.unwrap();
-                assert_eq!(row(&r, first).state, InputState::Ready);
-                r.clear_synthetic_screen();
-                until(&mut r, |r| row(r, first).state == InputState::InProgress);
-                r.child.draw(DRAFT.to_vec());
-                until(&mut r, |r| row(r, first).state == InputState::Ready);
-                assert_eq!(row(&r, last).state, InputState::Ready);
-                assert!(r.child.written.is_empty());
-                r.clear_synthetic_screen();
-                until(&mut r, |r| row(r, last).state == InputState::Accepted);
-                assert_eq!(r.child.written, format!("{TEXT}\rlater\r").as_bytes());
+            fn composer_hold_reasons_survive_admission_and_zero_byte_refresh() {
+                for (reason, frame) in [
+                    ("composer_busy", DRAFT),
+                    ("composer_geometry_unavailable", b"\x1b[2J\x1b[H".as_slice()),
+                ] {
+                    for fresh in [true, false] {
+                        let mut r = runner();
+                        if fresh {
+                            r.child.draw(frame.to_vec());
+                            drain(&mut r);
+                            r.submit(InputControlOperation::SubmitPrompt(prompt(
+                                "prompt:test",
+                                TEXT,
+                            )));
+                        } else {
+                            start(&mut r);
+                            r.child.draw(frame.to_vec());
+                        }
+                        let result = reply(&mut r);
+                        assert_eq!(
+                            (result.status, result.stage),
+                            (SubmissionStatus::Queued, SubmissionStage::ZeroBytes),
+                            "{reason} {fresh}"
+                        );
+                        let first = result.input_id.unwrap();
+                        assert_eq!(result.reason.as_deref(), Some(reason), "{reason} {fresh}");
+                        assert_eq!(
+                            row(&r, first).defer_reason.as_deref(),
+                            Some(reason),
+                            "{reason} {fresh}"
+                        );
+                        let last = queued(&mut r, "prompt:last", "later");
+                        r.clear_synthetic_screen();
+                        until(&mut r, |r| row(r, first).state == InputState::InProgress);
+                        r.child.draw(frame.to_vec());
+                        until(&mut r, |r| row(r, first).state == InputState::Ready);
+                        assert_eq!(
+                            row(&r, first).defer_reason.as_deref(),
+                            Some(reason),
+                            "{reason} {fresh}"
+                        );
+                        assert_eq!(row(&r, last).state, InputState::Ready);
+                        assert!(r.child.written.is_empty());
+                        r.clear_synthetic_screen();
+                        until(&mut r, |r| row(r, last).state == InputState::Accepted);
+                        assert_eq!(r.child.written, format!("{TEXT}\rlater\r").as_bytes());
+                    }
+                }
             }
 
             #[test]
@@ -9109,7 +9278,14 @@ mod tests {
             let submission = present(&mut r, key, id);
             assert_eq!(submission.status, SubmissionStatus::Uncertain);
             assert_eq!(submission.stage, SubmissionStage::ZeroBytes);
-            assert_eq!(submission.output_seq, Some(seq));
+            assert_eq!(submission.output_seq, None);
+            assert_eq!(
+                r.coordinator
+                    .retained_checkpoint(attempt)
+                    .unwrap()
+                    .output_seq,
+                seq
+            );
             let action = ReceiptAction::Reconcile {
                 input_id: id,
                 expected: storage::InputState::InProgress,
@@ -9179,6 +9355,39 @@ mod tests {
             let settled = storage::get_input(&r.fixture.conn, id).unwrap();
             assert_eq!(settled.state, Settled);
             assert_eq!(settled.evidence_ref.as_deref(), Some("fixture:partial"));
+            r.coordinator.pending_queue_settlement = Some(QueueSettlement {
+                prior: original,
+                destination: settled.clone(),
+            });
+            let changes = r.fixture.conn.total_changes();
+            assert!(
+                receipt(&mut r, action(Uncertain))
+                    .err()
+                    .unwrap()
+                    .message()
+                    .contains("settlement lookup is pending")
+            );
+            r.coordinator.pending_queue_settlement = None;
+            assert!(
+                matches!(receipt(&mut r, action(Uncertain)).unwrap(), ReceiptReply::Settled { input_id } if input_id == id)
+            );
+            assert!(
+                receipt(
+                    &mut r,
+                    ReceiptAction::Reconcile {
+                        input_id: id,
+                        expected: Uncertain,
+                        disposition: storage::InputDisposition::NotSubmitted,
+                        evidence_ref: "fixture:different-disposition".into(),
+                    }
+                )
+                .err()
+                .unwrap()
+                .message()
+                .contains("settled input disposition changed")
+            );
+            assert_eq!(r.fixture.conn.total_changes(), changes);
+            assert_eq!(storage::get_input(&r.fixture.conn, id).unwrap(), settled);
             let live = present(&mut r, key, id);
             assert_eq!(live.status, SubmissionStatus::Rejected);
             assert_eq!(live.stage, SubmissionStage::Partial);

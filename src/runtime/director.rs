@@ -1155,26 +1155,16 @@ exit 23"#,
             id: i64,
             tape: Option<crate::runtime::preview::test_support::BusyTape>,
         ) -> Rc<Connection> {
-            let mode: String = self
-                .conn
-                .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(mode, "delete");
-            let reader = Rc::new(Connection::open(self.conn.path().unwrap()).unwrap());
-            reader.busy_timeout(Duration::ZERO).unwrap();
-            let locked = Rc::clone(&reader);
+            let (reader, lock) = crate::runtime::preview::test_support::held_reader(
+                &self.conn,
+                id,
+                tape,
+                self.clock.clone(),
+            );
             self.io.pty.max_write = 40;
             let clock = self.clock.clone();
             self.io.pty.after_next_write = Some(Box::new(move || {
-                locked.execute_batch("BEGIN").unwrap();
-                let (total, written, stamp) = reservation(&locked, id);
-                assert!(total >= 1);
-                assert_eq!(written, 0);
-                assert!(stamp.is_some());
-                if let Some(tape) = tape {
-                    tape.reader_locked();
-                    clock.advance_wall(Duration::from_secs(1));
-                }
+                lock();
                 clock.advance(Duration::from_millis(10));
             }));
             reader
@@ -1194,14 +1184,7 @@ exit 23"#,
         }
     }
 
-    fn reservation(conn: &Connection, id: i64) -> (i64, i64, Option<String>) {
-        conn.query_row(
-            "SELECT preview_total,preview_written,preview_reserved_at FROM messages WHERE message_id=?1",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .unwrap()
-    }
+    use crate::runtime::preview::test_support::reservation;
 
     mod event_references {
         use super::*;
@@ -1530,7 +1513,11 @@ exit 23"#,
             BusyTrace, advance_wall_on_next_commit, multipart_payload, retained_busy_account,
         };
 
-        for (branch, multipart) in [("untouched_draft", false), ("submitted_intermediate", true)] {
+        for (branch, multipart, edited) in [
+            ("untouched_draft", false, false),
+            ("contradiction_between_polls", false, true),
+            ("submitted_intermediate", true, false),
+        ] {
             with_delivery(|fixture, director| {
                 let body = if multipart {
                     "word ".repeat(800)
@@ -1581,34 +1568,43 @@ exit 23"#,
                 } else {
                     assert_eq!(literal, fixture.literal(&head));
                 }
-                tick(fixture, director, &mut trace, Some(literal), 40);
+                tick(
+                    fixture,
+                    director,
+                    &mut trace,
+                    Some(literal),
+                    if edited { 0 } else { 40 },
+                );
                 if multipart {
                     fixture.io.terminal.chunks.push_back(b"\r".to_vec());
                     tick(fixture, director, &mut trace, None, 50);
                     tick(fixture, director, &mut trace, Some(literal), 0);
-                    let header =
-                        crate::runtime::marker::notification_header(id, head.from_member_id);
-                    assert!(
-                        fixture
-                            .io
-                            .transport
-                            .snapshot()
-                            .view()
-                            .contents()
-                            .contains(&header)
-                    );
-                    let (_, watermark) = fixture.io.transport.verified_manual_submit().unwrap();
-                    tick(fixture, director, &mut trace, Some(""), 50);
-                    assert!(fixture.io.transport.screen_seq() > watermark);
-                    assert!(
-                        !fixture
-                            .io
-                            .transport
-                            .snapshot()
-                            .view()
-                            .contents()
-                            .contains(&header)
-                    );
+                    BusyTrace::assert_manual_paint(&fixture.io.transport, &head, true);
+                    fixture
+                        .io
+                        .pty
+                        .output
+                        .chunks
+                        .push_back(b"\x1b[?2004l".to_vec());
+                    tick(fixture, director, &mut trace, Some(""), 10);
+                    BusyTrace::assert_manual_paint(&fixture.io.transport, &head, false);
+                    tick(fixture, director, &mut trace, Some("another draft"), 40);
+                } else if edited {
+                    fixture
+                        .io
+                        .pty
+                        .output
+                        .chunks
+                        .push_back(b"\x1b[?2004l".to_vec());
+                    tick(fixture, director, &mut trace, Some("edited draft"), 10);
+                    fixture
+                        .io
+                        .pty
+                        .output
+                        .chunks
+                        .push_back(b"\x1b[?2004h".to_vec());
+                    tick(fixture, director, &mut trace, Some(literal), 40);
+                    tick(fixture, director, &mut trace, None, 90);
                 } else {
                     tick(fixture, director, &mut trace, None, 100);
                 }
@@ -1629,7 +1625,17 @@ exit 23"#,
                 assert!(!director.delivery.pending(), "{branch}");
                 assert_eq!(fixture.io.pty.written, pending_bytes, "{branch}");
                 if multipart {
+                    tick(fixture, director, &mut trace, None, 50);
+                    assert_eq!(fixture.io.pty.written, pending_bytes, "{branch}");
+                    assert_eq!(director.marker.message_id(), None);
                     assert_eq!(reservation(&fixture.conn, id).1, 1);
+                    fixture
+                        .io
+                        .pty
+                        .output
+                        .chunks
+                        .push_back(b"\x1b[?2004h".to_vec());
+                    tick(fixture, director, &mut trace, Some(""), 0);
                     for _ in 0..5 {
                         tick(fixture, director, &mut trace, None, 50);
                         if fixture.io.pty.written.len() > pending_bytes.len() {
@@ -1646,6 +1652,31 @@ exit 23"#,
                         .unwrap();
                     assert_eq!(multipart_payload(literal, &head).1, 2);
                 } else {
+                    if edited {
+                        tick(fixture, director, &mut trace, None, 50);
+                        assert_eq!(fixture.io.pty.written, pending_bytes, "{branch}");
+                    } else {
+                        fixture
+                            .io
+                            .pty
+                            .output
+                            .chunks
+                            .push_back(b"\x1b[?2004l".to_vec());
+                        tick(fixture, director, &mut trace, Some(literal), 50);
+                        assert_eq!(fixture.io.pty.written, pending_bytes, "{branch}");
+                        fixture
+                            .io
+                            .pty
+                            .output
+                            .chunks
+                            .push_back(b"\x1b[?2004h".to_vec());
+                        tick(fixture, director, &mut trace, Some(literal), 50);
+                        assert_eq!(
+                            fixture.io.pty.written,
+                            [pending_bytes.as_slice(), b"\r"].concat(),
+                            "{branch}"
+                        );
+                    }
                     assert_eq!(fixture.read(&head).status, Sent);
                 }
             });
@@ -1794,14 +1825,29 @@ exit 23"#,
                 fixture.io.terminal.chunks.push_back(manual.to_vec());
                 fixture.io.pty.after_next_write = Some(Box::new(move || ready.set(true)));
                 fixture.io.pty.max_write = accepted;
+                fixture.conn.execute_batch(
+                    "CREATE TEMP TRIGGER reject_uncertain_sample BEFORE UPDATE ON director_sessions
+                     WHEN NEW.last_uncertain_message_id IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT,'fixture delayed sample'); END"
+                ).unwrap();
 
                 fixture.step(director, Some(""), 0).unwrap();
                 let closed = [&frame.as_bytes()[..accepted], suffix].concat();
                 assert!(fixture.io.pty.written.starts_with(&closed), "{name}");
                 assert_eq!(fixture.read(&message).status, Uncertain, "{name}");
+                assert_eq!(last_uncertain_message(&fixture.conn), None, "{name}");
+                fixture
+                    .conn
+                    .execute_batch("DROP TRIGGER reject_uncertain_sample")
+                    .unwrap();
 
                 fixture.step(director, None, 50).unwrap();
                 fixture.step(director, Some(&literal), 600_001).unwrap();
+                assert_eq!(
+                    last_uncertain_message(&fixture.conn),
+                    Some(message.message_id),
+                    "{name}"
+                );
                 assert_eq!(
                     fixture.io.pty.written,
                     [closed.as_slice(), manual].concat(),
@@ -1878,6 +1924,15 @@ exit 23"#,
         }
     }
 
+    fn last_uncertain_message(conn: &Connection) -> Option<i64> {
+        conn.query_row(
+            "SELECT last_uncertain_message_id FROM director_sessions",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn director_nonbusy_reconciliation_records_failed_accounting_authority() {
         for scenario in [
@@ -1932,6 +1987,23 @@ exit 23"#,
                 let pinned = reservation(&fixture.conn, id);
                 assert_eq!((pinned.0, pinned.1), (1, 0), "{scenario}");
                 assert!(pinned.2.is_some(), "{scenario}");
+                assert_eq!(last_uncertain_message(&fixture.conn), None, "{scenario}");
+                if scenario == "failed_zero_byte_release" {
+                    fixture
+                        .conn
+                        .execute_batch("DROP TRIGGER reject_preview_release")
+                        .unwrap();
+                    let attempt = director.delivery.director_retirement(&director.session);
+                    assert!(attempt.is_none());
+                    director
+                        .session
+                        .remove_with_preview(&fixture.conn, attempt)
+                        .unwrap();
+                    let retired = fixture.read(&head);
+                    assert_eq!(retired.status, crate::broker::MessageStatus::Uncertain);
+                    assert_eq!(Some(retired.status_timestamp), pinned.2);
+                    assert_eq!(fixture.read(&next), next);
+                }
             });
         }
     }

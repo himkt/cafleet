@@ -4266,13 +4266,7 @@ mod tests {
         }
     }
 
-    fn progress(conn: &rusqlite::Connection, id: i64) -> (i64, i64, Option<String>) {
-        conn.query_row(
-            "SELECT preview_total,preview_written,preview_reserved_at FROM messages WHERE message_id=?1",
-            [id],
-            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-        ).unwrap()
-    }
+    use crate::runtime::preview::test_support::reservation as progress;
 
     mod input_service {
         use crate::runtime::service::test_support::input_service::*;
@@ -4382,20 +4376,37 @@ mod tests {
             });
         }
 
-        fn assert_stopped(fixture: &ServiceFixture, id: i64) {
+        fn assert_stopped(fixture: &ServiceFixture, id: i64, native: bool) {
             let conn = &fixture.fixture.conn;
             let row = storage::get_input(conn, id).unwrap();
             assert_eq!(row.disposition, Some(InputDisposition::NotSubmitted));
             assert_eq!(row.delivery_reason.as_deref(), Some("runner_stopped"));
             assert_eq!(row.stop_cause, None);
-            let events: Vec<String> = conn.prepare(
-                "SELECT CASE WHEN kind='runner_exited' THEN kind
-                    WHEN json_extract(payload_json,'$.cause') IS NULL THEN json_extract(payload_json,'$.delivery.reason') END
-                 FROM member_runtime_events WHERE run_id=?1 AND (kind='runner_exited' OR
-                 (kind='input_delivery_result' AND json_extract(payload_json,'$.input_id')=?2)) ORDER BY event_seq"
-            ).unwrap().query_map([row.run_id,id], |row| row.get(0))
+            let events: Vec<(String, i64)> = conn.prepare(
+                "SELECT CASE WHEN e.kind <> 'input_delivery_result' THEN e.kind
+                    WHEN json_extract(e.payload_json,'$.cause') IS NULL THEN json_extract(e.payload_json,'$.delivery.reason') END,
+                    COALESCE(m.message_id,0)
+                 FROM member_runtime_events e LEFT JOIN messages m
+                 ON m.message_id=e.message_id AND m.to_member_id=?3 AND m.text=e.payload_json
+                 WHERE e.run_id=?1
+                 AND (e.kind='runner_exited' OR (?4 AND e.kind='interaction_closed') OR
+                 (e.kind='input_delivery_result' AND json_extract(e.payload_json,'$.input_id')=?2))
+                 ORDER BY e.event_seq"
+            ).unwrap().query_map(
+                rusqlite::params![row.run_id,id,fixture.fixture.run.director_member_id,native],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
                 .unwrap().collect::<rusqlite::Result<_>>().unwrap();
-            assert_eq!(events, ["runner_stopped", "runner_exited"]);
+            let kinds: Vec<_> = events.iter().map(|(kind, _)| kind.as_str()).collect();
+            if native {
+                assert_eq!(
+                    kinds,
+                    ["interaction_closed", "runner_stopped", "runner_exited"]
+                );
+                assert!(events[0].1 > 0 && events.windows(2).all(|pair| pair[0].1 < pair[1].1));
+            } else {
+                assert_eq!(kinds, ["runner_stopped", "runner_exited"]);
+            }
         }
 
         fn queue(fixture: &mut ServiceFixture, until: Instant) -> i64 {
@@ -4437,7 +4448,7 @@ mod tests {
                 ).unwrap(), 1);
                 manual(fixture, b"finish\r", until);
                 assert_eq!(fixture.wait().code(), Some(0));
-                assert_stopped(fixture, id);
+                assert_stopped(fixture, id, true);
                 let conn = &fixture.fixture.conn;
                 let settled = crate::broker::get_message(conn, message.message_id).unwrap();
                 assert_eq!(settled.status, Uncertain);
@@ -4640,7 +4651,7 @@ mod tests {
                         outcome.diagnostics
                     );
                     assert_eq!(fixture.wait().code(), Some(143));
-                    assert_stopped(fixture, id);
+                    assert_stopped(fixture, id, false);
                     let conn = &fixture.fixture.conn;
                     let results: Vec<(i64, i64)> = conn
                         .prepare(
@@ -5175,26 +5186,14 @@ mod tests {
             message_id: i64,
             tape: Option<crate::runtime::preview::test_support::BusyTape>,
         ) -> std::rc::Rc<rusqlite::Connection> {
-            let conn = &runner.fixture.conn;
-            let mode: String = conn
-                .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(mode, "delete");
-            let reader =
-                std::rc::Rc::new(rusqlite::Connection::open(conn.path().unwrap()).unwrap());
-            reader.busy_timeout(Duration::ZERO).unwrap();
-            let during_write = reader.clone();
-            let clock = runner.clock.clone();
+            let (reader, lock) = crate::runtime::preview::test_support::held_reader(
+                &runner.fixture.conn,
+                message_id,
+                tape,
+                runner.clock.clone(),
+            );
             runner.child.before_next_write = Some(Box::new(move || {
-                during_write.execute_batch("BEGIN").unwrap();
-                let (total, written, stamp) = super::progress(&during_write, message_id);
-                assert!(total > 0);
-                assert_eq!(written, 0);
-                assert!(stamp.is_some());
-                if let Some(tape) = tape {
-                    tape.reader_locked();
-                    clock.advance_wall(Duration::from_secs(1));
-                }
+                lock();
                 Ok(())
             }));
             reader
@@ -5204,10 +5203,12 @@ mod tests {
         fn member_paired_busy_reconciliation_records_the_native_boundary() {
             use crate::runtime::preview::test_support::{BusyTrace, advance_wall_on_next_commit};
 
-            for (branch, body, multipart) in [
+            for (branch, body, edited) in [
                 ("untouched_draft", BODY, false),
-                ("submitted_intermediate", LONG, true),
+                ("contradiction_between_polls", BODY, true),
+                ("submitted_intermediate", LONG, false),
             ] {
+                let multipart = body == LONG;
                 let mut runner = Runner::message_runner(Paint::Whole);
                 runner.child.redraw = None;
                 let head = runner.send(body);
@@ -5250,31 +5251,20 @@ mod tests {
                     assert_eq!(pending_bytes, format!("{literal}\r").as_bytes());
                     runner.repaint(Paint::Whole);
                     tick(&mut runner, &mut trace, 0);
-                    let header =
-                        crate::runtime::marker::notification_header(id, head.from_member_id);
-                    assert!(
-                        runner
-                            .transport
-                            .snapshot()
-                            .view()
-                            .contents()
-                            .contains(&header)
-                    );
-                    let (_, watermark) = runner.transport.verified_manual_submit().unwrap();
+                    BusyTrace::assert_manual_paint(&runner.transport, &head, true);
                     runner.repaint(Paint::Empty);
-                    tick(&mut runner, &mut trace, 50);
-                    assert!(runner.transport.screen_seq() > watermark);
-                    assert!(
-                        !runner
-                            .transport
-                            .snapshot()
-                            .view()
-                            .contents()
-                            .contains(&header)
-                    );
+                    tick(&mut runner, &mut trace, 10);
+                    BusyTrace::assert_manual_paint(&runner.transport, &head, false);
+                    runner.repaint(Paint::Contradicting);
+                    tick(&mut runner, &mut trace, 40);
                 } else {
                     assert_eq!(pending_bytes, literal.as_bytes());
-                    tick(&mut runner, &mut trace, 50);
+                    if edited {
+                        runner.repaint(Paint::Contradicting);
+                        tick(&mut runner, &mut trace, 10);
+                        runner.repaint(Paint::Whole);
+                    }
+                    tick(&mut runner, &mut trace, if edited { 40 } else { 50 });
                 }
                 tick(&mut runner, &mut trace, 150);
                 tick(&mut runner, &mut trace, 250);
@@ -5286,7 +5276,11 @@ mod tests {
                 assert!(!runner.coordinator.message_accounting_pending(), "{branch}");
                 assert_eq!(runner.child.written, pending_bytes, "{branch}");
                 if multipart {
+                    tick(&mut runner, &mut trace, 50);
+                    assert_eq!(runner.child.written, pending_bytes, "{branch}");
+                    assert_eq!(runner.coordinator.staged_message_id(), None);
                     assert_eq!(super::progress(&runner.fixture.conn, id).1, 1);
+                    runner.repaint(Paint::Empty);
                     for _ in 0..4 {
                         tick(&mut runner, &mut trace, 50);
                         if runner.child.written.len() > pending_bytes.len() {
@@ -5296,6 +5290,10 @@ mod tests {
                     let continuation =
                         std::str::from_utf8(&runner.child.written[pending_bytes.len()..]).unwrap();
                     assert_eq!(multipart_payload(continuation, &head).1, 2);
+                } else if edited {
+                    tick(&mut runner, &mut trace, 50);
+                    assert_eq!(runner.child.written, pending_bytes, "{branch}");
+                    assert_eq!(runner.message_status(BODY), Sent);
                 } else {
                     assert_eq!(runner.message_status(BODY), Sent);
                 }
@@ -6410,48 +6408,51 @@ mod tests {
             }
 
             #[test]
-            fn a_deferred_literal_without_a_fresh_comparison_stops_at_the_comparison_deadline() {
-                let (mut runner, _) = native(Some(IDLE));
-                let conn = rusqlite::Connection::open(runner.fixture.conn.path().unwrap()).unwrap();
-                let id = receipt(&runner, HEAD).input_id;
-                runner.child.before_next_write = Some(Box::new(move || {
+            fn a_deferred_literal_without_a_fresh_drain_stops_at_the_first_cutoff() {
+                for (margin_first, cause) in
+                    [(false, "composer_unreadable"), (true, "deadline_expired")]
+                {
+                    let (mut runner, deadline) = native(Some(IDLE));
+                    let conn =
+                        rusqlite::Connection::open(runner.fixture.conn.path().unwrap()).unwrap();
+                    let id = receipt(&runner, HEAD).input_id;
+                    runner.child.before_next_write = Some(Box::new(move || {
+                        assert_eq!(
+                            storage::get_input(&conn, id).unwrap().state,
+                            storage::InputState::InProgress
+                        );
+                        Ok(())
+                    }));
+                    if margin_first {
+                        advance_to(&runner, deadline - Duration::from_secs(3));
+                    }
+                    turn_until(&mut runner, |r| r.child.written == LITERAL.as_bytes());
+                    assert!(runner.child.before_next_write.is_none());
+                    runner.failed_drains = Some(Vec::new());
+                    if margin_first {
+                        let margin = deadline - Duration::from_millis(2250);
+                        advance_to(&runner, margin - Duration::from_millis(100));
+                        runner.turn();
+                        assert_eq!(
+                            receipt(&runner, HEAD).state,
+                            storage::InputState::InProgress
+                        );
+                        let drains = runner.failed_drains.as_ref().unwrap();
+                        assert!(!drains.is_empty());
+                        assert!(drains.iter().all(|d| *d <= margin), "{drains:?}");
+                        advance_to(&runner, margin);
+                        runner.turn();
+                        assert_eq!(receipt(&runner, HEAD).state, storage::InputState::Uncertain);
+                    }
+                    runner.run_for(Duration::from_millis(if margin_first { 150 } else { 2150 }));
                     assert_eq!(
-                        storage::get_input(&conn, id).unwrap().state,
-                        storage::InputState::InProgress
+                        receipt(&runner, HEAD).state,
+                        storage::InputState::Uncertain,
+                        "{cause}"
                     );
-                    Ok(())
-                }));
-                turn_until(&mut runner, |r| r.child.written == LITERAL.as_bytes());
-                assert!(runner.child.before_next_write.is_none());
-                runner.failed_drains = Some(Vec::new());
-                runner.run_for(Duration::from_millis(2150));
-                assert_eq!(receipt(&runner, HEAD).state, storage::InputState::Uncertain);
-                assert_eq!(runner.child.written, LITERAL.as_bytes());
-                assert_result(&runner, "partial", Some("composer_unreadable"));
-            }
-
-            #[test]
-            fn a_deferred_verified_submit_preserves_its_margin_when_drainage_stalls() {
-                let (mut runner, deadline) = native(Some(IDLE));
-                advance_to(&runner, deadline - Duration::from_secs(3));
-                turn_until(&mut runner, |r| r.child.written == LITERAL.as_bytes());
-                runner.failed_drains = Some(Vec::new());
-                let margin = deadline - Duration::from_millis(2250);
-                advance_to(&runner, margin - Duration::from_millis(100));
-                runner.turn();
-                assert_eq!(
-                    receipt(&runner, HEAD).state,
-                    storage::InputState::InProgress
-                );
-                let drains = runner.failed_drains.as_ref().unwrap();
-                assert!(!drains.is_empty());
-                assert!(drains.iter().all(|d| *d <= margin), "{drains:?}");
-                advance_to(&runner, margin);
-                runner.turn();
-                assert_eq!(receipt(&runner, HEAD).state, storage::InputState::Uncertain);
-                runner.run_for(Duration::from_millis(150));
-                assert_eq!(runner.child.written, LITERAL.as_bytes());
-                assert_result(&runner, "partial", Some("deadline_expired"));
+                    assert_eq!(runner.child.written, LITERAL.as_bytes(), "{cause}");
+                    assert_result(&runner, "partial", Some(cause));
+                }
             }
 
             #[test]

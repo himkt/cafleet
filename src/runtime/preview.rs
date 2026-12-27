@@ -866,8 +866,44 @@ pub(crate) mod test_support {
     use crate::time::{Clock, test_support::TestClock};
     use rusqlite::Connection;
     use serde_json::{Value, json};
+    use std::rc::Rc;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+
+    pub(crate) fn reservation(conn: &Connection, id: i64) -> (i64, i64, Option<String>) {
+        conn.query_row(
+            "SELECT preview_total,preview_written,preview_reserved_at FROM messages WHERE message_id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    pub(crate) fn held_reader(
+        conn: &Connection,
+        id: i64,
+        tape: Option<BusyTape>,
+        clock: Arc<TestClock>,
+    ) -> (Rc<Connection>, impl FnOnce() + use<>) {
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        let reader = Rc::new(Connection::open(conn.path().unwrap()).unwrap());
+        reader.busy_timeout(Duration::ZERO).unwrap();
+        let locked = reader.clone();
+        (reader, move || {
+            locked.execute_batch("BEGIN").unwrap();
+            let (total, written, stamp) = reservation(&locked, id);
+            assert!(total > 0);
+            assert_eq!(written, 0);
+            assert!(stamp.is_some());
+            if let Some(tape) = tape {
+                tape.reader_locked();
+                clock.advance_wall(Duration::from_secs(1));
+            }
+        })
+    }
 
     #[derive(Clone)]
     pub(crate) struct BusyTape {
@@ -952,6 +988,23 @@ pub(crate) mod test_support {
     }
 
     impl BusyTrace {
+        pub(crate) fn assert_manual_paint(
+            transport: &super::Transport,
+            head: &crate::broker::MessageRecord,
+            showing: bool,
+        ) {
+            let header =
+                super::super::marker::notification_header(head.message_id, head.from_member_id);
+            let (_, watermark) = transport.verified_manual_submit().unwrap();
+            if !showing {
+                assert!(transport.screen_seq() > watermark);
+            }
+            assert_eq!(
+                transport.snapshot().view().contents().contains(&header),
+                showing
+            );
+        }
+
         pub(crate) fn new(
             clock: Arc<TestClock>,
             conn: &mut Connection,

@@ -988,8 +988,8 @@ private def checkRunnerReconciliation : IO Unit := do
     [{ target with row := settlement }, ⟨followerKey, follower, .ready, queuedMetadata⟩]
   let (replayed, effects) ← evaluate "repeat raw settlement with the original expected state" settled settleTurn
   expectExact "raw replay acknowledges the same receipt without another transaction, write or result"
-    (replayed.input.receipts, requests effects, publications effects, controlResults effects)
-    (settled.input.receipts, [], [], [(target.key, .settled target.identity .notSubmitted)])
+    (replayed.input.receipts, (requests effects).isEmpty && (publications effects).isEmpty, controlResults effects)
+    (settled.input.receipts, true, [(target.key, .settled target.identity .notSubmitted)])
   let retireControl := ReceiptControl.retire target.key target.identity .notSubmitted 5600
   let retireTurn := { quietTurn settled 603 stamp with receiptControl := some retireControl }
   let retireRead := Request.receipt (.read target.identity 4997)

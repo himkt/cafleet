@@ -1155,6 +1155,66 @@ mod tests {
             } else {
                 case.release();
             }
+            let reader = case.fixture.reopen();
+            let run_id = case.fixture.run.run_id;
+            let before = rows(&reader);
+            let faults = [
+                "NEW.kind='runner_lost'",
+                "NEW.kind='input_delivery_result' AND NEW.event_seq=3",
+                "NEW.kind='input_delivery_result' AND NEW.event_seq=4",
+            ];
+            for (prefix, fault) in faults.iter().enumerate() {
+                case.fixture
+                    .conn
+                    .execute_batch(&format!(
+                        "CREATE TEMP TRIGGER recovery_prefix BEFORE INSERT ON member_runtime_events
+                     WHEN {fault} BEGIN SELECT RAISE(ABORT,'recovery prefix probe'); END"
+                    ))
+                    .unwrap();
+                let error = case.recover_after_release().unwrap_err();
+                assert!(
+                    error.message().contains("recovery prefix probe"),
+                    "{path}: {error}"
+                );
+                case.fixture
+                    .conn
+                    .execute_batch("DROP TRIGGER recovery_prefix")
+                    .unwrap();
+                if path == "missing" {
+                    assert_eq!(rows(&reader), before, "{prefix}");
+                    continue;
+                }
+                let run = storage::get_run(&reader, run_id).unwrap();
+                assert_eq!(run.owner_kind, OwnerKind::Reconciler, "{prefix}");
+                assert_ne!(run.cleanup_state, CleanupState::Complete, "{prefix}");
+                let history: Vec<String> = reader
+                    .prepare(
+                        "SELECT kind FROM member_runtime_events WHERE run_id=?1 ORDER BY event_seq",
+                    )
+                    .unwrap()
+                    .query_map([run_id], |row| row.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                assert_eq!(
+                    history,
+                    [
+                        "input_delivery_result",
+                        "runner_lost",
+                        "input_delivery_result"
+                    ][..=prefix]
+                );
+                let receipt = storage::get_input(&reader, queued).unwrap();
+                if prefix == 2 {
+                    assert_eq!(receipt.state, InputState::Settled);
+                    assert_eq!(receipt.disposition, Some(NotSubmitted));
+                    assert_eq!(receipt.delivery_reason.as_deref(), Some("runner_lost"));
+                    assert_one_inbox_result(&reader, &run, queued);
+                } else {
+                    assert_eq!(receipt.state, InputState::Ready, "{prefix}");
+                }
+                case.refresh();
+            }
             for _ in 0..2 {
                 let report = case.recover(&mut new_host()).expect(path);
                 assert_eq!(report.status, RunStatus::Lost, "{path}");
@@ -1184,6 +1244,14 @@ mod tests {
                     .collect();
                 assert_eq!(replayed.len(), 4, "{path}");
                 assert_eq!(replayed[0], original, "{path}");
+                assert_eq!(
+                    replayed
+                        .iter()
+                        .map(|event| event.payload_json["input_id"].as_i64().unwrap())
+                        .collect::<Vec<_>>(),
+                    [published, queued, stopped, attempted],
+                    "{path}"
+                );
                 assert_eq!(
                     broker::get_message(conn, message_id).unwrap(),
                     original_message,

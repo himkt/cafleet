@@ -1734,6 +1734,87 @@ mod tests {
     }
 
     #[test]
+    fn live_receipt_client_checks_both_sides_of_the_final_settlement_read() {
+        use InputDisposition::Submitted;
+        with_input_service(|fixture, outer| {
+            let (settings, run, placement) = service_target(fixture);
+            let conn = &mut fixture.fixture.conn;
+            let mut reader = crate::db::connect(&settings.database_url).unwrap();
+            let deadline = Deadline::until(outer);
+            for (name, after_query, winner_evidence, retired) in [
+                ("after query", true, "audit:requested", false),
+                ("matching winner", false, "audit:requested", true),
+                ("different evidence", false, "audit:other", false),
+            ] {
+                let request = ordinary(&run, name);
+                let submitted =
+                    submit_wrapped_input(conn, &settings, &run, &placement, &request, deadline)
+                        .unwrap();
+                let id = submitted.input_id.unwrap();
+                let mut winner = None;
+                let mut retired_count = 0;
+                let mut exchange = |request: &InputControlRequest| {
+                    let InputControlOperation::Receipt(action) = &request.operation else {
+                        panic!("receipt exchange required");
+                    };
+                    let mut settle = || {
+                        winner = Some(
+                            storage::test_support::settle_input(
+                                &mut reader,
+                                &run.owner(),
+                                id,
+                                InputState::Accepted,
+                                Submitted,
+                                winner_evidence,
+                            )
+                            .unwrap(),
+                        );
+                    };
+                    if matches!(action, ReceiptAction::Reconcile { .. }) {
+                        assert!(!after_query, "{name}");
+                        settle();
+                    }
+                    let response = NativeInputHost.exchange(&run, request, outer);
+                    if after_query && matches!(action, ReceiptAction::Query { .. }) {
+                        settle();
+                    }
+                    retired_count += usize::from(matches!(action, ReceiptAction::Retire { .. }));
+                    response
+                };
+                let mut host = Probe::live(&settings, &placement, outer);
+                host.exchange = Some(&mut exchange);
+                let result = reconcile_receipt_with_host(
+                    conn,
+                    &settings,
+                    id,
+                    Submitted,
+                    "audit:requested",
+                    deadline,
+                    &mut host,
+                );
+                let winner = winner.unwrap();
+                assert_eq!(storage::get_input(&reader, id).unwrap(), winner, "{name}");
+                assert_eq!(retired_count, usize::from(retired), "{name}");
+                if retired {
+                    assert_eq!(result.unwrap(), winner, "{name}");
+                } else {
+                    let failure = result.unwrap_err();
+                    assert_eq!(failure.context.input_id, Some(id), "{name}");
+                    assert_eq!(
+                        failure.source.message(),
+                        if after_query {
+                            "settlement CAS failed"
+                        } else {
+                            "receipt settlement acknowledgment has no matching durable settlement"
+                        },
+                        "{name}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
     fn borrowed_history_uses_the_prepared_deadline_before_first_sql() {
         let mut case = Case::new();
         let run = &case.fixture.run;

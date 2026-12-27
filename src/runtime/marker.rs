@@ -688,9 +688,10 @@ mod tests {
 
     #[test]
     fn split_manual_submit_uses_the_screen_at_the_last_forwarded_byte() {
-        for (name, resize_before_last_byte) in [
-            ("short write completes before resize", false),
-            ("short write completes after resize", true),
+        for (name, resize_before_last_byte, repaint) in [
+            ("short write completes before resize", false, false),
+            ("short write completes after resize", true, false),
+            ("short write completes after verified repaint", true, true),
         ] {
             let mut editor = Editor::new();
             let mut pty = FakePty::new(b"", 128);
@@ -698,7 +699,7 @@ mod tests {
             editor.stage();
             editor.paint();
             assert!(!editor.observe(Some("")), "{name}");
-            let verified_seq = editor.io.screen_seq();
+            let original_seq = editor.io.screen_seq();
             editor.forward(b"x", &mut pty);
             assert_eq!(pty.written, b"x", "{name}");
             assert_eq!(editor.io.manual_submit_generation(), 0, "{name}");
@@ -717,6 +718,15 @@ mod tests {
             if resize_before_last_byte {
                 editor.resize(65);
             }
+            let expected = if repaint {
+                editor.paint();
+                assert!(!editor.observe(Some(LITERAL)), "{name}");
+                let seq = editor.io.screen_seq();
+                assert!(seq > original_seq, "{name}");
+                Some((1, seq))
+            } else {
+                (!resize_before_last_byte).then_some((1, original_seq))
+            };
             editor.forward(b"", &mut pty);
             assert_eq!(pty.written, b"xyx", "{name}");
             if !resize_before_last_byte {
@@ -724,14 +734,10 @@ mod tests {
             }
             editor.paint();
             assert!(!editor.observe(None), "{name}");
-            assert_eq!(
-                editor.io.verified_manual_submit(),
-                (!resize_before_last_byte).then_some((1, verified_seq)),
-                "{name}"
-            );
+            assert_eq!(editor.io.verified_manual_submit(), expected, "{name}");
             editor.paint();
             assert!(!editor.observe(Some("")), "{name}");
-            assert_eq!(editor.marker.busy(), resize_before_last_byte, "{name}");
+            assert_eq!(editor.marker.busy(), expected.is_none(), "{name}");
         }
     }
 }
