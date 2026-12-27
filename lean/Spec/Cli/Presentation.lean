@@ -57,7 +57,6 @@ private def optionSummary (selected : Option Command) (argument : Argument) : St
     | "--effort" => "Set the native reasoning effort."
     | "--permission-mode" => permissionHelp
     | "--lines" => "Set the number of trailing lines (default 20)."
-    | "--ansi" => "Preserve ANSI escapes."
     | "--disposition" => "Select the observed input disposition."
     | "--evidence-ref" => "Reference the recorded evidence."
     | "--event-id" => "Identify the durable event."

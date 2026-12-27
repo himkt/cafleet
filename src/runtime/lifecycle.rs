@@ -990,7 +990,7 @@ mod tests {
                 let result = wait(deadline);
                 let request = peer.join().unwrap();
                 assert_eq!(request["kind"], "prepare", "{name}");
-                assert_eq!(request["protocol_version"], 1, "{name}");
+                assert_eq!(request["protocol_version"], 2, "{name}");
                 let identity = json!(endpoint.descriptor.identity);
                 assert_eq!(request["identity"], identity, "{name}");
                 let ms = request["remaining_ms"].as_u64().unwrap();

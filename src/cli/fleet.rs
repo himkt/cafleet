@@ -19,7 +19,6 @@ use crate::multiplexer::MultiplexerContext;
 use crate::multiplexer::MuxBackend;
 use crate::multiplexer::caller;
 use crate::multiplexer::caller::Verification;
-use crate::multiplexer::layout::fleet_window_name;
 use crate::output::format_fleet_create;
 use crate::output::format_fleet_delete;
 use crate::output::format_fleet_list;
@@ -167,28 +166,21 @@ pub(crate) fn create_with(
     ) {
         return Err(refusal("cannot verify cafleet launch pane".into()));
     }
-    let mut attempted_fleet_id = None;
+    let mut binding_written = false;
     let result = broker::register_fleet(conn, request.name, |tx, fleet_id| {
         registration.require_unbound(tx)?;
-        let window_name = fleet_window_name(fleet_id, 0);
-        attempted_fleet_id = Some(fleet_id);
         let mux = mux.bounded(Deadline::new());
-        mux.rename_window(&context.window_id, &window_name)?;
-        let actual_name = mux.window_name(&context.window_id)?;
-        if actual_name != window_name {
-            return Err(CafleetError::App(format!(
-                "Director window name verification failed: expected {window_name:?}, found {actual_name:?}"
-            )));
-        }
+        let window_name = mux.window_name(&context.window_id)?;
         let actual_context = mux.pane_context(pane)?;
         if actual_context.as_ref() != Some(context) {
             return Err(CafleetError::App(format!(
-                "Director pane context changed during window naming: expected {}, found {}",
+                "Director pane context changed during window label read: expected {}, found {}",
                 pane_context_text(Some(context)),
                 pane_context_text(actual_context.as_ref())
             )));
         }
         registration.bind(tx, fleet_id)?;
+        binding_written = true;
         Ok(NewPlacement::director(
             backend.name().into(),
             context.session.clone(),
@@ -202,35 +194,17 @@ pub(crate) fn create_with(
         ))
     });
     result.map_err(|error| {
-        let Some(fleet_id) = attempted_fleet_id else {
+        if !binding_written {
             return error;
-        };
-        let inspection = match backend {
-            MuxBackend::Tmux => format!(
-                "tmux -S {:?} display-message -p -t {:?} '#{{window_id}}|#{{window_name}}'",
-                session.server, context.window_id
-            ),
-            MuxBackend::Herdr => format!(
-                "herdr --session {:?} tab get {:?}",
-                session.server, context.window_id
-            ),
-        };
-        let error = match session.binding(conn) {
+        }
+        match session.binding(conn) {
             Ok(Some(binding)) => error.with_diagnostic(format!(
                 "cafleet launch is bound to fleet {} director={}; inspect 'cafleet fleet list' before retrying",
                 binding.fleet_id,binding.director_id
             )),
             Ok(None) => error,
             Err(cause) => error.with_diagnostic(format!("cannot confirm registration: {cause}; check 'cafleet fleet list' with the selected database")),
-        };
-        error.with_diagnostic(format!(
-            "fleet create naming attempt: fleet_id={fleet_id} backend={} server={:?} window_id={:?} pane_id={:?} requested_name={:?}; the terminal name may have changed. Inspect 'cafleet fleet list' and `{inspection}`. The attempted fleet ID can be reused after rollback.",
-            backend.name(),
-            session.server,
-            context.window_id,
-            context.pane_id,
-            fleet_window_name(fleet_id, 0)
-        ))
+        }
     })
 }
 
@@ -1417,6 +1391,7 @@ mod tests {
 
     mod create {
         use super::*;
+        use crate::cli::test_support::isolated_cli_with;
         use crate::multiplexer::{RunError, layout::ColumnSide, test_support::herdr_envelope};
         use crate::runtime::director_session::test_support::Launch;
         use crate::runtime::test_support::FixtureProcessTable;
@@ -1429,21 +1404,19 @@ mod tests {
             agent: CodingAgent::Codex,
         };
 
-        fn calls(backend: MuxBackend) -> [Vec<String>; 5] {
+        fn calls(backend: MuxBackend) -> [Vec<String>; 4] {
             let tmux = "tmux -S /tmp/test.sock display-message -p -t %5 #{session_name}|#{window_id}|#{pane_id}";
             let herdr = "herdr --session work pane current --pane w4:p3N";
             match backend {
                 MuxBackend::Tmux => [
                     tmux,
                     "tmux -S /tmp/test.sock display-message -p -t %5 #{pane_id}|#{pane_pid}",
-                    "tmux -S /tmp/test.sock rename-window -t @1 cafleet-2-0",
                     "tmux -S /tmp/test.sock display-message -p -t @1 #{window_id}|#{window_name}",
                     tmux,
                 ],
                 MuxBackend::Herdr => [
                     herdr,
                     "herdr --session work pane process-info --pane w4:p3N",
-                    "herdr --session work tab rename w4:t1 cafleet-2-0",
                     "herdr --session work tab get w4:t1",
                     herdr,
                 ],
@@ -1454,11 +1427,10 @@ mod tests {
         fn replies(backend: MuxBackend, name: &str) -> Rc<FakeRunner> {
             let runner = FakeRunner::with_binary(backend.name());
             let pid = std::process::id();
-            let (context, process, rename, get) = match backend {
+            let (context, process, get) = match backend {
                 MuxBackend::Tmux => (
                     "main|@1|%5\n".to_string(),
                     format!("%5|{pid}\n"),
-                    String::new(),
                     format!("@1|{name}\n"),
                 ),
                 MuxBackend::Herdr => (
@@ -1466,11 +1438,10 @@ mod tests {
                         "workspace_id":"w4", "tab_id":"w4:t1", "pane_id":"w4:p3N"
                     }})),
                     herdr_envelope(json!({"process_info":{"shell_pid":pid}})),
-                    herdr_envelope(json!({})),
                     herdr_envelope(json!({"tab":{"tab_id":"w4:t1","label":name}})),
                 ),
             };
-            for reply in [context.clone(), process, rename, get, context] {
+            for reply in [context.clone(), process, get, context] {
                 runner.respond(Ok(reply));
             }
             runner
@@ -1489,7 +1460,7 @@ mod tests {
         }
 
         #[test]
-        fn registration_rolls_back_generation_changes_and_naming_failures_then_binds() {
+        fn registration_preserves_inherited_labels_and_rolls_back_failed_reads() {
             use MuxBackend::{Herdr, Tmux};
 
             for (backend, stopped_child) in [(Tmux, false), (Herdr, false), (Tmux, true)] {
@@ -1512,22 +1483,29 @@ mod tests {
                 let expected = calls(backend);
                 let other = Rc::new(observer(&conn));
                 let before = rows(&conn);
-                let mut cases = vec![
-                    ("window name verification failed", 4, false),
-                    ("backfill failed", 5, false),
-                    ("unconfirmed", 5, false),
-                ];
-                if stopped_child {
-                    cases = vec![("launch identity changed", 5, true)];
-                } else if backend == Tmux {
+                let mut cases = if stopped_child {
+                    vec![("launch identity changed", "launch identity changed", 4)]
+                } else {
+                    let (malformed, wrong_window) = match backend {
+                        Tmux => ("unexpected", "unexpected"),
+                        Herdr => ("label", "expected"),
+                    };
+                    vec![
+                        ("malformed label reply", malformed, 3),
+                        ("wrong window", wrong_window, 3),
+                        ("backfill failed", "backfill failed", 4),
+                        ("unconfirmed", "unconfirmed", 4),
+                    ]
+                };
+                if !stopped_child && backend == Tmux {
                     cases.extend([
-                        ("launch identity changed", 2, true),
-                        ("rename denied", 3, true),
-                        ("timed out", 4, true),
-                        ("context changed", 5, true),
+                        ("launch identity changed", "launch identity changed", 2),
+                        ("read denied", "read denied", 3),
+                        ("timed out", "timed out", 3),
+                        ("context changed", "context changed", 4),
                     ]);
                 }
-                for (cause, count, timed) in cases {
+                for (cause, detail, count) in cases {
                     match cause {
                         "backfill failed" => {
                             conn.execute_batch(
@@ -1546,33 +1524,19 @@ mod tests {
                         }
                         _ => {}
                     }
-                    let name = if cause == "window name verification failed" {
-                        "cafleet-2-0 "
-                    } else {
-                        "cafleet-2-0"
-                    };
                     let runner = Rc::new(Probe {
+                        backend,
                         launch: launch.clone(),
-                        replies: replies(backend, name),
+                        replies: replies(backend, "inherited"),
                         observer: other.clone(),
                         cause,
                         limit: Cell::new(Duration::from_secs(5)),
-                        timed,
                     });
                     let result = create_with(&mut conn, REQUEST, runner.clone(), &launch.table);
                     conn.commit_hook(None::<fn() -> bool>).unwrap();
                     let error = result.unwrap_err();
                     let diagnostic = error.message();
-                    assert!(diagnostic.contains(cause), "{cause}: {error}");
-                    if count > 2 {
-                        assert!(diagnostic.contains("cafleet-2-0"), "{cause}: {error}");
-                        if timed {
-                            assert!(
-                                diagnostic.contains("fleet_id=2") && diagnostic.contains("%5"),
-                                "{cause}: {error}"
-                            );
-                        }
-                    }
+                    assert!(diagnostic.contains(detail), "{cause}: {error}");
                     assert_eq!(
                         runner.replies.run_argvs(),
                         expected[..count],
@@ -1588,7 +1552,11 @@ mod tests {
                 if stopped_child {
                     continue;
                 }
-                let runner = replies(backend, "cafleet-2-0");
+                let (name, displayed) = match backend {
+                    Tmux => ("main\r\nnext", r#""main\r\nnext""#),
+                    Herdr => ("", ""),
+                };
+                let runner = replies(backend, name);
                 let fleet = create_with(&mut conn, REQUEST, runner.clone(), &launch.table).unwrap();
                 assert_eq!(runner.run_argvs(), expected, "{backend:?}");
                 let bound = launch.session.binding(&other).unwrap().unwrap();
@@ -1603,20 +1571,39 @@ mod tests {
                 assert_eq!(stored.created_at, director.registered_at, "{backend:?}");
                 assert_eq!(director.registered_at, pane.created_at, "{backend:?}");
                 assert_eq!(bound.placement, *pane, "{backend:?}");
-                let name = pane.mux_window_name.as_deref();
-                assert_eq!(name, Some("cafleet-2-0"), "{backend:?}");
+                assert_eq!(pane.mux_window_name.as_deref(), Some(name), "{backend:?}");
                 assert_eq!(pane.window_ordinal, 0, "{backend:?}");
                 assert_eq!(pane.column_side, ColumnSide::Left, "{backend:?}");
                 assert_eq!(crate::output::format_fleet_create(&fleet), "2 director=2");
+                let mut placement = crate::output::json::placement(pane);
+                placement["mux_window_name"] = json!(name);
                 let expected = serde_json::json!({
                     "fleet_id":2,"name":fleet.name,"created_at":stored.created_at,
                     "director":{"member_id":2,"name":director.name,
                         "registered_at":director.registered_at,"kind":"director",
-                        "placement":crate::output::json::placement(pane),"runtime":null}
+                        "placement":placement,"runtime":null}
                 });
                 assert_eq!(
                     crate::output::json::created_fleet(&fleet).to_string(),
                     expected.to_string(),
+                    "{backend:?}"
+                );
+                let settings = Settings::for_database(other.path().unwrap().as_ref());
+                let (roster, _) = isolated_cli_with(&settings, &["member", "list", "2"], &[], &[]);
+                assert_eq!(roster.status.code(), Some(0), "{backend:?}: {roster:?}");
+                let roster = String::from_utf8(roster.stdout).unwrap();
+                let mut lines = roster.lines();
+                assert_eq!(lines.next(), Some("1 member:"), "{backend:?}");
+                lines.next().expect("roster columns");
+                let pane_id = pane.mux_pane_id.as_deref().unwrap();
+                let expected_row = format!(
+                    "  2          Director       director  codex     {displayed:<13}  {pane_id}"
+                );
+                assert_eq!(lines.next(), Some(expected_row.as_str()), "{backend:?}");
+                assert_eq!(lines.next(), None, "{backend:?}");
+                assert_eq!(
+                    crate::output::format_member_detail(director),
+                    format!("2 Director window={displayed}"),
                     "{backend:?}"
                 );
                 let old = broker::director_placement(&other, legacy).unwrap();
@@ -1630,7 +1617,7 @@ mod tests {
         }
 
         #[test]
-        fn launch_preflight_rejects_unverified_ancestry_session_or_pane_before_naming() {
+        fn launch_preflight_rejects_unverified_ancestry_session_or_pane_before_window_read() {
             let (_dir, mut conn) = database();
             let (_other_dir, mut other) = database();
             let launch = Launch::new(&conn);
@@ -1673,12 +1660,12 @@ mod tests {
         }
 
         struct Probe {
+            backend: MuxBackend,
             launch: Rc<Launch>,
             replies: Rc<FakeRunner>,
             observer: Rc<Connection>,
             cause: &'static str,
             limit: Cell<Duration>,
-            timed: bool,
         }
 
         impl CommandRunner for Probe {
@@ -1687,16 +1674,11 @@ mod tests {
             }
 
             fn run(&self, argv: &[String]) -> Result<String, RunError> {
-                if self.timed {
-                    assert!(self.replies.run_argvs().len() < 2);
-                }
+                assert!(self.replies.run_argvs().len() < 2);
                 self.replies.run(argv)
             }
 
             fn run_for(&self, argv: &[String], timeout: Duration) -> Result<String, RunError> {
-                if !self.timed {
-                    return self.replies.run_for(argv, timeout);
-                }
                 let error = self.observer.execute_batch("BEGIN IMMEDIATE").unwrap_err();
                 assert_eq!(error.sqlite_error_code(), Some(DatabaseBusy));
                 assert!(timeout <= self.limit.replace(timeout), "{}", self.cause);
@@ -1707,14 +1689,24 @@ mod tests {
                     self.limit.set(timeout - delay);
                     std::thread::sleep(delay);
                 }
-                match (index, self.cause) {
-                    (3, "rename denied") => {
+                match (index, self.cause, self.backend) {
+                    (3, "read denied", _) => {
                         let stderr = self.cause.into();
                         return Err(RunError::Failed { stderr });
                     }
-                    (4, "timed out") => return Err(RunError::Timeout),
-                    (5, "context changed") => return Ok("main|@2|%5\n".into()),
-                    (5, "launch identity changed") => self.launch.stop_native(),
+                    (3, "timed out", _) => return Err(RunError::Timeout),
+                    (3, "malformed label reply", MuxBackend::Tmux) => return Ok("@1\n".into()),
+                    (3, "wrong window", MuxBackend::Tmux) => return Ok("@2|inherited\n".into()),
+                    (3, "malformed label reply", MuxBackend::Herdr) => {
+                        return Ok(herdr_envelope(json!({"tab":{"tab_id":"w4:t1","label":17}})));
+                    }
+                    (3, "wrong window", MuxBackend::Herdr) => {
+                        return Ok(herdr_envelope(
+                            json!({"tab":{"tab_id":"w4:t2","label":"inherited"}}),
+                        ));
+                    }
+                    (4, "context changed", _) => return Ok("main|@2|%5\n".into()),
+                    (4, "launch identity changed", _) => self.launch.stop_native(),
                     _ => {}
                 }
                 Ok(reply)

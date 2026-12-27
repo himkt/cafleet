@@ -27,12 +27,12 @@ private def databaseContext (inv : Invocation) : String :=
 def openInvocation (host : CommonHost) (inv : Invocation) (selected : Config.Settings) :
     Execution Unit := do
   try
-    let path ← appResult (Storage.databasePath selected.databaseURL)
+    let path ← appResult (Config.databasePath selected.databaseURL)
     request "inspect database" [host.resolvePath path]
     let observed ← databaseEvidence host path
     let preflight ← appResult (← preflightDatabase path host.release.version observed)
     appResult (requireCurrentDatabase path preflight)
-    request "open database" [host.resolvePath (Storage.plainFilename path)]
+    request "open database" [host.resolvePath (Config.sqliteFilename path)]
     let live ← appResult (← classifyLiveDatabase path host.release.version .readWrite true observed)
     appResult (requireCurrentDatabase path live)
   catch failure =>
@@ -97,10 +97,6 @@ def prepareDispatch (host : CommonHost) (inv : Invocation) : Execution PreparedI
     return .database { inv with arguments := args ++ [("<COMMAND>", .text body)] } selected
   return .database inv selected
 
-def prepareInvocation (host : CommonHost) (inv : Invocation) : Execution Invocation := do
-  match ← prepareDispatch host inv with
-  | .launch inv | .press inv _ | .database inv _ => pure inv
-
 inductive MessageStatementFailure where
   | rolledBack (cause : Broker.Error)
   | active (cause : Broker.Error) (cleanup : Except Broker.Error Unit)
@@ -129,7 +125,7 @@ private def requireMessageStatement (evidence : MessageEvidence) : Execution Uni
 
 private def readPublicMessageSelected (host : CommonHost) (selected : Config.Settings)
     (rows : Storage.Rows) (id : Int) : Execution Storage.Message := do
-  let path ← appResult (Storage.databasePath selected.databaseURL)
+  let path ← appResult (Config.databasePath selected.databaseURL)
   let database ← databaseEvidence host path
   match database.messageReads.filter (fun entry => entry.1 == id) with
   | [] => brokerResult (Broker.showMessage rows id)
@@ -183,7 +179,7 @@ private def messageCommandWithRead (host : CommonHost) (evidence : MessageEviden
         pure (Broker.finish db (.ok update) commit)
     modify fun state => { state with storage := result.rows }
     let row ← brokerResult result.reply
-    emit host (Formatting.sentMessage (messageRow row) json)
+    emit host (Formatting.sentMessage row.id sender recipient stamp json)
     return 0
   | _ => throw (Failure.missingEvidence "message command routing")
 
@@ -259,7 +255,7 @@ def setupCommandSelected (host : CommonHost) (evidence : SetupEvidence) (inv : I
     Execution Nat := do
   let version := host.release.version
   let _ ← appResult (Config.home host.environment)
-  let path ← appResult (Storage.databasePath database.databaseURL)
+  let path ← appResult (Config.databasePath database.databaseURL)
   let observed ← databaseEvidence host path
   let absolute := host.resolvePath path
   if let some parent := setupParent path then
@@ -268,7 +264,7 @@ def setupCommandSelected (host : CommonHost) (evidence : SetupEvidence) (inv : I
   request "inspect database" [absolute]
   let preflight ← appResult (← preflightDatabase path version observed)
   if preflight == .incompatible then throw (storageFailure (.incompatible path))
-  request "open database for setup" [host.resolvePath (Storage.plainFilename path)]
+  request "open database for setup" [host.resolvePath (Config.sqliteFilename path)]
   let schemaStatus ← appResult (← classifyLiveDatabase path version .create false observed)
   let initialized ← match schemaStatus with
     | .current => pure false
@@ -320,10 +316,10 @@ def rejectSyntax (host : CommonHost) (diagnostic : Diagnostic) : Execution Nat :
       emitStderr (Formatting.parseError headline).toUTF8
     return 2
 
-attribute [spec_entry] settings openInvocation requireDirector prepareInvocation messageCommand
+attribute [spec_entry] settings openInvocation requireDirector prepareDispatch messageCommand
   setupCommand rejectSyntax
 
 end Cli
 
-attribute [guide_entry] Cli.settings Cli.rejectSyntax Cli.requireDirector Cli.prepareInvocation
+attribute [guide_entry] Cli.settings Cli.rejectSyntax Cli.requireDirector Cli.prepareDispatch
   Cli.setupCommand Cli.openInvocation Cli.initializeSetup Cli.messageCommand Cli.readPublicMessage

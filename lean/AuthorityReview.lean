@@ -149,7 +149,7 @@ private def controlOwner : Lifecycle.Ownership :=
     9, 4, .runner, ⟨5, "runner-start"⟩, ⟨1, 6⟩, ⟨1, 7⟩, controlNonce⟩
 
 private def controlRun : Events.Run :=
-  ⟨controlOwner, 2, 1, 1, "codex", some "0.177.3", .running, none, none⟩
+  ⟨controlOwner, 2, 1, 1, "codex", some "0.177.3", .running, none, none, none⟩
 
 private def controlIdentity : String :=
   r#"{"database_identity_json":{"canonical_path":"/cafleet.db","instance_id":"0123456789abcdef0123456789abcdef","device":1,"inode":2},"fleet_id":1,"member_id":2,"director_member_id":1,"run_id":9,"owner_epoch":4,"launch_nonce":"TOKEN"}"#.replace "TOKEN" controlNonce
@@ -180,10 +180,10 @@ example (run : Events.Run) (service : ControlExchange.Service) (exchange : Contr
   cases accepted
 
 private def checkRawHealthExchange : IO Unit := do
-  let header := "{\"protocol_version\":1,\"kind\":\"health\",\"identity\":" ++ controlIdentity ++ "}"
+  let header := "{\"protocol_version\":2,\"kind\":\"health\",\"identity\":" ++ controlIdentity ++ "}"
   let result := "{\"identity\":" ++ controlIdentity ++
     r#","runner":{"pid":5,"start_identity":"runner-start"},"child":null,"output_seq":0,"observation":null,"message_delivery":null}"#
-  let reply := "{\"protocol_version\":1,\"result\":" ++ result ++ "}"
+  let reply := "{\"protocol_version\":2,\"result\":" ++ result ++ "}"
   let wire : ControlFrame.Conversation :=
     ⟨frameBytes header.toUTF8, frameBytes reply.toUTF8, 10, 1, 1, 4, none, none⟩
   let health : ControlExchange.Service := .health ⟨4, controlOwner.process, none, 0, .null, .null⟩
@@ -217,9 +217,9 @@ private def checkRawHealthExchange : IO Unit := do
     throw <| IO.userError "health reply prefix reached the client before the service observation"
 
 private def checkRawReceiptExchange : IO Unit := do
-  let request := "{\"protocol_version\":1,\"kind\":\"receipt\",\"identity\":" ++ controlIdentity ++
+  let request := "{\"protocol_version\":2,\"kind\":\"receipt\",\"identity\":" ++ controlIdentity ++
     r#","expires_at_mono_ns":6000000000,"action":"query","operation_key":"never-inserted"}"#
-  let reply := r#"{"protocol_version":1,"result":{"kind":"receipt","receipt":{"status":"missing","input_id":null,"submission":null}}}"#
+  let reply := r#"{"protocol_version":2,"result":{"kind":"receipt","receipt":{"status":"missing","input_id":null}}}"#
   let wire := timedInputWire request reply
   let scenario : Runner.Scenario := ⟨.member, .codex, controlOwner, 2, 1, 8, 80⟩
   let key : Runner.OperationKey := ⟨controlOwner.database, 9, "never-inserted"⟩
@@ -238,12 +238,14 @@ private def checkRawReceiptExchange : IO Unit := do
   expectDecision "receiver deadline caps the exact runtime query budget" accepted.receiverDeadline 5001000000
   let duplicate := reply.replace "\"input_id\":null" "\"input_id\":null,\"input_id\":null"
   rejectExchange "duplicate nested receipt field" controlRun service { wire with reply := frameBytes duplicate.toUTF8 }
+  let legacy := reply.replace "\"input_id\":null" "\"input_id\":null,\"submission\":null"
+  rejectExchange "extra receipt submission field" controlRun service { wire with reply := frameBytes legacy.toUTF8 }
   rejectExchange "receiver at exact monotonic expiration" controlRun service
     { wire with receiver := some ⟨1000000, 6000000000, 1000000⟩ }
   let unrelated := request.replace "never-inserted" "another-operation"
   rejectExchange "receipt service is for a different operation" controlRun service
     { wire with request := frameBytes unrelated.toUTF8 }
-  let received := r#"{"protocol_version":1,"result":{"kind":"receipt","receipt":{"status":"present","input_id":1,"submission":{"status":"queued","input_id":1,"stage":"zero_bytes","output_seq":null,"reason":null,"delivery":{"status":"queued","method":null,"reason":null}}}}}"#
+  let received := r#"{"protocol_version":2,"result":{"kind":"receipt","receipt":{"status":"present","input_id":1}}}"#
   rejectExchange "well-formed present receipt differs from a missing durable result" controlRun service
     { wire with reply := frameBytes received.toUTF8 }
 
@@ -251,9 +253,9 @@ private def checkRawReceiptExchange : IO Unit := do
 #eval checkRawReceiptExchange
 
 private def rawQueuedSubmission : IO (Runner.Scenario × Runner.Turn × String × ControlFrame.Conversation) := do
-  let request := "{\"protocol_version\":1,\"kind\":\"submit_prompt\",\"identity\":" ++ controlIdentity ++
-    r#","expires_at_mono_ns":6000000000,"operation_key":"prompt:queued","input_kind":"prompt","literal":"hello"}"#
-  let reply := r#"{"protocol_version":1,"result":{"kind":"submission","submission":{"status":"queued","input_id":1,"stage":"zero_bytes","output_seq":null,"reason":"composer_geometry_unavailable","delivery":{"status":"queued","method":null,"reason":"composer_geometry_unavailable"}}}}"#
+  let request := "{\"protocol_version\":2,\"kind\":\"submit_prompt\",\"identity\":" ++ controlIdentity ++
+    r#","expires_at_mono_ns":6000000000,"operation_key":"prompt:queued","literal":"hello"}"#
+  let reply := r#"{"protocol_version":2,"result":{"kind":"submission","submission":{"status":"queued","input_id":1,"stage":"zero_bytes","output_seq":null,"reason":"composer_geometry_unavailable","delivery":{"status":"queued","method":null,"reason":"composer_geometry_unavailable"}}}}"#
   let wire := timedInputWire request reply
   let scenario : Runner.Scenario := ⟨.member, .codex, controlOwner, 2, 1, 8, 80⟩
   let payload : Runner.Submission := ⟨"prompt:queued", .prompt, "hello", 5001⟩
@@ -274,6 +276,12 @@ private def checkRawSubmissionExchange : IO Unit := do
   let service : ControlExchange.Service := .runner scenario [] [] [(turn, [])]
   let _ ← succeed "raw submission is queued with the admitted literal and deadline"
     (ControlExchange.run controlRun service (framedExchange wire))
+  let legacyRequest := request.replace "\"protocol_version\":2" "\"protocol_version\":1"
+  rejectExchange "incompatible request reaches no submission dispatch" controlRun service
+    { wire with request := frameBytes legacyRequest.toUTF8 }
+  let legacyReply := r#"{"protocol_version":1,"result":{"kind":"submission","submission":{"status":"queued","input_id":1,"stage":"zero_bytes","output_seq":null,"reason":"composer_geometry_unavailable","delivery":{"status":"queued","method":null,"reason":"composer_geometry_unavailable"}}}}"#
+  rejectExchange "incompatible reply cannot acknowledge the admitted submission" controlRun service
+    { wire with reply := frameBytes legacyReply.toUTF8 }
   let otherLiteral := request.replace "\"hello\"" "\"changed\""
   rejectExchange "well-formed raw submission substitutes a different literal" controlRun service
     { wire with request := frameBytes otherLiteral.toUTF8 }
@@ -302,7 +310,7 @@ private def checkConflictingSubmission : IO Unit := do
   expectDecision "conflict records no PTY writes" after.writes before.writes
   let wire := { original with
     request := frameBytes (request.replace "\"hello\"" "\"changed\"").toUTF8
-    reply := frameBytes r#"{"protocol_version":1,"error":"conflicting input operation key reuse"}"#.toUTF8
+    reply := frameBytes r#"{"protocol_version":2,"error":"conflicting input operation key reuse"}"#.toUTF8
     firstHeaderAt := 2000000, requestCompleteAt := 2000000, repliedAt := 3000000
     receiver := some ⟨2000000, 2000000, 2000000⟩ }
   let service : ControlExchange.Service := .runner scenario [] [(queued, [])] [(turn, [])]
@@ -311,7 +319,7 @@ private def checkConflictingSubmission : IO Unit := do
   let .remoteError cause := result.reply | throw <| IO.userError "conflicting key must return a remote error"
   expectDecision "remote conflict text" cause "conflicting input operation key reuse"
   rejectExchange "conflict cannot substitute a different remote error" controlRun service
-    { wire with reply := frameBytes r#"{"protocol_version":1,"error":"different error"}"#.toUTF8 }
+    { wire with reply := frameBytes r#"{"protocol_version":2,"error":"different error"}"#.toUTF8 }
 
 private def checkSenderAfterReceiver : IO Unit := do
   let (scenario, turn, _, wire) ← rawQueuedSubmission
@@ -403,8 +411,8 @@ private def checkSplitControlOrdering : IO Unit := do
 
 private def checkRawShutdownExchange : IO Unit := do
   let prepared := { controlRun with status := .prepared }
-  let request := "{\"protocol_version\":1,\"kind\":\"shutdown\",\"identity\":" ++ controlIdentity ++ "}"
-  let reply := r#"{"protocol_version":1,"result":{"native_exit":null,"cleanup_state":"complete","diagnostics":[]}}"#
+  let request := "{\"protocol_version\":2,\"kind\":\"shutdown\",\"identity\":" ++ controlIdentity ++ "}"
+  let reply := r#"{"protocol_version":2,"result":{"native_exit":null,"cleanup_state":"complete","diagnostics":[]}}"#
   let wire : ControlFrame.Conversation :=
     ⟨frameBytes request.toUTF8, frameBytes reply.toUTF8, 10, 1, 1, 4, none, none⟩
   let evidence : ControlExchange.Shutdown :=
@@ -431,9 +439,9 @@ private def checkRawShutdownExchange : IO Unit := do
     (.shutdown { evidence with child := some ⟨6, "child-start"⟩ }) wire
 
 private def checkRawPermissionExchange : IO Unit := do
-  let request := ("{\"protocol_version\":1,\"kind\":\"permission_respond\",\"identity\":" ++ controlIdentity ++
+  let request := ("{\"protocol_version\":2,\"kind\":\"permission_respond\",\"identity\":" ++ controlIdentity ++
     r#","expires_at_mono_ns":6000000000,"interaction_id":3,"event_id":27,"director_member_id":1,"expected_run_id":9,"expected_owner_epoch":4,"request_token":"TOKEN","decision":"allow"}"#).replace "TOKEN" controlNonce
-  let reply := r#"{"protocol_version":1,"result":{"kind":"permission_response","response":{"status":"accepted","member_id":2,"run_id":9,"owner_epoch":4,"interaction_id":3,"event_id":27,"decision":"allow","choice":null,"stage":"submitted","output_seq":1,"reason":null}}}"#
+  let reply := r#"{"protocol_version":2,"result":{"kind":"permission_response","response":{"status":"accepted","member_id":2,"run_id":9,"owner_epoch":4,"interaction_id":3,"event_id":27,"decision":"allow","choice":null,"stage":"submitted","output_seq":1,"reason":null}}}"#
   let wire := timedInputWire request reply
   let database ← succeed "canonical permission owner database"
     (Lifecycle.databaseIdentityPreimage controlOwner.database)

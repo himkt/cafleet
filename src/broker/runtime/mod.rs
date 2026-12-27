@@ -397,7 +397,7 @@ stored_enum!(RuntimeCauseKind, "cause.kind", {
     ObserverError => "observer_error", MonitorLost => "monitor_lost",
     RuntimePathMissing => "runtime_path_missing", EventRejected => "event_rejected"
 });
-stored_enum!(NotificationState, "member_runtime_events.notification_state", { Inbox => "inbox", Archived => "archived" });
+stored_enum!(NotificationState, "notification_state", { Inbox => "inbox", Archived => "archived" });
 stored_enum!(ArchiveReason, "member_runtime_events.archive_reason", {
     MemberInactive => "member_inactive", FleetDeleted => "fleet_deleted", DirectorInactive => "director_inactive",
     HeadNotReady => "head_not_ready", DuplicateDelivery => "duplicate_delivery"

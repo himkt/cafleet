@@ -225,11 +225,6 @@ impl Multiplexer for HerdrMultiplexer {
             .transpose()
     }
 
-    fn rename_window(&self, window_id: &str, name: &str) -> Result<(), MultiplexerError> {
-        self.run_json(&self.core.argv(&["herdr", "tab", "rename", window_id, name]))?;
-        Ok(())
-    }
-
     fn window_name(&self, window_id: &str) -> Result<String, MultiplexerError> {
         let result = self.run_json(&self.core.argv(&["herdr", "tab", "get", window_id]))?;
         let tab = &result["tab"];
@@ -802,7 +797,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_names_require_a_matching_id_and_a_structured_rename_reply() {
+    fn tab_names_require_a_matching_id_and_a_structured_read_reply() {
         let (runner, mux) = fixture();
         let label = " agents | left \r\n";
         let tab = |id: &str| reply(json!({"tab":{"tab_id":id,"label":label}}));
@@ -813,7 +808,7 @@ mod tests {
         assert!(mux.window_name(TAB).is_err());
         for invalid in ["ok", r#"{"result":null}"#] {
             runner.respond(Ok(invalid.into()));
-            assert!(mux.rename_window(TAB, "name").is_err(), "{invalid}");
+            assert!(mux.window_name(TAB).is_err(), "{invalid}");
         }
     }
 

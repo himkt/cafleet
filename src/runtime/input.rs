@@ -420,34 +420,6 @@ fn validate_current_event(
     ensure(live, "permission fleet/Director changed")
 }
 
-/// The operation-centred facts an inspected interaction lacks; a question lacks none of them.
-pub(super) fn interaction_missing_evidence(
-    classification: storage::InteractionClass,
-    evidence: &serde_json::Value,
-) -> Result<Vec<MissingEvidence>> {
-    if classification == storage::InteractionClass::Question {
-        storage::validate_evidence(evidence)?;
-        Ok(Vec::new())
-    } else {
-        inspection_missing_evidence(evidence)
-    }
-}
-
-pub(super) fn inspection_missing_evidence(
-    evidence: &serde_json::Value,
-) -> Result<Vec<MissingEvidence>> {
-    storage::validate_evidence(evidence)?;
-    Ok(vec![
-        MissingEvidence::Operation,
-        MissingEvidence::Arguments,
-        MissingEvidence::Cwd,
-        MissingEvidence::Environment,
-        MissingEvidence::Targets,
-        MissingEvidence::Effects,
-        MissingEvidence::ChoiceScope,
-    ])
-}
-
 fn answered_classification(key: &AnswerKey) -> storage::InteractionClass {
     match key {
         AnswerKey::Decision(_) => storage::InteractionClass::PermissionRequest,
@@ -1046,8 +1018,7 @@ impl InputCoordinator {
                     .current_evidence()
                     .ok_or_else(|| error("current inspection observation unavailable"))?
                     .clone();
-                let missing_evidence =
-                    interaction_missing_evidence(interaction.classification, &evidence)?;
+                storage::validate_evidence(&evidence)?;
                 let fresh = match transport.take_input_drain() {
                     Some(proof) => {
                         transport.validate_permission(&proof, deadline)?;
@@ -1167,7 +1138,6 @@ impl InputCoordinator {
                         request_token,
                         output_seq: transport.screen_seq(),
                         evidence,
-                        missing_evidence,
                     },
                 )))
             })();
@@ -1874,24 +1844,6 @@ impl InputCoordinator {
         Ok(())
     }
 
-    fn receipt_projection(&self, operation: &storage::InputOperation) -> Result<SubmissionResult> {
-        self.validate_receipt_cache(operation)?;
-        let mut result = self.result(operation);
-        if self
-            .operations
-            .contains_key(&AttemptKey::Receipt(operation.input_id))
-        {
-            result.stage = self
-                .retained_checkpoint(AttemptKey::Receipt(operation.input_id))?
-                .stage;
-        } else if operation.state == storage::InputState::Settled
-            && operation.disposition != Some(storage::InputDisposition::Submitted)
-        {
-            result.stage = SubmissionStage::Unknown;
-        }
-        Ok(result)
-    }
-
     fn receipt_received(
         &mut self,
         conn: &mut Connection,
@@ -1918,9 +1870,13 @@ impl InputCoordinator {
                     let reply = if let Some(input) = storage::find_input(&tx, self.run.run_id, key)?
                     {
                         input_id = Some(input.input_id);
+                        self.validate_receipt_cache(&input)?;
+                        let attempt = AttemptKey::Receipt(input.input_id);
+                        if self.operations.contains_key(&attempt) {
+                            self.retained_checkpoint(attempt)?;
+                        }
                         InputControlReply::Receipt(ReceiptReply::Present {
                             input_id: input.input_id,
-                            submission: self.receipt_projection(&input)?,
                         })
                     } else {
                         ensure(
@@ -1930,7 +1886,7 @@ impl InputCoordinator {
                             }),
                             "retained input has no durable reservation",
                         )?;
-                        InputControlReply::Receipt(ReceiptReply::Missing)
+                        InputControlReply::Receipt(ReceiptReply::Missing { input_id: () })
                     };
                     check_deadline(self.services.clock.now(), deadline)?;
                     tx.commit()?;
@@ -2297,20 +2253,23 @@ impl InputCoordinator {
                 )?;
                 return self.receipt_received(conn, action, deadline, None);
             }
-            let (input, composer_operation) = match request.operation {
-                InputControlOperation::SubmitPrompt(input) => (input, ComposerOperation::Prompt),
-                InputControlOperation::SubmitExec(input) => (input, ComposerOperation::Exec),
+            let (payload, input_kind, composer_operation) = match request.operation {
+                InputControlOperation::SubmitPrompt(payload) => (
+                    payload,
+                    storage::InputKind::Prompt,
+                    ComposerOperation::Prompt,
+                ),
+                InputControlOperation::SubmitExec(payload) => {
+                    (payload, storage::InputKind::Exec, ComposerOperation::Exec)
+                }
                 _ => unreachable!("serve_input routes only prompt and exec submissions here"),
             };
+            let input = SubmitInput {
+                operation_key: payload.operation_key,
+                input_kind,
+                literal: payload.literal,
+            };
             known_key = Some(input.operation_key.clone());
-            ensure(
-                matches!(
-                    (composer_operation, input.input_kind),
-                    (ComposerOperation::Prompt, storage::InputKind::Prompt)
-                        | (ComposerOperation::Exec, storage::InputKind::Exec)
-                ),
-                "composer submission operation and kind mismatch",
-            )?;
             validate_operation_key(&input.operation_key)?;
             ensure(
                 crate::pane_lock::valid_input(&input.literal),
@@ -6234,12 +6193,22 @@ mod tests {
             reply
         }
 
-        fn prompt(key: &str, literal: &str) -> SubmitInput {
-            SubmitInput {
+        fn prompt(key: &str, literal: &str) -> SubmitPayload {
+            SubmitPayload {
                 operation_key: key.into(),
-                input_kind: InputKind::Prompt,
                 literal: literal.into(),
             }
+        }
+
+        fn prompt_digest(run_id: i64, payload: &SubmitPayload) -> String {
+            storage::input_payload_digest(
+                run_id,
+                &SubmitInput {
+                    operation_key: payload.operation_key.clone(),
+                    input_kind: InputKind::Prompt,
+                    literal: payload.literal.clone(),
+                },
+            )
         }
 
         fn submit_prompt(r: &mut Runner, key: &str, literal: &str) {
@@ -6345,7 +6314,7 @@ mod tests {
                 );
                 assert!(r.child.written.is_empty(), "{name}");
                 let request = prompt(KEY, REPLACEMENT);
-                let digest = storage::input_payload_digest(r.fixture.run.run_id, &request);
+                let digest = prompt_digest(r.fixture.run.run_id, &request);
                 r.submit(InputControlOperation::SubmitPrompt(request));
                 let result = reply(&mut r);
                 let id = result.input_id.unwrap();
@@ -6378,9 +6347,9 @@ mod tests {
                 &mut other,
                 &r.fixture.run.owner(),
                 &storage::NewInput {
-                    payload_digest: storage::input_payload_digest(r.fixture.run.run_id, &input),
+                    payload_digest: prompt_digest(r.fixture.run.run_id, &input),
                     operation_key: input.operation_key,
-                    kind: input.input_kind,
+                    kind: InputKind::Prompt,
                 },
             )
             .unwrap();
@@ -7695,8 +7664,8 @@ mod tests {
                             &owner,
                             &storage::NewInput {
                                 operation_key: request.operation_key.clone(),
-                                kind: request.input_kind,
-                                payload_digest: storage::input_payload_digest(run.run_id, &request),
+                                kind: InputKind::Prompt,
+                                payload_digest: prompt_digest(run.run_id, &request),
                             },
                             Some("composer_busy"),
                         )
@@ -8362,9 +8331,8 @@ mod tests {
         }
 
         fn prompt(key: &str) -> InputControlOperation {
-            InputControlOperation::SubmitPrompt(SubmitInput {
+            InputControlOperation::SubmitPrompt(SubmitPayload {
                 operation_key: key.into(),
-                input_kind: storage::InputKind::Prompt,
                 literal: "ordinary fixture".into(),
             })
         }
@@ -9057,17 +9025,9 @@ mod tests {
             }
         }
 
-        fn present(r: &mut Runner, key: &str, id: i64) -> SubmissionResult {
-            let ReceiptReply::Present {
-                input_id,
-                submission,
-            } = receipt(r, query(key)).unwrap()
-            else {
-                panic!("receipt must remain present");
-            };
-            assert_eq!(input_id, id);
-            assert_eq!(submission.input_id, Some(id));
-            submission
+        fn present(r: &mut Runner, key: &str, id: i64) {
+            assert!(matches!(receipt(r, query(key)).unwrap(),
+                ReceiptReply::Present { input_id } if input_id == id));
         }
 
         #[test]
@@ -9085,10 +9045,7 @@ mod tests {
             quiet(&mut r);
             assert!(r.transport.snapshot().screen_seq > seq);
             let changes = r.fixture.conn.total_changes();
-            let submission = present(&mut r, key, id);
-            assert_eq!(submission.status, SubmissionStatus::Uncertain);
-            assert_eq!(submission.stage, SubmissionStage::ZeroBytes);
-            assert_eq!(submission.output_seq, None);
+            present(&mut r, key, id);
             assert_eq!(
                 r.coordinator
                     .retained_checkpoint(attempt)
@@ -9117,6 +9074,21 @@ mod tests {
             ).unwrap();
             let changed = receipt(&mut r, query(key)).err().unwrap();
             assert!(changed.message().contains("receipt cache identity changed"));
+            r.fixture
+                .conn
+                .execute(
+                    "DELETE FROM member_input_operations WHERE input_id=?1",
+                    [id],
+                )
+                .unwrap();
+            let orphaned = receipt(&mut r, query(key))
+                .err()
+                .expect("the retained input requires a durable reservation");
+            assert!(
+                orphaned
+                    .message()
+                    .contains("retained input has no durable reservation")
+            );
             assert!(r.child.written.is_empty());
         }
 
@@ -9189,15 +9161,8 @@ mod tests {
             );
             assert_eq!(r.fixture.conn.total_changes(), changes);
             assert_eq!(storage::get_input(&r.fixture.conn, id).unwrap(), settled);
-            for (stage, output_seq) in [
-                (SubmissionStage::Partial, Some(point.output_seq)),
-                (SubmissionStage::Unknown, None),
-            ] {
-                let view = present(&mut r, key, id);
-                assert_eq!(
-                    (view.status, view.stage, view.output_seq),
-                    (SubmissionStatus::Rejected, stage, output_seq)
-                );
+            for retained in [true, false] {
+                present(&mut r, key, id);
                 let mut changed = prompt(key);
                 let InputControlOperation::SubmitPrompt(ref mut request) = changed else {
                     panic!("expected an ordinary prompt");
@@ -9214,7 +9179,7 @@ mod tests {
                 );
                 assert_eq!(storage::get_input(&r.fixture.conn, id).unwrap(), settled);
                 assert_eq!(r.child.written, b"ord");
-                if output_seq.is_some() {
+                if retained {
                     let retired = receipt(&mut r, ReceiptAction::Retire { input_id: id }).unwrap();
                     assert!(
                         matches!(retired, ReceiptReply::Retired { input_id } if input_id == id)

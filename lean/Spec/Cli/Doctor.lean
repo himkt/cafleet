@@ -1,4 +1,5 @@
 import Spec.Cli.Execution
+import Spec.DirectorStatus
 import Spec.Multiplexer
 
 namespace Cli.Doctor
@@ -332,10 +333,6 @@ private def deliveryDatabase (host : CommonHost) (evidence : Evidence) (explicit
 def gapExpired (now : Int) (since : String) : Except Storage.Error Bool := do
   pure (now - (← Storage.parseAgeTimestamp since) > 30000000000)
 
-def sampleFresh (now : Int) (observedAt : String) : Except Storage.Error Bool := do
-  let stamp ← Storage.parseAgeTimestamp observedAt
-  pure (stamp ≤ now && now - stamp ≤ 5000000000)
-
 private def memberGeometry (run : MemberRun) (observation : Option Health) : Status × String :=
   match observation.bind Health.geometry with
   | none => (.info, s!"run={run.run} geometry=unavailable")
@@ -487,7 +484,7 @@ private def selectDirectors (rows : Storage.Rows) (evidence : Evidence) :
     if (← (Storage.memberStatus member.status).mapError storedDetail) != .active then continue
     let some raw := rows.placements.find? (·.member == director)
       | throw s!"fleet {fleet.id} has no recorded Director placement; re-create the fleet with 'cafleet fleet create'."
-    let placement ← (Storage.decodePlacement raw).mapError storedDetail
+    let placement ← (Storage.decodePlacement member raw).mapError storedDetail
     let some pane := placement.pane | continue
     discard (Backend.stored placement.agent)
     let mut verified := none
@@ -584,7 +581,7 @@ def directorChecks (host : CommonHost) (evidence : Evidence) (explicit : Option 
   Cli.request "Director delivery status within 150 ms" [toString target.fleet, binding.identity.session]
   let fresh ← match binding.observedAt with
     | none => pure false
-    | some stamp => storageResult (sampleFresh probe.wallNow stamp)
+    | some stamp => storageResult (DirectorStatus.freshAt probe.wallNow stamp)
   let (status, detail) ← appResult (directorRead host evidence explicit binding probe fresh)
   let (geometryStatus, geometryDetail) := directorGeometry target (if fresh then binding.geometry else none)
   pure [mk "delivery" status detail, mk "geometry" geometryStatus geometryDetail]
@@ -839,19 +836,8 @@ def execute (host : Cli.CommonHost) (evidence : Evidence) (inv : Cli.Invocation)
   let settings ← appResult (Config.selectDatabase host.environment host.release.version inv.databaseUrl)
   executeSelected host evidence inv settings
 
-theorem sampleFresh_inclusive (now : Int) (stamp : String)
-    (h : Storage.parseAgeTimestamp stamp = .ok (now - 5000000000)) :
-    sampleFresh now stamp = .ok true := by
-  unfold sampleFresh
-  rw [h]
-  change Except.ok (decide (now - 5000000000 ≤ now) &&
-    decide (now - (now - 5000000000) ≤ 5000000000)) = Except.ok true
-  have chronological : now - 5000000000 ≤ now := by omega
-  have withinWindow : now - (now - 5000000000) ≤ 5000000000 := by omega
-  simp [chronological, withinWindow]
-
-attribute [spec_entry] terminalColor render multiplexerChecks gapExpired sampleFresh
-  sampleFresh_inclusive validateMemberReply memberChecks directorChecks parseProbe backendChecks
+attribute [spec_entry] terminalColor render multiplexerChecks gapExpired
+  validateMemberReply memberChecks directorChecks parseProbe backendChecks
   gather execute
 
 end Cli.Doctor
@@ -859,4 +845,4 @@ end Cli.Doctor
 attribute [guide_entry] Cli.Doctor.execute Cli.Doctor.gather Cli.Doctor.render
   Cli.Doctor.terminalColor Cli.Doctor.multiplexerChecks Cli.Doctor.backendChecks
   Cli.Doctor.parseProbe Cli.Doctor.validateMemberReply Cli.Doctor.memberChecks Cli.Doctor.gapExpired
-  Cli.Doctor.directorChecks Cli.Doctor.sampleFresh Cli.Doctor.sampleFresh_inclusive
+  Cli.Doctor.directorChecks

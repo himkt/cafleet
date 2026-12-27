@@ -276,7 +276,8 @@ pub(super) fn placement_of(
     use rusqlite::OptionalExtension;
     conn.query_row(
         &format!(
-            "SELECT {} FROM member_placements p WHERE member_id=?1",
+            "SELECT {} FROM member_placements p
+             JOIN members m USING (member_id) WHERE p.member_id=?1",
             crate::broker::PLACEMENT_COLUMNS
         ),
         [member_id],

@@ -79,22 +79,28 @@ structure Message where
   text : String
   deriving Repr
 
-def message (row : Message) (json : Bool) : Result :=
-  if json then .json (.obj [("message", .obj [
-    ("message_id", .num (Lean.JsonNumber.fromInt row.messageId)),
-    ("from_member_id", .num (Lean.JsonNumber.fromInt row.fromMemberId)),
-    ("to_member_id", .num (Lean.JsonNumber.fromInt row.toMemberId)),
-    ("created_at", .str row.createdAt),
-    ("status_state", .str row.statusState),
-    ("status_timestamp", .str row.statusTimestamp),
-    ("text", .str row.text)])])
-  else
-    .text s!"[{row.messageId} | from:{row.fromMemberId} | {row.statusTimestamp}]\n{truncateScalars 200 row.text}"
+private def messageFields (id sender recipient : Int) (createdAt state timestamp : String) :
+    List (String × Wire.Value) :=
+  [("message_id", .num (Lean.JsonNumber.fromInt id)),
+    ("from_member_id", .num (Lean.JsonNumber.fromInt sender)),
+    ("to_member_id", .num (Lean.JsonNumber.fromInt recipient)),
+    ("created_at", .str createdAt), ("status_state", .str state), ("status_timestamp", .str timestamp)]
 
-def sentMessage (row : Message) (json : Bool) : Result :=
-  match message row json with
-  | .text value => .text ("Message sent.\n" ++ value)
-  | result => result
+private def messageHeader (id sender : Int) (timestamp : String) : String :=
+  s!"[{id} | from:{sender} | {timestamp}]"
+
+def message (row : Message) (json : Bool) : Result :=
+  if json then
+    let fields := messageFields row.messageId row.fromMemberId row.toMemberId
+      row.createdAt row.statusState row.statusTimestamp
+    .json (.obj [("message", .obj (fields ++ [("text", .str row.text)]))])
+  else
+    .text (messageHeader row.messageId row.fromMemberId row.statusTimestamp ++ "\n" ++
+      truncateScalars 200 row.text)
+
+def sentMessage (id sender recipient : Int) (stamp : String) (json : Bool) : Result :=
+  if json then .json (.obj [("message", .obj (messageFields id sender recipient stamp "queued" stamp))])
+  else .text ("Message sent.\n" ++ messageHeader id sender stamp)
 
 def runtimeNotification (messageId observed director : Int)
     (createdAt statusState statusTimestamp : String) (event : Wire.Value)
@@ -432,11 +438,11 @@ def quoteText (text : String) : String := Id.run do
   return out.push '"'
 
 attribute [spec_entry] render applicationError parseError finish output doctor message sentMessage
-  runtimeNotification doctorDetail shellWord stripAnsi quoteText truncateScalars
+  runtimeNotification doctorDetail shellWord stripCsi stripAnsi quoteText truncateScalars
 
 end Formatting
 
 attribute [guide_entry] Formatting.render Formatting.message Formatting.sentMessage
   Formatting.truncateScalars Formatting.applicationError Formatting.parseError Formatting.finish
   Formatting.doctor Formatting.doctorDetail Formatting.shellWord Formatting.runtimeNotification
-  Formatting.stripAnsi Formatting.quoteText Formatting.output
+  Formatting.stripCsi Formatting.stripAnsi Formatting.quoteText Formatting.output

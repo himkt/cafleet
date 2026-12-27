@@ -323,7 +323,7 @@ Sources: [OpenCode Go models endpoint](https://opencode.ai/inference/go/v1/model
 
 1. Launch the Director with `cafleet launch -- opencode mini --standalone` from the project directory. Use the default agent and a frontend that meets the Director minimum version.
 2. The operator manages the goal with `/cafleet-goal <objective>` and its `pause`, `resume`, `clear` and `status` subcommands; `cafleet_goal_status` also reports it.
-3. Report each step toward an active goal with `cafleet_goal_progress`; finish with `cafleet_goal_complete`.
+3. Report progress with `cafleet_goal_progress` and finish with `cafleet_goal_complete`. Each Goal tool takes `director_id` and an optional `database_url`.
 
 After a restart, the session's next event restores an active goal.
 

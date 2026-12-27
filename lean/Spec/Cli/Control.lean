@@ -378,26 +378,17 @@ def dispatchMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) 
   let submitted := reply.status == .accepted
   if inv.flag "--json" then
     let body := [("member_id", number id), ("pane_id", .str target.paneId)] ++
-      (if exec then [("coding_agent", .str m.placement.agent), ("command", .str literal)]
-        else [("text", .str literal)]) ++
+      (if exec then [("coding_agent", .str m.placement.agent)] else []) ++
       [("input_id", nullable count reply.inputId), ("delivery", deliveryValue delivery)]
     emit host (.json (.obj body))
   else
     let line := match exec, submitted with
       | true, true => s!"Dispatched native command to member {id} ({target.paneId}). Inspect the pane for its result."
       | true, false => s!"Queued native command for member {id} ({target.paneId})."
-      | false, true => s!"Sent prompt {Formatting.quoteText literal} to member {m.member.name} ({target.paneId})."
+      | false, true => s!"Sent prompt to member {m.member.name} ({target.paneId})."
       | false, false => s!"Queued prompt for member {id} ({target.paneId})."
     emit host (.text (line ++ deliveryLines delivery reply.inputId inv.databaseUrl))
   return 0
-
-private def canonicalKey : Multiplexer.Key → String
-  | .literal c => String.singleton c
-  | .named "BSpace" _ => "Backspace"
-  | .named name _ => name
-  | .fn n => s!"F{n}"
-  | .ctrl c => s!"Ctrl+{c}"
-  | .shiftTab => "Shift+Tab"
 
 def pressDiagnostic (id : Int) (started : Bool) : String :=
   if started then
@@ -471,8 +462,9 @@ private def pressMemberAt (host : CommonHost) (evidence : Evidence) (inv : Invoc
           throw (Failure.missingEvidence "press placement reread precedes pane lock acquisition")
         if checkedAt >= observed.deadline then
           throw (Failure.app "operation exceeded its deadline")
+        let lockedStatus ← storageResult (Storage.memberStatus locked.member.status)
         unless locked.member.id == id && locked.member.fleet == m.member.fleet &&
-            locked.status == .active && locked.placement == m.placement do
+            lockedStatus == .active && locked.placement == m.placement do
           throw (Failure.app s!"member {id} placement changed while acquiring pane input")
         let expected : Multiplexer.Context := ⟨m.placement.session, target.windowId, target.paneId⟩
         let quoteExtra := fun character =>
@@ -482,8 +474,9 @@ private def pressMemberAt (host : CommonHost) (evidence : Evidence) (inv : Invoc
         appResult (verified.mapError (·.render))
         request "revalidate active press member" [toString id]
         let current ← appResult observed.revalidated
+        let currentStatus ← storageResult (Storage.memberStatus current.member.status)
         if current.member.id != id || current.member.fleet != m.member.fleet || current.kind != m.kind ||
-            current.status != .active || current.placement != m.placement then
+            currentStatus != .active || current.placement != m.placement then
           throw (Failure.app s!"member {id} placement changed before key dispatch")
         appResult (Multiplexer.Lock.checkBinding path path observed.descriptorIdentity observed.namedIdentity)
         if observed.dispatchAt < verifiedAt then
@@ -517,13 +510,10 @@ private def pressMemberAt (host : CommonHost) (evidence : Evidence) (inv : Invoc
   | .notStarted cause => throw (Failure.app cause (pressDiagnostic id false))
   | .startedFailure cause => throw (Failure.app cause (pressDiagnostic id true))
   | .acknowledged => pure ()
-  let rendered := Value.arr (keys.map (fun key => .str (canonicalKey key)))
   if inv.flag "--json" then
-    emit host (.json (.obj [("member_id", number id), ("pane_id", .str pressedPane.paneId),
-      ("keys", rendered), ("status", .str "acknowledged")]))
+    emit host (.json (.obj [("member_id", number id), ("pane_id", .str pressedPane.paneId)]))
   else
-    let array ← appResult (Wire.encode rendered)
-    emit host (.text s!"Acknowledged keys {array} for member {id} ({pressedPane.paneId}).")
+    emit host (.text s!"Acknowledged keys for member {id} ({pressedPane.paneId}).")
   return 0
 
 def pressMemberPrepared (host : CommonHost) (evidence : Evidence) (inv : Invocation)
@@ -549,8 +539,7 @@ def captureMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) :
   let argv ← appResult ((Multiplexer.captureArgs server target.paneId lines).mapError ("capture failed: " ++ ·))
   request "capture pane" argv
   let raw ← appResult (observed.captured.mapError ("capture failed: " ++ ·))
-  let window := Multiplexer.captureWindow raw lines.toNat
-  let content := if inv.flag "--ansi" then window else Formatting.stripAnsi window
+  let content := Formatting.stripAnsi (Multiplexer.captureWindow raw lines.toNat)
   if inv.flag "--json" then
     emit host (.json (.obj [("member_id", number id), ("pane_id", .str target.paneId),
       ("lines", number lines), ("content", .str content), ("captured_at", .str host.wallTime.stamp)]))
@@ -918,6 +907,8 @@ def permissionResponsePresentation (a : Permission.Association) (key : Permissio
 def permissionInspectionPresentation (observed : PermissionEvidence) (a : Permission.Association)
     (live : Permission.Observation) (track : Permission.Detection.Track)
     (inspection : Permission.Inspection) (json : Bool) : Except String Formatting.Result := do
+  let some opening := observed.event.state.interactions.find? (fun interaction => interaction.id == a.interaction)
+    | throw "missing durable permission interaction"
   let (visibility, classification) := track.inspectionDisplay
   let decisions := inspection.keys.filterMap (fun key => (permissionKey key).1)
   let ids := inspection.keys.filterMap (fun key => (permissionKey key).2)
@@ -930,7 +921,8 @@ def permissionInspectionPresentation (observed : PermissionEvidence) (a : Permis
   if tested then
     let permission := classification == some "permission_request" && !decisions.isEmpty && choices.isEmpty
     let question := classification == some "question" && decisions.isEmpty && !choices.isEmpty
-    unless visibility == "visible" && (permission || question) &&
+    unless visibility == "visible" && classification == some opening.classification.text &&
+        (permission || question) &&
         inspection.token.all Permission.tokenValid && inspection.reason.isNone do
       throw "invalid tested control inspection"
   else
@@ -938,11 +930,6 @@ def permissionInspectionPresentation (observed : PermissionEvidence) (a : Permis
       throw "invalid unknown control inspection"
   unless inspection.rule.all (fun rule => !blank rule && rule.utf8ByteSize ≤ 256) do
     throw "invalid control answer rule ID"
-  let opening := observed.event.state.interactions.find? (fun interaction => interaction.id == a.interaction)
-  let permission := classification == some "permission_request" ||
-    (classification.isNone && opening.any (fun interaction => interaction.classification == .permissionRequest))
-  let missing := if permission then
-    ["operation", "arguments", "cwd", "environment", "targets", "effects", "choice_scope"] else []
   Events.validateEvidence a.owner.backend observed.metadata
   let ruleMatches := match live.screen with
     | .request r => observed.metadata.ruleId == r.rule
@@ -951,6 +938,8 @@ def permissionInspectionPresentation (observed : PermissionEvidence) (a : Permis
   if !ruleMatches || observed.metadata.nativeVersion != observed.event.state.run.nativeVersion ||
       observed.metadata.screenSeq.toNat != live.outputSeq then
     throw "current inspection observation unavailable"
+  let missing := if opening.classification == .question then [] else
+    ["operation", "arguments", "cwd", "environment", "targets", "effects", "choice_scope"]
   if json then
     return .json (.obj [("request", .obj [("event_id", count a.event), ("message_id", count a.message),
       ("member_id", count a.member), ("fleet_id", count a.fleet), ("director_member_id", count a.director),
@@ -1150,9 +1139,9 @@ def permissionCommand (host : CommonHost) (evidence : Evidence) (inv : Invocatio
 
 def runMemberSelected (host : CommonHost) (evidence : Evidence) (inv : Invocation)
     (selected : Config.Settings) : Execution Nat := do
-  let selectedPath ← appResult (Storage.databasePath selected.databaseURL)
+  let selectedPath ← appResult (Config.databasePath selected.databaseURL)
   let absolute := host.resolvePath selectedPath
-  request "open database" [host.resolvePath (Storage.plainFilename selectedPath)]
+  request "open database" [host.resolvePath (Config.sqliteFilename selectedPath)]
   let some database := host.database.find? (fun observation => observation.path == absolute)
     | throw (Failure.missingEvidence s!"database {absolute}")
   let live ← appResult (← classifyLiveDatabase selectedPath host.release.version .create false database)
@@ -1300,9 +1289,9 @@ def execute (host : CommonHost) (evidence : Evidence) (inv : Invocation) : Execu
           (if inv.command == .inputReconcile then contextLine none none (some id) else ""))
     let row ← if inv.command == .inputReconcile then do
       let selected ← appResult (Config.selectDatabase host.environment host.release.version inv.databaseUrl)
-      let path ← appResult (Storage.databasePath selected.databaseURL)
+      let path ← appResult (Config.databasePath selected.databaseURL)
       let caller ← inv.requiredInteger "--from-member-id"
-      unless run.owner.database.canonicalPath == host.resolvePath (Storage.plainFilename path) &&
+      unless run.owner.database.canonicalPath == host.resolvePath (Config.sqliteFilename path) &&
           raw.receipt.runId == run.owner.runId && caller == Int.ofNat run.directorId do
         throw (Failure.app "receipt database or owner identity changed"
           (contextLine (some raw.receipt.runId) none (some id) (some raw.operationKey)))

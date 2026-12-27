@@ -531,6 +531,7 @@ const verifier = new URL("./verify", installed)
 writeFileSync(verifier, `#!/bin/sh
 case "$# $*" in
   "4 member show 17 --json") echo '{"kind":"director"}' ;;
+  "6 --database-url sqlite:goal.db member show 17 --json") echo '{"kind":"director"}' ;;
   "4 member show 18 --json") echo '{"kind":"member"}' ;;
   *) exit 1 ;;
 esac
@@ -608,6 +609,7 @@ async function host(storage = new Map()) {
 
   return {
     storage, entries, items, faults,
+    schemas: [...tools.values()].map(({ name, input }) => [name, input]),
     async tool(name, input = {}) {
       const context = { sessionID, agent: "agent", messageID: "message", id: "call" }
       const result = await tools.get(name).execute({ director_id: 17, ...input }, context)
@@ -764,12 +766,32 @@ for (const fault of ["read", "put"]) {
   })
 }
 
+test("goal tools expose the same strict Director input schema", async () => {
+  const h = await host()
+  assert.deepEqual(h.schemas.map(([name]) => name), [
+    "cafleet_goal_status", "cafleet_goal_progress", "cafleet_goal_complete",
+  ])
+  for (const [name, schema] of h.schemas) {
+    assert.deepEqual({
+      type: schema.type,
+      properties: Object.fromEntries(Object.entries(schema.properties).map(([key, value]) => [key, value.type])),
+      required: schema.required,
+      additionalProperties: schema.additionalProperties,
+    }, {
+      type: "object",
+      properties: { director_id: "integer", database_url: "string" },
+      required: ["director_id"],
+      additionalProperties: false,
+    }, name)
+  }
+})
+
 test("native denial and a member identity both prevent goal access", async () => {
   const h = await host()
   h.faults.read = Error("unauthorized read")
   h.faults.permission = Error("permission denied")
   await assert.rejects(h.tool("cafleet_goal_status"), /permission denied/)
-  const refusal = await h.tool("cafleet_goal_complete", { director_id: 18, summary: "done" })
+  const refusal = await h.tool("cafleet_goal_complete", { director_id: 18 })
   assert.deepEqual(refusal, { ok: false, error: "cafleet tools run only in a Director session: " })
 })
 
@@ -800,16 +822,16 @@ test("successful progress clears the idle streak and completion advances the goa
   await h.command("objective")
   await h.deliver()
   h.faults.put = Error("instruction failed")
-  await assert.rejects(h.tool("cafleet_goal_progress", { note: "step" }), /instruction failed/)
+  await assert.rejects(h.tool("cafleet_goal_progress"), /instruction failed/)
   await h.emit("session.execution.succeeded")
   assert.equal(h.goal().idle_streak, 1)
   await h.deliver()
-  await h.tool("cafleet_goal_progress", { note: "step" })
+  await h.tool("cafleet_goal_progress")
   await h.emit("session.execution.succeeded")
   const active = h.goal()
   assert.equal(active.idle_streak, 0)
-  assert.deepEqual(await h.tool("cafleet_goal_complete", { summary: "done" }), { ok: true })
-  assert.deepEqual(await h.tool("cafleet_goal_status"), {
+  assert.deepEqual(await h.tool("cafleet_goal_complete"), { ok: true })
+  assert.deepEqual(await h.tool("cafleet_goal_status", { database_url: "sqlite:goal.db" }), {
     ...active, status: "complete", generation: active.generation + 1,
   })
 })

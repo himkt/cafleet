@@ -114,7 +114,6 @@ structure PlacementRow where
   server : String
   backend : String
   agent : String
-  createdAt : String
   ordinal : Int
   side : String
   windowId : Option String := none
@@ -230,12 +229,6 @@ def initializeSchema (path release : String) (schema : SchemaObservation) : Exce
   | .current => return .alreadyCurrent
   | .absent | .incompatible => throw (.incompatible path)
 
-def databasePath (url : String) : Except String String :=
-  Config.databasePath url
-
-def plainFilename (path : String) : String :=
-  Config.sqliteFilename path
-
 def busyTimeoutMs (remaining : Option Nat) : Nat :=
   match remaining with
   | none => 5000
@@ -292,7 +285,9 @@ def decodeFleet (row : FleetRow) : Except Error Fleet := do
   let some director := row.director | throw (.wrongType "fleets.director_member_id")
   return ⟨row.id, row.name, row.createdAt, row.deletedAt, director⟩
 
-def decodePlacement (row : PlacementRow) : Except Error Placement := do
+def decodePlacement (member : MemberRow) (row : PlacementRow) : Except Error Placement := do
+  if row.member != member.id then
+    throw (.invalidValue "member_placements.member_id" (toString row.member))
   let side ← match row.side with
     | "left" => pure ColumnSide.left
     | "right" => pure ColumnSide.right
@@ -305,7 +300,7 @@ def decodePlacement (row : PlacementRow) : Except Error Placement := do
     throw (.invalidValue "member_placements.backend" row.backend)
   if row.agent != "claude" && row.agent != "codex" && row.agent != "opencode" then
     throw (.invalidValue "member_placements.coding_agent" row.agent)
-  return ⟨row.member, row.session, row.server, row.backend, row.agent, row.createdAt, row.ordinal, side, pane⟩
+  return ⟨row.member, row.session, row.server, row.backend, row.agent, member.registeredAt, row.ordinal, side, pane⟩
 
 structure WallTime where
   year : Nat
@@ -326,12 +321,12 @@ def parseAgeTimestamp (timestamp : String) : Except Error Int :=
   | some ns => .ok ns
   | none => .error (.invalidValue "messages.created_at" timestamp)
 
-attribute [spec_entry] classify requireCurrent initializeSchema databasePath plainFilename busyTimeoutMs
+attribute [spec_entry] classify requireCurrent initializeSchema busyTimeoutMs
   decode decodeFleet decodePlacement previewConstraint memberStatus memberKind WallTime.stamp parseAgeTimestamp
 
 end Storage
 
 attribute [guide_entry] Storage.WallTime.stamp Storage.parseAgeTimestamp Storage.memberStatus
   Storage.memberKind Storage.decodePlacement Storage.decode Storage.decodeMessageRead
-  Storage.decodeFleet Storage.databasePath Storage.plainFilename Storage.busyTimeoutMs
+  Storage.decodeFleet Storage.busyTimeoutMs
   Storage.requireCurrent Storage.classify Storage.initializeSchema Storage.previewConstraint

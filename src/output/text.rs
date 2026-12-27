@@ -1,7 +1,6 @@
 use crate::broker::CreatedFleet;
 use crate::broker::DeletedFleet;
 use crate::broker::FleetSummary;
-use crate::broker::MemberActivity;
 use crate::broker::MemberRecord;
 use crate::broker::MessageRecord;
 use crate::broker::Placement;
@@ -12,20 +11,27 @@ use crate::broker::runtime::InputOperation;
 use crate::broker::runtime::RuntimeEventView;
 use crate::broker::runtime::RuntimeSnapshot;
 use crate::output::truncate_text;
+use std::borrow::Cow;
 
 const TEXT_BODY_LIMIT: usize = 200;
 
-pub(crate) fn format_message(message: &MessageRecord) -> String {
-    let header = format!(
+fn message_header(message: &MessageRecord) -> String {
+    format!(
         "[{} | from:{} | {}]",
         message.message_id, message.from_member_id, message.status_timestamp
-    );
-    let body = truncate_text(&message.text, TEXT_BODY_LIMIT);
-    format!("{header}\n{body}")
+    )
+}
+
+pub(crate) fn format_message(message: &MessageRecord) -> String {
+    format!(
+        "{}\n{}",
+        message_header(message),
+        truncate_text(&message.text, TEXT_BODY_LIMIT)
+    )
 }
 
 pub(crate) fn format_message_sent(message: &MessageRecord) -> String {
-    format!("Message sent.\n{}", format_message(message))
+    format!("Message sent.\n{}", message_header(message))
 }
 
 pub(crate) fn format_fleet_list(fleets: &[FleetSummary]) -> String {
@@ -78,19 +84,19 @@ pub(crate) fn format_member_input(
     row: &super::MemberInputReceipt<'_>,
     database_url: Option<&str>,
 ) -> String {
-    use super::MemberInput;
+    use super::MemberInputTarget;
     let (member_id, pane) = (row.member_id, row.pane_id);
     let first = if row.delivery.status == DeliveryStatus::Queued {
         format!(
             "Queued {} for member {member_id} ({pane}).",
-            row.input.label()
+            row.target.label()
         )
     } else {
-        match row.input {
-            MemberInput::Prompt(text) => {
-                format!("Sent prompt {text:?} to member {} ({pane}).", row.name)
+        match row.target {
+            MemberInputTarget::Prompt { name } => {
+                format!("Sent prompt to member {name} ({pane}).")
             }
-            MemberInput::Exec(_) => format!(
+            MemberInputTarget::Exec { .. } => format!(
                 "Dispatched native command to member {member_id} ({pane}). Inspect the pane for its result."
             ),
         }
@@ -100,16 +106,21 @@ pub(crate) fn format_member_input(
 
 pub(crate) fn format_member_press(value: &crate::runtime::KeyAcknowledgment) -> String {
     format!(
-        "Acknowledged keys {} for member {} ({}).",
-        serde_json::to_string(&value.keys).expect("key strings serialize"),
-        value.member_id,
-        value.pane_id
+        "Acknowledged keys for member {} ({}).",
+        value.member_id, value.pane_id
     )
 }
 
-/// The placement's window name, or `(pending)` while creation has not published it.
-fn window_label(placement: &Placement) -> &str {
-    placement.mux_window_name.as_deref().unwrap_or(PENDING)
+fn window_label(placement: &Placement) -> Cow<'_, str> {
+    let label = placement.mux_window_name.as_deref().unwrap_or(PENDING);
+    if label
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+    {
+        Cow::Owned(format!("{label:?}"))
+    } else {
+        Cow::Borrowed(label)
+    }
 }
 
 const PENDING: &str = "(pending)";
@@ -157,7 +168,7 @@ pub(crate) fn format_member(member: &RegisteredMember, placement: &Placement) ->
     )
 }
 
-pub(crate) fn format_member_list(members: &[MemberActivity]) -> String {
+pub(crate) fn format_member_list(members: &[MemberRecord]) -> String {
     if members.is_empty() {
         return "0 members.".into();
     }
@@ -166,8 +177,7 @@ pub(crate) fn format_member_list(members: &[MemberActivity]) -> String {
         format!("{} member{plural}:", members.len()),
         "  member_id  name           kind      backend   window         pane_id".into(),
     ];
-    for row in members {
-        let member = &row.member;
+    for member in members {
         let backend = member.placement.coding_agent.as_str();
         let window = window_label(&member.placement);
         let pane = member.placement.mux_pane_id.as_deref().unwrap_or(PENDING);
@@ -254,7 +264,10 @@ pub(crate) fn format_permission_response_result(
     text
 }
 
-pub(crate) fn format_permission_inspection(row: &crate::runtime::PermissionInspection) -> String {
+pub(crate) fn format_permission_inspection(
+    row: &crate::runtime::PermissionInspection,
+    missing_evidence: &[crate::runtime::MissingEvidence],
+) -> String {
     let decisions = row
         .supported_decisions
         .iter()
@@ -287,10 +300,10 @@ pub(crate) fn format_permission_inspection(row: &crate::runtime::PermissionInspe
     if let Some(reason) = &row.capability_reason {
         text.push_str(&format!("\nCapability: {reason}"));
     }
-    if !row.missing_evidence.is_empty() {
+    if !missing_evidence.is_empty() {
         text.push_str(&format!(
             "\nMissing evidence: {}",
-            row.missing_evidence
+            missing_evidence
                 .iter()
                 .map(|value| value.as_str())
                 .collect::<Vec<_>>()
@@ -304,58 +317,51 @@ pub(crate) fn format_permission_inspection(row: &crate::runtime::PermissionInspe
 mod tests {
     use super::*;
     use crate::broker::DeletedMember;
-    use crate::broker::runtime::DeliveryMethod::Profile;
-    use crate::broker::runtime::test_support::{Fixture, projection};
-    use crate::output::MemberInput;
-    use crate::output::test_support::receipt;
+    use crate::broker::runtime::test_support::Fixture;
     use crate::runtime::control::test_support::{inspection, question_inspection};
 
     #[test]
-    fn queued_prompt_and_exec_name_the_receipt_and_retry() {
-        let queued = projection(DeliveryStatus::Queued, None, Some("interaction_open"));
-        let retry = "\nDelivery: status=queued method=- reason=interaction_open\nInput: 8\nThe member's runner will retry it after the blocking work ends; run cafleet input show 8 --json for its result.";
-        for (input, noun) in [
-            (MemberInput::Prompt("do it"), "prompt"),
-            (MemberInput::Exec("do it"), "native command"),
+    fn member_detail_shows_pending_placement() {
+        let mut f = Fixture::new();
+        let pending =
+            crate::broker::members::test_support::register(&mut f.conn, f.fleet, "pending", None);
+        let member = crate::broker::active_member(&f.conn, pending).unwrap();
+        assert_eq!(
+            format_member_detail(&member),
+            format!("{pending} pending window=(pending)")
+        );
+    }
+
+    #[test]
+    fn empty_roster_reports_zero_members() {
+        assert_eq!(format_member_list(&[]), "0 members.");
+    }
+
+    #[test]
+    fn member_create_keeps_placement_labels_on_one_line() {
+        let f = Fixture::new();
+        let record = crate::broker::active_member(&f.conn, f.member).unwrap();
+        let mut placement = record.placement;
+        let member = RegisteredMember {
+            member_id: record.member_id,
+            name: record.name,
+            registered_at: record.registered_at,
+        };
+        for (label, displayed) in [
+            (" spaced ", " spaced "),
+            ("", ""),
+            ("a\u{2028}b\u{2029}c\x7f", r#""a\u{2028}b\u{2029}c\u{7f}""#),
         ] {
+            placement.mux_window_name = Some(label.into());
             assert_eq!(
-                format_member_input(&receipt(input, 8, &queued), None),
-                format!("Queued {noun} for member 7 (%2).{retry}")
+                format_member(&member, &placement),
+                format!(
+                    "{} {} backend=claude pane=%2 window={displayed}",
+                    member.member_id, member.name
+                ),
+                "{label:?}"
             );
         }
-    }
-
-    #[test]
-    fn submitted_prompt_quotes_controls_and_preserves_visible_scalars() {
-        let sent = projection(DeliveryStatus::Submitted, Some(Profile), None);
-        let prompt = "界🦀 \"\\\n\t\x1b\u{200b}e\u{301}";
-        assert_eq!(
-            format_member_input(&receipt(MemberInput::Prompt(prompt), 5, &sent), None),
-            r#"Sent prompt "界🦀 \"\\\n\t\u{1b}\u{200b}e\u{301}" to member worker (%2).
-Delivery: status=submitted method=profile reason=-
-Input: 5"#
-        );
-    }
-
-    #[test]
-    fn roster_shows_exact_columns_for_active_and_pending_placement() {
-        let mut f = Fixture::new();
-        crate::broker::members::test_support::register(&mut f.conn, f.fleet, "pending", None);
-        let rows = crate::broker::list_members(&f.conn, f.fleet).unwrap();
-        assert_eq!(format_member_list(&[]), "0 members.");
-        assert_eq!(
-            format_member_list(&rows[1..]),
-            concat!(
-                "2 members:\n",
-                "  member_id  name           kind      backend   window         pane_id\n",
-                "  2          worker         member    claude    main           %2\n",
-                "  3          pending        member    claude    (pending)      (pending)",
-            )
-        );
-        assert_eq!(
-            format_member_detail(&rows[2].member),
-            "3 pending window=(pending)"
-        );
     }
 
     #[test]
@@ -390,22 +396,27 @@ Input: 5"#
         let token = "a".repeat(64);
         let header = "Permission: interaction=12 event=11 member=3 run=7 epoch=2 visibility=visible answers=";
         assert_eq!(
-            format_permission_inspection(&request),
+            format_permission_inspection(
+                &request,
+                &[
+                    crate::runtime::MissingEvidence::Arguments,
+                    crate::runtime::MissingEvidence::Cwd,
+                ],
+            ),
             format!(
                 "{header}allow,deny\nRequest: token={token} output_seq=5 rule=opencode-shell-allow-enter\nMissing evidence: arguments,cwd"
             )
         );
         assert_eq!(
-            format_permission_inspection(&question_inspection()),
+            format_permission_inspection(&question_inspection(), &[]),
             format!("{header}not-now,dont-show-again\nRequest: token={token} output_seq=5 rule=-")
         );
         request.request_token = None;
         request.answer_rule_id = None;
         request.supported_decisions.clear();
-        request.missing_evidence.clear();
         request.capability_reason = Some("native profile unavailable".into());
         assert_eq!(
-            format_permission_inspection(&request),
+            format_permission_inspection(&request, &[]),
             format!(
                 "{header}-\nRequest: token=- output_seq=5 rule=-\nCapability: native profile unavailable"
             )

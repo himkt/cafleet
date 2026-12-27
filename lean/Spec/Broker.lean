@@ -26,9 +26,11 @@ def requireLiveFleet (db : Rows) (fleet : Int) : Except Error Fleet := do
   if (← read (Storage.memberStatus director.status)) == .active then pure row else throw inactive
 
 def directorPlacement (db : Rows) (fleet : Fleet) : Except Error Placement := do
+  let missing := Error.application s!"fleet {fleet.id} has no recorded Director placement; re-create the fleet with 'cafleet fleet create'."
   let some row := db.placements.find? (·.member == fleet.director) |
-    throw (.application s!"fleet {fleet.id} has no recorded Director placement; re-create the fleet with 'cafleet fleet create'.")
-  read (Storage.decodePlacement row)
+    throw missing
+  let some member := db.members.find? (·.id == row.member) | throw missing
+  read (Storage.decodePlacement member row)
 
 def showMessage (db : Rows) (id : Int) : Except Error Message := do
   let some row := db.messages.find? (·.id == id) | throw (.application s!"Message {id} not found")
@@ -102,8 +104,6 @@ structure FleetBootstrap where
   stamp : String
   deriving DecidableEq, Repr
 
-def FleetBootstrap.windowName (boot : FleetBootstrap) : String := s!"cafleet-{boot.id}-0"
-
 def allocateFleet (db : Rows) (name stamp : String) : Except Error FleetBootstrap := do
   let id ← allocate db.fleetSequence (db.fleets.map (·.id))
   return ⟨id, name, stamp⟩
@@ -135,14 +135,8 @@ def verifyUnbound (db : Rows) (launch : LaunchIdentity) : Except Error Unit := d
       session.nativeGeneration == some launch.nativeGeneration && session.fleet.isNone do
     throw launchBindingChanged
 
-structure NamingResult where
-  windowName : String
-  context : Option (String × String × String)
-  deriving DecidableEq, Repr
-
 inductive RegistrationError where
   | broker (cause : Error)
-  | windowName (expected found : String)
   | paneContext (expected : String × String × String) (found : Option (String × String × String))
   deriving DecidableEq, Repr
 
@@ -153,21 +147,20 @@ structure CreatedFleet where
   deriving DecidableEq, Repr
 
 def registerFleet (db : Rows) (boot : FleetBootstrap) (launch : LaunchIdentity)
-    (naming : NamingResult) : Except RegistrationError (Rows × CreatedFleet) := do
-  if naming.windowName != boot.windowName then
-    throw (.windowName boot.windowName naming.windowName)
-  let context := (launch.session, launch.windowId, launch.paneId)
-  if naming.context != some context then throw (.paneContext context naming.context)
+    (windowName : String) (context : Option (String × String × String)) :
+    Except RegistrationError (Rows × CreatedFleet) := do
+  let expected := (launch.session, launch.windowId, launch.paneId)
+  if context != some expected then throw (.paneContext expected context)
   (verifyUnbound db launch).mapError .broker
   let expectId ← (allocate db.fleetSequence (db.fleets.map (·.id))).mapError .broker
   if boot.id != expectId then
     throw (.broker (.application "fleet allocation changed during registration"))
   let memberId ← (allocate db.memberSequence (db.members.map (·.id))).mapError .broker
   let director : MemberRow := ⟨memberId, boot.id, "Director", boot.stamp, "active"⟩
-  let raw : PlacementRow := ⟨memberId, launch.session, launch.server, launch.backend, launch.agent, boot.stamp,
-    0, "left", some launch.windowId, some boot.windowName, some launch.paneId⟩
+  let raw : PlacementRow := ⟨memberId, launch.session, launch.server, launch.backend, launch.agent,
+    0, "left", some launch.windowId, some windowName, some launch.paneId⟩
   let fleet : FleetRow := ⟨boot.id, boot.name, boot.stamp, none, some memberId, 0⟩
-  let placement ← (read (Storage.decodePlacement raw)).mapError .broker
+  let placement ← (read (Storage.decodePlacement director raw)).mapError .broker
   let created ← (read (Storage.decodeFleet fleet)).mapError .broker
   let sessions := db.sessions.map fun s => if s.generation == launch.generation then { s with fleet := some boot.id } else s
   let after := { db with
@@ -220,7 +213,7 @@ def registerMember (db : Rows) (fleetId : Int) (registration : MemberRegistratio
   let id ← allocate db.memberSequence (db.members.map (·.id))
   let member : MemberRow := ⟨id, fleetId, registration.name, registration.stamp, "active"⟩
   let placement : PlacementRow := ⟨id, target.session, director.server, target.backend, target.agent,
-    registration.stamp, target.ordinal, columnSideName target.side, none, none, none⟩
+    target.ordinal, columnSideName target.side, none, none, none⟩
   let run : RunIntent := ⟨id, registration.generation, registration.owner, registration.intent⟩
   let next := { db with
     fleets := fleets
@@ -278,15 +271,13 @@ def listFleets (db : Rows) : Except Error (List FleetSummary) := do
 
 structure MemberRecord where
   member : MemberRow
-  status : Storage.MemberStatus
   kind : Storage.MemberKind
   placement : Placement
   deriving DecidableEq, Repr
 
 private def memberRecord (fleet : Fleet) (row : MemberRow) (placement : PlacementRow) : Except Error MemberRecord := do
-  let status ← read (Storage.memberStatus row.status)
-  let placement ← read (Storage.decodePlacement placement)
-  return ⟨row, status, Storage.memberKind fleet.director row.id, placement⟩
+  let placement ← read (Storage.decodePlacement row placement)
+  return ⟨row, Storage.memberKind fleet.director row.id, placement⟩
 
 def getMember (db : Rows) (id fleetId : Int) : Except Error (Option MemberRecord) := do
   let fleet ← requireLiveFleet db fleetId
@@ -295,38 +286,15 @@ def getMember (db : Rows) (id fleetId : Int) : Except Error (Option MemberRecord
   let some placement := db.placements.find? (·.member == id) | return none
   return some (← memberRecord fleet member placement)
 
-structure MemberActivity where
-  member : MemberRecord
-  lastSent : Option String
-  lastReceived : Option String
-  deriving DecidableEq, Repr
-
-private def maxText (a b : Option String) : Option String :=
-  match a, b with
-  | none, b => b
-  | a, none => a
-  | some a, some b => some (if a < b then b else a)
-
-def memberActivity (messages : List MessageRow) (member : MemberRecord) : Except Error MemberActivity := do
-  let maximum := fun predicate => (messages.filter predicate).foldl
-    (fun latest row => maxText latest (some row.createdAt)) none
-  let sent := maximum (·.sender == member.member.id)
-  let received := maximum (·.recipient == member.member.id)
-  let _ ← sent.mapM (read ∘ Storage.parseAgeTimestamp)
-  let _ ← received.mapM (read ∘ Storage.parseAgeTimestamp)
-  return ⟨member, sent, received⟩
-
-def listMembers (db : Rows) (id : Int) : Except Error (List MemberActivity) := do
+def listMembers (db : Rows) (id : Int) : Except Error (List MemberRecord) := do
   let fleet ← requireLiveFleet db id
   let members := (db.members.filter fun m => m.fleet == id && m.status == "active").mergeSort (fun a b => a.id ≤ b.id)
   let joined := members.filterMap fun m => (db.placements.find? (·.member == m.id)).map (m, ·)
-  joined.mapM fun (member, placement) => do
-    let record ← memberRecord fleet member placement
-    memberActivity db.messages record
+  joined.mapM fun (member, placement) => memberRecord fleet member placement
 
 attribute [spec_entry] requireFleet requireLiveFleet directorPlacement showMessage send finish
   sendTransaction allocateFleet verifyUnbound registerFleet registerMember publishPlacement deregisterMember
-  deleteFleet listFleets getMember memberActivity listMembers rollback_preserves_rows committed_lost_reply_preserves_update
+  deleteFleet listFleets getMember listMembers rollback_preserves_rows committed_lost_reply_preserves_update
 
 #print axioms rollback_preserves_rows
 #print axioms committed_lost_reply_preserves_update
@@ -336,5 +304,5 @@ end Broker
 attribute [guide_entry] Broker.requireFleet Broker.requireLiveFleet Broker.directorPlacement
   Broker.allocateFleet Broker.verifyUnbound Broker.registerFleet Broker.deleteFleet
   Broker.registerMember Broker.publishPlacement Broker.deregisterMember Broker.getMember
-  Broker.memberActivity Broker.listMembers Broker.showMessage Broker.sendTransaction Broker.finish
+  Broker.listMembers Broker.showMessage Broker.sendTransaction Broker.finish
   Broker.rollback_preserves_rows Broker.committed_lost_reply_preserves_update

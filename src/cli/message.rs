@@ -61,7 +61,7 @@ pub(crate) fn run(conn: &mut Connection, command: MessageCommand) -> Result<(), 
             })?;
             emit(
                 json,
-                || crate::output::json::message_envelope(&message),
+                || crate::output::json::message_envelope(&message, false),
                 || format_message_sent(&message),
             )
         }
@@ -69,7 +69,7 @@ pub(crate) fn run(conn: &mut Connection, command: MessageCommand) -> Result<(), 
             let message = broker::get_message(conn, message_id)?;
             emit(
                 json,
-                || crate::output::json::message_envelope(&message),
+                || crate::output::json::message_envelope(&message, true),
                 || format_message(&message),
             )
         }
@@ -219,12 +219,17 @@ mod tests {
         assert_eq!(queued.text, body);
         let created = queued.created_at;
         assert_eq!(queued.status_timestamp, created);
-        let envelope = |state: &str, timestamp: &str| {
-            format!(
-                "{{\"message\":{{\"message_id\":{id},\"from_member_id\":{from},\"to_member_id\":{to},\"created_at\":\"{created}\",\"status_state\":\"{state}\",\"status_timestamp\":\"{timestamp}\",\"text\":\"{prefix}\\n\\\"quoted\\\"\\t\\u001b\x7f\\r\\n  \"}}}}\n"
-            )
-        };
-        assert_eq!(output, envelope("queued", &created));
+        let mut receipt = serde_json::json!({
+            "message": {
+                "message_id": id,
+                "from_member_id": from,
+                "to_member_id": to,
+                "created_at": created,
+                "status_state": "queued",
+                "status_timestamp": created,
+            }
+        });
+        assert_eq!(output, format!("{receipt}\n"));
 
         let stamp = "2026-12-19T00:00:00+00:00";
         conn.execute(
@@ -234,9 +239,12 @@ mod tests {
         .unwrap();
         let persisted = get_message(&conn, id).unwrap();
         let show = ["message", "show", &id.to_string()];
+        receipt["message"]["status_state"] = serde_json::json!("sent");
+        receipt["message"]["status_timestamp"] = serde_json::json!(stamp);
+        receipt["message"]["text"] = serde_json::json!(body);
         assert_eq!(
             run(&[&show[..], &["--json"]].concat()),
-            envelope("sent", stamp)
+            format!("{receipt}\n")
         );
         assert_eq!(
             run(&show),
@@ -251,7 +259,14 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "Message sent.\n[{} | from:{from} | {}]\n{prefix}\n",
+                "Message sent.\n[{} | from:{from} | {}]\n",
+                next.message_id, next.created_at
+            )
+        );
+        assert_eq!(
+            run(&["message", "show", &next.message_id.to_string()]),
+            format!(
+                "[{} | from:{from} | {}]\n{prefix}\n",
                 next.message_id, next.created_at
             )
         );

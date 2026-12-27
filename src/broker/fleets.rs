@@ -60,7 +60,7 @@ pub(crate) fn register_fleet(
             "the Director placement records its pane in the Director window's left column"
         );
         let director_id = insert_member_row(&tx, fleet_id, DIRECTOR_NAME, &now)?;
-        insert_placement_row(&tx, director_id, &director, &now)?;
+        insert_placement_row(&tx, director_id, &director)?;
         tx.execute(
             "UPDATE fleets SET director_member_id=?1 WHERE fleet_id=?2",
             params![director_id, fleet_id],
@@ -107,6 +107,7 @@ pub(crate) fn director_placement(
     conn.query_row(
         &format!(
             "SELECT f.director_member_id, p.member_id, {} FROM fleets f
+             LEFT JOIN members m ON m.member_id=f.director_member_id
              LEFT JOIN member_placements p ON p.member_id=f.director_member_id
              WHERE f.fleet_id=?1",
             crate::broker::PLACEMENT_COLUMNS

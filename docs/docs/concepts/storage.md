@@ -32,13 +32,13 @@ Run `cafleet setup` after installation. The same classifier guards normal comman
 
 ### Upgrading cafleet
 
-Use a fresh database for each CAFleet version. If setup reports an incompatible format even at the same package version, keep the existing file with its compatible binary and use a fresh path for the new build.
+Use a fresh database for each CAFleet version or incompatible development build. Keep existing files for inspection with their matching releases.
 
-1. Finish and delete your active fleets before upgrading.
+1. Finish and delete active fleets with their matching release before replacing its binary and assets.
 2. After upgrading, run `cafleet setup` once. It creates the version's `~/.local/share/cafleet/cafleet_<VERSION>.db` and installs the embedded assets; until then `cafleet doctor` reports the database as absent.
 3. Create your fleets anew.
 
-Database files of earlier versions in `~/.local/share/cafleet/` stay in place, byte for byte; delete them by hand when you no longer need them. With an explicit `--database-url`, point it at a new empty path, or delete the old file by hand, then run `cafleet setup`.
+For an explicit `--database-url`, select a fresh path when running setup.
 
 ## Installed assets
 

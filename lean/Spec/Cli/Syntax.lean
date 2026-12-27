@@ -157,7 +157,7 @@ def Command.syntax : Command → Syntax
       { options := [director, json]
         positions := [pos "MEMBER_ID" .positive, ⟨required "<KEY>", 64, false⟩] }
   | .memberCapture =>
-      { options := [⟨"--lines", .integer, false⟩, ⟨"--ansi", .flag, false⟩, json]
+      { options := [⟨"--lines", .integer, false⟩, json]
         positions := [pos "MEMBER_ID"] }
   | .messageSend =>
       { options := [required "--from-member-id" .integer, required "--to-member-id" .integer,

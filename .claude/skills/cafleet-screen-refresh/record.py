@@ -635,7 +635,9 @@ class Case:
     def observe_chain(self, after_seq):
         return self.query(
             "SELECT e.event_seq,e.event_id,e.kind,e.interaction_id,i.classification,"
-            "e.notification_state,e.message_id,e.archive_reason,i.closed_at "
+            "CASE WHEN e.message_id IS NOT NULL AND e.archive_reason IS NULL THEN 'inbox' "
+            "WHEN e.message_id IS NULL AND e.archive_reason IS NOT NULL THEN 'archived' END,"
+            "e.message_id,e.archive_reason,i.closed_at "
             "FROM member_runtime_events e LEFT JOIN member_interactions i "
             "ON i.interaction_id=e.interaction_id WHERE e.run_id=? AND e.event_seq>? "
             "ORDER BY e.event_seq", self.run_id, after_seq)

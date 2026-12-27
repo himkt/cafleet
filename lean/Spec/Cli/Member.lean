@@ -84,22 +84,27 @@ def placement (row : Storage.Placement) : Value :=
     ("mux_pane_id", nullable .str (row.pane.map Storage.Pane.paneId)),
     ("coding_agent", .str row.agent), ("created_at", .str row.createdAt)]
 
-private def window (row : Storage.Placement) := (row.pane.map Storage.Pane.windowName).getD "(pending)"
+private def window (row : Storage.Placement) : String :=
+  match row.pane with
+  | none => "(pending)"
+  | some pane =>
+    if pane.windowName.toList.any (fun ch =>
+      let scalar := ch.toNat
+      scalar ≤ 0x1f || (0x7f ≤ scalar && scalar ≤ 0x9f) || scalar == 0x2028 || scalar == 0x2029)
+    then Formatting.quoteText pane.windowName else pane.windowName
 private def paneLabel (row : Storage.Placement) := (row.pane.map Storage.Pane.paneId).getD "(pending)"
 private def pad (width : Nat) (value : String) :=
   value ++ String.ofList (List.replicate (width - value.length) ' ')
 
-def roster (rows : List Broker.MemberActivity) (json : Bool) : Formatting.Result :=
+def roster (rows : List Broker.MemberRecord) (json : Bool) : Formatting.Result :=
   if json then .json (.arr (rows.map fun row =>
-    .obj [("member_id", number row.member.member.id), ("name", .str row.member.member.name),
-      ("kind", .str (role row.member.kind)), ("placement", placement row.member.placement),
-      ("last_sent", nullable .str row.lastSent), ("last_recv", nullable .str row.lastReceived)]))
+    .obj [("member_id", number row.member.id), ("name", .str row.member.name),
+      ("kind", .str (role row.kind)), ("placement", placement row.placement)]))
   else if rows.isEmpty then .text "0 members."
   else
     let title := s!"{rows.length} member" ++ (if rows.length == 1 then ":" else "s:")
     let header := "  member_id  name           kind      backend   window         pane_id"
-    let lines := rows.map fun row =>
-      let member := row.member
+    let lines := rows.map fun member =>
       let pane := member.placement
       let columns := [pad 9 (toString member.member.id), pad 13 member.member.name, pad 8 (role member.kind),
         pad 8 pane.agent, pad 13 (window pane), paneLabel pane]
@@ -464,7 +469,7 @@ private def directorDelivery (host : CommonHost) (member : Broker.MemberRecord) 
     | none, none => pure none
     | some stamp, some value =>
       let sample ← appResult (directorStatus value)
-      let fresh ← storageResult (Doctor.sampleFresh (← nowNs host) stamp)
+      let fresh ← storageResult (DirectorStatus.freshAt (← nowNs host) stamp)
       pure (if fresh then some (sample, "sampled") else none)
     | _, _ => throw (Failure.app "incomplete stored Director delivery sample")
   let some probe := observed.directorProbe | return none
@@ -578,7 +583,7 @@ private def creationTarget (fleet : Storage.Fleet) (director : Storage.Placement
     row.status == "active").mergeSort (fun left right => left.id <= right.id)
   let residents : List Multiplexer.Resident ← members.filterMapM fun member => do
     let some raw := rows.placements.find? (·.member == member.id) | return none
-    let placement ← storageResult (Storage.decodePlacement raw)
+    let placement ← storageResult (Storage.decodePlacement member raw)
     let some pane := placement.pane | return none
     let backend ← appResult (Backend.stored placement.agent)
     let side := match placement.side with | .left => Layout.Side.left | .right => .right

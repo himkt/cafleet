@@ -141,6 +141,20 @@ pub(super) fn interaction(conn: &Connection, id: i64) -> Result<InteractionRecor
 }
 
 fn map_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<RuntimeEventRecord> {
+    let message_id = row.get::<_, Option<i64>>("message_id")?;
+    let archive_reason = row.get::<_, Option<ArchiveReason>>("archive_reason")?;
+    let notification_state = match (message_id, archive_reason) {
+        (Some(_), None) => NotificationState::Inbox,
+        (None, Some(_)) => NotificationState::Archived,
+        _ => {
+            return Err(crate::db::invalid_column(
+                row.as_ref().column_index("message_id")?,
+                row.get_ref("message_id")?.data_type(),
+                "member_runtime_events.message_id/archive_reason",
+                "exactly one notification destination is required".into(),
+            ));
+        }
+    };
     Ok(RuntimeEventRecord {
         event_id: row.get("event_id")?,
         run_id: row.get("run_id")?,
@@ -149,9 +163,9 @@ fn map_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<RuntimeEventRecord> {
         kind: row.get("kind")?,
         observed_at: row.get("observed_at")?,
         payload_json: json_column(row, "payload_json", false)?,
-        notification_state: row.get("notification_state")?,
-        message_id: row.get("message_id")?,
-        archive_reason: row.get("archive_reason")?,
+        notification_state,
+        message_id,
+        archive_reason,
     })
 }
 
@@ -255,10 +269,7 @@ fn verify_event(
         "payload_json",
         "payload exceeds bound",
     )?;
-    if event.notification_state == NotificationState::Inbox {
-        let message_id = event
-            .message_id
-            .expect("the notification-state CHECK pairs an inbox event with its message");
+    if let Some(message_id) = event.message_id {
         let message = match selected {
             Some(message) => std::borrow::Cow::Borrowed(message),
             None => std::borrow::Cow::Owned(crate::broker::get_message(conn, message_id)?),
@@ -1203,26 +1214,23 @@ pub(crate) fn persist_transition_in_transaction(
         "event sequence is not the run's next value",
     )?;
     let interaction_id = apply_interaction(conn, transition)?;
-    let (notification_state, message_id) = match archive_reason {
-        Some(_) => (NotificationState::Archived, None),
-        None => (
-            NotificationState::Inbox,
-            Some(
-                crate::broker::messaging::insert_message_validated(
-                    conn,
-                    run.member_id,
-                    run.director_member_id,
-                    "{}",
-                )?
-                .message_id,
-            ),
+    let message_id = match archive_reason {
+        Some(_) => None,
+        None => Some(
+            crate::broker::messaging::insert_message_validated(
+                conn,
+                run.member_id,
+                run.director_member_id,
+                "{}",
+            )?
+            .message_id,
         ),
     };
     conn.execute(
-            "INSERT INTO member_runtime_events(run_id,event_seq,interaction_id,kind,observed_at,payload_json,notification_state,message_id,archive_reason)
-             VALUES(?1,?2,?3,?4,?5,'{}',?6,?7,?8)",
+            "INSERT INTO member_runtime_events(run_id,event_seq,interaction_id,kind,observed_at,payload_json,message_id,archive_reason)
+             VALUES(?1,?2,?3,?4,?5,'{}',?6,?7)",
             params![run.run_id,transition.event_seq,interaction_id,transition.kind.as_str(),transition.observed_at,
-                notification_state.as_str(),message_id,archive_reason.map(|reason| reason.as_str())],
+                message_id,archive_reason.map(|reason| reason.as_str())],
         )?;
     let event_id = conn.last_insert_rowid();
     let payload = payload(
@@ -1561,6 +1569,42 @@ mod tests {
                 storage::get_event(&fixture.conn, event.event_id).is_err(),
                 "{damage}"
             );
+        }
+    }
+
+    #[test]
+    fn event_association_requires_exactly_one_notification_destination() {
+        let mut fixture = Fixture::new();
+        let owner = fixture.activate();
+        let event = fixture.open(&owner);
+        for invalid in ["message_id=NULL", "archive_reason='member_inactive'"] {
+            let change = format!("UPDATE member_runtime_events SET {invalid} WHERE event_id=?1");
+            assert_eq!(
+                fixture
+                    .conn
+                    .execute(&change, [event.event_id])
+                    .unwrap_err()
+                    .sqlite_error_code(),
+                Some(rusqlite::ErrorCode::ConstraintViolation),
+                "{invalid}"
+            );
+            fixture
+                .conn
+                .pragma_update(None, "ignore_check_constraints", true)
+                .unwrap();
+            fixture.conn.execute(&change, [event.event_id]).unwrap();
+            assert!(
+                get_event(&fixture.conn, event.event_id).is_err(),
+                "{invalid}"
+            );
+            fixture.conn.execute(
+                "UPDATE member_runtime_events SET message_id=?1, archive_reason=NULL WHERE event_id=?2",
+                rusqlite::params![event.message_id, event.event_id],
+            ).unwrap();
+            fixture
+                .conn
+                .pragma_update(None, "ignore_check_constraints", false)
+                .unwrap();
         }
     }
 

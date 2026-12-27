@@ -33,7 +33,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Instant;
 
-pub(crate) const CONTROL_PROTOCOL_VERSION: u32 = 1;
+pub(crate) const CONTROL_PROTOCOL_VERSION: u32 = 2;
 pub(crate) const MAX_CONTROL_FRAME: usize = 65536;
 
 fn validate_version(frame: &Value) -> Result<()> {
@@ -41,7 +41,7 @@ fn validate_version(frame: &Value) -> Result<()> {
         frame.is_object()
             && frame.get("protocol_version").and_then(Value::as_u64)
                 == Some(u64::from(CONTROL_PROTOCOL_VERSION)),
-        "control frame requires integer protocol_version 1",
+        "control frame requires integer protocol_version 2",
     )
 }
 
@@ -323,8 +323,7 @@ mod answer_wire {
         }
     }
 }
-// Declaration order is also the required reply order.
-stored_enum!(values MissingEvidence, "missing_evidence", {
+stored_enum!(MissingEvidence, "missing_evidence", {
     Operation => "operation",
     Arguments => "arguments",
     Cwd => "cwd",
@@ -364,12 +363,16 @@ pub(crate) struct PermissionInspection {
     pub(crate) request_token: Option<String>,
     pub(crate) output_seq: u64,
     pub(crate) evidence: Value,
-    pub(crate) missing_evidence: Vec<MissingEvidence>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub(crate) struct SubmitInput {
     pub(crate) operation_key: String,
     pub(crate) input_kind: InputKind,
+    pub(crate) literal: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct SubmitPayload {
+    pub(crate) operation_key: String,
     pub(crate) literal: String,
 }
 #[derive(Serialize, Deserialize)]
@@ -399,24 +402,19 @@ pub(crate) struct InputControlRequest {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum InputControlOperation {
-    SubmitPrompt(SubmitInput),
-    SubmitExec(SubmitInput),
+    SubmitPrompt(SubmitPayload),
+    SubmitExec(SubmitPayload),
     PermissionInspect(PermissionInspectInput),
     PermissionRespond(PermissionRespondInput),
     Receipt(ReceiptAction),
 }
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum ReceiptReply {
-    Missing,
-    Present {
-        input_id: i64,
-        submission: SubmissionResult,
-    },
-    Retired {
-        input_id: i64,
-    },
-    Settled {
-        input_id: i64,
-    },
+    Missing { input_id: () },
+    Present { input_id: i64 },
+    Retired { input_id: i64 },
+    Settled { input_id: i64 },
 }
 pub(crate) enum InputControlReply {
     Submission(SubmissionResult),
@@ -601,13 +599,7 @@ impl InputControlRequest {
                 ensure(
                     crate::pane_lock::valid_input(&input.literal),
                     "valid single-line input literal required",
-                )?;
-                let prompt = matches!(self.operation, InputControlOperation::SubmitPrompt(_));
-                let valid_kind = matches!(
-                    (prompt, input.input_kind),
-                    (true, InputKind::Prompt) | (false, InputKind::Exec)
-                );
-                ensure(valid_kind, "control input kind must match the operation")
+                )
             }
             InputControlOperation::PermissionInspect(input) => {
                 positive(&[
@@ -761,16 +753,7 @@ enum ResultWire {
     Submission { submission: Value },
     Inspection { request: Value },
     PermissionResponse { response: Value },
-    Receipt { receipt: ReceiptWire },
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-enum ReceiptWire {
-    Missing { input_id: (), submission: () },
-    Present { input_id: i64, submission: Value },
-    Retired { input_id: i64, submission: () },
-    Settled { input_id: i64, submission: () },
+    Receipt { receipt: ReceiptReply },
 }
 
 fn positive_input(submission: &SubmissionResult) -> Result<()> {
@@ -856,13 +839,6 @@ fn validate_inspection(inspection: &PermissionInspection) -> Result<()> {
             .map(|decision| decision.as_str()),
         PermissionDecision::VALUES,
     )?;
-    validate_order(
-        inspection
-            .missing_evidence
-            .iter()
-            .map(|missing| missing.as_str()),
-        MissingEvidence::VALUES,
-    )?;
     let mut choices = std::collections::BTreeSet::new();
     ensure(
         inspection
@@ -943,20 +919,11 @@ fn validate_reply(reply: &InputControlReply) -> Result<()> {
         InputControlReply::Submission(submission) => validate_submission(submission),
         InputControlReply::Inspection(inspection) => validate_inspection(inspection),
         InputControlReply::PermissionResponse(response) => validate_permission_response(response),
-        InputControlReply::Receipt(ReceiptReply::Missing) => Ok(()),
-        InputControlReply::Receipt(ReceiptReply::Present {
-            input_id,
-            submission,
-        }) => {
-            positive(&[*input_id])?;
-            validate_submission(submission)?;
-            ensure(
-                submission.input_id == Some(*input_id),
-                "receipt input identity mismatch",
-            )
-        }
+        InputControlReply::Receipt(ReceiptReply::Missing { .. }) => Ok(()),
         InputControlReply::Receipt(
-            ReceiptReply::Retired { input_id } | ReceiptReply::Settled { input_id },
+            ReceiptReply::Present { input_id }
+            | ReceiptReply::Retired { input_id }
+            | ReceiptReply::Settled { input_id },
         ) => positive(&[*input_id]),
     }
 }
@@ -972,18 +939,7 @@ fn decode_result(result: ResultWire) -> Result<InputControlReply> {
         ResultWire::PermissionResponse { response } => {
             InputControlReply::PermissionResponse(decode_exact(&response)?)
         }
-        ResultWire::Receipt { receipt } => InputControlReply::Receipt(match receipt {
-            ReceiptWire::Missing { .. } => ReceiptReply::Missing,
-            ReceiptWire::Present {
-                input_id,
-                submission,
-            } => ReceiptReply::Present {
-                input_id,
-                submission: decode_exact(&submission)?,
-            },
-            ReceiptWire::Retired { input_id, .. } => ReceiptReply::Retired { input_id },
-            ReceiptWire::Settled { input_id, .. } => ReceiptReply::Settled { input_id },
-        }),
+        ResultWire::Receipt { receipt } => InputControlReply::Receipt(receipt),
     })
 }
 
@@ -1021,7 +977,7 @@ fn validate_binding(reply: &InputControlReply, request: &InputControlRequest) ->
             match (action, result) {
                 (
                     ReceiptAction::Query { .. },
-                    ReceiptReply::Missing | ReceiptReply::Present { .. },
+                    ReceiptReply::Missing { .. } | ReceiptReply::Present { .. },
                 ) => true,
                 (
                     ReceiptAction::Retire { input_id: expected },
@@ -1062,29 +1018,7 @@ fn encode_result(reply: &InputControlReply) -> Result<ResultWire> {
         InputControlReply::PermissionResponse(response) => ResultWire::PermissionResponse {
             response: wire(response)?,
         },
-        InputControlReply::Receipt(receipt) => ResultWire::Receipt {
-            receipt: match receipt {
-                ReceiptReply::Missing => ReceiptWire::Missing {
-                    input_id: (),
-                    submission: (),
-                },
-                ReceiptReply::Present {
-                    input_id,
-                    submission,
-                } => ReceiptWire::Present {
-                    input_id: *input_id,
-                    submission: wire(submission)?,
-                },
-                ReceiptReply::Retired { input_id } => ReceiptWire::Retired {
-                    input_id: *input_id,
-                    submission: (),
-                },
-                ReceiptReply::Settled { input_id } => ReceiptWire::Settled {
-                    input_id: *input_id,
-                    submission: (),
-                },
-            },
-        },
+        InputControlReply::Receipt(receipt) => ResultWire::Receipt { receipt: *receipt },
     })
 }
 
@@ -1643,8 +1577,7 @@ pub(crate) mod test_support {
             "backend":"opencode","native_version":"2.1.4","answer_rule_id":"opencode-shell-allow-enter",
             "answer_capability":"tested","capability_reason":null,"supported_decisions":["allow","deny"],
             "supported_choices":[],
-            "request_token":"a".repeat(64),"output_seq":5,"evidence":{"rule_id":"opencode-shell-permission"},
-            "missing_evidence":["arguments","cwd"]
+            "request_token":"a".repeat(64),"output_seq":5,"evidence":{"rule_id":"opencode-shell-permission"}
         }))
         .expect("the fixture inspection matches the reply shape")
     }
@@ -1665,8 +1598,7 @@ pub(crate) mod test_support {
                 {"choice_id":"not-now","label":"Not now","scope":"persistent"},
                 {"choice_id":"dont-show-again","label":"Don't show again","scope":"persistent"}
             ],
-            "request_token":"a".repeat(64),"output_seq":5,"evidence":{"rule_id":"claude-auto-startup"},
-            "missing_evidence":[]
+            "request_token":"a".repeat(64),"output_seq":5,"evidence":{"rule_id":"claude-auto-startup"}
         })
     }
 }
@@ -2009,7 +1941,7 @@ mod tests {
 
     fn input(fields: Value) -> Value {
         let mut request = json!({
-            "protocol_version":1, "identity":identity(), "expires_at_mono_ns":50_000_000_000u64
+            "protocol_version":2, "identity":identity(), "expires_at_mono_ns":50_000_000_000u64
         });
         let Value::Object(fields) = fields else {
             panic!("input fields must be an object");
@@ -2021,7 +1953,7 @@ mod tests {
     fn prompt() -> Value {
         input(json!({
             "kind":"submit_prompt", "operation_key":"fixture:prompt",
-            "input_kind":"prompt", "literal":"private literal 世界"
+            "literal":"private literal 世界"
         }))
     }
 
@@ -2080,7 +2012,7 @@ mod tests {
     #[test]
     fn request_encoding_is_flat_with_required_nulls_and_exact_utf8_frame_cap() {
         let exec = input(json!({
-            "kind":"submit_exec", "operation_key":"fixture:exec", "input_kind":"exec", "literal":"pwd"
+            "kind":"submit_exec", "operation_key":"fixture:exec", "literal":"pwd"
         }));
         let retire = input(json!({"kind":"receipt", "action":"retire", "input_id":13}));
         for good in [
@@ -2135,7 +2067,7 @@ mod tests {
 
     #[test]
     fn exact_reencoding_refuses_defaulted_flattened_float_and_duplicated_fields() {
-        let health = json!({"protocol_version":1, "kind":"health", "identity":identity()});
+        let health = json!({"protocol_version":2, "kind":"health", "identity":identity()});
         assert!(matches!(
             decode_service_request(&bytes(&health)).unwrap(),
             ServiceControlRequest::Lifecycle(LifecycleRequest::Health { .. })
@@ -2165,9 +2097,10 @@ mod tests {
             assert_private(error);
         }
         for (mut request, field, value) in [
-            (prompt(), "protocol_version", json!(1.0)),
+            (prompt(), "protocol_version", json!(1)),
+            (prompt(), "protocol_version", json!(2.0)),
             (prompt(), "expires_at_mono_ns", json!(50_000_000_000.0)),
-            (prompt(), "input_kind", json!("exec")),
+            (prompt(), "input_kind", json!("prompt")),
             (query(), "input_id", json!(13)),
             (
                 respond(json!({"choice":"not-now"})),
@@ -2211,7 +2144,7 @@ mod tests {
     }
 
     fn reply(result: Value) -> Value {
-        json!({"protocol_version":1,"result":result})
+        json!({"protocol_version":2,"result":result})
     }
 
     #[track_caller]
@@ -2246,7 +2179,8 @@ mod tests {
             &request,
             &good,
             &[
-                ("/protocol_version", json!(1.0)),
+                ("/protocol_version", json!(1)),
+                ("/protocol_version", json!(2.0)),
                 ("/result/submission/input_id", Value::Null),
                 ("/result/submission/stage", json!("partial")),
                 ("/result/submission/delivery", Value::Null),
@@ -2313,6 +2247,9 @@ mod tests {
             "backend":"claude","native_version":"2.1.312","rule_id":"claude-auto-startup","screen_seq":5
         })).unwrap();
         let good = reply(json!({"kind":"inspection", "request":question}));
+        let mut legacy = good.clone();
+        legacy["result"]["request"]["missing_evidence"] = json!([]);
+        assert!(decode_input_reply(&bytes(&legacy), &decoded(&inspect())).is_err());
         reject_changes(
             &decoded(&inspect()),
             &good,
@@ -2380,18 +2317,36 @@ mod tests {
     }
 
     #[test]
-    fn reply_receipts_match_action_and_inner_and_outer_input_ids() {
+    fn reply_receipts_require_exact_status_and_id_for_the_action() {
         let present = reply(json!({"kind":"receipt","receipt":{
-            "status":"present", "input_id":13, "submission":queued()
+            "status":"present", "input_id":13
         }}));
-        reject_changes(
-            &decoded(&query()),
-            &present,
-            &[("/result/receipt/submission/input_id", json!(14))],
+        let query = decoded(&query());
+        check_reply(
+            &query,
+            &reply(json!({"kind":"receipt","receipt":{"status":"missing","input_id":null}})),
         );
+        check_reply(
+            &decoded(&input(
+                json!({"kind":"receipt","action":"retire","input_id":13}),
+            )),
+            &reply(json!({"kind":"receipt","receipt":{"status":"retired","input_id":13}})),
+        );
+        reject_changes(
+            &query,
+            &present,
+            &[
+                ("/result/receipt/input_id", json!(0)),
+                ("/result/receipt/input_id", Value::Null),
+                ("/result/receipt/status", json!("missing")),
+            ],
+        );
+        let mut legacy = present.clone();
+        legacy["result"]["receipt"]["submission"] = queued();
+        assert!(decode_input_reply(&bytes(&legacy), &query).is_err());
         assert!(decode_input_reply(&bytes(&present), &decoded(&prompt())).is_err());
         let mut settled = reply(json!({"kind":"receipt","receipt":{
-            "status":"settled", "input_id":13, "submission":null
+            "status":"settled", "input_id":13
         }}));
         let request = decoded(&reconcile());
         reject_changes(
@@ -2405,7 +2360,7 @@ mod tests {
         settled["result"]["receipt"]
             .as_object_mut()
             .unwrap()
-            .remove("submission")
+            .remove("input_id")
             .unwrap();
         assert!(decode_input_reply(&bytes(&settled), &request).is_err());
     }
@@ -2453,7 +2408,7 @@ mod tests {
             panic!("expected submission");
         };
         assert_eq!(json!(actual), response["result"]["submission"]);
-        let error = independent_frame(br#"{"protocol_version":1,"error":"failed"}"#);
+        let error = independent_frame(br#"{"protocol_version":2,"error":"failed"}"#);
         assert!(matches!(exchange(&error, false, budget),
             Err(CafleetError::App(message)) if message == "runner control: failed"));
         for (case, data, reason) in [

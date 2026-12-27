@@ -12,7 +12,6 @@ use rusqlite::Connection;
 pub(crate) struct KeyAcknowledgment {
     pub(crate) member_id: i64,
     pub(crate) pane_id: String,
-    pub(crate) keys: Vec<String>,
 }
 
 fn effect_error(member_id: i64, cause: CafleetError, started: bool) -> CafleetError {
@@ -98,7 +97,6 @@ pub(crate) fn press_member_with_mux(
         Ok(KeyAcknowledgment {
             member_id,
             pane_id: pane_id.clone(),
-            keys: keys.canonical(),
         })
     })();
     result.map_err(|cause| effect_error(member_id, cause, started))
@@ -178,6 +176,7 @@ mod tests {
                 }
                 "send-keys" => {
                     assert!(self.validated.get(), "{case:?}");
+                    assert_eq!(&args[3..], ["send-keys", "-t", "%2", "Tab"], "{case:?}");
                     self.sends.set(self.sends.get() + 1);
                     match case {
                         Case::Prelaunch => Err(RunError::NotStarted("prelaunch refusal".into())),
@@ -257,7 +256,6 @@ mod tests {
                 let ack = result.unwrap();
                 assert_eq!(ack.member_id, id, "{case:?}");
                 assert_eq!(ack.pane_id, "%2", "{case:?}");
-                assert_eq!(ack.keys, ["Tab"], "{case:?}");
             } else {
                 let Err(error) = result else {
                     panic!("{case:?} was accepted")

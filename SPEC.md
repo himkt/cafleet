@@ -77,8 +77,8 @@ Follow a command from parsing through its broker, multiplexer and runtime operat
 
 ### 6.1 Persistence & Schema
 
-- Database URL file path — [`Storage.databasePath`](lean/Spec/Storage.lean)
-- Plain SQLite filename — [`Storage.plainFilename`](lean/Spec/Storage.lean)
+See [configuration](#68-configuration) for database path and SQLite filename resolution.
+
 - Database wait budget — [`Storage.busyTimeoutMs`](lean/Spec/Storage.lean)
 - Guarded database selection — [`Storage.requireCurrent`](lean/Spec/Storage.lean)
 
@@ -100,7 +100,6 @@ Follow a command from parsing through its broker, multiplexer and runtime operat
 - Concrete placement publication — [`Broker.publishPlacement`](lean/Spec/Broker.lean)
 - Ordinary member deregistration — [`Broker.deregisterMember`](lean/Spec/Broker.lean)
 - Joined active member lookup — [`Broker.getMember`](lean/Spec/Broker.lean)
-- Selected outgoing and incoming creation timestamps — [`Broker.memberActivity`](lean/Spec/Broker.lean)
 - Active roster — [`Broker.listMembers`](lean/Spec/Broker.lean)
 
 #### Messaging
@@ -164,7 +163,7 @@ Every command follows the same path through argument parsing, validation and dis
 
 ##### Member list output
 
-- `member list` roster output and activity presentation — [`Cli.Member.roster`](lean/Spec/Cli/Member.lean)
+- Active roster output — [`Cli.Member.roster`](lean/Spec/Cli/Member.lean)
 - Placement wire fields — [`Cli.Member.placement`](lean/Spec/Cli/Member.lean)
 
 #### Director-only command guard
@@ -185,7 +184,7 @@ Every command follows the same path through argument parsing, validation and dis
 
 #### Validation order
 
-- Common invocation gates and command preparation — [`Cli.prepareInvocation`](lean/Spec/Cli/Core.lean)
+- Common invocation gates and command preparation — [`Cli.prepareDispatch`](lean/Spec/Cli/Core.lean)
 
 #### `cafleet setup` — Onboarding and Schema Management
 
@@ -206,8 +205,7 @@ Every command follows the same path through argument parsing, validation and dis
 
 ##### `fleet create`
 
-- Naming diagnostic — [`Cli.Fleet.namingDiagnostic`](lean/Spec/Cli/Fleet.lean)
-- Director registration and window naming transaction — [`Cli.Fleet.create`](lean/Spec/Cli/Fleet.lean)
+- Verified Director registration and existing window label — [`Cli.Fleet.create`](lean/Spec/Cli/Fleet.lean)
 
 ##### `launch`
 
@@ -262,11 +260,11 @@ Every command follows the same path through argument parsing, validation and dis
 
 ###### Director session checks
 
-- Sample timestamp and five-second freshness — [`DirectorStatus.fresh`](lean/Spec/DirectorStatus.lean)
+- Shared sample freshness, including timestamp validation — [`DirectorStatus.freshAt`](lean/Spec/DirectorStatus.lean)
+- Inclusive five-second bound — [`DirectorStatus.freshAt_inclusive`](lean/Spec/DirectorStatus.lean)
+- Freshness of a stored sample — [`DirectorStatus.fresh`](lean/Spec/DirectorStatus.lean)
 - Live and stored delivery projection — [`DirectorStatus.selectEvidence`](lean/Spec/DirectorStatus.lean)
 - Director binding liveness, delivery and sample geometry checks — [`Cli.Doctor.directorChecks`](lean/Spec/Cli/Doctor.lean)
-- Director sample freshness — [`Cli.Doctor.sampleFresh`](lean/Spec/Cli/Doctor.lean)
-- Director sample freshness at five seconds proof — [`Cli.Doctor.sampleFresh_inclusive`](lean/Spec/Cli/Doctor.lean)
 
 #### `cafleet message` — Message Broker
 
@@ -342,7 +340,7 @@ The [ordinary input dispatch](#member-prompt) covers both prompts and native exe
 
 #### Rendered shape
 
-- Result bytes and capture terminator — [`Formatting.render`](lean/Spec/Formatting.lean)
+- Result bytes and exact cleaned capture output — [`Formatting.render`](lean/Spec/Formatting.lean)
 - Message envelope — [`Formatting.message`](lean/Spec/Formatting.lean)
 - Message send acknowledgment — [`Formatting.sentMessage`](lean/Spec/Formatting.lean)
 
@@ -365,6 +363,7 @@ The [ordinary input dispatch](#member-prompt) covers both prompts and native exe
 
 #### ANSI stripping and CR-defrag
 
+- Shared CSI stripping — [`Formatting.stripCsi`](lean/Spec/Formatting.lean)
 - Capture cleanup — [`Formatting.stripAnsi`](lean/Spec/Formatting.lean)
 
 #### Formatter helper semantics
@@ -400,7 +399,6 @@ The [ordinary input dispatch](#member-prompt) covers both prompts and native exe
 - Child cleanup and diagnostics — [`Multiplexer.Process.cleanup`](lean/Spec/Multiplexer/Process.lean)
 - Raw process observations and ordered subprocess effects — [`Multiplexer.Process.evaluate`](lean/Spec/Multiplexer/Process.lean)
 - Subprocess result and deadline error — [`Multiplexer.interpret`](lean/Spec/Multiplexer.lean)
-- Process decision — [`Multiplexer.processDecision`](lean/Spec/Multiplexer.lean)
 
 #### Pane input lock
 
@@ -427,7 +425,6 @@ The [ordinary input dispatch](#member-prompt) covers both prompts and native exe
 - Dispatch the requested keys and validate the raw acknowledgment — [`Multiplexer.writePressKeys`](lean/Spec/Multiplexer.lean)
 - Parse keys — [`Multiplexer.parseKeys`](lean/Spec/Multiplexer.lean)
 - Key args — [`Multiplexer.keyArgs`](lean/Spec/Multiplexer.lean)
-- Revalidated explicit key dispatch — [`Multiplexer.dispatchKeys`](lean/Spec/Multiplexer.lean)
 
 #### Push notifications
 
@@ -456,7 +453,6 @@ The inbox retains the full runtime event. Its notification carries compact ident
 
 Widen the requested positive line count to `u64` before adding 1,000 lines of context. Both adapters use the full decimal depth. Capture succeeds after the last output flush.
 
-- Strip CSI — [`Multiplexer.stripCsi`](lean/Spec/Multiplexer.lean)
 - Capture args — [`Multiplexer.captureArgs`](lean/Spec/Multiplexer.lean)
 - Capture window — [`Multiplexer.captureWindow`](lean/Spec/Multiplexer.lean)
 
@@ -467,7 +463,7 @@ Widen the requested positive line count to `u64` before adding 1,000 lines of co
 - Create plan — [`Multiplexer.Herdr.createPlan`](lean/Spec/Multiplexer.lean)
 - Multiplexer request and response correlation — [`Multiplexer.runOperation`](lean/Spec/Multiplexer.lean)
 - Read pane context — [`Multiplexer.readPaneContext`](lean/Spec/Multiplexer.lean)
-- Rename and confirm — [`Multiplexer.renameAndConfirm`](lean/Spec/Multiplexer.lean)
+- Read the Director window label and revalidate the pane context — [`Multiplexer.readRegistrationContext`](lean/Spec/Multiplexer.lean)
 - Close and restore — [`Multiplexer.closeAndRestore`](lean/Spec/Multiplexer.lean)
 
 #### Member pane creation
@@ -684,7 +680,7 @@ The runner connects a child PTY, its outer terminal and durable state. Screen sn
 Arm compensation for a committed registration before checking the remaining launch budget. A late return still owns that run. On expiry, roll back the run and member before starting a child.
 
 - Entry checks for creation, attachment and recovery — [`Runtime.initial`](lean/Spec/Runtime.lean)
-- Composed runtime lifecycle transition — [`Runtime.step`](lean/Spec/Runtime.lean)
+- Runtime lifecycle, including locked recovery and `Events.databaseOnlyRecovery` — [`Runtime.step`](lean/Spec/Runtime.lean)
 - Durable registration and ownership handoff — [`Lifecycle.registrationHandoff`](lean/Spec/Lifecycle.lean)
 - Ordered creator and runner handshake — [`Lifecycle.advanceCreation`](lean/Spec/Lifecycle.lean)
 - Compensation for owned creation effects — [`Lifecycle.creationCompensation`](lean/Spec/Lifecycle.lean)
@@ -790,6 +786,8 @@ The first result survives reconciliation and recovery. A manual cancellation bef
 - Service request and record agreement — [`Runner.Frame.service_write_projection`](lean/Spec/Runner/Frame.lean)
 
 ##### Input control frames and deadlines
+
+Protocol 2 takes the submission kind from the request tag. Receipt replies carry a status and its input ID, null for `missing` and positive for `present`, `settled` or `retired`. Incompatible frames fail validation. After dispatch, a rejected reply cannot acknowledge the write or authorize a repeat.
 
 - Input and lifecycle request decoding — [`ControlFrame.decodeRequest`](lean/Spec/ControlFrame.lean)
 - Request-correlated input and lifecycle replies — [`ControlFrame.decodeReply`](lean/Spec/ControlFrame.lean)
@@ -1028,7 +1026,7 @@ The Director link is optional during registration. The window ordinal starts at 
 
 ### `member_placements`
 
-Each member has at most one placement. A pending placement has no window ID, window name or pane ID. Publish all three together. Window ordinals are nonnegative. Deleting a member removes its placement.
+Each member has at most one placement and supplies its public `created_at` from `registered_at`. Publish the pending window ID, label and pane ID together, with a nonnegative window ordinal. Deleting the member removes its placement.
 
 | Column | Type | Constraints |
 |---|---|---|
@@ -1042,7 +1040,6 @@ Each member has at most one placement. A pending placement has no window ID, win
 | `backend` | text | — |
 | `mux_server` | text | — |
 | `coding_agent` | text | — |
-| `created_at` | text | — |
 
 ### `director_sessions`
 
@@ -1143,7 +1140,7 @@ Each member has at most one run outside the terminal states `exited`, `failed` a
 | `ended_at` | text? | — |
 | `exit_code` | integer? | — |
 | `cleanup_diagnostics_json` | text? | JSON array |
-| `recovery_origin_status` | text? | Same domain as `status` |
+| `recovery_origin_status` | text? | Same domain as `status`. In the [runtime lifecycle](#runner-boundary-and-creation-transaction), locked and database-only recovery takeovers persist the existing origin or the prior status. |
 
 ### `member_interactions`
 
@@ -1163,7 +1160,7 @@ Episode numbers are unique within a run. Each run has at most one open interacti
 
 ### `member_runtime_events`
 
-Event numbers are unique within a run. An inbox event links to a unique message and has no archive reason. An archived event has an archive reason and no message link.
+Event numbers are unique within a run. Exactly one association is present. A unique message projects `notification_state` as `inbox`, and an archive reason projects it as `archived`.
 
 | Column | Type | Constraints |
 |---|---|---|
@@ -1174,7 +1171,6 @@ Event numbers are unique within a run. An inbox event links to a unique message 
 | `kind` | text | `interaction_opened`, `interaction_closed`, `input_delivery_result`, `input_delivery_stalled`, `runner_degraded`, `runner_lost`, `runner_exited` |
 | `observed_at` | text | — |
 | `payload_json` | text | JSON object |
-| `notification_state` | text | `inbox`, `archived` |
 | `message_id` | integer? | References `messages`. Unique |
 | `archive_reason` | text? | `member_inactive`, `fleet_deleted`, `director_inactive`, `head_not_ready`, `duplicate_delivery` |
 

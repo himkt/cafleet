@@ -288,7 +288,7 @@ private def checkCliReconciliation : IO Unit := do
   let stamp := "2026-02-03T01:02:00+00:00"
   let updatedAt := "2026-02-03T01:02:01+00:00"
   let owner := Runner.DeferredWitness.scenario.owner
-  let run : Events.Run := ⟨owner, 2, 1, 1, "codex", some "0.177.3", .running, none, none⟩
+  let run : Events.Run := ⟨owner, 2, 1, 1, "codex", some "0.177.3", .running, none, none, none⟩
   let row : Events.InputRow :=
     ⟨⟨1, owner.runId, .uncertain, none, some .profile, none, some .writeFailed⟩,
       "prompt:head", "prompt", "original-digest", stamp, stamp, none⟩
@@ -304,7 +304,7 @@ private def checkCliReconciliation : IO Unit := do
   let storage : Storage.Rows := {
     fleets := [{ id := 1, name := "review", createdAt := stamp, director := some 1 }]
     members
-    placements := [⟨2, "$1", "server", "tmux", "codex", stamp, 0, "right",
+    placements := [⟨2, "$1", "server", "tmux", "codex", 0, "right",
       some pane.windowId, some pane.windowName, some pane.paneId⟩] }
   let lockIdentity : Multiplexer.Lock.FileIdentity := ⟨7, 8, true, false⟩
   let observed (time : Nat) (receipt : Events.InputRow) : Cli.Control.ReconciliationSnapshot :=
