@@ -5,7 +5,7 @@ use crate::broker::MemberStatus;
 use crate::broker::Placement;
 use crate::broker::RegisteredMember;
 use crate::error::CafleetError;
-use crate::multiplexer::layout::ColumnSide;
+use crate::multiplexer::layout::{ColumnMember, ColumnSide};
 use crate::time::now_stamp;
 use crate::time::parse_rfc3339;
 use rusqlite::Connection;
@@ -55,20 +55,14 @@ impl NewPlacement {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OccupiedPane {
-    pub(crate) pane: String,
-    pub(crate) coding_agent: String,
-}
-
 /// An overflow or Director window holding at least one active concrete ordinary member.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OccupiedWindow {
     pub(crate) window_ordinal: i64,
     pub(crate) mux_window_id: String,
     pub(crate) mux_window_name: String,
-    pub(crate) left: Vec<OccupiedPane>,
-    pub(crate) right: Vec<OccupiedPane>,
+    pub(crate) left: Vec<ColumnMember>,
+    pub(crate) right: Vec<ColumnMember>,
     /// Every pane of the window, both columns, in registry order.
     pub(crate) panes: Vec<String>,
 }
@@ -95,14 +89,19 @@ pub(crate) fn concrete_occupancy(
          ORDER BY p.window_ordinal, m.member_id",
     )?;
     let rows = stmt.query_map([fleet_id], |row| {
+        let field = "member_placements.coding_agent";
+        let value: String = crate::db::column(row, 5, field)?;
+        let backend = crate::coding_agent::coding_agent(&value).ok_or_else(|| {
+            crate::db::invalid_column(5, rusqlite::types::Type::Text, field, value)
+        })?;
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
             row.get::<_, ColumnSide>(3)?,
-            OccupiedPane {
+            ColumnMember {
                 pane: row.get(4)?,
-                coding_agent: row.get(5)?,
+                backend,
             },
         ))
     })?;

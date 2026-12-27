@@ -19,6 +19,7 @@ use crate::coding_agent::terminal::DirectorPty;
 use crate::coding_agent::terminal::EditorTextEvidence;
 use crate::coding_agent::terminal::LiteralFraming;
 use crate::coding_agent::terminal::NotificationDraft;
+use crate::coding_agent::terminal::PlainLiteralLimit;
 use crate::coding_agent::terminal::ScreenSelector;
 use crate::coding_agent::terminal::SuggestionStyle;
 #[cfg(test)]
@@ -502,8 +503,11 @@ pub(super) fn panel_clips(screen: &ScreenSnapshot, separator: char) -> BTreeMap<
 /// The unclipped logical lines and, per declared separator glyph, the clipped ones.
 pub(super) type Candidate = (usize, usize, ScreenRegion);
 
-pub(super) struct NativeEditor {
+pub(crate) struct NativeEditor {
     pub(super) locator: DirectorComposerLocator,
+    pub(super) minimum_version: semver::Version,
+    pub(super) literal_framing: LiteralFraming,
+    pub(super) plain_limit: Option<PlainLiteralLimit>,
     pub(super) empty: EmptyComposer,
     pub(super) text_rule: &'static str,
     pub(super) bounds: Bounds<'static>,
@@ -1677,7 +1681,7 @@ impl Detector {
     pub(crate) fn observe_director(
         &self,
         screen: &ScreenSnapshot,
-        composer_rules: &[String],
+        composer_rules: [&str; 3],
     ) -> Result<ScreenObservation> {
         let mut matched = self.interactions(screen)?;
         let mut composers = self.empty_matches(screen)?;
@@ -1685,7 +1689,7 @@ impl Detector {
         matched.extend(
             composers
                 .into_iter()
-                .filter(|matched| composer_rules.iter().any(|id| id == matched.id)),
+                .filter(|matched| composer_rules.contains(&matched.id)),
         );
         Ok(self.native_observation(screen, matched))
     }

@@ -181,6 +181,34 @@ def Command.syntax : Command → Syntax
                     ⟨"--choice", .choiceId, false⟩, json]
         positions := [pos "INTERACTION_ID" .positive], exclusive := [("--decision", "--choice")] }
 
+def optionMetavar (command : Option Command) (name : String) : String :=
+  match name with
+  | "--database-url" => "<URL>"
+  | "--descriptor" => "<ABSOLUTE_PATH>"
+  | "--file" => "<PATH>"
+  | "--fleet-id" => "<INT>"
+  | "--permission-mode" => "<MODE>"
+  | "--from-member-id" => if command == some .messageSend then "<FROM_MEMBER_ID>" else "<DIRECTOR_MEMBER_ID>"
+  | "--coding-agent" => if command == some .setup then "<AGENT>" else "<CODING_AGENT>"
+  | name => "<" ++ (name.drop 2).toString.toUpper.replace "-" "_" ++ ">"
+
+def optionValueSpelling (command : Option Command) (argument : Argument) : String :=
+  optionMetavar command argument.name ++
+    (if command.any (·.syntax.repeated == some argument.name) then "..." else "")
+
+def optionSpelling (command : Option Command) (argument : Argument) : String :=
+  if argument.kind == .flag then argument.name else argument.name ++ " " ++ optionValueSpelling command argument
+
+def positionalSpelling (position : Positional) : String :=
+  let name := position.argument.name
+  let label := if position.argument.required then name else "[" ++ ((name.drop 1).dropEnd 1).toString ++ "]"
+  if position.limit == 1 then label else label ++ "..."
+
+def alternativeSpelling (command : Command) (pair : String × String) : String :=
+  let part (name : String) := if name.startsWith "--" then name ++ " " ++ optionMetavar (some command) name
+    else ((name.drop 1).dropEnd 1).toString
+  s!"<{part pair.1}|{part pair.2}>"
+
 attribute [spec_entry] DatabaseOptions.select DatabaseOptions.add
   database_leaf_precedence database_group_precedence database_root_precedence
   database_duplicate_rejected Command.syntax Command.path

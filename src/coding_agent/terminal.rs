@@ -103,6 +103,21 @@ pub(super) struct PlainLiteralLimit {
     pub(super) max: std::num::NonZeroU64,
 }
 
+impl PlainLiteralLimit {
+    fn measure(self, prefix: usize, literal: &str) -> Option<usize> {
+        prefix.checked_add(match self.unit {
+            LiteralUnit::Bytes => literal.len(),
+            LiteralUnit::Scalars => literal.chars().count(),
+        })
+    }
+
+    fn allows(self, prefix: usize, literal: &str) -> bool {
+        self.measure(prefix, literal)
+            .and_then(|size| u64::try_from(size).ok())
+            .is_some_and(|size| size <= self.max.get())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ChoiceScope {
@@ -1335,15 +1350,7 @@ impl ComposerText {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct DirectorPty {
-    composer_locator: DirectorComposerLocator,
-    pub(super) minimum_version: semver::Version,
-    #[cfg(test)]
-    rule_ids: Vec<String>,
-    literal_framing: LiteralFraming,
-    plain_limit: Option<PlainLiteralLimit>,
-}
+pub(crate) type DirectorPty = super::detector::NativeEditor;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1353,35 +1360,18 @@ pub(crate) enum DirectorComposerLocator {
     OpencodeMini,
 }
 
-impl DirectorPty {
-    pub(super) fn native(
-        composer_locator: DirectorComposerLocator,
-        minimum_version: semver::Version,
-        _idle_rule: &str,
-        _suggestion_rule: &str,
-        _text_rule: &str,
-        literal_framing: LiteralFraming,
-        plain_limit: Option<PlainLiteralLimit>,
-    ) -> Self {
-        Self {
-            composer_locator,
-            minimum_version,
-            #[cfg(test)]
-            rule_ids: [_idle_rule, _suggestion_rule, _text_rule]
-                .map(str::to_owned)
-                .into(),
-            literal_framing,
-            plain_limit,
-        }
-    }
-
+impl super::detector::NativeEditor {
     pub(crate) fn composer_locator(&self) -> DirectorComposerLocator {
-        self.composer_locator
+        self.locator
     }
 
     #[cfg(test)]
-    pub(crate) fn rule_ids(&self) -> &[String] {
-        &self.rule_ids
+    pub(crate) fn rule_ids(&self) -> [&'static str; 3] {
+        [
+            self.empty.idle_rule,
+            self.empty.suggestion_rule,
+            self.text_rule,
+        ]
     }
 
     pub(crate) fn literal_framing(&self) -> LiteralFraming {
@@ -1391,13 +1381,8 @@ impl DirectorPty {
     /// Whether `literal` fits the Director screen's measured plain limit; a null limit leaves
     /// every inline preview plain.
     pub(crate) fn plain_literal_allowed(&self, literal: &str) -> bool {
-        self.plain_limit.is_none_or(|limit| {
-            let size = match limit.unit {
-                LiteralUnit::Bytes => literal.len(),
-                LiteralUnit::Scalars => literal.chars().count(),
-            };
-            u64::try_from(size).is_ok_and(|size| size <= limit.max.get())
-        })
+        self.plain_limit
+            .is_none_or(|limit| limit.allows(0, literal))
     }
 }
 
@@ -1443,29 +1428,20 @@ impl ComposerPlan {
     }
 
     pub(crate) fn plain_literal_allowed(&self, literal: &str) -> bool {
-        self.plain_literal_limit.is_none_or(|limit| {
-            let size = match limit.unit {
-                LiteralUnit::Bytes => self.operation.prefix().len().checked_add(literal.len()),
-                LiteralUnit::Scalars => self
-                    .operation
-                    .prefix()
-                    .len()
-                    .checked_add(literal.chars().count()),
-            };
-            size.is_some_and(|size| u64::try_from(size).is_ok_and(|size| size <= limit.max.get()))
-        })
+        self.plain_literal_limit
+            .is_none_or(|limit| limit.allows(self.operation.prefix().len(), literal))
     }
 
     pub(crate) fn plain_limit_refusal(&self, literal: &str, backend: &str) -> String {
         let limit = self
             .plain_literal_limit
             .expect("a refused plain literal has its limit");
-        let (size, unit) = match limit.unit {
-            LiteralUnit::Bytes => (literal.len(), "bytes"),
-            LiteralUnit::Scalars => (literal.chars().count(), "characters"),
+        let unit = match limit.unit {
+            LiteralUnit::Bytes => "bytes",
+            LiteralUnit::Scalars => "characters",
         };
-        let size = size
-            .checked_add(self.operation.prefix().len())
+        let size = limit
+            .measure(self.operation.prefix().len(), literal)
             .expect("a bounded input size fits");
         let reason = match self.literal_framing {
             LiteralFraming::Plain => {

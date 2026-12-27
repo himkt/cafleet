@@ -43,27 +43,6 @@ private def permissionHelp : String :=
     s!"{agent.token}: {String.intercalate ", " ((Backend.choices agent).map Prod.fst)} (default {Backend.defaultMode agent})"
   "Launch-only native permission policy for the resolved backend — " ++ String.intercalate "; " clauses
 
-private def optionMetavar (selected : Option Command) (name : String) : String :=
-  match name with
-  | "--database-url" => "<URL>"
-  | "--descriptor" => "<ABSOLUTE_PATH>"
-  | "--file" => "<PATH>"
-  | "--fleet-id" => "<INT>"
-  | "--permission-mode" => "<MODE>"
-  | "--from-member-id" =>
-    if selected == some .messageSend then "<FROM_MEMBER_ID>" else "<DIRECTOR_MEMBER_ID>"
-  | "--coding-agent" =>
-    if selected == some .setup then "<AGENT>..." else "<CODING_AGENT>"
-  | name => "<" ++ (name.drop 2).toString.toUpper.replace "-" "_" ++ ">"
-
-private def optionSpelling (selected : Option Command) (argument : Argument) : String :=
-  if argument.kind == .flag then argument.name else argument.name ++ " " ++ optionMetavar selected argument.name
-
-private def positionalSpelling (position : Positional) : String :=
-  let name := position.argument.name
-  let label := if position.argument.required then name else "[" ++ ((name.drop 1).dropEnd 1).toString ++ "]"
-  if position.limit == 1 then label else label ++ "..."
-
 private def optionSummary (selected : Option Command) (argument : Argument) : String :=
   let description := match argument.name with
     | "--database-url" => "Select the SQLite database."
@@ -111,17 +90,14 @@ private def usageLine (path : List String) (selected : Option Command) : String 
   let commandLine := String.intercalate " " ("cafleet" :: path)
   match selected with
   | some .launch => "cafleet launch [--database-url URL] -- COMMAND [ARG...]"
-  | some .memberExec => "cafleet member exec [OPTIONS] <MEMBER_ID> <COMMAND|--file <PATH>>"
   | some cmd =>
     let required := cmd.syntax.options.filterMap fun argument =>
       if argument.required then some (optionSpelling selected argument) else none
     let positions := cmd.syntax.positions.filterMap fun position =>
       if position.argument.required then some (positionalSpelling position) else none
-    let choice (name : String) :=
-      if name.startsWith "--" then name ++ " " ++ optionMetavar selected name
-      else ((name.drop 1).dropEnd 1).toString
-    let alternative := cmd.syntax.exclusive.map fun (first, second) => s!"<{choice first}|{choice second}>"
-    String.intercalate " " ([commandLine, "[OPTIONS]"] ++ required ++ alternative ++ positions)
+    let alternatives := cmd.syntax.exclusive.map (alternativeSpelling cmd)
+    let operands := if cmd == .memberExec then positions ++ alternatives else alternatives ++ positions
+    String.intercalate " " ([commandLine, "[OPTIONS]"] ++ required ++ operands)
   | none => s!"{commandLine} [OPTIONS] <COMMAND>"
 
 def help (path : List String) : String := Id.run do
@@ -225,7 +201,7 @@ def validHelpRendering (path : List String) (rendered : String) : Bool :=
     let block := optionsBlock options argument.name
     !block.isEmpty &&
       hasOptionValue argument.name
-        (if argument.kind == .flag then none else some (optionMetavar selected argument.name)) options &&
+        (if argument.kind == .flag then none else some (optionValueSpelling selected argument)) options &&
       (match argument.kind with
        | .choices choices => includes block ("[possible values: " ++ String.intercalate ", " choices ++ "]")
        | _ => true) &&
@@ -288,6 +264,8 @@ def Diagnostic.validUsage (diagnostic : Diagnostic) (path : List String) (render
         ((words.drop commandPrefix.length).head?.all fun word =>
           word.startsWith "[" || word.startsWith "<" || word.startsWith "-") &&
         (match diagnostic with
+         | .missing ["<COMMAND>..."] => path == Command.launch.path &&
+             words == Backend.words ("Usage: " ++ usageLine path (some .launch))
          | .missing arguments => arguments.all fun name => includes line name
          | _ => true)
     if lines.any (fun line => (Backend.words line).head? == some "Usage:") then

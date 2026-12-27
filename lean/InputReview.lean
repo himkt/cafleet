@@ -379,7 +379,8 @@ private def checkCliReconciliation : IO Unit := do
       (Formatting.applicationError reason, exchanges, [row])
   let winner := { settled with updatedAt := "2026-02-03T01:02:02+00:00" }
   for (row, refusal) in [(winner, none),
-      ({ winner with evidenceRef := some "concurrent evidence" }, some "receipt settlement acknowledgment"),
+      ({ winner with evidenceRef := some "concurrent evidence" },
+        some "receipt settlement acknowledgment has no matching durable settlement"),
       (changed, some "settled input disposition changed")] do
     let (result, durable) := call storage { evidence with
       commit := .error "unexpected second commit"
@@ -390,7 +391,8 @@ private def checkCliReconciliation : IO Unit := do
       (true, true, [health, query, reconcile] ++ (if refusal.isNone then [retire] else []))
     if let some reason := refusal then
       let .error failure := result | throw <| IO.userError "late conflicting settlement returned success"
-      require reason (failure.diagnostics.contains reason)
+      expectExact s!"{reason}: primary failure then ordered input context" failure.diagnostics
+        (Formatting.applicationError reason ++ "run_id=3 input_id=1 operation_key=\"prompt:head\"\n")
   let accepted : Events.InputRow := { row with
     receipt := { row.receipt with state := .accepted, deferred := some (stamp, "composer_busy"), stopCause := none } }
   let eventContext : Events.Context := ⟨owner, owner.database, .live, ⟨1, 1, 1, true, true, true⟩,

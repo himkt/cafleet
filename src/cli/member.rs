@@ -2,7 +2,6 @@ use crate::broker;
 use crate::broker::MemberKind;
 use crate::broker::MemberRecord;
 use crate::broker::NewPlacement;
-use crate::broker::members::OccupiedPane;
 use crate::broker::runtime::DeliveryProjection;
 use crate::broker::runtime::RunRecord;
 use crate::broker::runtime::RunStatus;
@@ -27,9 +26,8 @@ use crate::output;
 use crate::output::format_member;
 use crate::output::format_member_delete;
 use crate::output::format_member_detail;
-use crate::output::format_member_exec;
 use crate::output::format_member_list;
-use crate::output::format_member_prompt;
+use crate::output::{MemberInput, MemberInputReceipt};
 use crate::runtime::observation::ObservationHealth;
 use crate::runtime::preview::MessageDelivery;
 use crate::runtime::system::SystemProbe;
@@ -142,7 +140,9 @@ pub(crate) enum MemberCommand {
         json: bool,
     },
     /// Submit or queue a native shell command through the member's runner.
-    #[command(override_usage = "cafleet member exec [OPTIONS] <MEMBER_ID> <COMMAND|--file <PATH>>")]
+    #[command(
+        override_usage = "cafleet member exec [OPTIONS] --from-member-id <DIRECTOR_MEMBER_ID> <MEMBER_ID> <COMMAND|--file <PATH>>"
+    )]
     Exec {
         /// The target member.
         #[arg(value_name = "MEMBER_ID")]
@@ -197,24 +197,6 @@ fn require_pane(member: &MemberRecord, action: &str) -> Result<String, CafleetEr
     })
 }
 
-fn resolve_coding_agent(
-    conn: &Connection,
-    fleet_id: i64,
-    director_id: i64,
-    explicit: Option<CodingAgent>,
-) -> Result<CodingAgent, CafleetError> {
-    if let Some(agent) = explicit {
-        return Ok(agent);
-    }
-    let placement = broker::get_member(conn, director_id, fleet_id)?
-        .expect("the live fleet's root Director is an active member (INV2)")
-        .placement;
-    coding_agent(&placement.coding_agent).ok_or(CafleetError::InvalidStoredValue {
-        field: "member_placements.coding_agent".into(),
-        value: placement.coding_agent,
-    })
-}
-
 pub(crate) fn prepare_input(command: &mut MemberCommand) -> Result<(), CafleetError> {
     if let MemberCommand::Exec { body, .. } = command {
         body.command = Some(resolve_command_body(
@@ -249,7 +231,14 @@ pub(crate) fn run(
             director_member_id: _,
             text,
             json,
-        } => prompt(conn, settings, member_id, &text, json, deadline),
+        } => dispatch_member_input(
+            conn,
+            settings,
+            member_id,
+            MemberInput::Prompt(&text),
+            json,
+            deadline,
+        ),
         MemberCommand::Exec {
             member_id,
             director_member_id: _,
@@ -259,7 +248,14 @@ pub(crate) fn run(
             let command = body
                 .command
                 .expect("exec input was resolved before its deadline");
-            exec(conn, settings, member_id, &command, json, deadline)
+            dispatch_member_input(
+                conn,
+                settings,
+                member_id,
+                MemberInput::Exec(&command),
+                json,
+                deadline,
+            )
         }
         MemberCommand::Press { .. } => unreachable!("press has a dedicated typed dispatch"),
         MemberCommand::Capture {
@@ -291,25 +287,8 @@ fn choose_member_slot(
     let mut occupied = broker::members::concrete_occupancy(conn, fleet_id)?
         .into_iter()
         .peekable();
-    let column = |panes: Vec<OccupiedPane>| -> Result<Vec<ColumnMember>, CafleetError> {
-        panes
-            .into_iter()
-            .map(|occupied| {
-                let backend = coding_agent(&occupied.coding_agent).ok_or_else(|| {
-                    CafleetError::InvalidStoredValue {
-                        field: "member_placements.coding_agent".into(),
-                        value: occupied.coding_agent,
-                    }
-                })?;
-                Ok(ColumnMember {
-                    pane: occupied.pane,
-                    backend,
-                })
-            })
-            .collect()
-    };
     let director_members = match occupied.next_if(|window| window.window_ordinal == 0) {
-        Some(window) => column(window.right)?,
+        Some(window) => window.right,
         None => Vec::new(),
     };
     let director_occupancy = WindowOccupancy {
@@ -333,8 +312,8 @@ fn choose_member_slot(
             window_id: window.mux_window_id,
             window_name: window.mux_window_name,
             height,
-            left: column(window.left)?,
-            right: column(window.right)?,
+            left: window.left,
+            right: window.right,
             director_pane: None,
         })
     });
@@ -474,18 +453,29 @@ fn create_guarded(
     let name = args.name.as_str();
     let (model, effort) = (args.model.as_deref(), args.effort.as_deref());
 
-    let fleet = broker::require_fleet(conn, fleet_id)?;
+    let fleet = if args.coding_agent.is_some() {
+        broker::require_fleet(conn, fleet_id)?
+    } else {
+        broker::fleets::require_live_fleet(conn, fleet_id)?
+    };
     if fleet.deleted_at.is_some() {
         return Err(CafleetError::App(format!("fleet {fleet_id} is deleted")));
     }
     let director_id = fleet.director_member_id;
-    let backend = resolve_coding_agent(conn, fleet_id, director_id, args.coding_agent)?;
+    let backend = match args.coding_agent {
+        Some(agent) => agent,
+        None => {
+            let placement = broker::director_placement(conn, fleet_id)?;
+            coding_agent(&placement.coding_agent).ok_or(CafleetError::InvalidStoredValue {
+                field: "member_placements.coding_agent".into(),
+                value: placement.coding_agent,
+            })?
+        }
+    };
     let agent_name = backend.name();
-
     backend.validate_model(model)?;
     backend.validate_effort(effort)?;
     let policy = backend.resolve_policy(args.permission_mode.as_deref())?;
-
     let prompt_body = resolve_body(args.body.prompt.as_deref(), args.body.file.as_deref())?;
 
     use crate::runtime as runner;
@@ -510,6 +500,11 @@ fn create_guarded(
     let deadline = Instant::now() + Duration::from_secs(10);
 
     let director = broker::director_placement(conn, fleet_id)?;
+    if director.mux_window_id.is_none() {
+        return Err(CafleetError::App(
+            "fleet layout is missing its Director window".into(),
+        ));
+    }
     let mux = crate::runtime::mux_for_placement(&director, None)?;
     let executable = backend.ensure_available(&SystemProbe, policy.resolved_mode())?;
     let slot = choose_member_slot(
@@ -521,7 +516,9 @@ fn create_guarded(
         explicit_database_url,
     )?;
     let target = slot_target(&slot, &director.mux_session);
-    let version_deadline = deadline.min(Instant::now() + Duration::from_secs(2));
+    let now = Instant::now();
+    runner::check_deadline(now, deadline)?;
+    let version_deadline = deadline.min(now + Duration::from_secs(2));
     let version = backend.probe_native_version(&executable, version_deadline);
     let native = crate::coding_agent::native_launch_identity(backend, version);
     *warning = native.warning;
@@ -1052,117 +1049,63 @@ fn dispatch_input(
     Ok((result.input_id, delivery))
 }
 
-struct Dispatch {
-    kind: crate::broker::runtime::InputKind,
-    command: &'static str,
-    label: &'static str,
-    director_refusal: &'static str,
-}
-
-fn dispatch_to_member(
+fn dispatch_member_input(
     conn: &mut Connection,
     settings: &Settings,
     member_id: i64,
-    text: &str,
-    dispatch: Dispatch,
+    input: MemberInput<'_>,
+    json: bool,
     deadline: crate::time::Deadline,
-) -> Result<(MemberRecord, String, Option<i64>, DeliveryProjection), CafleetError> {
+) -> Result<(), CafleetError> {
+    use crate::broker::runtime::InputKind;
+    let (literal, kind, director_refusal) = match input {
+        MemberInput::Prompt(text) => {
+            if !crate::pane_lock::valid_input(text) {
+                return Err(CafleetError::Usage(
+                    "text must be one non-empty line without control characters.".into(),
+                ));
+            }
+            (
+                text,
+                InputKind::Prompt,
+                "cannot prompt the Director's own pane",
+            )
+        }
+        MemberInput::Exec(command) => (
+            command,
+            InputKind::Exec,
+            "cannot exec in the Director's own pane",
+        ),
+    };
     let member = crate::db::with_database_budget(conn, deadline, |conn| {
         crate::broker::members::active_member(conn, member_id)
     })?;
-    if member.kind == crate::broker::MemberKind::Director {
-        return Err(CafleetError::App(dispatch.director_refusal.into()));
+    if member.kind == MemberKind::Director {
+        return Err(CafleetError::App(director_refusal.into()));
     }
-    let pane = require_pane(&member, dispatch.command)?;
+    let pane = require_pane(&member, kind.as_str())?;
     let (input_id, delivery) = dispatch_input(
         conn,
         settings,
         &member,
-        text,
-        dispatch.kind,
-        dispatch.label,
+        literal,
+        kind,
+        input.label(),
         deadline,
     )?;
-    Ok((member, pane, input_id, delivery))
-}
-
-fn prompt(
-    conn: &mut Connection,
-    settings: &Settings,
-    member_id: i64,
-    text: &str,
-    json: bool,
-    deadline: crate::time::Deadline,
-) -> Result<(), CafleetError> {
-    if !crate::pane_lock::valid_input(text) {
-        return Err(CafleetError::Usage(
-            "text must be one non-empty line without control characters.".into(),
-        ));
-    }
-    let (member, pane, input_id, delivery) = dispatch_to_member(
-        conn,
-        settings,
+    let receipt = MemberInputReceipt {
         member_id,
-        text,
-        Dispatch {
-            kind: crate::broker::runtime::InputKind::Prompt,
-            command: "prompt",
-            label: "prompt",
-            director_refusal: "cannot prompt the Director's own pane",
-        },
-        deadline,
-    )?;
+        pane_id: &pane,
+        name: &member.name,
+        coding_agent: &member.placement.coding_agent,
+        input,
+        input_id,
+        delivery: &delivery,
+    };
     emit(
         json,
-        || crate::output::json::member_prompt(member_id, &pane, text, input_id, &delivery),
-        || {
-            format_member_prompt(
-                member_id,
-                text,
-                &member.name,
-                &pane,
-                input_id,
-                &delivery,
-                settings.explicit_database_url(),
-            )
-        },
-    )
-}
-
-fn exec(
-    conn: &mut Connection,
-    settings: &Settings,
-    member_id: i64,
-    command: &str,
-    json: bool,
-    deadline: crate::time::Deadline,
-) -> Result<(), CafleetError> {
-    let (member, pane, input_id, delivery) = dispatch_to_member(
-        conn,
-        settings,
-        member_id,
-        command,
-        Dispatch {
-            kind: crate::broker::runtime::InputKind::Exec,
-            command: "exec",
-            label: "native command",
-            director_refusal: "cannot exec in the Director's own pane",
-        },
-        deadline,
-    )?;
-    let agent = &member.placement.coding_agent;
-    emit(
-        json,
-        || crate::output::json::member_exec(member_id, &pane, agent, command, input_id, &delivery),
-        || {
-            format_member_exec(
-                member_id,
-                &pane,
-                input_id,
-                &delivery,
-                settings.explicit_database_url(),
-            )
-        },
+        || output::json::member_input(&receipt),
+        || output::format_member_input(&receipt, settings.explicit_database_url()),
     )
 }
 
@@ -1365,17 +1308,24 @@ mod tests {
         command
     }
 
-    fn command_words(command: &str) -> Vec<String> {
+    fn recovery_args(output: &str, base: &str, end: &str, settings: &Settings) -> Vec<String> {
+        let command = recovery_command(output, base, end);
         let args = std::process::Command::new("/bin/bash")
             .args(["-c", &format!(r#"set -- {command}; printf '%s\000' "$@""#)])
             .output()
             .unwrap();
         assert!(args.status.success(), "{command}");
-        String::from_utf8(args.stdout)
+        let words: Vec<_> = String::from_utf8(args.stdout)
             .unwrap()
             .split_terminator('\0')
             .map(str::to_owned)
-            .collect()
+            .collect();
+        let expected: Vec<_> = base
+            .split_whitespace()
+            .chain(["--database-url", &settings.database_url])
+            .collect();
+        assert_eq!(words, expected, "{command}");
+        words
     }
 
     #[test]
@@ -1423,21 +1373,11 @@ esac"#;
         );
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         let stderr = String::from_utf8(output.stderr).unwrap();
-        let words = command_words(recovery_command(
+        let words = recovery_args(
             &stderr,
             "cafleet member delete MEMBER_ID",
             "' for each",
-        ));
-        assert_eq!(
-            words,
-            [
-                "cafleet",
-                "member",
-                "delete",
-                "MEMBER_ID",
-                "--database-url",
-                &explicit.database_url
-            ],
+            &explicit,
         );
         let worker = worker.to_string();
         let tmux = r#"case " $* " in
@@ -2195,20 +2135,7 @@ exec /bin/sleep 8"#,
                 );
                 let input_id = *input_ids(conn, run.run_id).last().unwrap();
                 let command = format!("cafleet input show {input_id} --json");
-                let words = command_words(recovery_command(&stdout, &command, " for its result."));
-                assert_eq!(
-                    words,
-                    [
-                        "cafleet",
-                        "input",
-                        "show",
-                        &input_id.to_string(),
-                        "--json",
-                        "--database-url",
-                        &explicit.database_url
-                    ],
-                    "{verb}"
-                );
+                let words = recovery_args(&stdout, &command, " for its result.", &explicit);
                 let (output, _) = isolated_cli_with(
                     &Settings::new(Some(words[6].clone())).unwrap(),
                     &[&words[1], &words[2], &words[3], &words[4]],
@@ -2500,7 +2427,15 @@ exec /bin/sleep 8"#,
             assert!(err.contains("Director's own pane"), "{verb}: {err}");
         }
         assert!(lock_member_deletion(&mut conn, &settings, root, deadline).is_err());
-        let err = prompt(&mut conn, &settings, worker, "two\nlines", false, deadline).unwrap_err();
+        let err = dispatch_member_input(
+            &mut conn,
+            &settings,
+            worker,
+            crate::output::MemberInput::Prompt("two\nlines"),
+            false,
+            deadline,
+        )
+        .unwrap_err();
         assert_eq!(err.exit_code(), 2);
         let pending = broker::members::active_member(&conn, worker).unwrap();
         assert!(require_pane(&pending, "capture").is_err());
@@ -2624,14 +2559,16 @@ exec /bin/sleep 8"#,
             "{database_url}",
         ];
         let unexpected = r#"printf '%s\n' "$0 $*" >> "$CAFLEET_TEST_PANE_LOG"; exit 1"#;
-        for (sql, words) in [
+        for (sql, expected) in [
             (
                 "UPDATE member_placements SET mux_window_id=NULL,mux_window_name=NULL,mux_pane_id=NULL WHERE member_id=?1",
-                ["Director", "window"],
+                "fleet layout is missing its Director window",
             ),
             (
                 "DELETE FROM member_placements WHERE member_id=?1",
-                ["no recorded Director placement", "re-create the fleet"],
+                &format!(
+                    "fleet {fleet} has no recorded Director placement; re-create the fleet with 'cafleet fleet create'."
+                ),
             ),
         ] {
             assert_eq!(conn.execute(sql, [director]).unwrap(), 1);
@@ -2645,7 +2582,7 @@ exec /bin/sleep 8"#,
             assert_eq!(output.status.code(), Some(1), "{output:?}");
             assert!(output.stdout.is_empty(), "{output:?}");
             let stderr = std::str::from_utf8(&output.stderr).unwrap();
-            assert!(words.iter().all(|word| stderr.contains(word)), "{stderr}");
+            assert_eq!(stderr, format!("Error: {expected}\n"));
             assert!(probes.is_empty(), "{probes}");
             assert_eq!(table_snapshot(&conn, |_| true), before);
         }
@@ -2667,49 +2604,15 @@ exec /bin/sleep 8"#,
         "2026-09-06T01:02:03.000007999Z".parse().unwrap()
     }
 
-    #[test]
-    fn member_capture_text_writes_exact_content_without_adding_a_newline() {
-        let mut out = Vec::new();
-        write_member_capture(&mut out, capture(false), false, || {
-            panic!("text capture sampled the clock")
-        })
-        .unwrap();
-        assert_eq!(out, "雪\n緑".as_bytes());
-    }
-
-    #[test]
-    fn member_capture_json_hashes_the_selected_bytes_and_stamps_the_read_time() {
-        let cases = [
-            (
-                "redraw",
-                false,
-                "雪\n緑",
-                "526a35d455e79594452b17d2378d09d811ce0fb0ece884ac1198c3fc619c10f4",
-            ),
-            (
-                "ansi",
-                true,
-                RAW,
-                "b9bd2b04f3d96774f4916e31055b70707a34e21a07fb96125c9214df2b1ad191",
-            ),
-        ];
-        for (name, ansi, content, digest) in cases {
-            let mut out = Vec::new();
-            write_member_capture(&mut out, capture(ansi), true, now)
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let content = serde_json::to_string(content).unwrap();
-            let expected = format!(
-                "{{\"member_id\":7,\"pane_id\":\"%9\",\"lines\":12,\"content\":{content},\
-                 \"captured_at\":\"2026-09-06T01:02:03.000007+00:00\",\"content_sha256\":\"{digest}\"}}\n"
-            );
-            assert_eq!(out, expected.as_bytes(), "{name}");
-        }
+    #[derive(Clone, Copy, Debug)]
+    enum CaptureFault {
+        Write(io::ErrorKind),
+        Flush(io::ErrorKind),
     }
 
     #[derive(Default)]
     struct CaptureSink {
-        write_failure: Option<io::ErrorKind>,
-        flush_failure: Option<io::ErrorKind>,
+        fault: Option<CaptureFault>,
         attempts: Vec<Vec<u8>>,
         bytes: Vec<u8>,
         flushed: bool,
@@ -2718,7 +2621,7 @@ exec /bin/sleep 8"#,
     impl Write for CaptureSink {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             self.attempts.push(bytes.to_vec());
-            if let Some(kind) = self.write_failure {
+            if let Some(CaptureFault::Write(kind)) = self.fault {
                 if !self.bytes.is_empty() {
                     return Err(io::Error::new(kind, "output unavailable"));
                 }
@@ -2729,48 +2632,77 @@ exec /bin/sleep 8"#,
 
         fn flush(&mut self) -> io::Result<()> {
             self.flushed = true;
-            match self.flush_failure {
-                Some(kind) => Err(io::Error::new(kind, "flush unavailable")),
-                None => Ok(()),
+            match self.fault {
+                Some(CaptureFault::Flush(kind)) => Err(io::Error::new(kind, "flush unavailable")),
+                _ => Ok(()),
             }
         }
     }
 
     #[test]
-    fn capture_preserves_written_bytes_and_reports_write_and_flush_failures() {
+    fn capture_preserves_selected_bytes_time_and_io_outcomes() {
+        use CaptureFault::{Flush, Write};
         use io::ErrorKind::{BrokenPipe, Other};
-        let expected = "雪\n緑".as_bytes();
-        for json in [false, true] {
-            for (write_failure, flush_failure) in [
-                (None, None),
-                (None, Some(BrokenPipe)),
-                (None, Some(Other)),
-                (Some(BrokenPipe), None),
-                (Some(Other), None),
+
+        let plain = "雪\n緑";
+        let json = |content: &str, digest: &str| {
+            let content = serde_json::to_string(content).unwrap();
+            format!(
+                "{{\"member_id\":7,\"pane_id\":\"%9\",\"lines\":12,\"content\":{content},\
+                 \"captured_at\":\"2026-09-06T01:02:03.000007+00:00\",\"content_sha256\":\"{digest}\"}}\n"
+            )
+        };
+        let cases = [
+            (false, false, plain.to_owned()),
+            (
+                true,
+                false,
+                json(
+                    plain,
+                    "526a35d455e79594452b17d2378d09d811ce0fb0ece884ac1198c3fc619c10f4",
+                ),
+            ),
+            (
+                true,
+                true,
+                json(
+                    RAW,
+                    "b9bd2b04f3d96774f4916e31055b70707a34e21a07fb96125c9214df2b1ad191",
+                ),
+            ),
+        ];
+        for (json, ansi, expected) in cases {
+            for fault in [
+                None,
+                Some(Flush(BrokenPipe)),
+                Some(Flush(Other)),
+                Some(Write(BrokenPipe)),
+                Some(Write(Other)),
             ] {
-                if json && write_failure.is_some() {
+                let partial = matches!(fault, Some(Write(_)));
+                if (json && partial) || (ansi && fault.is_some()) {
                     continue;
                 }
-                let case = (json, write_failure, flush_failure);
+                let case = (json, ansi, fault);
                 let mut out = CaptureSink {
-                    write_failure,
-                    flush_failure,
+                    fault,
                     ..Default::default()
                 };
-                let result = write_member_capture(&mut out, capture(false), json, now);
-                assert_eq!(out.flushed, write_failure.is_none(), "{case:?}");
-                if write_failure.is_some() {
+                let result = write_member_capture(&mut out, capture(ansi), json, || {
+                    assert!(json, "text capture sampled the clock");
+                    now()
+                });
+                let expected = expected.as_bytes();
+                assert_eq!(out.flushed, !partial, "{case:?}");
+                if partial {
                     assert_eq!(out.attempts, [expected, &expected[1..]], "{case:?}");
                     assert_eq!(out.bytes, expected[..1], "{case:?}");
-                } else if json {
-                    let value: Value = serde_json::from_slice(&out.bytes).unwrap();
-                    assert_eq!(value["content"], "雪\n緑", "{case:?}");
                 } else {
                     assert_eq!(out.bytes, expected, "{case:?}");
                 }
-                let failure = match (write_failure, flush_failure) {
-                    (Some(Other), _) => Some("output unavailable"),
-                    (_, Some(Other)) => Some("flush unavailable"),
+                let failure = match fault {
+                    Some(Write(Other)) => Some("output unavailable"),
+                    Some(Flush(Other)) => Some("flush unavailable"),
                     _ => None,
                 };
                 if let Some(detail) = failure {
@@ -2815,13 +2747,12 @@ exec /bin/sleep 8"#,
     }
 
     #[test]
-    fn member_show_orders_the_newest_five_diagnostics_and_rejects_a_malformed_row() {
+    fn member_show_orders_diagnostics_and_rejects_faults_before_health_probing() {
         use crate::broker::runtime::test_support::diagnostics::at;
-        use crate::runtime::test_support::Fixture as RunnerFixture;
 
-        let fixture = RunnerFixture::new();
+        let mut fixture = Fixture::new();
         let conn = &fixture.conn;
-        let member = fixture.run.member_id.to_string();
+        let member = fixture.member.to_string();
         let run_id = fixture.run.run_id;
         let rows = [
             ("tie earlier ID", 5),
@@ -2855,29 +2786,41 @@ exec /bin/sleep 8"#,
         ]));
         assert!(value["runtime"]["current_interaction_id"].is_null());
 
+        fixture.activate();
+        let conn = &fixture.conn;
+        let settings = settings(conn);
         for (mutation, field) in [
             (
-                "INSERT INTO member_runner_diagnostics (diagnostic_id,run_id,source,message,first_at,last_at,count)
-                 VALUES (0,?1,'observation','invalid old ID',?2,?2,1)",
+                Some("INSERT INTO member_runner_diagnostics (diagnostic_id,run_id,source,message,first_at,last_at,count)
+                 VALUES (0,?1,'observation','invalid old ID',?2,?2,1)"),
                 "diagnostic_id",
             ),
             (
-                "UPDATE member_runner_diagnostics SET last_at=X'FF'
-                 WHERE run_id=?1 AND first_at=?2 AND message='newest'",
+                Some("UPDATE member_runner_diagnostics SET last_at=X'FF'
+                 WHERE run_id=?1 AND first_at=?2 AND message='newest'"),
                 "last_at",
             ),
+            (None, "no such table: member_runner_diagnostics"),
         ] {
-            assert_eq!(conn.execute(mutation, rusqlite::params![run_id, at(0)]).unwrap(), 1);
+            if let Some(sql) = mutation {
+                assert_eq!(conn.execute(sql, rusqlite::params![run_id, at(0)]).unwrap(), 1);
+            } else {
+                conn.execute("DROP TABLE member_runner_diagnostics", []).unwrap();
+            }
+            let cause = broker::runtime::latest_runner_diagnostics(conn, run_id).unwrap_err();
+            assert!(cause.message().contains(field), "{cause}");
             for json in [false, true] {
                 let (stdout, stderr) = cli(conn, if json { &args[..] } else { &args[..3] }, 1);
                 assert!(stdout.is_empty(), "{field}: {stdout}");
                 assert!(stderr.contains(field), "{field}: {stderr}");
                 OBSERVATION_PROBES.set(0);
-                let error = show(conn, &settings(conn), fixture.run.member_id, json).unwrap_err();
-                assert!(error.message().contains(field), "{error}");
+                let error = show(conn, &settings, fixture.member, json).unwrap_err();
+                assert_eq!(error.message(), cause.message(), "{field}");
                 assert_eq!(OBSERVATION_PROBES.get(), 0, "{field}");
             }
-            conn.execute("DELETE FROM member_runner_diagnostics WHERE diagnostic_id=0", []).unwrap();
+            if field == "diagnostic_id" {
+                conn.execute("DELETE FROM member_runner_diagnostics WHERE diagnostic_id=0", []).unwrap();
+            }
         }
     }
 
@@ -2942,19 +2885,7 @@ exec /bin/sleep 8"#,
                 );
                 let decoded = value["message_delivery"]["recovery"].as_str().unwrap();
                 for hint in [text.as_str(), decoded] {
-                    assert_eq!(
-                        command_words(recovery_command(hint, &base, " and the pane")),
-                        [
-                            "cafleet",
-                            "message",
-                            "show",
-                            &message.to_string(),
-                            "--json",
-                            "--database-url",
-                            &explicit.database_url
-                        ],
-                        "{state}: {hint}"
-                    );
+                    recovery_args(hint, &base, " and the pane", &explicit);
                 }
                 assert!(
                     !json.contains("private notification body"),
@@ -3056,37 +2987,6 @@ exec /bin/sleep 8"#,
         assert_eq!(show_json()["message_delivery"], Value::Null);
         let (text, _) = cli(&conn, &["member", "show", &member], 0);
         assert!(!text.contains("Message delivery:"), "{text}");
-    }
-
-    #[test]
-    fn member_show_reports_diagnostics_read_failure_before_probing_in_both_modes() {
-        let mut fixture = Fixture::new();
-        fixture.activate();
-        fixture
-            .conn
-            .execute("DROP TABLE member_runner_diagnostics", [])
-            .unwrap();
-        let expected =
-            broker::runtime::latest_runner_diagnostics(&fixture.conn, fixture.run.run_id)
-                .unwrap_err()
-                .message()
-                .into_owned();
-        assert!(
-            expected.contains("no such table: member_runner_diagnostics"),
-            "{expected}"
-        );
-        for (mode, json) in [("text", false), ("JSON", true)] {
-            OBSERVATION_PROBES.set(0);
-            let error = show(
-                &fixture.conn,
-                &settings(&fixture.conn),
-                fixture.member,
-                json,
-            )
-            .unwrap_err();
-            assert_eq!(error.message(), expected, "{mode}");
-            assert_eq!(OBSERVATION_PROBES.get(), 0, "{mode}");
-        }
     }
 
     #[test]

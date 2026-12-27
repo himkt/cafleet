@@ -12,8 +12,7 @@ use super::native_match::{
 use super::native_plan::{decision_answers, scalars, submission};
 use super::terminal::{
     AnswerPlan, ComposerMode, ComposerOperation, ComposerPlan, ComposerTextSpec, CursorRule,
-    DirectorComposerLocator, DirectorPty, LiteralFraming, ScreenSelector, StageGate,
-    SuggestionStyle, TextWrap,
+    DirectorComposerLocator, LiteralFraming, ScreenSelector, StageGate, SuggestionStyle, TextWrap,
 };
 use crate::broker::runtime::InteractionClass;
 use crate::error::Result;
@@ -318,6 +317,9 @@ fn draft_end() -> &'static Regex {
 pub(super) fn editor() -> &'static NativeEditor {
     static EDITOR: LazyLock<NativeEditor> = LazyLock::new(|| NativeEditor {
         locator: DirectorComposerLocator::OpencodeMini,
+        minimum_version: semver::Version::new(2, 4, 5),
+        literal_framing: LiteralFraming::Plain,
+        plain_limit: Some(scalars(380)),
         empty: super::detector::EmptyComposer {
             idle_rule: "opencode-idle-composer",
             suggestion_rule: "opencode-suggestion-composer",
@@ -478,21 +480,6 @@ fn reject_reason_compact(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
         found.continues = Some(SHELL_PERMISSION_COMPACT);
         Some(found)
     })
-}
-
-pub(super) fn director_pty() -> &'static DirectorPty {
-    static PTY: LazyLock<DirectorPty> = LazyLock::new(|| {
-        DirectorPty::native(
-            DirectorComposerLocator::OpencodeMini,
-            semver::Version::new(2, 4, 5),
-            "opencode-idle-composer",
-            "opencode-suggestion-composer",
-            "opencode-composer-text",
-            LiteralFraming::Plain,
-            Some(scalars(380)),
-        )
-    });
-    &PTY
 }
 
 pub(super) const ANSWER_REQUESTS: &[&str] = &[SHELL_PERMISSION, SHELL_PERMISSION_COMPACT];

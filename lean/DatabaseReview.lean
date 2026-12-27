@@ -552,10 +552,14 @@ private def checkPartialExtensionSetup : IO Unit := do
   let mkdir : Release.SetupEffect := .createParents "/review-home/.config/opencode/skills/cafleet/SKILL.md"
   let fault ← setupFaultAt complete ⟨0, mkdir, "ENOSPC", .createdParents [parent]⟩
   let failed := install (some fault) initial
+  let added := failed.targets.filter (fun target => !(initial.contains target))
   expectDecision "partial mkdir retains exactly the resolved first new ancestor and the completed effect prefix"
-    (failed.faultApplied && failed.effects == complete.effects.take fault.index &&
-      failed.targets.filter (fun target => !(initial.contains target)) == [⟨parent, .directory⟩]) true
-  expectDecision "retry from the partial mkdir produces the full install" ((install none failed.targets).targets == complete.targets) true
+    (failed.faultApplied, failed.effects == complete.effects.take fault.index, added, failed.error)
+    (true, true, [Release.SetupTarget.mk parent .directory],
+      some "failed to install skills into /review-home/.config/opencode/skills: ENOSPC")
+  let retry := install none failed.targets
+  expectExact "retry from the partial mkdir produces the full install"
+    (retry.error, retry.targets == complete.targets) (none, true)
   for invalid in [[parent ++ "/skills"], [parent, "/unrelated"]] do
     let rejected := install (some { fault with residue := .createdParents invalid }) initial
     expectExact s!"partial mkdir rejects a non-prefix or unrelated path: {invalid}"

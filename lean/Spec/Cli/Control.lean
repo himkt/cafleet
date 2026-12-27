@@ -1,4 +1,5 @@
 import Spec.Cli.Execution
+import Spec.Cli.Presentation
 import Spec.ControlFrame
 import Spec.Events
 import Spec.Multiplexer
@@ -211,11 +212,7 @@ private def replaceInput (runId : Nat) (row : InputRow) : Execution Unit :=
       {run with inputs}}
 
 private def contextLine (runId interaction inputId : Option Nat) (key : Option String := none) : String :=
-  let fields := [("run_id", runId), ("interaction_id", interaction), ("input_id", inputId)]
-  let values := fields.filterMap (fun (name, value) => value.map (fun n => s!"{name}={n}"))
-  let values := values ++ (key.toList.map (fun token =>
-    "operation_key=" ++ (Lean.Json.str token).compress))
-  if values.isEmpty then "" else String.intercalate " " values ++ "\n"
+  Context.line ⟨runId.map Int.ofNat, interaction.map Int.ofNat, inputId.map Int.ofNat, key⟩
 
 def deliveryRefusal (label : String) (id : Int) (submission : Submission) :
     Except String String := do
@@ -231,7 +228,7 @@ private def deliveryLines (d : Events.Delivery) (input : Option Nat) (database :
   let lines := s!"\nDelivery: status={d.status.text} method={display (d.method.map Events.DeliveryMethod.text)} reason={display d.reason}"
   let inputLine := input.elim "" (fun id => s!"\nInput: {id}")
   let follow := if d.status == .queued then input.elim "" (fun id =>
-    let option := database.elim "" (fun url => " --database-url " ++ Formatting.shellWord url)
+    let option := Formatting.databaseOption database
     s!"\nThe member's runner will retry it after the blocking work ends; run cafleet input show {id} --json{option} for its result.") else ""
   lines ++ inputLine ++ follow
 
@@ -741,11 +738,8 @@ private def reconcileLocked (target : ReceiptTarget) (held : HeldControlLock)
   let receipt := beforeSettlement.row.receipt
   let actual := settlementRow receipt.state
   if let .settled _ := actual then replaceInput r.runId beforeSettlement.row
-  let replay ← liftExcept ((Runner.InputService.settlementCheck actual (settlementRow r.state)
-    selected observed.activeWriter observed.attemptLeasedOrAvailable).mapError fun cause => Failure.app cause (
-      match actual with
-      | .settled _ => contextLine (some r.runId) none (some id) (some row.operationKey)
-      | _ => ""))
+  let replay ← appResult (Runner.InputService.settlementCheck actual (settlementRow r.state)
+    selected observed.activeWriter observed.attemptLeasedOrAvailable)
   let (settlementAt, updated) ← if replay then pure (beforeSettlement.atMs, beforeSettlement.row) else do
     let atTime ← if Runner.InputService.needsSubmittedResult actual receipt.deferred.isSome selected then
       awaitSubmittedResult target held beforeSettlement observed else pure beforeSettlement.atMs
@@ -813,7 +807,7 @@ def reconcileInput (rows : Evidence) (row : InputRow) (disposition reference sta
     closeControlLock "receipt" path descriptor
     let committed := (← get).runtime.any fun current =>
       current.run.owner.runId == r.runId && current.inputs.any fun input =>
-        sameReceiptIdentity input row && input.receipt.state == settledState selected
+        sameReceiptIdentity input row && (inputStatus input.receipt.state).2.isSome
     if committed && failure.exitCode == 1 then
       let context := contextLine (some r.runId) none (some id) (some row.operationKey)
       throw {failure with diagnostics := failure.diagnostics ++ context}

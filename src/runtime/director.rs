@@ -52,6 +52,25 @@ fn verify_registration_editor(
 
 const SAMPLE: Duration = Duration::from_secs(1);
 
+fn probe_director_version(
+    agent: CodingAgent,
+    launched_argv: &[String],
+    executable: &std::path::Path,
+    now: Instant,
+) -> Result<String> {
+    let prefix = agent.native_argv_prefix();
+    ensure(
+        launched_argv.get(1..).is_some_and(|args| {
+            args.iter()
+                .take(prefix.len())
+                .map(String::as_str)
+                .eq(prefix.iter().copied())
+        }),
+        "cafleet launch does not have a supported Director editor",
+    )?;
+    agent.probe_native_version(executable, now + Duration::from_secs(2))
+}
+
 pub(crate) fn run(
     database_url: Option<String>,
     mut argv: Vec<String>,
@@ -95,7 +114,7 @@ pub(crate) fn run(
             size,
         };
         let child = relay.pty.spawn_launch(&spec)?;
-        relay.serve_pty(child, requested, database_url, table)
+        relay.serve_pty(child, &spec.argv, requested, database_url, table)
     })();
     CafleetError::merge_cleanup(result, relay.shutdown())
 }
@@ -104,6 +123,7 @@ impl Relay {
     fn serve_pty(
         &mut self,
         child: ProcessIdentity,
+        launched_argv: &[String],
         requested: Arc<AtomicBool>,
         database_url: Option<String>,
         table: &dyn ProcessTable,
@@ -113,7 +133,7 @@ impl Relay {
             if requested.swap(false, Ordering::AcqRel) {
                 let request = super::director_session::receive_request(|agent, database| {
                     io.attach(
-                        &child,
+                        (&child, launched_argv),
                         table,
                         database_url.clone(),
                         agent,
@@ -143,7 +163,7 @@ impl Relay {
 
     fn attach(
         &mut self,
-        child: &ProcessIdentity,
+        (child, launched_argv): (&ProcessIdentity, &[String]),
         table: &dyn ProcessTable,
         database_url: Option<String>,
         agent: CodingAgent,
@@ -159,8 +179,7 @@ impl Relay {
             process::executable_identity(child.pid)? == (expected.dev(), expected.ino()),
             "PTY child does not match the requested coding agent",
         )?;
-        let version =
-            agent.probe_native_version(&executable, self.clock.now() + Duration::from_secs(3))?;
+        let version = probe_director_version(agent, launched_argv, &executable, self.clock.now())?;
         self.attach_after_probe(
             child,
             table,
@@ -207,10 +226,14 @@ impl<T: RelayTerminal, P: PtyIo> Relay<T, P> {
             .pane_context(&pane)?
             .ok_or_else(|| error("Director pane disappeared during registration"))?;
         conn.busy_timeout(Duration::ZERO)?;
-        let tx = conn.transaction()?;
-        let session = Session::insert(&tx, agent, target.backend.name(), target.server, context)?;
-        session.publish_child(&tx, child)?;
-        tx.commit()?;
+        let session = Session::attach(
+            &mut conn,
+            agent,
+            target.backend.name(),
+            target.server,
+            context,
+            child,
+        )?;
         let director = Director::new(
             session,
             settings,

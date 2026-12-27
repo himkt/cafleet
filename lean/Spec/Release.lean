@@ -127,6 +127,7 @@ inductive SetupFaultResidue where
   | none
   | writtenPrefix (count : Nat)
   | removedPaths (paths : List String)
+  | createdParents (paths : List String)
 
 structure SetupFault where
   index : Nat
@@ -208,18 +209,24 @@ private def isDirectory (targets : List SetupTarget) (path : String) : Bool :=
   | none => hasChildren targets path
   | _ => false
 
+private inductive DirectoryResolution where
+  | resolved (entries : List SetupTarget) (parent : DirectoryPath)
+  | missing
+  | interrupted (entries : List SetupTarget)
+
 private def resolveDirectories (links : Nat) (targets : List SetupTarget) (parent : DirectoryPath)
-    (components : List (String × Bool)) : Except String (Option (List SetupTarget × DirectoryPath)) :=
+    (components : List (String × Bool)) (residue : Option (List String)) :
+    Except String DirectoryResolution :=
   match components with
-  | [] => .ok (some (targets, parent))
+  | [] => .ok (.resolved targets parent)
   | (name, create) :: rest =>
-    if name == "." then resolveDirectories links targets parent rest
-    else if name == ".." then resolveDirectories links targets parent.parent rest
+    if name == "." then resolveDirectories links targets parent rest residue
+    else if name == ".." then resolveDirectories links targets parent.parent rest residue
     else
       let child := { parent with componentsRev := name :: parent.componentsRev }
       let path := child.text
       match findTarget targets path with
-      | some .directory => resolveDirectories links targets child rest
+      | some .directory => resolveDirectories links targets child rest residue
       | some (.file _) => .error s!"{path} is not a directory"
       | some (.symlink target) =>
         match links with
@@ -228,20 +235,35 @@ private def resolveDirectories (links : Nat) (targets : List SetupTarget) (paren
           if target.isEmpty then .error s!"symbolic link at {path} has an empty target"
           else
             let base := if target.startsWith "/" then ⟨true, []⟩ else parent
-            resolveDirectories links targets base ((pathComponents target).map (·, false) ++ rest)
+            resolveDirectories links targets base ((pathComponents target).map (·, false) ++ rest) residue
       | none =>
-        if create || hasChildren targets path then
-          resolveDirectories links (⟨path, .directory⟩ :: targets) child rest
-        else .ok none
+        let entries := ⟨path, SetupTargetKind.directory⟩ :: targets
+        if hasChildren targets path then
+          resolveDirectories links (if residue.isNone then entries else targets) child rest residue
+        else if !create then .ok .missing
+        else match residue with
+          | none => resolveDirectories links entries child rest none
+          | some [] => .ok (.interrupted targets)
+          | some (expected :: remaining) =>
+            if expected == path then resolveDirectories links entries child rest (some remaining)
+            else .error "partial directory creation must match the resolved ancestor prefix"
 termination_by (links, components.length)
+
+private def resolveParents (targets : List SetupTarget) (path : String) (create : Bool)
+    (residue : Option (List String)) : Except String (DirectoryResolution × String) := do
+  let name :: parents := (pathComponents path).reverse | throw "setup target has no final entry"
+  if name == "." || name == ".." then throw "invalid final setup target"
+  let directories ← resolveDirectories 40 targets ⟨path.startsWith "/", []⟩
+    (parents.reverse.map (·, create)) residue
+  return (directories, name)
 
 private def resolveTarget (targets : List SetupTarget) (path : String) (create : Bool) :
     Except String (Option (List SetupTarget × String)) := do
-  let name :: parent := (pathComponents path).reverse | throw "setup target has no final entry"
-  if name == "." || name == ".." then throw "invalid final setup target"
-  let directories ← resolveDirectories 40 targets ⟨path.startsWith "/", []⟩
-    (parent.reverse.map (·, create))
-  return directories.map fun (entries, directory) => (entries, Config.joinPath directory.text name)
+  let (directories, name) ← resolveParents targets path create none
+  match directories with
+  | .resolved entries parent => pure (some (entries, Config.joinPath parent.text name))
+  | .missing => pure none
+  | .interrupted _ => throw "setup pathname resolution unexpectedly stopped"
 
 private def applySetupEffect (targets : List SetupTarget) (effect : SetupEffect) :
     Except String (List SetupTarget) := do
@@ -299,6 +321,11 @@ private def applyFaultResidue (targets : List SetupTarget) (effect : SetupEffect
     match effect with
     | .removeSkill path | .removeTarget path => applyPartialRemoval targets path paths
     | _ => .error "partial removal requires a removal"
+  | .createdParents paths => do
+    let .createParents target := effect | throw "partial directory creation requires creating parents"
+    let (.interrupted entries, _) ← resolveParents targets target true (some paths) |
+      throw "partial directory creation requires an omitted ancestor"
+    pure entries
 
 private structure InstallState where
   effects : Array SetupEffect := #[]

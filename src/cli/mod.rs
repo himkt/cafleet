@@ -87,7 +87,18 @@ pub(crate) fn is_launch_argv(argv: &[String]) -> crate::error::Result<bool> {
 }
 
 fn run_args(args: impl IntoIterator<Item = OsString>) -> Result<(), CafleetError> {
-    let args = CliArgs::try_parse_from(args).unwrap_or_else(|error| exit_parse_error(error));
+    let args = match CliArgs::try_parse_from(args) {
+        Ok(args) => args,
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) =>
+        {
+            return write_stdout(format_args!("{error}"));
+        }
+        Err(error) => exit_parse_error(error),
+    };
     match args.command {
         Command::Launch { native } => {
             let code = crate::runtime::director::run(
@@ -142,13 +153,13 @@ fn parse_error_headline(error: &clap::Error) -> Option<String> {
             let ContextValue::String(value) = error.get(ContextKind::InvalidValue)? else {
                 return None;
             };
-            let ContextValue::Strings(choices) = error.get(ContextKind::ValidValue)? else {
-                return None;
-            };
-            Some(format!(
-                "invalid value '{value}' for '{argument}' (possible values: {})",
-                choices.join(", ")
-            ))
+            let mut headline = format!("invalid value '{value}' for '{argument}'");
+            if let Some(ContextValue::Strings(choices)) = error.get(ContextKind::ValidValue)
+                && !choices.is_empty()
+            {
+                headline.push_str(&format!(" (possible values: {})", choices.join(", ")));
+            }
+            Some(headline)
         }
         _ => None,
     }
@@ -318,7 +329,16 @@ pub(crate) fn database_option(database_url: Option<&str>) -> String {
 
 fn shell_word(value: &str) -> Cow<'_, str> {
     let safe = |c: char| c.is_ascii_alphanumeric() || "_./:~@%+=,-".contains(c);
-    if value.chars().all(safe) {
+    if value.contains(['\r', '\n']) {
+        Cow::Owned(format!(
+            "$'{}'",
+            value
+                .replace('\\', "\\\\")
+                .replace('\'', "\\'")
+                .replace('\r', "\\r")
+                .replace('\n', "\\n")
+        ))
+    } else if !value.is_empty() && value.chars().all(safe) {
         Cow::Borrowed(value)
     } else {
         Cow::Owned(format!("'{}'", value.replace('\'', r"'\''")))
@@ -422,11 +442,17 @@ pub(crate) fn emit(
 }
 
 pub(crate) fn write_output(line: &str) -> Result<(), CafleetError> {
+    write_stdout(format_args!("{line}\n"))
+}
+
+fn write_stdout(rendered: std::fmt::Arguments<'_>) -> Result<(), CafleetError> {
     #[cfg(test)]
     if test_support::CAPTURED_OUTPUT.with_borrow_mut(|output| {
         if let Some(output) = output {
-            output.push_str(line);
-            output.push('\n');
+            use std::fmt::Write;
+            output
+                .write_fmt(rendered)
+                .expect("writing to a string succeeds");
             true
         } else {
             false
@@ -434,7 +460,8 @@ pub(crate) fn write_output(line: &str) -> Result<(), CafleetError> {
     }) {
         return Ok(());
     }
-    output_result(writeln!(std::io::stdout().lock(), "{line}"))
+    let mut stdout = std::io::stdout().lock();
+    output_result(stdout.write_fmt(rendered).and_then(|()| stdout.flush()))
 }
 
 /// A reader that closed the pipe has consumed all the output it wants, so a broken pipe ends

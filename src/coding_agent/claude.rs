@@ -13,7 +13,7 @@ use super::native_match::{
 use super::native_plan::{answer, decision_answers, scalars, submission};
 use super::terminal::{
     AnswerKey, AnswerPlan, ChoiceScope, ComposerOperation, ComposerPlan, ComposerTextSpec,
-    CursorRule, DirectorComposerLocator, DirectorPty, LiteralFraming, ScreenSelector, StageGate,
+    CursorRule, DirectorComposerLocator, LiteralFraming, ScreenSelector, StageGate,
     SuggestionStyle, TextWrap,
 };
 use crate::broker::runtime::InteractionClass;
@@ -258,6 +258,9 @@ fn draft_end() -> &'static Regex {
 pub(super) fn editor() -> &'static NativeEditor {
     static EDITOR: LazyLock<NativeEditor> = LazyLock::new(|| NativeEditor {
         locator: DirectorComposerLocator::ClaudeFrame,
+        minimum_version: semver::Version::new(2, 1, 337),
+        literal_framing: LiteralFraming::Plain,
+        plain_limit: Some(scalars(456)),
         empty: super::detector::EmptyComposer {
             idle_rule: "claude-idle-composer",
             suggestion_rule: "claude-suggestion-composer",
@@ -859,21 +862,6 @@ fn ask_user_question_review(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
         region.line(end)?;
         Some(NativeMatch::new("claude-ask-user-question-review", 100, ObservationKind::Interaction(InteractionClass::Question), region))
     })
-}
-
-pub(super) fn director_pty() -> &'static DirectorPty {
-    static PTY: LazyLock<DirectorPty> = LazyLock::new(|| {
-        DirectorPty::native(
-            DirectorComposerLocator::ClaudeFrame,
-            semver::Version::new(2, 1, 337),
-            "claude-idle-composer",
-            "claude-suggestion-composer",
-            "claude-composer-text",
-            LiteralFraming::Plain,
-            Some(scalars(456)),
-        )
-    });
-    &PTY
 }
 
 pub(super) const ANSWER_REQUESTS: &[&str] = &[

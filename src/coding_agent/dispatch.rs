@@ -35,11 +35,7 @@ impl CodingAgent {
     }
 
     pub(super) fn native_director_pty(self) -> &'static DirectorPty {
-        match self {
-            Self::Claude => claude::director_pty(),
-            Self::Codex => codex::director_pty(),
-            Self::Opencode => opencode::director_pty(),
-        }
+        self.native_editor()
     }
 
     fn native_composer_geometry(self) -> ComposerGeometry {

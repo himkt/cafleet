@@ -55,7 +55,22 @@ impl Session {
         &self.database
     }
 
-    pub(super) fn insert(
+    pub(super) fn attach(
+        conn: &mut Connection,
+        agent: CodingAgent,
+        backend: &str,
+        server: String,
+        context: MultiplexerContext,
+        child: &ProcessIdentity,
+    ) -> Result<Self> {
+        let tx = conn.transaction()?;
+        let session = Self::insert(&tx, agent, backend, server, context)?;
+        session.publish_child(&tx, child)?;
+        tx.commit()?;
+        Ok(session)
+    }
+
+    fn insert(
         conn: &Connection,
         agent: CodingAgent,
         backend: &str,

@@ -243,8 +243,7 @@ pub(crate) struct BoundedOutput {
 /// Why a bounded run returned no [`BoundedOutput`].
 pub(crate) enum BoundedFailure {
     NotStarted(io::Error),
-    /// The deadline passed; `exited` tells whether the child had already exited and only its
-    /// output pipes were still open.
+    /// The deadline passed; `exited` records whether the child's status was observed.
     Deadline {
         exited: bool,
     },
@@ -339,7 +338,7 @@ fn collect_until(
         owned,
         deadline,
         cap,
-        &crate::time::SystemClock,
+        || crate::time::SystemClock.now(),
         |fds, timeout| {
             poll(fds, timeout)?;
             Ok(())
@@ -351,7 +350,7 @@ fn collect_until_with(
     owned: &mut OwnedChild,
     deadline: Instant,
     cap: usize,
-    clock: &dyn crate::time::Clock,
+    now: impl Fn() -> Instant,
     mut wait_for_pipes: impl FnMut(&mut [PollFd<'_>], u16) -> io::Result<()>,
 ) -> Result<BoundedOutput, BoundedFailure> {
     let mut stdout = owned.child.stdout.take();
@@ -367,7 +366,7 @@ fn collect_until_with(
     let mut status = None;
     let remaining = |exited| {
         deadline
-            .checked_duration_since(clock.now())
+            .checked_duration_since(now())
             .filter(|left| !left.is_zero())
             .ok_or(BoundedFailure::Deadline { exited })
     };
@@ -379,6 +378,7 @@ fn collect_until_with(
         }
         drain_pipe(&mut stdout, &mut out, cap).map_err(BoundedFailure::Io)?;
         drain_pipe(&mut stderr, &mut err, cap).map_err(BoundedFailure::Io)?;
+        let left = remaining(status.is_some())?;
         if stdout.is_none()
             && stderr.is_none()
             && let Some(status) = status
@@ -402,7 +402,7 @@ fn collect_until_with(
         } else {
             Duration::from_millis(20)
         }
-        .min(remaining(status.is_some())?);
+        .min(left);
         // Floor the sub-millisecond remainder so poll never exceeds the budget.
         match wait_for_pipes(&mut fds, wait.as_millis() as u16) {
             Ok(()) => {}

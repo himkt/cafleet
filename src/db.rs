@@ -8,6 +8,41 @@ use rusqlite::TransactionBehavior;
 use std::time::Duration;
 use std::time::Instant;
 
+pub(crate) fn column<T: rusqlite::types::FromSql>(
+    row: &rusqlite::Row<'_>,
+    index: impl rusqlite::RowIndex,
+    field: &str,
+) -> rusqlite::Result<T> {
+    use rusqlite::{Error, types::Type};
+    row.get(index).map_err(|error| {
+        let (index, kind, value) = match &error {
+            Error::Utf8Error(index, _) => (*index, Type::Text, "not valid UTF-8"),
+            Error::InvalidColumnType(index, _, kind) => (*index, *kind, "unexpected SQLite value"),
+            Error::FromSqlConversionFailure(index, kind, cause) if !cause.is::<CafleetError>() => {
+                (*index, *kind, "unexpected SQLite value")
+            }
+            _ => return error,
+        };
+        invalid_column(index, kind, field, value.into())
+    })
+}
+
+pub(crate) fn invalid_column(
+    index: usize,
+    kind: rusqlite::types::Type,
+    field: &str,
+    value: String,
+) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        index,
+        kind,
+        Box::new(CafleetError::InvalidStoredValue {
+            field: field.into(),
+            value,
+        }),
+    )
+}
+
 const SCHEMA_SQL: &str = r"PRAGMA application_id = 1128351299;
 
 CREATE TABLE members (
@@ -402,7 +437,7 @@ fn records_running_version(conn: &Connection, identity: i64) -> Result<bool, Caf
         .query_row(
             "SELECT cafleet_version FROM cafleet_database WHERE singleton_id=1",
             [],
-            |row| row.get(0),
+            |row| column(row, 0, "cafleet_database.cafleet_version"),
         )
         .optional()?;
     Ok(recorded.as_deref() == Some(crate::cli::VERSION))

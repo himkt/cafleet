@@ -130,13 +130,11 @@ def emitBytes (host : CommonHost) (bytes : ByteArray) : Execution Unit := do
   record (.stdoutAttempt bytes)
   let some writer := host.stdoutWrites[index]? |
     throw (Failure.missingEvidence s!"stdout write {index + 1}")
+  if let some prefix ← liftExcept ((writer.prefix bytes).mapError Failure.missingEvidence) then
+    modify fun state => { state with effects := state.effects ++ [.stdout prefix], stdout := state.stdout ++ prefix }
   match writer with
-  | .written =>
-    modify fun state => { state with
-      effects := state.effects ++ [.stdout bytes]
-      stdout := state.stdout ++ bytes }
-  | .brokenPipe => pure ()
-  | .failed detail => throw (Failure.app ("failed to write output: " ++ detail))
+  | .written | .brokenPipe _ => pure ()
+  | .failed detail _ => throw (Failure.app ("failed to write output: " ++ detail))
 
 def emit (host : CommonHost) (result : Formatting.Result) : Execution Unit :=
   match Formatting.render result with

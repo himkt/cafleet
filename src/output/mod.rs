@@ -6,6 +6,53 @@ use std::sync::LazyLock;
 pub(crate) mod json;
 mod text;
 
+#[derive(Clone, Copy)]
+pub(crate) enum MemberInput<'a> {
+    Prompt(&'a str),
+    Exec(&'a str),
+}
+
+impl MemberInput<'_> {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Prompt(_) => "prompt",
+            Self::Exec(_) => "native command",
+        }
+    }
+}
+
+pub(crate) struct MemberInputReceipt<'a> {
+    pub(crate) member_id: i64,
+    pub(crate) pane_id: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) coding_agent: &'a str,
+    pub(crate) input: MemberInput<'a>,
+    pub(crate) input_id: Option<i64>,
+    pub(crate) delivery: &'a crate::broker::runtime::DeliveryProjection,
+}
+
+#[cfg(test)]
+mod test_support {
+    use super::{MemberInput, MemberInputReceipt};
+    use crate::broker::runtime::DeliveryProjection;
+
+    pub(super) fn receipt<'a>(
+        input: MemberInput<'a>,
+        id: i64,
+        delivery: &'a DeliveryProjection,
+    ) -> MemberInputReceipt<'a> {
+        MemberInputReceipt {
+            member_id: 7,
+            pane_id: "%2",
+            name: "worker",
+            coding_agent: "codex",
+            input,
+            input_id: Some(id),
+            delivery,
+        }
+    }
+}
+
 static ANSI_ESCAPE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("the CSI pattern is valid"));
 

@@ -48,7 +48,7 @@ const result = (value: Goal | null | { ok: true } | { ok: false; error: string }
 function recordedExecutable(): string {
   const record = fileURLToPath(new URL("./cafleet.executable", import.meta.url))
   try {
-    const target = readFileSync(record, "utf8").trim()
+    const target = new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(record)).trim()
     if (!statSync(target).isFile()) throw new Error(`${target} is not a file`)
     accessSync(target, constants.X_OK)
     return target

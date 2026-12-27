@@ -13,8 +13,7 @@ use super::native_match::{
 use super::native_plan::{bytes, decision_answers, submission};
 use super::terminal::{
     AnswerPlan, ComposerMode, ComposerOperation, ComposerPlan, ComposerTextSpec, CursorRule,
-    DirectorComposerLocator, DirectorPty, LiteralFraming, ScreenSelector, SuggestionStyle,
-    TextWrap,
+    DirectorComposerLocator, LiteralFraming, ScreenSelector, SuggestionStyle, TextWrap,
 };
 use crate::broker::runtime::InteractionClass;
 use crate::error::Result;
@@ -522,6 +521,9 @@ fn draft_end() -> &'static Regex {
 pub(super) fn editor() -> &'static NativeEditor {
     static EDITOR: LazyLock<NativeEditor> = LazyLock::new(|| NativeEditor {
         locator: DirectorComposerLocator::CodexEditor,
+        minimum_version: semver::Version::new(0, 177, 3),
+        literal_framing: LiteralFraming::BracketedPaste,
+        plain_limit: None,
         empty: super::detector::EmptyComposer {
             idle_rule: "codex-idle-composer",
             suggestion_rule: "codex-suggestion-composer",
@@ -634,21 +636,6 @@ fn exec_approval(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
         found.focus = Some(focus);
         Some(found)
     })
-}
-
-pub(super) fn director_pty() -> &'static DirectorPty {
-    static PTY: LazyLock<DirectorPty> = LazyLock::new(|| {
-        DirectorPty::native(
-            DirectorComposerLocator::CodexEditor,
-            semver::Version::new(0, 177, 3),
-            "codex-idle-composer",
-            "codex-suggestion-composer",
-            "codex-composer-text",
-            LiteralFraming::BracketedPaste,
-            None,
-        )
-    });
-    &PTY
 }
 
 pub(super) const ANSWER_REQUESTS: &[&str] = &["codex-exec-approval"];

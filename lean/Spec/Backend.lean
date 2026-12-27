@@ -237,11 +237,16 @@ def GoalEvidence.eligible (e : GoalEvidence) : Bool :=
   e.set && e.status && e.pause && e.resume && e.clear && e.complete &&
     e.survivesCompaction && e.survivesRestart && e.continues
 
-def directorPTYEligible (agent : Agent) (resolvedIdentity childIdentity : String)
-    (nativeArgv : List String) (version : String) (verifiedEditor : Bool) : Bool :=
+def directorLaunchEligible (agent : Agent) (resolvedIdentity childIdentity : String)
+    (nativeArgv : List String) : Bool :=
   resolvedIdentity == childIdentity && !resolvedIdentity.isEmpty &&
     (nativeArgv.drop 1).take ((directorArgv agent).length - 1) == (directorArgv agent).drop 1 &&
-    !nativeArgv.isEmpty && supportsDirectorVersion agent version && verifiedEditor
+    !nativeArgv.isEmpty
+
+def directorPTYEligible (agent : Agent) (resolvedIdentity childIdentity : String)
+    (nativeArgv : List String) (version : String) (verifiedEditor : Bool) : Bool :=
+  directorLaunchEligible agent resolvedIdentity childIdentity nativeArgv &&
+    supportsDirectorVersion agent version && verifiedEditor
 
 def directorEligible (agent : Agent) (resolvedIdentity childIdentity : String)
     (nativeArgv : List String) (version : String) (verifiedEditor : Bool)

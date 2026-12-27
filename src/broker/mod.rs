@@ -6,6 +6,7 @@ pub(crate) mod members;
 pub(crate) mod messaging;
 pub(crate) mod runtime;
 
+use crate::db::{column, invalid_column};
 use crate::multiplexer::layout::ColumnSide;
 
 macro_rules! stored_enum {
@@ -89,58 +90,18 @@ pub(crate) struct Placement {
 pub(crate) const PLACEMENT_COLUMNS: &str = "p.backend, p.mux_session, p.mux_window_id, p.mux_window_name, p.window_ordinal, p.column_side, p.mux_pane_id, p.coding_agent, p.created_at, p.mux_server";
 pub(crate) const PLACEMENT_COLUMN_COUNT: usize = 10;
 
-pub(crate) fn read_required_identity<T: rusqlite::types::FromSql>(
-    row: &rusqlite::Row<'_>,
-    index: usize,
-    field: &str,
-) -> rusqlite::Result<T> {
-    row.get(index).map_err(|error| {
-        let value_type = match &error {
-            rusqlite::Error::InvalidColumnType(_, _, value_type) => *value_type,
-            rusqlite::Error::Utf8Error(..) => rusqlite::types::Type::Text,
-            rusqlite::Error::FromSqlConversionFailure(_, value_type, cause)
-                if !cause.is::<crate::error::CafleetError>() =>
-            {
-                *value_type
-            }
-            _ => return error,
-        };
-        let value = if value_type == rusqlite::types::Type::Null {
-            "NULL".to_owned()
-        } else {
-            format!("invalid {value_type} encoding")
-        };
-        rusqlite::Error::FromSqlConversionFailure(
-            index,
-            value_type,
-            Box::new(crate::error::CafleetError::InvalidStoredValue {
-                field: field.into(),
-                value,
-            }),
-        )
-    })
-}
-
 impl Placement {
     pub(crate) fn from_row(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Self> {
-        Ok(Self {
+        let placement = Self {
             backend: read_placement_name(row, offset, "member_placements.backend", |name| {
                 crate::multiplexer::MuxBackend::parse(name).is_ok()
             })?,
-            mux_session: read_required_identity(row, offset + 1, "member_placements.mux_session")?,
-            mux_window_id: read_required_identity(
-                row,
-                offset + 2,
-                "member_placements.mux_window_id",
-            )?,
-            mux_window_name: read_required_identity(
-                row,
-                offset + 3,
-                "member_placements.mux_window_name",
-            )?,
+            mux_session: column(row, offset + 1, "member_placements.mux_session")?,
+            mux_window_id: column(row, offset + 2, "member_placements.mux_window_id")?,
+            mux_window_name: column(row, offset + 3, "member_placements.mux_window_name")?,
             window_ordinal: row.get(offset + 4)?,
             column_side: row.get(offset + 5)?,
-            mux_pane_id: read_required_identity(row, offset + 6, "member_placements.mux_pane_id")?,
+            mux_pane_id: column(row, offset + 6, "member_placements.mux_pane_id")?,
             coding_agent: read_placement_name(
                 row,
                 offset + 7,
@@ -148,8 +109,20 @@ impl Placement {
                 |name| crate::coding_agent::coding_agent(name).is_some(),
             )?,
             created_at: row.get(offset + 8)?,
-            mux_server: read_required_identity(row, offset + 9, "member_placements.mux_server")?,
-        })
+            mux_server: column(row, offset + 9, "member_placements.mux_server")?,
+        };
+        let present = placement.mux_pane_id.is_some();
+        if placement.mux_window_id.is_some() != present
+            || placement.mux_window_name.is_some() != present
+        {
+            return Err(invalid_column(
+                offset + 6,
+                rusqlite::types::Type::Null,
+                "member_placements.pane",
+                "unexpected SQLite value".into(),
+            ));
+        }
+        Ok(placement)
     }
 
     pub(crate) fn concrete_window_id(&self) -> &str {
@@ -165,17 +138,15 @@ fn read_placement_name(
     field: &str,
     recognized: impl FnOnce(&str) -> bool,
 ) -> rusqlite::Result<String> {
-    let value: String = read_required_identity(row, index, field)?;
+    let value: String = column(row, index, field)?;
     if recognized(&value) {
         return Ok(value);
     }
-    Err(rusqlite::Error::FromSqlConversionFailure(
+    Err(invalid_column(
         index,
         rusqlite::types::Type::Text,
-        Box::new(crate::error::CafleetError::InvalidStoredValue {
-            field: field.into(),
-            value,
-        }),
+        field,
+        value,
     ))
 }
 

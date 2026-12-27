@@ -4,13 +4,11 @@ use crate::broker::MessageStatus;
 use crate::error::CafleetError;
 use crate::time::now_stamp;
 use rusqlite::Connection;
-use rusqlite::Error;
 use rusqlite::OptionalExtension;
 use rusqlite::Row;
 use rusqlite::Transaction;
 use rusqlite::params;
 use rusqlite::types::FromSql;
-use rusqlite::types::Type;
 
 pub(crate) const MESSAGE_COLUMNS: &str =
     "message_id, from_member_id, to_member_id, created_at, status_state, status_timestamp, text";
@@ -206,23 +204,7 @@ pub(crate) fn retire_preview(
 }
 
 fn message_column<T: FromSql>(row: &Row<'_>, column: &str) -> rusqlite::Result<T> {
-    row.get(column).map_err(|error| {
-        let (index, storage_type, description) = match error {
-            Error::Utf8Error(index, _) => (index, Type::Text, "not valid UTF-8"),
-            Error::InvalidColumnType(index, _, storage_type) => {
-                (index, storage_type, "unexpected SQLite value")
-            }
-            other => return other,
-        };
-        Error::FromSqlConversionFailure(
-            index,
-            storage_type,
-            Box::new(CafleetError::InvalidStoredValue {
-                field: format!("messages.{column}"),
-                value: description.into(),
-            }),
-        )
-    })
+    crate::db::column(row, column, &format!("messages.{column}"))
 }
 
 pub(crate) fn map_message_row(row: &Row<'_>) -> rusqlite::Result<MessageRecord> {
