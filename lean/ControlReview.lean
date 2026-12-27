@@ -170,7 +170,8 @@ private def checkReconciliation : IO Unit := do
   let id := row.receipt.id
   let reconcile (host : CommonHost) (input : Events.InputRow) (facts : Control.Evidence) :=
     call { host with runtime := [⟨activeRun, [], [], [], [input]⟩] } facts
-      ["input", "reconcile", toString id, "--from-member-id", "1", "--disposition", "submitted",
+      ["--database-url", "sqlite:////cafleet.db", "input", "reconcile", toString id,
+        "--from-member-id", "1", "--disposition", "submitted",
         "--evidence-ref", "operator-confirmed"]
   let settled := { row with
     receipt := { row.receipt with state := .settledSubmitted }
