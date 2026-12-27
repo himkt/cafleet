@@ -187,6 +187,16 @@ The baseline full run once returned an unexpected successful report in the conte
 
 - [ ] Run the widening and maximum-width probes first. Obtain and review the pinned fix under §1, consolidate the draft replay walker and verify the dependency, screen vectors, release build and both size gates. Apply the dependency handoff if blocked. <!-- completed: -->
 
+**Dependency handoff at `51e6f53c`.** Integration is on hold. The registry release `vt100` 0.18.1 and upstream main both resolve to `fb0f54ec7222f4805f33cd3ca530229e0a0fe6ad`. The candidate from [upstream PR 62](https://github.com/doy/vt100-rust/pull/62) was tested at `99143353ac55dd80c658236ce3b7e13c1295e227` with a disposable lockfile. The application lockfile remains unchanged.
+
+| Input to the portable screen | Release 0.18.1 | Candidate and required follow-up |
+|---|---|---|
+| 24×80, `ESC[24;80H#` followed by U+FE0F, then `ESC[23;80H!` | Overwrite panics in checked and release builds. The widened glyph remained in the previous row's last cell. | Pass. The previous position clears, the last row holds the pair and the cursor reaches (23, 2) before overwrite. |
+| 2×2, `ESC[2;2H#` followed by U+FE0F, then `ESC[1;2H!` | Same failure. | Pass with cursor (1, 2). Both PTY children exit 0. Both splits inside the selector agree with contiguous input at each size. |
+| 2×65535, `ESC[65535Gab` | Checked addition overflows at `screen.rs:899`. Release places both letters but loses the wrap flag. | Same failure. Require `a` at (0, 65534), row 0 wrapped, `b` at (1, 0) and cursor (1, 1). |
+
+Preserve the candidate's save and clear before scrolling. Compare width with remaining columns or widen the arithmetic in `new_character_should_wrap` and check cursor movement at the same boundary. Repeat the dependency gate against the eventual integration base. Steps 2–4 can proceed independently.
+
 ### Step 2: Bind answers to observed screens
 
 - [ ] Implement the remaining §1 cases. Consolidate editor matching, numbered forms, answer lookup and stage rebinding. Compare every expanded driver record and retain independent expected bytes. Extend terminal input, approval, composer and stage scenarios. Verify replacement coverage and both size gates. <!-- completed: -->
