@@ -215,17 +215,6 @@ impl InputCoordinator {
     ) -> Option<(serde_json::Value, String, Option<String>)> {
         crate::runtime::preview::test_support::retained_busy_account(&self.delivery)
     }
-
-    pub(super) fn busy_editor_is_empty(&self, transport: &Transport) -> bool {
-        Preview::inspect(
-            &self.composer_reader,
-            ComposerSource::Member,
-            transport.snapshot(),
-            self.marker.busy(),
-        )
-        .unwrap()
-        .verified_empty()
-    }
 }
 
 /// Queued input waiting behind the run's lowest uncertain ordinary input;

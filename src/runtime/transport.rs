@@ -1335,11 +1335,6 @@ impl TerminalState {
             }
         }
     }
-    #[cfg(test)]
-    pub(crate) fn resize(&mut self, size: TerminalSize) -> Result<()> {
-        size.validate()?;
-        self.resize_at(size, self.sequence_after(1)?)
-    }
 
     fn resize_at(&mut self, size: TerminalSize, sequence: u64) -> Result<()> {
         self.model
@@ -2034,255 +2029,22 @@ mod tests {
         assert!(writer.joined());
     }
 
-    mod spec_terminal_vectors {
-        use crate::runtime::TerminalSize;
-        use crate::runtime::transport::test_support::Observer;
-        use crate::runtime::transport::*;
-        use cafleet_terminal::screen::Color;
-        use serde_json::Value;
-        use serde_json::json;
-        use std::collections::BTreeSet;
+    #[test]
+    fn printable_scalars_advance_by_the_library_width_capped_at_two_cells() {
+        use unicode_width::UnicodeWidthChar;
 
-        const VECTOR_PATH: &str = "spec/terminal-vectors.json";
-        const VECTOR_JSON: &str = include_str!("../../spec/terminal-vectors.json");
-
-        fn spec_vectors() -> Vec<Value> {
-            let vectors: Vec<Value> = serde_json::from_str(VECTOR_JSON)
-                .unwrap_or_else(|error| panic!("{VECTOR_PATH}: {error}"));
-            assert!(
-                !vectors.is_empty(),
-                "{VECTOR_PATH}: expected a nonempty array"
-            );
-            vectors
-        }
-
-        fn object_keys(value: &Value, id: &str, required: &[&str], optional: &[&str]) {
-            let object = value
-                .as_object()
-                .unwrap_or_else(|| panic!("{id}: object expected: {value}"));
-            for key in required {
-                assert!(
-                    object.contains_key(*key),
-                    "{id}: {key} is required: {value}"
-                );
+        let mut terminal = TerminalState::new(TerminalSize { rows: 1, cols: 3 }).unwrap();
+        for glyph in char::MIN..=char::MAX {
+            if glyph.is_control() || glyph == char::REPLACEMENT_CHARACTER {
+                continue;
             }
-            for key in object.keys() {
-                assert!(
-                    required.contains(&key.as_str()) || optional.contains(&key.as_str()),
-                    "{id}: unknown key {key}: {value}"
-                );
-            }
-        }
-
-        fn size(rows: &Value, cols: &Value, id: &str) -> TerminalSize {
-            let dimension = |value: &Value| {
-                value
-                    .as_u64()
-                    .filter(|value| *value > 0)
-                    .and_then(|value| u16::try_from(value).ok())
-                    .unwrap_or_else(|| panic!("{id}: positive dimension expected: {value}"))
-            };
-            TerminalSize {
-                rows: dimension(rows),
-                cols: dimension(cols),
-            }
-        }
-
-        fn hex_bytes(hex: &str, id: &str) -> Vec<u8> {
-            assert!(
-                hex.len().is_multiple_of(2)
-                    && hex
-                        .chars()
-                        .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
-                "{id}: feed_hex is lowercase hex: {hex}"
-            );
-            (0..hex.len())
-                .step_by(2)
-                .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
-                .collect()
-        }
-
-        fn row_text(screen: &ScreenSnapshot, row: u16, id: &str) -> String {
-            crate::coding_agent::detector::row_cells(screen, row, screen.cols)
-                .unwrap_or_else(|error| panic!("{id}: row {row}: {error}"))
-                .into_iter()
-                .map(|cell| cell.text)
-                .collect()
-        }
-
-        fn colour(colour: Color) -> Value {
-            match colour {
-                Color::Default => json!("default"),
-                Color::Indexed(index) => json!({"kind":"indexed","index":index}),
-                Color::Rgb(r, g, b) => json!({"kind":"rgb","r":r,"g":g,"b":b}),
-            }
-        }
-
-        fn assert_cell(screen: &ScreenSnapshot, expected: &Value, id: &str) {
-            object_keys(
-                expected,
-                id,
-                &["row", "col"],
-                &["contents", "wide", "continuation", "fg", "bg", "faint"],
-            );
-            let coordinate = |field| {
-                expected[field]
-                    .as_u64()
-                    .and_then(|value| u16::try_from(value).ok())
-                    .unwrap_or_else(|| {
-                        panic!("{id}: cell {field} must be a u16: {}", expected[field])
-                    })
-            };
-            let row = coordinate("row");
-            let col = coordinate("col");
-            let cell = screen
-                .view()
-                .cell(row, col)
-                .unwrap_or_else(|| panic!("{id}: cell ({row},{col}) is inside the screen"));
-            let actual = json!({
-                "contents": cell.contents(),
-                "wide": cell.is_wide(),
-                "continuation": cell.is_wide_continuation(),
-                "fg": colour(cell.fgcolor()),
-                "bg": colour(cell.bgcolor()),
-                "faint": cell.dim(),
-            });
-            for (key, value) in expected.as_object().unwrap() {
-                if key == "row" || key == "col" {
-                    continue;
-                }
-                assert_eq!(&actual[key], value, "{id}: cell ({row},{col}) {key}");
-            }
-        }
-
-        fn run_vector(vector: &Value, id: &str) {
-            object_keys(
-                vector,
-                id,
-                &["id", "rows", "cols", "steps", "expect"],
-                &["observations"],
-            );
-            let mut terminal = TerminalState::new(size(&vector["rows"], &vector["cols"], id))
-                .unwrap_or_else(|error| panic!("{id}: {error}"));
-            let mut observer = Observer::default();
-            let steps = vector["steps"]
-                .as_array()
-                .unwrap_or_else(|| panic!("{id}: steps is an array"));
-            assert!(!steps.is_empty(), "{id}: steps is non-empty");
-            for (index, step) in steps.iter().enumerate() {
-                let context = format!("{id}: step {}", index + 1);
-                let step_object = step
-                    .as_object()
-                    .unwrap_or_else(|| panic!("{context}: object expected: {step}"));
-                assert_eq!(
-                    step_object.len(),
-                    1,
-                    "{context}: one action per step: {step}"
-                );
-                if let Some(hex) = step.get("feed_hex") {
-                    let hex = hex
-                        .as_str()
-                        .unwrap_or_else(|| panic!("{context}: feed_hex is a string: {step}"));
-                    let bytes = hex_bytes(hex, &context);
-                    terminal
-                        .feed_observed(&bytes, &mut observer)
-                        .unwrap_or_else(|error| panic!("{context}: {error}"));
-                } else if let Some(resize) = step.get("resize") {
-                    let Some([rows, cols]) = resize.as_array().map(Vec::as_slice) else {
-                        panic!("{context}: resize is [ROWS, COLS]: {step}")
-                    };
-                    terminal
-                        .resize(size(rows, cols, &context))
-                        .unwrap_or_else(|error| panic!("{context}: {error}"));
-                } else {
-                    panic!("{context}: a step is feed_hex or resize: {step}");
-                }
-            }
-            if let Some(observations) = vector.get("observations") {
-                let seen = observer
-                    .screens
-                    .iter()
-                    .map(|(sequence, _)| json!(sequence))
-                    .collect::<Vec<_>>();
-                assert_eq!(&json!(seen), observations, "{id}: observations");
-            }
-            let expect = &vector["expect"];
-            object_keys(
-                expect,
-                id,
-                &[],
-                &[
-                    "lines",
-                    "wrapped",
-                    "cursor",
-                    "alternate_screen",
-                    "bracketed_paste",
-                    "screen_seq",
-                    "cells",
-                ],
-            );
-            let screen = terminal.snapshot();
-            let actual = json!({
-                "lines": (0..screen.rows).map(|row| row_text(&screen, row, id)).collect::<Vec<_>>(),
-                "wrapped": (0..screen.rows).filter(|row| screen.view().row_wrapped(*row)).collect::<Vec<_>>(),
-                "cursor": screen.cursor.map(|(row, col)| json!([row, col])),
-                "alternate_screen": screen.alternate_screen,
-                "bracketed_paste": screen.view().bracketed_paste(),
-                "screen_seq": screen.screen_seq,
-            });
-            for (key, value) in expect.as_object().unwrap() {
-                if key == "cells" {
-                    let cells = value
-                        .as_array()
-                        .unwrap_or_else(|| panic!("{id}: cells is an array: {value}"));
-                    for cell in cells {
-                        assert_cell(&screen, cell, id);
-                    }
-                } else {
-                    assert_eq!(&actual[key], value, "{id}: {key}");
-                }
-            }
-        }
-
-        #[test]
-        fn printable_scalars_advance_by_the_library_width_capped_at_two_cells() {
-            use unicode_width::UnicodeWidthChar;
-
-            let mut terminal = TerminalState::new(TerminalSize { rows: 1, cols: 3 }).unwrap();
-            for glyph in char::MIN..=char::MAX {
-                if glyph.is_control() || glyph == char::REPLACEMENT_CHARACTER {
-                    continue;
-                }
-                let width = glyph.width().expect("printable scalar has a width").min(2);
-                terminal.feed(b"\r").unwrap();
-                terminal
-                    .feed(glyph.encode_utf8(&mut [0; 4]).as_bytes())
-                    .unwrap();
-                let (_, col) = terminal.model.view().cursor_position();
-                assert_eq!(usize::from(col), width, "{glyph:?}");
-            }
-        }
-
-        #[test]
-        fn the_screen_model_meets_every_terminal_conformance_vector_of_the_specification() {
-            let vectors = spec_vectors();
-            let mut ids = BTreeSet::new();
-            let mut replayed = Vec::with_capacity(vectors.len());
-            for (index, vector) in vectors.iter().enumerate() {
-                let id = vector["id"].as_str().unwrap_or_else(|| {
-                    panic!(
-                        "{VECTOR_PATH}: vector {} needs a string ID: {vector}",
-                        index + 1
-                    )
-                });
-                assert!(ids.insert(id), "{VECTOR_PATH}: duplicate vector ID {id}");
-                run_vector(vector, id);
-                replayed.push(id);
-            }
-            if let Some(destination) = std::env::var_os("CAFLEET_TERMINAL_VECTOR_IDS") {
-                std::fs::write(destination, serde_json::to_vec(&replayed).unwrap())
-                    .expect("write replayed terminal vector IDs");
-            }
+            let width = glyph.width().expect("printable scalar has a width").min(2);
+            terminal.feed(b"\r").unwrap();
+            terminal
+                .feed(glyph.encode_utf8(&mut [0; 4]).as_bytes())
+                .unwrap();
+            let (_, col) = terminal.model.view().cursor_position();
+            assert_eq!(usize::from(col), width, "{glyph:?}");
         }
     }
 }
@@ -2396,8 +2158,6 @@ pub(crate) mod test_support {
         pub(crate) fail_resize: bool,
         pub(crate) max_write: usize,
         pub(crate) sizes: Vec<TerminalSize>,
-        pub(crate) busy_tape: Option<crate::runtime::preview::test_support::BusyTape>,
-        pub(crate) trace_human_enter: bool,
     }
 
     impl FakePty {
@@ -2427,40 +2187,33 @@ pub(crate) mod test_support {
         }
 
         fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            let result = (|| {
-                assert!(!bytes.is_empty());
-                if self.blocked {
-                    return Err(ErrorKind::WouldBlock.into());
-                }
-                self.offers.push(bytes.to_vec());
-                if let Some(kind) = self.failure {
-                    return Err(io::Error::new(kind, "fixture PTY write failure"));
-                }
-                let count = bytes.len().min(self.max_write);
-                self.written.extend_from_slice(&bytes[..count]);
-                if count > 0
-                    && let Some(after) = self.after_next_write.take()
-                {
-                    after();
-                }
-                if self
-                    .redraw_after_write
-                    .as_ref()
-                    .is_some_and(|(offset, _)| *offset == self.written.len())
-                {
-                    let (_, redraw) = self
-                        .redraw_after_write
-                        .take()
-                        .expect("a queued redraw at the accepted boundary");
-                    self.output.chunks.push_back(redraw);
-                }
-                Ok(count)
-            })();
-            if let Some(tape) = &self.busy_tape {
-                let human = bytes == b"\r" && std::mem::take(&mut self.trace_human_enter);
-                tape.pty(bytes, &result, human);
+            assert!(!bytes.is_empty());
+            if self.blocked {
+                return Err(ErrorKind::WouldBlock.into());
             }
-            result
+            self.offers.push(bytes.to_vec());
+            if let Some(kind) = self.failure {
+                return Err(io::Error::new(kind, "fixture PTY write failure"));
+            }
+            let count = bytes.len().min(self.max_write);
+            self.written.extend_from_slice(&bytes[..count]);
+            if count > 0
+                && let Some(after) = self.after_next_write.take()
+            {
+                after();
+            }
+            if self
+                .redraw_after_write
+                .as_ref()
+                .is_some_and(|(offset, _)| *offset == self.written.len())
+            {
+                let (_, redraw) = self
+                    .redraw_after_write
+                    .take()
+                    .expect("a queued redraw at the accepted boundary");
+                self.output.chunks.push_back(redraw);
+            }
+            Ok(count)
         }
 
         fn resize(&mut self, size: TerminalSize) -> Result<()> {

@@ -27,7 +27,7 @@ def Reserved (db : Rows) (i : Nat) (r : Reservation) : Prop :=
 def Only (db : Rows) (i : Nat) : Prop :=
   ∀ j r, Reserved db j r → j = i
 
--- §6.2 Messaging, broker/messaging.rs QUEUED_HEAD. Integer ranks preserve timestamp order.
+-- Integer ranks preserve timestamp order.
 def Head (db : Rows) (i : Nat) : Prop :=
   ∃ t r, db i = some ⟨t, .queued, r⟩ ∧ Only db i ∧
     (r = none → ∀ j u s, db j = some ⟨u, .queued, s⟩ → t < u ∨ (t = u ∧ i ≤ j))

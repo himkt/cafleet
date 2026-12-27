@@ -48,7 +48,7 @@ CAFleet waits for an empty chat editor before inserting a notification. If you e
 
 ## Documentation
 
-Follow the [Quickstart](https://www.himkt.dev/cafleet/quickstart) to configure your backend and run your first fleet. Read the [specification](spec/SPEC.md) for the runtime, broker and CLI contracts and [backend terminal behavior](spec/SPEC.md#backend-terminal-behavior) for native editor, delivery and answer handling.
+Follow the [Quickstart](https://www.himkt.dev/cafleet/quickstart) to configure your backend and run your first fleet. Read the [specification](SPEC.md) for the runtime, broker and CLI contracts and [backend terminal behavior](SPEC.md#backend-terminal-behavior) for native editor, delivery and answer handling.
 
 ## License
 

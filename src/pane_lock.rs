@@ -648,12 +648,6 @@ mod tests {
         .unwrap();
         assert!(result.is_some());
         assert!(path.is_file());
-        crate::multiplexer::test_support::record_adapter_case(
-            "press-bound",
-            serde_json::json!({
-                "attempted_at_bound": attempted_at_bound, "acquired_below_bound": result.is_some(),
-            }),
-        );
     }
 
     #[test]

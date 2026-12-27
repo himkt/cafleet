@@ -1,5 +1,0 @@
-name = "cafleet-spec"
-leanOptions = { warningAsError = true }
-
-[[lean_lib]]
-name = "Spec"

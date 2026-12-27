@@ -4,15 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn main() {
-    let schema_path = "spec/schema.sql";
-    println!("cargo:rerun-if-changed={schema_path}");
-
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set by cargo");
     let manifest = Path::new(&manifest_dir);
-    let schema = fs::read_to_string(manifest.join(schema_path))
-        .unwrap_or_else(|error| panic!("cannot read {schema_path}: {error}"));
-    assert!(!schema.trim().is_empty(), "{schema_path}: empty SQL");
-
     let assets = manifest.join("assets");
     let mut generated = String::new();
     emit_table(&mut generated, "SKILLS", &assets.join("skills"));

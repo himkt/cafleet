@@ -3030,8 +3030,6 @@ pub(crate) mod test_support {
             pub(in crate::runtime) typed: Vec<u8>,
             /// Whether the runner's input coordinator, rather than the human, is writing.
             pub(in crate::runtime) programmatic: bool,
-            pub(in crate::runtime) busy_tape:
-                Option<crate::runtime::preview::test_support::BusyTape>,
         }
 
         impl NativeChild {
@@ -3080,39 +3078,32 @@ pub(crate) mod test_support {
             }
 
             fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                let result = (|| {
-                    if let Some(before) = self.before_next_write.take() {
-                        before()?;
-                    }
-                    if self.refuse_paste_close && bytes == b"\x1b[201~" {
-                        return Ok(0);
-                    }
-                    if self
-                        .write_stop_after
-                        .is_some_and(|offset| self.written.len() >= offset)
-                    {
-                        return Err(io::ErrorKind::WouldBlock.into());
-                    }
-                    let bytes =
-                        &bytes[..self.write_limit.map_or(bytes.len(), |n| n.min(bytes.len()))];
-                    if bytes.is_empty() {
-                        return Err(io::ErrorKind::WouldBlock.into());
-                    }
-                    self.written.extend_from_slice(bytes);
-                    if let Some((submit, screen)) = &self.redraw
-                        && self.written.ends_with(submit)
-                    {
-                        self.typed.clear();
-                        self.screens.chunks.push_back(screen.clone());
-                    } else {
-                        self.echo(bytes);
-                    }
-                    Ok(bytes.len())
-                })();
-                if let Some(tape) = &self.busy_tape {
-                    tape.pty(bytes, &result, !self.programmatic);
+                if let Some(before) = self.before_next_write.take() {
+                    before()?;
                 }
-                result
+                if self.refuse_paste_close && bytes == b"\x1b[201~" {
+                    return Ok(0);
+                }
+                if self
+                    .write_stop_after
+                    .is_some_and(|offset| self.written.len() >= offset)
+                {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                let bytes = &bytes[..self.write_limit.map_or(bytes.len(), |n| n.min(bytes.len()))];
+                if bytes.is_empty() {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.written.extend_from_slice(bytes);
+                if let Some((submit, screen)) = &self.redraw
+                    && self.written.ends_with(submit)
+                {
+                    self.typed.clear();
+                    self.screens.chunks.push_back(screen.clone());
+                } else {
+                    self.echo(bytes);
+                }
+                Ok(bytes.len())
             }
             fn resize(&mut self, _: TerminalSize) -> Result<()> {
                 Ok(())
@@ -3828,7 +3819,7 @@ pub(crate) mod test_support {
 
             pub(in crate::runtime::service) fn probe_while_accounting_pending(
                 &mut self,
-            ) -> (Vec<u8>, Vec<u8>) {
+            ) -> Vec<u8> {
                 use crate::runtime::control::test_support::independent_frame;
                 use crate::runtime::service::test_support::{Wire, pty_files};
                 use crate::runtime::service::{NativeIo, RunnerLoop};
@@ -3927,7 +3918,7 @@ pub(crate) mod test_support {
                     client.join().unwrap()
                 });
                 self.coordinator = service.coordinator.take().unwrap();
-                (request, reply)
+                reply
             }
 
             pub(crate) fn event_kinds(&self) -> Vec<String> {
@@ -4881,7 +4872,7 @@ mod tests {
         use crate::time::Clock;
         use std::time::Duration;
 
-        use serde_json::{Value, json};
+        use serde_json::Value;
 
         const BODY: &str = "first message";
         const NEXT: &str = "next message";
@@ -4904,50 +4895,6 @@ mod tests {
             reassembled
         }
 
-        fn member_trace(
-            runner: &mut Runner,
-            scenario: &'static str,
-            head: &crate::broker::MessageRecord,
-        ) -> Option<crate::runtime::preview::test_support::ReconciliationTrace> {
-            let trace = crate::runtime::preview::test_support::ReconciliationTrace::new(
-                "member",
-                scenario,
-                runner.clock.clone(),
-                &mut runner.fixture.conn,
-                head,
-            );
-            runner.child.busy_tape = trace.as_ref().map(|trace| trace.tape());
-            trace
-        }
-
-        fn frame_evidence(runner: &Runner) -> Value {
-            let screen = runner.transport.snapshot();
-            json!({
-                "screen_seq":screen.screen_seq,
-                "rows":screen.rows,"cols":screen.cols,
-                "painted_cols":screen.painted_cols,
-                "text":screen.view().contents(),
-                "cursor":screen.cursor,
-            })
-        }
-
-        fn staged_with_trace(
-            paint: Paint,
-            scenario: &'static str,
-        ) -> (
-            Runner,
-            Option<crate::runtime::preview::test_support::ReconciliationTrace>,
-        ) {
-            let mut runner = Runner::message_runner(paint);
-            let head = runner.send(BODY);
-            let trace = member_trace(&mut runner, scenario, &head);
-            runner.clock.advance(Duration::from_millis(500));
-            runner.turn();
-            assert_eq!(runner.child.written, runner.message_line(BODY).as_bytes());
-            assert_eq!(runner.message_status(BODY), Sent);
-            (runner, trace)
-        }
-
         fn staged(paint: Paint) -> Runner {
             let mut runner = Runner::message_runner(paint);
             runner.step(Step::Message(BODY));
@@ -4966,22 +4913,13 @@ mod tests {
             ];
             for (name, waiting) in cases {
                 let mut runner = Runner::message_runner(Paint::Empty);
-                let head = runner.send(BODY);
-                let mut trace = member_trace(&mut runner, "empty_queue_release", &head);
+                runner.send(BODY);
                 let base = runner.clock.now();
                 let start = base + Duration::from_millis(500);
-                let mut turns = Vec::new();
-                let mut frames = Vec::new();
-                let mut tick = |r: &mut Runner, millis| {
+                let tick = |r: &mut Runner, millis| {
                     r.clock
                         .advance(start + Duration::from_millis(millis) - r.clock.now());
-                    let now = r.clock.now();
-                    let wakes = r.coordinator.preview_wakes(now, true).map(|wake| {
-                        wake.map(|deadline| deadline.saturating_duration_since(base).as_millis())
-                    });
-                    turns.push(json!({"monotonic_ms":now.duration_since(base).as_millis(),"deadline_ms":wakes}));
                     r.turn_before_idle_sleep().unwrap();
-                    frames.push(frame_evidence(r));
                 };
                 tick(&mut runner, 0);
                 tick(&mut runner, 2);
@@ -5009,28 +4947,13 @@ mod tests {
                     "{name}"
                 );
                 assert_eq!(runner.message_status(NEXT), Sent, "{name}");
-                if let Some(trace) = &mut trace {
-                    trace.observe("turn_deadlines", json!(turns));
-                    trace.observe("editor_frame", json!(frames));
-                    if waiting {
-                        trace.finish_as(
-                            "first_occupied_inspection",
-                            &["turn_deadlines", "editor_frame"],
-                            &runner.fixture.conn,
-                            &runner.child.written,
-                        );
-                    } else {
-                        trace.finish(&runner.fixture.conn, &runner.child.written);
-                    }
-                }
             }
         }
 
         #[test]
         fn member_services_coincident_regular_and_occupied_deadlines() {
-            let (mut runner, mut trace) = staged_with_trace(Paint::Empty, "coincident_deadlines");
+            let mut runner = staged(Paint::Empty);
             let before = runner.child.written.clone();
-            let initial = frame_evidence(&runner);
             let origin = runner.clock.now();
             let regular = runner.coordinator.preview_wakes(origin, true)[0].unwrap();
             runner
@@ -5045,18 +4968,6 @@ mod tests {
             runner.turn_before_idle_sleep().unwrap();
             assert_eq!(runner.child.written, before);
             assert_eq!(runner.message_status(BODY), Sent);
-            if let Some(trace) = &mut trace {
-                let wakes = wakes.map(|wake| wake.map(|at| at.duration_since(origin).as_millis()));
-                trace.observe(
-                    "turn_deadlines",
-                    json!({
-                        "deadline_ms":wakes,
-                        "evaluation_ms":runner.clock.now().duration_since(origin).as_millis(),
-                    }),
-                );
-                trace.observe("editor_frame", json!([initial, frame_evidence(&runner)]));
-                trace.finish(&runner.fixture.conn, &runner.child.written);
-            }
         }
 
         #[test]
@@ -5092,9 +5003,7 @@ mod tests {
         #[test]
         fn member_gives_queued_explicit_input_priority_on_off_cycle_release() {
             const PROMPT: &str = "waiting explicit prompt";
-            let (mut runner, mut trace) =
-                staged_with_trace(Paint::Empty, "earlier_explicit_priority");
-            let start = runner.clock.now();
+            let mut runner = staged(Paint::Empty);
             let literal = runner.message_line(BODY);
             runner.step(Step::Message(NEXT));
             let next = runner.message(NEXT);
@@ -5115,36 +5024,17 @@ mod tests {
             runner.turn();
             assert_eq!(runner.coordinator.staged_message_id(), None);
             assert_eq!(runner.message(NEXT), next);
-            let released = runner.clock.now();
-            let wakes = runner
-                .coordinator
-                .preview_wakes(released, true)
-                .map(|wake| {
-                    wake.map(|deadline| deadline.saturating_duration_since(start).as_millis())
-                });
             runner.run_for(Duration::from_secs(5));
             assert_eq!(
                 runner.child.written,
                 format!("{submitted}{PROMPT}\r{}\r", runner.message_line(NEXT)).as_bytes()
             );
             assert_eq!(runner.message_status(NEXT), Sent);
-            if let Some(trace) = &mut trace {
-                trace.observe(
-                    "turn_deadlines",
-                    json!({
-                        "release_ms":released.duration_since(start).as_millis(),
-                        "preview_wakes_ms":wakes,
-                        "final_ms":runner.clock.now().duration_since(start).as_millis(),
-                    }),
-                );
-                trace.finish(&runner.fixture.conn, &runner.child.written);
-            }
         }
 
         #[test]
         fn member_resize_keeps_a_stably_empty_editor_occupied_until_manual_submit() {
-            let (mut runner, mut trace) = staged_with_trace(Paint::Empty, "resize_invalidation");
-            let original = frame_evidence(&runner);
+            let mut runner = staged(Paint::Empty);
             let literal = runner.message_line(BODY);
             runner.run_for(Duration::from_millis(300));
             runner.resize_editor(145);
@@ -5153,24 +5043,12 @@ mod tests {
             runner.run_for(Duration::from_secs(3));
             assert_eq!(runner.child.written, literal.as_bytes());
             assert_eq!(runner.message_status(NEXT), Queued);
-            let resized = frame_evidence(&runner);
-            let resize_seq = runner.transport.resize_generation();
             runner.step(Step::Type(b"\r"));
             runner.run_for(Duration::from_millis(350));
             let next = runner.message(NEXT);
             let written = format!("{literal}\r{}", runner.message_line(NEXT));
             assert_eq!(next.status, Sent);
             assert_eq!(runner.child.written, written.as_bytes());
-            if let Some(trace) = &mut trace {
-                trace.observe("pane_resize", json!({
-                    "old_cols":original["cols"], "new_cols":resized["cols"], "generation":resize_seq,
-                }));
-                trace.observe(
-                    "editor_frame",
-                    json!([original, resized, frame_evidence(&runner)]),
-                );
-                trace.finish(&runner.fixture.conn, &runner.child.written);
-            }
         }
 
         #[test]
@@ -5181,8 +5059,7 @@ mod tests {
             const PROMPT_KEY: &str = "prompt:after-owned-multipart";
             const PROMPT: &str = "waiting explicit prompt";
             let mut runner = Runner::message_runner(Paint::Empty);
-            let queued = runner.send(LONG);
-            let mut trace = member_trace(&mut runner, "frozen_multipart", &queued);
+            runner.send(LONG);
             runner.run_for(Duration::from_secs(1));
             let message = runner.message(LONG);
             let first = std::str::from_utf8(&runner.child.written)
@@ -5253,31 +5130,6 @@ mod tests {
                 reassembled_submissions(parts.as_bytes(), &message),
                 LONG.replace('\n', "⏎").replace('\x1b', "\\x1b")
             );
-            if let Some(trace) = &mut trace {
-                let parts: Vec<_> = parts.strip_suffix('\r').unwrap().split('\r').collect();
-                trace.observe(
-                    "frozen_parts",
-                    json!({"parts":parts,"reserved_total":total,"written_early":written}),
-                );
-                trace.observe("editor_frame", frame_evidence(&runner));
-                let next = runner.message(NEXT);
-                trace.observe("later_row_identity", json!({
-                    "id":next.message_id,"sender":next.from_member_id,"recipient":next.to_member_id,
-                    "created_at":next.created_at,"status_timestamp":next.status_timestamp,"text":next.text,
-                }));
-                trace.finish_as(
-                    "frozen_multipart",
-                    &["frozen_parts", "editor_frame"],
-                    &runner.fixture.conn,
-                    &runner.child.written,
-                );
-                trace.finish_as(
-                    "later_queued_rows",
-                    &["later_row_identity"],
-                    &runner.fixture.conn,
-                    &runner.child.written,
-                );
-            }
             let stored =
                 crate::broker::get_message(&runner.fixture.conn, message.message_id).unwrap();
             assert_eq!(stored.text, LONG);
@@ -5360,46 +5212,20 @@ mod tests {
                 runner.child.redraw = None;
                 let head = runner.send(body);
                 let id = head.message_id;
-                let mut trace = BusyTrace::new(
-                    "member",
-                    branch,
-                    runner.clock.clone(),
-                    &mut runner.fixture.conn,
-                    &head,
-                );
-                runner.child.busy_tape = Some(trace.tape());
-                let mut visible_trace = if multipart {
-                    crate::runtime::preview::test_support::ReconciliationTrace::share(
-                        "member",
-                        "visible_header_after_manual_enter",
-                        trace.tape(),
-                        &runner.fixture.conn,
-                    )
-                } else {
-                    None
-                };
+                let mut trace =
+                    BusyTrace::new(runner.clock.clone(), &mut runner.fixture.conn, &head);
                 let reader = hold_traced_reader_at_literal(&mut runner, id, Some(trace.tape()));
                 advance_wall_on_next_commit(&mut runner.fixture.conn, runner.clock.clone());
                 let tick = |runner: &mut Runner, trace: &mut BusyTrace, millis| {
                     runner.clock.advance(Duration::from_millis(millis));
-                    let now = runner.clock.now();
-                    let regular = runner.coordinator.preview_wakes(now, true)[0].unwrap();
                     let before = runner.coordinator.message_accounting_pending();
-                    let start = trace.begin_turn(now);
+                    let start = trace.begin_turn();
                     runner.turn_before_idle_sleep().unwrap();
                     let after = runner.coordinator.message_accounting_pending();
                     if let Some(account) = runner.coordinator.retained_busy_account() {
                         trace.retain(account);
                     }
-                    let empty = runner.coordinator.busy_editor_is_empty(&runner.transport);
-                    trace.observe_turn(
-                        start,
-                        now,
-                        regular,
-                        (&runner.transport, empty),
-                        (before, after),
-                        &runner.fixture.conn,
-                    );
+                    trace.observe_turn(start, (before, after), &runner.fixture.conn);
                 };
                 tick(&mut runner, &mut trace, 250);
                 assert!(runner.coordinator.message_accounting_pending(), "{branch}");
@@ -5434,15 +5260,7 @@ mod tests {
                             .contents()
                             .contains(&header)
                     );
-                    let (generation, watermark) =
-                        runner.transport.verified_manual_submit().unwrap();
-                    if let Some(trace) = &mut visible_trace {
-                        trace.observe(
-                            "manual_submission",
-                            json!({"generation":generation,"watermark":watermark}),
-                        );
-                        trace.observe("editor_frame", frame_evidence(&runner));
-                    }
+                    let (_, watermark) = runner.transport.verified_manual_submit().unwrap();
                     runner.repaint(Paint::Empty);
                     tick(&mut runner, &mut trace, 50);
                     assert!(runner.transport.screen_seq() > watermark);
@@ -5467,7 +5285,6 @@ mod tests {
                 tick(&mut runner, &mut trace, 250);
                 assert!(!runner.coordinator.message_accounting_pending(), "{branch}");
                 assert_eq!(runner.child.written, pending_bytes, "{branch}");
-                trace.after_settlement(&runner.fixture.conn);
                 if multipart {
                     assert_eq!(super::progress(&runner.fixture.conn, id).1, 1);
                     for _ in 0..4 {
@@ -5482,26 +5299,17 @@ mod tests {
                 } else {
                     assert_eq!(runner.message_status(BODY), Sent);
                 }
-                trace.finish(&runner.child.written);
-                if let Some(trace) = visible_trace {
-                    trace.finish(&runner.fixture.conn, &runner.child.written);
-                }
             }
         }
 
         #[test]
         fn member_observes_live_retirement_and_owner_mismatch() {
-            use crate::broker::runtime::get_run;
-            use crate::runtime::preview::test_support::{
-                ReconciliationTrace, advance_wall_on_next_commit,
-            };
+            use crate::runtime::preview::test_support::advance_wall_on_next_commit;
 
-            for (scenario, changed_owner) in [("live_retirement", false), ("owner_mismatch", true)]
-            {
+            for changed_owner in [false, true] {
                 let mut runner = Runner::message_runner(Paint::Whole);
                 let head = runner.send(BODY);
                 let later = runner.send(NEXT);
-                let mut trace = member_trace(&mut runner, scenario, &head);
                 let id = head.message_id;
                 let reader = hold_reader_at_literal(&mut runner, id);
                 advance_wall_on_next_commit(&mut runner.fixture.conn, runner.clock.clone());
@@ -5527,7 +5335,6 @@ mod tests {
                 let reserved_at = reserved.2.as_deref().unwrap();
                 let attempted_at = attempted_at.get().unwrap().as_str();
                 assert!(reserved_at < attempted_at);
-                let rows_at_retirement = ReconciliationTrace::rows(&runner.fixture.conn);
                 if changed_owner {
                     crate::runtime::recovery::test_support::bump_epoch(
                         &runner.fixture.conn,
@@ -5553,27 +5360,6 @@ mod tests {
                 }
                 assert_eq!(runner.child.written, runner.message_line(BODY).as_bytes());
                 assert_eq!(runner.message(NEXT), later);
-                if let Some(trace) = &mut trace {
-                    let after = get_run(&runner.fixture.conn, before.run_id).unwrap();
-                    trace.observe(
-                        "original_binding",
-                        json!({
-                            "run_id":before.run_id, "owner_before":before.owner_epoch,
-                            "owner_after":after.owner_epoch, "owner_pid":before.owner_pid,
-                            "database":before.database_identity_json,
-                        }),
-                    );
-                    if changed_owner {
-                        trace.observe("transaction_phases", trace.transaction_phases());
-                    } else {
-                        let retired = runner.message(BODY);
-                        trace.observe("retirement_timestamps", json!({
-                            "reserved_at":reserved_at, "attempted_at":attempted_at,
-                            "status_timestamp":retired.status_timestamp, "rows_at_retirement":rows_at_retirement,
-                        }));
-                    }
-                    trace.finish(&runner.fixture.conn, &runner.child.written);
-                }
             }
         }
 
@@ -5581,15 +5367,13 @@ mod tests {
         fn member_probes_pending_accounting_without_advancing_the_pty_or_durable_row() {
             let mut runner = Runner::message_runner(Paint::Whole);
             let head = runner.send(BODY);
-            let mut trace = member_trace(&mut runner, "live_probes_while_pending", &head);
             let reader = hold_reader_at_literal(&mut runner, head.message_id);
             runner.clock.advance(Duration::from_millis(250));
             runner.turn_before_idle_sleep().unwrap();
             assert!(runner.coordinator.message_accounting_pending());
             let bytes = runner.child.written.clone();
 
-            let (request_frame, reply_frame) = runner.probe_while_accounting_pending();
-            let request: Value = serde_json::from_slice(&request_frame[4..]).unwrap();
+            let reply_frame = runner.probe_while_accounting_pending();
             let reply: Value = serde_json::from_slice(&reply_frame[4..]).unwrap();
             assert_eq!(reply["protocol_version"], 1);
             assert!(reply.get("error").is_none(), "{reply}");
@@ -5604,19 +5388,6 @@ mod tests {
             assert_eq!(runner.child.written, bytes);
             assert_eq!(runner.message(BODY), head);
             assert!(runner.coordinator.message_accounting_pending());
-            if let Some(trace) = &mut trace {
-                trace.request("health", request.clone());
-                trace.observe("observation_health", reply["result"]["observation"].clone());
-                trace.observe(
-                    "probe_request_and_reply",
-                    json!({
-                        "request":request, "reply":reply,
-                        "request_hex":crate::digest::hex(&request_frame),
-                        "reply_hex":crate::digest::hex(&reply_frame),
-                    }),
-                );
-                trace.finish(&runner.fixture.conn, &runner.child.written);
-            }
             reader.execute_batch("ROLLBACK").unwrap();
         }
 
@@ -5811,11 +5582,6 @@ mod tests {
                 let mut runner = Runner::message_runner(Paint::Empty);
                 let head = runner.send(LONG);
                 let next = runner.send(NEXT);
-                let mut trace = if draft.starts_with('/') {
-                    member_trace(&mut runner, "manual_clearance_with_draft_redraw", &head)
-                } else {
-                    None
-                };
                 let id = head.message_id;
                 let reader = hold_reader_at_literal(&mut runner, id);
                 runner.clock.advance(Duration::from_millis(250));
@@ -5838,15 +5604,11 @@ mod tests {
                 assert_eq!(runner.child.written, format!("{first}\r").as_bytes());
                 assert_eq!(runner.message(LONG), head);
                 assert_eq!(super::progress(&runner.fixture.conn, id), reserved);
-                let visible_after_enter = frame_evidence(&runner);
                 let verified_submit = runner.transport.verified_manual_submit();
                 assert!(verified_submit.is_some());
 
-                let origin = runner.clock.now();
-                let before_wakes = runner.coordinator.preview_wakes(origin, true);
                 runner.child.draw(synthetic_draft(draft));
                 runner.run_for(Duration::from_millis(120));
-                let draft_redraw = frame_evidence(&runner);
                 let submitted = format!("{first}\r");
                 assert_eq!(runner.child.written, submitted.as_bytes(), "{draft}");
                 assert_eq!(
@@ -5859,8 +5621,6 @@ mod tests {
                 assert_eq!(runner.message(NEXT), next, "{draft}");
                 assert_eq!(runner.child.written, submitted.as_bytes(), "{draft}");
                 assert_eq!(runner.coordinator.staged_message_id(), None, "{draft}");
-                let released_at = runner.clock.now();
-                let after_wakes = runner.coordinator.preview_wakes(released_at, true);
                 assert_eq!(runner.message(LONG), head, "{draft}");
                 assert_eq!(
                     super::progress(&runner.fixture.conn, id),
@@ -5884,39 +5644,6 @@ mod tests {
                 );
                 assert_eq!(runner.message_status(LONG), Sent);
                 assert_eq!(super::progress(&runner.fixture.conn, id), (0, 0, None));
-                if let Some(trace) = &mut trace {
-                    trace.observe("manual_submission", json!({
-                        "verified_submit":verified_submit, "submitted_bytes_hex":crate::digest::hex(submitted.as_bytes()),
-                    }));
-                    trace.observe(
-                        "editor_frame",
-                        json!([visible_after_enter, draft_redraw, frame_evidence(&runner)]),
-                    );
-                    trace.finish_as(
-                        "manual_clearance_with_draft_redraw",
-                        &["manual_submission", "editor_frame"],
-                        &runner.fixture.conn,
-                        &runner.child.written,
-                    );
-                    let relative = |wakes: [Option<std::time::Instant>; 2]| {
-                        wakes.map(|wake| {
-                            wake.map(|at| at.saturating_duration_since(origin).as_millis())
-                        })
-                    };
-                    trace.observe(
-                        "turn_deadlines",
-                        json!({
-                            "before_ms":relative(before_wakes),"after_ms":relative(after_wakes),
-                            "released_ms":released_at.duration_since(origin).as_millis(),
-                        }),
-                    );
-                    trace.finish_as(
-                        "draft_release",
-                        &["turn_deadlines", "editor_frame"],
-                        &runner.fixture.conn,
-                        &runner.child.written,
-                    );
-                }
             }
         }
 
@@ -5953,15 +5680,11 @@ mod tests {
 
         #[test]
         fn a_dialog_enter_after_a_skipped_inspection_keeps_the_next_message_queued() {
-            let (mut runner, mut trace) =
-                staged_with_trace(Paint::Empty, "observation_invalidation");
-            let previous = frame_evidence(&runner);
+            let mut runner = staged(Paint::Empty);
             let literal = runner.message_line(BODY);
             runner.step(Step::HoldPane);
             runner.step(Step::Screen("codex-0.167.0-allow-pre-stage-tmux-120-1"));
             runner.run_for(Duration::from_millis(200));
-            let invalid = frame_evidence(&runner);
-            let health = runner.controller.status();
             runner.step(Step::Type(b"\r"));
             runner.run_for(Duration::from_millis(200));
             runner.clear_synthetic_screen();
@@ -5971,22 +5694,6 @@ mod tests {
             assert_eq!(runner.child.written, format!("{literal}\r").as_bytes());
             assert_eq!(runner.message_status(BODY), Sent);
             assert_eq!(runner.message_status(NEXT), Queued);
-            if let Some(trace) = &mut trace {
-                trace.observe(
-                    "editor_frame",
-                    json!([previous, invalid, frame_evidence(&runner)]),
-                );
-                trace.observe(
-                    "observation_health",
-                    json!({
-                        "visibility":format!("{:?}",health.visibility),
-                        "eligibility":format!("{:?}",health.eligibility),
-                        "retained_draft":health.retained_draft,
-                        "gap_count":runner.controller.gap_count(),
-                    }),
-                );
-                trace.finish(&runner.fixture.conn, &runner.child.written);
-            }
         }
 
         #[test]
@@ -6024,7 +5731,6 @@ mod tests {
                 )
                 .unwrap();
             let queued = runner.send(BODY);
-            let mut trace = member_trace(&mut runner, "permanent_accounting_failure", &queued);
             runner.run_for(Duration::from_secs(3));
             let literal = runner.message_line(BODY);
             assert_eq!(runner.child.written, literal.as_bytes());
@@ -6043,10 +5749,6 @@ mod tests {
             assert_eq!(runner.child.written, literal.as_bytes());
             assert_eq!(runner.message(BODY), queued);
             assert_eq!(runner.message_status(NEXT), Queued);
-            if let Some(trace) = &mut trace {
-                trace.observe("transaction_phases", trace.transaction_phases());
-                trace.finish(&runner.fixture.conn, &runner.child.written);
-            }
         }
 
         #[test]
@@ -6061,15 +5763,9 @@ mod tests {
                 let head = runner.send(BODY);
                 let next = runner.send(NEXT);
                 let id = head.message_id;
-                let mut trace = if failure == "reservation timestamp mismatch" {
-                    member_trace(&mut runner, "reservation_mismatch", &head)
-                } else {
-                    None
-                };
                 let reader = hold_reader_at_literal(&mut runner, id);
                 runner.clock.advance(Duration::from_millis(250));
                 runner.turn_before_idle_sleep().unwrap();
-                let initial = super::progress(&runner.fixture.conn, id);
                 let literal = runner.message_line(BODY);
                 runner.turn_before_idle_sleep().unwrap();
                 runner.step(Step::Type(b"\r"));
@@ -6133,14 +5829,6 @@ mod tests {
                 );
                 assert_eq!(runner.message(BODY), head, "{failure}");
                 assert_eq!(runner.message(NEXT), next, "{failure}");
-                if let Some(trace) = &mut trace {
-                    trace.observe("original_binding", json!({
-                        "run_id":runner.fixture.run.run_id,"owner_epoch":runner.fixture.run.owner_epoch,
-                        "message_id":id,"retained":initial,"attempted_against":reservation,
-                    }));
-                    trace.observe("transaction_phases", trace.transaction_phases());
-                    trace.finish(&runner.fixture.conn, &runner.child.written);
-                }
             }
         }
 
@@ -6150,7 +5838,6 @@ mod tests {
             let mut runner = Runner::message_runner(Paint::Whole);
             let head = runner.send(BODY);
             let next = runner.send(NEXT);
-            let mut trace = member_trace(&mut runner, "failed_zero_byte_release", &head);
             runner
                 .fixture
                 .conn
@@ -6184,10 +5871,6 @@ mod tests {
                 super::progress(&runner.fixture.conn, head.message_id),
                 reservation
             );
-            if let Some(trace) = &mut trace {
-                trace.observe("transaction_phases", trace.transaction_phases());
-                trace.finish(&runner.fixture.conn, &runner.child.written);
-            }
         }
 
         #[test]
