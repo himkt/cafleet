@@ -54,8 +54,8 @@ def output (result : Option Result) (status : Nat) (diagnostics : String)
   let (effects, done) ← (match result with
     | none => pure ([], ⟨status, diagnostics⟩)
     | some payload => do
-      let prefix ← writer.prefix (← render payload)
-      pure (prefix.toList.map Effect.stdout, finish status diagnostics writer)
+      let acceptedBytes ← writer.prefix (← render payload)
+      pure (acceptedBytes.toList.map Effect.stdout, finish status diagnostics writer)
     : Except String (List Effect × Completion))
   let effects := if done.stderr.isEmpty then effects else effects ++ [.stderr done.stderr.toUTF8]
   return ⟨prior ++ effects, done.exitCode⟩
