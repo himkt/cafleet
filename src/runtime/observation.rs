@@ -4233,14 +4233,14 @@ pub(crate) mod native_capture {
             macro_rules! surveys {
                 ($($width:literal),+ $(,)?) => {
                     cases.extend([$(
-                        opencode(concat!("opencode-survey-", stringify!($width)), concat!("os", stringify!($width)))
+                        opencode(concat!("opencode-survey-0", stringify!($width)), concat!("os0", stringify!($width)))
                             .bash("allow").with_size(TerminalSize { rows: 36, cols: $width }),
                     )+]);
                 };
             }
             surveys!(
-                096, 080, 064, 048, 040, 076, 072, 068, 060, 056, 052, 032, 024, 079, 078, 077,
-                055, 054, 053, 039, 038, 037, 036, 035, 034, 033
+                96, 80, 64, 48, 40, 76, 72, 68, 60, 56, 52, 32, 24, 79, 78, 77, 55, 54, 53, 39, 38,
+                37, 36, 35, 34, 33
             );
             let sized = |size| move |id| opencode(id, id).with_size(size);
             let narrow = sized(DRIVER_NARROW_SIZE);

@@ -744,9 +744,7 @@ mod tests {
             "CREATE TEMP TRIGGER reject_publication BEFORE UPDATE OF native_pid ON director_sessions
              BEGIN SELECT RAISE(ABORT, 'injected child publication fault'); END",
         ).unwrap();
-        let failure = attach(&mut conn)
-            .err()
-            .expect("publication must abort attachment");
+        let failure = attach(&mut conn).expect_err("publication must abort attachment");
         assert!(
             failure
                 .message()

@@ -125,6 +125,7 @@ impl AttemptRecord {
 
 pub(crate) struct InputCheckpoint {
     pub(crate) stage: SubmissionStage,
+    #[cfg(test)]
     pub(crate) written_bytes: u64,
     pub(crate) output_seq: u64,
 }
@@ -4041,6 +4042,7 @@ impl InputCoordinator {
             .ok_or_else(|| error("retained input operation is absent"))?;
         Ok(InputCheckpoint {
             stage: retained.stage,
+            #[cfg(test)]
             written_bytes: retained.written_bytes,
             output_seq: retained.output_seq,
         })
