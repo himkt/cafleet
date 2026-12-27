@@ -336,21 +336,13 @@ private def command (host : HostEvidence) (session : Session) (prompt : Option S
       throw cause
   return .commandDone
 
-private def parseTool (tool : Tool) (source : String) : Except String (Int × Option String) := do
+private def parseTool (source : String) : Except String (Int × Option String) := do
   let json ← Wire.parse source
   let object ← json.getObj?
-  let permitted := ["director_id", "database_url"] ++ match tool with
-    | .status => []
-    | .progress => ["note"]
-    | .complete => ["summary"]
-  unless object.toList.all (fun field => permitted.contains field.1) do
+  unless object.toList.all (fun field => field.1 == "director_id" || field.1 == "database_url") do
     throw "unexpected goal-tool argument"
   let id ← (← json.getObjVal? "director_id").getInt?
   let database ← (object.get? "database_url").mapM Lean.Json.getStr?
-  match tool with
-  | .status => pure ()
-  | .progress => discard <| (← json.getObjVal? "note").getStr?
-  | .complete => discard <| (← json.getObjVal? "summary").getStr?
   return (id, database)
 
 private def toolError (error : String) : Outcome :=
@@ -384,7 +376,7 @@ private def verifyDirector (host : HostEvidence) (target : String) (argv : List 
 
 private def runTool (host : HostEvidence) (session : Session) (tool : Tool)
     (context : ToolContext) (source : String) : Action Outcome := do
-  let (id, database) ← parseTool tool source
+  let (id, database) ← parseTool source
   requireDone host (.permission session.id context.agent context.messageID context.callID "cafleet" [tool.name])
   let target ← try pure (.ok (← executable host context.recordPath) : Except String String)
     catch error => pure (.error error)

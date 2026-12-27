@@ -3,7 +3,7 @@ use serde_json::Value;
 use serde_json::json;
 
 pub(crate) fn member_press(value: &crate::runtime::KeyAcknowledgment) -> Value {
-    json!({"member_id":value.member_id,"pane_id":value.pane_id,"keys":value.keys,"status":"acknowledged"})
+    json!({"member_id":value.member_id,"pane_id":value.pane_id})
 }
 
 pub(crate) fn placement(row: &Placement) -> Value {
@@ -53,31 +53,25 @@ pub(crate) fn input_operation(row: &crate::broker::runtime::InputOperation) -> V
         "stop_cause":row.stop_cause.map(|cause| cause.as_str())}})
 }
 
-pub(crate) fn member_activity(row: &MemberActivity) -> Value {
-    json!({"member_id":row.member.member_id,"name":row.member.name,
-        "kind":row.member.kind.as_str(),"placement":placement(&row.member.placement),
-        "last_sent":row.last_sent,"last_recv":row.last_recv})
+pub(crate) fn member_list_entry(row: &MemberRecord) -> Value {
+    json!({"member_id":row.member_id,"name":row.name,
+        "kind":row.kind.as_str(),"placement":placement(&row.placement)})
 }
 
-pub(crate) fn message(row: &MessageRecord) -> Value {
-    json!({"message_id":row.message_id,"from_member_id":row.from_member_id,
+pub(crate) fn message_envelope(row: &MessageRecord, include_body: bool) -> Value {
+    let mut message = json!({"message_id":row.message_id,"from_member_id":row.from_member_id,
         "to_member_id":row.to_member_id,"created_at":row.created_at,"status_state":row.status.as_str(),
-        "status_timestamp":row.status_timestamp,"text":row.text})
-}
-
-pub(crate) fn message_envelope(row: &MessageRecord) -> Value {
-    json!({"message":message(row)})
+        "status_timestamp":row.status_timestamp});
+    if include_body {
+        message["text"] = json!(row.text);
+    }
+    json!({"message":message})
 }
 
 pub(crate) fn member_input(row: &super::MemberInputReceipt<'_>) -> Value {
-    use super::MemberInput;
     let mut result = json!({"member_id":row.member_id,"pane_id":row.pane_id});
-    match row.input {
-        MemberInput::Prompt(text) => result["text"] = json!(text),
-        MemberInput::Exec(command) => {
-            result["coding_agent"] = json!(row.coding_agent);
-            result["command"] = json!(command);
-        }
+    if let super::MemberInputTarget::Exec { coding_agent } = row.target {
+        result["coding_agent"] = json!(coding_agent);
     }
     result["input_id"] = json!(row.input_id);
     result["delivery"] = json!(row.delivery);
@@ -118,95 +112,25 @@ pub(crate) fn permission_response_result(row: &crate::runtime::PermissionRespons
     json!({"response":row})
 }
 
-pub(crate) fn permission_inspection(row: &crate::runtime::PermissionInspection) -> Value {
-    json!({"request":row})
+pub(crate) fn permission_inspection(
+    row: &crate::runtime::PermissionInspection,
+    missing_evidence: &[crate::runtime::MissingEvidence],
+) -> Value {
+    let mut output = json!({"request": row});
+    output["request"]["missing_evidence"] = json!(missing_evidence);
+    output
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::broker::runtime::test_support::{Fixture, assert_key_order, projection};
-    use crate::broker::runtime::{
-        DeliveryMethod::Profile, DeliveryStatus::*, InputKind, StopCause,
-    };
+    use crate::broker::runtime::test_support::{Fixture, assert_key_order};
+    use crate::broker::runtime::{InputKind, StopCause};
+    use crate::runtime::MissingEvidence;
     use crate::runtime::control::test_support::{inspection, question_inspection};
 
     fn ordered(value: &Value, fields: &str) {
         assert_key_order(value, &fields.split_whitespace().collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn member_press_json_is_the_canonical_acknowledgment_without_effect_counts() {
-        let keys = crate::multiplexer::PressKeys::parse(&["cTrL+A".into(), ";".into()]).unwrap();
-        let value = crate::runtime::KeyAcknowledgment {
-            member_id: 42,
-            pane_id: "%5".into(),
-            keys: keys.canonical(),
-        };
-        assert_eq!(
-            serde_json::to_string(&crate::output::json::member_press(&value)).unwrap(),
-            "{\"member_id\":42,\"pane_id\":\"%5\",\"keys\":[\"Ctrl+a\",\";\"],\"status\":\"acknowledged\"}",
-        );
-        assert_eq!(
-            crate::output::format_member_press(&value),
-            "Acknowledged keys [\"Ctrl+a\",\";\"] for member 42 (%5)."
-        );
-    }
-
-    #[test]
-    fn exec_receipt_reports_submitted_and_queued_delivery() {
-        use crate::output::MemberInput;
-        use crate::output::test_support::receipt;
-
-        let submitted = projection(Submitted, Some(Profile), None);
-        let queued = projection(Queued, None, Some("interaction_open"));
-        let render =
-            |delivery| member_input(&receipt(MemberInput::Exec("ls"), 6, delivery)).to_string();
-        assert_eq!(
-            render(&submitted),
-            r#"{"member_id":7,"pane_id":"%2","coding_agent":"codex","command":"ls","input_id":6,"delivery":{"status":"submitted","method":"profile","reason":null}}"#
-        );
-        assert_eq!(
-            render(&queued),
-            r#"{"member_id":7,"pane_id":"%2","coding_agent":"codex","command":"ls","input_id":6,"delivery":{"status":"queued","method":null,"reason":"interaction_open"}}"#
-        );
-    }
-
-    #[test]
-    fn activity_keeps_pending_placement_fields_in_order() {
-        let mut f = Fixture::new();
-        members::test_support::register(&mut f.conn, f.fleet, "pending", None);
-        send_message(&mut f.conn, f.director, f.member, "activity").unwrap();
-        let stamp = "2026-01-01 08:00:00+09:00";
-        f.conn
-            .execute("UPDATE messages SET created_at=?1", [stamp])
-            .unwrap();
-        let rows = list_members(&f.conn, f.fleet).unwrap();
-        let activity = member_activity(&rows[1]);
-        ordered(
-            &activity,
-            "member_id name kind placement last_sent last_recv",
-        );
-        let place = &activity["placement"];
-        assert_eq!(activity["last_sent"], Value::Null);
-        assert_eq!(activity["last_recv"], stamp);
-        let fields = "backend mux_session mux_window_id mux_window_name window_ordinal column_side mux_pane_id coding_agent created_at";
-        ordered(place, fields);
-        assert_eq!(place["mux_window_id"], "@1");
-        assert_eq!(place["mux_window_name"], "main");
-        assert_eq!(place["mux_pane_id"], "%2");
-        let pending = member_activity(&rows[2]);
-        ordered(
-            &pending,
-            "member_id name kind placement last_sent last_recv",
-        );
-        assert_eq!(pending["last_sent"], Value::Null);
-        assert_eq!(pending["last_recv"], Value::Null);
-        let pending = &pending["placement"];
-        ordered(pending, fields);
-        for key in ["mux_window_id", "mux_window_name", "mux_pane_id"] {
-            assert_eq!(pending[key], Value::Null, "{key}");
-        }
     }
 
     #[test]
@@ -298,7 +222,10 @@ mod tests {
 
     #[test]
     fn inspection_orders_capabilities_and_preserves_question_choices() {
-        let output = permission_inspection(&inspection());
+        let output = permission_inspection(
+            &inspection(),
+            &[MissingEvidence::Arguments, MissingEvidence::Cwd],
+        );
         ordered(&output, "request");
         let request = &output["request"];
         ordered(
@@ -307,7 +234,9 @@ mod tests {
         );
         assert_eq!(request["answer_rule_id"], "opencode-shell-allow-enter");
         assert_eq!(request["answer_capability"], "tested");
-        let question = &permission_inspection(&question_inspection())["request"];
+        assert_eq!(request["missing_evidence"], json!(["arguments", "cwd"]));
+        let question = &permission_inspection(&question_inspection(), &[])["request"];
+        assert_eq!(question["missing_evidence"], json!([]));
         assert_eq!(question["supported_decisions"], json!([]));
         assert_eq!(
             question["supported_choices"],

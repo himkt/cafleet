@@ -398,6 +398,7 @@ structure Run where
   status : Lifecycle.RunStatus
   endedAt : Option String
   exitCode : Option Int
+  recoveryOriginStatus : Option Lifecycle.RunStatus := none
   deriving Repr
 
 structure HistoricalOwnership where
@@ -805,7 +806,7 @@ structure RecoveryPlan where
   cleanupDiagnostic : Option String
   deriving Repr
 
-def planRecovery (state : State) (receipts : List Receipt) (origin : Option Lifecycle.RunStatus)
+def planRecovery (state : State) (receipts : List Receipt)
     (missingPath : Bool) : Except String RecoveryPlan := do
   let runId := state.run.owner.runId
   let terminalEvents := state.events.filterMap fun row =>
@@ -814,7 +815,7 @@ def planRecovery (state : State) (receipts : List Receipt) (origin : Option Life
       | .exited .. => some (row.original.eventSeq, Lifecycle.RunStatus.exited)
       | .lost _ => some (row.original.eventSeq, .lost)
       | _ => none
-  let outcome := Lifecycle.terminalOutcome terminalEvents origin state.run.status
+  let outcome := Lifecycle.terminalOutcome terminalEvents state.run.recoveryOriginStatus state.run.status
   let records := if outcome.isSome then [] else
     let openEpisode := state.interactions.find? (fun i => i.runId == runId && i.closed.isNone)
     (openEpisode.toList.map (fun i => EventBody.closed i.episode i.classification .monitorLost)) ++
@@ -830,7 +831,7 @@ structure RecoveryWrite where
   deriving Repr
 
 def databaseOnlyRecovery (state : State) (context : Context) (observed : Lifecycle.RecoveryEvidence)
-    (nextOwner : Lifecycle.ProcessIdentity) (origin : Option Lifecycle.RunStatus)
+    (nextOwner : Lifecycle.ProcessIdentity)
     (writes : List RecoveryWrite) (endedAt : String) :
     Except String (State × List Receipt × Option String) := do
   require (context.selectedDatabase == state.run.owner.database) "member_runs.database_identity_json"
@@ -840,9 +841,10 @@ def databaseOnlyRecovery (state : State) (context : Context) (observed : Lifecyc
   if action == .recovered then return (state, context.receipts, none)
   require (action == .databaseOnlyTakeover) "member_runs.owner" "missing-path recovery requires verified owner loss"
   let owner ← Lifecycle.takeover context.requestedOwner state.run.owner nextOwner action
-  let plan ← planRecovery state context.receipts origin true
+  let plan ← planRecovery state context.receipts true
+  let origin := state.run.recoveryOriginStatus <|> some state.run.status
+  let recovering := {state with run := {state.run with owner, status := .recovering, recoveryOriginStatus := origin}}
   require (plan.records.length == writes.length) "event_seq" "recovery event observations do not match the records"
-  let recovering := {state with run := {state.run with owner, status := .recovering}}
   let current := state.events.filter (fun row => row.original.runId == owner.runId)
   let first := current.foldl (fun seq row => max seq row.original.eventSeq) 0
   let mut changed := recovering

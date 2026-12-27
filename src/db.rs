@@ -74,7 +74,6 @@ CREATE TABLE member_placements (
     backend TEXT NOT NULL,
     mux_server TEXT NOT NULL,
     coding_agent TEXT NOT NULL,
-    created_at TEXT NOT NULL,
     CHECK((mux_pane_id IS NULL) = (mux_window_id IS NULL)
           AND (mux_window_id IS NULL) = (mux_window_name IS NULL))
 );
@@ -203,12 +202,10 @@ CREATE TABLE member_runtime_events (
     kind TEXT NOT NULL CHECK(kind IN ('interaction_opened','interaction_closed','input_delivery_result','input_delivery_stalled','runner_degraded','runner_lost','runner_exited')),
     observed_at TEXT NOT NULL,
     payload_json TEXT NOT NULL CHECK(json_valid(payload_json) AND json_type(payload_json) = 'object'),
-    notification_state TEXT NOT NULL CHECK(notification_state IN ('inbox','archived')),
     message_id INTEGER UNIQUE REFERENCES messages(message_id) ON DELETE RESTRICT,
     archive_reason TEXT CHECK(archive_reason IS NULL OR archive_reason IN ('member_inactive','fleet_deleted','director_inactive','head_not_ready','duplicate_delivery')),
     UNIQUE(run_id, event_seq),
-    CHECK((notification_state = 'inbox' AND message_id IS NOT NULL AND archive_reason IS NULL) OR
-          (notification_state = 'archived' AND message_id IS NULL AND archive_reason IS NOT NULL))
+    CHECK((message_id IS NULL) <> (archive_reason IS NULL))
 );
 
 CREATE TABLE member_input_operations (
@@ -1088,7 +1085,7 @@ pub(crate) mod test_support {
 
             // The main file still records the current version while the WAL commits the prior version.
             writer
-                .execute("UPDATE cafleet_database SET cafleet_version='0.43.0'", [])
+                .execute("UPDATE cafleet_database SET cafleet_version='0.44.0'", [])
                 .unwrap();
             assert_eq!(text(&reader, version), crate::cli::VERSION);
             let before = wal_snapshot(&path);

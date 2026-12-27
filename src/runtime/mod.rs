@@ -46,6 +46,7 @@ pub(crate) use crate::runtime::control::SubmissionResult;
 pub(crate) use crate::runtime::control::SubmissionStage;
 pub(crate) use crate::runtime::control::SubmissionStatus;
 pub(crate) use crate::runtime::control::SubmitInput;
+pub(crate) use crate::runtime::control::SubmitPayload;
 pub(crate) use crate::runtime::control::probe_health;
 pub(crate) use crate::runtime::control::request_shutdown;
 pub(crate) use crate::runtime::input::*;

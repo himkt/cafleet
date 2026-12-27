@@ -184,16 +184,15 @@ private def receiptSubmission (receipt : Runner.Receipt) (stage : Events.Stage) 
 private def inputResult (kind key : String) (value : Wire.Value) : Wire.Value :=
   .obj [("kind", .str kind), (key, value)]
 
-private def receiptValue (result : Runner.ReceiptControlResult) : Except String (Except String Wire.Value) := do
-  let render := fun status id submission => inputResult "receipt" "receipt" <|
-    .obj [("status", .str status), ("input_id", optional number id), ("submission", submission)]
+private def receiptValue (result : Runner.ReceiptControlResult) : Except String Wire.Value :=
+  let render := fun status id => inputResult "receipt" "receipt" <|
+    .obj [("status", .str status), ("input_id", optional number id)]
   match result with
-  | .rejected cause => return .error cause
-  | .missing => return .ok (render "missing" none .null)
-  | .present receipt stage seq =>
-    return .ok (render "present" (some receipt.identity.inputId) (← receiptSubmission receipt stage seq))
-  | .settled identity _ => return .ok (render "settled" (some identity.inputId) .null)
-  | .retired identity => return .ok (render "retired" (some identity.inputId) .null)
+  | .rejected cause => .error cause
+  | .missing => .ok (render "missing" none)
+  | .present receipt _ _ => .ok (render "present" (some receipt.identity.inputId))
+  | .settled identity _ => .ok (render "settled" (some identity.inputId))
+  | .retired identity => .ok (render "retired" (some identity.inputId))
 
 private def sameRun (left right : Lifecycle.Ownership) : Bool :=
   left.database == right.database && left.runId == right.runId
@@ -260,12 +259,11 @@ private def runnerReply (owner : Events.Run) (admitted : Admission) (repliedAt :
     let [observed] := effects.filterMap (fun
       | .receiptControlResult key result => if key == control.key then some result else none
       | _ => none) | throw "missing unique receipt service result"
-    return ← receiptValue observed
+    return receiptValue observed
   let [submission] := first.1.submissions | throw "missing admitted submission"
   let inputKind := Runner.inputKind submission.kind
   require (request.kind == "submit_" ++ inputKind && first.1.receiptControl.isNone &&
     submission.expires == admitted.receiverDeadline / 1000000) "submission differs from the admitted request"
-  argument request "input_kind" (.str inputKind)
   argument request "operation_key" (.str submission.operationKey)
   argument request "literal" (.str submission.literal)
   let key : Runner.OperationKey := ⟨owner.owner.database, owner.owner.runId, submission.operationKey⟩

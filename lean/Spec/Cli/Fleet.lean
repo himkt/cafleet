@@ -393,19 +393,17 @@ structure LaunchEvidence where
   wrapperGeneration : Option String := none
   sessionRemoval : Except String Unit := .ok ()
   ptyCleanup : List String := []
-  sessionPreviewAttempt : Option (Storage.PlacementRow × Queue.Attempt) := none
+  sessionPreviewAttempt : Option (Storage.Placement × Queue.Attempt) := none
 
 private def retireSessionPreview (rows : Storage.Rows) (session : Storage.DirectorSession)
-    (observed : Option (Storage.PlacementRow × Queue.Attempt)) : Except Broker.Error (List Storage.MessageRow × Option Int) := do
+    (observed : Option (Storage.Placement × Queue.Attempt)) : Except Broker.Error (List Storage.MessageRow × Option Int) := do
   let some fleetId := session.fleet | return (rows.messages, none)
   let fleet ← Broker.requireLiveFleet rows fleetId
   let placement ← Broker.directorPlacement rows fleet
   unless placement.pane.map (·.paneId) == some session.pane do
     throw (.application "Director placement changed")
   let attempt := observed.bind fun (bound, attempt) =>
-    match Storage.decodePlacement bound with
-    | .ok prior => if prior = placement then some attempt else none
-    | .error _ => none
+    if bound = placement then some attempt else none
   (Queue.retire rows.messages fleet.director attempt).mapError .queue
 
 private def cleanupLaunch (evidence : LaunchEvidence) : Execution Unit := do
@@ -489,9 +487,9 @@ structure CreateEvidence where
   paneVerification : List HostObservation
   linuxStatus : Option (Except String ByteArray)
   transactionChecks : Except String Unit
-  postNamingChecks : Except String Unit
+  bindingChecks : Except String Unit
   monotonicStart : Nat
-  naming : List HostObservation
+  registrationReads : List HostObservation
   commit : RegisterCommit
   rollbackOnError : Except String Unit := .ok ()
   bindingReread : Except String (Option (Int × Int))
@@ -518,15 +516,6 @@ private def renderContext (context : Option Context) : String :=
 
 private def quoteExtra (character : Char) : Bool :=
   (Formatting.quoteText (String.singleton character)).startsWith "\"\\u{"
-
-def namingDiagnostic (boot : Broker.FleetBootstrap) (server : Server) (context : Context) : String :=
-  let q := Formatting.quoteText
-  let backend := Multiplexer.token server.kind
-  let inspection := if server.kind == .tmux then
-      s!"tmux -S {q server.selector} display-message -p -t {q context.window} " ++
-        "'#{window_id}|#{window_name}'"
-    else s!"herdr --session {q server.selector} tab get {q context.window}"
-  s!"fleet create naming attempt: fleet_id={boot.id} backend={backend} server={q server.selector} window_id={q context.window} pane_id={q context.pane} requested_name={q boot.windowName}; the terminal name may have changed. Inspect 'cafleet fleet list' and `{inspection}`. The attempted fleet ID can be reused after rollback."
 
 private def createdOutput (created : Broker.CreatedFleet) (json : Bool) : Formatting.Result :=
   if !json then .text s!"{created.fleet.id} director={created.director.id}"
@@ -624,68 +613,55 @@ def create (host : CommonHost) (evidence : CreateEvidence) (inv : Invocation) : 
     return match evidence.rollbackOnError with
       | .ok () => ""
       | .error detail => s!"rolling back fleet registration failed: {detail}\n"
-  let boot ← try
+  let (boot, after, output) ← try
       appResult evidence.transactionChecks
       brokerResult (Broker.verifyUnbound db launch.identity)
-      brokerResult (Broker.allocateFleet db name host.wallTime.stamp)
+      let boot ← brokerResult (Broker.allocateFleet db name host.wallTime.stamp)
+      let reads := Multiplexer.readRegistrationContext server evidence.monotonicStart expected quoteExtra
+      let (observed, trace) ← appResult
+        (Multiplexer.runOperation evidence.monotonicStart evidence.registrationReads reads)
+      for request in trace.requests do
+        Cli.request "multiplexer command" request.argv
+      for diagnostic in trace.diagnostics do
+        Cli.emitStderr (diagnostic ++ "\n").toUTF8
+      let (windowName, context) ← appResult (observed.mapError (·.render))
+      let (after, created) ← match Broker.registerFleet db boot launch.identity windowName
+          (context.map fun value => (value.session, value.window, value.pane)) with
+        | .ok value => pure value
+        | .error (.broker cause) => throw (brokerFailure cause)
+        | .error (.paneContext _ _) =>
+          throw (Failure.app s!"Director pane context changed during window label read: expected {renderContext (some expected)}, found {renderContext context}")
+      Cli.request "recheck and bind Director launch" [generation, toString boot.id]
+      appResult evidence.bindingChecks
+      let output := createdOutput created (inv.flag "--json")
+      discard (appResult (Formatting.render output))
+      pure (boot, after, output)
     catch failure =>
       let rollback ← rollbackFailure
       throw { failure with diagnostics := failure.diagnostics ++ rollback }
-  let naming := Multiplexer.observeNaming server evidence.monotonicStart expected boot.windowName quoteExtra
-  let register : Execution Formatting.Result := do
-    let (observed, trace) ← appResult (Multiplexer.runOperation evidence.monotonicStart evidence.naming naming)
-    for request in trace.requests do
-      Cli.request "multiplexer command" request.argv
-    for diagnostic in trace.diagnostics do Cli.emitStderr (diagnostic ++ "\n").toUTF8
-    let (actual, context) ← appResult (observed.mapError (·.render))
-    unless actual == boot.windowName do
-      throw (Failure.app s!"Director window name verification failed: expected {Formatting.quoteText boot.windowName}, found {Formatting.quoteText actual}")
-    unless context == some expected do
-      throw (Failure.app s!"Director pane context changed during window naming: expected {renderContext (some expected)}, found {renderContext context}")
-    Cli.request "recheck and bind Director launch" [generation, toString boot.id]
-    appResult evidence.postNamingChecks
-    let registered ← match Broker.registerFleet db boot launch.identity
-      ⟨actual, context.map fun value => (value.session, value.window, value.pane)⟩ with
-    | .ok value => pure value
-    | .error (.broker cause) => throw (brokerFailure cause)
-    | .error (.windowName wanted found) =>
-      throw (Failure.app s!"Director window name verification failed: expected {Formatting.quoteText wanted}, found {Formatting.quoteText found}")
-    | .error (.paneContext _ _) =>
-      throw (Failure.app "Director pane context changed during window naming")
-    let (after, created) := registered
-    let output := createdOutput created (inv.flag "--json")
-    let _ ← appResult (Formatting.render output)
-    Cli.request "commit fleet registration" [toString boot.id]
-    match evidence.commit with
-    | .committed =>
+  Cli.request "commit fleet registration" [toString boot.id]
+  match evidence.commit with
+  | .committed =>
+    modify fun state => { state with storage := after }
+    Cli.record (.commit "fleet registration")
+  | .activeFailure cause rollback =>
+    Cli.request "rollback fleet registration" []
+    let suffix := match rollback with
+      | .ok () => ""
+      | .error detail => s!"rolling back fleet registration failed: {detail}\n"
+    throw (Failure.app cause suffix)
+  | .endedFailure cause committed =>
+    if committed then
       modify fun state => { state with storage := after }
       Cli.record (.commit "fleet registration")
-      return output
-    | .activeFailure cause rollback =>
-      Cli.request "rollback fleet registration" []
-      let suffix := match rollback with
-        | .ok () => ""
-        | .error detail => s!"rolling back fleet registration failed: {detail}\n"
-      throw (Failure.app cause suffix)
-    | .endedFailure cause committed =>
-      if committed then
-        modify fun state => { state with storage := after }
-        Cli.record (.commit "fleet registration")
-      throw (Failure.app cause "fleet registration outcome is unconfirmed: SQLite ended the transaction after a failed commit\n")
-  let output ← try register catch failure =>
-    let didCommit := (← get).effects.any fun effect =>
-      match effect with
-      | .request operation _ => operation == "commit fleet registration"
-      | _ => false
-    let rollback ← if didCommit then pure "" else rollbackFailure
-    Cli.request "read Director launch binding after naming error" [generation]
+    Cli.request "read Director launch binding after uncertain commit" [generation]
     let binding := match evidence.bindingReread with
       | .ok none => ""
       | .ok (some (fleet, director)) =>
         s!"cafleet launch is bound to fleet {fleet} director={director}; inspect 'cafleet fleet list' before retrying\n"
       | .error cause => s!"cannot confirm registration: {cause}; check 'cafleet fleet list' with the selected database\n"
-    throw { failure with diagnostics :=
-      failure.diagnostics ++ rollback ++ binding ++ namingDiagnostic boot server expected ++ "\n" }
+    throw (Failure.app cause
+      ("fleet registration outcome is unconfirmed: SQLite ended the transaction after a failed commit\n" ++ binding))
   Cli.emit host output
   return 0
 
@@ -1041,11 +1017,11 @@ def execute (host : CommonHost) (evidence : Evidence) (inv : Invocation) : Execu
 
 attribute [spec_entry] ancestry linuxProcess linuxNested linuxEntry macParent macArgv macLogin observedProcess
   sharedAncestor sharedRefusal verifyCaller discoverMux
-  discover launchExecutable childStatus attachRelay relay launch namingDiagnostic create delete listResult execute
+  discover launchExecutable childStatus attachRelay relay launch create delete listResult execute
 
 end Cli.Fleet
 
-attribute [guide_entry] Cli.Fleet.namingDiagnostic Cli.Fleet.create Cli.Fleet.attachRelay
+attribute [guide_entry] Cli.Fleet.create Cli.Fleet.attachRelay
   Cli.Fleet.launchExecutable Cli.Fleet.childStatus Cli.Fleet.relay Cli.Fleet.launch
   Cli.Fleet.discoverMux Cli.Fleet.observedProcess Cli.Fleet.macLogin Cli.Fleet.macArgv
   Cli.Fleet.verifyCaller Cli.Fleet.execute Cli.Fleet.discover Cli.Fleet.listResult

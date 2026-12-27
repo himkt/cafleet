@@ -9,7 +9,7 @@ private def asset (path : List String) (body : String) : Release.Entry :=
 private def modes : List String := (Backend.choices .opencode).map Prod.fst
 
 private def releaseInputs : Release.Inputs := {
-  version := "0.44.0"
+  version := "0.45.0"
   schema := "CREATE TABLE cafleet_database(singleton_id INTEGER, cafleet_version TEXT);".toUTF8
   skills := .ok [asset ["cafleet", "SKILL.md"] "skill"]
   presets := .ok ([asset ["codex", "cafleet.rules"] "codex rules"] ++
@@ -24,13 +24,13 @@ private def environment : Config.Environment := [("HOME", "/review-home".toUTF8)
 
 private def currentFile : Storage.FileObservation := .existing
   ⟨.readable, .ok 1128351299, .ok [⟨.table, "cafleet_database"⟩, ⟨.table, "messages"⟩],
-    .ok (some (.text "0.44.0"))⟩
+    .ok (some (.text "0.45.0"))⟩
 
 private def emptyFile : Storage.FileObservation := .existing
   ⟨.readable, .ok 0, .ok [], .ok none⟩
 
 private def foreignFile : Storage.FileObservation := .existing
-  ⟨.readable, .ok 1128351299, .ok [⟨.table, "cafleet_database"⟩], .ok (some (.text "0.43.0"))⟩
+  ⟨.readable, .ok 1128351299, .ok [⟨.table, "cafleet_database"⟩], .ok (some (.text "0.44.0"))⟩
 
 private def currentDatabase : Cli.DatabaseEvidence := {
   path := dbPath, preflight := currentFile, opened := currentFile, initialized := currentFile
@@ -136,19 +136,55 @@ private def checkMessageStatementFailure : IO Unit := do
     if !unconfirmed then
       expectExact s!"{label}: preserved message rows and sequence"
         (result.storage.messages, result.storage.messageSequence) (rows.messages, rows.messageSequence)
-  let retry := invoke args { input with messages := {
+  let ready := { input with messages := {
     beginWrite := some (.ok ()), statement := some (.ok ()), commit := some .confirmed } }
+  let retry := invoke args ready
   expectExact "message retry: one new committed row after the preserved message"
     (retry.exitCode, retry.missingEvidence, commits retry, retry.storage.messages.map (·.text))
     (0, none, ["message send"], [sampleMessage.text, "new message"])
+  expectExact "text send acknowledges the queued row by ID and timestamp"
+    (String.fromUTF8? retry.stdout)
+    (some s!"Message sent.\n[8 | from:2 | {stamp.stamp}]\n")
+  let json := invoke (args ++ ["--json"]) ready
+  expectExact "JSON send includes only queued metadata"
+    (json.exitCode, String.fromUTF8? json.stdout)
+    (0, some ("{\"message\":{\"message_id\":8,\"from_member_id\":2,\"to_member_id\":3,\"created_at\":\"" ++
+      stamp.stamp ++ "\",\"status_state\":\"queued\",\"status_timestamp\":\"" ++ stamp.stamp ++ "\"}}\n"))
 
 #eval checkMessageStatementFailure
+
+private def checkDirectorRegistration : IO Unit := do
+  let launch : Broker.LaunchIdentity := ⟨"launch", dbPath, "native", "main", "/tmux",
+    "tmux", "codex", "@1", "%5"⟩
+  let session : Storage.DirectorSession := ⟨launch.generation, launch.database, launch.paneId,
+    some launch.nativeGeneration, none, none⟩
+  let before : Storage.Rows := { sessions := [session] }
+  let boot ← succeed "allocate Director fleet"
+    ((Broker.allocateFleet before "fleet" stamp.stamp).mapError fun cause => reprStr cause)
+  let context := (launch.session, launch.windowId, launch.paneId)
+  for label in ["", "main\r\nnext"] do
+    let (after, created) ← succeed "bind Director with observed label"
+      ((Broker.registerFleet before boot launch label (some context)).mapError fun cause => reprStr cause)
+    expectExact s!"Director stores the exact label {repr label} at ordinal zero"
+      (created.placement.ordinal, created.placement.pane.map (·.windowName),
+        after.placements.map (·.windowName), after.sessions.map (·.fleet))
+      (0, some label, [some label], [some boot.id])
+  let moved := some (launch.session, "@2", launch.paneId)
+  match Broker.registerFleet before boot launch "main" moved with
+  | .error cause =>
+    expectExact "Director refuses a changed pane context" cause (.paneContext context moved)
+  | .ok _ => throw (IO.userError "Director accepted a changed pane context")
+
+#eval checkDirectorRegistration
 
 private def checkDirectorRetirement : IO Unit := do
   let reserved := "2026-02-03T01:02:10+00:00"
   let attempted := "2026-02-03T01:02:15+00:00"
   let placement : Storage.PlacementRow :=
-    ⟨2, "main", "/tmux", "tmux", "codex", stamp.stamp, 0, "left", some "@1", some "main", some "%5"⟩
+    ⟨2, "main", "/tmux", "tmux", "codex", 0, "left", some "@1", some "main", some "%5"⟩
+  let director : Storage.MemberRow := ⟨2, 1, "director", stamp.stamp, "active"⟩
+  let livePlacement ← succeed "decode Director placement with its registered timestamp"
+    ((Storage.decodePlacement director placement).mapError (fun cause => s!"{repr cause}"))
   let session : Storage.DirectorSession := ⟨"launch", dbPath, "%5", some "native", some 1, none⟩
   let head : Storage.MessageRow := { sampleMessage with
     sender := 3, recipient := 2, previewReservedAt := some reserved }
@@ -156,7 +192,7 @@ private def checkDirectorRetirement : IO Unit := do
     id := 8, text := "successor", previewReservedAt := none }
   let rows : Storage.Rows := {
     fleets := [⟨1, "fleet", stamp.stamp, none, some 2, 0⟩]
-    members := [⟨2, 1, "director", stamp.stamp, "active"⟩, ⟨3, 1, "worker", stamp.stamp, "active"⟩]
+    members := [director, ⟨3, 1, "worker", stamp.stamp, "active"⟩]
     placements := [placement], sessions := [session], messages := [head, successor] }
   let base := host currentDatabase
   let input := { base with common := { base.common with
@@ -168,10 +204,11 @@ private def checkDirectorRetirement : IO Unit := do
     spawn := .ok 20, turns := [{ monotonicMs := 1, childExit := some (.exited 0), childEOF := true }],
     wrapperGeneration := some "launch" }
   let attempt : Queue.Attempt := ⟨⟨2, 7, reserved⟩, attempted⟩
+  let changedPane := { livePlacement with pane := some ⟨"@1", "main", "%9"⟩ }
   let launchCases : List (String × Cli.Fleet.LaunchEvidence × String) := [
     ("no live attempt", launch, reserved),
-    ("matching live attempt", { launch with sessionPreviewAttempt := some (placement, attempt) }, attempted),
-    ("changed pane", { launch with sessionPreviewAttempt := some ({ placement with paneId := some "%9" }, attempt) }, reserved)]
+    ("matching live attempt", { launch with sessionPreviewAttempt := some (livePlacement, attempt) }, attempted),
+    ("changed pane", { launch with sessionPreviewAttempt := some (changedPane, attempt) }, reserved)]
   for (label, evidence, time) in launchCases do
     let result := invoke ["launch", "--", "/bin/codex"] { input with fleet := { launch := some evidence } }
     expectExact s!"launch {label}: report the retired head after commit"

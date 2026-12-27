@@ -90,9 +90,23 @@ structure Projection where
   lastUncertain : Option (Int × String)
   deriving BEq, Repr
 
-def fresh (nowNs : Int) (sample : Sample) : Except Storage.Error Bool := do
-  let observed ← Storage.parseAgeTimestamp sample.observedAt
+def freshAt (nowNs : Int) (observedAt : String) : Except Storage.Error Bool := do
+  let observed ← Storage.parseAgeTimestamp observedAt
   return observed ≤ nowNs && nowNs - observed ≤ 5000000000
+
+def fresh (nowNs : Int) (sample : Sample) : Except Storage.Error Bool :=
+  freshAt nowNs sample.observedAt
+
+theorem freshAt_inclusive (now : Int) (stamp : String)
+    (h : Storage.parseAgeTimestamp stamp = .ok (now - 5000000000)) :
+    freshAt now stamp = .ok true := by
+  unfold freshAt
+  rw [h]
+  change Except.ok (decide (now - 5000000000 ≤ now) &&
+    decide (now - (now - 5000000000) ≤ 5000000000)) = Except.ok true
+  have chronological : now - 5000000000 ≤ now := by omega
+  have withinWindow : now - (now - 5000000000) ≤ 5000000000 := by omega
+  simp [chronological, withinWindow]
 
 def selectEvidence (nowNs : Int) (verified : Bool) (live : Except String Delivery)
     (sample : Option Sample) : Except Storage.Error Projection := do
@@ -534,13 +548,14 @@ def verifyTrace (platform : Lifecycle.HostPlatform) (uid : Nat) (initial : State
   unless remaining.isEmpty do throw "unexpected effects after final Director status turn"
   return state
 
-attribute [spec_entry] validateDelivery determine fresh selectEvidence frame request reply decodeFrame
+attribute [spec_entry] validateDelivery determine freshAt freshAt_inclusive fresh selectEvidence frame request reply decodeFrame
   decodeReply namespacePath validateNamespace validateSocket mayUnlink probe publish service beginTurn
   finishTurn step verifyTrace
 
 end DirectorStatus
 
-attribute [guide_entry] DirectorStatus.fresh DirectorStatus.selectEvidence DirectorStatus.determine
+attribute [guide_entry] DirectorStatus.freshAt DirectorStatus.freshAt_inclusive DirectorStatus.fresh
+  DirectorStatus.selectEvidence DirectorStatus.determine
   DirectorStatus.publish DirectorStatus.validateDelivery DirectorStatus.decodeFrame
   DirectorStatus.decodeReply DirectorStatus.validateNamespace DirectorStatus.validateSocket
   DirectorStatus.step

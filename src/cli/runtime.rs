@@ -219,7 +219,7 @@ fn permission_with_host(
             director_member_id,
             json,
         } => {
-            let inspection = crate::runtime::inspect_permission(
+            let (inspection, missing_evidence) = crate::runtime::inspect_permission(
                 conn,
                 settings,
                 &PermissionInspectInput {
@@ -232,8 +232,8 @@ fn permission_with_host(
             .map_err(CafleetError::from)?;
             emit(
                 json,
-                || crate::output::json::permission_inspection(&inspection),
-                || crate::output::format_permission_inspection(&inspection),
+                || crate::output::json::permission_inspection(&inspection, &missing_evidence),
+                || crate::output::format_permission_inspection(&inspection, &missing_evidence),
             )
         }
         PermissionCommand::Respond {
@@ -393,7 +393,7 @@ mod tests {
                 "stage":stage,"output_seq":null,"reason":reason
             });
             let mut host = PermissionReplyHost {
-                envelope: Some(json!({"protocol_version":1,"result":{
+                envelope: Some(json!({"protocol_version":2,"result":{
                     "kind":"permission_response","response":response
                 }})),
                 decoder_error: None,

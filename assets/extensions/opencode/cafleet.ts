@@ -199,20 +199,15 @@ export default Plugin.define({
       function addGoalTool(
         name: string,
         description: string,
-        mutation?: {
-          field: "note" | "summary"
-          update: (goal: Goal, sessionID: string) => Goal | Promise<Goal>
-        },
+        update?: (goal: Goal, sessionID: string) => Goal | Promise<Goal>,
       ) {
         editor.add({
           name,
           description,
           input: {
             type: "object",
-            properties: mutation
-              ? { ...directorProperties, [mutation.field]: { type: "string" } }
-              : directorProperties,
-            required: mutation ? ["director_id", mutation.field] : ["director_id"],
+            properties: directorProperties,
+            required: ["director_id"],
             additionalProperties: false,
           },
           execute: async (input, context) => {
@@ -222,9 +217,9 @@ export default Plugin.define({
             return serializeGoal(sessionID, async () => {
               await touch(sessionID)
               const goal = await readGoal(sessionID)
-              if (!mutation) return result(goal ?? null)
+              if (!update) return result(goal ?? null)
               if (!goal) return result({ ok: false, error: "no CAFleet goal is set for this session" })
-              await writeGoal(sessionID, await mutation.update(goal, sessionID))
+              await writeGoal(sessionID, await update(goal, sessionID))
               awaitingProgress.delete(sessionID)
               return result({ ok: true })
             })
@@ -233,18 +228,20 @@ export default Plugin.define({
       }
 
       addGoalTool("cafleet_goal_status", "Report the CAFleet goal of this session.")
-      addGoalTool("cafleet_goal_progress", "Report a completed step toward the active CAFleet goal of this session.", {
-        field: "note",
-        update: (goal) => ({ ...goal, idle_streak: 0 }),
-      })
-      addGoalTool("cafleet_goal_complete", "Mark the active CAFleet goal of this session as achieved.", {
-        field: "summary",
-        update: async (goal, sessionID) => ({
+      addGoalTool(
+        "cafleet_goal_progress",
+        "Report a completed step toward the active CAFleet goal of this session.",
+        (goal) => ({ ...goal, idle_streak: 0 }),
+      )
+      addGoalTool(
+        "cafleet_goal_complete",
+        "Mark the active CAFleet goal of this session as achieved.",
+        async (goal, sessionID) => ({
           ...goal,
           status: "complete",
           generation: await nextGeneration(sessionID),
         }),
-      })
+      )
     })
 
     await ctx.command.transform((editor) => {

@@ -1885,7 +1885,7 @@ pub(crate) mod test_support {
         pub(crate) fn exchange(&mut self, value: &Value) -> std::io::Result<Value> {
             let frame = self.exchange_frame(&wire_frame(value))?;
             let reply: Value = serde_json::from_slice(&frame[4..]).unwrap();
-            assert_eq!(reply["protocol_version"], 1);
+            assert_eq!(reply["protocol_version"], 2);
             assert!(
                 reply.get("result").is_some() ^ reply.get("error").is_some(),
                 "{reply}"
@@ -2211,7 +2211,7 @@ pub(crate) mod test_support {
         }
 
         pub(crate) fn request(&self, kind: &str, identity: &ControlIdentity) -> Value {
-            json!({"protocol_version":1,"kind":kind,"identity":identity})
+            json!({"protocol_version":2,"kind":kind,"identity":identity})
         }
 
         pub(crate) fn prepare(&mut self) {
@@ -2414,9 +2414,9 @@ pub(crate) mod test_support {
             kind: InputKind,
             until: Instant,
         ) -> Value {
-            json!({"protocol_version":1,"kind":if kind==InputKind::Exec {"submit_exec"} else {"submit_prompt"},
+            json!({"protocol_version":2,"kind":if kind==InputKind::Exec {"submit_exec"} else {"submit_prompt"},
         "identity":fixture.prepared.as_ref().unwrap(),"expires_at_mono_ns":expiration(until),
-        "operation_key":key,"input_kind":kind,"literal":literal})
+        "operation_key":key,"literal":literal})
         }
         pub(crate) fn exchange(fixture: &ServiceFixture, value: &Value, until: Instant) -> Value {
             let mut wire = Wire::connect(&fixture._artifacts.paths.control_socket).unwrap();
@@ -3548,16 +3548,14 @@ pub(crate) mod test_support {
                         self.human.chunks.push_back(bytes.to_vec());
                     }
                     Step::Prompt { key, literal } => {
-                        self.submit(InputControlOperation::SubmitPrompt(SubmitInput {
+                        self.submit(InputControlOperation::SubmitPrompt(SubmitPayload {
                             operation_key: key.into(),
-                            input_kind: storage::InputKind::Prompt,
                             literal: literal.into(),
                         }))
                     }
                     Step::Exec { key, literal } => {
-                        self.submit(InputControlOperation::SubmitExec(SubmitInput {
+                        self.submit(InputControlOperation::SubmitExec(SubmitPayload {
                             operation_key: key.into(),
-                            input_kind: storage::InputKind::Exec,
                             literal: literal.into(),
                         }))
                     }
@@ -4351,12 +4349,29 @@ mod tests {
             with_input_service(|fixture, until| {
                 let key = "prompt:service:known-input-error";
                 let literal = "SERVICE_R2_PRIVATE_LITERAL_λ";
+                let value = request(fixture, key, literal, InputKind::Prompt, until);
+                for (field, legacy_value) in [
+                    ("protocol_version", json!(1)),
+                    ("input_kind", json!("prompt")),
+                ] {
+                    let mut legacy = value.clone();
+                    legacy[field] = legacy_value;
+                    assert!(
+                        exchange(fixture, &legacy, until)["error"].is_string(),
+                        "{field}"
+                    );
+                    assert!(
+                        storage::find_input(&fixture.fixture.conn, fixture.fixture.run.run_id, key)
+                            .unwrap()
+                            .is_none(),
+                        "{field}"
+                    );
+                }
                 fixture.fixture.conn.execute_batch(&format!(
             "CREATE TRIGGER owned_input_accept_failure BEFORE UPDATE OF state ON member_input_operations
              WHEN OLD.operation_key='{key}' AND OLD.state='in_progress' AND NEW.state='accepted'
              BEGIN SELECT RAISE(FAIL,'owned accepted update failure'); END"
         )).unwrap();
-                let value = request(fixture, key, literal, InputKind::Prompt, until);
                 let reply = exchange(fixture, &value, until);
                 fixture
                     .fixture
@@ -4637,7 +4652,7 @@ mod tests {
                     .input_id
                     .expect("queued cancellation receipt");
                     let reconcile = json!({
-                        "protocol_version":1,
+                        "protocol_version":2,
                         "kind":"receipt",
                         "identity":fixture.prepared.as_ref().unwrap(),
                         "expires_at_mono_ns":expiration(until),
@@ -4768,7 +4783,7 @@ mod tests {
                     } else {
                         let payload = json!({"event_id":1,"event_seq":1,"run_id":run.run_id,"member_id":run.member_id,"fleet_id":run.fleet_id,"director_member_id":run.director_member_id,"kind":"runner_degraded","interaction_id":null,"classification":null,"observed_at":"2026-10-26T17:00:00Z","source":"runner_lifecycle","director_action":null,"evidence":evidence,"cause":{"kind":"observer_error"}});
                         seeded = Some(payload.to_string());
-                        fixture.conn.execute("INSERT INTO member_runtime_events(run_id,event_seq,kind,observed_at,payload_json,notification_state,archive_reason) VALUES(?1,1,'runner_degraded','2026-10-26T17:00:00Z',?2,'archived','member_inactive')",rusqlite::params![run.run_id,payload.to_string()]).unwrap();
+                        fixture.conn.execute("INSERT INTO member_runtime_events(run_id,event_seq,kind,observed_at,payload_json,archive_reason) VALUES(?1,1,'runner_degraded','2026-10-26T17:00:00Z',?2,'member_inactive')",rusqlite::params![run.run_id,payload.to_string()]).unwrap();
                     }
                 });
                 let run = fixture.run();
@@ -5326,7 +5341,7 @@ mod tests {
 
             let reply_frame = runner.probe_while_accounting_pending();
             let reply: Value = serde_json::from_slice(&reply_frame[4..]).unwrap();
-            assert_eq!(reply["protocol_version"], 1);
+            assert_eq!(reply["protocol_version"], 2);
             assert!(reply.get("error").is_none(), "{reply}");
             assert_eq!(
                 reply["result"]["message_delivery"]["state"], "accounting_pending",

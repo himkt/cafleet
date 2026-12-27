@@ -27,7 +27,7 @@ use crate::output::format_member;
 use crate::output::format_member_delete;
 use crate::output::format_member_detail;
 use crate::output::format_member_list;
-use crate::output::{MemberInput, MemberInputReceipt};
+use crate::output::{MemberInput, MemberInputReceipt, MemberInputTarget};
 use crate::runtime::observation::ObservationHealth;
 use crate::runtime::preview::MessageDelivery;
 use crate::runtime::system::SystemProbe;
@@ -176,9 +176,6 @@ pub(crate) enum MemberCommand {
         /// Number of trailing lines to capture.
         #[arg(long, default_value_t = 20)]
         lines: i64,
-        /// Emit the raw capture, ANSI escapes preserved.
-        #[arg(long)]
-        ansi: bool,
         /// Output in JSON format.
         #[arg(long)]
         json: bool,
@@ -258,9 +255,8 @@ pub(crate) fn run(
         MemberCommand::Capture {
             member_id,
             lines,
-            ansi,
             json,
-        } => capture(conn, member_id, lines, ansi, json),
+        } => capture(conn, member_id, lines, json),
     }
 }
 
@@ -924,7 +920,7 @@ fn list(conn: &mut Connection, fleet_id: i64, json: bool) -> Result<(), CafleetE
             Value::Array(
                 members
                     .iter()
-                    .map(crate::output::json::member_activity)
+                    .map(crate::output::json::member_list_entry)
                     .collect(),
             )
         },
@@ -1080,21 +1076,25 @@ fn dispatch_member_input(
         return Err(CafleetError::App(director_refusal.into()));
     }
     let pane = require_pane(&member, kind.as_str())?;
+    let target = match input {
+        MemberInput::Prompt(_) => MemberInputTarget::Prompt { name: &member.name },
+        MemberInput::Exec(_) => MemberInputTarget::Exec {
+            coding_agent: &member.placement.coding_agent,
+        },
+    };
     let (input_id, delivery) = dispatch_input(
         conn,
         settings,
         &member,
         literal,
         kind,
-        input.label(),
+        target.label(),
         deadline,
     )?;
     let receipt = MemberInputReceipt {
         member_id,
         pane_id: &pane,
-        name: &member.name,
-        coding_agent: &member.placement.coding_agent,
-        input,
+        target,
         input_id,
         delivery: &delivery,
     };
@@ -1109,7 +1109,6 @@ fn capture(
     conn: &mut Connection,
     member_id: i64,
     lines: i64,
-    ansi: bool,
     json: bool,
 ) -> Result<(), CafleetError> {
     let member = crate::broker::members::active_member(conn, member_id)?;
@@ -1123,7 +1122,6 @@ fn capture(
         pane_id,
         lines,
         raw,
-        ansi,
     };
     write_member_capture(&mut std::io::stdout(), capture, json, Timestamp::now)
 }
@@ -1231,7 +1229,6 @@ struct MemberCapture {
     pane_id: String,
     lines: i64,
     raw: String,
-    ansi: bool,
 }
 
 fn write_member_capture(
@@ -1241,11 +1238,7 @@ fn write_member_capture(
     now: impl FnOnce() -> Timestamp,
 ) -> Result<(), CafleetError> {
     let captured_at = json.then(now);
-    let content = if capture.ansi {
-        capture.raw
-    } else {
-        output::strip_ansi(&capture.raw)
-    };
+    let content = output::strip_ansi(&capture.raw);
     let result = if let Some(timestamp) = captured_at {
         let value = output::json::member_capture(
             capture.member_id,
@@ -1833,42 +1826,61 @@ exec /bin/sleep 8"#,
     }
 
     #[test]
-    fn member_list_emits_no_partial_roster_when_activity_cannot_be_read() {
-        for name in ["missing activity relation", "last_sent", "last_recv"] {
-            let dir = tempfile::tempdir().unwrap();
-            let mut conn = initialized_file_conn(&dir);
-            let (fleet, director) = create_fleet_fixture(&mut conn, "roster");
-            let worker = register(&mut conn, fleet, "worker", Some("%2"));
-            broker::send_message(&mut conn, director, worker, "outgoing").unwrap();
-            broker::send_message(&mut conn, worker, director, "incoming").unwrap();
-            assert!(broker::members::test_support::deregister_member(&mut conn, worker).unwrap());
-            let expected = if name == "missing activity relation" {
-                conn.execute_batch("DROP TABLE messages").unwrap();
-                "no such table: messages".to_owned()
-            } else {
-                let sender = if name == "last_sent" {
-                    director
-                } else {
-                    worker
-                };
-                let invalid = format!("1900-invalid-{name}");
-                conn.execute(
-                    "UPDATE messages SET created_at=CASE WHEN from_member_id=?1 THEN ?2
-                     ELSE '2026-01-01T00:00:00Z' END",
-                    rusqlite::params![sender, invalid],
-                )
-                .unwrap();
-                format!("invalid stored value for messages.created_at: {invalid}")
-            };
-            let id = fleet.to_string();
-            for args in [
-                vec!["member", "list", &id],
-                vec!["member", "list", &id, "--json"],
-            ] {
-                let (stdout, stderr) = cli(&conn, &args, 1);
-                assert!(stdout.is_empty(), "{name}: {stdout}");
-                assert!(stderr.contains(&expected), "{name}: {stderr}");
-            }
+    fn member_list_reads_active_and_pending_placements_without_message_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = initialized_file_conn(&dir);
+        let (fleet, director) = create_fleet_fixture(&mut conn, "roster");
+        let worker = register(&mut conn, fleet, "worker", Some("%2"));
+        let pending = register(&mut conn, fleet, "pending", None);
+        let inactive = register(&mut conn, fleet, "inactive", None);
+        assert!(broker::members::test_support::deregister_member(&mut conn, inactive).unwrap());
+        conn.execute_batch("DROP TABLE messages").unwrap();
+
+        let id = fleet.to_string();
+        let args = ["member", "list", &id];
+        let stdout = cli(&conn, &args, 0).0;
+        assert_eq!(
+            stdout,
+            format!(
+                "3 members:\n  member_id  name           kind      backend   window         pane_id\n  {director:<9}  {director_name:<13}  director  claude    main           %0\n  {worker:<9}  worker         member    claude    main           %2\n  {pending:<9}  pending        member    claude    (pending)      (pending)\n",
+                director_name = broker::active_member(&conn, director).unwrap().name,
+            ),
+        );
+
+        let stdout = cli(&conn, &[&args[..], &["--json"]].concat(), 0).0;
+        let rows: Vec<Value> = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(rows.len(), 3);
+        for (row, (member_id, kind)) in rows.iter().zip([
+            (director, "director"),
+            (worker, "member"),
+            (pending, "member"),
+        ]) {
+            storage::test_support::assert_key_order(
+                row,
+                &["member_id", "name", "kind", "placement"],
+            );
+            assert_eq!(row["member_id"], member_id);
+            assert_eq!(row["kind"], kind);
+            storage::test_support::assert_key_order(
+                &row["placement"],
+                &[
+                    "backend",
+                    "mux_session",
+                    "mux_window_id",
+                    "mux_window_name",
+                    "window_ordinal",
+                    "column_side",
+                    "mux_pane_id",
+                    "coding_agent",
+                    "created_at",
+                ],
+            );
+        }
+        assert_eq!(rows[1]["name"], "worker");
+        assert_eq!(rows[1]["placement"]["mux_pane_id"], "%2");
+        assert_eq!(rows[2]["name"], "pending");
+        for key in ["mux_window_id", "mux_window_name", "mux_pane_id"] {
+            assert_eq!(rows[2]["placement"][key], Value::Null, "{key}");
         }
     }
 
@@ -1991,7 +2003,7 @@ exec /bin/sleep 8"#,
             assert_eq!(read_fixture_request(&mut probe)["kind"], "health", "{verb}");
             probe
                 .write_all(&wire_frame(&json!({
-                    "protocol_version":1, "result":health(&fixture.run)
+                    "protocol_version":2, "result":health(&fixture.run)
                 })))
                 .unwrap();
             drop(probe);
@@ -2011,7 +2023,7 @@ exec /bin/sleep 8"#,
             }
             submission
                 .write_all(&wire_frame(&json!({
-                    "protocol_version":1, "error":"controlled runner reply"
+                    "protocol_version":2, "error":"controlled runner reply"
                 })))
                 .unwrap();
             let status = child
@@ -2040,15 +2052,20 @@ exec /bin/sleep 8"#,
                 .unwrap()
                 .placement;
             let pane = placement.mux_pane_id.unwrap();
-            for (kind, literal, line) in [
-                (storage::InputKind::Prompt, "ask λ", "ask λ"),
-                (storage::InputKind::Exec, "echo λ", "! echo λ"),
+            let name = broker::active_member(&service.fixture.conn, run.member_id)
+                .unwrap()
+                .name;
+            for (kind, literal, line, json) in [
+                (storage::InputKind::Prompt, "ask λ", "ask λ", true),
+                (storage::InputKind::Prompt, "ask 雪", "ask 雪", false),
+                (storage::InputKind::Exec, "echo λ", "! echo λ", false),
+                (storage::InputKind::Exec, "echo 雪", "! echo 雪", true),
             ] {
                 input_service_composer(service, outer);
                 let conn = &service.fixture.conn;
                 let verb = kind.as_str();
                 let mut args = vec!["member", verb, &member, &caller, literal];
-                if kind == storage::InputKind::Prompt {
+                if json {
                     args.push("--json");
                 }
                 let (out, _) = cli(conn, &args, 0);
@@ -2063,14 +2080,20 @@ exec /bin/sleep 8"#,
                     crate::digest::sha256_hex(payload.to_string().as_bytes()),
                     "{verb}"
                 );
-                let expected = if kind == storage::InputKind::Prompt {
-                    format!(
-                        "{{\"member_id\":{member},\"pane_id\":\"{pane}\",\"text\":\"{literal}\",\"input_id\":{id},\"delivery\":{{\"status\":\"submitted\",\"method\":\"profile\",\"reason\":null}}}}\n"
-                    )
-                } else {
-                    format!(
+                let expected = match (kind, json) {
+                    (storage::InputKind::Prompt, true) => format!(
+                        "{{\"member_id\":{member},\"pane_id\":\"{pane}\",\"input_id\":{id},\"delivery\":{{\"status\":\"submitted\",\"method\":\"profile\",\"reason\":null}}}}\n"
+                    ),
+                    (storage::InputKind::Exec, true) => format!(
+                        "{{\"member_id\":{member},\"pane_id\":\"{pane}\",\"coding_agent\":\"{}\",\"input_id\":{id},\"delivery\":{{\"status\":\"submitted\",\"method\":\"profile\",\"reason\":null}}}}\n",
+                        placement.coding_agent
+                    ),
+                    (storage::InputKind::Prompt, false) => format!(
+                        "Sent prompt to member {name} ({pane}).\nDelivery: status=submitted method=profile reason=-\nInput: {id}\n"
+                    ),
+                    (storage::InputKind::Exec, false) => format!(
                         "Dispatched native command to member {member} ({pane}). Inspect the pane for its result.\nDelivery: status=submitted method=profile reason=-\nInput: {id}\n"
-                    )
+                    ),
                 };
                 assert_eq!(out, expected, "{verb}");
                 wait_input_service_record(service, line, outer);
@@ -2081,7 +2104,10 @@ exec /bin/sleep 8"#,
                 .iter()
                 .map(|r| r["line"].as_str().unwrap())
                 .collect();
-            assert_eq!(lines, ["ask λ", "! echo λ", "barrier"]);
+            assert_eq!(
+                lines,
+                ["ask λ", "ask 雪", "! echo λ", "! echo 雪", "barrier"]
+            );
             let conn = &service.fixture.conn;
             let show = |kind: &str, id: &str| -> Value {
                 serde_json::from_str(&cli(conn, &[kind, "show", id, "--json"], 0).0).unwrap()
@@ -2089,7 +2115,7 @@ exec /bin/sleep 8"#,
             let runtime = &show("member", &member)["runtime"];
             assert_eq!(runtime["observation_probe"], "answered");
             let ids = input_ids(conn, run.run_id);
-            assert_eq!(ids.len(), 2);
+            assert_eq!(ids.len(), 4);
             assert_eq!(runtime["unresolved_input_ids"], json!(ids));
             let id = ids[0];
             let input = &show("input", &id.to_string())["input"];
@@ -2123,16 +2149,23 @@ exec /bin/sleep 8"#,
             let run = &service.fixture.run;
             let member = run.member_id.to_string();
             let caller = format!("--from-member-id={}", run.director_member_id);
-            for (verb, literal) in [("prompt", "ask"), ("exec", "pwd")] {
+            let pane = broker::active_member(conn, run.member_id)
+                .unwrap()
+                .placement
+                .mux_pane_id
+                .unwrap();
+            for (verb, literal, noun) in [
+                ("prompt", "ask", "prompt"),
+                ("exec", "pwd", "native command"),
+            ] {
                 let args = ["member", verb, &member, &caller, literal];
                 let (output, _) = isolated_cli_with(&explicit, &args, &[], &[]);
                 assert_eq!(output.status.code(), Some(0), "{verb}: {output:?}");
                 let stdout = String::from_utf8(output.stdout).unwrap();
-                assert!(
-                    stdout.contains("Delivery: status=queued"),
-                    "{verb}: {stdout}"
-                );
                 let input_id = *input_ids(conn, run.run_id).last().unwrap();
+                assert!(stdout.starts_with(&format!(
+                    "Queued {noun} for member {member} ({pane}).\nDelivery: status=queued method=- reason=interaction_open\nInput: {input_id}\n"
+                )), "{verb}: {stdout}");
                 let command = format!("cafleet input show {input_id} --json");
                 let words = recovery_args(&stdout, &command, " for its result.", &explicit);
                 let (output, _) = isolated_cli_with(
@@ -2146,6 +2179,19 @@ exec /bin/sleep 8"#,
                 assert_eq!(view["input"]["input_id"], input_id, "{verb}");
                 assert_eq!(view["input"]["state"], "ready", "{verb}");
             }
+            let args = ["member", "exec", &member, &caller, "pwd", "--json"];
+            let (out, _) = cli_at(&explicit, &args, 0);
+            let id = *input_ids(conn, run.run_id).last().unwrap();
+            let agent = broker::active_member(conn, run.member_id)
+                .unwrap()
+                .placement
+                .coding_agent;
+            assert_eq!(
+                out,
+                format!(
+                    "{{\"member_id\":{member},\"pane_id\":\"{pane}\",\"coding_agent\":\"{agent}\",\"input_id\":{id},\"delivery\":{{\"status\":\"queued\",\"method\":null,\"reason\":\"interaction_open\"}}}}\n"
+                )
+            );
         });
     }
 
@@ -2236,6 +2282,39 @@ exec /bin/sleep 8"#,
             panic!("expected member press")
         };
         assert_eq!(keys, ["-", "+", ";", "Ctrl+A"]);
+    }
+
+    #[test]
+    fn press_reports_the_acknowledged_target() {
+        let (_dir, _conn, settings, _, director, worker) = fixture(Some("%2"));
+        let tmux = r#"case " $* " in
+  *' display-message -p -t %2 '*) printf '%%2|@1|main\n' ;;
+  *' send-keys -t %2 Tab ') exit 0 ;;
+  *) exit 2 ;;
+esac"#;
+        let worker = worker.to_string();
+        let director = director.to_string();
+        let args = ["member", "press", &worker, "--from-member-id", &director];
+        for (options, expected) in [
+            (
+                &["--", "tAb"][..],
+                format!("Acknowledged keys for member {worker} (%2).\n"),
+            ),
+            (
+                &["--json", "--", "tAb"][..],
+                format!("{{\"member_id\":{worker},\"pane_id\":\"%2\"}}\n"),
+            ),
+        ] {
+            let (out, _) = isolated_cli_with(
+                &settings,
+                &[&args[..], options].concat(),
+                &[("tmux", tmux)],
+                &[],
+            );
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
+            assert!(out.stderr.is_empty(), "{out:?}");
+            assert_eq!(out.stdout, expected.as_bytes(), "{options:?}");
+        }
     }
 
     fn fixture(pane: Option<&str>) -> (tempfile::TempDir, Connection, Settings, i64, i64, i64) {
@@ -2454,6 +2533,12 @@ exec /bin/sleep 8"#,
             [fleet],
         )
         .unwrap();
+        let inherited = "existing window";
+        conn.execute(
+            "UPDATE member_placements SET mux_window_name=?2 WHERE member_id=?1",
+            rusqlite::params![director_id, inherited],
+        )
+        .unwrap();
         let director = broker::members::active_member(&conn, director_id)
             .unwrap()
             .placement;
@@ -2524,6 +2609,7 @@ exec /bin/sleep 8"#,
         let fit = choose(&["30"]).unwrap();
         assert_eq!(fit.window_ordinal, 0);
         assert_eq!(fit.column_side, Right);
+        assert_eq!(fit.window_name, inherited);
         let err = choose(&["25", ""]).err().unwrap().to_string();
         assert!(
             err.contains(&format!("window cafleet-{fleet}-1 (ordinal 1)")),
@@ -2588,13 +2674,26 @@ exec /bin/sleep 8"#,
 
     const RAW: &str = "old\r\x1b[31m雪\x1b[0m\nold\r緑";
 
-    fn capture(ansi: bool) -> MemberCapture {
+    #[test]
+    fn member_capture_writes_exact_cleaned_bytes() {
+        let (_dir, _conn, settings, _, _, worker) = fixture(Some("%2"));
+        let tmux = r#"case " $* " in
+  *' capture-pane -p -e -t %2 '*) printf 'old\r\033[31m雪\033[0m\nold\r緑\n\033[0m\n' ;;
+  *) exit 2 ;;
+esac"#;
+        let args = ["member", "capture", &worker.to_string(), "--lines", "2"];
+        let (out, _) = isolated_cli_with(&settings, &args, &[("tmux", tmux)], &[]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+        assert_eq!(out.stdout, "雪\n緑".as_bytes());
+    }
+
+    fn capture() -> MemberCapture {
         MemberCapture {
             member_id: 7,
             pane_id: "%9".into(),
             lines: 12,
             raw: RAW.into(),
-            ansi,
         }
     }
 
@@ -2650,12 +2749,8 @@ exec /bin/sleep 8"#,
                  \"captured_at\":\"2026-09-06T01:02:03.000007+00:00\"}}\n"
             )
         };
-        let cases = [
-            (false, false, plain.to_owned()),
-            (true, false, json(plain)),
-            (true, true, json(RAW)),
-        ];
-        for (json, ansi, expected) in cases {
+        let cases = [(false, plain.to_owned()), (true, json(plain))];
+        for (json, expected) in cases {
             for fault in [
                 None,
                 Some(Flush(BrokenPipe)),
@@ -2664,15 +2759,15 @@ exec /bin/sleep 8"#,
                 Some(Write(Other)),
             ] {
                 let partial = matches!(fault, Some(Write(_)));
-                if (json && partial) || (ansi && fault.is_some()) {
+                if json && partial {
                     continue;
                 }
-                let case = (json, ansi, fault);
+                let case = (json, fault);
                 let mut out = CaptureSink {
                     fault,
                     ..Default::default()
                 };
-                let result = write_member_capture(&mut out, capture(ansi), json, || {
+                let result = write_member_capture(&mut out, capture(), json, || {
                     assert!(json, "text capture sampled the clock");
                     now()
                 });

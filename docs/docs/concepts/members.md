@@ -4,7 +4,7 @@ Register the calling session as Director, then create independent member panes a
 
 ## Registration and readiness
 
-`fleet create` overwrites the current Director window/tab name with `cafleet-<fleet_id>-0`, verifies the name and pane location, then atomically registers the Director with that placement and multiplexer server. Every later command drives the multiplexer through the recorded placement. Registration requires a live [verified Director launch](#director-pane-verification). A naming or verification failure rolls back uncommitted registration and leaves the Director pane running; an applied name remains, and the error identifies the attempted target for inspection. `member create` inherits that Director's backend unless overridden, validates model/effort, native policy and prompt identity before registration, then starts the member's owned PTY runner. A failed member creation rolls back or deregisters its pending member and reports the original cause with any cleanup error ([creation failure compensation](https://github.com/himkt/cafleet/blob/main/SPEC.md#creation-failure-compensation)).
+`fleet create` verifies a [Director launch](#director-pane-verification), reads the existing window or tab label and rechecks pane identity before committing the registration. Later commands use the recorded multiplexer server and placement. `member create` inherits the Director's backend unless overridden, validates launch options and prompt identity, then starts the member's PTY runner. On failure it rolls back or deregisters the pending member and reports the cause and any cleanup error ([creation failure compensation](https://github.com/himkt/cafleet/blob/main/SPEC.md#creation-failure-compensation)).
 
 Members send `ready` first. The Director can assign work once it receives that message.
 
@@ -14,9 +14,7 @@ Members send `ready` first. The Director can assign work once it receives that m
 
 ## Pane layout
 
-A fleet spreads its member panes across several windows, a tmux window or a herdr tab. Creation names the Director window `cafleet-<fleet_id>-0`, such as `cafleet-3-0`. The Director keeps the left half of that window alone, and members stack in its right column. When that column is full, `member create` opens an overflow window named `cafleet-<fleet_id>-<ordinal>`, starting at `cafleet-3-1` for that fleet, in the background without taking focus. An overflow window fills its left column top to bottom, then its right column. After every member creation and deletion, the panes of each column in that window have equal heights.
-
-The Director window rename and its verification share a five-second budget during fleet registration. If registration fails after the rename attempt, check `cafleet fleet list` and the window shown in the error before retrying.
+The Director keeps the left half of its window, and members stack in the right column. When that column fills, `member create` opens `cafleet-<fleet_id>-<ordinal>` in the background, starting at ordinal 1. Overflow windows fill their left column top to bottom, then the right. Member creation and deletion equalize pane heights within each column.
 
 | Rule | Effect |
 |---|---|
@@ -26,7 +24,7 @@ The Director window rename and its verification share a five-second budget durin
 | Existing members | A member never moves to another window or column after creation. When a resize shrinks a pane below its backend's minimum, `member show` and `cafleet doctor` report it, and previews shorten or wait until the pane grows ([Pane size](#pane-size)) |
 | Window numbers | Overflow numbers only increase within a fleet, and a failed creation can skip one. An overflow window closes when its last member leaves; the Director window stays open |
 
-Each ordinary member's pane carries `<member ID> - <member name>`, such as `12 - drafter`, so the pane shows the ID the `member` commands take: herdr labels the pane, and tmux sets its pane title, which shows when `pane-border-status` is on and which a coding agent may retitle. Ordinary pane naming is best effort; Director window naming is required for successful fleet registration. `member list` shows each member's `window` and `pane_id`, and `member create` and `member show` print `window=<name>`. These names are placement snapshots: existing fleets retain their recorded names, and later user renames leave the registry unchanged. Fleet deletion leaves the Director window's current name in place.
+CAFleet labels member panes `<member ID> - <member name>` where possible, using herdr labels or tmux pane titles. Enable `pane-border-status` to see the title in tmux. `member list` shows the recorded window label and pane ID. Text create, list and show output quotes and escapes labels containing control characters or Unicode line separators. JSON preserves the exact label. An empty label is valid, and `(pending)` represents an absent label in text output.
 
 Member creations and deletions in one fleet wait for each other, up to 60 seconds, so concurrent calls never pick the same slot. If you close an overflow window by hand while its members stay registered, the next `member create` fails and names the window and its members; run `cafleet member delete MEMBER_ID` for each, then retry. The [fleet window layout contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#fleet-window-layout) defines capacity, slot selection, naming and the layout lock.
 
@@ -36,7 +34,7 @@ Messages are point-to-point: send one to each selected recipient. Runner-managed
 
 ## Command routing
 
-A member runs commands its host permits and routes a required denied command to the Director, who authorizes `member exec`: it visibly submits the actual native shell command and returns submission metadata. Inspect native output with `member capture`; after completion, continue a member the host has not resumed with an explicit `member prompt`. Inspect a failed or uncertain dispatch and its durable input receipt before any newly authorized retry. A held permission request follows [Member permission events](#member-permission-events).
+A member routes required denied commands to the Director for authorization. `member exec` reports delivery. Use `member capture` for native output and `input show` for the durable receipt before retrying a failed or uncertain attempt. If the host leaves the member idle after completion, resume it with `member prompt`. Follow [Member permission events](#member-permission-events) for held requests.
 
 The [native dispatch contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#member-exec) owns validation, lock and uncertainty errors. File-edit permission gaps need a matching host rule or a Director edit.
 

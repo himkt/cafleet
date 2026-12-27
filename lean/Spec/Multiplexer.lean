@@ -42,13 +42,6 @@ structure Context where
   pane : String
   deriving DecidableEq, Repr
 
-structure Placement where
-  fleet : Int
-  kind : String
-  server : Server
-  target : Context
-  deriving DecidableEq, Repr
-
 inductive HostResult where
   | binaryNotFound (cause : String)
   | notStarted (cause : String)
@@ -102,26 +95,6 @@ def interpret (kind : Kind) (request : Request) (now : Nat) (outcome : HostResul
       let detail := String.intercalate "\n" (trim (String.fromUTF8Lossy stderr) :: cleanup)
       .error { message := s!"{name} command failed: {words}\nstderr: {detail}", started := true }
     | .succeeded stdout => .ok (String.fromUTF8Lossy stdout)
-
-structure ProcessSample where
-  atMs : Nat
-  exited : Bool
-  stdoutEOF : Bool
-  stderrEOF : Bool
-  deriving BEq, Repr
-
-inductive ProcessDecision where
-  | wait | complete | expireBeforeStart | killReapAndClose
-  deriving BEq, Repr
-
-def processDecision (deadline : Option Nat) (started : Bool) (sample : ProcessSample) :
-    ProcessDecision :=
-  if !started then
-    if deadline.any (· ≤ sample.atMs) then .expireBeforeStart else .wait
-  else if sample.exited && sample.stdoutEOF && sample.stderrEOF &&
-      !(deadline.any (· < sample.atMs)) then .complete
-  else if deadline.any (· ≤ sample.atMs) then .killReapAndClose
-  else .wait
 
 def physicalCwd (result : Except String (String × ByteArray)) : Except String String := do
   let (displayPath, bytes) ← result.mapError fun cause =>
@@ -196,11 +169,6 @@ def windowNameArgs (server : Server) (window : String) : List String :=
     | .tmux => ["display-message", "-p", "-t", window, "#{window_id}|#{window_name}"]
     | .herdr => ["tab", "get", window])
 
-def renameWindowArgs (server : Server) (window name : String) : List String :=
-  server.argv (match server.kind with
-    | .tmux => ["rename-window", "-t", window, name]
-    | .herdr => ["tab", "rename", window, name])
-
 def tmuxWindowName (window raw : String) (extra : Char → Bool) : Except String String :=
   let error := unexpectedTmux "display-message" raw extra
   if raw.endsWith "\n" then
@@ -208,9 +176,6 @@ def tmuxWindowName (window raw : String) (extra : Char → Bool) : Except String
     | [echoed, name] => if echoed == window then .ok name else .error error
     | _ => .error error
   else .error error
-
-def confirmWindow (expected : Context) (canonical actual : String) (current : Option Context) : Bool :=
-  canonical == actual && current == some expected
 
 def tmuxWindowHeight (raw : String) (extra : Char → Bool) : Except String Nat :=
   orError (positiveInt (trim raw)) (unexpectedTmux "display-message" raw extra)
@@ -250,24 +215,6 @@ def shellQuote (word : String) : String :=
 
 def shellCommand (argv : List String) : String := String.intercalate " " (argv.map shellQuote)
 
-private def csiEnd (chars : List Char) : Option (List Char) := do
-  let parameters := chars.dropWhile (fun c => '0' ≤ c && c ≤ '?')
-  let intermediates := parameters.dropWhile (fun c => ' ' ≤ c && c ≤ '/')
-  let final :: remaining := intermediates | none
-  guard ('@' ≤ final && final ≤ '~')
-  return remaining
-
-private def stripCsiChars : Nat → List Char → List Char
-  | 0, remaining => remaining
-  | _ + 1, [] => []
-  | fuel + 1, '\x1b' :: '[' :: remaining =>
-    match csiEnd remaining with
-    | some next => stripCsiChars fuel next
-    | none => '\x1b' :: '[' :: stripCsiChars fuel remaining
-  | fuel + 1, next :: remaining => next :: stripCsiChars fuel remaining
-
-def stripCsi (raw : String) : String := String.ofList (stripCsiChars raw.length raw.toList)
-
 def captureArgs (server : Server) (pane : String) (lines : Int) : Except String (List String) :=
   if lines ≤ 0 then .error s!"capture_pane: lines must be positive, got {lines}"
   else
@@ -279,7 +226,7 @@ def captureArgs (server : Server) (pane : String) (lines : Int) : Except String 
 
 def captureWindow (raw : String) (lines : Nat) : String :=
   String.intercalate "\n" (((raw.splitOn "\n").reverse.dropWhile fun row =>
-    (stripCsi row).toList.all Backend.whitespace).take lines).reverse
+    (Formatting.stripCsi row).toList.all Backend.whitespace).take lines).reverse
 
 inductive Key where
   | literal (char : Char)
@@ -476,10 +423,10 @@ def ownedRunError (pane : String) (original : Error)
     | .ok (some cause) => .restorationFailed pane cause.render
     | .error cause => .closeFailed pane cause.render) }
 
-attribute [spec_entry] recorded detect Server.argv Error.render interpret processDecision physicalCwd
-  quoted paneContextArgs paneProcessArgs tmuxContext tmuxPanePid windowNameArgs renameWindowArgs
-  tmuxWindowName confirmWindow tmuxWindowHeight heightArgs firstHeight tmuxSocketFromEnv
-  tmuxDiscoveryArgv tmuxSocketReply shellCommand stripCsi captureArgs captureWindow parseKeys keyArgs
+attribute [spec_entry] recorded detect Server.argv Error.render interpret physicalCwd
+  quoted paneContextArgs paneProcessArgs tmuxContext tmuxPanePid windowNameArgs
+  tmuxWindowName tmuxWindowHeight heightArgs firstHeight tmuxSocketFromEnv
+  tmuxDiscoveryArgv tmuxSocketReply shellCommand captureArgs captureWindow parseKeys keyArgs
   keyTargetArgs checkTmuxKeyTarget checkKeyAck closeArgs tmuxPaneGone choosePlacement tmuxCreateArgs
   tmuxCreated paneName namePaneArgs tmuxListPanes tmuxEqualize creationError ownedRunError
 
@@ -879,25 +826,16 @@ def readHeight (server : Server) (deadline : Option Nat) (window : String) (anch
       failure := cause
   throw failure
 
-def observeNaming (server : Server) (start : Nat) (context : Context) (name : String)
+def readRegistrationContext (server : Server) (start : Nat) (context : Context)
     (extra : Char → Bool) : Operation (String × Option Context) := do
   let deadline := some (start + 5000)
-  let reply ← command server deadline (renameWindowArgs server context.window name)
-  if server.kind == .herdr then
-    let _ ← liftResult (Herdr.envelope reply extra)
   let reply ← command server deadline (windowNameArgs server context.window)
   let actual ← if server.kind == .tmux then liftResult (tmuxWindowName context.window reply extra)
     else do
       let result ← liftResult (Herdr.envelope reply extra)
       liftResult (Herdr.windowName context.window result extra)
-  if actual != name then return (actual, none)
   let current ← readPaneContext server deadline context.pane extra
   return (actual, current)
-
-def renameAndConfirm (server : Server) (start : Nat) (context : Context) (name : String)
-    (extra : Char → Bool) : Operation Bool := do
-  let (actual, current) ← observeNaming server start context name extra
-  return confirmWindow context name actual current
 
 def closePane (server : Server) (deadline : Option Nat) (pane : String) : Operation Unit := do
   let call ← hostCall deadline (closeArgs server pane)
@@ -992,13 +930,6 @@ def spawnPane (server : Server) (deadline : Nat) (target : PaneTarget) (cwd : St
       runCommands server bound (← liftResult (Herdr.equalize server layout)))
     return (pane, window)
 
-structure PressEvidence where
-  heldPath : Lock.Path
-  desiredPath : Lock.Path
-  openFile : Except String Lock.FileIdentity
-  namedFile : Except String Lock.FileIdentity
-  reread : Except String Placement
-
 def verifyPressTarget (server : Server) (expected : Context) (deadline : Nat)
     (extra : Char → Bool) : Operation Unit := do
   let call ← try
@@ -1018,31 +949,17 @@ def writePressKeys (server : Server) (pane : String) (deadline : Nat)
   | .ok () => pure ()
   | .error cause => throw cause
 
-def dispatchKeys (member : Int) (directorServer : Server) (expected : Placement) (start : Nat)
-    (values : List String) (evidence : PressEvidence) (extra : Char → Bool) : Operation Unit := do
-  let keys ← liftResult (parseKeys values)
-  let deadline := start + 5000
-  if expected.kind == "director" then
-    throw { message := "cannot press keys in the Director's own pane" }
-  verifyPressTarget directorServer expected.target deadline extra
-  let reread ← liftResult evidence.reread
-  unless reread == expected do
-    throw { message := s!"member {member} placement changed before key dispatch" }
-  liftResult (Lock.checkBinding evidence.heldPath evidence.desiredPath evidence.openFile evidence.namedFile)
-  writePressKeys directorServer expected.target.pane deadline keys
-
-attribute [spec_entry] runOperation probeProcess readPaneContext readPanePid readHeight observeNaming renameAndConfirm
-  closePane restoreWindow closeAndRestore spawnPane verifyPressTarget writePressKeys dispatchKeys
+attribute [spec_entry] runOperation probeProcess readPaneContext readPanePid readHeight readRegistrationContext
+  closePane restoreWindow closeAndRestore spawnPane verifyPressTarget writePressKeys
 
 
 end Multiplexer
 
 attribute [guide_entry] Multiplexer.recorded Multiplexer.detect Multiplexer.Error.render
-  Multiplexer.interpret Multiplexer.processDecision Multiplexer.verifyPressTarget
-  Multiplexer.writePressKeys Multiplexer.parseKeys Multiplexer.keyArgs Multiplexer.dispatchKeys
-  Multiplexer.Server.argv Multiplexer.choosePlacement Multiplexer.stripCsi Multiplexer.captureArgs
+  Multiplexer.interpret Multiplexer.verifyPressTarget Multiplexer.writePressKeys Multiplexer.parseKeys
+  Multiplexer.keyArgs Multiplexer.Server.argv Multiplexer.choosePlacement Multiplexer.captureArgs
   Multiplexer.captureWindow Multiplexer.tmuxListPanes Multiplexer.tmuxEqualize
   Multiplexer.Herdr.createPlan Multiplexer.runOperation Multiplexer.readPaneContext
-  Multiplexer.renameAndConfirm Multiplexer.closeAndRestore Multiplexer.spawnPane
+  Multiplexer.readRegistrationContext Multiplexer.closeAndRestore Multiplexer.spawnPane
   Multiplexer.Herdr.firstMove Multiplexer.Herdr.nextMoves Multiplexer.Herdr.moved
   Multiplexer.Herdr.equalize Multiplexer.Herdr.restore Multiplexer.probeProcess

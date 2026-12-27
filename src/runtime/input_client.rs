@@ -508,10 +508,13 @@ pub(crate) fn submit_wrapped_input_under_pane_lock_with_host(
             deadline.remaining_at(clock.now())?;
             tx.commit().map_err(crate::error::CafleetError::from)
         })?;
-        let input = attempt.request.clone();
-        let operation = match input.input_kind {
-            InputKind::Prompt => InputControlOperation::SubmitPrompt(input),
-            InputKind::Exec => InputControlOperation::SubmitExec(input),
+        let payload = SubmitPayload {
+            operation_key: attempt.request.operation_key.clone(),
+            literal: attempt.request.literal.clone(),
+        };
+        let operation = match attempt.request.input_kind {
+            InputKind::Prompt => InputControlOperation::SubmitPrompt(payload),
+            InputKind::Exec => InputControlOperation::SubmitExec(payload),
         };
         let request = control_request(expected_run, &attempt.expiration, operation);
         held.validate_binding(&settings.database_url, expected_placement)?;
@@ -981,7 +984,7 @@ pub(crate) fn inspect_permission(
     settings: &Settings,
     input: &PermissionInspectInput,
     deadline: Deadline,
-) -> std::result::Result<PermissionInspection, InputFailure> {
+) -> std::result::Result<(PermissionInspection, Vec<MissingEvidence>), InputFailure> {
     inspect_permission_with_host(conn, settings, input, deadline, &mut NativeInputHost)
 }
 
@@ -991,7 +994,7 @@ fn inspect_permission_with_host(
     input: &PermissionInspectInput,
     deadline: Deadline,
     host: &mut impl InputCommandHost,
-) -> std::result::Result<PermissionInspection, InputFailure> {
+) -> std::result::Result<(PermissionInspection, Vec<MissingEvidence>), InputFailure> {
     let clock = host.clock();
     let mut context = InputContext {
         interaction_id: Some(input.interaction_id),
@@ -1059,14 +1062,7 @@ fn inspect_permission_with_host(
                 && reply.evidence["screen_seq"].as_u64() == Some(reply.output_seq),
             "permission inspection evidence identity mismatch",
         )?;
-        let missing = crate::runtime::input::interaction_missing_evidence(
-            interaction.classification,
-            &reply.evidence,
-        )?;
-        ensure(
-            reply.missing_evidence.iter().eq(missing.iter()),
-            "permission inspection evidence completeness mismatch",
-        )?;
+        storage::validate_evidence(&reply.evidence)?;
         match reply.answer_capability {
             Coverage::Tested => ensure(
                 reply.request_token.is_some()
@@ -1103,7 +1099,20 @@ fn inspect_permission_with_host(
             )?;
         }
         deadline.remaining_at(clock.now())?;
-        Ok(*reply)
+        let missing_evidence = if interaction.classification == InteractionClass::Question {
+            Vec::new()
+        } else {
+            vec![
+                MissingEvidence::Operation,
+                MissingEvidence::Arguments,
+                MissingEvidence::Cwd,
+                MissingEvidence::Environment,
+                MissingEvidence::Targets,
+                MissingEvidence::Effects,
+                MissingEvidence::ChoiceScope,
+            ]
+        };
+        Ok((*reply, missing_evidence))
     })();
     result.map_err(|source| context.failure(source))
 }
@@ -1192,6 +1201,10 @@ pub(crate) mod test_support {
 
     impl Case {
         pub(crate) fn new() -> Self {
+            Self::with_opening(InteractionClass::PermissionRequest)
+        }
+
+        pub(super) fn with_opening(classification: InteractionClass) -> Self {
             let mut fixture = Fixture::new();
             let (artifacts, lock, owner) = fixture.running_owner();
             assert_eq!(fixture.conn.execute(
@@ -1199,7 +1212,10 @@ pub(crate) mod test_support {
                 rusqlite::params![NOW, owner.run_id],
             ).unwrap(), 1);
             fixture.run = storage::get_run(&fixture.conn, owner.run_id).unwrap();
-            let event = opening(owner.run_id, 1, 1, metadata());
+            let event = storage::ObservedTransition {
+                classification: Some(classification),
+                ..opening(owner.run_id, 1, 1, metadata())
+            };
             storage::persist_transition(&mut fixture.conn, &owner, &event, PersistenceMode::Live)
                 .unwrap();
             let settings =
@@ -1410,6 +1426,44 @@ mod tests {
     }
 
     #[test]
+    fn permission_inspection_uses_the_durable_question_when_live_classification_is_absent() {
+        let mut case = Case::with_opening(InteractionClass::Question);
+        let run = &case.fixture.run;
+        let conn = &mut case.fixture.conn;
+        let (event_id, interaction_id, message_id) = opened(conn, run).unwrap();
+        let evidence = storage::test_support::metadata();
+        let mut host = PermissionReplyHost {
+            envelope: Some(serde_json::json!({"protocol_version":2,"result":{
+                "kind":"inspection","request":{
+                    "event_id":event_id,"message_id":message_id,"member_id":run.member_id,
+                    "fleet_id":run.fleet_id,"director_member_id":run.director_member_id,
+                    "run_id":run.run_id,"owner_epoch":run.owner_epoch,"interaction_id":interaction_id,
+                    "episode_seq":1,"classification":null,"visibility":"not_visible",
+                    "backend":run.backend,"native_version":run.native_version,"answer_rule_id":null,
+                    "answer_capability":"unknown","capability_reason":"request not visible",
+                    "supported_decisions":[],"supported_choices":[],"request_token":null,
+                    "output_seq":evidence["screen_seq"],"evidence":evidence
+                }
+            }})),
+            decoder_error: None,
+        };
+        let (inspection, missing) = inspect_permission_with_host(
+            conn,
+            &case.settings,
+            &PermissionInspectInput {
+                event_id,
+                interaction_id,
+                director_member_id: run.director_member_id,
+            },
+            Deadline::new(),
+            &mut host,
+        )
+        .unwrap();
+        assert_eq!(inspection.classification, None);
+        assert!(missing.is_empty());
+    }
+
+    #[test]
     fn permission_inspection_binds_live_evidence_and_sender_without_answering() {
         let mut fixture = ServiceFixture::configured(false, |fixture, spec| {
             observation_services::configure(
@@ -1447,7 +1501,20 @@ mod tests {
                     .map_err(CafleetError::from)
             })
         };
-        let value = inspect(conn, &mut Probe::live(&settings, &placement, until)).unwrap();
+        let (value, missing) =
+            inspect(conn, &mut Probe::live(&settings, &placement, until)).unwrap();
+        assert_eq!(
+            missing,
+            [
+                MissingEvidence::Operation,
+                MissingEvidence::Arguments,
+                MissingEvidence::Cwd,
+                MissingEvidence::Environment,
+                MissingEvidence::Targets,
+                MissingEvidence::Effects,
+                MissingEvidence::ChoiceScope,
+            ]
+        );
         assert_eq!(
             (value.event_id, value.interaction_id, value.message_id),
             (event_id, interaction_id, message_id)
@@ -1539,7 +1606,7 @@ mod tests {
         input.expected_owner_epoch = run.owner_epoch;
         let mut host = Probe::live(&case.settings, &placement, deadline.instant());
         let mut reply = PermissionReplyHost {
-            envelope: Some(serde_json::json!({"protocol_version":1,"result":{
+            envelope: Some(serde_json::json!({"protocol_version":2,"result":{
                 "kind":"permission_response","response":{
                     "status":"accepted","member_id":run.member_id,"run_id":run.run_id,"owner_epoch":run.owner_epoch,
                     "interaction_id":interaction_id,"event_id":event_id,"decision":"deny","choice":null,
@@ -1602,7 +1669,6 @@ mod tests {
                 "UPDATE member_input_operations SET state='settled', disposition='submitted',
                  evidence_ref='{evidence}' WHERE input_id={id}"
             );
-            let accepted = storage::get_input(conn, id).unwrap();
             let mut reader = crate::db::connect(&case.settings.database_url).unwrap();
             let mut winner = None;
             let mut actions = Vec::new();
@@ -1611,13 +1677,9 @@ mod tests {
                     panic!("receipt exchange required");
                 };
                 let (stage, reply) = match action {
-                    ReceiptAction::Query { .. } => (
-                        "query",
-                        ReceiptReply::Present {
-                            input_id: id,
-                            submission: historical_submission(&accepted).unwrap(),
-                        },
-                    ),
+                    ReceiptAction::Query { .. } => {
+                        ("query", ReceiptReply::Present { input_id: id })
+                    }
                     ReceiptAction::Reconcile { expected, .. } => {
                         assert_eq!(*expected, InputState::Accepted, "{phase} {evidence}");
                         ("reconcile", ReceiptReply::Settled { input_id: id })
@@ -1732,7 +1794,6 @@ mod tests {
                     if steps == 1 {
                         return Ok(InputControlReply::Receipt(ReceiptReply::Present {
                             input_id: other.input_id,
-                            submission: historical_submission(&other).unwrap(),
                         }));
                     }
                     if action == "reconcile" {
@@ -1899,7 +1960,7 @@ mod tests {
     }
 
     #[test]
-    fn external_input_ready_and_disconnected_history_preserve_live_write_authority() {
+    fn external_input_ready_and_incompatible_reply_preserve_live_write_authority() {
         with_input_service(|fixture, outer| {
             let (settings, run, placement) = service_target(fixture);
             let conn = &mut fixture.fixture.conn;
@@ -1926,9 +1987,12 @@ mod tests {
             assert_eq!(result.input_id, Some(row.input_id));
             assert_eq!(storage::get_input(conn, row.input_id).unwrap(), row);
 
-            let request = ordinary(&run, "lost\"reply");
+            let request = ordinary(&run, "legacy\"reply");
             let deadline = Deadline::until(outer);
-            let mut disconnect = |req: &InputControlRequest| {
+            let mut attempts = 0;
+            let mut incompatible_reply = |req: &InputControlRequest| {
+                attempts += 1;
+                assert_eq!(attempts, 1, "submission was dispatched twice");
                 let paths = RuntimePaths::for_run(&run.database_identity_json, run.run_id)?;
                 let mut client =
                     ControlClient::connect(&paths.control_socket, outer, &SystemClock)?;
@@ -1940,14 +2004,25 @@ mod tests {
                     let row = with_database_budget(&mut observer, deadline, |conn| {
                         storage::find_input(conn, run.run_id, &request.operation_key)
                     })?;
-                    if row.is_some_and(|row| row.state == InputState::Accepted) {
-                        return Err(error("reply lost"));
+                    if let Some(row) = row.filter(|row| row.state == InputState::Accepted) {
+                        let reply = serde_json::json!({
+                            "protocol_version": 1,
+                            "result": {
+                                "kind": "submission",
+                                "submission": historical_submission(&row)
+                                    .expect("accepted input has a durable submission projection")
+                            }
+                        });
+                        return crate::runtime::control::decode_input_reply(
+                            &serde_json::to_vec(&reply).unwrap(),
+                            req,
+                        );
                     }
                     pause(outer, &SystemClock)?;
                 }
             };
             let mut host = Probe::live(&settings, &placement, outer);
-            host.exchange = Some(&mut disconnect);
+            host.exchange = Some(&mut incompatible_reply);
             let mut submit = |input: &SubmitInput, host: &mut Probe<'_>| {
                 submit_wrapped_input_with_host(
                     conn, &settings, &run, &placement, input, deadline, host,
@@ -1957,7 +2032,8 @@ mod tests {
             let CafleetError::WithDiagnostics { cause, diagnostics } = failure.into() else {
                 panic!("missing context")
             };
-            assert_eq!(cause.message(), "reply lost");
+            assert!(cause.message().contains("protocol_version"), "{cause}");
+            assert_eq!(attempts, 1);
             let key = serde_json::to_string(&request.operation_key).unwrap();
             assert_eq!(
                 diagnostics,

@@ -53,11 +53,11 @@ Config overrides `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `OPENCODE_CONFIG_DIR` mus
 
 ## Output shapes
 
-Text output truncates message bodies at 200 codepoints; `--json` returns compact, complete UTF-8. Place `--json` before any `--` separator; commands marked no in the summary, and the root group, reject it.
+JSON output is compact UTF-8. Place `--json` before any `--` separator on commands that support it.
 
 | Record | JSON fields |
 |---|---|
-| Message | `message_id,from_member_id,to_member_id,created_at,status_state,status_timestamp,text`; `message send` and `message show` return this record under the `message` key |
+| Message | `message_id,from_member_id,to_member_id,created_at,status_state,status_timestamp` under `message`. `message show` also includes the exact `text`. |
 | Fleet create | `fleet_id,name,created_at,director` |
 | Fleet list | Array of `fleet_id,name,created_at,director_member_id,member_count`; active members include the Director |
 | Fleet delete | `fleet_id,deregistered_count,members` |
@@ -66,9 +66,7 @@ Text output truncates message bodies at 200 codepoints; `--json` returns compact
 
 ### Member list output
 
-Roster rows are sorted by ascending `member_id`. Fields are `member_id,name,kind,placement,last_sent,last_recv`. Kind is `director` or `member`. Each activity timestamp is the maximum stored creation time in its direction across all message states, or null for an empty history. Invalid selected timestamps fail before output. The ordered placement keys are `backend,mux_session,mux_window_id,mux_window_name,window_ordinal,column_side,mux_pane_id,coding_agent,created_at`. Pending placement has null `mux_window_id`, `mux_window_name` and `mux_pane_id`. `column_side` is `left` or `right`. Managed windows use `cafleet-<fleet_id>-<ordinal>`, with ordinal `0` for the Director.
-
-Text prints `N members:` or `1 member:`, then columns `member_id name kind backend window pane_id` with the coding agent under `backend`. Pending placement prints `(pending)`. An empty roster prints only `0 members.`.
+Active rows appear in ascending `member_id` order with `member_id,name,kind,placement`. Kind is `director` or `member`. Placement keys are `backend,mux_session,mux_window_id,mux_window_name,window_ordinal,column_side,mux_pane_id,coding_agent,created_at`. Pending placement has null window ID, label and pane ID. `column_side` is `left` or `right`, and `created_at` is the member registration timestamp. Text prints a count and columns `member_id name kind backend window pane_id` with the coding agent under `backend`, or `0 members.` for an empty roster. Create, list and show text output uses `(pending)` for an absent label and quotes labels with control characters, U+2028 or U+2029 using explicit escapes. JSON preserves the exact label, including an empty string.
 
 ## `permissions.allow` coverage
 
@@ -89,7 +87,7 @@ Launch opens a PTY and forwards input, output and resizes. The database selector
 The CLI derives `--coding-agent` choices for `fleet create`, `member create` and `setup` from the backend registry. An unsupported value exits 2 during argument parsing, before database or multiplexer access.
 `cafleet fleet create --name NAME --coding-agent AGENT [--json]` registers a running interactive agent inside [`cafleet launch`](#launch). For example, start `cafleet launch -- claude --resume`, select a conversation and register with `--coding-agent claude`. Use the same database for setup, launch and registration. CAFleet verifies the direct child, caller ancestry, minimum version, chat editor, database and pane. Each session can host one active fleet. With no wrapper, it exits 1 with `cafleet fleet create requires a verified cafleet launch session. Start the Director with cafleet launch and retry from inside it.` Check `fleet list` for an existing binding before retrying a failed registration.
 
-Registration renames the Director's window or tab to `cafleet-<fleet_id>-0`, verifies the name and pane location, then commits. The rename and both verification calls share five seconds. A naming, verification or registration failure exits 1 with no success payload, even under `--json`, and rolls back. Its diagnostic names the attempted IDs and cause and says the terminal name may have changed. Inspect with `fleet list` and explicit-server multiplexer commands.
+Registration reads the existing window or tab label on the recorded server, rechecks pane identity and stores the label at ordinal zero. Read and identity checks share a five-second budget. A failed check aborts registration. After an uncertain commit, inspect the binding with `fleet list`.
 
 `cafleet fleet list [--json]` lists active fleets and their Directors.
 
@@ -108,11 +106,11 @@ Each failure exits 1; only a member that cannot be ended leaves earlier members 
 
 ### `message send`
 
-`cafleet message send --from-member-id ID --to-member-id ID (TEXT | --file PATH) [--json]` persists one delivery and returns the ID in the text header or `message.message_id`. A pre-commit storage failure exits 1. Every send starts `queued`, including self-sends. The recipient's PTY loop processes queued messages oldest first. The row changes to `sent` when CAFleet records the complete notification write. Check the native transcript for submission. The PTY resumes a short write at the first unwritten byte while safe. When an interrupted write cannot continue safely, CAFleet attempts to settle it as `uncertain` and disarms Enter and automatic retries for that row. See [Message delivery](#message-delivery) for exceptional states.
+`cafleet message send --from-member-id ID --to-member-id ID (TEXT | --file PATH) [--json]` queues one delivery and prints `Message sent.` above the receipt header `[<message_id> | from:<from_member_id> | <status_timestamp>]`. The JSON receipt records `status_state=queued`, including for self-sends. Retrieve the body or current write state with `message show`. Check the native transcript for submission and see [Message delivery](#message-delivery) for write outcomes.
 
 ### `message show`
 
-`cafleet message show MESSAGE_ID [--json]` reads a record by ID without changing it. JSON includes the exact stored body and PTY write state. The text envelope truncates the body to 200 scalars.
+`cafleet message show MESSAGE_ID [--json]` reads the record by ID. JSON includes its exact body and current PTY write state. Text previews up to 200 Unicode scalars of the body and appends an ellipsis when truncated.
 
 ## Push notifications
 
@@ -131,7 +129,7 @@ The [launched](#launch) Director checks for pending messages oldest first every 
 
 ### Automatic submission
 
-Both roles stage one notification at a time in fresh, verified empty chat. After the completed write is recorded, Enter requires a fresh match for that notification, including its leading IDs and logical text or recognized paste representation. A resize requires fresh output. A proven zero-byte Enter permits one retry under the same checks.
+Both roles stage one notification at a time in fresh, verified empty chat. Short writes resume at the first unwritten byte while safe. When an interrupted write cannot resume safely, CAFleet attempts to record `uncertain` and disarms Enter and automatic retries. After the completed write is recorded as `sent`, Enter requires a fresh match for the notification's IDs and text or recognized paste representation. A resize requires fresh output. A proven zero-byte Enter permits one retry under the same checks.
 
 Typing, paste, editor-affecting pointer input or a confirmed text conflict disarms automatic Enter for that notification, even if the original returns. Follow [Director wake](director.md#director-wake) for manual recovery.
 
@@ -206,13 +204,13 @@ Text output is `Member deleted.`, `  member_id: <member-id>` and `  pane_id:   <
 
 ### `member prompt`
 
-`cafleet member prompt MEMBER_ID --from-member-id DIRECTOR_ID TEXT [--json]` takes one nonempty line without control characters. Invalid text gives `text must be one non-empty line without control characters.`, exit 2. Output fields are `member_id,pane_id,text,input_id,delivery`.
+`cafleet member prompt MEMBER_ID --from-member-id DIRECTOR_ID TEXT [--json]` takes one nonempty line without control characters. Invalid text gives `text must be one non-empty line without control characters.`, exit 2. JSON fields are `member_id,pane_id,input_id,delivery`. The text receipt reads `Sent prompt to member <name> (<pane_id>).` or `Queued prompt for member <member_id> (<pane_id>).`.
 
 ### `member exec`
 
-`cafleet member exec MEMBER_ID --from-member-id DIRECTOR_ID (COMMAND | --file PATH) [--json]` accepts UTF-8 stdin as `--file -` and strips at most one final LF/CRLF from a file or stdin body. A blank line or any C0/DEL control gives `command must be one non-empty line without control characters.`, exit 2. A one-line script invocation can carry multiline work. The runner submits `! ` plus the command. The host owns cwd, environment, permissions, output and exit. JSON fields are `member_id,pane_id,coding_agent,command,input_id,delivery`. Read `delivery.status` for `submitted` or `queued`. Follow [Director-side dispatch](director.md#director-side-dispatch) after native completion.
+`cafleet member exec MEMBER_ID --from-member-id DIRECTOR_ID (COMMAND | --file PATH) [--json]` accepts UTF-8 stdin as `--file -` and strips at most one final LF/CRLF from a file or stdin body. A blank line or any C0/DEL control gives `command must be one non-empty line without control characters.`, exit 2. The runner submits `! ` plus the command. The host owns cwd, environment, permissions, output and exit. JSON fields are `member_id,pane_id,coding_agent,input_id,delivery`. Text reads `Dispatched native command to member <member_id> (<pane_id>). Inspect the pane for its result.` or `Queued native command for member <member_id> (<pane_id>).`.
 
-See [Delivery reporting](#delivery-reporting) for prompt and exec outcomes and [Director recovery](director.md#reconcile-generated-input) before retrying.
+See [delivery reporting](#delivery-reporting) for outcomes and [Director-side dispatch](director.md#director-side-dispatch) for native results and retries.
 
 | Condition | Prompt error | Exec error |
 |---|---|---|
@@ -224,7 +222,7 @@ Over-limit input without safe framing gives a pre-write error whose `CAUSE` is `
 
 ### `member press`
 
-`cafleet member press MEMBER_ID --from-member-id DIRECTOR_ID KEY... [--json]` requests 1–64 ordered keys, each at most 32 UTF-8 bytes, with no implicit Escape, Enter or shell submission. For punctuation use `cafleet member press 42 --from-member-id 1 -- '-' '+' ';'`. Wrapped members receive keys through the outer pane. Every probe and the write share one five-second deadline. Exit 0 establishes backend acknowledgment, not native effect; fields are `member_id,pane_id,keys,status`, with `status=acknowledged`.
+`cafleet member press MEMBER_ID --from-member-id DIRECTOR_ID KEY... [--json]` sends 1–64 ordered keys, each at most 32 UTF-8 bytes, through the outer pane. Include any required Escape or Enter explicitly. For punctuation use `cafleet member press 42 --from-member-id 1 -- '-' '+' ';'`. Every probe and the write share one five-second deadline. Text reads `Acknowledged keys for member <member_id> (<pane_id>).` and JSON returns `member_id,pane_id`. Inspect the pane for the native effect.
 
 | Condition | Error body (exit 2) |
 |---|---|
@@ -245,7 +243,7 @@ For request-bound decisions use [permission respond](#permission-respond).
 
 ### `member capture`
 
-`cafleet member capture MEMBER_ID [--lines N] [--ansi] [--json]` reads trailing lines (default 20, at least 1) without the input lock; a failure of the capture call, `--lines 0` included, exits 1 with `Error: capture failed: <cause>`, while a missing multiplexer (`tmux binary not found on PATH`) keeps its own error; `--ansi` preserves escapes, otherwise redraws and escapes are cleaned. Pending placement fails. `captured_at` stamps the read.
+`cafleet member capture MEMBER_ID [--lines N] [--json]` reads trailing lines (default 20, at least 1) from an active pane without the input lock. Text writes the cleaned capture bytes without adding a newline. JSON carries those bytes as `content` and stamps the read as `captured_at`. Capture errors, including `--lines 0`, exit 1 with `Error: capture failed: <cause>` or the missing-multiplexer diagnostic.
 
 ## Pane input and previews
 
@@ -285,7 +283,7 @@ The suggested lookup includes `--database-url` for the original non-default data
 
 ### Delivery reporting
 
-Prompt and exec report `delivery` with `status,method,reason`. The method is null before selection and `profile` when the runner selects the backend's measured submission plan.
+Prompt and exec report `delivery` with `status,method,reason`. Text uses `Delivery: status=<status> method=<method-or-> reason=<reason-or->` and adds `Input: <input_id>` when present. The method is null before selection and `profile` for the backend's measured plan.
 
 Verified prompt and exec delivery requires an empty editor. A native suggestion can count as empty. A busy agent with an empty editor can queue submitted text natively behind its turn. Use [Member Press](director.md#member-press) to interrupt. Bracketed paste requires a declared plan and an enabled child. Above the operation's plain limit without paste, the runner refuses before writing or cancels queued work with `plain_limit_exceeded`.
 
@@ -297,7 +295,7 @@ Verified prompt and exec delivery requires an empty editor. A native suggestion 
 | `uncertain` | Possible write requiring [reconciliation](director.md#reconcile-generated-input) | 1 |
 | `not_submitted` | Cancellation or evidence-based reconciliation | Later result |
 
-Refusals exit 1 and can add `run_id=R input_id=N operation_key="…"`. An uncertain exec reports `input_id=INPUT_ID`. Queued text ends with `The member's runner will retry it after the blocking work ends; run cafleet input show INPUT_ID --json for its result.`
+Refusals exit 1 and can add `run_id=R input_id=N operation_key="…"`. An uncertain exec reports `input_id=INPUT_ID`. Queued text prints the retry instruction with the input ID and database selector where applicable.
 
 Queue reasons are `interaction_open,interaction_candidate,composer_busy,composer_too_small,composer_geometry_unavailable,earlier_input,delivery_budget_exhausted`. Zero-byte reasons include `pane_input_busy,storage_unavailable,observer_unavailable,delivery_budget_exhausted,composer_too_small,composer_geometry_unavailable,plain_limit_exceeded,target_inactive,target_changed,runner_stopped,runner_lost`.
 

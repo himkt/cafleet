@@ -5,7 +5,7 @@ namespace MemberReview
 
 open ReviewSupport
 
-private def version := "0.44.0"
+private def version := "0.45.0"
 private def database := "/cafleet.db"
 private def databaseUrl := "sqlite:////cafleet.db"
 private def time : Storage.WallTime := ⟨2026, 1, 1, 0, 0, 0, 0⟩
@@ -19,7 +19,7 @@ private def director : Storage.MemberRow := ⟨1, 1, "director", time.stamp, "ac
 private def worker : Storage.MemberRow := ⟨2, 1, "worker", time.stamp, "active"⟩
 
 private def directorPlacement : Storage.PlacementRow :=
-  ⟨1, "session", "/tmp/tmux.sock", "tmux", "codex", time.stamp, 0, "left",
+  ⟨1, "session", "/tmp/tmux.sock", "tmux", "codex", 0, "left",
     some "@1", some "window", some "%1"⟩
 
 private def workerPlacement : Storage.PlacementRow :=
@@ -85,7 +85,7 @@ private def runnerOwner : Lifecycle.Ownership :=
   ⟨databaseIdentity, 7, 2, .runner, runner, ⟨1, 3⟩, ⟨1, 4⟩, nonce⟩
 
 private def memberRun (status : Lifecycle.RunStatus) : Events.Run :=
-  ⟨runnerOwner, 2, 1, 1, "codex", some "0.177.3", status, none, none⟩
+  ⟨runnerOwner, 2, 1, 1, "codex", some "0.177.3", status, none, none, none⟩
 
 private def input (id runId : Nat) (state : Events.ReceiptState)
     (deferred : Option (String × String) := none) : Events.InputRow :=
@@ -119,19 +119,9 @@ private def checkShowRecordedRun : IO Unit := do
     (contains (stdout result) "\"unresolved_input_ids\":[3,5,9]")
 
 private def checkRoster : IO Unit := do
-  let sent := "2026-01-01 08:00:00+09:00"
-  let received := "2025-12-31T23:59:50Z"
-  let outgoing : Storage.MessageRow := {
-    id := 1, sender := 1, recipient := 2, createdAt := sent,
-    status := "sent", statusTimestamp := time.stamp, text := "outgoing" }
-  let incoming : Storage.MessageRow := {
-    id := 2, sender := 2, recipient := 1, createdAt := received,
-    status := "queued", statusTimestamp := time.stamp, text := "incoming" }
   let rows := { recordedFleet with
     placements := [directorPlacement,
-      { workerPlacement with windowId := none, windowName := none, paneId := none }]
-    messages := [outgoing, incoming,
-      { outgoing with id := 3, createdAt := "2025-12-31T23:59:49-01:00" }] }
+      { workerPlacement with windowId := none, windowName := none, paneId := none }] }
   let text := run ["list", "1"] (host rows {})
   complete "roster text" text 0
   expectExact "roster text aligns six columns for active and pending placements" (stdout text)
@@ -140,20 +130,15 @@ private def checkRoster : IO Unit := do
       "  2          worker         member    codex     (pending)      (pending)\n")
   let json := run ["list", "1", "--json"] (host rows {})
   complete "roster JSON" json 0
-  require s!"roster lost the exact directional maxima: {stdout json}"
-    (contains (stdout json) (s!"\"last_sent\":\"{sent}\",\"last_recv\":\"{received}\"" ++ "}"))
-  for (direction, invalid) in [("last_sent", "1900-invalid-sent"), ("last_recv", "1900-invalid-recv")] do
-    let corrupt := { rows with
-      members := [director, {worker with status := "deregistered"}]
-      placements := [directorPlacement]
-      messages := [
-        { outgoing with createdAt := if direction == "last_sent" then invalid else sent },
-        { incoming with createdAt := if direction == "last_recv" then invalid else received }] }
-    for mode in [[], ["--json"]] do
-      let result := run (["list", "1"] ++ mode) (host corrupt {})
-      complete s!"roster {direction} {mode}" result 1
-      expectExact s!"roster {direction} {mode} rejects the invalid stored value"
-        (stdout result, stderr result) ("", s!"Error: invalid stored value for messages.created_at: {invalid}\n")
+  let payload ← succeed "roster JSON" (Lean.Json.parse (stdout json))
+  let members ← succeed "roster rows" payload.getArr?
+  let identities ← members.toList.mapM fun row => do
+    let fields ← succeed "roster member fields" row.getObj?
+    expectExact "roster exposes only identity and placement"
+      (fields.toList.map Prod.fst) ["kind", "member_id", "name", "placement"]
+    return (← succeed "roster member ID" (row.getObjVal? "member_id" >>= Lean.Json.getNat?),
+      ← succeed "roster kind" (row.getObjVal? "kind" >>= Lean.Json.getStr?))
+  expectExact "roster preserves member kind and ID order" identities [(1, "director"), (2, "member")]
 
 private def goodHealth : Cli.Member.Health :=
   { identity := memberIdentity, runner, child := some child
@@ -228,7 +213,7 @@ private def checkDirectorDelivery : IO Unit := do
     ⟨.ok true, .ok true, ⟨0, 1000000, .ok (identity, ⟨"unavailable", "fenced", some 41⟩)⟩, 0⟩
   let observed : Cli.Member.ShowEvidence :=
     { directorBinding := .ok (some binding), directorProbe := some probe, databaseIdentity := some databaseIdentity
-      canonicalDefault := some ⟨"/home/test/.local/share/cafleet/cafleet_0.44.0.db", .ok "/default.db"⟩ }
+      canonicalDefault := some ⟨s!"/home/test/.local/share/cafleet/cafleet_{version}.db", .ok "/default.db"⟩ }
   let showDirector := fun sample =>
     run ["show", "1", "--json"] (host recordedFleet { showMember := fun _ => some sample })
   let good := showDirector observed
@@ -259,7 +244,7 @@ private def createEvidence (beforeProbeMs : Nat) : Cli.Member.CreateEvidence :=
     preset := fun _ => .ok ByteArray.empty, readHeight := fun _ _ => .ok 1
     beforeProbeMs, versionProbe := .exited 0 "0" ("codex 0.177.3\n".toUTF8) ByteArray.empty
     canonicalDatabase := .ok database
-    defaultDatabase := ⟨"/home/test/.local/share/cafleet/cafleet_0.44.0.db", .ok database⟩
+    defaultDatabase := ⟨s!"/home/test/.local/share/cafleet/cafleet_{version}.db", .ok database⟩
     artifactsCheck := .ok (), size := .ok (24, 80), nonce := .ok nonce, creator := .ok "creator"
     registered := .ok creatorOwner, descriptor := .ok "/descriptor", spawnStartsMs := 1
     spawn := [
@@ -369,7 +354,7 @@ private def checkCreateModeIntent : IO Unit := do
     [some "approve-for-me", some "0.177.3", some "approve-for-me", some "[\"--approve-for-me\"]"]
 
 private def shutdownFrame (cleanupState : String) : Wire.Value :=
-  .obj [("protocol_version", .num ⟨1, 0⟩), ("result", .obj [
+  .obj [("protocol_version", .num ⟨2, 0⟩), ("result", .obj [
     ("native_exit", .null), ("cleanup_state", .str cleanupState), ("diagnostics", .arr [])])]
 
 private def shutdownEvidence (cleanup : ControlFrame.CleanupState) (startedMs deadlineMs : Nat) :
@@ -377,7 +362,7 @@ private def shutdownEvidence (cleanup : ControlFrame.CleanupState) (startedMs de
   let identity ← Wire.parseOrdered
     (r#"{"database_identity_json":{"canonical_path":"/cafleet.db","instance_id":"0123456789abcdef0123456789abcdef","device":1,"inode":2},"fleet_id":1,"member_id":2,"director_member_id":1,"run_id":7,"owner_epoch":2,"launch_nonce":"TOKEN"}"#.replace "TOKEN" nonce)
   let request ← ControlFrame.encodeFrame (.obj [
-    ("protocol_version", .num ⟨1, 0⟩), ("kind", .str "shutdown"), ("identity", identity)])
+    ("protocol_version", .num ⟨2, 0⟩), ("kind", .str "shutdown"), ("identity", identity)])
   let label := match cleanup with | .complete => "complete" | .incomplete => "incomplete"
   let reply ← ControlFrame.encodeFrame (shutdownFrame label)
   let startedAt := startedMs * 1000000

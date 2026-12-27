@@ -30,7 +30,7 @@ private def owner : Lifecycle.Ownership :=
   ⟨⟨"/cafleet.db", "0123456789abcdef0123456789abcdef", ⟨1, 2⟩⟩, 7, 2, .runner, ⟨5, "start"⟩,
     ⟨1, 6⟩, ⟨1, 7⟩, generation⟩
 
-private def activeRun : Events.Run := ⟨owner, 2, 1, 1, "codex", some "0.177.3", .running, none, none⟩
+private def activeRun : Events.Run := ⟨owner, 2, 1, 1, "codex", some "0.177.3", .running, none, none, none⟩
 
 private def selectedFile : Storage.FileObservation :=
   .existing ⟨.readable, .ok 1128351299, .ok [⟨.table, "cafleet_database"⟩],
@@ -45,8 +45,8 @@ private def baseHost : CommonHost := {
     fleets := [{ id := 1, name := "review", createdAt := wallTime.stamp, director := some 1 }]
     members := [⟨1, 1, "director", wallTime.stamp, "active"⟩,
       ⟨2, 1, "worker", wallTime.stamp, "active"⟩]
-    placements := [⟨1, "review", "/a", "tmux", "codex", wallTime.stamp, 0, "left",
-      some "@0", some "director", some "%0"⟩, ⟨2, "review", "/a", "tmux", "codex", wallTime.stamp, 1,
+    placements := [⟨1, "review", "/a", "tmux", "codex", 0, "left",
+      some "@0", some "director", some "%0"⟩, ⟨2, "review", "/a", "tmux", "codex", 1,
       "left", some "@1", some "review", some "%1"⟩]
     runs := [⟨2, generation, "runner", [.text "registered", .text "/cafleet.db", .text "started"]⟩] }
   runtime := [⟨activeRun, [], [], [], []⟩] }
@@ -266,8 +266,8 @@ private def checkTerminalAcceptedDispatch : IO Unit := do
   let result ← invokeDispatch host "echo fixture" (.error "unexpected runner exchange") none
   let text ← utf8 result.stdout
   expectExact "a terminal run still presents the historical accepted delivery"
-    (result.exitCode, result.missingEvidence, text.contains "\"input_id\":42", text.contains "\"status\":\"submitted\"")
-    (0, none, true, true)
+    (result.exitCode, result.missingEvidence, text)
+    (0, none, "{\"member_id\":2,\"pane_id\":\"%1\",\"input_id\":42,\"delivery\":{\"status\":\"submitted\",\"method\":\"profile\",\"reason\":null}}\n")
   expectExact "historical success sends no runner request or receipt commit"
     (submittedToRunner result, committedReceipt result, result.runtime.flatMap (·.inputs))
     (false, false, [accepted])
@@ -407,7 +407,7 @@ private def checkExecDelivery : IO Unit := do
     ⟨.accepted, .submitted, none, some 42, some ⟨.submitted, some .profile, none⟩⟩
   let queuedReply : Control.Submission :=
     ⟨.queued, .zeroBytes, some "composer_busy", some 42, some ⟨.queued, none, some "composer_busy"⟩⟩
-  let receiptHeader := "{\"member_id\":2,\"pane_id\":\"%1\",\"coding_agent\":\"codex\",\"command\":\"echo fixture\",\"input_id\":42,\"delivery\":"
+  let receiptHeader := "{\"member_id\":2,\"pane_id\":\"%1\",\"coding_agent\":\"codex\",\"input_id\":42,\"delivery\":"
   for (receipt, reply, delivery) in [
       (accepted, submittedReply, "{\"status\":\"submitted\",\"method\":\"profile\",\"reason\":null}"),
       (queued, queuedReply, "{\"status\":\"queued\",\"method\":null,\"reason\":\"composer_busy\"}")] do

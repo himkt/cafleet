@@ -421,6 +421,36 @@ private def checkIndentedWordFit : IO Unit := do
 
 #eval checkIndentedWordFit
 
+private def checkGoalToolArguments : IO Unit := do
+  let session : Extension.Session := ⟨"storage", "server", "session"⟩
+  let context : Extension.ToolContext := ⟨"agent", "message", "call", "/record", []⟩
+  let host : Extension.HostEvidence := fun request _ =>
+    match request with
+    | .readExecutable _ => .bytes "/cafleet\n".toUTF8
+    | .run .. => .process 0 "{\"kind\":\"member\"}" "" none
+    | _ => .done
+  for tool in [Extension.Tool.status, .progress, .complete] do
+    for (source, selector) in [
+        ("{\"director_id\":17}", []),
+        ("{\"director_id\":17,\"database_url\":\"sqlite:goal.db\"}", ["--database-url", "sqlite:goal.db"])] do
+      let result := Extension.step {} (.tool session tool context source) host
+      expectDecision s!"{tool.name} verifies the Director with the selected database"
+        result.effects [
+          .request (.permission "session" "agent" "message" "call" "cafleet" [tool.name]),
+          .request (.readExecutable "/record"),
+          .request (.checkExecutable "/cafleet"),
+          .request (.run "/cafleet" (selector ++ ["member", "show", "17", "--json"]) [] 10000)]
+    for source in ["{}", "{\"director_id\":\"17\"}", "{\"director_id\":17,\"database_url\":null}",
+        "{\"director_id\":17,\"note\":\"step\"}", "{\"director_id\":17,\"summary\":\"done\"}"] do
+      let result := Extension.step {} (.tool session tool context source) host
+      let rejected := match result.outcome with
+        | .error _ => true
+        | _ => false
+      expectExact s!"{tool.name} rejects {source} before authorization" (rejected, result.effects.isEmpty)
+        (true, true)
+
+#eval checkGoalToolArguments
+
 private def checkExtension : IO Unit := do
   let session : Extension.Session := ⟨"storage", "server", "session"⟩
   let key := ("storage", "goal/session")
@@ -1165,7 +1195,7 @@ private def checkRuntimeReferencePlanning : IO Unit := do
   let fleet := limit - 3
   let recipient := limit - 4
   let messageId := limit - 5
-  let run : Events.Run := ⟨eventOwner, sender, fleet, recipient, "codex", some "0.177.3", .running, none, none⟩
+  let run : Events.Run := ⟨eventOwner, sender, fleet, recipient, "codex", some "0.177.3", .running, none, none, none⟩
   let context : Events.Context := ⟨eventOwner, database, .live,
     ⟨fleet, fleet, recipient, true, true, true⟩, [], .ok database.canonicalPath, ⟨limit, 1, messageId⟩⟩
   let stamp := "2026-02-03T01:02:00+00:00"

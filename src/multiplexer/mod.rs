@@ -474,8 +474,6 @@ pub(crate) trait Multiplexer {
     /// pane.
     fn pane_process(&self, pane: &str) -> Result<Option<i64>, MultiplexerError>;
 
-    fn rename_window(&self, window_id: &str, name: &str) -> Result<(), MultiplexerError>;
-
     /// The current name of `window_id` on the targeted server; an empty name is valid.
     fn window_name(&self, window_id: &str) -> Result<String, MultiplexerError>;
 
@@ -775,19 +773,6 @@ impl PressKeys {
         Ok(Self(parsed))
     }
 
-    pub(crate) fn canonical(&self) -> Vec<String> {
-        self.0
-            .iter()
-            .map(|key| match key {
-                PressKey::Literal(byte) => char::from(*byte).to_string(),
-                PressKey::Named(named) => named.0.into(),
-                PressKey::Function(n) => format!("F{n}"),
-                PressKey::Control(byte) => format!("Ctrl+{}", char::from(*byte)),
-                PressKey::ShiftTab => "Shift+Tab".into(),
-            })
-            .collect()
-    }
-
     pub(super) fn tmux_arguments(&self) -> Vec<String> {
         self.0
             .iter()
@@ -918,10 +903,6 @@ mod tests {
             "A a + - ; space ESCAPE Enter Tab backspace Up f12 CTRL+A Shift+Tab",
         ))
         .unwrap();
-        assert_eq!(
-            keys.canonical(),
-            words("A a + - ; Space Escape Enter Tab Backspace Up F12 Ctrl+a Shift+Tab")
-        );
         let cases = [
             (
                 "tmux",

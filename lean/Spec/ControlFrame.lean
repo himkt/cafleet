@@ -89,9 +89,9 @@ private def hex (length : Nat) (value : String) : Bool :=
   value.utf8ByteSize == length && value.toList.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'f'))
 
 private def verifyVersion (root : Fields) : Except String Unit :=
-  match read root "protocol_version" (nat 1 1) with
+  match read root "protocol_version" (nat 2 2) with
   | .ok _ => pure ()
-  | .error _ => throw "control frame requires integer protocol_version 1"
+  | .error _ => throw "control frame requires integer protocol_version 2"
 
 private def decodeBody (bytes : ByteArray) (request : Bool) : Except String Fields := do
   let (body, rest) ← splitFrame bytes
@@ -102,7 +102,7 @@ private def decodeBody (bytes : ByteArray) (request : Bool) : Except String Fiel
         "malformed control request object"
       else "malformed or duplicate control JSON fields")
   let root ← (fields value).mapError (fun reason =>
-    if request then reason else "control frame requires integer protocol_version 1")
+    if request then reason else "control frame requires integer protocol_version 2")
   verifyVersion root
   return root
 
@@ -193,12 +193,10 @@ private def verifyInputRequest (entries : Fields) (identity : Identity) (kind : 
   let expiration ← read entries "expires_at_mono_ns" (nat 1 maxWord)
   match kind with
   | "submit_prompt" | "submit_exec" =>
-    exact entries (common ++ ["operation_key", "input_kind", "literal"])
+    exact entries (common ++ ["operation_key", "literal"])
     verifyOperationKey entries
     let literal ← read entries "literal" text
     require (nonblank literal && noControls literal) "valid single-line input literal required"
-    let expected := if kind == "submit_prompt" then "prompt" else "exec"
-    require ((← read entries "input_kind" text) == expected) "control input kind must match the operation"
   | "permission_inspect" =>
     exact entries (common ++ ["interaction_id", "event_id", "director_member_id"])
     let _ ← read entries "interaction_id" id
@@ -430,17 +428,14 @@ private def matchesId (entries : Fields) (name : String) (expected : Nat) : Exce
 
 private def verifyReceiptResult (request : Request) (value : Value) : Except String Unit := do
   let entries ← fields value
-  exact entries ["status", "input_id", "submission"]
+  exact entries ["status", "input_id"]
   let state ← read entries "status" (choose ["missing", "present", "retired", "settled"])
   let input ← read entries "input_id" (nullable id)
-  let submission ← read entries "submission" (nullable decodeSubmission)
-  match ← read request.fields "action" text, state, input, submission with
-  | "query", "missing", none, none => pure ()
-  | "query", "present", some id, some submission =>
-    require (submission.inputId == some id) "receipt input identity mismatch"
-  | "retire", "retired", some id, none | "reconcile", "settled", some id, none =>
+  match ← read request.fields "action" text, state, input with
+  | "query", "missing", none | "query", "present", some _ => pure ()
+  | "retire", "retired", some id | "reconcile", "settled", some id =>
     matchesId request.fields "input_id" id
-  | _, _, _, _ => throw "control reply kind or request identity mismatch"
+  | _, _, _ => throw "control reply kind or request identity mismatch"
 
 private def responseAnswer (entries : Fields) : Except String AnswerKey := do
   let decision ← read entries "decision" (nullable (choose decisions))
@@ -488,7 +483,7 @@ private def verifyInspection (request : Request) (value : Value) : Except String
   ordered entries ["event_id", "message_id", "member_id", "fleet_id", "director_member_id", "run_id",
     "owner_epoch", "interaction_id", "episode_seq", "classification", "visibility", "backend", "native_version",
     "answer_rule_id", "answer_capability", "capability_reason", "supported_decisions", "supported_choices",
-    "request_token", "output_seq", "evidence", "missing_evidence"]
+    "request_token", "output_seq", "evidence"]
   for (name, expected) in [("member_id", request.identity.memberId), ("fleet_id", request.identity.fleetId),
     ("director_member_id", request.identity.directorId), ("run_id", request.identity.runId),
     ("owner_epoch", request.identity.ownerEpoch), ("event_id", ← read request.fields "event_id" id),
@@ -512,11 +507,6 @@ private def verifyInspection (request : Request) (value : Value) : Except String
   let token ← read entries "request_token" (nullable text)
   require (token.all (hex 64)) "a lowercase 64-hex request token is required"
   let outputSeq ← read entries "output_seq" word
-  let facts := ["operation", "arguments", "cwd", "environment", "targets", "effects", "choice_scope"]
-  let missing ← read entries "missing_evidence" (fun value => array value >>= (·.mapM (choose facts)))
-  require (facts.filter missing.contains == missing && (classification != some "question" || missing.isEmpty) &&
-    (classification != some "permission_request" || missing == facts))
-    "control inspection missing-evidence order mismatch"
   let evidence ← read entries "evidence" (Events.decodeEvidence backend)
   require (evidence.nativeVersion == version) "control inspection native version mismatch"
   require (evidence.screenSeq.toNat == outputSeq) "permission inspection evidence identity mismatch"

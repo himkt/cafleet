@@ -230,7 +230,7 @@ private def configureDatabase (path : String) (mode : DatabaseOpenMode)
   if let .error cause := observed.preflightInspect then
     return .error s!"cannot inspect database at '{path}': {cause}"
   if let .absent := observed.preflight then return .ok .absent
-  request "open database for read-only preflight" [Storage.plainFilename path]
+  request "open database for read-only preflight" [Config.sqliteFilename path]
   if let .error cause := observed.preflightOpen then
     return .error s!"failed to open database at '{path}': {cause}"
   if let .error cause ← configureDatabase path .readOnly observed.preflightPragmas then

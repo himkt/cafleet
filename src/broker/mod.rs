@@ -86,9 +86,8 @@ pub(crate) struct Placement {
     pub(crate) mux_server: String,
 }
 
-/// The `member_placements` columns [`Placement::from_row`] reads, in order, for the `p` alias.
-pub(crate) const PLACEMENT_COLUMNS: &str = "p.backend, p.mux_session, p.mux_window_id, p.mux_window_name, p.window_ordinal, p.column_side, p.mux_pane_id, p.coding_agent, p.created_at, p.mux_server";
-pub(crate) const PLACEMENT_COLUMN_COUNT: usize = 10;
+/// The columns [`Placement::from_row`] reads from placement `p` and member `m`.
+pub(crate) const PLACEMENT_COLUMNS: &str = "p.backend, p.mux_session, p.mux_window_id, p.mux_window_name, p.window_ordinal, p.column_side, p.mux_pane_id, p.coding_agent, m.registered_at, p.mux_server";
 
 impl Placement {
     pub(crate) fn from_row(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Self> {
@@ -108,7 +107,7 @@ impl Placement {
                 "member_placements.coding_agent",
                 |name| crate::coding_agent::coding_agent(name).is_some(),
             )?,
-            created_at: row.get(offset + 8)?,
+            created_at: column(row, offset + 8, "members.registered_at")?,
             mux_server: column(row, offset + 9, "member_placements.mux_server")?,
         };
         let present = placement.mux_pane_id.is_some();
@@ -159,13 +158,6 @@ pub(crate) struct MemberRecord {
     pub(crate) kind: MemberKind,
     pub(crate) placement: Placement,
     pub(crate) runtime: Option<crate::broker::runtime::RuntimeSnapshot>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct MemberActivity {
-    pub(crate) member: MemberRecord,
-    pub(crate) last_sent: Option<String>,
-    pub(crate) last_recv: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,16 +233,25 @@ mod tests {
         let mut conn = initialized_memory_conn();
         let read = |conn: &rusqlite::Connection, member| {
             conn.query_row(
-                &format!("SELECT {PLACEMENT_COLUMNS} FROM member_placements p WHERE member_id=?1"),
+                &format!(
+                    "SELECT {PLACEMENT_COLUMNS} FROM member_placements p
+                     JOIN members m USING (member_id) WHERE p.member_id=?1"
+                ),
                 [member],
                 |row| Placement::from_row(row, 0),
             )
             .map_err(CafleetError::from)
         };
-        let (_, control) = create_fleet_fixture(&mut conn, "decode controls");
+        let (fleet, control) = create_fleet_fixture(&mut conn, "decode controls");
+        let stamp = "registered-λ\r\n";
+        conn.execute(
+            "UPDATE members SET registered_at=?1 WHERE member_id=?2",
+            (stamp, control),
+        )
+        .unwrap();
         conn.execute(
             "UPDATE member_placements SET mux_session='session-λ', mux_window_id='@4',
-             mux_window_name='window-λ', mux_pane_id='%5', mux_server='/tmp/server-λ'
+             mux_window_name='', mux_pane_id='%5', mux_server='/tmp/server-λ'
              WHERE member_id=?1",
             [control],
         )
@@ -267,10 +268,18 @@ mod tests {
             (
                 "session-λ",
                 Some("@4"),
-                Some("window-λ"),
+                Some(""),
                 Some("%5"),
                 "/tmp/server-λ",
             )
+        );
+        assert_eq!(expected.created_at, stamp);
+        assert_eq!(
+            super::get_member(&conn, control, fleet)
+                .unwrap()
+                .unwrap()
+                .placement,
+            expected
         );
         conn.execute(
             "UPDATE member_placements SET mux_window_id=NULL, mux_window_name=NULL,
@@ -282,6 +291,13 @@ mod tests {
         expected.mux_window_name = None;
         expected.mux_pane_id = None;
         assert_eq!(read(&conn, control).unwrap(), expected);
+        assert_eq!(
+            super::get_member(&conn, control, fleet)
+                .unwrap()
+                .unwrap()
+                .placement,
+            expected
+        );
         conn.execute_batch(
             "PRAGMA ignore_check_constraints=ON;
              UPDATE member_placements SET mux_window_id='@4', mux_window_name='window-λ'
@@ -294,25 +310,24 @@ mod tests {
             Err(CafleetError::InvalidStoredValue { field, .. }) if field == "member_placements.pane"
         ));
 
-        for field in [
-            "backend",
-            "coding_agent",
-            "mux_session",
-            "mux_window_id",
-            "mux_window_name",
-            "mux_pane_id",
-            "mux_server",
+        for (table, field) in [
+            ("member_placements", "backend"),
+            ("member_placements", "coding_agent"),
+            ("member_placements", "mux_session"),
+            ("member_placements", "mux_window_id"),
+            ("member_placements", "mux_window_name"),
+            ("member_placements", "mux_pane_id"),
+            ("member_placements", "mux_server"),
+            ("members", "registered_at"),
         ] {
             let (_, member) = create_fleet_fixture(&mut conn, field);
             conn.execute(
-                &format!(
-                    "UPDATE member_placements SET {field}=CAST(X'FF' AS TEXT) WHERE member_id=?1"
-                ),
+                &format!("UPDATE {table} SET {field}=CAST(X'FF' AS TEXT) WHERE member_id=?1"),
                 [member],
             )
             .unwrap();
             let error = read(&conn, member).unwrap_err();
-            let expected = format!("member_placements.{field}");
+            let expected = format!("{table}.{field}");
             assert!(
                 matches!(&error, CafleetError::InvalidStoredValue { field, .. } if field == &expected),
                 "{expected}: {error}"

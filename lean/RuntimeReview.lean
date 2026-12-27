@@ -10,7 +10,9 @@ private def reviewOwner : Lifecycle.Ownership :=
     ⟨1, 6⟩, ⟨1, 7⟩, "runner"⟩
 
 private def reviewRun : Events.Run :=
-  ⟨reviewOwner, 2, 1, 1, "codex", some "0.177.3", .running, none, none⟩
+  { owner := reviewOwner, memberId := 2, fleetId := 1, directorId := 1, backend := "codex"
+    nativeVersion := some "0.177.3", status := .running, endedAt := none, exitCode := none
+    recoveryOriginStatus := none }
 
 private def reviewRuntime : Events.State :=
   ⟨reviewRun, [], [], [], []⟩
@@ -98,6 +100,42 @@ private def checkDiagnosticExtrema : IO Unit := do
       (persisted.map (·.item)) [⟨"writer", "retry", 2, stamp "01", stamp "03"⟩, ⟨"writer", "other", 1, stamp "02", stamp "02"⟩]
 
 #eval checkDiagnosticExtrema
+
+private def checkRecoveryKeepsTerminalOrigin : IO Unit := do
+  let recover := Runtime.Scenario.recover 7 100
+  let wall := reviewTime.stamp
+  let context (owner : Lifecycle.Ownership) : Events.Context :=
+    ⟨owner, owner.database, .recovery, ⟨1, 1, 1, true, true, true⟩, [],
+      .ok owner.database.canonicalPath, ⟨1, 1, 1⟩⟩
+  let takeOver (state : Runtime.State) (path : Lifecycle.RuntimePathEvidence) (now : Nat) := do
+    let owner := state.durable.run.owner
+    let evidence : Runtime.RecoveryEvidence :=
+      ⟨context owner, path, .absent, none, false, true, ⟨owner.process.pid + 1, "reconciler"⟩,
+        [], now, wall, .ok (), some path⟩
+    succeed "take over terminal run without a recorded exit event"
+      (Runtime.step recover state ⟨now, wall, .recover evidence⟩)
+  let durable := { reviewRuntime with run := { reviewRun with status := .exited, exitCode := some 7 } }
+  let start ← succeed "open exited run for recovery" (Runtime.initial recover durable 0 false [])
+  let (interrupted, _) ← takeOver start .pinnedAcquired 1
+  expectExact "locked takeover persists the status and original exit"
+    (interrupted.durable.run.status, interrupted.durable.run.recoveryOriginStatus)
+    (.recovering, some .exited)
+  let reloaded ← succeed "fresh recovery opens the durable intermediate state"
+    (Runtime.initial recover interrupted.durable 2 false [])
+  let (locked, _) ← takeOver reloaded .pinnedAcquired 3
+  let (completed, _) ← succeed "finish locked recovery without publishing a loss"
+    (Runtime.step recover locked
+      ⟨4, wall, .advanceRecovery (context locked.durable.run.owner) none (.ok ())⟩)
+  let path := Lifecycle.RuntimePathEvidence.verifiedLoss .directoryMissing
+  let (databaseOnly, _) ← takeOver reloaded path 3
+  let (directDatabaseOnly, _) ← takeOver start path 1
+  for final in [completed, databaseOnly, directDatabaseOnly] do
+    expectExact "recovery preserves the exited origin and publishes no loss"
+      (final.durable.run.status, final.durable.run.recoveryOriginStatus,
+        final.durable.run.exitCode, final.durable.events.length)
+      (.exited, some .exited, some 7, 0)
+
+#eval checkRecoveryKeepsTerminalOrigin
 
 private def shutdownStart : Runtime.State :=
   { durable := reviewRuntime, phase := .live }

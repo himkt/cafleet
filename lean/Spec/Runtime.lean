@@ -109,7 +109,6 @@ structure Shutdown where
   deriving Repr
 
 structure Recovering where
-  origin : Lifecycle.RunStatus
   deadline : Nat
   target : Lifecycle.RunStatus
   remaining : List Events.EventBody
@@ -146,7 +145,6 @@ structure State where
   gapWall : Option String := none
   outer : Lifecycle.TransportInput := ⟨[], false⟩
   display : List UInt8 := []
-  originalRecoveryStatus : Option Lifecycle.RunStatus := none
   cleanupComplete : Bool := false
   cleanupDiagnostics : List String := []
   outputSeq : UInt64 := 0
@@ -965,7 +963,7 @@ private def recoverStart (state : State) (report : RecoveryEvidence) (callerDead
           return finish {state with now := report.completedAt} .liveOrUnreachable
             [probe, .recoveryTransaction bound]
         match Events.databaseOnlyRecovery state.durable ctx observed report.nextOwner
-          state.originalRecoveryStatus report.writes report.endedWall with
+          report.writes report.endedWall with
         | .error cause => return done cause
         | .ok (durable, receipts, diagnostic) =>
           let records := settleInputRows state.durable.inputs receipts report.endedWall
@@ -989,14 +987,13 @@ private def recoverStart (state : State) (report : RecoveryEvidence) (callerDead
       check report.writes.isEmpty "normal ownership takeover cannot bundle future event responses"
       let owner ← Lifecycle.takeover ctx.requestedOwner run.owner report.nextOwner action
       check (ctx.selectedDatabase == run.owner.database) "database identity changed"
-      let plan ← Events.planRecovery state.durable ctx.receipts state.originalRecoveryStatus false
-      let origin := state.originalRecoveryStatus.getD run.status
-      let after := setRun state {run with owner, status := .recovering}
+      let plan ← Events.planRecovery state.durable ctx.receipts false
+      let origin := run.recoveryOriginStatus <|> some run.status
+      let after := setRun state {run with owner, status := .recovering, recoveryOriginStatus := origin}
       let after := {
         after with
         now := report.completedAt
-        originalRecoveryStatus := some origin
-        phase := .recovering ⟨origin, bound, plan.terminal, plan.records, plan.receipts⟩
+        phase := .recovering ⟨bound, plan.terminal, plan.records, plan.receipts⟩
       }
       return (after, [probe, .acquireOwnership run.owner.runId owner.lock, .recoveryTransaction bound,
         .transferOwnership run.owner.runId owner.epoch .reconciler])
@@ -1050,7 +1047,8 @@ def initial (scenario : Scenario) (durable : Events.State) (now : Nat)
       check (config.runId == run.owner.runId && run.owner.kind == .creator &&
         run.owner.epoch == 1 && run.status == .starting && durable.events.isEmpty &&
         durable.interactions.isEmpty && durable.messages.isEmpty && durable.inputs.isEmpty &&
-        !previousCleanup && diagnostics.isEmpty && run.endedAt.isNone && run.exitCode.isNone)
+        !previousCleanup && diagnostics.isEmpty && run.endedAt.isNone && run.exitCode.isNone &&
+        run.recoveryOriginStatus.isNone)
         "creation requires a fresh run"
       pure (.creating {origin := now, creator := run.owner})
     | .attached id => do

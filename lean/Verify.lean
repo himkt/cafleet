@@ -189,9 +189,9 @@ run_cmd Elab.Command.liftTermElabM do
       original.add level first = some updated → updated.add level second = none))
 
 run_cmd Elab.Command.liftTermElabM do
-  checkTheorem `Cli.Doctor.sampleFresh_inclusive (← `(
+  checkTheorem `DirectorStatus.freshAt_inclusive (← `(
     ∀ (now : Int) (stamp : String), Storage.parseAgeTimestamp stamp = .ok (now - 5000000000) →
-      Cli.Doctor.sampleFresh now stamp = .ok true))
+      DirectorStatus.freshAt now stamp = .ok true))
 
 open Config in
 run_cmd Elab.Command.liftTermElabM do
