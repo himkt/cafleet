@@ -44,26 +44,22 @@ trap 'rm -rf "$out"' EXIT
 out=$(realpath "$out")
 mkdir "$out/lean"
 cp SPEC.md "$out/"
-cp -R lean/Spec.lean lean/Spec lean/lakefile.lean lean/check "$out/lean/"
+cp -R lean/Spec lean/*.lean "$out/lean/"
 
 sh -eu -c '
   cd -P "$1"
   lake build Spec
   if [ "$2" = index ]; then
-    lake env lean -DwarningAsError=true check/GuideIndex.lean
+    lake env lean -DwarningAsError=true GuideIndex.lean
     exit
   fi
 
-  lake env lean -DwarningAsError=true check/Imports.lean
-  lake env lean -DwarningAsError=true check/Verify.lean
-  lake env lean -DwarningAsError=true check/InputReview.lean
-  lake env lean -DwarningAsError=true check/InteractionReview.lean
-  lake env lean -DwarningAsError=true check/RuntimeReview.lean
-  lake env lean -DwarningAsError=true check/MemberReview.lean
-  lake env lean -DwarningAsError=true check/ControlReview.lean
-  lake env lean -DwarningAsError=true check/DatabaseReview.lean
-  lake env lean -DwarningAsError=true check/AuthorityReview.lean
-  lake env lean -DwarningAsError=true --run check/Mutations.lean
+  lake env lean -DwarningAsError=true Verify.lean
+  lake build ReviewSupport
+  for review in *Review.lean; do
+    lake env lean -DwarningAsError=true "$review"
+  done
+  lake env lean -DwarningAsError=true --run Mutations.lean
 ' sh "$out/lean" "$usage_mode"
 '''
 

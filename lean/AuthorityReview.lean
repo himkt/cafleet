@@ -1,13 +1,7 @@
 import Spec.Conformance
+import ReviewSupport
 
-private def expect [BEq α] [Repr α] (label : String) (actual expected : α) : IO Unit :=
-  unless actual == expected do
-    throw <| IO.userError s!"{label}: expected {repr expected}, got {repr actual}"
-
-private def succeed (label : String) (value : Except String α) : IO α :=
-  match value with
-  | .ok result => pure result
-  | .error cause => throw <| IO.userError s!"{label}: {cause}"
+open ReviewSupport
 
 private def responseCommands (changes : List Agent.Transition) : List (List String) :=
   changes.flatMap fun change => change.effects.filterMap fun
@@ -46,19 +40,19 @@ private def checkInheritedAuthority : IO Unit := do
     | throw <| IO.userError "the successful event show must verify exactly one pending action"
   let some actual := pending.verified
     | throw <| IO.userError "the event show did not verify the proposed event"
-  expect "verified event has the exact inspection command" actual.inspectArgv inspect
+  expectDecision "verified event has the exact inspection command" actual.inspectArgv inspect
   let some [authorized] := Conformance.agentTrace verified.successor [turn]
     | throw <| IO.userError "the checked inherited start must authorize a correlated decision"
   let response := ["cafleet", "permission", "respond", "3", "--event-id", "27", "--from-member-id", "11",
     "--expected-run-id", "9", "--expected-owner-epoch", "4", "--request-token", token,
     "--decision", "allow", "--json"]
-  expect "the event-show-backed decision produces its exact response command" (responseCommands [authorized]) [response]
+  expectDecision "the event-show-backed decision produces its exact response command" (responseCommands [authorized]) [response]
   let moved := eventShow.replace "\"message_id\":42" "\"message_id\":43"
   let movedHost := { host with
     reply := fun request => if request == expectedShow then .process 0 moved ""
       else .unavailable "unexpected event show" }
   let rechecked := Agent.receive verified.successor (.advance key approval) movedHost
-  expect "inherited authority rechecks the compact receipt association before responding"
+  expectDecision "inherited authority rechecks the compact receipt association before responding"
     (responseCommands [rechecked]) []
   let forgedEvent : Agent.VerifiedEvent := {
     proposal := actual.proposal, kind := "permission_requested", run := 9, ownerEpoch := 4
@@ -67,7 +61,7 @@ private def checkInheritedAuthority : IO Unit := do
     proposal := actual.proposal, verified := some forgedEvent, stage := .verified }] }
   let unchecked := Conformance.agentTrace forged [turn]
   let direct := Agent.receive forged (.advance key approval) host
-  expect "an impossible inherited verified event cannot start a trace or emit a response command"
+  expectDecision "an impossible inherited verified event cannot start a trace or emit a response command"
     (unchecked.isNone, responseCommands (unchecked.getD []), responseCommands [direct],
       direct.successor.pending.any (fun pending => pending.stage == .decision))
     (true, [], [], false)
@@ -91,27 +85,27 @@ private def checkControlSocketClient : IO Unit := do
       ("EOF midway through a control header", "truncated control frame",
         [connected, written, ⟨3, .read (.bytes (ByteArray.mk #[0, 0]))⟩, ⟨4, .read .eof⟩])] do
     match Runtime.ControlSocket.clientExchange false socketFrame 10 samples with
-    | .error cause => expect label cause expected
+    | .error cause => expectDecision label cause expected
     | .ok _ => throw <| IO.userError s!"{label}: control client accepted the incomplete exchange"
   let reply ← succeed "complete control reply" (Runtime.ControlSocket.clientExchange false socketFrame 10
     [connected, written, ⟨3, .read (.bytes socketFrame)⟩])
   let some reply := reply | throw <| IO.userError "a complete control reply must be returned"
-  expect "client returns the exact full frame and completion time" (reply.frame.data, reply.repliedAt) (socketFrame.data, 3)
+  expectDecision "client returns the exact full frame and completion time" (reply.frame.data, reply.repliedAt) (socketFrame.data, 3)
 
 private def checkControlSocketServer : IO Unit := do
   let requests (count : Nat) := (List.replicate count socketFrame).foldl (· ++ ·) ByteArray.empty
   let atLimit := Runtime.ControlSocket.serverStep {} (.poll 1 (.bytes (requests 16)) .wouldBlock)
-  expect "exactly 16 requests are admitted in one tick" (atLimit.admitted.map (·.frame.data), atLimit.diagnostic)
+  expectDecision "exactly 16 requests are admitted in one tick" (atLimit.admitted.map (·.frame.data), atLimit.diagnostic)
     (List.replicate 16 socketFrame.data, none)
   let over := Runtime.ControlSocket.serverStep {} (.poll 1 (.bytes (requests 17)) .wouldBlock)
-  expect "the 17th request causes the tick to fail before admitting requests"
+  expectDecision "the 17th request causes the tick to fail before admitting requests"
     (over.admitted.length, over.diagnostic) (0, some "too many control requests per tick")
   let maximum := frameBytes (ByteArray.mk (Array.replicate 65536 32))
   let buffered := Runtime.ControlSocket.serverStep {} (.queueReply maximum .wouldBlock)
-  expect "a full-sized framed reply fits the empty buffer"
+  expectDecision "a full-sized framed reply fits the empty buffer"
     (buffered.state.output.size, buffered.diagnostic) (65540, none)
   let overflow := Runtime.ControlSocket.serverStep buffered.state (.queueReply socketFrame .wouldBlock)
-  expect "another reply cannot append to a full control buffer"
+  expectDecision "another reply cannot append to a full control buffer"
     (overflow.state.output.size, overflow.diagnostic) (65540, some "control reply buffer is full")
 
 #eval checkControlSocketClient
@@ -178,7 +172,7 @@ private def checkRawHealthExchange : IO Unit := do
   let .result observed := accepted.reply | throw <| IO.userError "health must return its result object"
   let canonical ← succeed "canonical accepted health result" (Wire.canonical observed)
   let expected ← succeed "canonical expected health result" (Wire.parseOrdered result >>= Wire.canonical)
-  expect "raw health returns the exact observed value" canonical expected
+  expectDecision "raw health returns the exact observed value" canonical expected
   let duplicate := reply.replace "\"pid\":5" "\"pid\":5,\"pid\":5"
   rejectExchange "duplicate nested health member" controlRun health
     { wire with reply := frameBytes duplicate.toUTF8 }
@@ -221,7 +215,7 @@ private def checkRawReceiptExchange : IO Unit := do
     (ControlExchange.run controlRun service (framedExchange wire))
   let _ ← succeed "degraded runner can replay the same receipt query"
     (ControlExchange.run { controlRun with status := .degraded } service (framedExchange wire))
-  expect "receiver deadline caps the exact runtime query budget" accepted.receiverDeadline 5001000000
+  expectDecision "receiver deadline caps the exact runtime query budget" accepted.receiverDeadline 5001000000
   let duplicate := reply.replace "\"input_id\":null" "\"input_id\":null,\"input_id\":null"
   rejectExchange "duplicate nested receipt field" controlRun service { wire with reply := frameBytes duplicate.toUTF8 }
   rejectExchange "receiver at exact monotonic expiration" controlRun service
@@ -281,11 +275,11 @@ private def checkConflictingSubmission : IO Unit := do
     (Runner.Checked.run prior [(turn, [])])
   let before := prior.planning.runner
   let after := next.planning.runner
-  expect "conflict preserves the original ready receipt and FIFO"
+  expectDecision "conflict preserves the original ready receipt and FIFO"
     (after.input.receipts, after.input.fifo) (before.input.receipts, before.input.fifo)
-  expect "conflict emits no new receipt or PTY request"
+  expectDecision "conflict emits no new receipt or PTY request"
     (effects.any fun | .request .. => true | _ => false) false
-  expect "conflict records no PTY writes" after.writes before.writes
+  expectDecision "conflict records no PTY writes" after.writes before.writes
   let wire := { original with
     request := frameBytes (request.replace "\"hello\"" "\"changed\"").toUTF8
     reply := frameBytes r#"{"protocol_version":1,"error":"conflicting input operation key reuse"}"#.toUTF8
@@ -295,7 +289,7 @@ private def checkConflictingSubmission : IO Unit := do
   let result ← succeed "conflicting key returns its exact remote error"
     (ControlExchange.run controlRun service (framedExchange wire))
   let .remoteError cause := result.reply | throw <| IO.userError "conflicting key must return a remote error"
-  expect "remote conflict text" cause "conflicting input operation key reuse"
+  expectDecision "remote conflict text" cause "conflicting input operation key reuse"
   rejectExchange "conflict cannot substitute a different remote error" controlRun service
     { wire with reply := frameBytes r#"{"protocol_version":1,"error":"different error"}"#.toUTF8 }
 
@@ -356,7 +350,7 @@ private def checkDegradedSubmission : IO Unit := do
   rejectExchange "degraded runner cannot admit a new durable queued receipt" degraded
     (.runner scenario [] [] [(queued, [])]) wire
 
-private def checkSplitControlOrdering (requestEarly : Bool) : IO Unit := do
+private def checkSplitControlOrdering : IO Unit := do
   let (scenario, queued, _, wire) ← rawQueuedSubmission
   let [reply] := queued.replies | throw <| IO.userError "expected the original queue insertion reply"
   let .receipt (.insert identity .deferred metadata) := reply.request
@@ -381,12 +375,11 @@ private def checkSplitControlOrdering (requestEarly : Bool) : IO Unit := do
   let service : ControlExchange.Service := .runner scenario [] [] [(turn, [])]
   let _ ← succeed "split request and reply follow cumulative accepted socket writes"
     (ControlExchange.run controlRun service exchange)
-  let (label, samples) := if requestEarly then
-    ("server read three request bytes before the client wrote them", client 1 2400000)
-  else
-    ("client read three reply bytes before the intermediate server flush", client 3 2200000)
-  if (ControlExchange.run controlRun service { exchange with client := samples }).isOk then
-    throw <| IO.userError label
+  for (label, samples) in [
+      ("server read three request bytes before the client wrote them", client 1 2400000),
+      ("client read three reply bytes before the intermediate server flush", client 3 2200000)] do
+    if (ControlExchange.run controlRun service { exchange with client := samples }).isOk then
+      throw <| IO.userError label
 
 private def checkRawShutdownExchange : IO Unit := do
   let prepared := { controlRun with status := .prepared }
@@ -400,7 +393,7 @@ private def checkRawShutdownExchange : IO Unit := do
     (ControlExchange.checkShutdown prepared evidence (framedExchange wire))
   let .complete := completed.cleanupState
     | throw <| IO.userError "confirmed cleanup must decode as complete"
-  expect "no-child cleanup reports null native status and no diagnostics"
+  expectDecision "no-child cleanup reports null native status and no diagnostics"
     (completed.nativeExit.isNone, completed.diagnostics) (true, [])
   let incomplete : ControlExchange.Shutdown :=
     { evidence with outcome := ⟨none, .incomplete, []⟩ }
@@ -409,7 +402,7 @@ private def checkRawShutdownExchange : IO Unit := do
     (ControlExchange.checkShutdown prepared incomplete (framedExchange unfinished))
   let .incomplete := received.cleanupState
     | throw <| IO.userError "empty diagnostics cannot establish complete cleanup"
-  expect "incomplete observation has no diagnostics and no native exit"
+  expectDecision "incomplete observation has no diagnostics and no native exit"
     (received.diagnostics, received.nativeExit.isNone) ([], true)
   rejectExchange "complete reply cannot substitute for an incomplete cleanup" prepared (.shutdown incomplete) wire
   rejectExchange "complete cleanup claim requires a committed cleanup" prepared
@@ -456,5 +449,4 @@ private def checkRawPermissionExchange : IO Unit := do
 #eval checkRawRunnerBackend
 #eval checkRawShutdownExchange
 #eval checkDegradedSubmission
-#eval checkSplitControlOrdering true
-#eval checkSplitControlOrdering false
+#eval checkSplitControlOrdering
