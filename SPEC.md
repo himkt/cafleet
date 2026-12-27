@@ -1225,7 +1225,7 @@ Group occurrences by run, source and message. Index recent diagnostics by run an
 
 ## 9. Testing strategy
 
-Use the [Lean checks](lean/check/) to verify the contracts. Test each implementation independently against the observable behavior described here. The [testing guide](docs/docs/contributing.md) covers the execution environments and observed effects.
+Run `mise //:proof` to verify the Lean contracts. Test each implementation independently against the observable behavior described here. The [testing guide](docs/docs/contributing.md) covers the execution environments and observed effects.
 
 ### 9.1 Conformance levels
 
@@ -1244,7 +1244,7 @@ Hold a separate reader transaction through a busy commit. Verify that accounting
 
 #### Safety proofs
 
-The [obligation checker](lean/check/Verify.lean) pairs theorem names with independent statements. The input and message histories use different event orders. The projection results below connect them to runner histories.
+The [obligation checker](lean/Verify.lean) pairs theorem names with independent statements. The input and message histories use different event orders. The projection results below connect them to runner histories.
 
 ##### Safety of complete histories
 

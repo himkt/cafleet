@@ -1,21 +1,10 @@
 import Spec.Runner.Deferred
 import Spec.Runner.Submission
 import Spec.Cli.Control
+import ReviewSupport
 
 open Runner
-open Runner.DeferredWitness
-
-private def succeed (label : String) (result : Except String α) : IO α :=
-  match result with
-  | .ok value => pure value
-  | .error cause => throw <| IO.userError s!"{label}: {cause}"
-
-private def require (label : String) (condition : Bool) : IO Unit :=
-  unless condition do throw <| IO.userError label
-
-private def expect [DecidableEq α] [Repr α] (label : String) (actual expected : α) : IO Unit :=
-  unless actual = expected do
-    throw <| IO.userError s!"{label}: expected {repr expected}, got {repr actual}"
+open Runner.DeferredWitness ReviewSupport
 
 private def rows (state : State) : List Input.Row :=
   state.input.receipts.map (·.row)
@@ -64,13 +53,8 @@ private def withResponse (turn : Turn) (response : Response) : Turn :=
 
 private def rejected (label : String) (state : State) (turn : Turn) : IO Unit :=
   match Runner.evaluate state turn with
-  | .error cause => expect label cause "inadmissible runner turn"
+  | .error cause => expectExact label cause "inadmissible runner turn"
   | .ok (_, effects) => throw <| IO.userError s!"{label}: runner accepted {repr effects}"
-
-private def fixtureItem (items : List α) (index : Nat) : IO α :=
-  match items[index]? with
-  | some item => pure item
-  | none => throw <| IO.userError s!"review fixture is missing item {index}"
 
 private def observedFrame (state : State) (turn : Turn) (now : Nat) (frame : List UInt8) : Turn :=
   let (terminal, _) := Terminal.feed state.terminal ⟨frame.toArray⟩
@@ -122,7 +106,7 @@ private def checkReceiptMetadata : IO Unit := do
   rejected "dropping the selected method changes the insertion request" opening
     { intake with replies := [{ insert with request := .receipt (.insert identity .immediate {}) }] }
   let (bound, _) ← evaluate "receipt metadata: commit the native selection" opening intake
-  expect "the inserted row retains the native method"
+  expectExact "the inserted row retains the native method"
     (bound.input.receipts.map fun entry => (entry.row, entry.metadata)) [(.inProgress, metadata)]
   let prior ← prefixState "receipt metadata: native submission before record" nativeSubmission 5
   let record ← fixtureItem nativeSubmission.turns 5
@@ -131,9 +115,9 @@ private def checkReceiptMetadata : IO Unit := do
     { record with replies := [{ recordReply with request := .receipt (.record identity .accepted {}) }] }
   let (accepted, effects) ← evaluate "receipt metadata: confirmed native result" prior record
   let row ← fixtureItem accepted.input.receipts 0
-  expect "the terminal row retains the native method and absent immediate deferral"
+  expectExact "the terminal row retains the native method and absent immediate deferral"
     (row.row, row.metadata) (.accepted, metadata)
-  expect "the result publishes the same durable selection" (publications effects)
+  expectExact "the result publishes the same durable selection" (publications effects)
     [.inputResult row.key .accepted none metadata]
 
 private def checkSupersedingMenu : IO Unit := do
@@ -144,14 +128,14 @@ private def checkSupersedingMenu : IO Unit := do
   let metadata : ReceiptMetadata := { deferred := some (turn.wallStamp, "interaction_open") }
   let requeue := Request.receipt (.record row.identity .ready metadata)
   let (next, effects) ← evaluate "superseding menu" before turn
-  expect "superseding menu: requeue the same receipt" (requests effects) [requeue]
-  expect "superseding menu: ready row" (rows next) [.ready]
-  expect "superseding menu: preserve receipt identity" (next.input.receipts.map (·.identity)) [row.identity]
-  expect "superseding menu: same FIFO head" next.input.fifo [row.key]
-  expect "superseding menu: no PTY bytes" (writes effects) []
-  expect "superseding menu: clear unused selection and store deferral metadata"
+  expectExact "superseding menu: requeue the same receipt" (requests effects) [requeue]
+  expectExact "superseding menu: ready row" (rows next) [.ready]
+  expectExact "superseding menu: preserve receipt identity" (next.input.receipts.map (·.identity)) [row.identity]
+  expectExact "superseding menu: same FIFO head" next.input.fifo [row.key]
+  expectExact "superseding menu: no PTY bytes" (writes effects) []
+  expectExact "superseding menu: clear unused selection and store deferral metadata"
     (next.input.receipts.map (·.metadata)) [metadata]
-  expect "superseding menu: publish the ready receipt"
+  expectExact "superseding menu: publish the ready receipt"
     (publications effects) [.inputResult row.key .ready (some "interaction_open") metadata]
 
 private def checkBeginRereads : IO Unit := do
@@ -166,9 +150,9 @@ private def checkBeginRereads : IO Unit := do
       ("unexpected source", .receipt (some (row.identity, .ready)) row.metadata, true),
       ("conflicting identity", .receipt (some (conflicting, .inProgress)) row.metadata, true)] do
     let (next, effects) ← succeed s!"{name} committed-begin reread" (Runner.evaluate before (withResponse turn response))
-    expect s!"{name} committed-begin reread: fencing" (headFenced next) fenced
-    expect s!"{name} committed-begin reread: no literal" (writes effects) []
-    expect s!"{name} committed-begin reread: preserve the durable branch" (rows next) [.inProgress, .ready]
+    expectExact s!"{name} committed-begin reread: fencing" (headFenced next) fenced
+    expectExact s!"{name} committed-begin reread: no literal" (writes effects) []
+    expectExact s!"{name} committed-begin reread: preserve the durable branch" (rows next) [.inProgress, .ready]
 
 private def expiredHeadRequest (entry : InputService.Entry) : Request :=
   .receipt (.deferred entry.identity (.settle .ready)
@@ -182,11 +166,11 @@ private def checkFinalizationFailure : IO Unit := do
   let operation := expiredHeadRequest entry
   let failure := { attempt with replies := [⟨⟨before.requestChannel, before.occurrence⟩, operation, .storage .failed⟩] }
   let (next, effects) ← succeed "permanent finalization failure" (Runner.evaluate before failure)
-  expect "failed finalization still issued the bounded transaction" (requests effects) [operation]
-  expect "permanent finalization failure fences immediately" (headFenced next) true
-  expect "permanent finalization failure preserves both durable receipts" next.input.receipts before.input.receipts
+  expectExact "failed finalization still issued the bounded transaction" (requests effects) [operation]
+  expectExact "permanent finalization failure fences immediately" (headFenced next) true
+  expectExact "permanent finalization failure preserves both durable receipts" next.input.receipts before.input.receipts
   let (_, effects) ← succeed "turn after permanent failure" (Runner.evaluate next { after with replies := [] })
-  expect "permanent finalization failure issues no following reread" (requests effects) []
+  expectExact "permanent finalization failure issues no following reread" (requests effects) []
 
 private def checkFinalizationRetry : IO Unit := do
   let before ← prefixState "expired FIFO head" atDeadline 4
@@ -196,17 +180,17 @@ private def checkFinalizationRetry : IO Unit := do
   for (label, failure) in [("contention", TransactionResult.contention), ("rolled-back finalization", .rolledBack)] do
     let (next, _) ← evaluate label before { attempt with
       replies := [⟨⟨before.requestChannel, before.occurrence⟩, request, .storage failure⟩] }
-    expect s!"{label}: preserve the durable receipts" next.input.receipts before.input.receipts
-    expect s!"{label}: leave the runner unfenced" (headFenced next) false
+    expectExact s!"{label}: preserve the durable receipts" next.input.receipts before.input.receipts
+    expectExact s!"{label}: leave the runner unfenced" (headFenced next) false
     let blocked : Turn := { attempt with
       now := attempt.now + 99, replies := [], drainedAt := none, drainAcquiredAt := none, drain := none }
     let (waiting, early) ← evaluate label next blocked
-    expect s!"{label}: finalization cannot retry at 99 ms" (requests early) []
+    expectExact s!"{label}: finalization cannot retry at 99 ms" (requests early) []
     let (_, due) ← evaluate label waiting { blocked with
       now := attempt.now + 100
       replies := [⟨⟨waiting.requestChannel, waiting.occurrence⟩, request, .storage .committed⟩] }
-    expect s!"{label}: retry at 100 ms with one second despite the blocked drain" (requests due) [request]
-    expect s!"{label}: finalization retry sends no PTY bytes" (writes due) []
+    expectExact s!"{label}: retry at 100 ms with one second despite the blocked drain" (requests due) [request]
+    expectExact s!"{label}: finalization retry sends no PTY bytes" (writes due) []
 
 private def checkLostRecord (label : String) (branch : Branch) (expected : Input.Row) : IO Unit := do
   let before ← prefixState label branch (branch.turns.length - 1)
@@ -217,30 +201,30 @@ private def checkLostRecord (label : String) (branch : Branch) (expected : Input
   let original ← fixtureItem before.input.receipts 0
   for (committed, durable, durableMetadata) in [(true, expected, metadata), (false, .inProgress, original.metadata)] do
     let (next, effects) ← succeed label (Runner.evaluate before (withResponse last (.storage (.lostReply committed))))
-    expect s!"{label}: keep the actual durable branch" next.input.receipts
+    expectExact s!"{label}: keep the actual durable branch" next.input.receipts
       [{ original with row := durable, metadata := durableMetadata }]
-    expect s!"{label}: a lost commit acknowledgment cannot publish" (publications effects) []
+    expectExact s!"{label}: a lost commit acknowledgment cannot publish" (publications effects) []
     let read := Request.receipt (.read identity 1000)
     let reread (state : State) (now : Nat) (response : Response) : Turn :=
       { now, owner := last.owner, wallStamp := last.wallStamp
         replies := [⟨⟨state.requestChannel, state.occurrence⟩, read, response⟩] }
     let (pending, unavailable) ← succeed label (Runner.evaluate next (reread next (last.now + 1) .noResponse))
-    expect s!"{label}: unavailable reread remains pending" (publications unavailable, headFenced pending) ([], false)
+    expectExact s!"{label}: unavailable reread remains pending" (publications unavailable, headFenced pending) ([], false)
     let (resolved, confirmed) ← succeed label (Runner.evaluate pending
       (reread pending (last.now + 2) (.receipt (some (identity, durable)) durableMetadata)))
     let reason := durableMetadata.stopCause.map Events.StopCause.text
-    expect s!"{label}: confirm only the committed selected outcome" (publications confirmed)
+    expectExact s!"{label}: confirm only the committed selected outcome" (publications confirmed)
       (if committed then [.inputResult original.key durable reason durableMetadata] else [])
-    expect s!"{label}: reread leaves the durable row unchanged" (rows resolved) [durable]
-    expect s!"{label}: reread issues no write" (writes confirmed) []
+    expectExact s!"{label}: reread leaves the durable row unchanged" (rows resolved) [durable]
+    expectExact s!"{label}: reread issues no write" (writes confirmed) []
     let later : Turn := { now := last.now + 3, owner := last.owner, wallStamp := last.wallStamp }
     let (_, repeated) ← succeed label (Runner.evaluate resolved later)
-    expect s!"{label}: publish the selected outcome at most once" (publications repeated) []
+    expectExact s!"{label}: publish the selected outcome at most once" (publications repeated) []
     if committed then
       for response in [Response.receipt none, .receipt (some (identity, .inProgress)) durableMetadata] do
         let (fenced, effects) ← succeed label (Runner.evaluate next (reread next (last.now + 1) response))
-        expect s!"{label}: a missing or conflicting record fences" (headFenced fenced) true
-        expect s!"{label}: a missing or conflicting record cannot publish" (publications effects) []
+        expectExact s!"{label}: a missing or conflicting record fences" (headFenced fenced) true
+        expectExact s!"{label}: a missing or conflicting record cannot publish" (publications effects) []
 
 private def fatalDrain (now : Nat) (reason : String) : DrainInput :=
   let quiet := DrainInput.quiescent now
@@ -267,24 +251,24 @@ private def checkFatalDrain : IO Unit := do
       now, drainedAt := none, drainAcquiredAt := none, drain := some (fatalDrain now reason),
       replies := [⟨⟨before.requestChannel, before.occurrence⟩, request, .storage result⟩] }
     let (_, transportEffects) := Runner.drainTransport before turn
-    expect label (diagnostics transportEffects) [reason]
+    expectExact label (diagnostics transportEffects) [reason]
     let (next, effects) ← succeed label (Runner.evaluate before turn)
-    expect s!"{label}: preserve the primary error" ((diagnostics effects).contains reason) true
-    expect s!"{label}: no PTY bytes" (writes effects) []
-    expect s!"{label}: one bounded uncertain-record request" (requests effects) [request]
-    expect s!"{label}: preserve exact partial progress"
+    expectExact s!"{label}: preserve the primary error" ((diagnostics effects).contains reason) true
+    expectExact s!"{label}: no PTY bytes" (writes effects) []
+    expectExact s!"{label}: one bounded uncertain-record request" (requests effects) [request]
+    expectExact s!"{label}: preserve exact partial progress"
       (next.input.entries.head?.bind fun stopped => match stopped.current.live with
         | .stopped (.positive count) => some count
         | _ => none) (some "\x1b[200~changed\x1b[201~".utf8ByteSize)
-    expect s!"{label}: commit controls the durable row" (rows next) [durable]
-    expect s!"{label}: publish only after confirmation" (publications effects)
+    expectExact s!"{label}: commit controls the durable row" (rows next) [durable]
+    expectExact s!"{label}: publish only after confirmation" (publications effects)
       (if publish then [.inputResult entry.key .uncertain (some "write_failed") metadata] else [])
     if result == .failed then
       require s!"{label}: failed bookkeeping adds its storage diagnostic"
         ((diagnostics effects).any (·.startsWith "immediate input failure bookkeeping:"))
       let after := { turn with now := now + 1, drain := some (fatalDrain (now + 1) reason), replies := [] }
       let (_, later) ← succeed label (Runner.evaluate next after)
-      expect s!"{label}: failed bookkeeping is attempted once" (requests later) []
+      expectExact s!"{label}: failed bookkeeping is attempted once" (requests later) []
 
 private def checkIntake : IO Unit := do
   let first ← fixtureItem commonQueue.turns 0
@@ -308,10 +292,11 @@ private def checkCliReconciliation : IO Unit := do
   let row : Events.InputRow :=
     ⟨⟨1, owner.runId, .uncertain, none, some .profile, none, some .writeFailed⟩,
       "prompt:head", "prompt", "original-digest", stamp, stamp, none⟩
+  let reference := String.ofList (List.replicate 1024 'é')
   let settled := { row with
     receipt := { row.receipt with state := .settledNotSubmitted }
     updatedAt := updatedAt
-    evidenceRef := some "reviewed native pane" }
+    evidenceRef := some reference }
   let pane : Storage.Pane := ⟨"@2", "cafleet-1-0", "%2"⟩
   let placement : Storage.Placement := ⟨2, "$1", "server", "tmux", "codex", stamp, 0, .right, some pane⟩
   let members : List Storage.MemberRow := [⟨1, 1, "director", "", stamp, "active"⟩,
@@ -335,19 +320,28 @@ private def checkCliReconciliation : IO Unit := do
       (reference : String) :=
     (Cli.Control.reconcileInput { reconcile := [(1, facts)] } row "not-submitted"
       reference updatedAt).run.run { storage := db, runtime := [⟨run, [], [], [], [row]⟩] }
-  let call db facts := callWithReference db facts "reviewed native pane"
+  for (label, invalid) in [("interior LF", "two\nlines"), ("2049 UTF-8 bytes", reference ++ "x")] do
+    let (result, durable) := callWithReference storage evidence invalid
+    let .error failure := result | throw <| IO.userError s!"{label}: invalid live reference accepted"
+    expectExact s!"{label}: fail before lock and preserve receipt"
+      (failure.exitCode, durable.effects.length, durable.runtime.flatMap (·.inputs)) (2, 0, [row])
+  let call db facts := callWithReference db facts reference
+  expectExact "maximum evidence length" reference.utf8ByteSize 2048
   let (finished, durable) := call storage evidence
   match finished with
-  | .ok result => expect "live receipt reconciliation" result settled
+  | .ok result => expectExact "live receipt reconciliation" result settled
   | .error failure => throw <| IO.userError s!"live receipt reconciliation: {failure.diagnostics}"
-  expect "successful reconciliation persists the exact settlement" (durable.runtime.flatMap (·.inputs)) [settled]
+  expectExact "successful reconciliation persists the exact settlement" (durable.runtime.flatMap (·.inputs)) [settled]
+  expectExact "live settlement queries the owner" (durable.effects.any fun
+    | .request "query runner receipt" _ => true
+    | _ => false) true
   let (repeated, durable) := (Cli.Control.reconcileInput {} settled "not-submitted"
     "second review" "2026-02-03T01:02:02+00:00").run.run
     { storage, runtime := [⟨run, [], [], [], [settled]⟩] }
   match repeated with
-  | .ok result => expect "same-disposition reconciliation returns the existing settlement" result settled
+  | .ok result => expectExact "same-disposition reconciliation returns the existing settlement" result settled
   | .error failure => throw <| IO.userError s!"same-disposition reconciliation: {failure.diagnostics}"
-  expect "same-disposition reconciliation preserves the row without any host effect"
+  expectExact "same-disposition reconciliation preserves the row without any host effect"
     (durable.runtime.flatMap (·.inputs), durable.effects.length) ([settled], 0)
   let deregistered := { storage with members := members.take 1, placements := [] }
   for (label, db, facts, reason) in [
@@ -362,10 +356,10 @@ private def checkCliReconciliation : IO Unit := do
         "operation exceeded its deadline")] do
     let (result, durable) := call db facts
     let .error failure := result | throw <| IO.userError s!"{label}: unexpected reconciliation"
-    expect label (failure.exitCode, failure.diagnostics) (1, Formatting.applicationError reason)
-    expect s!"{label}: preserve the original row" (durable.runtime.flatMap (·.inputs)) [row]
+    expectExact label (failure.exitCode, failure.diagnostics) (1, Formatting.applicationError reason)
+    expectExact s!"{label}: preserve the original row" (durable.runtime.flatMap (·.inputs)) [row]
     if label == "deregistered target" then
-      expect "deregistered target issues no lock or control requests" durable.effects.length 0
+      expectExact "deregistered target issues no lock or control requests" durable.effects.length 0
   let changed := { row with
     receipt := { row.receipt with state := .settledSubmitted }
     evidenceRef := some "concurrent" }
@@ -387,9 +381,9 @@ private def checkCliReconciliation : IO Unit := do
         [health, query, reconcile], "input state changed")] do
     let (result, durable) := call storage facts
     let .error failure := result | throw <| IO.userError s!"{label}: changed receipt was reconciled"
-    expect s!"{label}: compare-and-set error" failure.diagnostics (Formatting.applicationError reason)
-    expect s!"{label}: ordered exchanges stop at the changed receipt" (controlEffects durable) exchanges
-    expect s!"{label}: no settlement of the changed receipt" (durable.runtime.flatMap (·.inputs)) [row]
+    expectExact s!"{label}: compare-and-set error" failure.diagnostics (Formatting.applicationError reason)
+    expectExact s!"{label}: ordered exchanges stop at the changed receipt" (controlEffects durable) exchanges
+    expectExact s!"{label}: no settlement of the changed receipt" (durable.runtime.flatMap (·.inputs)) [row]
   let accepted : Events.InputRow := { row with
     receipt := { row.receipt with state := .accepted, deferred := some (stamp, "composer_busy"), stopCause := none } }
   let eventContext : Events.Context := ⟨owner, owner.database, .live, ⟨1, 1, 1, true, true, true⟩,
@@ -411,15 +405,15 @@ private def checkCliReconciliation : IO Unit := do
       afterCommit := .ok (observed 18 reconciled), afterRetire := .ok (observed 20 reconciled) }
     let attempt facts :=
       (Cli.Control.reconcileInput { reconcile := [(1, facts)] } accepted disposition
-        "reviewed native pane" updatedAt).run.run { storage, runtime := [eventState] }
+        reference updatedAt).run.run { storage, runtime := [eventState] }
     let received : Cli.Control.ReconciliationEvidence := { facts with
       submittedResult := some (.ok (observed 17 accepted, eventContext, first)) }
     let (result, durable) := attempt received
     let .ok updated := result
       | throw <| IO.userError s!"{disposition}: valid first submitted result must unblock reconciliation"
-    expect s!"{disposition}: reconciliation settles the original receipt after the writer publishes"
+    expectExact s!"{disposition}: reconciliation settles the original receipt after the writer publishes"
       (updated, durable.runtime.flatMap (·.inputs)) (reconciled, [reconciled])
-    expect s!"{disposition}: reconciliation retains the exact submitted event and its inbox message"
+    expectExact s!"{disposition}: reconciliation retains the exact submitted event and its inbox message"
       (durable.runtime.flatMap (·.events) |>.map (fun row => (row.id, row.original, row.payload)),
         durable.runtime.flatMap (·.messages) |>.map (fun message => (message.id, message.text)))
       ([(event.id, event.original, event.payload)], published.messages.map (fun message => (message.id, message.text)))
@@ -433,16 +427,16 @@ private def checkCliReconciliation : IO Unit := do
           "accepted input changed while waiting for its first result")] do
       let (result, durable) := attempt pending
       let .error failure := result | throw <| IO.userError s!"{disposition}: {label} settled the receipt"
-      expect s!"{disposition}: {label} reports the failed guard" failure.diagnostics
+      expectExact s!"{disposition}: {label} reports the failed guard" failure.diagnostics
         (Formatting.applicationError reason)
-      expect s!"{disposition}: {label} preserves the accepted row with no retirement"
+      expectExact s!"{disposition}: {label} preserves the accepted row with no retirement"
         (failure.exitCode, durable.runtime.flatMap (·.inputs), controlEffects durable)
         (1, [accepted], [health, query, reconcile])
     let persisted := { published with inputs := [reconciled] }
     let context := { eventContext with receipts := [reconciled.receipt] }
     let read ← succeed s!"{disposition}: read the first submitted event after reconciliation"
       (Events.validateRead persisted context event)
-    expect s!"{disposition}: first submitted event remains in the original inbox"
+    expectExact s!"{disposition}: first submitted event remains in the original inbox"
       (read.notification, read.publishedDelivery) (.inbox 1, some ⟨.submitted, some .profile, none⟩)
     let stripped := { persisted with inputs := [{ reconciled with evidenceRef := none }] }
     let .error _ := Events.validateRead stripped context event
@@ -486,14 +480,14 @@ private def confirmUnwrittenCancellation (label : String) (before : State) (turn
   let retained := before.input.receipts.map fun receipt => if receipt.key == head.key then canceled else receipt
   let settle := Request.receipt (.deferred head.identity (.settle source) metadata 1000)
   let (stored, effects) ← evaluate label before (respond before turn settle (.storage .committed))
-  expect s!"{label}: durable settlement keeps the head until it is confirmed"
+  expectExact s!"{label}: durable settlement keeps the head until it is confirmed"
     (stored.input.receipts, stored.input.fifo, requests effects, publications effects)
     (retained, before.input.fifo, [settle], [])
   let read := Request.receipt (.read head.identity 1000)
   let next := quietTurn stored (turn.now + 1) turn.wallStamp
   let (confirmed, effects) ← evaluate s!"{label}: exact terminal reread" stored
     (respond stored next read (.receipt (some (head.identity, terminal)) metadata))
-  expect s!"{label}: publish the exact notSubmitted result and release only the canceled head"
+  expectExact s!"{label}: publish the exact notSubmitted result and release only the canceled head"
     (confirmed.input.receipts, confirmed.input.fifo, requests effects, publications effects)
     (retained, before.input.fifo.filter (· != head.key), [read],
       [.inputResult head.key terminal (some reason) metadata])
@@ -514,7 +508,7 @@ private def checkQueuedPlainLimit : IO Unit := do
   let first := { quietTurn fixture.start 0 stamp with submissions := [oversized] }
   let (queued, effects) ← evaluate "queue an oversized prompt before an editor is available" fixture.start
     (respond fixture.start first (.receipt (.insert identity .deferred metadata)) (.storage .committed))
-  expect "oversized prompt is initially durable and ready without a native write"
+  expectExact "oversized prompt is initially durable and ready without a native write"
     (queued.input.receipts, queued.input.fifo, writes effects)
     ([⟨target, identity, .ready, metadata⟩], [target], [])
   let followerTurn ← fixtureItem commonQueue.turns 1
@@ -522,10 +516,10 @@ private def checkQueuedPlainLimit : IO Unit := do
   let next := { quietTurn queued 1 stamp with submissions := followerTurn.submissions }
   let (both, effects) ← evaluate "queue a follower before opening the editor" queued
     (respond queued next followerReply.request followerReply.response)
-  expect "follower is queued without writing" (rows both, writes effects) ([.ready, .ready], [])
+  expectExact "follower is queued without writing" (rows both, writes effects) ([.ready, .ready], [])
   let opened := observedFrame both (quietTurn both 2 stamp) 2 (frame ++ "\x1b[?2004l".toUTF8.data.toList)
   let (staged, effects) ← evaluate "show a clear composer without safe paste framing" both opened
-  expect "visible plain composer has no bracketed paste and preparation emits no write"
+  expectExact "visible plain composer has no bracketed paste and preparation emits no write"
     ((Terminal.snapshot staged.terminal).bracketedPaste, requests effects) (false, [])
   let receipt ← fixtureItem both.input.receipts 0
   confirmUnwrittenCancellation "queued plain_limit_exceeded" staged (quietTurn staged 3 stamp)
@@ -537,7 +531,7 @@ private def checkLostReadySweepCancellation : IO Unit := do
     (withResponse first (.storage (.lostReply true)))
   let receipt ← fixtureItem pending.input.receipts 0
   let entry ← fixtureItem pending.input.entries 0
-  expect "lost committed insertion leaves the ready FIFO head awaiting confirmation"
+  expectExact "lost committed insertion leaves the ready FIFO head awaiting confirmation"
     (receipt.row, pending.input.fifo, entry.awaitingRead) (.ready, [receipt.key], true)
   let stamp := first.wallStamp
   let invalid := { quietTurn pending 1000 stamp with housekeeping := some (queueSweep pending stamp false) }
@@ -557,39 +551,39 @@ private def checkUnresolvedDeferredAdmission : IO Unit := do
   let submission := { submission with expires := 100 }
   let opening := { withResponse first .noResponse with submissions := [submission] }
   let (pending, effects) ← evaluate "deferred reservation returns no response" initial opening
-  expect "the unresolved reservation makes one tentative insert"
+  expectExact "the unresolved reservation makes one tentative insert"
     (requests effects, pending.input.receipts, writes effects) ([reply.request], [], [])
-  expect "unresolved admission retains a slot without a FIFO entry"
+  expectExact "unresolved admission retains a slot without a FIFO entry"
     (pending.input.pendingAdmission.isSome, pending.input.fifo) (true, [])
   let retry := { quietTurn pending 1 first.wallStamp with submissions := [submission] }
   let (pending, effects) ← evaluate "retry the same key during unresolved admission" pending retry
-  expect "same-key retry issues no second insert or PTY write"
+  expectExact "same-key retry issues no second insert or PTY write"
     (requests effects, pending.input.pendingAdmission.isSome, pending.input.fifo) ([], true, [])
   let next := { quietTurn pending 2 first.wallStamp with submissions := [follower] }
   let (pending, effects) ← evaluate "offer a different key while admission remains unresolved" pending next
-  expect "the follower is held behind the unresolved admission"
+  expectExact "the follower is held behind the unresolved admission"
     (requests effects, publications effects, pending.input.fifo)
     ([], [.inputResult followerKey .absent (some "earlier_input") {}], [])
   let lookup := Request.receipt (.lookupAdmission key)
   let firstLookup := quietTurn pending 99 first.wallStamp
   let (unavailable, effects) ← evaluate "deferred admission lookup at 99 ms is unavailable" pending
     (respond pending firstLookup lookup .noResponse)
-  expect "unavailable lookup issues exactly one read at 99 ms" (requests effects, publications effects) ([lookup], [])
-  expect "unavailable lookup keeps the pending slot without enqueueing"
+  expectExact "unavailable lookup issues exactly one read at 99 ms" (requests effects, publications effects) ([lookup], [])
+  expectExact "unavailable lookup keeps the pending slot without enqueueing"
     (unavailable.input.pendingAdmission.isSome, unavailable.input.fifo, unavailable.input.receipts) (true, [], [])
   let editorTurn ← fixtureItem (recoveredBegin true).turns 2
   let frame ← fixtureItem editorTurn.ptyReads 0
   let changedGate := observedFrame unavailable (quietTurn unavailable 150 first.wallStamp) 150 frame
   let (reopened, effects) ← evaluate "an eligible composer wakes the pending admission early" unavailable
     (respond unavailable changedGate lookup (.receipt none))
-  expect "a changed composer gate issues one early read and clears a confirmed absence"
+  expectExact "a changed composer gate issues one early read and clears a confirmed absence"
     (requests effects, reopened.input.pendingAdmission.isNone, reopened.input.fifo) ([lookup], true, [])
   let mut waiting := unavailable
   for now in [100, 101, 198] do
     let turn := quietTurn waiting now first.wallStamp
     let (next, effects) ← evaluate s!"unchanged admission gate at {now} ms" waiting turn
-    expect s!"admission issues no requests or publications at {now} ms" (requests effects, publications effects) ([], [])
-    expect s!"admission remains pending at {now} ms"
+    expectExact s!"admission issues no requests or publications at {now} ms" (requests effects, publications effects) ([], [])
+    expectExact s!"admission remains pending at {now} ms"
       (next.input.pendingAdmission.isSome, next.input.fifo, next.input.receipts) (true, [], [])
     waiting := next
   let confirmed := { identity with inputId := 42 }
@@ -597,37 +591,37 @@ private def checkUnresolvedDeferredAdmission : IO Unit := do
   let (retained, effects) ← evaluate "admission lookup discovers a durable ready row at the retry boundary" waiting
     (respond waiting turn lookup (.receipt (some (confirmed, .ready)) metadata))
   let receipt : Receipt := ⟨key, confirmed, .ready, metadata⟩
-  expect "ready observation admits one FIFO entry with the allocated durable ID"
+  expectExact "ready observation admits one FIFO entry with the allocated durable ID"
     (requests effects, retained.input.pendingAdmission.isNone, retained.input.fifo, retained.input.receipts)
     ([lookup], true, [key], [receipt])
   let retry := { quietTurn retained 200 first.wallStamp with submissions := [submission] }
   let (deduplicated, effects) ← evaluate "repeat the confirmed operation key" retained retry
-  expect "confirmed retry returns the ready row without another reservation or enqueue"
+  expectExact "confirmed retry returns the ready row without another reservation or enqueue"
     (requests effects, publications effects, deduplicated.input.fifo, deduplicated.input.receipts)
     ([], [.inputResult key .ready none metadata], [key], [receipt])
   let (absent, effects) ← evaluate "admission lookup confirms the reservation is absent" waiting
     (respond waiting turn lookup (.receipt none))
-  expect "confirmed absence clears the pending slot without enqueuing"
+  expectExact "confirmed absence clears the pending slot without enqueuing"
     (requests effects, absent.input.pendingAdmission.isNone, absent.input.fifo) ([lookup], true, [])
   let next := { quietTurn absent 200 first.wallStamp with submissions := [{ submission with expires := 300 }] }
   let inserted := { identity with createdAt := 200 }
   let insert := Request.receipt (.insert inserted .deferred metadata)
   let (retried, effects) ← evaluate "confirmed absence permits a new attempt" absent
     (respond absent next insert (.storage .committed))
-  expect "new reservation after confirmed absence adds one ready FIFO entry"
+  expectExact "new reservation after confirmed absence adds one ready FIFO entry"
     (requests effects, retried.input.fifo, rows retried) ([insert], [key], [.ready])
   let mismatch := { confirmed with digest := "different-digest" }
   let (fenced, effects) ← evaluate "admission lookup observes a conflicting ready row" waiting
     (respond waiting turn lookup (.receipt (some (mismatch, .ready)) metadata))
-  expect "conflicting ready result fences admission without accepting a row or writing"
+  expectExact "conflicting ready result fences admission without accepting a row or writing"
     (requests effects, fenced.input.pendingAdmission.isNone, fenced.input.admissionFenced,
       fenced.input.receipts, fenced.input.fifo)
     ([lookup], true, true, [], [])
   let next := { quietTurn fenced 200 first.wallStamp with submissions := [follower] }
   let (held, effects) ← evaluate "offer a follower after a conflicting late row" fenced next
-  expect "fenced admission prevents the next input from reserving or writing"
+  expectExact "fenced admission prevents the next input from reserving or writing"
     (requests effects, held.input.fifo) ([], [])
-  expect "fenced admission reports why the follower is held" (publications effects)
+  expectExact "fenced admission reports why the follower is held" (publications effects)
     [.inputResult followerKey .absent (some "deferred reservation lookup conflicts with the pending request") {}]
 
 private def checkDeferredFirstTarget (inactive : Bool) : IO Unit := do
@@ -642,29 +636,29 @@ private def checkDeferredFirstTarget (inactive : Bool) : IO Unit := do
   if inactive then
     let turn := { quietTurn armed 6 stamp with housekeeping := some (queueSweep armed stamp false) }
     let (staged, effects) ← evaluate "inactive target before the deferred first byte" armed turn
-    expect "inactive target stages cancellation without writing or publishing"
+    expectExact "inactive target stages cancellation without writing or publishing"
       (staged.input.receipts, staged.input.fifo, requests effects, publications effects)
       (armed.input.receipts, armed.input.fifo, [], [])
     confirmUnwrittenCancellation "cancel an unwritten deferred head with inactive target"
       staged (quietTurn staged 7 stamp) receipt .inProgress "target_inactive"
   else
     let (held, effects) ← evaluate "deferred first byte lacks a fresh target check" armed (quietTurn armed 6 stamp)
-    expect "missing fresh target preserves the ready-to-write receipt and emits no request"
+    expectExact "missing fresh target preserves the ready-to-write receipt and emits no request"
       (held.input.receipts, held.input.fifo, requests effects) (armed.input.receipts, armed.input.fifo, [])
     let checked := { quietTurn held 7 stamp with housekeeping := some (queueSweep held stamp true) }
     let (zero, effects) ← evaluate "fresh target permits a known zero-byte first write" held
       (respond held checked first.request (.write (.accepted 0)))
-    expect "the checked zero-byte write keeps the same receipt and FIFO"
+    expectExact "the checked zero-byte write keeps the same receipt and FIFO"
       (zero.input.receipts, zero.input.fifo, writes effects) (held.input.receipts, held.input.fifo, [write.bytes])
     let unavailable := { quietTurn zero 8 stamp with
       housekeeping := some (queueSweep zero stamp true (.error .deadline)) }
     let (waiting, effects) ← evaluate "deferred first-byte retry lacks a committed check" zero unavailable
-    expect "uncommitted retry check preserves the unwritten receipt without a native request"
+    expectExact "uncommitted retry check preserves the unwritten receipt without a native request"
       (waiting.input.receipts, waiting.input.fifo, requests effects) (zero.input.receipts, zero.input.fifo, [])
     let retry := { quietTurn waiting 9 stamp with housekeeping := some (queueSweep waiting stamp true) }
     let (_, effects) ← evaluate "a fresh committed check allows the deferred retry" waiting
       (respond waiting retry first.request (.write (.accepted write.bytes.length)))
-    expect "newly checked retry writes exactly the original literal" (requests effects) [first.request]
+    expectExact "newly checked retry writes exactly the original literal" (requests effects) [first.request]
 
 private def checkReceiptCapacity : IO Unit := do
   let first ← fixtureItem commonQueue.turns 0
@@ -682,12 +676,12 @@ private def checkReceiptCapacity : IO Unit := do
     let (next, _) ← evaluate "fill the receipt cache through ordinary admission" state
       (respond state turn (insertion id 0) (.storage .committed))
     pure next) initialQueue
-  expect "4096 unretired receipts fill the ordinary cache"
+  expectExact "4096 unretired receipts fill the ordinary cache"
     (full.input.receipts.length, full.input.fifo.length) (4096, 4096)
   let next := quietTurn full 1 first.wallStamp
   let (duplicate, effects) ← evaluate "exact duplicate at ordinary receipt capacity" full
     { next with submissions := [original] }
-  expect "duplicate returns the original ready receipt without allocating or writing"
+  expectExact "duplicate returns the original ready receipt without allocating or writing"
     (duplicate.input.receipts, duplicate.input.fifo, requests effects, publications effects)
     (full.input.receipts, full.input.fifo, [], [.inputResult head.key .ready none head.metadata])
   let evidence := "verified zero-byte input"
@@ -696,7 +690,7 @@ private def checkReceiptCapacity : IO Unit := do
   let control := ReceiptControl.reconcile head.key head.identity .ready .notSubmitted evidence 5001
   let (freed, effects) ← evaluate "settlement frees one ordinary receipt slot" full
     (respond full { next with receiptControl := some control } settle (.storage .committed))
-  expect "freed slot retains the settled receipt and removes only its FIFO position"
+  expectExact "freed slot retains the settled receipt and removes only its FIFO position"
     (freed.input.receipts.head?, freed.input.fifo, requests effects, controlResults effects)
     (some { head with row := .settled .notSubmitted }, full.input.fifo.drop 1, [settle],
       [(head.key, .settled head.identity .notSubmitted)])
@@ -705,16 +699,16 @@ private def checkReceiptCapacity : IO Unit := do
   let insert := insertion 4097 1
   let (admitted, effects) ← evaluate "admit a fresh key after settlement frees a slot" freed
     (respond freed { quietTurn freed 1 first.wallStamp with submissions := [new] } insert (.storage .committed))
-  expect "one new receipt is queued without reusing its identity or writing"
+  expectExact "one new receipt is queued without reusing its identity or writing"
     (admitted.input.receipts.length, admitted.input.receipts.getLast?.map (·.identity.inputId),
       admitted.input.fifo, requests effects)
     (4097, some 4097, freed.input.fifo ++ [key], [insert])
   let (refused, effects) ← evaluate "ordinary receipt capacity refuses a new key explicitly" full
     { next with submissions := [new] }
-  expect "capacity refusal leaves all receipts and FIFO positions intact"
+  expectExact "capacity refusal leaves all receipts and FIFO positions intact"
     (refused.input.receipts, refused.input.fifo, refused.input.nextInputId, requests effects)
     (full.input.receipts, full.input.fifo, full.input.nextInputId, [])
-  expect "capacity refusal publishes an explicit result without a durable receipt"
+  expectExact "capacity refusal publishes an explicit result without a durable receipt"
     (publications effects) [.inputResult key .absent (some "input receipt cache is at capacity") {}]
 
 private def queryResult (label : String) (state : State) (receipt : Receipt) (now : Nat)
@@ -724,34 +718,34 @@ private def queryResult (label : String) (state : State) (receipt : Receipt) (no
   let turn := { quietTurn state now "2026-02-03T01:02:00+00:00" with receiptControl := some control }
   let (next, effects) ← evaluate label state
     (respond state turn read (.receipt (some (receipt.identity, receipt.row)) metadata))
-  expect s!"{label}: read the selected receipt without sending input" (requests effects) [read]
-  expect s!"{label}: query preserves the stored receipts" next.input.receipts state.input.receipts
+  expectExact s!"{label}: read the selected receipt without sending input" (requests effects) [read]
+  expectExact s!"{label}: query preserves the stored receipts" next.input.receipts state.input.receipts
   let [(key, result)] := controlResults effects
     | throw <| IO.userError s!"{label}: expected one receipt result, got {repr (controlResults effects)}"
-  expect s!"{label}: result key" key receipt.key
+  expectExact s!"{label}: result key" key receipt.key
   match result with
-  | .rejected cause => expect s!"{label}: rejection diagnostic" (diagnostics effects) [cause]
+  | .rejected cause => expectExact s!"{label}: rejection diagnostic" (diagnostics effects) [cause]
   | _ => pure ()
   return result
 
 private def checkNativeSubmittedQuery : IO Unit := do
   let submitted ← prefixState "native Enter was accepted" nativeSubmission 5
   let receipt ← fixtureItem submitted.input.receipts 0
-  expect "native query fixture retains the selected in-progress receipt"
+  expectExact "native query fixture retains the selected in-progress receipt"
     (receipt.row, receipt.metadata) (.inProgress, { method := some .profile })
   let queried ← queryResult "native after complete Enter" submitted receipt 1004 receipt.metadata
   let .present actual stage _ := queried
     | throw <| IO.userError s!"expected the in-progress native receipt, got {repr queried}"
-  expect "query returns the same durable native receipt" actual receipt
-  expect "accepted native Enter is observable before accepted bookkeeping" stage .submitted
+  expectExact "query returns the same durable native receipt" actual receipt
+  expectExact "accepted native Enter is observable before accepted bookkeeping" stage .submitted
   let record ← fixtureItem nativeSubmission.turns 5
   let (failed, _) ← evaluate "accepted bookkeeping fails after complete Enter" submitted
     (withResponse record (.storage .failed))
   let afterFailure ← queryResult "native after a failed accepted record" failed receipt (record.now + 1) receipt.metadata
   let .present actual stage _ := afterFailure
     | throw <| IO.userError s!"expected the retained native receipt after bookkeeping failure, got {repr afterFailure}"
-  expect "failed accepted bookkeeping preserves the same in-progress receipt" actual receipt
-  expect "failed accepted bookkeeping preserves the submitted stage" stage .submitted
+  expectExact "failed accepted bookkeeping preserves the same in-progress receipt" actual receipt
+  expectExact "failed accepted bookkeeping preserves the submitted stage" stage .submitted
 
 private def checkMalformedReceiptQuery : IO Unit := do
   let accepted ← prefixState "accepted native metadata" nativeSubmission 6
@@ -759,7 +753,7 @@ private def checkMalformedReceiptQuery : IO Unit := do
   let valid ← queryResult "exact native metadata" accepted receipt 1054 receipt.metadata
   let .present actual .submitted _ := valid
     | throw <| IO.userError s!"expected the valid accepted native receipt, got {repr valid}"
-  expect "valid query returns the exact accepted receipt" actual receipt
+  expectExact "valid query returns the exact accepted receipt" actual receipt
   for (label, metadata) in [
       ("missing committed metadata", {}),
       ("unexpected delivery reason", { receipt.metadata with reason := some "another_reason" }),
@@ -794,7 +788,7 @@ private def checkOtherRunUnresolved : IO Unit := do
   let (reopened, _) ← evaluate "reopen with independently verified replacement" old {
     now := 599, wallStamp := opening.wallStamp, owner := .verified owner
     priorOwner := .absent, reopen := some replacement }
-  expect "replacement preserves the old unresolved receipt" reopened.input.receipts [previous]
+  expectExact "replacement preserves the old unresolved receipt" reopened.input.receipts [previous]
   let (openEditor, _) ← evaluate "show the replacement editor" reopened
     (observedFrame reopened (quietTurn reopened 600 opening.wallStamp) 600 frame)
   let digest ← succeed "replacement digest binds the new run" (payloadDigest owner.runId submission.kind submission.literal)
@@ -804,9 +798,9 @@ private def checkOtherRunUnresolved : IO Unit := do
   let (admitted, effects) ← evaluate "old-run uncertainty cannot block a new run" openEditor
     (respond openEditor turn insert (.storage .committed))
   let current ← fixtureItem admitted.input.receipts 1
-  expect "replacement admits its own identity immediately" (current.identity, current.row, current.metadata)
+  expectExact "replacement admits its own identity immediately" (current.identity, current.row, current.metadata)
     (identity, .inProgress, metadata)
-  expect "old unresolved row stays durable while new admission does not queue or write"
+  expectExact "old unresolved row stays durable while new admission does not queue or write"
     (admitted.input.receipts, admitted.input.fifo, requests effects, writes effects)
     ([previous, current], [], [insert], [])
   let queuedIdentity := { identity with createdAt := 600 }
@@ -821,7 +815,7 @@ private def checkOtherRunUnresolved : IO Unit := do
   let begin := Request.receipt (.deferred queuedIdentity .beginAttempt selected)
   let (begun, effects) ← evaluate "old-run uncertainty cannot block queued dispatch" eligible
     (respond eligible (quietTurn eligible 602 opening.wallStamp) begin (.storage .committed))
-  expect "replacement begins the queued attempt while preserving the old uncertain row"
+  expectExact "replacement begins the queued attempt while preserving the old uncertain row"
     (requests effects, rows begun, begun.input.fifo)
     ([begin], [.uncertain, .inProgress], [current.key])
 
@@ -835,7 +829,7 @@ private def checkLostQueuedReceipt (label : String) (branch : Branch) (index : N
     | _ => throw <| IO.userError s!"{label}: fixture requires a deferred insert or ready requeue"
   let (pending, effects) ← evaluate label before (withResponse turn (.storage (.lostReply true)))
   let receipt ← fixtureItem pending.input.receipts 0
-  expect s!"{label}: durable row, identity and deferral survive the lost reply"
+  expectExact s!"{label}: durable row, identity and deferral survive the lost reply"
     (receipt.identity, receipt.row, receipt.metadata, requests effects) (identity, .ready, metadata, [sent.request])
   let read := Request.receipt (.read identity)
   let observed := Response.receipt (some (identity, .ready)) metadata
@@ -850,7 +844,7 @@ private def checkLostQueuedReceipt (label : String) (branch : Branch) (index : N
     shutdown := true, nativeExit := some (.code 0), cleanupComplete := true
     replies := [⟨id first, read, observed⟩, ⟨id (first + 1), settle, .storage .committed⟩] }
   let (closed, effects) ← evaluate s!"{label}: verified shutdown" pending shutdown
-  expect s!"{label}: shutdown confirms and settles before exiting"
+  expectExact s!"{label}: shutdown confirms and settles before exiting"
     (closed.status, closed.input.receipts, effects)
     (.completed 0, [{ receipt with row := stop, metadata := stopped }],
       [.request (id first) read, .request (id (first + 1)) settle,
@@ -858,13 +852,13 @@ private def checkLostQueuedReceipt (label : String) (branch : Branch) (index : N
   let (waiting, effects) ← evaluate s!"{label}: durable read temporarily unavailable" pending
     (respond pending next read .noResponse)
   let entry ← fixtureItem waiting.input.entries 0
-  expect s!"{label}: unavailable read retains the FIFO head without confirming readiness or writing"
+  expectExact s!"{label}: unavailable read retains the FIFO head without confirming readiness or writing"
     (requests effects, waiting.input.fifo, waiting.input.receipts, entry.awaitingRead)
     ([read], [receipt.key], [receipt], true)
   let next := quietTurn waiting (next.now + 1) next.wallStamp
   let (recovered, effects) ← evaluate s!"{label}: normal recovery" waiting (respond waiting next read observed)
   let entry ← fixtureItem recovered.input.entries 0
-  expect s!"{label}: the exact reread preserves the FIFO head and confirms readiness without writing"
+  expectExact s!"{label}: the exact reread preserves the FIFO head and confirms readiness without writing"
     (requests effects, recovered.input.fifo, recovered.input.receipts, entry.awaitingRead)
     ([read], [receipt.key], [receipt], false)
 
@@ -877,19 +871,19 @@ private def checkSupersedingBeginReread (committed : Bool) : IO Unit := do
   let (next, effects) ← evaluate "exact deferred begin reread under a superseding menu" before turn
   let entry ← fixtureItem next.input.entries 0
   let expected := if committed then Input.Row.inProgress else .ready
-  expect "reread preserves the same FIFO, payload, identity and durable row"
+  expectExact "reread preserves the same FIFO, payload, identity and durable row"
     (next.input.fifo, entry.payload, entry.identity, entry.current.row)
     (before.input.fifo, old.payload, old.identity, expected)
-  expect "exact reread issues only its storage read and no PTY write"
+  expectExact "exact reread issues only its storage read and no PTY write"
     (requests effects) [.receipt (.read entry.identity)]
   if committed then
     let .pending .restore _ := entry.current.live
       | throw <| IO.userError s!"superseded committed begin must prepare a zero-byte restore (awaitingRead = {entry.awaitingRead})"
-    expect "superseded committed begin consumes the exact acknowledgment" entry.awaitingRead false
+    expectExact "superseded committed begin consumes the exact acknowledgment" entry.awaitingRead false
   else
     let .queued := entry.current.live
       | throw <| IO.userError "superseded uncommitted begin must resume queued"
-    expect "superseded uncommitted begin releases the old attempt budget" entry.deferredAttemptStarted false
+    expectExact "superseded uncommitted begin releases the old attempt budget" entry.deferredAttemptStarted false
 
 private def checkRestoredBudget : IO Unit := do
   let branch := recoveredBegin true
@@ -898,7 +892,7 @@ private def checkRestoredBudget : IO Unit := do
   let stamp := (← fixtureItem branch.turns 5).wallStamp
   let blocked := observedFrame armed (quietTurn armed 6 stamp) 6 menuFrame
   let (restoring, effects) ← evaluate "superseding menu after begin confirmation" armed blocked
-  expect "pre-write restore preparation sends no input" (requests effects) []
+  expectExact "pre-write restore preparation sends no input" (requests effects) []
   let metadata := { original.metadata with method := none, reason := none }
   let restore := Request.receipt (.deferred original.identity .restore metadata)
   let (committed, _) ← evaluate "commit the restoration of the same row" restoring
@@ -912,10 +906,10 @@ private def checkRestoredBudget : IO Unit := do
   let retained ← fixtureItem waiting.input.entries 0
   let .queued := retained.current.live
     | throw <| IO.userError s!"restored input must still be queued after its abandoned deadline (reason = {repr retained.finishReason})"
-  expect "waiting preserves ready metadata, payload and FIFO without issuing storage or PTY requests"
+  expectExact "waiting preserves ready metadata, payload and FIFO without issuing storage or PTY requests"
     (waiting.input.fifo, retained.payload, retained.current.row, retained.metadata, requests effects)
     (ready.input.fifo, original.payload, .ready, metadata, [])
-  expect "confirmed restore resets the elapsed attempt budget" retained.deferredAttemptStarted false
+  expectExact "confirmed restore resets the elapsed attempt budget" retained.deferredAttemptStarted false
 
 private def checkDeferredMetadata : IO Unit := do
   let branch := recoveredBegin true
@@ -930,9 +924,9 @@ private def checkDeferredMetadata : IO Unit := do
   let (begun, effects) ← evaluate "commit the deferred native selection" pending
     (withResponse turn (.storage .committed))
   let row ← fixtureItem begun.input.receipts 0
-  expect "native begin retains its original deferral and records the selected method"
+  expectExact "native begin retains its original deferral and records the selected method"
     (row.identity, row.row, row.metadata) (identity, .inProgress, metadata)
-  expect "the begin transaction gives no immediate PTY bytes" (writes effects) []
+  expectExact "the begin transaction gives no immediate PTY bytes" (writes effects) []
 
 private def checkRunnerReconciliation : IO Unit := do
   let opened ← fixtureItem nativeSubmission.turns 0
@@ -951,10 +945,10 @@ private def checkRunnerReconciliation : IO Unit := do
     "reviewed native pane" 5003
   let tryActive := { quietTurn active 3 stamp with receiptControl := some activeControl }
   let (stillActive, effects) ← evaluate "writer exclusion at the live runner" active tryActive
-  expect "an active writer excludes reconciliation without touching storage"
+  expectExact "an active writer excludes reconciliation without touching storage"
     (stillActive.input.receipts, requests effects) ([live], [])
   let busy := "reconciliation requires no active input writer"
-  expect "the live runner reports its active writer via the control result"
+  expectExact "the live runner reports its active writer via the control result"
     (controlResults effects, diagnostics effects) ([(live.key, .rejected busy)], [busy])
   let branch ← interruptedNative
   let uncertain ← prefixState "reconciliation: stopped native writer" branch branch.turns.length
@@ -966,10 +960,10 @@ private def checkRunnerReconciliation : IO Unit := do
   let (queued, effects) ← evaluate "an unresolved receipt queues a follower" uncertain
     (respond uncertain { queue with submissions := [following] }
       (.receipt (.insert follower .deferred queuedMetadata)) (.storage .committed))
-  expect "the uncertain receipt and its ready follower remain durable" (rows queued) [.uncertain, .ready]
-  expect "an unresolved receipt prevents follower I/O" (writes effects) []
+  expectExact "the uncertain receipt and its ready follower remain durable" (rows queued) [.uncertain, .ready]
+  expectExact "an unresolved receipt prevents follower I/O" (writes effects) []
   let (blocked, effects) ← evaluate "the ready follower waits behind uncertainty" queued (quietTurn queued 601 stamp)
-  expect "the unresolved head issues no begin or write" (requests effects) []
+  expectExact "the unresolved head issues no begin or write" (requests effects) []
   let settlement := Input.Row.settled .notSubmitted
   let settle := Request.receipt (.record target.identity settlement target.metadata 4998
     (some (.uncertain, "reviewed native pane")))
@@ -980,34 +974,34 @@ private def checkRunnerReconciliation : IO Unit := do
     { settleTurn with service := false }
   let (settled, effects) ← evaluate "settle the same durable receipt" blocked
     (respond blocked settleTurn settle (.storage .committed))
-  expect "reconciliation has no native write" (writes effects) []
-  expect "reconciliation acknowledges the matching settlement" (controlResults effects)
+  expectExact "reconciliation has no native write" (writes effects) []
+  expectExact "reconciliation acknowledges the matching settlement" (controlResults effects)
     [(target.key, .settled target.identity .notSubmitted)]
-  expect "the reconciled row keeps its immutable identity and stop metadata" settled.input.receipts
+  expectExact "the reconciled row keeps its immutable identity and stop metadata" settled.input.receipts
     [{ target with row := settlement }, ⟨followerKey, follower, .ready, queuedMetadata⟩]
   let retireControl := ReceiptControl.retire target.key target.identity .notSubmitted 5600
   let retireTurn := { quietTurn settled 603 stamp with receiptControl := some retireControl }
   let retireRead := Request.receipt (.read target.identity 4997)
   let (retired, effects) ← evaluate "retire the reconciled receipt cache" settled
     (respond settled retireTurn retireRead (.receipt (some (target.identity, settlement)) target.metadata))
-  expect "retirement preserves the durable settlement and publishes no delivery result"
+  expectExact "retirement preserves the durable settlement and publishes no delivery result"
     (retired.input.receipts, publications effects) (settled.input.receipts, [])
-  expect "retirement acknowledges the same durable identity" (controlResults effects)
+  expectExact "retirement acknowledges the same durable identity" (controlResults effects)
     [(target.key, .retired target.identity)]
   let query := { quietTurn retired 604 stamp with receiptControl := some (.query target.key target.identity 5600) }
   let (queried, effects) ← evaluate "query the durable receipt after retirement" retired
     (respond retired query (.receipt (.read target.identity 4996))
       (.receipt (some (target.identity, settlement)) target.metadata))
-  expect "the retired receipt keeps its durable fields and loses its cached stage"
+  expectExact "the retired receipt keeps its durable fields and loses its cached stage"
     (controlResults effects) [(target.key, .present { target with row := settlement } .unknown none)]
   let duplicate := { quietTurn queried 605 stamp with submissions := [original] }
   let (deduplicated, effects) ← evaluate "repeat the retired operation key" queried duplicate
-  expect "duplicate after retirement neither writes nor changes the FIFO"
+  expectExact "duplicate after retirement neither writes nor changes the FIFO"
     (requests effects, deduplicated.input.fifo, deduplicated.input.receipts) ([], [followerKey], settled.input.receipts)
-  expect "duplicate returns the same settled receipt" (publications effects)
+  expectExact "duplicate returns the same settled receipt" (publications effects)
     [.inputResult target.key settlement none target.metadata]
   let (pending, effects) ← evaluate "start the now-unblocked follower" deduplicated (quietTurn deduplicated 606 stamp)
-  expect "the follower stages its begin before any native write" (writes effects) []
+  expectExact "the follower stages its begin before any native write" (writes effects) []
   let selected : ReceiptMetadata := { queuedMetadata with method := some .profile }
   let (begun, _) ← evaluate "commit the follower begin" pending
     (respond pending (quietTurn pending 607 stamp)
@@ -1020,8 +1014,8 @@ private def checkRunnerReconciliation : IO Unit := do
   let turn := { quietTurn confirmed 609 stamp with housekeeping := some (queueSweep confirmed stamp true) }
   let (resumed, effects) ← evaluate "write the follower after reconciliation and retirement" confirmed
     (respond confirmed turn (.ptyWrite write) (.write (.accepted literal.length)))
-  expect "only the unblocked follower writes" (writes effects) [literal]
-  expect "follower service preserves the settled head" (resumed.input.receipts.head?.map (·.row)) (some settlement)
+  expectExact "only the unblocked follower writes" (writes effects) [literal]
+  expectExact "follower service preserves the settled head" (resumed.input.receipts.head?.map (·.row)) (some settlement)
 
 private def checkQueuedReconciliation : IO Unit := do
   let ready ← prefixState "reconciliation of a ready FIFO head" commonQueue 2
@@ -1035,10 +1029,10 @@ private def checkQueuedReconciliation : IO Unit := do
   let turn := { quietTurn ready 2 stamp with receiptControl := some control }
   let (settled, effects) ← evaluate "reconcile a ready receipt with writer exclusion" ready
     (respond ready turn operation (.storage .committed))
-  expect "queued reconciliation removes only its own FIFO position" settled.input.fifo [follower.key]
-  expect "queued reconciliation settles the original ready receipt" settled.input.receipts
+  expectExact "queued reconciliation removes only its own FIFO position" settled.input.fifo [follower.key]
+  expectExact "queued reconciliation settles the original ready receipt" settled.input.receipts
     [{ head with row := .settled .notSubmitted }, follower]
-  expect "queued reconciliation neither publishes a delivery result nor writes" (publications effects, writes effects) ([], [])
+  expectExact "queued reconciliation neither publishes a delivery result nor writes" (publications effects, writes effects) ([], [])
   let stopped := Input.Row.settled .notSubmitted
   let metadata := { follower.metadata with method := none, reason := some "runner_stopped" }
   let cancel : Request := .receipt (.deferred follower.identity (.settle .ready) metadata)
@@ -1047,9 +1041,9 @@ private def checkQueuedReconciliation : IO Unit := do
     shutdown := true, nativeExit := some (.code 0), cleanupComplete := true }
   let (finished, effects) ← evaluate "shutdown after explicit queue cancellation" settled
     (respond settled shutdown cancel (.storage .committed))
-  expect "shutdown publishes only the automatically stopped follower" (publications effects)
+  expectExact "shutdown publishes only the automatically stopped follower" (publications effects)
     [.inputResult follower.key stopped (some "runner_stopped") metadata]
-  expect "shutdown retains explicit cancellation metadata" finished.input.receipts
+  expectExact "shutdown retains explicit cancellation metadata" finished.input.receipts
     [{ head with row := stopped }, { follower with row := stopped, metadata := metadata }]
 
 private def checkOrderlyShutdown : IO Unit := do
@@ -1078,29 +1072,29 @@ private def checkOrderlyShutdown : IO Unit := do
         [lostHead, confirmedHead, reply 2 (cancel follower) (.storage .committed)],
         [cancel head, headRead, cancel follower])] do
     let (finished, effects) ← evaluate label queued { shutdown with replies }
-    expect label (finished.status, finished.input.fifo) (.completed 0, [])
-    expect label finished.input.receipts
+    expectExact label (finished.status, finished.input.fifo) (.completed 0, [])
+    expectExact label finished.input.receipts
       [{ head with row := stopped, metadata := metadata head }, { follower with row := stopped, metadata := metadata follower }]
-    expect label (requests effects, publications effects, writes effects)
+    expectExact label (requests effects, publications effects, writes effects)
       (expectedRequests, [result head, result follower], [])
     let some firstResult := effects.findIdx? (· == result head)
       | throw <| IO.userError s!"{label}: head result is missing"
-    expect s!"{label}: publish only after the first transaction and any matching reread"
+    expectExact s!"{label}: publish only after the first transaction and any matching reread"
       (requests (effects.take firstResult)) (expectedRequests.take (expectedRequests.length - 1))
   let (unconfirmed, effects) ← evaluate "lost shutdown acknowledgment with unavailable reread" queued
     { shutdown with replies := [lostHead, reply 1 headRead .noResponse] }
-  expect "an unavailable reread leaves no result or following transaction"
+  expectExact "an unavailable reread leaves no result or following transaction"
     (requests effects, publications effects, writes effects) ([cancel head, headRead], [], [])
   require "unconfirmed shutdown cannot report successful cleanup" (unconfirmed.status != .completed 0)
   let (lost, effects) ← evaluate "process lost at the first shutdown transaction" queued
     { shutdown with replies := [reply 0 (cancel head) .processLost] }
-  expect "process loss forbids further settlement, publication, or native writes"
+  expectExact "process loss forbids further settlement, publication, or native writes"
     (lost.status, requests effects, publications effects, writes effects) (.lost, [cancel head], [], [])
-  expect "a process-lost response supplies no durable settlement evidence" lost.input.receipts queued.input.receipts
+  expectExact "a process-lost response supplies no durable settlement evidence" lost.input.receipts queued.input.receipts
   let (unverified, effects) ← evaluate "ordinary shutdown with an unverified owner" queued
     { shutdown with owner := .unverified }
-  expect "unverified ownership preserves the original receipts" unverified.input.receipts queued.input.receipts
-  expect "unverified ownership grants no receipt transaction or PTY write"
+  expectExact "unverified ownership preserves the original receipts" unverified.input.receipts queued.input.receipts
+  expectExact "unverified ownership grants no receipt transaction or PTY write"
     (requests effects, publications effects, writes effects) ([], [], [])
   require "unverified ownership cannot report successful cleanup" (unverified.status != .completed 0)
   let possible ← prefixState "shutdown after a positive native literal" nativeSubmission 4
@@ -1109,9 +1103,9 @@ private def checkOrderlyShutdown : IO Unit := do
   let record := Request.receipt (.record receipt.identity .uncertain uncertainMetadata)
   let (finished, effects) ← evaluate "shutdown after possible I/O" possible
     (respond possible { shutdown with now := 4 } record (.storage .committed))
-  expect "shutdown preserves uncertainty after a possible effect" finished.input.receipts
+  expectExact "shutdown preserves uncertainty after a possible effect" finished.input.receipts
     [{ receipt with row := .uncertain, metadata := uncertainMetadata }]
-  expect "possible I/O shutdown records and publishes without a further PTY write"
+  expectExact "possible I/O shutdown records and publishes without a further PTY write"
     (requests effects, publications effects, writes effects)
     ([record], [.inputResult receipt.key .uncertain (some "runner_stopped") uncertainMetadata], [])
 
@@ -1127,8 +1121,8 @@ private def checkPendingBeginShutdown (committed : Bool) : IO Unit := do
   let .pending .beginAttempt deadline := entry.current.live
     | throw <| IO.userError "shutdown fixture requires a pending deferred begin"
   require "shutdown fixture is before the pending attempt deadline" (now < deadline)
-  expect "shutdown fixture still requires a durable reread" entry.awaitingRead true
-  expect "the deferred begin retained the actual durable branch" head.row source.row
+  expectExact "shutdown fixture still requires a durable reread" entry.awaitingRead true
+  expectExact "the deferred begin retained the actual durable branch" head.row source.row
   let metadata (receipt : Receipt) :=
     { receipt.metadata with method := none, reason := some "runner_stopped" }
   let headRead := Request.receipt (.read head.identity)
@@ -1145,9 +1139,9 @@ private def checkPendingBeginShutdown (committed : Bool) : IO Unit := do
   let (finished, effects) ← evaluate name pending turn
   let terminal := Input.Row.settled .notSubmitted
   let report (receipt : Receipt) : Effect := .inputResult receipt.key terminal (some "runner_stopped") (metadata receipt)
-  expect name (finished.status, finished.input.fifo) (.completed 0, [])
-  expect name (rows finished, writes effects) ([terminal, terminal], [])
-  expect s!"{name}: reread before matching settlement, and publish before exit" effects
+  expectExact name (finished.status, finished.input.fifo) (.completed 0, [])
+  expectExact name (rows finished, writes effects) ([terminal, terminal], [])
+  expectExact s!"{name}: reread before matching settlement, and publish before exit" effects
     [.request ⟨pending.requestChannel, pending.occurrence⟩ headRead,
       .request ⟨pending.requestChannel, pending.occurrence + 1⟩ headSettle, report head,
       .request ⟨pending.requestChannel, pending.occurrence + 2⟩ tailSettle, report follower, .exit 0]
@@ -1170,7 +1164,7 @@ private def checkMeasuredInteraction : IO Unit := do
   let proposal := { proposal with replies := [{ inserted with request := .receipt (.insert identity .immediate metadata) }] }
   let throughEnter := proposal :: (fixture.turns.drop 1).take 3
   let (submitted, effects) ← succeed "verified prompt through its first Enter" (Runner.run fixture.start throughEnter)
-  expect "measured interaction fixture sends an Enter exactly once" (Runner.VerifiedSubmit.enterCount effects) 1
+  expectExact "measured interaction fixture sends an Enter exactly once" (Runner.VerifiedSubmit.enterCount effects) 1
   let template ← fixtureItem fixture.turns 4
   let firstTick := submitted.clock + 20
   for (label, draft, age, confirms) in [
@@ -1180,20 +1174,20 @@ private def checkMeasuredInteraction : IO Unit := do
     let frame := approvalAndComposer draft
     let first := observedFrame submitted template firstTick frame
     let (candidate, before) ← succeed label (Runner.evaluate submitted first)
-    expect s!"{label}: candidate cannot publish" (publications before) []
+    expectExact s!"{label}: candidate cannot publish" (publications before) []
     let next := observedFrame candidate template (firstTick + age) frame
     let record := Request.receipt (.record identity .accepted metadata)
     let next := if confirms then { next with
       replies := [⟨⟨candidate.requestChannel, candidate.occurrence⟩, record, .storage .committed⟩] } else next
     let (after, emitted) ← succeed label (Runner.evaluate candidate next)
-    expect label (rows after) [if confirms then .accepted else .inProgress]
-    expect s!"{label}: no second Enter" (writes emitted) []
-    expect s!"{label}: only confirmed storage publishes" (publications emitted).length
+    expectExact label (rows after) [if confirms then .accepted else .inProgress]
+    expectExact s!"{label}: no second Enter" (writes emitted) []
+    expectExact s!"{label}: only confirmed storage publishes" (publications emitted).length
       (if confirms then 1 else 0)
     if confirms then
       let some (episode, rule) := Detector.measuredInteraction after.interactionEpisodes
         | throw <| IO.userError "the positive fixture must measure an interaction"
-      expect "the measured replacement is the Codex approval rule" rule "codex-exec-approval"
+      expectExact "the measured replacement is the Codex approval rule" rule "codex-exec-approval"
       let suspended ← fixtureItem candidate.input.entries 0
       let some verification := suspended.verification
         | throw <| IO.userError "the measured replacement requires a pending submission verification"
@@ -1202,9 +1196,9 @@ private def checkMeasuredInteraction : IO Unit := do
         occurrence := after.occurrence, editorEligible := fun _ => false,
         notificationOccupied := false, synchronized := true, manualPending := false, fenced := false,
         drainedChildOutput := true, measuredInteraction := some (episode, rule) }
-      expect "the same fresh measured frame can confirm a newer interaction"
+      expectExact "the same fresh measured frame can confirm a newer interaction"
         (InputService.verifyMeasuredInteraction context suspended.payload verification none next.now next.now) true
-      expect "an episode already open at submission cannot confirm"
+      expectExact "an episode already open at submission cannot confirm"
         (InputService.verifyMeasuredInteraction context suspended.payload verification (some episode) next.now next.now) false
 
 private def checkVerifiedCommitCutoff : IO Unit := do
@@ -1226,10 +1220,10 @@ private def checkVerifiedCommitCutoff : IO Unit := do
     let records := (requests emitted).filter fun
       | .receipt (.record _ .accepted _) => true
       | _ => false
-    expect s!"{label}: durable receipt" (rows after) [if accepts then .accepted else .inProgress]
-    expect s!"{label}: acceptance storage requests" records.length (if accepts then 1 else 0)
-    expect s!"{label}: acceptance reports" (publications emitted).length (if accepts then 1 else 0)
-    expect s!"{label}: native input is already submitted" (writes emitted) []
+    expectExact s!"{label}: durable receipt" (rows after) [if accepts then .accepted else .inProgress]
+    expectExact s!"{label}: acceptance storage requests" records.length (if accepts then 1 else 0)
+    expectExact s!"{label}: acceptance reports" (publications emitted).length (if accepts then 1 else 0)
+    expectExact s!"{label}: native input is already submitted" (writes emitted) []
 
 #eval checkVerifiedCommitCutoff
 

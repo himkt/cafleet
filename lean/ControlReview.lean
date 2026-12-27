@@ -1,16 +1,8 @@
 import Spec.Cli.Control
 import Spec.Cli
+import ReviewSupport
 
-open Cli
-
-private def expect [DecidableEq α] [Repr α] (label : String) (actual expected : α) : IO Unit := do
-  unless actual = expected do
-    throw <| IO.userError s!"{label}: expected {repr expected}, got {repr actual}"
-
-private def succeed (label : String) (result : Except String α) : IO α :=
-  match result with
-  | .ok value => pure value
-  | .error cause => throw <| IO.userError s!"{label}: {cause}"
+open Cli ReviewSupport
 
 private def utf8 (bytes : ByteArray) : IO String :=
   match String.fromUTF8? bytes with
@@ -106,26 +98,18 @@ private def uncertainDispatch : IO (Events.InputRow × Control.Submission) := do
     ⟨.uncertain, .submitted, some "submit_unconfirmed", some 42, some ⟨.uncertain, some .profile, none⟩⟩
   return (row, valid)
 
-private def checkDispatchReply : IO Unit := do
-  let (row, valid) ← uncertainDispatch
-  let confirmed ← dispatch valid (some row)
-  expect "uncertain dispatch commits its real correlated receipt"
-    (confirmed.exitCode, confirmed.missingEvidence, confirmed.runtime.flatMap (·.inputs))
-    (1, none, [row])
-  let diagnostic ← utf8 confirmed.stderr
-  expect "matching uncertain dispatch renders the submitted stop cause and input ID"
-    (diagnostic.contains "submit_unconfirmed", diagnostic.contains "input_id=42") (true, true)
+private def checkRowlessDispatch : IO Unit := do
   let rowless : Control.Submission := ⟨.rejected, .zeroBytes, some "target_changed", none, none⟩
   let rejected ← dispatch rowless
   let diagnostic ← utf8 rejected.stderr
-  expect "rowless zero-byte refusal retains its diagnostic and no receipt"
+  expectExact "rowless zero-byte refusal retains its diagnostic and no receipt"
     (rejected.exitCode, rejected.missingEvidence, diagnostic.contains "target_changed",
       rejected.runtime.flatMap (·.inputs)) (1, none, true, [])
   let held : Control.Submission :=
     ⟨.held, .zeroBytes, some "composer_busy", none, some ⟨.held, none, some "composer_busy"⟩⟩
   let heldResult ← dispatch held
   let heldDiagnostic ← utf8 heldResult.stderr
-  expect "rowless zero-byte hold retains its diagnostic and no receipt"
+  expectExact "rowless zero-byte hold retains its diagnostic and no receipt"
     (heldResult.exitCode, heldResult.missingEvidence, heldDiagnostic.contains "composer_busy",
       heldResult.runtime.flatMap (·.inputs)) (1, none, true, [])
 
@@ -137,20 +121,12 @@ private def checkInvalidDispatchReply : IO Unit := do
     ("mismatched stop cause", { valid with reason := some "deadline_expired" }, some row),
     ("mismatched method", { valid with delivery := some ⟨.uncertain, none, none⟩ }, some row),
     ("submitted stop cause at a partial stage", { valid with stage := .partialWrite }, some row)]
-  let mismatches ← cases.mapM fun (label, reply, committed) => do
+  for (label, reply, committed) in cases do
     let result ← dispatch reply committed
     let diagnostic ← utf8 result.stderr
-    pure (label, result.exitCode != 0 || result.missingEvidence.isSome,
-      result.stdout.isEmpty && !diagnostic.contains "delivery to member 2 is uncertain")
-  expect "dispatch validates every refusal before presenting it"
-    mismatches (cases.map fun (label, _, _) => (label, true, true))
-
-private def retainedDispatch : IO (CommonHost × Events.InputRow × Control.Submission) := do
-  let (row, reply) ← uncertainDispatch
-  let recorded ← dispatch reply (some row)
-  expect "retained dispatch fixture commits the original uncertain receipt"
-    (recorded.exitCode, recorded.missingEvidence, recorded.runtime.flatMap (·.inputs)) (1, none, [row])
-  return ({ baseHost with runtime := recorded.runtime }, row, reply)
+    expectExact s!"dispatch rejects {label} before presenting it"
+      (result.exitCode != 0 || result.missingEvidence.isSome, result.stdout.isEmpty,
+        diagnostic.contains "delivery to member 2 is uncertain") (true, true, false)
 
 private def committedReceipt (result : Transition) : Bool :=
   result.effects.any fun
@@ -160,8 +136,7 @@ private def committedReceipt (result : Transition) : Bool :=
 private def submittedToRunner (result : Transition) : Bool :=
   (requests result).any (·.1 == "runner submit input")
 
-private def checkRetainedDispatchIsStable : IO Unit := do
-  let (host, original, _) ← retainedDispatch
+private def checkRetainedDispatchIsStable (host : CommonHost) (original : Events.InputRow) : IO Unit := do
   let queued : Events.InputRow := { original with receipt :=
     ⟨42, 7, .ready, some (wallTime.stamp, "composer_busy"), none, none, none⟩ }
   let accepted : Events.InputRow := { original with receipt :=
@@ -170,38 +145,11 @@ private def checkRetainedDispatchIsStable : IO Unit := do
     ⟨.queued, .zeroBytes, some "composer_busy", some 42, some ⟨.queued, none, some "composer_busy"⟩⟩
   let acceptReply : Control.Submission :=
     ⟨.accepted, .submitted, none, some 42, some ⟨.submitted, some .profile, none⟩⟩
-  let outcomes ← [("queued", queued, queueReply), ("accepted", accepted, acceptReply)].mapM fun (label, row, reply) => do
+  for (label, row, reply) in [("queued", queued, queueReply), ("accepted", accepted, acceptReply)] do
     let result ← invokeDispatch host "echo fixture" (.ok reply) (some row)
-    pure (label, result.missingEvidence.isSome, result.stdout.isEmpty && !committedReceipt result,
-      (result.runtime.flatMap (·.inputs)) == [original])
-  expect "same-key replies cannot replace an uncertain receipt"
-    outcomes [("queued", true, true, true), ("accepted", true, true, true)]
-
-private def checkRetainedDispatchReplay : IO Unit := do
-  let (host, original, reply) ← retainedDispatch
-  let result ← invokeDispatch host "echo fixture" (.ok reply) none
-  let text ← utf8 result.stderr
-  expect "genuine same-key replay presents the retained result"
-    (result.exitCode, result.missingEvidence, text.contains "submit_unconfirmed",
-      text.contains "input_id=42")
-    (1, none, true, true)
-  expect "genuine replay has no submit or receipt commit"
-    (submittedToRunner result, committedReceipt result) (false, false)
-  expect "genuine replay leaves the exact receipt in place" (result.runtime.flatMap (·.inputs)) [original]
-
-private def checkRetainedDispatchConflict : IO Unit := do
-  let (host, original, _) ← retainedDispatch
-  let result ← invokeDispatch host "echo changed" (.error "conflicting input operation key reuse") none
-  let text ← utf8 result.stderr
-  expect "changed payload on a bound key reports a complete conflict without submitting"
-    (result.exitCode, result.missingEvidence, text.contains "conflicting input operation key reuse",
-      result.stdout.isEmpty) (1, none, true, true)
-  expect "conflict has no submit or receipt commit"
-    (submittedToRunner result, committedReceipt result) (false, false)
-  expect "conflict identifies the original durable receipt"
-    (text.contains "run_id=7", text.contains "input_id=42", text.contains "operation_key=\"prompt:7:fixed\"")
-    (true, true, true)
-  expect "conflicting payload preserves the exact receipt" (result.runtime.flatMap (·.inputs)) [original]
+    expectExact s!"{label} cannot replace an uncertain receipt"
+      (result.missingEvidence.isSome, result.stdout.isEmpty, committedReceipt result, result.runtime.flatMap (·.inputs))
+      (true, true, false, [original])
 
 private def checkReadyDispatchUsesLiveReply : IO Unit := do
   let (original, _) ← uncertainDispatch
@@ -211,67 +159,102 @@ private def checkReadyDispatchUsesLiveReply : IO Unit := do
     ⟨.held, .zeroBytes, some "zero_bytes_ready", some 42, some ⟨.held, none, some "zero_bytes_ready"⟩⟩
   let result ← invokeDispatch host "echo fixture" (.ok reply) none
   let text ← utf8 result.stderr
-  expect "an unwritten ready receipt revalidates the live held response"
+  expectExact "an unwritten ready receipt revalidates the live held response"
     (result.exitCode, result.missingEvidence, text.contains "zero_bytes_ready", submittedToRunner result)
     (1, none, true, true)
-  expect "live revalidation preserves the original zero-byte row"
+  expectExact "live revalidation preserves the original zero-byte row"
     (committedReceipt result, result.runtime.flatMap (·.inputs)) (false, [ready])
 
-private def checkLiveReconciliationEvidenceLength : IO Unit := do
-  let (prior, _) ← uncertainDispatch
-  let id := prior.receipt.id
-  let stamp := "2026-02-03T01:02:01+00:00"
-  let pane : Storage.Pane := ⟨"@1", "review", "%1"⟩
+private def checkReconciliation : IO Unit := do
+  let (row, _) ← uncertainDispatch
+  let id := row.receipt.id
+  let reconcile (host : CommonHost) (input : Events.InputRow) (facts : Control.Evidence) :=
+    call { host with runtime := [⟨activeRun, [], [], [], [input]⟩] } facts
+      ["input", "reconcile", toString id, "--from-member-id", "1", "--disposition", "submitted",
+        "--evidence-ref", "operator-confirmed"]
+  let settled := { row with
+    receipt := { row.receipt with state := .settledSubmitted }
+    evidenceRef := some "operator-confirmed" }
+  let historical := { baseHost with rows := { baseHost.rows with
+    members := baseHost.rows.members.map fun m => if m.id == 2 then { m with status := "deregistered" } else m
+    placements := [], runs := [] } }
+  let earlier := { settled with evidenceRef := some "earlier-confirmation" }
+  let unavailable := "Error: receipt reconciliation requires the member's live runner; the input stays uncertain\n"
+  for (input, code, diagnostic) in [(row, 1, unavailable), (earlier, 0, "")] do
+    let result ← reconcile historical input {}
+    expectExact "historical reconciliation checks Director authority without a live request"
+      ((requests result).map Prod.fst) ["resolve Director-only subject", "check root Director"]
+    expectExact "historical reconciliation reports the retained disposition"
+      (result.exitCode, result.missingEvidence, result.stderr.data) (code, none, diagnostic.toUTF8.data)
+    if code != 0 then expectExact "unavailable runner has no output" result.stdout.isEmpty true
+    expectExact "historical reconciliation preserves the receipt and its evidence"
+      (result.runtime.flatMap (·.inputs), result.effects.any fun | .commit _ => true | _ => false) ([input], false)
+
   let placement : Storage.Placement :=
-    ⟨2, "review", "/a", "tmux", "codex", wallTime.stamp, 1, .left, some pane⟩
+    ⟨2, "review", "/a", "tmux", "codex", wallTime.stamp, 1, .left, some ⟨"@1", "review", "%1"⟩⟩
   let lock : Multiplexer.Lock.FileIdentity := ⟨7, 8, true, false⟩
-  let observed (time : Nat) (row : Events.InputRow) : Control.ReconciliationSnapshot :=
-    ⟨time, owner.database, activeRun, placement, row, 9, lock, lock, owner.lock⟩
-  let max := String.ofList (List.replicate 1024 'é')
-  let cases := [("interior LF", "two\nlines", 9, false),
-    ("2048 UTF-8 bytes", max, 2048, true), ("2049 UTF-8 bytes", max ++ "x", 2049, false)]
-  for (label, reference, byteCount, valid) in cases do
-    expect label reference.utf8ByteSize byteCount
-    let committed := { prior with
-      receipt := { prior.receipt with state := .settledNotSubmitted }
-      updatedAt := stamp, evidenceRef := some reference }
-    let live : Control.ReconciliationEvidence := {
-      now := 10, deadline := 5010, paneLocks := [(11, .held 9)], afterLock := .ok (observed 12 prior),
-      ownerSync := .ok (13, owner), beforeQuery := .ok (observed 14 prior), query := .ok (15, id),
-      afterQuery := .ok (observed 16 prior),
-      beforeSettlement := .ok (observed 16 prior), activeWriter := false, attemptLeasedOrAvailable := false,
-      commit := .ok (), settledReply := .ok (17, id), afterCommit := .ok (observed 18 committed),
-      retire := .ok (19, id), afterRetire := .ok (observed 20 committed) }
-    let (result, durable) := (Control.reconcileInput { reconcile := [(id, live)] }
-      prior "not-submitted" reference stamp).run.run
-      { storage := baseHost.rows, runtime := [⟨activeRun, [], [], [], [prior]⟩] }
-    if valid then
-      let .ok settled := result | throw <| IO.userError s!"{label}: expected live settlement"
-      expect label (settled, durable.runtime.flatMap (·.inputs)) (committed, [committed])
-      let operations := durable.effects.filterMap fun
-        | .request operation _ => some operation
-        | _ => none
-      expect s!"{label}: read through the live owner" (operations.contains "query runner receipt") true
-    else
-      let .error failure := result | throw <| IO.userError s!"{label}: invalid live reference accepted"
-      expect s!"{label}: fail before lock and preserve receipt"
-        (failure.exitCode, durable.effects.length, durable.runtime.flatMap (·.inputs)) (2, 0, [prior])
+  let observed (time : Nat) (input : Events.InputRow) : Control.ReconciliationSnapshot :=
+    ⟨time, owner.database, activeRun, placement, input, 9, lock, lock, owner.lock⟩
+  let live : Control.ReconciliationEvidence := {
+    now := 10, deadline := 5010, paneLocks := [(11, .held 9)], afterLock := .ok (observed 12 row),
+    ownerSync := .ok (13, owner), beforeQuery := .ok (observed 14 row), query := .ok (15, id),
+    afterQuery := .ok (observed 16 row), beforeSettlement := .ok (observed 16 row),
+    activeWriter := false, attemptLeasedOrAvailable := false, commit := .ok (),
+    settledReply := .ok (17, id), afterCommit := .ok (observed 18 settled),
+    retire := .ok (19, id), afterRetire := .ok (observed 20 settled) }
+  let positive ← reconcile baseHost row { reconcile := [(id, live)] }
+  expectExact "input reconcile: pinned live placement settles the receipt"
+    (positive.exitCode, positive.missingEvidence, positive.runtime.flatMap (·.inputs)) (0, none, [settled])
+  let changed := { row with payloadDigest := String.ofList (List.replicate 64 'b') }
+  for (snapshot, diagnostic) in [(observed 16 changed, "receipt immutable input identity changed"),
+      (observed live.deadline row, "operation exceeded its deadline")] do
+    let evidence := { live with beforeSettlement := .ok snapshot }
+    let result ← reconcile baseHost row { reconcile := [(id, evidence)] }
+    expectExact "input reconcile: rejected before settlement"
+      (result.exitCode, result.missingEvidence, result.stdout.data, result.stderr.data)
+      (1, none, #[], s!"Error: {diagnostic}\n".toUTF8.data)
+    expectExact "input reconcile: rejected observation preserves the receipt"
+      (result.runtime.flatMap (·.inputs)) [row]
+    expectExact "input reconcile: rejected observation releases the same lock without committing"
+      (result.effects.filterMap fun
+        | .commit name => some name
+        | .request "release receipt pane input lock" [_path, descriptor] => some descriptor
+        | _ => none) ["9"]
 
 private def terminatedRun (host : CommonHost) : CommonHost :=
   { host with runtime := host.runtime.map fun state =>
     { state with run := { state.run with status := .exited, endedAt := some wallTime.stamp, exitCode := some 0 } } }
 
-private def checkTerminalHistoricalDispatch : IO Unit := do
-  let (live, original, _) ← retainedDispatch
-  let host := terminatedRun live
-  let result ← invokeDispatch host "echo fixture" (.error "unexpected runner exchange") none
-  let text ← utf8 result.stderr
-  expect "a terminal run still reports its historical uncertain outcome"
-    (result.exitCode, result.missingEvidence, text.contains "submit_unconfirmed", text.contains "input_id=42")
-    (1, none, true, true)
-  expect "historical uncertainty leaves the terminal run unchanged"
-    (submittedToRunner result, committedReceipt result, result.runtime.flatMap (·.inputs))
-    (false, false, [original])
+private def checkRetainedDispatch : IO Unit := do
+  let (row, reply) ← uncertainDispatch
+  let recorded ← dispatch reply (some row)
+  let diagnostic ← utf8 recorded.stderr
+  expectExact "uncertain dispatch reports the correlated receipt and stop cause"
+    (recorded.exitCode, recorded.missingEvidence, recorded.runtime.flatMap (·.inputs),
+      diagnostic.contains "submit_unconfirmed", diagnostic.contains "input_id=42")
+    (1, none, [row], true, true)
+  let live := { baseHost with runtime := recorded.runtime }
+  checkRetainedDispatchIsStable live row
+  let conflict := "conflicting input operation key reuse"
+  let terminal := terminatedRun live
+  let unavailable : Except String Control.Submission := .error "unexpected runner exchange"
+  for (label, host, literal, exchange, expected) in [
+      ("live replay", live, "echo fixture", (Except.ok reply : Except String Control.Submission), "submit_unconfirmed"),
+      ("live conflict", live, "echo changed", .error conflict, conflict),
+      ("terminal replay", terminal, "echo fixture", unavailable, "submit_unconfirmed"),
+      ("terminal conflict", terminal, "echo changed", unavailable, conflict)] do
+    let result ← invokeDispatch host literal exchange none
+    let message ← utf8 result.stderr
+    expectExact s!"{label} identifies the retained outcome"
+      (result.exitCode, result.missingEvidence, message.contains expected, message.contains "input_id=42")
+      (1, none, true, true)
+    expectExact s!"{label} preserves the receipt without submitting"
+      (submittedToRunner result, committedReceipt result, result.runtime.flatMap (·.inputs))
+      (false, false, [row])
+    if expected == conflict then
+      expectExact s!"{label} identifies the original key"
+        (result.stdout.isEmpty, message.contains "run_id=7", message.contains "operation_key=\"prompt:7:fixed\"")
+        (true, true, true)
 
 private def checkTerminalAcceptedDispatch : IO Unit := do
   let (original, _) ← uncertainDispatch
@@ -281,27 +264,16 @@ private def checkTerminalAcceptedDispatch : IO Unit := do
   let host := terminatedRun { baseHost with runtime := [⟨activeRun, [], [], [], [accepted]⟩] }
   let result ← invokeDispatch host "echo fixture" (.error "unexpected runner exchange") none
   let text ← utf8 result.stdout
-  expect "a terminal run still presents the historical accepted delivery"
+  expectExact "a terminal run still presents the historical accepted delivery"
     (result.exitCode, result.missingEvidence, text.contains "\"input_id\":42", text.contains "\"status\":\"submitted\"")
     (0, none, true, true)
-  expect "historical success sends no runner request or receipt commit"
+  expectExact "historical success sends no runner request or receipt commit"
     (submittedToRunner result, committedReceipt result, result.runtime.flatMap (·.inputs))
     (false, false, [accepted])
 
-private def checkTerminalChangedLiteral : IO Unit := do
-  let (live, original, _) ← retainedDispatch
-  let result ← invokeDispatch (terminatedRun live) "echo changed" (.error "unexpected runner exchange") none
-  let text ← utf8 result.stderr
-  expect "a terminal run still checks a bound key's literal before the live guard"
-    (result.exitCode, result.missingEvidence, text.contains "conflicting input operation key reuse",
-      text.contains "input_id=42")
-    (1, none, true, true)
-  expect "terminal conflict preserves the receipt and suppresses any write"
-    (submittedToRunner result, committedReceipt result, result.runtime.flatMap (·.inputs))
-    (false, false, [original])
-
 private def checkTerminalNewKey : IO Unit := do
-  let (live, original, _) ← retainedDispatch
+  let (original, _) ← uncertainDispatch
+  let live := { baseHost with runtime := [⟨activeRun, [], [], [], [original]⟩] }
   let facts : Control.DispatchEvidence := {
     runId := 7
     selectedDatabase := owner.database
@@ -311,14 +283,14 @@ private def checkTerminalNewKey : IO Unit := do
     response := .error "unexpected runner exchange" }
   let result := callDispatch (terminatedRun live) "echo fixture" facts
   let text ← utf8 result.stderr
-  expect "a terminal run refuses new input without sending anything to the runner"
+  expectExact "a terminal run refuses new input without sending anything to the runner"
     (result.exitCode, result.missingEvidence, result.stdout.isEmpty, submittedToRunner result)
     (1, none, true, false)
-  expect "new input reaches the live run identity refusal" (text.contains "submission run identity changed") true
-  expect "the live guard refers to the new key and has no durable input ID"
+  expectExact "new input reaches the live run identity refusal" (text.contains "submission run identity changed") true
+  expectExact "the live guard refers to the new key and has no durable input ID"
     (text.contains "run_id=7", text.contains "operation_key=\"prompt:7:new\"", text.contains "input_id=")
     (true, true, false)
-  expect "refusing a new key preserves the unrelated historical receipt"
+  expectExact "refusing a new key preserves the unrelated historical receipt"
     (committedReceipt result, result.runtime.flatMap (·.inputs)) (false, [original])
 
 private def checkTerminalUnwrittenReady : IO Unit := do
@@ -327,11 +299,11 @@ private def checkTerminalUnwrittenReady : IO Unit := do
   let host := terminatedRun { baseHost with runtime := [⟨activeRun, [], [], [], [ready]⟩] }
   let result ← invokeDispatch host "echo fixture" (.error "unexpected runner exchange") none
   let text ← utf8 result.stderr
-  expect "a terminal unwritten ready receipt requires a live runner and retains its identity context"
+  expectExact "a terminal unwritten ready receipt requires a live runner and retains its identity context"
     (result.exitCode, result.missingEvidence, text.contains "submission run identity changed",
       text.contains "input_id=42")
     (1, none, true, true)
-  expect "the live guard leaves the unwritten ready row intact"
+  expectExact "the live guard leaves the unwritten ready row intact"
     (submittedToRunner result, committedReceipt result, result.runtime.flatMap (·.inputs))
     (false, false, [ready])
 
@@ -344,15 +316,15 @@ private def checkDegradedDispatch : IO Unit := do
     ⟨.accepted, .submitted, none, some 42, some ⟨.submitted, some .profile, none⟩⟩
   let cached := { baseHost with runtime := [⟨run, [], [], [], [accepted]⟩] }
   let existing ← invokeDispatch cached "echo fixture" (.error "unexpected runner exchange") none
-  expect "degraded history survives without a runner exchange"
+  expectExact "degraded history survives without a runner exchange"
     (existing.exitCode, submittedToRunner existing, committedReceipt existing, existing.runtime.flatMap (·.inputs))
     (0, false, false, [accepted])
   let newResult ← invokeDispatch fresh "echo fixture" (.ok reply) (some accepted)
   let diagnostic ← utf8 newResult.stderr
-  expect "a degraded run cannot submit or commit a fresh receipt"
+  expectExact "a degraded run cannot submit or commit a fresh receipt"
     (newResult.exitCode, newResult.missingEvidence, submittedToRunner newResult, committedReceipt newResult)
     (1, none, false, false)
-  expect "degraded new submission identifies the failed live guard"
+  expectExact "degraded new submission identifies the failed live guard"
     (diagnostic.contains "submission run identity changed", diagnostic.contains "run_id=7",
       diagnostic.contains "operation_key=\"prompt:7:fixed\"", newResult.runtime.flatMap (·.inputs))
     (true, true, true, [])
@@ -385,7 +357,7 @@ private def checkDispatchRunBinding : IO Unit := do
     ("stale selected run", { good with runtime := [state, newer] }, "submission run identity changed"),
     ("foreign historical Director", wrongDirector, ownershipError)]
   let valid ← invokeDispatch good "echo fixture" (.error "unexpected runner exchange") none
-  expect "matching database, latest run and generation permit historical output"
+  expectExact "matching database, latest run and generation permit historical output"
     (valid.exitCode, valid.missingEvidence, submittedToRunner valid) (0, none, false)
   let outcomes ← cases.mapM fun (label, host, cause) => do
     let result ← invokeDispatch host "echo fixture" (.error "unexpected runner exchange") none
@@ -394,7 +366,7 @@ private def checkDispatchRunBinding : IO Unit := do
       text.contains "run_id=7" && text.contains "operation_key=\"prompt:7:fixed\"" && !text.contains "input_id=",
       result.stdout.isEmpty && !submittedToRunner result && !committedReceipt result &&
         (result.runtime.flatMap (·.inputs)) == [accepted])
-  expect "historical dispatch binds its database and registered run before lookup"
+  expectExact "historical dispatch binds its database and registered run before lookup"
     outcomes (cases.map fun (label, _, _) => (label, true, true, true))
 
 private def capture (server : Except String Multiplexer.Server) (lines : String := "1") : IO Transition :=
@@ -405,16 +377,16 @@ private def checkCaptureServer : IO Unit := do
   let matching ← capture (.ok ⟨.tmux, "/a"⟩)
   let output ← utf8 matching.stdout
   let argv := ["tmux", "-S", "/a", "capture-pane", "-p", "-e", "-t", "%1", "-S", "-1001"]
-  expect "capture reads the last clean line from the registered server"
+  expectExact "capture reads the last clean line from the registered server"
     (matching.exitCode, output, (requests matching).filter (·.1 == "capture pane"))
     (0, "last", [("capture pane", argv)])
   let unavailable ← capture (.error "recorded server unavailable") "0"
   let diagnostic ← utf8 unavailable.stderr
-  expect "server resolution failure precedes invalid line count"
+  expectExact "server resolution failure precedes invalid line count"
     (unavailable.exitCode, diagnostic.contains "recorded server unavailable",
       (requests unavailable).any (·.1 == "capture pane")) (1, true, false)
   let mismatched ← capture (.ok ⟨.tmux, "/b"⟩)
-  expect "a resolver cannot redirect capture to another server"
+  expectExact "a resolver cannot redirect capture to another server"
     (mismatched.exitCode != 0 || mismatched.missingEvidence.isSome, mismatched.stdout.isEmpty,
       (requests mismatched).any (·.1 == "capture pane")) (true, true, false)
 
@@ -455,41 +427,41 @@ private def checkHiddenRunnerHandshake : IO Unit := do
       | _ => none
   let result ← invoke (published ++ [(3, .start startup), (4, .disconnect endedAt),
     (5, .spawn child), (6, .running child), (7, .started startup child)])
-  expect "hidden runner exits after committing the running transition" (result.exitCode, result.missingEvidence,
+  expectExact "hidden runner exits after committing the running transition" (result.exitCode, result.missingEvidence,
     result.runtime.map (fun state => state.run.status == .running)) (0, none, [true])
-  expect "hidden runner persists the child PID and identity" (recordedChild result) [some (6, "child")]
+  expectExact "hidden runner persists the child PID and identity" (recordedChild result) [some (6, "child")]
   let startupOperations := ["consume pinned launch descriptor", "send prepared", "spawn native child", "send started"]
-  expect "hidden runner consumes the descriptor during Prepare"
+  expectExact "hidden runner consumes the descriptor during Prepare"
     (((requests result).map Prod.fst).filter startupOperations.contains) startupOperations
   let unconsumed ← invoke [(1, .prepare startup (.error "injected Prepare unlink failure"))]
-  expect "failed Prepare consumption prevents replies, publication and child spawn"
+  expectExact "failed Prepare consumption prevents replies, publication and child spawn"
     (unconsumed.exitCode, unconsumed.missingEvidence,
       ((requests unconsumed).map Prod.fst).filter startupOperations.contains,
       unconsumed.storage.placements.findSome? (·.paneId.filter (· == startup.pane)))
     (1, none, ["consume pinned launch descriptor"], none)
   let gone ← invoke (published ++ [(3, .disconnect endedAt)])
-  expect "creator disconnect before Start exits and records the failure time"
+  expectExact "creator disconnect before Start exits and records the failure time"
     (gone.exitCode, gone.missingEvidence, gone.runtime.map (fun state => (state.run.status == .failed, state.run.endedAt)))
     (1, none, [(true, some endedAt)])
-  expect "creator disconnect before Start preserves the placement without spawning"
+  expectExact "creator disconnect before Start preserves the placement without spawning"
     (gone.storage.placements.findSome? (·.paneId.filter (· == startup.pane)),
       ((requests gone).map Prod.fst).contains "spawn native child") (some "%1", false)
-  expect "creator disconnect before Start persists no child identity" (recordedChild gone) [none]
+  expectExact "creator disconnect before Start persists no child identity" (recordedChild gone) [none]
   for (label, altered) in [
       ("connection", { startup with connection := 18 }), ("pane", { startup with pane := "%9" }),
       ("epoch", { startup with owner := { owner with epoch := 3 } })] do
     let rejected ← invoke (published ++ [(3, .start altered), (4, .disconnect endedAt)])
-    expect s!"hidden runner rejects a different Start {label} before spawning"
+    expectExact s!"hidden runner rejects a different Start {label} before spawning"
       (rejected.exitCode, rejected.missingEvidence, rejected.runtime.map (fun state => state.run.status == .failed),
         ((requests rejected).map Prod.fst).filter (fun name => name == "reject runner start" || name == "spawn native child"))
       (1, none, [true], ["reject runner start"])
   let badChild := { child with pid := 10 }
   let rejected ← invoke (published ++ [(3, .start startup), (4, .spawn child), (5, .running child),
     (6, .started startup badChild)])
-  expect "hidden runner refuses a Started reply that disagrees with the committed child"
+  expectExact "hidden runner refuses a Started reply that disagrees with the committed child"
     (rejected.exitCode, rejected.missingEvidence, ((requests rejected).map Prod.fst).contains "send started")
     (1, none, false)
-  expect "child mismatch retains the committed child identity" (recordedChild rejected) [some (6, "child")]
+  expectExact "child mismatch retains the committed child identity" (recordedChild rejected) [some (6, "child")]
 
 private structure PermissionFixture where
   host : CommonHost
@@ -511,7 +483,7 @@ private def permissionFixture : IO PermissionFixture := do
   let screen := Detector.Screen.fromSnapshot snapshot 120 (some snapshot.cursor) (some snapshot.alternateScreen)
   let (candidate, _) := Detector.observeFrame .codex .member {} 0 snapshot
   let (episode, _) := Detector.observeFrame .codex .member candidate 100 snapshot
-  expect "raw Codex frame opens the permission episode"
+  expectExact "raw Codex frame opens the permission episode"
     (Detector.measuredInteraction episode) (some (1, "codex-exec-approval"))
   let opening : Events.Evidence := ⟨"codex", some "0.177.3", "codex-exec-approval",
     UInt64.ofNat snapshot.screenSeq, ""⟩
@@ -612,24 +584,24 @@ private def checkPermissionVisibility : IO Unit := do
   for json in [false, true] do
     let live ← permission fixture facts false json
     let text ← inspectionText live json
-    expect "tested inspection projects the visible live request and token"
+    expectExact "tested inspection projects the visible live request and token"
       (live.exitCode, live.missingEvidence, text.contains fixture.token,
         text.contains (if json then "\"visibility\":\"visible\"" else "visibility=visible"))
       (0, none, true, true)
     let hidden ← permission fixture current false json
     let text ← inspectionText hidden json
-    expect "obscured inspection reports no tested token or answers"
+    expectExact "obscured inspection reports no tested token or answers"
       (hidden.exitCode, hidden.missingEvidence, text.contains fixture.token,
         text.contains (if json then "\"visibility\":\"obscured\"" else "visibility=obscured"),
         text.contains (if json then "\"supported_decisions\":[]" else "answers=-"))
       (0, none, false, true, true)
-    expect "both inspection outcomes release their verified descriptor"
+    expectExact "both inspection outcomes release their verified descriptor"
       (permissionLockTrace live, permissionLockTrace hidden)
       (["acquire permission pane input lock", "release permission pane input lock"],
         ["acquire permission pane input lock", "release permission pane input lock"])
     let rejected ← permission fixture stale false json
     let diagnostic ← utf8 rejected.stderr
-    expect "an older valid digest supplies no current inspection output"
+    expectExact "an older valid digest supplies no current inspection output"
       (rejected.exitCode, rejected.stdout.isEmpty, diagnostic.contains "current inspection observation unavailable",
         permissionWrites rejected)
       (1, true, true, [])
@@ -638,11 +610,11 @@ private def checkPermissionClock : IO Unit := do
   let fixture ← permissionFixture
   let facts := permissionEvidence fixture
   let normal ← permission fixture { facts with stages := permissionStages fixture 100 } true true
-  expect "permission's fresh locked stage writes precisely y"
+  expectExact "permission's fresh locked stage writes precisely y"
     (normal.exitCode, normal.missingEvidence, permissionWrites normal) (0, none, [["0", "0", "121"]])
   let regressed ← permission fixture { facts with stages := permissionStages fixture 99 } true true
   let stderr ← utf8 regressed.stderr
-  expect "permission service before admission time emits no stage"
+  expectExact "permission service before admission time emits no stage"
     (regressed.exitCode, permissionWrites regressed, stderr.contains "permission action time regressed",
       permissionLockTrace regressed)
     (1, [], true, ["acquire permission pane input lock", "release permission pane input lock"])
@@ -658,25 +630,21 @@ private def checkPermissionLock : IO Unit := do
     ("placement changes during owner probe", { facts.lock with beforeExchange := .ok redirected },
       "permission member placement changed")]
   let normal ← permission fixture facts true true
-  expect "valid permission response writes only inside the acquired lock"
+  expectExact "valid permission response writes only inside the acquired lock"
     (normal.exitCode, permissionLockTrace normal)
     (0, ["acquire permission pane input lock", "write permission answer stage", "release permission pane input lock"])
   for (label, lock, diagnostic) in cases do
     let blocked ← permission fixture { facts with lock } true true
     let text ← utf8 blocked.stderr
-    expect label (blocked.exitCode, blocked.stdout.isEmpty, text.contains diagnostic, permissionLockTrace blocked)
+    expectExact label (blocked.exitCode, blocked.stdout.isEmpty, text.contains diagnostic, permissionLockTrace blocked)
       (1, true, true, ["acquire permission pane input lock", "release permission pane input lock"])
 
-#eval checkDispatchReply
+#eval checkRowlessDispatch
 #eval checkInvalidDispatchReply
-#eval checkRetainedDispatchIsStable
-#eval checkRetainedDispatchReplay
-#eval checkRetainedDispatchConflict
+#eval checkRetainedDispatch
 #eval checkReadyDispatchUsesLiveReply
-#eval checkLiveReconciliationEvidenceLength
-#eval checkTerminalHistoricalDispatch
+#eval checkReconciliation
 #eval checkTerminalAcceptedDispatch
-#eval checkTerminalChangedLiteral
 #eval checkTerminalNewKey
 #eval checkTerminalUnwrittenReady
 #eval checkDegradedDispatch

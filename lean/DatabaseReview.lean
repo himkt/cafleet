@@ -1,13 +1,7 @@
 import Spec.Cli
+import ReviewSupport
 
-private def expectExact [DecidableEq α] [Repr α] (label : String) (actual expected : α) : IO Unit := do
-  unless actual = expected do
-    throw <| IO.userError s!"{label}: expected {repr expected}, got {repr actual}"
-
-private def requireSuccess (label : String) (result : Except String α) : IO α :=
-  match result with
-  | .ok value => pure value
-  | .error cause => throw <| IO.userError s!"{label}: {cause}"
+open ReviewSupport
 
 private def asset (path : List String) (body : String) : Release.Entry :=
   ⟨path.map String.toUTF8, .file body.toUTF8⟩
@@ -196,8 +190,8 @@ private def checkDirectorRetirement : IO Unit := do
     ([], [some 1], rows.messages)
 
   let canonical := Except.ok dbPath
-  let pane ← requireSuccess "Director pane lock path" (Multiplexer.Lock.path (.pane "tmux" "main" "%5") canonical)
-  let layout ← requireSuccess "fleet layout lock path" (Multiplexer.Lock.path (.fleet 1) canonical)
+  let pane ← succeed "Director pane lock path" (Multiplexer.Lock.path (.pane "tmux" "main" "%5") canonical)
+  let layout ← succeed "fleet layout lock path" (Multiplexer.Lock.path (.fleet 1) canonical)
   let delete : Cli.Fleet.DeleteEvidence := {
     canonicalDatabase := canonical, now := 0, signalMask := ⟨0, []⟩, maskSetup := .ok ()
     rounds := [⟨.unchanged, [⟨pane.filename, 0, .held 10, none⟩]⟩]
@@ -247,7 +241,7 @@ private def checkDirectorRetirement : IO Unit := do
   expectExact "fleet delete: preserve the new placement and the untouched reserved head"
     (commits late, late.storage.placements.map (·.paneId), late.storage.messages, late.storage.sessions.map (·.fleet))
     ([], [some "%5", some "%6"], rows.messages, [some 1])
-  let workerLock ← requireSuccess "worker pane lock path"
+  let workerLock ← succeed "worker pane lock path"
     (Multiplexer.Lock.path (.pane "tmux" "main" "%6") canonical)
   let closeArgv := ["tmux", "-S", "/tmux", "kill-pane", "-t", "%6"]
   let restoreArgv := ["tmux", "-S", "/tmux", "list-panes", "-t", "@2", "-F", "#{pane_id}|#{pane_left}"]
@@ -459,7 +453,7 @@ private def expectedPresets : List (String × String) :=
   modes.map (fun mode => ("/review-home/.config/opencode/agents/" ++ mode ++ ".md", "preset " ++ mode))
 
 private def checkOpencodeModes : IO Unit := do
-  let embedded ← requireSuccess "embed release assets" (Release.embed releaseInputs)
+  let embedded ← succeed "embed release assets" (Release.embed releaseInputs)
   let good := Release.setupPlan releaseInputs embedded (setupInvocation .opencode) false
   expectExact "setup: complete registry installs presets in order"
     (good.error, opencodePresetFiles good.effects) (none, expectedPresets)
@@ -488,7 +482,7 @@ private def targetFile (targets : List Release.SetupTarget) (path : String) : Op
   | _ => none
 
 private def checkSetupSymlink : IO Unit := do
-  let embedded ← requireSuccess "embed release assets" (Release.embed releaseInputs)
+  let embedded ← succeed "embed release assets" (Release.embed releaseInputs)
   let path := "/review-home/.codex/rules/cafleet.rules"
   let referent := "/operator/keep.rules"
   let original := "operator-owned bytes".toUTF8
@@ -515,7 +509,7 @@ private def checkSetupSymlink : IO Unit := do
 #eval checkSetupSymlink
 
 private def checkPartialExtensionSetup : IO Unit := do
-  let embedded ← requireSuccess "embed partial setup fixtures" (Release.embed releaseInputs)
+  let embedded ← succeed "embed partial setup fixtures" (Release.embed releaseInputs)
   let directory := "/review-home/.config/opencode/plugins"
   let plugin := directory ++ "/cafleet.ts"
   let removed := plugin ++ "/removed"
@@ -570,7 +564,7 @@ private def checkExecutableResolutionFailure : IO Unit := do
   expectExact "setup: plugin write completes before executable resolution" installed ["extension".toUTF8.data]
   expectExact "setup: resolving the executable fails before removing the existing record"
     (changedTargets effects record) []
-  let final ← requireSuccess "replay completed setup effects" (Release.applySetupEffects targets effects)
+  let final ← succeed "replay completed setup effects" (Release.applySetupEffects targets effects)
   expectExact "setup: existing executable record survives resolution failure"
     (targetFile final record) (some "/old/bin/cafleet\n".toUTF8.data)
 
