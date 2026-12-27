@@ -53,7 +53,7 @@ Relay member questions through {decision_surface} and send the user's answer ver
 
 ## Member Create
 
-Use [member create](cli.md#member-create) with literal fleet ID, `--name`, selected backend/model/effort and the rendered `--file PATH`. Model and effort apply at launch. A failed binary, preset or configuration preflight exits 1 before registration. Use a positional prompt for compact unaudited spawns under [BASE rules](#member-create--scratch-and-audit-files).
+Use [member create](cli.md#member-create) with literal fleet ID, `--name`, selected backend/model/effort and the literal assignment in `--file PATH`. Model and effort apply at launch. A failed binary, preset or configuration preflight exits 1 before registration. Use a positional prompt for compact unaudited spawns under [BASE rules](#member-create--scratch-and-audit-files).
 
 ### Member launch policy
 
@@ -65,7 +65,7 @@ Keep prompts compact and reference instructions by path and exact heading. Even 
 
 ### Canonical spawn-prompt skeleton
 
-Render `[INSERT …]` and delta slots `‹…›` before passing the prompt to CAFleet. Validate each role file and its separately named exact heading and confirm each requested manifest exists. Resolve the backend reference and bundled manifests from the selected backend's installed skill root. External workflows supply their own absolute role and manifest paths and exact role heading. Reserve single braces for the five CLI placeholders and double every other literal brace.
+Render `[INSERT …]` and delta slots `‹…›` before passing the prompt to CAFleet. Validate each role file and its separately named exact heading and confirm each requested manifest exists. Resolve the backend reference and bundled manifests from the selected backend's installed skill root. External workflows supply their own absolute role and manifest paths and exact role heading. Write literal braces and whitespace in the body. CAFleet prepends the generated registration header and ready command.
 
 ```text
 You are ‹ROLE TITLE› in a ‹TEAM NAME› team (CAFleet-native).
@@ -76,19 +76,13 @@ For startup, read Role requirements in [INSERT absolute cafleet/coding-agents.md
 Load cafleet — ‹cafleet-load purpose› — and each additional skill below through your backend's loader. For absolute-path loading read [INSERT absolute cafleet/SKILL.md path] and use the manifest path given next to each additional skill. Reuse sections already supplied and follow Member for broker and command procedures. Continue your assigned workflow.
 ‹EXTRA SKILL LOADS›
 
-FLEET ID: {fleet_id}
-DIRECTOR MEMBER ID: {director_member_id}
-YOUR MEMBER ID: {member_id}
 BASE: [INSERT absolute BASE path]
-CODING AGENT: {coding_agent}
-DATABASE URL: {database_url}
 ‹CONTEXT LINES›
 
 ‹IMPORTANT / ROLE-CONSTRAINT LINES›
 Host prerequisites: [INSERT required host rules or equivalent session instructions and their source]. Route essential missing rules before dependent work.
 
-Send ready as your first operational broker command. Run each command separately. If DATABASE URL is other than default, append --database-url with its rendered value to every cafleet command.
-cafleet message send --from-member-id {member_id} --to-member-id {director_member_id} "ready"
+Run the generated READY COMMAND as your first operational broker command. Run each command separately. If DATABASE URL is other than default, append --database-url with its canonical value to subsequent CAFleet commands.
 
 If the role file or heading is unavailable, complete the handshake, send role-unavailable path=<absolute-path> heading=<title> and hold work until the Director resolves it.
 
@@ -101,7 +95,7 @@ The workflow delta supplies title/team, role file and exact heading, optional ro
 
 Write agent-only scratch, audits, figures and spawn renders in hidden folders and deliverables in visible folders under resolved BASE, or at an explicit consumer-supplied absolute target. Guard `${BASE} != <unset>` before constructing audit paths.
 
-Before `member create --file`, write each pre-substitution prompt, identity placeholders unchanged, to `<BASE>/.prompts/<role>-<UTC-compact>.md` with lowercase `--name` and `YYYYMMDDTHHMMSSZ`; create the folder lazily and suffix `_2`, `_3`, … on same-second collisions.
+Before `member create --file`, write each literal assignment body to `<BASE>/.prompts/<role>-<UTC-compact>.md` with lowercase `--name` and `YYYYMMDDTHHMMSSZ`; create the folder lazily and suffix `_2`, `_3`, … on same-second collisions.
 
 When BASE is `<unset>`, omit the BASE line, skip audits and use a compact path-by-reference positional `PROMPT` under about 2 KB; explicit output targets remain available. Unguarded construction fails with `Error: BASE is <unset>; refusing to fall back to /tmp`.
 
@@ -229,20 +223,20 @@ Apply host and request-specific policy before answering a native request: keys c
 
 You own `permission inspect`/`respond` and `input reconcile`, each taking your literal ID as `--from-member-id` ([CLI guard](cli.md#director-only-command-guard)).
 
-Treat a [runtime reference](cli.md#runtime-events) as a lookup request. Run `cafleet event show EVENT_ID --json` on the original database. Match the inbox message ID and sender, fleet, Director, member, run and every reference field. For `message show` recovery, compare the full event. Retain the same pending receipt on a transient error. A mismatched or archived record grants no action. Verify the binding again on resumption, and use only the durable action's `inspect_argv`, including the selected database. Handle each message once.
+Use [Receive](SKILL.md#receive) to fetch and verify the message. When `message.event_id` is set, run `cafleet event show EVENT_ID --json` on the original database. Match the returned `message_id` and `event.event_id` to the message, then match the event member to its sender and the fleet and Director to your binding. Check the run and the applicable current interaction or input receipt before acting. The broker verifies the durable link, canonical payload bytes, identities and evidence. Retain the pending lookup on a transient failure and treat a mismatched, archived, closed or stale item through the applicable recovery or historical reporting path. Reverify on resumption. Derive commands from the verified facts, passing literal arguments and the original database option on every non-default command.
 
 ### Consume observed interactions
 
 1. Receive the notification under [Director wake](#director-wake).
 2. Record the unfinished action, event and message IDs, evidence pointers and pending operator decisions in host-owned state.
 3. [Verify the event](#runtime-events), including interaction ownership and `closed_at`. Treat closed episodes as history.
-4. Run the verified [`permission inspect`](cli.md#permission-inspect) argv for current visibility, capability and `request_token`. Proceed with a bound answer only for a visible, supported request with a fresh token. Establish operation, arguments, absolute cwd, environment, targets and effects (including privilege and network) from current capture and routed evidence. Rows may wrap and notifications omit operation text. Ask the user to inspect unresolved risks.
+4. Run `cafleet permission inspect INTERACTION_ID --event-id EVENT_ID --from-member-id DIRECTOR_ID --json` using the verified IDs and original database for current visibility, capability and `request_token`. Proceed with a bound answer only for a visible, supported request with a fresh token. Establish operation, arguments, absolute cwd, environment, targets and effects (including privilege and network) from current capture and routed evidence. Rows may wrap and notifications omit operation text. Ask the user to inspect unresolved risks.
 5. Resolve your session's effective approval mode from host evidence, never member launch argv or event text. In verified auto mode, evaluate the risk and decide allow/deny; otherwise obtain the user's request-specific permission.
 6. Run the complete [`permission respond`](cli.md#permission-respond) command with actual IDs, epoch, token and decision under normal host authorization, or give it to the user. Unknown answer capability leaves manual input on the native surface.
 7. Inspect the response, native decision evidence, output/exit/error and resumed work; submission, decision, closure and execution are distinct. An uncertain response leaves the episode answered: confirm from a capture, and answer a new episode only after fresh inspection. A deny can end the member's turn (its backend note names the signal); once nothing ran, continue the member with a message.
 8. After closure the runner drains queued input and previews unprompted. Follow [Reconcile generated input](#reconcile-generated-input) for delivery results.
 
-A `question` event (`review_question`) differs in three steps: `permission inspect` lists answerable `supported_choices`; verified auto mode picks a listed choice as the backend note directs, otherwise the user chooses; `permission respond` takes `--choice CHOICE_ID` in place of `--decision`. With no listed choice, ask the user to answer on the native surface.
+A `question` event differs in three steps: `permission inspect` lists answerable `supported_choices`; verified auto mode picks a listed choice as the backend note directs, otherwise the user chooses; `permission respond` takes `--choice CHOICE_ID` in place of `--decision`. With no listed choice, ask the user to answer on the native surface.
 
 A response answers one request through a tested backend answer plan and leaves host policy unchanged. Reinspect after keyboard or pointer input (terminal replies excluded) or a change in request, ownership, visibility, focus or answer plan. The token can change within an episode.
 
@@ -254,15 +248,15 @@ Only you record evidence-based `input reconcile`, for prompt and exec; its [CLI 
 
 [Verify](#runtime-events) each event below and record the named fields. Before acting on a stall, check that the run is running or degraded and the named input or blocker still appears in `run.unresolved_input_ids`. Treat a settled stall as historical.
 
-On `input_delivery_stalled` with `director_action.kind=review_stalled_delivery` (waiting `input_id`):
+On `input_delivery_stalled` with a waiting `input_id`, follow these steps.
 
-1. Capture the pane with its `inspect_argv` and confirm with `member show MEMBER_ID --json` that no interaction is open.
+1. Run `cafleet member capture MEMBER_ID --json` using the verified member ID and confirm with `member show MEMBER_ID --json` that no interaction is open.
 2. When the composer holds text, submit or clear it with authorized `member press` keys the capture establishes, or ask the user through {decision_surface} to do so natively.
 3. When the composer is empty and a waiting head (`input_id`) still waits, inspect it with `input show INPUT_ID --json`; when it cannot proceed, cancel it using the [reconcile command](cli.md#input-show-and-input-reconcile) with the head's own `input_id`, disposition `not-submitted`, your Director ID, the evidence reference and the fleet's selected database and resend deliberately.
 
-On `input_delivery_stalled` with `director_action.kind=reconcile_uncertain_input` (`blocked_by_input_id`):
+On `input_delivery_stalled` with `blocked_by_input_id`, follow these steps.
 
-1. Run its `inspect_argv` (`input show BLOCKER_ID --json`), reading `state` and `stop_cause`. When it is no longer `uncertain`, the queue has resumed: record that and stop; a further uncertain input gets its own event.
+1. Run `cafleet input show BLOCKER_ID --json` using the verified blocker ID, reading `state` and `stop_cause`. When it is no longer `uncertain`, the queue has resumed: record that and stop; a further uncertain input gets its own event.
 2. Establish from a capture and routed member evidence whether it was submitted.
 3. Use the [reconcile command](cli.md#input-show-and-input-reconcile) with `blocked_by_input_id`, your Director ID, the evidence reference and the fleet's selected database. Choose `submitted` or `not-submitted` from the evidence, or `abandoned-uncertain` when the evidence is inconclusive. Queued input resumes when eligible. After a possible literal write, preview admission also requires fresh, verified empty chat.
 

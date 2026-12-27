@@ -36,6 +36,10 @@ private def checkTheorem (name : Name) (statement : Syntax) : Elab.Term.TermElab
     throwError "{name} is missing the spec_entry label"
 
 run_cmd Elab.Command.liftTermElabM do
+  checkTheorem `ControlFrame.encodeFrame_refuses_version_two (← `(
+    ∀ (body : ControlFrame.Fields),
+      ControlFrame.encodeFrame (.obj (("protocol_version", .num ⟨2, 0⟩) :: body)) =
+        .error "control frame requires integer protocol_version 3"))
   checkTheorem `Runtime.rejectsChangedEffects (← `(
     ∀ {scenario : Runtime.Scenario} {state : Runtime.State} {turns : List Runtime.Turn}
       {observed altered : Runtime.Observation},
@@ -49,9 +53,9 @@ run_cmd Elab.Command.liftTermElabM do
     ∀ {initial final : Runner.Checked.State} {turns : List Runner.Checked.Turn}
       {effects : List Runner.Effect} {steps : List Runner.Planning.StepView},
       Runner.Checked.run initial turns = .ok (final, effects, steps) →
-      Runner.Planning.run initial.planning (turns.map Prod.fst) = .ok (final.planning, effects, steps) ∧
-      Runner.WriteBoundary.replay initial.planning.runner initial.ledger turns =
-        .ok ⟨final.planning.runner, effects, final.ledger⟩))
+      Runner.Planning.run initial.runner (turns.map Prod.fst) = .ok (final.runner, effects, steps) ∧
+      Runner.WriteBoundary.replay initial.runner initial.ledger turns =
+        .ok ⟨final.runner, effects, final.ledger⟩))
   checkTheorem `Runner.WriteBoundary.checkTurn_validated (← `(
     ∀ {ledger : Runner.WriteBoundary.Ledger} {before : Runner.State} {turn : Runner.Turn}
       {receipts : List Runner.WriteBoundary.Receipt} {checked : Runner.WriteBoundary.CheckedTurn},
@@ -73,6 +77,8 @@ run_cmd Elab.Command.liftTermElabM do
     ∀ (height slot : Nat), Layout.admits true height 0 slot))
   checkTheorem `Layout.fullColumn (← `(
     ∀ (overflow : Bool) (height slot : Nat), ¬ Layout.admits overflow height 8 slot))
+  checkTheorem `Layout.composerFitsBudget (← `(
+    ∀ (backend : Detector.Backend), (Detector.geometry backend).minRows ≤ 14))
 
 open Messaging in
 run_cmd Elab.Command.liftTermElabM do
@@ -87,7 +93,7 @@ run_cmd Elab.Command.liftTermElabM do
   checkTheorem `Messaging.insert_preserves_head (← `(
     ∀ {db recipient id freshId reservation live history},
       Reachable recipient history db live → Reserved db id reservation →
-        db freshId = none → ∀ (rank : Int), Select (put db freshId ⟨rank, .queued, none⟩) (some id)))
+        db freshId = none → ∀ (createdAt : String), Select (put db freshId ⟨createdAt, .queued, none⟩) (some id)))
   checkTheorem `Messaging.terminal_excluded (← `(
     ∀ {db id} {row : Row}, db id = some row → row.status ≠ .queued → ¬ Select db (some id)))
   checkTheorem `Messaging.at_most_one_attempt (← `(
@@ -98,11 +104,11 @@ run_cmd Elab.Command.liftTermElabM do
       Reachable recipient history db live → db id = some ⟨createdAt, .sent, reservation⟩ →
         reservation = none ∧ SentEvidence history id))
   checkTheorem `Messaging.pending_crash_retirement (← `(
-    let plan : Plan := ⟨2, 3, 1, ⟨10⟩⟩
-    let reservedRows := put (fun _ => none) 1 ⟨5, .queued, some plan.reservation⟩
-    ∃ history db, Reachable 2 history reservedRows (.pending plan 15) ∧
+    let plan : Plan := ⟨2, 3, 1, ⟨"10"⟩⟩
+    let reservedRows := put (fun _ => none) 1 ⟨"5", .queued, some plan.reservation⟩
+    ∃ history db, Reachable 2 history reservedRows (.pending plan "15") ∧
       Reachable 2 (.retire .confirmed :: .crash :: .contention :: history) db .down ∧
-      db 1 = some ⟨5, .uncertain, none⟩ ∧ Delivered history 1 ∧ attempts 1 history = 1))
+      db 1 = some ⟨"5", .uncertain, none⟩ ∧ Delivered history 1 ∧ attempts 1 history = 1))
 
 open Input in
 run_cmd Elab.Command.liftTermElabM do
@@ -231,7 +237,7 @@ run_cmd Elab.Command.liftTermElabM do
       {observed : Runner.Observation},
       Conformance.Accepts (.runner invocation) (.runner start) (turns.map Conformance.Turn.runner)
         (.runner observed) →
-      ∃ final, Runner.Trace start.planning.runner (turns.map Prod.fst) observed.effects final ∧
+      ∃ final, Runner.Trace start.runner (turns.map Prod.fst) observed.effects final ∧
         (∃ prior effects, Runner.Reachable prior effects final) ∧
         observed.visible = final.visible ∧ observed.status = final.status))
   checkTheorem `Conformance.runner_rejects_changed_effects (← `(
@@ -637,11 +643,6 @@ run_cmd Elab.Command.liftTermElabM do
       ∀ (projection : MessageProjection), Reachable turns effects before → step before turn emitted after →
       projection.key.database = before.scenario.owner.database →
       before.scenario.recipient ≠ projection.key.recipient → projection.Advance before after))
-  checkTheorem `Runner.messageTimestamp_covered (← `(
-    ∀ (key : RecipientKey) {history : List MessageMicrostep} {move : MessageMicrostep},
-      move ∈ history → move.owner.database = key.database →
-      ∀ {row : Storage.MessageRow}, (row ∈ move.beforeRows ∨ row ∈ move.afterRows) →
-      row.recipient = key.recipient → row.createdAt ∈ messageTimestampDomain key history))
   checkTheorem `Runner.message_count_append (← `(
     ∀ (key : RecipientKey) (id : Int) (before : List WriteRecord) (record : WriteRecord),
       countAttempts (messageTarget key id) (before ++ [record]) =
@@ -697,10 +698,6 @@ run_cmd Elab.Command.liftTermElabM do
       projection.key.database = before.scenario.owner.database →
       projection.key.recipient = before.scenario.recipient →
       MessageLineage before → MessageFresh before →
-      (∀ row ∈ Messaging.sqlQueue before.scenario.recipient before.queued,
-        row.createdAt ∈ projection.creationTimestamps) →
-      (∀ row ∈ turn.inserts, row.recipient = before.scenario.recipient →
-        row.createdAt ∈ projection.creationTimestamps) →
       projection.Advance before after))
   checkTheorem `Runner.Reachable.step_lineage (← `(
     ∀ {turns : List Turn} {effects : List Effect} {before : State}
@@ -714,28 +711,26 @@ run_cmd Elab.Command.liftTermElabM do
     ∀ {turns : List Turn} {effects : List Effect} {before : State}
       {turn : Turn} {emitted : List Effect} {after : State},
       ∀ (projection : MessageProjection), Reachable turns effects before → step before turn emitted after →
-      recipientTimestamps projection.key.recipient (turns ++ [turn]) ⊆ projection.creationTimestamps →
       projection.Advance before after))
   checkTheorem `Runner.Reachable.projected (← `(
     ∀ {turns : List Turn} {effects : List Effect} {state : State},
       ∀ (projection : MessageProjection), Reachable turns effects state →
-      recipientTimestamps projection.key.recipient turns ⊆ projection.creationTimestamps →
       projection.Valid state))
   checkTheorem `Runner.Reachable.projected_prefix (← `(
     ∀ {turns : List Turn} {effects : List Effect} {state : State},
-      Reachable turns effects state → ∀ (key : RecipientKey) (suffix : List Turn) (final : State),
-      (MessageProjection.forHistory key (turns ++ suffix) final).Valid state))
+      Reachable turns effects state → ∀ (key : RecipientKey) (final : State),
+      (MessageProjection.forHistory key final).Valid state))
   checkTheorem `Runner.message_projection (← `(
     ∀ {turns : List Turn} {effects : List Effect} {state : State},
       Reachable turns effects state → ∀ (key : RecipientKey),
-      let projection := MessageProjection.forHistory key turns state
+      let projection := MessageProjection.forHistory key state
       Messaging.Reachable key.recipient.toNat (projection.events state)
         (projection.view state).rows (projection.view state).live))
   checkTheorem `Runner.message_attempt_count (← `(
     ∀ {turns : List Turn} {effects : List Effect} {state : State},
       Reachable turns effects state → ∀ (key : RecipientKey) (id : Int), 0 < id →
       countAttempts (messageTarget key id) state.writes =
-        Messaging.attempts id.toNat ((MessageProjection.forHistory key turns state).events state)))
+        Messaging.attempts id.toNat ((MessageProjection.forHistory key state).events state)))
   checkTheorem `Runner.message_attempt_bound (← `(
     ∀ {turns : List Turn} {effects : List Effect} {state : State},
       Reachable turns effects state → ∀ (key : RecipientKey) (id : Int), 0 < id →
@@ -816,10 +811,6 @@ run_cmd Elab.Command.liftTermElabM do
 
 open Messaging in
 run_cmd Elab.Command.liftTermElabM do
-  checkTheorem `Messaging.sqlOrder_binary (← `(
-    ∀ (first second : Storage.MessageRow), sqlOrder first second ↔
-      first.createdAt.toByteArray < second.createdAt.toByteArray ∨
-        (first.createdAt = second.createdAt ∧ first.id ≤ second.id)))
   checkTheorem `Messaging.sqlHead_agrees (← `(
     ∀ (recipient : Int) (rows : List Storage.MessageRow),
       SqlSelection recipient rows (sqlHead recipient rows)))
@@ -834,25 +825,12 @@ run_cmd Elab.Command.liftTermElabM do
 
 open Queue in
 run_cmd Elab.Command.liftTermElabM do
-  checkTheorem `Queue.rank_comparison (← `(
-    ∀ {history : List String} {a b : String} (shift : Int), a ∈ history → b ∈ history →
-      (rank history shift a < rank history shift b ↔ a < b) ∧
-      (rank history shift a = rank history shift b ↔ a = b)))
-  checkTheorem `Queue.rank_prefix_stable (← `(
-    ∀ {history : List String} (shift : Int) (timestamp : String) {before after : Storage.MessageRow},
-      before.createdAt = timestamp → after.createdAt = timestamp →
-      rank history shift before.createdAt = rank history shift after.createdAt))
-  checkTheorem `Queue.select_ranked (← `(
-    ∀ {history : List String} (shift : Int) (clock : String → Int)
-      {recipient : Int} {rows : List Storage.MessageRow}, Snapshot rows recipient →
-      (∀ row ∈ Messaging.sqlQueue recipient rows, row.createdAt ∈ history) →
-      Messaging.Select (rankedRows history shift clock recipient rows)
-        ((Messaging.select recipient rows).map Int.toNat)))
-  checkTheorem `Queue.select_ranked_iff (← `(
-    ∀ {history : List String} (shift : Int) (clock : String → Int)
-      {recipient : Int} {rows : List Storage.MessageRow}, Snapshot rows recipient →
-      (∀ row ∈ Messaging.sqlQueue recipient rows, row.createdAt ∈ history) →
-      ∀ (candidate : Option Nat), Messaging.Select (rankedRows history shift clock recipient rows) candidate ↔
+  checkTheorem `Queue.select_projected (← `(
+    ∀ {recipient : Int} {rows : List Storage.MessageRow}, Snapshot rows recipient →
+      Messaging.Select (projectedRows recipient rows) ((Messaging.select recipient rows).map Int.toNat)))
+  checkTheorem `Queue.select_projected_iff (← `(
+    ∀ {recipient : Int} {rows : List Storage.MessageRow}, Snapshot rows recipient →
+      ∀ (candidate : Option Nat), Messaging.Select (projectedRows recipient rows) candidate ↔
         candidate = (Messaging.select recipient rows).map Int.toNat))
   checkTheorem `Queue.reserve_result (← `(
     ∀ {rows after : List Storage.MessageRow} {reservation : Reservation},
@@ -895,6 +873,17 @@ run_cmd Elab.Command.liftTermElabM do
         {written : WriteResult} {advanced : Advanced},
       advance active obs request written = .ok advanced →
         advanced.next.attempt = active.attempt ∧ advanced.next.target = active.target))
+
+run_cmd Elab.Command.liftTermElabM do
+  checkTheorem `Runner.planNotification_exact (← `(
+    ∀ (database : Lifecycle.DatabaseIdentity) (row : Storage.MessageRow)
+        (selected preReserve : Option Runner.HeadAssociation) (fits : String → Bool)
+        (plan : Runner.NotificationPlan),
+      Runner.planNotification database row selected preReserve fits = some plan ↔
+        (∃ association, Runner.verifiedAssociation database row selected = some association ∧
+          Runner.verifiedAssociation database row preReserve = some association) ∧
+        plan.literal = Runner.notificationEnvelope row.id row.sender ++ " | fetch" ∧
+        plan.literal.length ≤ 512 ∧ fits plan.literal = true))
 
 run_cmd Elab.Command.liftTermElabM do
   checkTheorem `Runner.Planning.Trace.runner_trace (← `(

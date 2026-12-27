@@ -14,8 +14,7 @@ private def checkInheritedAuthority : IO Unit := do
   let director : Agent.Director := ⟨11, 3, database⟩
   let token := String.ofList (List.replicate 64 'a')
   let inspect := ["cafleet", "permission", "inspect", "3", "--event-id", "27", "--from-member-id", "11", "--json"]
-  let reference := r#"{"event_id":27,"run_id":9,"member_id":8,"fleet_id":3,"director_member_id":11,"kind":"interaction_opened"}"#
-  let event := r#"{"event_id":27,"run_id":9,"kind":"interaction_opened","member_id":8,"fleet_id":3,"director_member_id":11,"interaction_id":3,"classification":"permission_request","director_action":{"kind":"review_permission_request","inspect_argv":["cafleet","permission","inspect","3","--event-id","27","--from-member-id","11","--json"]}}"#
+  let event := r#"{"event_id":27,"run_id":9,"kind":"interaction_opened","member_id":8,"fleet_id":3,"director_member_id":11,"interaction_id":3,"classification":"permission_request"}"#
   let eventShow := "{\"event\":" ++ event ++
     r#","message_id":42,"notification_state":"inbox","run":{"run_id":9,"owner_epoch":4,"current_interaction_id":3,"status":"running"},"interaction":{"interaction_id":3,"run_id":9,"classification":"permission_request","episode_seq":1,"evidence_json":{"backend":"codex","rule_id":"codex-exec-approval"},"closed_at":null}}"#
   let inspection :=
@@ -27,12 +26,18 @@ private def checkInheritedAuthority : IO Unit := do
   let approval : Agent.Progress := .decide binding "allow" (.director "local approval mode") facts
   let expectedShow := Agent.Request.eventShow key 27
     ["cafleet", "event", "show", "27", "--json"]
+  let expectedMessage := Agent.Request.messageShow key
+    ["cafleet", "message", "show", "42", "--json"]
+  let reply (payload document : String) (request : Agent.Request) :=
+    if request == expectedShow then Agent.Reply.process 0 document ""
+    else if request == expectedMessage then .process 0 (brokerMessage 42 8 11 payload (some 27)) ""
+    else .unavailable "unexpected broker call"
   let host : Agent.HostEvidence := {
-    reply := fun request => if request == expectedShow then .process 0 eventShow "" else .unavailable "unexpected event show"
+    reply := reply event eventShow
     approvalMode := .auto "local approval mode"
     inspection := some inspection
     operationObservations := [⟨binding, 8, .authorizedCapture "capture-1" 55, facts⟩] }
-  let preview := "[cafleet #42 from #8] resume your work if something was running | body: " ++ reference
+  let preview := "[cafleet #42 from #8] resume your work if something was running | fetch"
   let turn := Conformance.Turn.agent 102 (.advance key approval) host
   let some [_, verified] := Conformance.agentTrace {}
     [.agent 100 (.preview (some director) director.member database preview) host, .agent 101 (.verify key) host]
@@ -49,11 +54,9 @@ private def checkInheritedAuthority : IO Unit := do
     "--decision", "allow", "--json"]
   expectDecision "the event-show-backed decision produces its exact response command" (responseCommands [authorized]) [response]
   let moved := eventShow.replace "\"message_id\":42" "\"message_id\":43"
-  let movedHost := { host with
-    reply := fun request => if request == expectedShow then .process 0 moved ""
-      else .unavailable "unexpected event show" }
+  let movedHost := { host with reply := reply event moved }
   let rechecked := Agent.receive verified.successor (.advance key approval) movedHost
-  expectDecision "inherited authority rechecks the compact receipt association before responding"
+  expectDecision "inherited authority rechecks the durable association before responding"
     (responseCommands [rechecked]) []
   let forgedEvent : Agent.VerifiedEvent := {
     proposal := actual.proposal, kind := "permission_requested", run := 9, ownerEpoch := 4
@@ -75,7 +78,7 @@ private def checkInheritedAuthority : IO Unit := do
     |>.replace r#""supported_choices":[]"# r#""supported_choices":[{"choice_id":"dont-show-again","scope":"persistent"}],"answer_rule_id":null"#
   let questionHost := { host with
     inspection := some report
-    reply := fun request => if request == expectedShow then .process 0 question "" else .unavailable "unexpected event show" }
+    reply := reply (questionMetadata event) question }
   let pending := Agent.receive
     (Agent.receive {} (.preview (some director) director.member database preview) questionHost).successor
     (.verify key) questionHost
@@ -180,10 +183,10 @@ example (run : Events.Run) (service : ControlExchange.Service) (exchange : Contr
   cases accepted
 
 private def checkRawHealthExchange : IO Unit := do
-  let header := "{\"protocol_version\":2,\"kind\":\"health\",\"identity\":" ++ controlIdentity ++ "}"
+  let header := "{\"protocol_version\":3,\"kind\":\"health\",\"identity\":" ++ controlIdentity ++ "}"
   let result := "{\"identity\":" ++ controlIdentity ++
     r#","runner":{"pid":5,"start_identity":"runner-start"},"child":null,"output_seq":0,"observation":null,"message_delivery":null}"#
-  let reply := "{\"protocol_version\":2,\"result\":" ++ result ++ "}"
+  let reply := "{\"protocol_version\":3,\"result\":" ++ result ++ "}"
   let wire : ControlFrame.Conversation :=
     ⟨frameBytes header.toUTF8, frameBytes reply.toUTF8, 10, 1, 1, 4, none, none⟩
   let health : ControlExchange.Service := .health ⟨4, controlOwner.process, none, 0, .null, .null⟩
@@ -217,9 +220,9 @@ private def checkRawHealthExchange : IO Unit := do
     throw <| IO.userError "health reply prefix reached the client before the service observation"
 
 private def checkRawReceiptExchange : IO Unit := do
-  let request := "{\"protocol_version\":2,\"kind\":\"receipt\",\"identity\":" ++ controlIdentity ++
+  let request := "{\"protocol_version\":3,\"kind\":\"receipt\",\"identity\":" ++ controlIdentity ++
     r#","expires_at_mono_ns":6000000000,"action":"query","operation_key":"never-inserted"}"#
-  let reply := r#"{"protocol_version":2,"result":{"kind":"receipt","receipt":{"status":"missing","input_id":null}}}"#
+  let reply := r#"{"protocol_version":3,"result":{"kind":"receipt","receipt":{"status":"missing","input_id":null}}}"#
   let wire := timedInputWire request reply
   let scenario : Runner.Scenario := ⟨.member, .codex, controlOwner, 2, 1, 8, 80⟩
   let key : Runner.OperationKey := ⟨controlOwner.database, 9, "never-inserted"⟩
@@ -245,7 +248,7 @@ private def checkRawReceiptExchange : IO Unit := do
   let unrelated := request.replace "never-inserted" "another-operation"
   rejectExchange "receipt service is for a different operation" controlRun service
     { wire with request := frameBytes unrelated.toUTF8 }
-  let received := r#"{"protocol_version":2,"result":{"kind":"receipt","receipt":{"status":"present","input_id":1}}}"#
+  let received := r#"{"protocol_version":3,"result":{"kind":"receipt","receipt":{"status":"present","input_id":1}}}"#
   rejectExchange "well-formed present receipt differs from a missing durable result" controlRun service
     { wire with reply := frameBytes received.toUTF8 }
 
@@ -253,9 +256,9 @@ private def checkRawReceiptExchange : IO Unit := do
 #eval checkRawReceiptExchange
 
 private def rawQueuedSubmission : IO (Runner.Scenario × Runner.Turn × String × ControlFrame.Conversation) := do
-  let request := "{\"protocol_version\":2,\"kind\":\"submit_prompt\",\"identity\":" ++ controlIdentity ++
+  let request := "{\"protocol_version\":3,\"kind\":\"submit_prompt\",\"identity\":" ++ controlIdentity ++
     r#","expires_at_mono_ns":6000000000,"operation_key":"prompt:queued","literal":"hello"}"#
-  let reply := r#"{"protocol_version":2,"result":{"kind":"submission","submission":{"status":"queued","input_id":1,"stage":"zero_bytes","output_seq":null,"reason":"composer_geometry_unavailable","delivery":{"status":"queued","method":null,"reason":"composer_geometry_unavailable"}}}}"#
+  let reply := r#"{"protocol_version":3,"result":{"kind":"submission","submission":{"status":"queued","input_id":1,"stage":"zero_bytes","output_seq":null,"reason":"composer_geometry_unavailable","delivery":{"status":"queued","method":null,"reason":"composer_geometry_unavailable"}}}}"#
   let wire := timedInputWire request reply
   let scenario : Runner.Scenario := ⟨.member, .codex, controlOwner, 2, 1, 8, 80⟩
   let payload : Runner.Submission := ⟨"prompt:queued", .prompt, "hello", 5001⟩
@@ -276,10 +279,10 @@ private def checkRawSubmissionExchange : IO Unit := do
   let service : ControlExchange.Service := .runner scenario [] [] [(turn, [])]
   let _ ← succeed "raw submission is queued with the admitted literal and deadline"
     (ControlExchange.run controlRun service (framedExchange wire))
-  let legacyRequest := request.replace "\"protocol_version\":2" "\"protocol_version\":1"
+  let legacyRequest := request.replace "\"protocol_version\":3" "\"protocol_version\":2"
   rejectExchange "incompatible request reaches no submission dispatch" controlRun service
     { wire with request := frameBytes legacyRequest.toUTF8 }
-  let legacyReply := r#"{"protocol_version":1,"result":{"kind":"submission","submission":{"status":"queued","input_id":1,"stage":"zero_bytes","output_seq":null,"reason":"composer_geometry_unavailable","delivery":{"status":"queued","method":null,"reason":"composer_geometry_unavailable"}}}}"#
+  let legacyReply := r#"{"protocol_version":2,"result":{"kind":"submission","submission":{"status":"queued","input_id":1,"stage":"zero_bytes","output_seq":null,"reason":"composer_geometry_unavailable","delivery":{"status":"queued","method":null,"reason":"composer_geometry_unavailable"}}}}"#
   rejectExchange "incompatible reply cannot acknowledge the admitted submission" controlRun service
     { wire with reply := frameBytes legacyReply.toUTF8 }
   let otherLiteral := request.replace "\"hello\"" "\"changed\""
@@ -301,8 +304,8 @@ private def checkConflictingSubmission : IO Unit := do
     (Runner.Checked.run (Runner.Checked.start start []) [(queued, [])])
   let (next, effects, _) ← succeed "replay the conflicting operation"
     (Runner.Checked.run prior [(turn, [])])
-  let before := prior.planning.runner
-  let after := next.planning.runner
+  let before := prior.runner
+  let after := next.runner
   expectDecision "conflict preserves the original ready receipt and FIFO"
     (after.input.receipts, after.input.fifo) (before.input.receipts, before.input.fifo)
   expectDecision "conflict emits no new receipt or PTY request"
@@ -310,7 +313,7 @@ private def checkConflictingSubmission : IO Unit := do
   expectDecision "conflict records no PTY writes" after.writes before.writes
   let wire := { original with
     request := frameBytes (request.replace "\"hello\"" "\"changed\"").toUTF8
-    reply := frameBytes r#"{"protocol_version":2,"error":"conflicting input operation key reuse"}"#.toUTF8
+    reply := frameBytes r#"{"protocol_version":3,"error":"conflicting input operation key reuse"}"#.toUTF8
     firstHeaderAt := 2000000, requestCompleteAt := 2000000, repliedAt := 3000000
     receiver := some ⟨2000000, 2000000, 2000000⟩ }
   let service : ControlExchange.Service := .runner scenario [] [(queued, [])] [(turn, [])]
@@ -319,7 +322,7 @@ private def checkConflictingSubmission : IO Unit := do
   let .remoteError cause := result.reply | throw <| IO.userError "conflicting key must return a remote error"
   expectDecision "remote conflict text" cause "conflicting input operation key reuse"
   rejectExchange "conflict cannot substitute a different remote error" controlRun service
-    { wire with reply := frameBytes r#"{"protocol_version":2,"error":"different error"}"#.toUTF8 }
+    { wire with reply := frameBytes r#"{"protocol_version":3,"error":"different error"}"#.toUTF8 }
 
 private def checkSenderAfterReceiver : IO Unit := do
   let (scenario, turn, _, wire) ← rawQueuedSubmission
@@ -411,8 +414,8 @@ private def checkSplitControlOrdering : IO Unit := do
 
 private def checkRawShutdownExchange : IO Unit := do
   let prepared := { controlRun with status := .prepared }
-  let request := "{\"protocol_version\":2,\"kind\":\"shutdown\",\"identity\":" ++ controlIdentity ++ "}"
-  let reply := r#"{"protocol_version":2,"result":{"native_exit":null,"cleanup_state":"complete","diagnostics":[]}}"#
+  let request := "{\"protocol_version\":3,\"kind\":\"shutdown\",\"identity\":" ++ controlIdentity ++ "}"
+  let reply := r#"{"protocol_version":3,"result":{"native_exit":null,"cleanup_state":"complete","diagnostics":[]}}"#
   let wire : ControlFrame.Conversation :=
     ⟨frameBytes request.toUTF8, frameBytes reply.toUTF8, 10, 1, 1, 4, none, none⟩
   let evidence : ControlExchange.Shutdown :=
@@ -439,9 +442,9 @@ private def checkRawShutdownExchange : IO Unit := do
     (.shutdown { evidence with child := some ⟨6, "child-start"⟩ }) wire
 
 private def checkRawPermissionExchange : IO Unit := do
-  let request := ("{\"protocol_version\":2,\"kind\":\"permission_respond\",\"identity\":" ++ controlIdentity ++
-    r#","expires_at_mono_ns":6000000000,"interaction_id":3,"event_id":27,"director_member_id":1,"expected_run_id":9,"expected_owner_epoch":4,"request_token":"TOKEN","decision":"allow"}"#).replace "TOKEN" controlNonce
-  let reply := r#"{"protocol_version":2,"result":{"kind":"permission_response","response":{"status":"accepted","member_id":2,"run_id":9,"owner_epoch":4,"interaction_id":3,"event_id":27,"decision":"allow","choice":null,"stage":"submitted","output_seq":1,"reason":null}}}"#
+  let request := ("{\"protocol_version\":3,\"kind\":\"permission_respond\",\"identity\":" ++ controlIdentity ++
+    r#","expires_at_mono_ns":6000000000,"interaction_id":3,"event_id":27,"request_token":"TOKEN","decision":"allow"}"#).replace "TOKEN" controlNonce
+  let reply := r#"{"protocol_version":3,"result":{"kind":"permission_response","response":{"status":"accepted","member_id":2,"run_id":9,"owner_epoch":4,"interaction_id":3,"event_id":27,"decision":"allow","choice":null,"stage":"submitted","output_seq":1,"reason":null}}}"#
   let wire := timedInputWire request reply
   let database ← succeed "canonical permission owner database"
     (Lifecycle.databaseIdentityPreimage controlOwner.database)
@@ -459,12 +462,35 @@ private def checkRawPermissionExchange : IO Unit := do
   let service : ControlExchange.Service := .permission association prior turns
   let _ ← succeed "raw permission response follows the inspected token and accepted native byte"
     (ControlExchange.run controlRun service (framedExchange wire))
+  for field in [r#""director_member_id":1"#, r#""expected_run_id":9"#, r#""expected_owner_epoch":4"#] do
+    let duplicated := request.replace r#","interaction_id":3"# ("," ++ field ++ r#","interaction_id":3"#)
+    rejectExchange s!"permission response takes its authority from the envelope: {field}" controlRun service
+      { wire with request := frameBytes duplicated.toUTF8 }
+  let wrongOwner := request.replace r#""owner_epoch":4"# r#""owner_epoch":5"#
+  rejectExchange "permission response requires the current envelope owner" controlRun service
+    { wire with request := frameBytes wrongOwner.toUTF8 }
   let oldToken := "\"request_token\":\"" ++ controlNonce ++ "\""
   let otherToken := "\"request_token\":\"" ++ String.ofList (List.replicate 64 'b') ++ "\""
   rejectExchange "raw permission token cannot replace the inspected token" controlRun service
     { wire with request := frameBytes (request.replace oldToken otherToken).toUTF8 }
   rejectExchange "permission response cannot inherit a token without a prior inspection" controlRun
     (.permission association [] turns) wire
+  let mixed := request.replace r#""decision":"allow""# r#""decision":"allow","choice":"once""#
+  rejectExchange "a response carries exactly one answer variant" controlRun service
+    { wire with request := frameBytes mixed.toUTF8 }
+  let choiceKey := Permission.Key.choice "once"
+  let question := { prompt with kind := .question, plans := [{ plan with key := choiceKey }] }
+  let questionLive := { live with screen := .request question }
+  let questionPrior : List Permission.Action := [.inspect questionLive drain 0 5001 (some controlNonce)]
+  let questionTurns : List Permission.Action :=
+    [.respond { response with key := choiceKey } questionLive 1 5001,
+      .service questionLive drain 2, .complete write (.positive 1)]
+  let questionRequest := request.replace r#""decision":"allow""# r#""choice":"once""#
+  let questionReply := reply.replace r#""decision":"allow","choice":null"# r#""decision":null,"choice":"once""#
+  let _ ← succeed "raw permission response accepts an inspected question choice"
+    (ControlExchange.run controlRun (.permission association questionPrior questionTurns)
+      (framedExchange (timedInputWire questionRequest questionReply)))
+  pure ()
 
 #eval checkRawSubmissionExchange
 #eval checkRawPermissionExchange

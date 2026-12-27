@@ -33,7 +33,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Instant;
 
-pub(crate) const CONTROL_PROTOCOL_VERSION: u32 = 2;
+pub(crate) const CONTROL_PROTOCOL_VERSION: u32 = 3;
 pub(crate) const MAX_CONTROL_FRAME: usize = 65536;
 
 fn validate_version(frame: &Value) -> Result<()> {
@@ -41,7 +41,7 @@ fn validate_version(frame: &Value) -> Result<()> {
         frame.is_object()
             && frame.get("protocol_version").and_then(Value::as_u64)
                 == Some(u64::from(CONTROL_PROTOCOL_VERSION)),
-        "control frame requires integer protocol_version 2",
+        "control frame requires integer protocol_version 3",
     )
 }
 
@@ -215,13 +215,13 @@ impl SubmissionResult {
         }
     }
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub(crate) struct PermissionInspectInput {
     pub(crate) interaction_id: i64,
     pub(crate) event_id: i64,
     pub(crate) director_member_id: i64,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub(crate) struct PermissionRespondInput {
     pub(crate) interaction_id: i64,
     pub(crate) event_id: i64,
@@ -229,16 +229,36 @@ pub(crate) struct PermissionRespondInput {
     pub(crate) expected_run_id: i64,
     pub(crate) expected_owner_epoch: i64,
     pub(crate) request_token: String,
+    pub(crate) key: AnswerKey,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct PermissionInspectRequest {
+    pub(crate) interaction_id: i64,
+    pub(crate) event_id: i64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct PermissionRespondRequest {
+    pub(crate) interaction_id: i64,
+    pub(crate) event_id: i64,
+    pub(crate) request_token: String,
     #[serde(flatten, with = "answer_wire")]
     pub(crate) key: AnswerKey,
 }
-impl PermissionRespondInput {
-    pub(crate) fn inspection(&self) -> PermissionInspectInput {
-        PermissionInspectInput {
+
+impl PermissionRespondRequest {
+    pub(crate) fn inspection(&self) -> PermissionInspectRequest {
+        PermissionInspectRequest {
             interaction_id: self.interaction_id,
             event_id: self.event_id,
-            director_member_id: self.director_member_id,
         }
+    }
+
+    pub(super) fn validate(&self) -> Result<()> {
+        positive(&[self.interaction_id, self.event_id])?;
+        validate_choice(&self.key)?;
+        crate::runtime::input_client::validate_request_token(&self.request_token)
     }
 }
 /// A permission answer's reply. Its `submission` carries the status, stage, output sequence and
@@ -404,8 +424,8 @@ pub(crate) struct InputControlRequest {
 pub(crate) enum InputControlOperation {
     SubmitPrompt(SubmitPayload),
     SubmitExec(SubmitPayload),
-    PermissionInspect(PermissionInspectInput),
-    PermissionRespond(PermissionRespondInput),
+    PermissionInspect(PermissionInspectRequest),
+    PermissionRespond(PermissionRespondRequest),
     Receipt(ReceiptAction),
 }
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -602,26 +622,9 @@ impl InputControlRequest {
                 )
             }
             InputControlOperation::PermissionInspect(input) => {
-                positive(&[
-                    input.interaction_id,
-                    input.event_id,
-                    input.director_member_id,
-                ])?;
-                ensure(
-                    input.director_member_id == identity.director_member_id,
-                    "control Director identity mismatch",
-                )
+                positive(&[input.interaction_id, input.event_id])
             }
-            InputControlOperation::PermissionRespond(input) => {
-                validate_choice(&input.key)?;
-                ensure(
-                    input.director_member_id == identity.director_member_id
-                        && input.expected_run_id == identity.run_id
-                        && input.expected_owner_epoch == identity.owner_epoch,
-                    "control permission identity mismatch",
-                )?;
-                crate::runtime::input_client::validate_respond(input)
-            }
+            InputControlOperation::PermissionRespond(input) => input.validate(),
             InputControlOperation::Receipt(ReceiptAction::Query { operation_key }) => {
                 validate_operation_key(operation_key)
             }
@@ -956,7 +959,7 @@ fn validate_binding(reply: &InputControlReply, request: &InputControlRequest) ->
         ) => {
             result.event_id == input.event_id
                 && result.interaction_id == input.interaction_id
-                && result.director_member_id == input.director_member_id
+                && result.director_member_id == identity.director_member_id
                 && result.member_id == identity.member_id
                 && result.fleet_id == identity.fleet_id
                 && result.run_id == identity.run_id
@@ -969,8 +972,8 @@ fn validate_binding(reply: &InputControlReply, request: &InputControlRequest) ->
             result.event_id == input.event_id
                 && result.interaction_id == input.interaction_id
                 && result.member_id == identity.member_id
-                && result.run_id == input.expected_run_id
-                && result.owner_epoch == input.expected_owner_epoch
+                && result.run_id == identity.run_id
+                && result.owner_epoch == identity.owner_epoch
                 && result.key == input.key
         }
         (InputControlOperation::Receipt(action), InputControlReply::Receipt(result)) => {
@@ -1941,7 +1944,7 @@ mod tests {
 
     fn input(fields: Value) -> Value {
         let mut request = json!({
-            "protocol_version":2, "identity":identity(), "expires_at_mono_ns":50_000_000_000u64
+            "protocol_version":3, "identity":identity(), "expires_at_mono_ns":50_000_000_000u64
         });
         let Value::Object(fields) = fields else {
             panic!("input fields must be an object");
@@ -1959,14 +1962,14 @@ mod tests {
 
     fn inspect() -> Value {
         input(json!({
-            "kind":"permission_inspect", "interaction_id":12, "event_id":11, "director_member_id":1
+            "kind":"permission_inspect", "interaction_id":12, "event_id":11
         }))
     }
 
     fn respond(answer: Value) -> Value {
         let mut request = input(json!({
-            "kind":"permission_respond", "interaction_id":12, "event_id":11, "director_member_id":1,
-            "expected_run_id":7, "expected_owner_epoch":2, "request_token":"a".repeat(64)
+            "kind":"permission_respond", "interaction_id":12, "event_id":11,
+            "request_token":"a".repeat(64)
         }));
         let Value::Object(answer) = answer else {
             panic!("permission answer fields must be an object");
@@ -2067,7 +2070,7 @@ mod tests {
 
     #[test]
     fn exact_reencoding_refuses_defaulted_flattened_float_and_duplicated_fields() {
-        let health = json!({"protocol_version":2, "kind":"health", "identity":identity()});
+        let health = json!({"protocol_version":3, "kind":"health", "identity":identity()});
         assert!(matches!(
             decode_service_request(&bytes(&health)).unwrap(),
             ServiceControlRequest::Lifecycle(LifecycleRequest::Health { .. })
@@ -2075,6 +2078,7 @@ mod tests {
         for (request, field) in [
             (health, "/kind"),
             (prompt(), "/identity/database_identity_json/instance_id"),
+            (respond(json!({"decision":"allow"})), "/request_token"),
         ] {
             let repeated = duplicate(&request, field);
             assert!(
@@ -2097,15 +2101,28 @@ mod tests {
             assert_private(error);
         }
         for (mut request, field, value) in [
-            (prompt(), "protocol_version", json!(1)),
-            (prompt(), "protocol_version", json!(2.0)),
+            (inspect(), "protocol_version", json!(2)),
+            (prompt(), "protocol_version", json!(3.0)),
             (prompt(), "expires_at_mono_ns", json!(50_000_000_000.0)),
             (prompt(), "input_kind", json!("prompt")),
             (query(), "input_id", json!(13)),
+            (inspect(), "director_member_id", json!(1)),
+            (inspect(), "owner_epoch", json!(2)),
+            (inspect(), "run_id", json!(7)),
+            (
+                respond(json!({"choice":"not-now"})),
+                "director_member_id",
+                json!(1),
+            ),
             (
                 respond(json!({"choice":"not-now"})),
                 "expected_owner_epoch",
-                json!(1),
+                json!(2),
+            ),
+            (
+                respond(json!({"choice":"not-now"})),
+                "expected_run_id",
+                json!(7),
             ),
             (reconcile(), "evidence_ref", json!("private evidence\n")),
         ] {
@@ -2144,7 +2161,7 @@ mod tests {
     }
 
     fn reply(result: Value) -> Value {
-        json!({"protocol_version":2,"result":result})
+        json!({"protocol_version":3,"result":result})
     }
 
     #[track_caller]
@@ -2179,8 +2196,8 @@ mod tests {
             &request,
             &good,
             &[
-                ("/protocol_version", json!(1)),
-                ("/protocol_version", json!(2.0)),
+                ("/protocol_version", json!(2)),
+                ("/protocol_version", json!(3.0)),
                 ("/result/submission/input_id", Value::Null),
                 ("/result/submission/stage", json!("partial")),
                 ("/result/submission/delivery", Value::Null),
@@ -2408,7 +2425,7 @@ mod tests {
             panic!("expected submission");
         };
         assert_eq!(json!(actual), response["result"]["submission"]);
-        let error = independent_frame(br#"{"protocol_version":2,"error":"failed"}"#);
+        let error = independent_frame(br#"{"protocol_version":3,"error":"failed"}"#);
         assert!(matches!(exchange(&error, false, budget),
             Err(CafleetError::App(message)) if message == "runner control: failed"));
         for (case, data, reason) in [

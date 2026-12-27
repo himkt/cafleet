@@ -423,9 +423,7 @@ theorem AbandonEntryProvenance.of_lineage (projection : MessageProjection)
     (recipient : projection.key.recipient = state.scenario.recipient)
     (context : ∀ active, state.notification = some active →
       state.status = .running ∧ state.fenced = false ∧ state.pending = none ∧
-        active.reservation.recipient = projection.key.recipient)
-    (covered : ∀ row ∈ Messaging.sqlQueue projection.key.recipient state.queued,
-      row.createdAt ∈ projection.creationTimestamps) :
+        active.reservation.recipient = projection.key.recipient) :
     AbandonEntryProvenance projection state entry := by
   obtain ⟨id, request⟩ := entry
   cases request <;> try trivial
@@ -451,8 +449,7 @@ theorem AbandonEntryProvenance.of_lineage (projection : MessageProjection)
         have pinned : notificationDestination = ⟨projection.key, active.reservation.id⟩ := by
           simp [native, State.previewTarget, ← database, localRecipient]
         refine ⟨active, running, unfenced, noPending, installed, database, recipient, authority,
-          localRecipient, positive, ?_, pinned, pin.target.symm.trans target, ?_⟩
-        · simpa only [localRecipient] using covered
+          localRecipient, positive, pinned, pin.target.symm.trans target, ?_⟩
         · rw [lineage.activeEffect active installed, ← native]
           unfold State.previewSeen
           exact (messageAttemptSeen_reissue notificationDestination state.writes
@@ -502,15 +499,13 @@ theorem abandonOutstanding_active_provenance (projection : MessageProjection) (s
     (context : ∀ active, state.notification = some active →
       state.status = .running ∧ state.fenced = false ∧ state.pending = none ∧
         active.reservation.recipient = projection.key.recipient)
-    (covered : ∀ row ∈ Messaging.sqlQueue projection.key.recipient state.queued,
-      row.createdAt ∈ projection.creationTimestamps)
     (prior : List (RequestId × Request)) (entry : RequestId × Request) (later : List (RequestId × Request))
     (split : state.awaiting = prior ++ entry :: later) :
     AbandonEntryProvenance projection
       (prior.foldl (abandonOutstandingStep turn) { state with awaiting := [] }) entry := by
   rw [abandon_fold_clear]
   let next := prior.foldl (abandonOutstandingStep turn) state
-  obtain ⟨status, fence, pending, scenario, rows, awaiting, reservations⟩ := abandon_fold_context turn prior state
+  obtain ⟨status, fence, pending, scenario, _, awaiting, reservations⟩ := abandon_fold_context turn prior state
   have contained : ∀ older ∈ prior, older ∈ state.awaiting := by
     intro older found
     rw [split]
@@ -533,7 +528,7 @@ theorem abandonOutstanding_active_provenance (projection : MessageProjection) (s
         congrArg Queue.Reservation.recipient same |>.trans localRecipient⟩
   have backed := AbandonEntryProvenance.of_lineage projection
     (abandon_fold_lineage turn prior state lineage contained) member (scenario ▸ database) (scenario ▸ recipient)
-    pinned (fun row member => covered row (rows ▸ member))
+    pinned
   obtain ⟨id, request⟩ := entry
   cases request <;> try trivial
   case ptyWrite write =>
@@ -553,15 +548,13 @@ theorem abandonOutstanding_provenance (projection : MessageProjection) (state : 
     (recipient : projection.key.recipient = state.scenario.recipient)
     (localReservation : ∀ active, state.notification = some active →
       active.reservation.recipient = projection.key.recipient)
-    (covered : ∀ row ∈ Messaging.sqlQueue projection.key.recipient state.queued,
-      row.createdAt ∈ projection.creationTimestamps)
     (prior : List (RequestId × Request)) (entry : RequestId × Request) (later : List (RequestId × Request))
     (split : state.awaiting = prior ++ entry :: later) :
     AbandonEntryProvenance projection
       (prior.foldl (abandonOutstandingStep turn) { state with awaiting := [] }) entry :=
   abandonOutstanding_active_provenance projection state turn lineage database recipient
     (fun active installed => ⟨running, unfenced, noPending, localReservation active installed⟩)
-    covered prior entry later split
+    prior entry later split
 
 attribute [spec_entry] stopNotification_lineage abandonOutstanding_lineage AbandonEntryProvenance.of_lineage
   abandonOutstanding_active_provenance abandonOutstanding_provenance

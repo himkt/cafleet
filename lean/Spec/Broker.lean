@@ -158,7 +158,7 @@ def registerFleet (db : Rows) (boot : FleetBootstrap) (launch : LaunchIdentity)
   let memberId ← (allocate db.memberSequence (db.members.map (·.id))).mapError .broker
   let director : MemberRow := ⟨memberId, boot.id, "Director", boot.stamp, "active"⟩
   let raw : PlacementRow := ⟨memberId, launch.session, launch.server, launch.backend, launch.agent,
-    0, "left", some launch.windowId, some windowName, some launch.paneId⟩
+    0, some launch.windowId, some windowName, some launch.paneId⟩
   let fleet : FleetRow := ⟨boot.id, boot.name, boot.stamp, none, some memberId, 0⟩
   let placement ← (read (Storage.decodePlacement director raw)).mapError .broker
   let created ← (read (Storage.decodeFleet fleet)).mapError .broker
@@ -177,12 +177,7 @@ structure PendingPlacement where
   backend : String
   agent : String
   ordinal : Int
-  side : Storage.ColumnSide
   deriving DecidableEq, Repr
-
-private def columnSideName : Storage.ColumnSide → String
-  | .left => "left"
-  | .right => "right"
 
 inductive WindowAllocation where
   | existing
@@ -213,7 +208,7 @@ def registerMember (db : Rows) (fleetId : Int) (registration : MemberRegistratio
   let id ← allocate db.memberSequence (db.members.map (·.id))
   let member : MemberRow := ⟨id, fleetId, registration.name, registration.stamp, "active"⟩
   let placement : PlacementRow := ⟨id, target.session, director.server, target.backend, target.agent,
-    target.ordinal, columnSideName target.side, none, none, none⟩
+    target.ordinal, none, none, none⟩
   let run : RunIntent := ⟨id, registration.generation, registration.owner, registration.intent⟩
   let next := { db with
     fleets := fleets

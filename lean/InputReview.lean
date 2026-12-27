@@ -298,13 +298,13 @@ private def checkCliReconciliation : IO Unit := do
     updatedAt := updatedAt
     evidenceRef := some reference }
   let pane : Storage.Pane := ⟨"@2", "cafleet-1-0", "%2"⟩
-  let placement : Storage.Placement := ⟨2, "$1", "server", "tmux", "codex", stamp, 0, .right, some pane⟩
+  let placement : Storage.Placement := ⟨2, "$1", "server", "tmux", "codex", stamp, 0, some pane⟩
   let members : List Storage.MemberRow := [⟨1, 1, "director", stamp, "active"⟩,
     ⟨2, 1, "member", stamp, "active"⟩]
   let storage : Storage.Rows := {
     fleets := [{ id := 1, name := "review", createdAt := stamp, director := some 1 }]
     members
-    placements := [⟨2, "$1", "server", "tmux", "codex", 0, "right",
+    placements := [⟨2, "$1", "server", "tmux", "codex", 0,
       some pane.windowId, some pane.windowName, some pane.paneId⟩] }
   let lockIdentity : Multiplexer.Lock.FileIdentity := ⟨7, 8, true, false⟩
   let observed (time : Nat) (receipt : Events.InputRow) : Cli.Control.ReconciliationSnapshot :=
@@ -396,7 +396,7 @@ private def checkCliReconciliation : IO Unit := do
   let accepted : Events.InputRow := { row with
     receipt := { row.receipt with state := .accepted, deferred := some (stamp, "composer_busy"), stopCause := none } }
   let eventContext : Events.Context := ⟨owner, owner.database, .live, ⟨1, 1, 1, true, true, true⟩,
-    [accepted.receipt], .ok owner.database.canonicalPath, ⟨1, 1, 1⟩⟩
+    [accepted.receipt], ⟨1, 1, 1⟩⟩
   let eventState : Events.State := ⟨run, [], [], [], [accepted]⟩
   let eventEvidence ← succeed "submitted delivery evidence" (Events.lifecycleEvidence run "runner-lifecycle" 1)
   let first : Events.Transition := ⟨owner.runId, 1, stamp, eventEvidence, .result accepted.receipt.id .submitted none⟩
@@ -458,7 +458,7 @@ private def checkCliReconciliation : IO Unit := do
   let cancellationContext := { eventContext with receipts := [cancelled.receipt] }
   let delivery : Events.Delivery := ⟨.notSubmitted, none, some "method_unrecorded"⟩
   let payload ← succeed "encode retained zero-byte cancellation event"
-    (Events.eventPayload run cancellation 1 none (some delivery) cancellationContext.defaultDatabasePath)
+    (Events.eventPayload run cancellation 1 none (some delivery))
   let retained : Events.Row := ⟨1, cancellation, none, .archived .duplicateDelivery, payload, some delivery⟩
   let cancellationState := { eventState with events := [retained], inputs := [cancelled] }
   let _ ← succeed "retained manual cancellation has durable reconciliation evidence"
@@ -472,7 +472,7 @@ private def checkCliReconciliation : IO Unit := do
 private def queueSweep (state : State) (stamp : String) (active : Bool)
     (committed : Except Housekeeping.ReadFailure Unit := .ok ()) : Housekeeping.Evidence :=
   let placement : Storage.Placement :=
-    ⟨state.scenario.recipient, "$1", "server", "tmux", "codex", stamp, 0, .right,
+    ⟨state.scenario.recipient, "$1", "server", "tmux", "codex", stamp, 0,
       some ⟨"@2", "cafleet-1-0", "%2"⟩⟩
   let target : Housekeeping.Target :=
     ⟨state.scenario.owner, true, "runner-fingerprint", some "0.177.3", some 1, true, some placement, .ok ()⟩

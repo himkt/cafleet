@@ -734,10 +734,6 @@ mod tests {
                 "{cause}"
             );
             assert_eq!(
-                event.payload_json["director_action"],
-                serde_json::Value::Null
-            );
-            assert_eq!(
                 event.payload_json["evidence"]["screen_seq"],
                 rejected.evidence_json["screen_seq"]
             );

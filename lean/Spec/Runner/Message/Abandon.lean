@@ -14,8 +14,6 @@ structure AbandonedLiteral (projection : MessageProjection) (state : State) (id 
   authority : state.literalAuthority id active
   reservationRecipient : active.reservation.recipient = projection.key.recipient
   positive : 0 < active.reservation.id
-  covered : ∀ row ∈ Messaging.sqlQueue active.reservation.recipient state.queued,
-    row.createdAt ∈ projection.creationTimestamps
   pinnedDestination : notificationDestination = ⟨projection.key, active.reservation.id⟩
   pinnedTarget : active.write.target = .message notificationDestination
   effectHistory : active.effective = messageAttemptSeen notificationDestination state.writes ⟨id, write, .possibleIO⟩
@@ -39,7 +37,7 @@ private theorem abandonLiteral_advance (projection : MessageProjection) (state :
     { active with effective := true } provenance.running provenance.unfenced provenance.noPending
     provenance.activeNotification rfl (by simp [WriteRecord.possiblyEffective]) provenance.database
     provenance.recipient authority checked owner reservation provenance.reservationRecipient provenance.positive
-    previousRows provenance.covered stage (target.trans (congrArg WriteTarget.message provenance.pinnedDestination))
+    previousRows stage (target.trans (congrArg WriteTarget.message provenance.pinnedDestination))
     (provenance.effectHistory.trans (congrArg
       (fun p => messageAttemptSeen p state.writes ⟨id, write, .possibleIO⟩) provenance.pinnedDestination))
   simpa [abandonOutstandingStep, notificationRecord, recordWrite, target, stage,

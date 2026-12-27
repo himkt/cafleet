@@ -31,3 +31,6 @@ def main : IO Unit := do
   mutate "Spec/Runtime.lean" "  rejectsChangedEffects noTurnsAfterCompletion"
     "  noTurnsAfterCompletion"
     "Runtime.rejectsChangedEffects is missing the spec_entry label"
+  mutate "Spec/Runner/Planning.lean" "@[spec_entry] theorem Trace.runner_trace"
+    "theorem Trace.runner_trace"
+    "Runner.Planning.Trace.runner_trace is missing the spec_entry label"

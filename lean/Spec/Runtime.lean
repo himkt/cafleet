@@ -9,6 +9,8 @@ structure Creation where
   executable : String
   platform : Lifecycle.HostPlatform
   runId : Nat
+  requestedMode : Option String
+  resolvedMode : String
   continueAfterCreation : Bool := false
   deriving Repr
 
@@ -39,6 +41,7 @@ inductive Effect where
   | controlReply (reply : List UInt8)
   | publishPlacement (pane : String)
   | spawnChild (argv : List String) (cwd : String) (environment : List (String × String))
+  | recordPermissionArgv (argv : List String)
   | recordRunning (child : Lifecycle.ProcessIdentity)
   | removeDescriptor (path : String)
   | compensate (operation : Lifecycle.Compensation)
@@ -401,12 +404,15 @@ private def createStep (config : Creation) (state : State) (pending : CreationSt
     let request := Effect.controlExchange wire.request.data.toList
     let outcome := do
       descriptorValid config paths.descriptor descriptor pending.creator
+      let backend ← Backend.stored run.backend
+      let permission ← Backend.emittedPermissionArgv backend config.requestedMode config.resolvedMode descriptor.argv
       check (creator == Lifecycle.ProcessEvidence.live pending.creator.process)
         "launch creator process identity changed"
-      Lifecycle.transferCreator pending.creator run.owner process locked
+      let owner ← Lifecycle.transferCreator pending.creator run.owner process locked
+      pure (owner, permission)
     match outcome with
     | .error cause => return fail cause [request]
-    | .ok owner =>
+    | .ok (owner, permission) =>
       let owned := setRun state {run with owner}
       let effects := [request, .acquireOwnership owner.runId owner.lock,
         .transferOwnership owner.runId owner.epoch .runner]
@@ -418,7 +424,7 @@ private def createStep (config : Creation) (state : State) (pending : CreationSt
       | .ok () =>
         let spec := (descriptor.argv, descriptor.cwd, descriptor.environment)
         let next ← nextCreation owned {pending with childSpec := some spec} (.preparedReply owner.epoch)
-        return (next, effects ++ [.controlReply wire.reply.data.toList])
+        return (next, effects ++ [.recordPermissionArgv permission, .controlReply wire.reply.data.toList])
   | .publish rows =>
     let some pane := pending.pane | throw "placement has no concrete pane"
     let effects := [Effect.publishPlacement pane]

@@ -36,9 +36,7 @@ set_option maxHeartbeats 3000000 in
     (order : active.write.attempt ≤ state.occurrence) (running : state.status = .running)
     (unfenced : state.fenced = false) (valid : turn.validReplySupply = true)
     (database : projection.key.database = state.scenario.owner.database)
-    (recipient : projection.key.recipient = state.scenario.recipient)
-    (covered : ∀ row ∈ Messaging.sqlQueue state.scenario.recipient state.queued,
-      row.createdAt ∈ projection.creationTimestamps) :
+    (recipient : projection.key.recipient = state.scenario.recipient) :
     MessageLineage (advanceNotification state turn active echoChecked).1 ∧
       projection.Advance state (advanceNotification state turn active echoChecked).1 := by
   obtain ⟨frozen, installed, frozenReservation⟩ := coherent.activeFrozen active live
@@ -50,8 +48,6 @@ set_option maxHeartbeats 3000000 in
     | none => rfl
     | some selected => rw [coherent.exclusive selected pending] at live; contradiction
   have checkedTarget := activeRecipient.trans recipient.symm
-  have localCoverage : ∀ row ∈ Messaging.sqlQueue active.reservation.recipient state.queued,
-      row.createdAt ∈ projection.creationTimestamps := by simpa only [activeRecipient] using covered
   have frozenMap : state.frozen.map (·.reservation) = some active.reservation := by simp [installed, frozenReservation]
   apply advanceNotification_cases state turn active echoChecked
     (fun after => MessageLineage after ∧ projection.Advance state after) ⟨lineage, .refl projection state⟩
@@ -62,7 +58,7 @@ set_option maxHeartbeats 3000000 in
     rw [stopNotification_echo_eq state turn active checked reservation write effective attempt]
     exact ⟨stopNotification_lineage lineage live (noAwaitingLiteral_of_targetFree lineage live clear),
       stopNotification_advance projection state turn active false database.symm recipient.symm checkedTarget running
-        unfenced idle (by simp [live]) frozenMap validated localCoverage (by simp)⟩
+        unfenced idle (by simp [live]) frozenMap validated (by simp)⟩
   · intro checked write preview reservation rawWrite effective _ clear requested previewReservation previewRows
     let stamped := if checked.attemptedAt.isSome then checked else { checked with attemptedAt := some turn.previewAttemptStamp }
     let attemptEvidence := stamped.attemptedAt.map fun time => (⟨stamped.reservation, time⟩ : Queue.Attempt)
@@ -116,11 +112,6 @@ set_option maxHeartbeats 3000000 in
       simpa only [attempt] using stampOrder
     have authority := request_literalAuthority staging turn write stamped preview frontier previewStamp previewSource
     have stampedTarget : stamped.reservation.recipient = projection.key.recipient := by simpa only [stamps.1] using checkedTarget
-    have stampedCoverage : ∀ row ∈ Messaging.sqlQueue stamped.reservation.recipient sent.state.queued,
-        row.createdAt ∈ projection.creationTimestamps := by
-      change ∀ row ∈ Messaging.sqlQueue stamped.reservation.recipient state.queued,
-        row.createdAt ∈ projection.creationTimestamps
-      simpa only [stamps.1] using localCoverage
     have key : (⟨state.scenario.owner.database, stamped.reservation.recipient⟩ : RecipientKey) = projection.key := by
       cases exactKey : projection.key with
       | mk path receiver =>
@@ -162,7 +153,7 @@ set_option maxHeartbeats 3000000 in
         simp [abandonOutstandingStep, message, addressed, stage, sentActive, notificationRecord, recordWrite]
       exact ⟨same.symm ▸ retained, advance.trans (abandonNotificationWrite_authorized_advance projection sent.state
         turn stamped sent.id write running unfenced idle sentActive database recipient stampedTarget authority
-        stampedCoverage stage address addressed (history .possibleIO))⟩
+        stage address addressed (history .possibleIO))⟩
     · simp only [ite_eq_right lost]
       cases observed : writeResult sent.response with
       | none => exact ⟨issuedLineage, advance⟩
@@ -188,7 +179,7 @@ set_option maxHeartbeats 3000000 in
           sentCoherent sentActive pin validResponse rfl (Nat.lt_succ_self _) sentOrder (unawaited replied)
         exact ⟨retained, advance.trans (resolveNotificationWrite_authorized_advance projection sent.state turn stamped
           sent.id write result running unfenced idle sentActive ⟨frozen, installed, frozenReservation.trans stamps.1.symm⟩
-          database recipient stampedTarget authority stampedCoverage stage address attempt offset bytes addressed validResponse
+          database recipient stampedTarget authority stage address attempt offset bytes addressed validResponse
           (history result))⟩
 
 @[spec_entry] theorem startLiteral_supported (projection : MessageProjection) (state : State) (turn : Turn)
@@ -196,9 +187,7 @@ set_option maxHeartbeats 3000000 in
     (frontier : state.authorityFrontier) (installed : state.frozen = some frozen) (idleAccounting : state.pending = none)
     (idle : state.notification = none) (running : state.status = .running) (unfenced : state.fenced = false)
     (valid : turn.validReplySupply = true) (database : projection.key.database = state.scenario.owner.database)
-    (recipient : projection.key.recipient = state.scenario.recipient)
-    (covered : ∀ row ∈ Messaging.sqlQueue state.scenario.recipient state.queued,
-      row.createdAt ∈ projection.creationTimestamps) :
+    (recipient : projection.key.recipient = state.scenario.recipient) :
     MessageLineage (startLiteral state turn frozen insertion).1 ∧
       projection.Advance state (startLiteral state turn frozen insertion).1 := by
   let frame := snapshot state
@@ -229,7 +218,7 @@ set_option maxHeartbeats 3000000 in
     simp [started, active, State.messagePhase, running, unfenced, idleAccounting, idle, installed]
   have setup : projection.Advance state started := .frame projection rfl rfl phase rfl rfl
   obtain ⟨safe, advance⟩ := advanceNotification_supported projection started turn active true staged coherent frontier rfl
-    (Nat.le_refl _) running unfenced valid database recipient covered
+    (Nat.le_refl _) running unfenced valid database recipient
   rw [path]
   exact ⟨safe, setup.trans advance⟩
 

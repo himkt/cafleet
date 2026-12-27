@@ -8,8 +8,6 @@ namespace Runner
     (recipient : state.scenario.recipient = projection.key.recipient)
     (running : state.status = .running) (noPending : state.pending = none)
     (noActive : state.notification = none)
-    (covered : ∀ row ∈ Messaging.sqlQueue state.scenario.recipient state.queued,
-      row.createdAt ∈ projection.creationTimestamps)
     (startLiteralAdvance : ∀ (ready : State) (frozen : FrozenNotification) (insertion : String),
       ready.scenario = state.scenario →
       ready.status = .running → ready.fenced = false →
@@ -61,9 +59,6 @@ namespace Runner
               · rfl
               · simp [sent, request]
               · simp
-            have reservationCovered : ∀ row ∈ Messaging.sqlQueue reservation.recipient state.queued,
-                row.createdAt ∈ projection.creationTimestamps := by
-              simpa [reservation, rowRecipient] using covered
             split
             · exact .refl projection state
             · rename_i nextRows committed
@@ -88,7 +83,7 @@ namespace Runner
                         resultCommitted, frozen]
                     have recorded := reserveJournal_advance projection sent.state next turn reservation result
                       unchanged rfl rfl database recipient rowRecipient idle phase owner locked
-                      reservationCovered stored persisted
+                      stored persisted
                     exact issued.trans (recorded.trans (startLiteralAdvance _ frozen insertion rfl running live noPending
                       noActive rfl rowRecipient committed))
                   · rename_i lost
@@ -98,7 +93,7 @@ namespace Runner
                       simp [fence, next, sent, request, State.messagePhase, running, resultLost]
                     have recorded := reserveJournal_advance projection sent.state (fence next state.scenario.owner).1
                       turn reservation result rfl rfl rfl database recipient rowRecipient idle phase owner locked
-                      reservationCovered stored persisted
+                      stored persisted
                     exact issued.trans recorded
                 · exact issued
               · exact issued

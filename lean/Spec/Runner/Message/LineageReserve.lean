@@ -5,9 +5,7 @@ namespace Runner
 private theorem reserve_result {rows stored : List Storage.MessageRow} {reservation : Queue.Reservation}
     (before : Queue.Snapshot rows reservation.recipient)
     (written : Queue.reserve rows reservation = .ok stored) :
-    Queue.validate stored reservation = .ok () ∧
-      ∀ row ∈ Messaging.sqlQueue reservation.recipient stored,
-        ∃ original ∈ Messaging.sqlQueue reservation.recipient rows, row.createdAt = original.createdAt := by
+    Queue.validate stored reservation = .ok () := by
   obtain ⟨original, head, identity, _, replaced⟩ := Queue.reserve_result written
   have selected := Messaging.sqlHead_agrees reservation.recipient rows
   rw [head] at selected
@@ -18,16 +16,8 @@ private theorem reserve_result {rows stored : List Storage.MessageRow} {reservat
     rw [replaced]
     exact List.mem_filter.mpr
       ⟨List.mem_map.mpr ⟨original, queued.1, by simp [reserved]⟩, (List.mem_filter.mp selected.1).2⟩
-  refine ⟨Queue.validate_of_reserved_row (Queue.reserve_preserves_snapshot reservation before written)
-    membership (by simp [Queue.matchesReservation, reserved, identity, queued.2.1]), ?_⟩
-  intro row member
-  rw [replaced] at member
-  obtain ⟨rowIn, rowQueued⟩ := List.mem_filter.mp member
-  obtain ⟨old, oldIn, rfl⟩ := List.mem_map.mp rowIn
-  by_cases same : old.id = original.id
-  · exact ⟨original, selected.1, by simp [same]⟩
-  · exact ⟨old, List.mem_filter.mpr ⟨oldIn, by simpa [same, reserved] using rowQueued⟩,
-      by simp [same]⟩
+  exact Queue.validate_of_reserved_row (Queue.reserve_preserves_snapshot reservation before written)
+    membership (by simp [Queue.matchesReservation, reserved, identity, queued.2.1])
 
 private theorem requestReserve_messageLineage (state : State) (turn : Turn) (reservation : Queue.Reservation)
     (lineage : MessageLineage state) :
@@ -132,7 +122,7 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
                     queueSnapshot := fun key =>
                       Queue.reserve_preserves_snapshot reservation (state.queueSnapshot key) committed
                     frozen := some frozen }
-                  have validated := (reserve_result (state.queueSnapshot reservation.recipient) committed).1
+                  have validated := (reserve_result (state.queueSnapshot reservation.recipient) committed)
                   have secured : MessageLineage next := installedReserve_messageLineage issued idle recipient validated
                   split
                   · exact startLiteralLineage _ frozen insertion secured.journal rfl idleAccounting idle
@@ -149,9 +139,7 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
     (frontier : state.authorityFrontier) (idleAccounting : state.pending = none) (idle : state.notification = none)
     (running : state.status = .running) (valid : turn.validReplySupply = true)
     (database : projection.key.database = state.scenario.owner.database)
-    (recipient : projection.key.recipient = state.scenario.recipient)
-    (covered : ∀ row ∈ Messaging.sqlQueue state.scenario.recipient state.queued,
-      row.createdAt ∈ projection.creationTimestamps) :
+    (recipient : projection.key.recipient = state.scenario.recipient) :
     MessageLineage (startNotification state turn editor).1 ∧
       projection.Advance state (startNotification state turn editor).1 := by
   have unchanged : MessageLineage state ∧ projection.Advance state state := ⟨lineage, .refl projection state⟩
@@ -194,9 +182,6 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
             let sent := request state turn (.reserve state.scenario.owner reservation)
             have issued : MessageLineage sent.state ∧ projection.Advance state sent.state :=
               ⟨requestReserve_messageLineage state turn reservation lineage, .frame projection rfl rfl rfl rfl rfl⟩
-            have priorCoverage : ∀ row ∈ Messaging.sqlQueue reservation.recipient state.queued,
-                row.createdAt ∈ projection.creationTimestamps := by
-              simpa [reservation, rowRecipient] using covered
             split
             · exact unchanged
             · rename_i stored committed
@@ -210,7 +195,7 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
                     queueSnapshot := fun key =>
                       Queue.reserve_preserves_snapshot reservation (state.queueSnapshot key) committed
                     frozen := some frozen }
-                  obtain ⟨validated, carried⟩ := reserve_result (state.queueSnapshot reservation.recipient) committed
+                  have validated := reserve_result (state.queueSnapshot reservation.recipient) committed
                   have secured : MessageLineage next := installedReserve_messageLineage issued.1 idle rowRecipient validated
                   have storedEffect : Queue.reserve sent.state.queued reservation = .ok next.queued := committed
                   split
@@ -222,21 +207,11 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
                         resultCommitted, frozen]
                     have recorded := reserveJournal_advance projection sent.state next turn reservation outcome
                       rfl rfl rfl database.symm recipient.symm rowRecipient idlePhase phase owner locked
-                      priorCoverage storedEffect persisted
+                      storedEffect persisted
                     have nextFrontier : next.authorityFrontier :=
                       request_authorityFrontier state turn (.reserve state.scenario.owner reservation) none frontier
-                    have nextCoverage (row) (queued : row ∈ Messaging.sqlQueue reservation.recipient stored) :
-                        row.createdAt ∈ projection.creationTimestamps := by
-                      obtain ⟨original, member, stamp⟩ := carried row queued
-                      rw [stamp]
-                      exact priorCoverage original member
                     obtain ⟨finished, advanced⟩ := startLiteral_supported projection _ turn frozen insertion
                       secured.journal nextFrontier rfl idleAccounting idle running live valid database recipient
-                      (by
-                        intro queuedRow member
-                        apply nextCoverage queuedRow
-                        change queuedRow ∈ Messaging.sqlQueue state.scenario.recipient stored at member
-                        simpa only [reservation, rowRecipient] using member)
                     exact ⟨finished, issued.2.trans (recorded.trans advanced)⟩
                   · rename_i lost
                     have resultLost : outcome ≠ .committed := by simpa using lost
@@ -245,7 +220,7 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
                       simp [fence, next, sent, request, State.messagePhase, running, resultLost]
                     have recorded := reserveJournal_advance projection sent.state (fence next state.scenario.owner).1
                       turn reservation outcome rfl rfl rfl database.symm recipient.symm rowRecipient idlePhase phase owner locked
-                      priorCoverage storedEffect persisted
+                      storedEffect persisted
                     exact ⟨(fence_messageLineage secured (secured.noAwaitingLiteral idle)).journal,
                       issued.2.trans recorded⟩
                 · exact issued

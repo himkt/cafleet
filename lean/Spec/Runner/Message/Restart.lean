@@ -111,8 +111,7 @@ private theorem retiredJournal_advance (projection : MessageProjection) (before 
       · exact projection.retire_move entry before.writes rfl database recipient down authorized retired
           (Ne.symm (retiredProperties.2.2 id rfl))
       · have inverse := Ne.symm recipient
-        have rows := Queue.ranked_same_recipient_rows projection.creationTimestamps projection.creationShift
-          projection.reservationTime projection.key.recipient
+        have rows := Queue.projected_same_recipient_rows projection.key.recipient
           (Queue.retire_preserves_other attempt (before.queueSnapshot _) recipient retired)
         simp only [entry, messageMicrostep, MessageProjection.microstepView, MessageProjection.eventsAt,
           database, recipient, inverse, guard, beq_iff_eq, Bool.false_eq_true, ↓reduceIte, MessageView.ofRows]
@@ -140,8 +139,7 @@ private theorem restartJournal_advance (projection : MessageProjection) (before 
     exact (by
       simpa [MessageProjection.eventsAt, messageMicrostep, sameQueue, sameRecipient,
         database, recipient, down, idle, guard, MessageProjection.phase] using
-        MessageMove.restart projection.key projection.creationTimestamps projection.creationShift
-          projection.reservationTime (projection.owner after.scenario.owner) observation before.queued
+        MessageMove.restart projection.key (projection.owner after.scenario.owner) observation before.queued
           before.writes owned (recipient ▸ clean))
   · have inverse := Ne.symm recipient
     simp [MessageProjection.eventsAt, messageMicrostep, sameQueue, sameRecipient,

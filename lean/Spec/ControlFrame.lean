@@ -89,9 +89,9 @@ private def hex (length : Nat) (value : String) : Bool :=
   value.utf8ByteSize == length && value.toList.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'f'))
 
 private def verifyVersion (root : Fields) : Except String Unit :=
-  match read root "protocol_version" (nat 2 2) with
+  match read root "protocol_version" (nat 3 3) with
   | .ok _ => pure ()
-  | .error _ => throw "control frame requires integer protocol_version 2"
+  | .error _ => throw "control frame requires integer protocol_version 3"
 
 private def decodeBody (bytes : ByteArray) (request : Bool) : Except String Fields := do
   let (body, rest) ← splitFrame bytes
@@ -102,7 +102,7 @@ private def decodeBody (bytes : ByteArray) (request : Bool) : Except String Fiel
         "malformed control request object"
       else "malformed or duplicate control JSON fields")
   let root ← (fields value).mapError (fun reason =>
-    if request then reason else "control frame requires integer protocol_version 2")
+    if request then reason else "control frame requires integer protocol_version 3")
   verifyVersion root
   return root
 
@@ -114,6 +114,11 @@ private def decodeBody (bytes : ByteArray) (request : Bool) : Except String Fiel
   let header := #[((length / 16777216) % 256).toUInt8, ((length / 65536) % 256).toUInt8,
     ((length / 256) % 256).toUInt8, (length % 256).toUInt8]
   return ByteArray.mk header ++ body
+
+@[spec_entry] theorem encodeFrame_refuses_version_two (body : Fields) :
+    encodeFrame (.obj (("protocol_version", .num ⟨2, 0⟩) :: body)) =
+      .error "control frame requires integer protocol_version 3" := by
+  rfl
 
 structure Identity where
   database : String
@@ -187,7 +192,7 @@ private def requestAnswer (entries : Fields) (base : List String) : Except Strin
 private def verifyOperationKey (entries : Fields) : Except String Unit :=
   do require (nonblank (← read entries "operation_key" text)) "a nonblank operation key is required"
 
-private def verifyInputRequest (entries : Fields) (identity : Identity) (kind : String) :
+private def verifyInputRequest (entries : Fields) (kind : String) :
     Except String Nat := do
   let common := ["protocol_version", "kind", "identity", "expires_at_mono_ns"]
   let expiration ← read entries "expires_at_mono_ns" (nat 1 maxWord)
@@ -198,21 +203,13 @@ private def verifyInputRequest (entries : Fields) (identity : Identity) (kind : 
     let literal ← read entries "literal" text
     require (nonblank literal && noControls literal) "valid single-line input literal required"
   | "permission_inspect" =>
-    exact entries (common ++ ["interaction_id", "event_id", "director_member_id"])
+    exact entries (common ++ ["interaction_id", "event_id"])
     let _ ← read entries "interaction_id" id
-    let _ ← read entries "event_id" id
-    require ((← read entries "director_member_id" id) == identity.directorId)
-      "control Director identity mismatch"
+    discard (read entries "event_id" id)
   | "permission_respond" =>
-    let _ ← requestAnswer entries (common ++ ["interaction_id", "event_id", "director_member_id",
-      "expected_run_id", "expected_owner_epoch", "request_token"])
+    let _ ← requestAnswer entries (common ++ ["interaction_id", "event_id", "request_token"])
     let _ ← read entries "interaction_id" id
     let _ ← read entries "event_id" id
-    let director ← read entries "director_member_id" id
-    let run ← read entries "expected_run_id" id
-    let epoch ← read entries "expected_owner_epoch" id
-    require (director == identity.directorId && run == identity.runId && epoch == identity.ownerEpoch)
-      "control permission identity mismatch"
     require (hex 64 (← read entries "request_token" text)) "a lowercase 64-hex request token is required"
   | "receipt" =>
     match ← read entries "action" (choose ["query", "retire", "reconcile"]) with
@@ -249,7 +246,7 @@ private def verifyInputRequest (entries : Fields) (identity : Identity) (kind : 
       pure none
     | "health" | "shutdown" => exact entries common *> pure none
     | "submit_prompt" | "submit_exec" | "permission_inspect" | "permission_respond" | "receipt" =>
-      some <$> verifyInputRequest entries identity kind
+      some <$> verifyInputRequest entries kind
     | _ => throw "invalid lifecycle control fields"
   return ⟨kind, identity, expiration, entries⟩
 
@@ -456,7 +453,7 @@ private def verifyResponse (request : Request) (value : Value) : Except String U
   matchesId entries "event_id" (← read request.fields "event_id" id)
   let selected ← responseAnswer entries
   let common := ["protocol_version", "kind", "identity", "expires_at_mono_ns", "interaction_id", "event_id",
-    "director_member_id", "expected_run_id", "expected_owner_epoch", "request_token"]
+    "request_token"]
   require (selected == (← requestAnswer request.fields common)) "control reply kind or request identity mismatch"
   let status ← read entries "status" (choose statuses)
   let stage ← read entries "stage" (choose stages)

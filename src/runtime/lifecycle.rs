@@ -259,7 +259,6 @@ pub(crate) struct RunSettings {
     pub(crate) launch_nonce: String,
     pub(crate) requested_mode: Option<String>,
     pub(crate) resolved_mode: String,
-    pub(crate) permission_argv_json: Value,
     pub(crate) native_version: Option<String>,
 }
 pub(crate) struct PendingRegistration {
@@ -314,7 +313,6 @@ fn register_pending_run(
                 runtime_path: paths.run_dir.to_string_lossy().into_owned(),
                 requested_mode: settings.requested_mode.clone(),
                 resolved_mode: settings.resolved_mode.clone(),
-                permission_argv_json: settings.permission_argv_json.clone(),
                 native_version: settings.native_version.clone(),
                 owner_pid: settings.creator.pid,
                 owner_start_identity: settings.creator.start_identity.clone(),
@@ -888,16 +886,34 @@ impl LaunchHost for NativeLaunchHost<'_> {
         Ok(ShutdownOutcome::new(None, notes))
     }
     fn close_pane(&mut self, pane: &SpawnedPane, deadline: Instant) -> Result<()> {
+        let session = match self.target {
+            PaneTarget::Column(column) => &column.session,
+            PaneTarget::NewWindow { session, .. } => session,
+        };
         self.mux
             .bounded(crate::time::Deadline::until(deadline))
-            .close_pane(&pane.pane_id)
+            .close_owned_pane(&pane.pane_id, session, &pane.window_id)
             .map_err(|cause| error(format!("runner pane cleanup failed: {cause}")))
     }
 
     fn restore_layout_after_close(&mut self, pane: &SpawnedPane, deadline: Instant) -> Result<()> {
-        self.mux
-            .bounded(crate::time::Deadline::until(deadline))
-            .restore_after_close(&pane.window_id)
+        let mux = self.mux.bounded(crate::time::Deadline::until(deadline));
+        let (managed, director) = match self.target {
+            PaneTarget::Column(column) => {
+                let anchor = column
+                    .managed_panes
+                    .first()
+                    .expect("a split has a surviving anchor");
+                mux.require_pane_context(anchor, &column.session, &pane.window_id)
+                    .map_err(|cause| error(cause.to_string()))?;
+                (
+                    column.managed_panes.as_slice(),
+                    column.director_pane.as_deref(),
+                )
+            }
+            PaneTarget::NewWindow { .. } => (&[][..], None),
+        };
+        mux.restore_after_close(&pane.window_id, managed, director)
             .map_err(|cause| error(cause.to_string()))
     }
 }
@@ -907,7 +923,6 @@ mod tests {
     use super::*;
     use crate::broker::MemberStatus;
     use crate::broker::members::test_support::placement;
-    use crate::multiplexer::layout::ColumnSide;
     use crate::multiplexer::test_support::{FakeRunner, herdr_envelope};
     use crate::multiplexer::{MuxBackend, RunError};
     use crate::runtime::test_support::{
@@ -990,7 +1005,7 @@ mod tests {
                 let result = wait(deadline);
                 let request = peer.join().unwrap();
                 assert_eq!(request["kind"], "prepare", "{name}");
-                assert_eq!(request["protocol_version"], 2, "{name}");
+                assert_eq!(request["protocol_version"], 3, "{name}");
                 let identity = json!(endpoint.descriptor.identity);
                 assert_eq!(request["identity"], identity, "{name}");
                 let ms = request["remaining_ms"].as_u64().unwrap();
@@ -1011,7 +1026,6 @@ mod tests {
         let mut slot = placement(None);
         slot.coding_agent = "codex".into();
         slot.window_ordinal = 1;
-        slot.column_side = ColumnSide::Left;
         let member = PendingMemberSpec {
             fleet_id: fixture.run.fleet_id,
             name: "pending-worker".into(),
@@ -1025,7 +1039,6 @@ mod tests {
             launch_nonce: "c".repeat(64),
             requested_mode: None,
             resolved_mode: "approve-for-me".into(),
-            permission_argv_json: fixture.run.permission_argv_json.clone(),
             native_version: None,
         };
         (member, settings)
@@ -1183,8 +1196,6 @@ mod tests {
         let run = storage::get_run(conn, id).unwrap();
         assert_eq!(run.status, RunStatus::Failed, "{name}");
         assert_eq!(run.cleanup_state, expected, "{name}");
-        let permissions = run.permission_argv_json.to_string();
-        assert!(!permissions.contains("private-assignment"), "{name}");
         let slot = crate::runtime::artifacts::placement_of(conn, run.member_id).unwrap();
         assert_eq!(slot, None, "{name}");
         let paths = RuntimePaths::for_run(&run.database_identity_json, id).unwrap();
@@ -1204,7 +1215,8 @@ mod tests {
             let mut fixture = Fixture::new();
             let runner = FakeRunner::with_binary("herdr");
             runner.respond(Ok(herdr_envelope(json!({
-                "tab": {"tab_id":"w4:t1"}, "root_pane": {"pane_id":pane}
+                "tab": {"tab_id":"w4:t1"},
+                "root_pane": {"pane_id":pane, "workspace_id":"w4", "tab_id":"w4:t1"}
             }))));
             let refused = |text: &str| {
                 Err(RunError::Failed {
@@ -1212,6 +1224,9 @@ mod tests {
                 })
             };
             runner.respond(refused("run refused"));
+            runner.respond(Ok(herdr_envelope(json!({
+                "pane": {"pane_id":pane, "workspace_id":"w4", "tab_id":"w4:t1"}
+            }))));
             if state == CleanupState::Complete {
                 runner.succeed(1);
                 runner.respond(Ok(herdr_envelope(json!({"panes":[]}))));
@@ -1233,14 +1248,19 @@ mod tests {
                 assert_eq!(diagnostics, json!([note]), "{name}");
             } else {
                 assert!(failure.message().contains("run refused"), "{name}");
-                assert_eq!(&calls[2][3..], ["pane", "close", pane], "{name}");
+                assert_eq!(
+                    &calls[2][3..],
+                    ["pane", "current", "--pane", pane],
+                    "{name}"
+                );
+                assert_eq!(&calls[3][3..], ["pane", "close", pane], "{name}");
                 if state == CleanupState::Complete {
                     assert_eq!(diagnostics, json!([]), "{name}");
-                    assert_eq!(&calls[3][3..], ["pane", "list"], "{name}");
+                    assert_eq!(&calls[4][3..], ["pane", "list"], "{name}");
                     continue;
                 }
                 assert!(failure.message().contains("private-close-detail"), "{name}");
-                assert_eq!(calls.len(), 3, "{name}");
+                assert_eq!(calls.len(), 4, "{name}");
                 let note = diagnostics[0].as_str().unwrap();
                 assert_eq!(diagnostics.as_array().unwrap().len(), 1, "{name}");
                 assert!(note.starts_with("cleanup failed for pane w4:p9 "), "{name}");
@@ -1354,10 +1374,7 @@ mod tests {
             assert_eq!(slot.mux_pane_id.as_deref(), Some("%9"));
             assert_eq!(slot.mux_window_id.as_deref(), Some("@4"));
             assert_eq!(slot.mux_window_name.as_deref(), Some("overflow"));
-            assert_eq!(
-                (slot.window_ordinal, slot.column_side),
-                (1, ColumnSide::Left)
-            );
+            assert_eq!(slot.window_ordinal, 1);
             let mut child = ProcessIdentity {
                 pid: run.owner_pid + 1_000_000,
                 start_identity: "child-start".into(),

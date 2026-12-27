@@ -9,60 +9,20 @@ namespace Cli.Member
 
 open Wire (Value)
 
-inductive PromptPiece where
-  | text (value : String) | memberId
-  deriving BEq, Repr
+private def validateSpawnDatabase (database : Option String) : Except String Unit :=
+  if database.any (fun url => url.contains '\r' || url.contains '\n') then
+    .error "the member startup database URL must fit on one line"
+  else .ok ()
 
-structure Prompt where
-  pieces : List PromptPiece
-  citesDatabase : Bool
-  deriving BEq, Repr
-
-private def braceHint := "Double literal braces ({{, }}) to keep them as text."
-
-def parseSpawnPrompt (body : String) (fleet director : Int) (agent database : String) :
-    Except String Prompt := do
-  let chars := body.toList.toArray
-  let mut index := 0
-  let mut parts := []
-  let mut cites := false
-  for _ in [:chars.size] do
-    let some ch := chars[index]? | break
-    index := index + 1
-    if ch != '{' && ch != '}' then
-      parts := .text (String.singleton ch) :: parts
-    else if chars[index]? == some ch then
-      parts := .text (String.singleton ch) :: parts
-      index := index + 1
-    else
-      if ch == '}' then
-        throw ("Malformed custom prompt: single '}' encountered outside a placeholder. " ++ braceHint)
-      let mut name := ""
-      for letter in chars[index:chars.size] do
-        if letter == '{' || letter == '}' then break
-        name := name.push letter
-      index := index + name.length
-      match chars[index]? with
-      | none => throw ("Malformed custom prompt: expected '}' before end of string. " ++ braceHint)
-      | some '{' => throw ("Malformed custom prompt: unexpected '{' in placeholder name. " ++ braceHint)
-      | some _ =>
-        index := index + 1
-        cites := cites || name == "database_url"
-        let piece ← match name with
-          | "fleet_id" => pure (.text (toString fleet) : PromptPiece)
-          | "member_id" => pure .memberId
-          | "director_member_id" => pure (.text (toString director))
-          | "coding_agent" => pure (.text agent)
-          | "database_url" => pure (.text database)
-          | other => throw ("Unknown placeholder '" ++ other ++ "' in custom prompt. Supported placeholders: " ++
-              "{fleet_id}, {member_id}, {director_member_id}, {coding_agent}, {database_url}. " ++ braceHint)
-        parts := piece :: parts
-  return ⟨parts.reverse, cites⟩
-
-def Prompt.render (prompt : Prompt) (member : Int) : String :=
-  String.join (prompt.pieces.map fun
-    | .text text => text
-    | .memberId => toString member)
+def renderSpawnPrompt (body : String) (fleet director member : Int) (agent : String)
+    (database : Option String) : Except String String := do
+  validateSpawnDatabase database
+  let option := database.elim "" (fun url => " --database-url " ++ Formatting.singleQuotedShellWord url)
+  let ready := s!"cafleet message send --from-member-id {member} --to-member-id {director} \"ready\""
+  return String.intercalate "\n" [
+    s!"FLEET ID: {fleet}", s!"DIRECTOR MEMBER ID: {director}", s!"YOUR MEMBER ID: {member}",
+    s!"CODING AGENT: {agent}", "DATABASE URL: " ++ database.getD "default",
+    "READY COMMAND: " ++ ready ++ option, "", body]
 
 private def number (value : Int) : Value := .num ⟨value, 0⟩
 private def nullable (encode : α → Value) : Option α → Value := fun value =>
@@ -72,15 +32,11 @@ private def role : Storage.MemberKind → String
   | .director => "director"
   | .member => "member"
 
-private def side : Storage.ColumnSide → String
-  | .left => "left"
-  | .right => "right"
-
 def placement (row : Storage.Placement) : Value :=
   .obj [("backend", .str row.backend), ("mux_session", .str row.session),
     ("mux_window_id", nullable .str (row.pane.map Storage.Pane.windowId)),
     ("mux_window_name", nullable .str (row.pane.map Storage.Pane.windowName)),
-    ("window_ordinal", number row.ordinal), ("column_side", .str (side row.side)),
+    ("window_ordinal", number row.ordinal),
     ("mux_pane_id", nullable .str (row.pane.map Storage.Pane.paneId)),
     ("coding_agent", .str row.agent), ("created_at", .str row.createdAt)]
 
@@ -206,7 +162,8 @@ structure CreateEvidence where
   path : List String
   executableStat : String → Option Backend.ExecutableStat
   preset : String → Except String ByteArray
-  readHeight : String → List String → Except String Nat
+  readLayout : String → List String → Except String Multiplexer.LiveLayout
+  readContext : String → Except String (Option Multiplexer.Context)
   beforeProbeMs : Nat
   versionProbe : Backend.ProbeResult
   canonicalDatabase : Except String String
@@ -224,8 +181,8 @@ structure CreateEvidence where
   started : Except String (Nat × Lifecycle.StartupBinding × Lifecycle.ProcessIdentity × Lifecycle.ProcessIdentity)
   runtime : Except String RuntimeView
   shutdown : String → Except String Unit
-  close : Storage.Pane → Except String Unit
-  restore : Storage.Pane → Except String Unit
+  close : Storage.Pane → List Multiplexer.HostObservation
+  restore : Storage.Pane → List Multiplexer.HostObservation
   remove : String → Except String Unit
   rollbackRemove : String → Except String Unit
   rollback : Except String Unit
@@ -273,9 +230,9 @@ structure DeleteEvidence where
   ownerProcess : Except String Lifecycle.ProcessEvidence
   shutdown : Except String (ControlExchange.Shutdown × ControlExchange.Exchange)
   recovery : Except String TeardownRecovery
-  close : Except String Unit
+  close : List Multiplexer.HostObservation
   finalize : Except String Unit
-  restore : Except String Unit
+  restore : List Multiplexer.HostObservation
   rechecks : List (Nat × TeardownRead) := []
   times : DeleteTimes := {}
 
@@ -582,18 +539,43 @@ private def creationTarget (fleet : Storage.Fleet) (director : Storage.Placement
   let members := (rows.members.filter fun row => row.fleet == fleet.id && row.id != fleet.director &&
     row.status == "active").mergeSort (fun left right => left.id <= right.id)
   let residents : List Multiplexer.Resident ← members.filterMapM fun member => do
-    let some raw := rows.placements.find? (·.member == member.id) | return none
+    let some raw := rows.placements.find? (·.member == member.id) |
+      throw (Failure.app s!"active member {member.id} has no placement; inspect with 'cafleet doctor'")
     let placement ← storageResult (Storage.decodePlacement member raw)
     let some pane := placement.pane | return none
-    let backend ← appResult (Backend.stored placement.agent)
-    let side := match placement.side with | .left => Layout.Side.left | .right => .right
-    return some ⟨member.id, placement.ordinal.toNat, side, backend, some (pane.windowId, pane.windowName, pane.paneId)⟩
+    unless placement.backend == director.backend && placement.server == director.server &&
+        0 ≤ placement.ordinal && placement.ordinal ≤ latestOrdinal do
+      throw (Failure.app s!"window {pane.windowId} has an invalid registered placement for member {member.id}; inspect with 'cafleet doctor'")
+    return some ⟨member.id, placement.ordinal.toNat, ⟨placement.session, pane.windowId, pane.paneId⟩,
+      pane.windowName⟩
   let choice ← appResult (Multiplexer.choosePlacement fleet.id server
-    ⟨director.session, directorPane.windowId, directorPane.paneId⟩ directorPane.windowName latestOrdinal agent
-    residents observed.readHeight database)
-  let side := match choice.side with | .left => Storage.ColumnSide.left | .right => .right
+    ⟨director.session, directorPane.windowId, directorPane.paneId⟩ directorPane.windowName latestOrdinal
+    residents observed.readLayout observed.readContext database)
   let allocation := (choice.advanceFrom.map (fun ordinal => Broker.WindowAllocation.new ordinal)).getD .existing
-  return (⟨director.session, director.backend, agent.token, choice.ordinal, side⟩, allocation, server, choice)
+  return (⟨director.session, director.backend, agent.token, choice.ordinal⟩, allocation, server, choice)
+
+def survivingWindow (fleet removed : Int) (placement : Storage.Placement) (pane : Storage.Pane)
+    (rows : Storage.Rows) : Except String Multiplexer.ManagedWindow := do
+  let members := rows.members.filter fun member =>
+    member.fleet == fleet && member.id != removed && member.status == "active"
+  let pins ← members.filterMapM fun member => do
+    let raw ← Backend.orError (rows.placements.find? (·.member == member.id))
+      s!"active member {member.id} has no placement"
+    let bound ← (Storage.decodePlacement member raw).mapError fun cause =>
+      (storageFailure cause).diagnostics
+    let some target := bound.pane | return none
+    if bound.ordinal != placement.ordinal && target.windowId != pane.windowId then return none
+    unless target.windowId == pane.windowId && bound.ordinal == placement.ordinal &&
+        bound.session == placement.session && bound.backend == placement.backend &&
+        bound.server == placement.server do
+      throw s!"window {pane.windowId} disagrees with the registered placement of member {member.id}"
+    return some (member.id, target.paneId)
+  let fleetRow ← Backend.orError (rows.fleets.find? (·.id == fleet))
+    s!"window {pane.windowId} has no registered fleet {fleet}"
+  let director ← Backend.orError fleetRow.director
+    s!"window {pane.windowId} has no registered Director"
+  return ⟨placement.session, pane.windowId, pane.windowName, placement.ordinal.toNat,
+    pins.map Prod.snd, pins.lookup director, "Restore supported geometry, then retry"⟩
 
 private def stepResult (operation : String) (args : List String)
     (result : Except String α) : Execution α := do
@@ -632,18 +614,46 @@ private def removeDescriptor (observed : CreateEvidence) (descriptor : Option St
   | none => pure []
   | some path => cleanup "remove launch descriptor" [path] (observed.rollbackRemove path)
 
-private def compensate (observed : CreateEvidence) (id : Int) (nonce : String) (descriptor : Option String)
+private def rollbackPane (server : Multiplexer.Server) (slot : Multiplexer.SlotPlacement)
+    (observed : CreateEvidence) (pane : Storage.Pane) : Execution (List String) := do
+  let window : Except String Multiplexer.ManagedWindow := match slot.managed, slot.target with
+    | some window, _ => .ok window
+    | none, .newWindow session _ => .ok ⟨session, pane.windowId, slot.windowName, slot.ordinal,
+        [], none, "Inspect the window and retry"⟩
+    | none, .column .. => .error "spawned window has inconsistent managed placement"
+  request "close failed launch pane" [pane.windowId, pane.paneId]
+  let closed := window >>= fun placement =>
+    Multiplexer.runOperation observed.spawnStartsMs (observed.close pane)
+      (Multiplexer.closeOwnedPane server none ⟨placement.session, pane.windowId, pane.paneId⟩
+        (fun _ => false))
+  match closed with
+  | .error cause => return [cause]
+  | .ok (result, trace) =>
+    for call in trace.requests do request "multiplexer command" call.argv
+    if let .error cause := result then
+      return trace.diagnostics ++ [s!"cleanup failed for pane {pane.paneId}: {cause.render}"]
+    request "restore spawned window" [pane.windowId]
+    let restored := window >>= fun placement =>
+      Multiplexer.runOperation trace.now (observed.restore pane)
+        (Multiplexer.restoreWindow server none placement (fun _ => false))
+    match restored with
+    | .error cause => return trace.diagnostics ++ [cause]
+    | .ok (result, restoredTrace) =>
+      for call in restoredTrace.requests do request "multiplexer command" call.argv
+      let notices := trace.diagnostics ++ restoredTrace.diagnostics
+      return match result with
+      | .ok () => notices
+      | .error cause => notices ++ [cause.render]
+
+private def compensate (observed : CreateEvidence) (server : Multiplexer.Server)
+    (slot : Multiplexer.SlotPlacement) (id : Int) (nonce : String) (descriptor : Option String)
     (pane : Option Storage.Pane) (owner : Option String) (diagnostics : List String)
     (failure : Failure) : Execution α := do
   let mut notes := diagnostics
   if let some owner := owner then
     notes := notes ++ (← cleanup "shutdown owned runner" [owner] (observed.shutdown owner))
   if let some pane := pane then
-    let close := (observed.close pane).mapError (fun cause => s!"cleanup failed for pane {pane.paneId}: {cause}")
-    let closeNotes ← cleanup "close failed launch pane" [pane.windowId, pane.paneId] close
-    notes := notes ++ closeNotes
-    if closeNotes.isEmpty then
-      notes := notes ++ (← cleanup "restore spawned window" [pane.windowId] (observed.restore pane))
+    notes := notes ++ (← rollbackPane server slot observed pane)
   notes := notes ++ (← removeDescriptor observed descriptor)
   request "rollback member registration" [toString id]
   match observed.rollback with
@@ -669,9 +679,10 @@ private def creationDeadline : Nat := 10000
 private def launch (host : CommonHost) (observed : CreateEvidence) (member : Storage.MemberRow)
     (agent : Backend.Agent) (executable canonical nonce : String) (server : Multiplexer.Server)
     (slot : Multiplexer.SlotPlacement)
-    (terminalSize : Nat × Nat) (forwarded : Option (String × String)) (prompt : Prompt)
+    (terminalSize : Nat × Nat) (forwarded : Option (String × String))
+    (director : Int) (database : Option String) (body : String)
     (mode model effort : Option String) (registrationStarted : Nat) (allocated : Lifecycle.Ownership) :
-    Execution Storage.Pane := do
+    Execution (List String) := do
   let id := member.id
   let deadline := creationDeadline
   let times := observed.times
@@ -682,29 +693,31 @@ private def launch (host : CommonHost) (observed : CreateEvidence) (member : Sto
     unless allocated.database.canonicalPath == canonical && allocated.runId > 0 && allocated.epoch == 1 &&
         allocated.kind == .creator && allocated.nonce == nonce && allocated.process.started == intent.owner do
       throw (Failure.app "allocated creator run differs from the registered launch intent")
+    let prompt ← appResult (renderSpawnPrompt body member.fleet director id agent.token database)
     let (_, child) ← appResult (Backend.launchArgv agent executable mode model effort
-      (Multiplexer.paneName id member.name) (prompt.render id))
+      (Multiplexer.paneName id member.name) prompt)
     appResult (Lifecycle.validateChildInvocation child host.cwd forwarded.toList)
     unless 0 < terminalSize.1 && terminalSize.1 ≤ 65535 && 0 < terminalSize.2 && terminalSize.2 ≤ 65535 do
       throw (Failure.app "terminal dimensions must be positive")
     let descriptor ← stepResult "prepare launch descriptor" [toString id] observed.descriptor
     pure (registered, child, descriptor)
-    catch failure => compensate observed id nonce none none none [] failure
+    catch failure => compensate observed server slot id nonce none none none [] failure
   let spawnStarted ← try
     let descriptorReady ← phaseTime registered deadline times.descriptorFinishedMs "launch descriptor"
     phaseTime descriptorReady deadline (some observed.spawnStartsMs) "member pane spawn"
-    catch failure => compensate observed id nonce (some descriptor) none none [] failure
+    catch failure => compensate observed server slot id nonce (some descriptor) none none [] failure
   let runner := [host.canonicalExecutable, "--database-url", "sqlite:///" ++ canonical,
     "__member-run", "--descriptor", descriptor]
   let environment := (forwarded.map fun (key, value) => [key, value]).getD []
   request "write native child descriptor" ([descriptor, host.cwd, toString terminalSize.1, toString terminalSize.2,
     nonce] ++ environment ++ child)
   let (spawned, trace) ← match Multiplexer.runOperation spawnStarted observed.spawn
-      (Multiplexer.spawnPane server deadline slot.target host.cwd runner id member.name (fun _ => false)) with
+      (Multiplexer.spawnPane server deadline slot host.cwd runner id member.name (fun _ => false)) with
     | .ok result => pure result
     | .error cause => throw (Failure.missingEvidence cause)
   for call in trace.requests do request "multiplexer command" call.argv
-  for detail in trace.diagnostics do emitStderr (detail ++ "\n").toUTF8
+  let withDiagnostics := fun (failure : Failure) =>
+    {failure with diagnostics := failure.diagnostics ++ String.join (trace.diagnostics.map (· ++ "\n"))}
   let created ← match spawned with
     | .ok (pane, window) => pure (⟨window, slot.windowName, pane⟩ : Storage.Pane)
     | .error cause =>
@@ -715,17 +728,19 @@ private def launch (host : CommonHost) (observed : CreateEvidence) (member : Sto
       let primary := match cause.cleanup with
         | some (.restorationFailed ..) => cause.render
         | _ => cause.message
-      compensate observed id nonce (some descriptor) none none notes (Failure.app primary)
+      compensate observed server slot id nonce (some descriptor) none none notes
+        (withDiagnostics (Failure.app primary))
   checkInterruption observed.killAt .spawned
   try withinDeadline trace.now deadline catch failure =>
-    compensate observed id nonce (some descriptor) (some created) none [] failure
+    compensate observed server slot id nonce (some descriptor) (some created) none [] (withDiagnostics failure)
   request "await prepared" [descriptor, nonce, toString (deadline - trace.now)]
   let binding ← match observed.prepared with
     | .ok binding => pure binding
     | .error (cause, verifiedOwner) =>
-      compensate observed id nonce (some descriptor) (some created) verifiedOwner [] (Failure.app cause)
+      compensate observed server slot id nonce (some descriptor) (some created) verifiedOwner []
+        (withDiagnostics (Failure.app cause))
   try appResult (Lifecycle.checkPrepared allocated created.paneId binding) catch failure =>
-    compensate observed id nonce (some descriptor) (some created) none [] failure
+    compensate observed server slot id nonce (some descriptor) (some created) none [] (withDiagnostics failure)
   let owner := binding.owner.process.started
   try
     let rows ← currentRows
@@ -753,8 +768,9 @@ private def launch (host : CommonHost) (observed : CreateEvidence) (member : Sto
     let _ ← stepResult "remove launch descriptor" [descriptor] (observed.remove descriptor)
   catch failure =>
     if terminated failure then throw failure
-    compensate observed id nonce (some descriptor) (some created) (some owner) [] failure
-  return created
+    compensate observed server slot id nonce (some descriptor) (some created) (some owner) []
+      (withDiagnostics failure)
+  return trace.diagnostics
 
 structure LaunchIntent where
   database : String
@@ -763,9 +779,8 @@ structure LaunchIntent where
 
 @[spec_entry] def LaunchIntent.encode (intent : LaunchIntent) : List Storage.Value :=
   let optionalText := fun value : Option String => (value.map Storage.Value.text).getD .null
-  let argv := Lean.Json.arr (intent.policy.argv.map Lean.Json.str).toArray
   [.text "registered", .text intent.database, .text intent.policy.resolved,
-    optionalText intent.nativeVersion, optionalText intent.policy.requested, .text argv.compress]
+    optionalText intent.nativeVersion, optionalText intent.policy.requested]
 
 @[spec_entry] def create (host : CommonHost) (evidence : Evidence) (inv : Invocation) : Execution Nat := do
   let fleetId ← inv.requiredInteger "--fleet-id"
@@ -797,14 +812,16 @@ structure LaunchIntent where
     request "retry fleet layout lock" lockArgs
     previous := retry
   unless (← appResult observed.layoutLock) && observed.lockWaitMs < 60000 do throw lockTimeout
-  let action : Execution (Option String × Except Failure Storage.MemberRow) := do
+  let action : Execution (List String × Except Failure Storage.MemberRow) := do
     checkInterruption observed.killAt .spanStarted
-    let director ← brokerResult (Broker.directorPlacement (← currentRows) fleet)
+    let lockedRows ← currentRows
+    let fleet ← brokerResult (Broker.requireLiveFleet lockedRows fleetId)
+    let director ← brokerResult (Broker.directorPlacement lockedRows fleet)
     let _ ← stepResult "resolve placement multiplexer" [director.backend, director.server] observed.muxExecutable
     let (config, executable) ← appResult (Backend.available backend policy.resolved
       (host.environment.lookup "HOME") (host.environment.lookup backend.configBackend.variable) observed.path
       observed.executableStat observed.preset)
-    let row ← need (rows.fleets.find? (·.id == fleetId)) "fleet ordinal"
+    let row ← need (lockedRows.fleets.find? (·.id == fleetId)) "fleet ordinal"
     let (target, allocation, server, slot) ← creationTarget fleet director row.lastWindowOrdinal.toNat backend observed inv.databaseUrl
     let deadline := creationDeadline
     let probeStart ← phaseTime 0 deadline (some observed.beforeProbeMs) "native version probe"
@@ -819,13 +836,11 @@ structure LaunchIntent where
     let (version, warning) := match Backend.interpretProbe backend observed.versionProbe with
       | .ok version => (some version, none)
       | .error cause => (none, some cause)
-    let result ← try
+    try
       let canonical ← stepResult "read canonical database identity" [observed.tentativeDatabase] observed.canonicalDatabase
       request "canonicalize default database" [observed.defaultDatabase.path]
-      let database ← appResult (Config.spawnDatabase host.environment host.release.version canonical observed.defaultDatabase)
-      let prompt ← validated (parseSpawnPrompt body fleetId fleet.director backend.token database)
-      if database != "default" && !prompt.citesDatabase then
-        throw (Failure.app "the fleet database is not the default; the spawn prompt must include {database_url} so the member passes --database-url")
+      let database ← appResult (Config.compareDefault host.environment host.release.version canonical observed.defaultDatabase)
+      appResult (validateSpawnDatabase database)
       let _ ← stepResult "validate runtime artifact paths" [canonical] observed.artifactsCheck
       let size ← if host.stdinTerminal then stepResult "read terminal size" [] observed.size else pure (24, 80)
       let nonce ← stepResult "read launch nonce" [] observed.nonce
@@ -845,25 +860,24 @@ structure LaunchIntent where
       let (rows, member) ← brokerResult (Broker.registerMember (← currentRows) fleetId registration)
       persist rows "register pending member and run"
       checkInterruption observed.killAt .registered
-      let _ ← launch host observed member backend executable canonical nonce server slot
-        size config.override prompt mode model effort registrationStarted allocated
-      pure (.ok member)
-      catch failure =>
-        if terminated failure then throw failure
-        pure (.error failure)
-    return (warning, result)
+      let diagnostics ← launch host observed member backend executable canonical nonce server slot
+        size config.override fleet.director database body mode model effort registrationStarted allocated
+      return (warning.toList ++ diagnostics, .ok member)
+    catch failure =>
+      if terminated failure then throw failure
+      return (warning.toList, .error failure)
   let release := request "release fleet layout lock" [toString fleetId]
   let span ← try beginTerminationSpan observed.signalMask observed.deferTermination catch failure =>
     release
     throw failure
-  let (warning, result) ← try action catch failure =>
+  let (warnings, result) ← try action catch failure =>
     unless terminated failure do
       release
       let _ ← restoreTermination span observed.deferredSignals
     throw failure
   release
   let _ ← restoreTermination span observed.deferredSignals
-  if let some warning := warning then emitStderr (warning ++ "\n").toUTF8
+  for warning in warnings do emitStderr (warning ++ "\n").toUTF8
   let member ← liftExcept result
   let run ← appResult observed.runtime
   let memberRecord ← active (← currentRows) member.id
@@ -1009,10 +1023,19 @@ private def closeMember (target : DeletionTarget) (pane : Storage.Pane)
   now ← phaseTime now deadline times.closeStartsMs "member pane close"
   request "revalidate member before pane close" [toString id]
   let _ ← pinned.revalidate observed.reads.beforeClose "before pane close"
-  let _ ← stepResult "close member pane" [pane.windowId, pane.paneId, toString (deadline - now)]
-    (observed.close.mapError fun cause => s!"pane {pane.paneId} could not be closed: {cause}. Verify with 'cafleet doctor'.")
+  let placement := target.member.placement
+  let kind ← appResult (Multiplexer.recorded placement.backend)
+  let server : Multiplexer.Server := ⟨kind, placement.server⟩
+  request "close member pane" [pane.windowId, pane.paneId, toString (deadline - now)]
+  let (close, trace) ← liftExcept ((Multiplexer.runOperation now observed.close
+    (Multiplexer.closeOwnedPane server (some deadline) ⟨placement.session, pane.windowId, pane.paneId⟩
+      (fun _ => false))).mapError Failure.missingEvidence)
+  for call in trace.requests do request "multiplexer command" call.argv
+  appResult (close.mapError fun cause =>
+    let detail := String.intercalate "\n" (cause.render :: trace.diagnostics)
+    s!"pane {pane.paneId} could not be closed: {detail}. Verify with 'cafleet doctor'.")
   checkInterruption killAt .paneClosed
-  let closed ← clockSample now times.closeFinishedMs "member pane close result"
+  let closed ← clockSample trace.now times.closeFinishedMs "member pane close result"
   let finalization ← clockSample closed times.finalizationStartsMs "member deregistration"
   let finalizationDeadline := max deadline (finalization + 1000)
   request "finalize member deletion" [toString id, toString finalizationDeadline]
@@ -1029,11 +1052,18 @@ private def closeMember (target : DeletionTarget) (pane : Storage.Pane)
       pure (.error "operation exceeded its deadline")
     else do
       request "restore recorded window" [pane.windowId, toString (deadline - restoration)]
-      match observed.restore with
+      let rows ← currentRows
+      let evidence := do
+        let survivors ← survivingWindow target.member.member.fleet id placement pane rows
+        Multiplexer.runOperation restoration observed.restore
+          (Multiplexer.restoreWindow server (some deadline) survivors (fun _ => false))
+      match evidence with
       | .error cause => pure (.error cause)
-      | .ok () =>
-        let finished ← clockSample restoration times.restoreFinishedMs "member layout restoration result"
-        pure (if finished ≥ deadline then .error "operation exceeded its deadline" else .ok ())
+      | .ok (result, trace) =>
+        for call in trace.requests do request "multiplexer command" call.argv
+        let finished ← clockSample trace.now times.restoreFinishedMs "member layout restoration result"
+        pure (if finished ≥ deadline then .error "operation exceeded its deadline"
+          else result.mapError (fun cause => String.intercalate "\n" (cause.render :: trace.diagnostics)))
   return match restored with
   | .ok () => none
   | .error cause => some s!"Member {id} was deregistered; optional layout restoration failed: {cause}\n"
@@ -1136,10 +1166,9 @@ def execute (host : CommonHost) (evidence : Evidence) (inv : Invocation) : Execu
   | .memberShow => showMember host evidence inv
   | _ => throw (Failure.missingEvidence "member lifecycle command")
 
-attribute [spec_entry] parseSpawnPrompt Prompt.render placement roster execute
+attribute [spec_entry] renderSpawnPrompt placement roster execute
 
 end Cli.Member
 
 attribute [guide_entry] Cli.Member.roster Cli.Member.placement Cli.Member.execute Cli.Member.create
-  Cli.Member.LaunchIntent.encode Cli.Member.delete Cli.Member.showMember Cli.Member.parseSpawnPrompt
-  Cli.Member.Prompt.render
+  Cli.Member.LaunchIntent.encode Cli.Member.delete Cli.Member.showMember Cli.Member.renderSpawnPrompt

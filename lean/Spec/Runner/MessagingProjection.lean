@@ -79,33 +79,12 @@ structure MessageView where
   rows : Messaging.Rows
   live : Messaging.Live
 
-def MessageView.ofRows (historyTimestamps : List String) (shift : Int) (clock : String → Int)
-    (key : RecipientKey) (rows : List Storage.MessageRow) (live : Messaging.Live) : MessageView :=
-  ⟨Queue.rankedRows historyTimestamps shift clock key.recipient rows, live⟩
+def MessageView.ofRows (key : RecipientKey) (rows : List Storage.MessageRow) (live : Messaging.Live) : MessageView :=
+  ⟨Queue.projectedRows key.recipient rows, live⟩
 
 structure MessageProjection where
   key : RecipientKey
-  creationTimestamps : List String
   ownerGenerations : List Lifecycle.Ownership
-  creationShift : Int
-  reservationTime : String → Int
-  completionTime : String → Int
-
-def messageTimestampDomain (key : RecipientKey) (history : List MessageMicrostep) : List String :=
-  history.flatMap fun move =>
-    if move.owner.database != key.database then []
-    else ((move.beforeRows ++ move.afterRows).filter (·.recipient == key.recipient)).map (·.createdAt)
-
-theorem messageTimestamp_covered (key : RecipientKey) {history : List MessageMicrostep}
-    {move : MessageMicrostep} (step : move ∈ history) (database : move.owner.database = key.database)
-    {row : Storage.MessageRow} (member : row ∈ move.beforeRows ∨ row ∈ move.afterRows)
-    (recipient : row.recipient = key.recipient) : row.createdAt ∈ messageTimestampDomain key history := by
-  apply List.mem_flatMap.mpr
-  refine ⟨move, step, ?_⟩
-  have included : row.createdAt ∈
-      (((move.beforeRows ++ move.afterRows).filter (·.recipient == key.recipient)).map (·.createdAt)) :=
-    List.mem_map.mpr ⟨row, List.mem_filter.mpr ⟨List.mem_append.mpr member, by simp [recipient]⟩, rfl⟩
-  simpa [database] using included
 
 def MessageProjection.owner (projection : MessageProjection) (actual : Lifecycle.Ownership) : Nat :=
   projection.ownerGenerations.eraseDups.idxOf actual
@@ -113,11 +92,11 @@ def MessageProjection.owner (projection : MessageProjection) (actual : Lifecycle
 def MessageProjection.phase (projection : MessageProjection) (owner : Lifecycle.Ownership) :
     MessagePhase → Messaging.Live
   | .idle => .idle (projection.owner owner)
-  | .reserved reservation => .planned (reservation.plan (projection.owner owner) projection.reservationTime)
-  | .writing reservation => .writing (reservation.plan (projection.owner owner) projection.reservationTime)
+  | .reserved reservation => .planned (reservation.plan (projection.owner owner))
+  | .writing reservation => .writing (reservation.plan (projection.owner owner))
   | .pending accounting => .pending
-      (accounting.reservation.plan (projection.owner accounting.owner) projection.reservationTime)
-      (projection.completionTime accounting.completedAt)
+      (accounting.reservation.plan (projection.owner accounting.owner))
+      accounting.completedAt
   | .fenced => .fenced
   | .down => .down
 
@@ -125,14 +104,13 @@ def MessageProjection.view (projection : MessageProjection) (state : State) : Me
   if projection.key.database = state.scenario.owner.database then
     let live := if projection.key.recipient = state.scenario.recipient then
       projection.phase state.scenario.owner state.messagePhase else .idle 0
-    MessageView.ofRows projection.creationTimestamps projection.creationShift projection.reservationTime
+    MessageView.ofRows
       projection.key state.queued live
   else ⟨fun _ => none, .idle 0⟩
 
 theorem MessageProjection.view_local (projection : MessageProjection) (state : State)
     (database : projection.key.database = state.scenario.owner.database) :
-    projection.view state = MessageView.ofRows projection.creationTimestamps projection.creationShift
-      projection.reservationTime projection.key state.queued
+    projection.view state = MessageView.ofRows projection.key state.queued
       (if projection.key.recipient = state.scenario.recipient then
         projection.phase state.scenario.owner state.messagePhase else .idle 0) := by
   simp only [MessageProjection.view, ite_eq_left database]
@@ -144,8 +122,7 @@ def MessageProjection.microstepView (projection : MessageProjection) (move : Mes
   let phase := if destination then move.afterPhase else move.beforePhase
   let live := if active then projection.phase owner phase else .idle 0
   let rows := if destination then move.afterRows else move.beforeRows
-  MessageView.ofRows projection.creationTimestamps projection.creationShift projection.reservationTime
-    projection.key rows live
+  MessageView.ofRows projection.key rows live
 
 private def TransactionResult.messageAck : TransactionResult → Option Messaging.Ack
   | .committed => some .confirmed
@@ -162,10 +139,10 @@ def MessageProjection.eventsAt (projection : MessageProjection)
   guard (move.owner.database == projection.key.database)
   if let .insert row := move.action then
     guard (row.recipient == projection.key.recipient)
-    return .insert row.id.toNat (Queue.rank projection.creationTimestamps projection.creationShift row.createdAt) .confirmed
+    return .insert row.id.toNat row.createdAt .confirmed
   guard (move.recipient == projection.key.recipient)
   let owner := projection.owner move.owner
-  let plan := fun (r : Queue.Reservation) => r.plan owner projection.reservationTime
+  let plan := fun (r : Queue.Reservation) => r.plan owner
   match move.action with
   | .insert _ => none
   | .reserve r result => return .reserve (plan r) (← result.messageAck)
@@ -261,44 +238,41 @@ theorem MessageSegment.concat {key : RecipientKey} {before middle after : Messag
   | empty => exact first
   | next _ move induction => simpa only [List.append_assoc] using induction.next move
 
-theorem MessageMove.insert (key : RecipientKey) (history : List String) (shift : Int) (clock : String → Int)
+theorem MessageMove.insert (key : RecipientKey)
     (rows : List Storage.MessageRow) (row : Storage.MessageRow) (live : Messaging.Live) (records : List WriteRecord)
     (recipient : row.recipient = key.recipient) (positive : 0 < row.id)
     (fresh : ∀ old ∈ rows, old.id ≠ row.id) (queued : row.status = "queued") (unreserved : row.previewReservedAt = none) :
-    MessageMove key (MessageView.ofRows history shift clock key rows live) records
-      (some (.insert row.id.toNat (Queue.rank history shift row.createdAt) .confirmed))
-      (MessageView.ofRows history shift clock key (rows ++ [row]) live) records := by
+    MessageMove key (MessageView.ofRows key rows live) records
+      (some (.insert row.id.toNat row.createdAt .confirmed))
+      (MessageView.ofRows key (rows ++ [row]) live) records := by
   apply MessageMove.quiet
   · simp only [MessageView.ofRows]
-    rw [← recipient, Queue.ranked_insert history shift clock rows row positive fresh queued unreserved]
+    rw [← recipient, Queue.projected_insert rows row positive fresh queued unreserved]
     apply Messaging.Step.insert
-    apply Queue.ranked_missing
+    apply Queue.projected_missing
     have cast := Int.toNat_of_nonneg (Int.le_of_lt positive)
     simpa only [cast] using fresh
   · intro id impossible
     nomatch impossible
 
-theorem MessageMove.insertOther (key : RecipientKey) (history : List String) (shift : Int)
-    (clock : String → Int) (rows : List Storage.MessageRow) (row : Storage.MessageRow)
+theorem MessageMove.insertOther (key : RecipientKey) (rows : List Storage.MessageRow) (row : Storage.MessageRow)
     (live : Messaging.Live) (records : List WriteRecord) (other : row.recipient ≠ key.recipient) :
-    MessageMove key (MessageView.ofRows history shift clock key rows live) records none
-      (MessageView.ofRows history shift clock key (rows ++ [row]) live) records := by
+    MessageMove key (MessageView.ofRows key rows live) records none
+      (MessageView.ofRows key (rows ++ [row]) live) records := by
   unfold MessageView.ofRows
-  rw [Queue.ranked_insert_other history shift clock rows row other]
+  rw [Queue.projected_insert_other rows row other]
   exact .stutter
 
-theorem MessageMove.reserve (key : RecipientKey) (history : List String) (shift : Int)
-    (clock : String → Int) (owner : Nat) (records : List WriteRecord)
+theorem MessageMove.reserve (key : RecipientKey) (owner : Nat) (records : List WriteRecord)
     (r : Queue.Reservation) (observation : Messaging.Observation) (ack : Messaging.Ack)
     {rows after : List Storage.MessageRow} (target : r.recipient = key.recipient)
     (owns : observation.owns owner) (snapshot : Queue.Snapshot rows r.recipient)
-    (covered : ∀ row ∈ Messaging.sqlQueue r.recipient rows, row.createdAt ∈ history)
     (committed : Queue.reserve rows r = .ok after) :
-    MessageMove key (MessageView.ofRows history shift clock key rows (.idle owner)) records
-      (some (.reserve (r.plan owner clock) ack))
-      (MessageView.ofRows history shift clock key after (ack.resume (.planned (r.plan owner clock)))) records := by
+    MessageMove key (MessageView.ofRows key rows (.idle owner)) records
+      (some (.reserve (r.plan owner) ack))
+      (MessageView.ofRows key after (ack.resume (.planned (r.plan owner)))) records := by
   obtain ⟨timestamp, head, empty, installed⟩ :=
-    Queue.reserve_projects history shift clock owner r snapshot covered committed
+    Queue.reserve_projects owner r snapshot committed
   apply MessageMove.quiet
   · simp only [MessageView.ofRows, ← target]
     rw [installed]
@@ -313,7 +287,6 @@ theorem MessageProjection.reserve_move (projection : MessageProjection) (move : 
     (sameOwner : move.afterOwner = move.owner) (idle : move.beforePhase = .idle)
     (phase : move.afterPhase = if result = .committed then .reserved r else .fenced)
     (verified : move.observedOwner = .verified move.owner) (locked : move.paneLocked = true)
-    (covered : ∀ row ∈ Messaging.sqlQueue r.recipient move.beforeRows, row.createdAt ∈ projection.creationTimestamps)
     (committed : Queue.reserve move.beforeRows r = .ok move.afterRows)
     (persisted : result.didCommit = true) :
     MessageMove projection.key (projection.microstepView move false) writes (projection.eventsAt move)
@@ -326,8 +299,7 @@ theorem MessageProjection.reserve_move (projection : MessageProjection) (move : 
   cases result with
   | rolledBack | contention | failed => simp [TransactionResult.didCommit] at persisted
   | committed =>
-    have reserved := MessageMove.reserve projection.key projection.creationTimestamps projection.creationShift
-      projection.reservationTime owner writes r observation .confirmed target owns stable covered committed
+    have reserved := MessageMove.reserve projection.key owner writes r observation .confirmed target owns stable committed
     simpa [MessageProjection.microstepView, MessageProjection.phase, MessageProjection.eventsAt,
       TransactionResult.messageAck, guard, action, database, localRecipient,
       sameOwner, idle, phase, owner, Messaging.Ack.resume] using reserved
@@ -335,21 +307,18 @@ theorem MessageProjection.reserve_move (projection : MessageProjection) (move : 
     cases durable with
     | false => simp [TransactionResult.didCommit] at persisted
     | true =>
-      have reserved := MessageMove.reserve projection.key projection.creationTimestamps projection.creationShift
-        projection.reservationTime owner writes r observation .lost target owns stable covered committed
+      have reserved := MessageMove.reserve projection.key owner writes r observation .lost target owns stable committed
       simpa [MessageProjection.microstepView, MessageProjection.phase, MessageProjection.eventsAt,
         TransactionResult.messageAck, guard, action, database, localRecipient,
         sameOwner, idle, phase, owner, Messaging.Ack.resume] using reserved
 
-private theorem reservationMatches (key : RecipientKey) (history : List String) (shift : Int)
-    (clock : String → Int) (owner : Nat) (r : Queue.Reservation) (obs : Messaging.Observation)
+private theorem reservationMatches (key : RecipientKey) (owner : Nat) (r : Queue.Reservation) (obs : Messaging.Observation)
     {rows : List Storage.MessageRow} (target : r.recipient = key.recipient)
     (owns : obs.owns owner) (snapshot : Queue.Snapshot rows r.recipient)
-    (covered : ∀ row ∈ Messaging.sqlQueue r.recipient rows, row.createdAt ∈ history)
     (validated : Queue.validate rows r = .ok ()) :
     ∃ timestamp, Messaging.Matches key.recipient.toNat
-      (Queue.rankedRows history shift clock key.recipient rows) (r.plan owner clock) timestamp obs := by
-  obtain ⟨time, head, row⟩ := Queue.validate_projects history shift clock owner r snapshot covered validated
+      (Queue.projectedRows key.recipient rows) (r.plan owner) timestamp obs := by
+  obtain ⟨time, head, row⟩ := Queue.validate_projects owner r snapshot validated
   exact ⟨time, congrArg Int.toNat target, owns, target ▸ row, target ▸ head⟩
 
 def RequestAuthority.messageObservation (authority : RequestAuthority) (projection : MessageProjection) :
@@ -360,13 +329,10 @@ def RequestAuthority.messageObservation (authority : RequestAuthority) (projecti
 theorem RequestAuthority.matches_after_inserts (projection : MessageProjection) (authority : RequestAuthority)
     (checked : ValidatedPreview authority.owner authority.observedOwner authority.paneLocked) {move : MessageMicrostep}
     (previousPrefix : ∃ inserted, move.beforeRows = checked.rows ++ inserted)
-    (target : checked.reservation.recipient = projection.key.recipient)
-    (covered : ∀ row ∈ Messaging.sqlQueue checked.reservation.recipient move.beforeRows,
-      row.createdAt ∈ projection.creationTimestamps) :
+    (target : checked.reservation.recipient = projection.key.recipient) :
     ∃ timestamp, Messaging.Matches projection.key.recipient.toNat
-      (Queue.rankedRows projection.creationTimestamps projection.creationShift projection.reservationTime
-        projection.key.recipient move.beforeRows)
-      (checked.reservation.plan (projection.owner authority.owner) projection.reservationTime)
+      (Queue.projectedRows projection.key.recipient move.beforeRows)
+      (checked.reservation.plan (projection.owner authority.owner))
       timestamp (authority.messageObservation projection) := by
   obtain ⟨inserted, sameRows⟩ := previousPrefix
   have validated : Queue.validate move.beforeRows checked.reservation = .ok () := by
@@ -374,22 +340,19 @@ theorem RequestAuthority.matches_after_inserts (projection : MessageProjection) 
     exact Queue.validate_append inserted checked.reservation checked.validated
   have owns : (authority.messageObservation projection).owns (projection.owner authority.owner) := by
     simp [RequestAuthority.messageObservation, Messaging.Observation.owns, checked.verified, checked.exclusive]
-  exact reservationMatches projection.key projection.creationTimestamps projection.creationShift
-    projection.reservationTime (projection.owner authority.owner) checked.reservation (authority.messageObservation projection)
-    target owns (move.beforeSnapshot _) covered validated
+  exact reservationMatches projection.key (projection.owner authority.owner) checked.reservation (authority.messageObservation projection)
+    target owns (move.beforeSnapshot _) validated
 
-theorem MessageMove.writeFirst (key : RecipientKey) (history : List String) (shift : Int)
-    (clock : String → Int) (owner : Nat) (r : Queue.Reservation) (obs : Messaging.Observation)
+theorem MessageMove.writeFirst (key : RecipientKey) (owner : Nat) (r : Queue.Reservation) (obs : Messaging.Observation)
     {rows : List Storage.MessageRow} {records : List WriteRecord} {record : WriteRecord}
     (target : r.recipient = key.recipient) (positive : 0 < r.id)
     (first : firstMessageEffect key records record = some r.id)
     (owns : obs.owns owner) (snapshot : Queue.Snapshot rows r.recipient)
-    (covered : ∀ row ∈ Messaging.sqlQueue r.recipient rows, row.createdAt ∈ history)
     (validated : Queue.validate rows r = .ok ()) :
-    MessageMove key (MessageView.ofRows history shift clock key rows (.planned (r.plan owner clock))) records
+    MessageMove key (MessageView.ofRows key rows (.planned (r.plan owner))) records
       (some (.write r.id.toNat))
-      (MessageView.ofRows history shift clock key rows (.writing (r.plan owner clock))) (records ++ [record]) := by
-  obtain ⟨_, matched⟩ := reservationMatches key history shift clock owner r obs target owns snapshot covered validated
+      (MessageView.ofRows key rows (.writing (r.plan owner))) (records ++ [record]) := by
+  obtain ⟨_, matched⟩ := reservationMatches key owner r obs target owns snapshot validated
   exact .firstWrite positive first (.write matched)
 
 theorem MessageProjection.first_write_move (projection : MessageProjection) (move : MessageMicrostep)
@@ -402,19 +365,16 @@ theorem MessageProjection.first_write_move (projection : MessageProjection) (mov
     (beforePhase : move.beforePhase = .reserved checked.reservation)
     (afterPhase : move.afterPhase = .writing checked.reservation) (sameRows : move.afterRows = move.beforeRows)
     (earlierRows : ∃ inserted, move.beforeRows = checked.rows ++ inserted)
-    (covered : ∀ row ∈ Messaging.sqlQueue checked.reservation.recipient move.beforeRows,
-      row.createdAt ∈ projection.creationTimestamps)
     (stamp : move.priorWrites = writes)
     (first : firstMessageEffect projection.key writes record = some checked.reservation.id) :
     MessageMove projection.key (projection.microstepView move false) writes
       (projection.eventsAt move) (projection.microstepView move true) (writes ++ [record]) := by
   have matchedAuthority : ∃ timestamp, Messaging.Matches projection.key.recipient.toNat
-      (Queue.rankedRows projection.creationTimestamps projection.creationShift projection.reservationTime
-        projection.key.recipient move.beforeRows)
-      (checked.reservation.plan (projection.owner move.owner) projection.reservationTime)
+      (Queue.projectedRows projection.key.recipient move.beforeRows)
+      (checked.reservation.plan (projection.owner move.owner))
       timestamp (authority.messageObservation projection) := by
     rw [← owner]
-    exact authority.matches_after_inserts projection checked earlierRows target covered
+    exact authority.matches_after_inserts projection checked earlierRows target
   obtain ⟨_, matched⟩ := matchedAuthority
   have event : projection.eventsAt move = some (.write checked.reservation.id.toNat) := by
     simp [MessageProjection.eventsAt, stamp, action, database, recipient, first, guard]
@@ -423,45 +383,39 @@ theorem MessageProjection.first_write_move (projection : MessageProjection) (mov
     MessageProjection.phase, MessageView.ofRows]
   exact .firstWrite positive first (.write matched)
 
-theorem MessageMove.writeSuffix (key : RecipientKey) (history : List String) (shift : Int)
-    (clock : String → Int) (owner : Nat) (r : Queue.Reservation) (obs : Messaging.Observation)
+theorem MessageMove.writeSuffix (key : RecipientKey) (owner : Nat) (r : Queue.Reservation) (obs : Messaging.Observation)
     {rows : List Storage.MessageRow} {records : List WriteRecord} {record : WriteRecord}
     (target : r.recipient = key.recipient) (sameAttempt : firstMessageEffect key records record = none)
     (owns : obs.owns owner) (snapshot : Queue.Snapshot rows r.recipient)
-    (covered : ∀ row ∈ Messaging.sqlQueue r.recipient rows, row.createdAt ∈ history)
     (validated : Queue.validate rows r = .ok ()) :
-    let view := MessageView.ofRows history shift clock key rows (.writing (r.plan owner clock))
+    let view := MessageView.ofRows key rows (.writing (r.plan owner))
     MessageMove key view records (some .suffix) view (records ++ [record]) := by
-  obtain ⟨_, matched⟩ := reservationMatches key history shift clock owner r obs target owns snapshot covered validated
+  obtain ⟨_, matched⟩ := reservationMatches key owner r obs target owns snapshot validated
   exact .laterWrite sameAttempt (.suffix matched)
 
-theorem MessageMove.complete (key : RecipientKey) (history : List String) (shift : Int)
-    (clock : String → Int) (owner : Nat) (r : Queue.Reservation) (obs : Messaging.Observation)
-    (completedAt : Int) {rows : List Storage.MessageRow} {records : List WriteRecord}
+theorem MessageMove.complete (key : RecipientKey) (owner : Nat) (r : Queue.Reservation) (obs : Messaging.Observation)
+    (completedAt : String) {rows : List Storage.MessageRow} {records : List WriteRecord}
     (target : r.recipient = key.recipient) (owns : obs.owns owner) (snapshot : Queue.Snapshot rows r.recipient)
-    (covered : ∀ row ∈ Messaging.sqlQueue r.recipient rows, row.createdAt ∈ history)
     (validated : Queue.validate rows r = .ok ()) :
-    MessageMove key (MessageView.ofRows history shift clock key rows (.writing (r.plan owner clock))) records
+    MessageMove key (MessageView.ofRows key rows (.writing (r.plan owner))) records
       (some (.complete r.id.toNat))
-      (MessageView.ofRows history shift clock key rows (.pending (r.plan owner clock) completedAt)) records := by
-  obtain ⟨_, matched⟩ := reservationMatches key history shift clock owner r obs target owns snapshot covered validated
+      (MessageView.ofRows key rows (.pending (r.plan owner) completedAt)) records := by
+  obtain ⟨_, matched⟩ := reservationMatches key owner r obs target owns snapshot validated
   exact .quiet (.complete matched) (by intro id impossible; nomatch impossible)
 
-theorem MessageMove.account (key : RecipientKey) (history : List String) (shift : Int)
-    (clock : String → Int) (owner : Nat) (r : Queue.Reservation) (obs : Messaging.Observation)
-    (wallStamp : String) (completedAt : Int) (ack : Messaging.Ack)
+theorem MessageMove.account (key : RecipientKey) (owner : Nat) (r : Queue.Reservation) (obs : Messaging.Observation)
+    (completedAt : String) (ack : Messaging.Ack)
     {rows after : List Storage.MessageRow} {records : List WriteRecord}
     (target : r.recipient = key.recipient) (owns : obs.owns owner) (snapshot : Queue.Snapshot rows r.recipient)
-    (covered : ∀ row ∈ Messaging.sqlQueue r.recipient rows, row.createdAt ∈ history)
-    (validated : Queue.validate rows r = .ok ()) (committed : Queue.complete rows r wallStamp = .ok after) :
-    let plan := r.plan owner clock
-    MessageMove key (MessageView.ofRows history shift clock key rows (.pending plan completedAt)) records
-      (some (.account plan ack)) (MessageView.ofRows history shift clock key after (ack.resume (.idle owner))) records := by
-  obtain ⟨time, matched⟩ := reservationMatches key history shift clock owner r obs target owns snapshot covered validated
-  obtain ⟨rank, previous, replaced⟩ := Queue.complete_projects history shift clock owner r wallStamp snapshot committed
+    (validated : Queue.validate rows r = .ok ()) (committed : Queue.complete rows r completedAt = .ok after) :
+    let plan := r.plan owner
+    MessageMove key (MessageView.ofRows key rows (.pending plan completedAt)) records
+      (some (.account plan ack)) (MessageView.ofRows key after (ack.resume (.idle owner))) records := by
+  obtain ⟨time, matched⟩ := reservationMatches key owner r obs target owns snapshot validated
+  obtain ⟨storedCreation, previous, replaced⟩ := Queue.complete_projects owner r completedAt snapshot committed
   have equality := congrArg Messaging.Row.createdAt (Option.some.inj (matched.row.symm.trans (target ▸ previous)))
-  change time = rank at equality
-  subst rank
+  change time = storedCreation at equality
+  subst storedCreation
   apply MessageMove.quiet
   · simp only [MessageView.ofRows]
     rw [target] at replaced
@@ -470,15 +424,14 @@ theorem MessageMove.account (key : RecipientKey) (history : List String) (shift 
   · intro id impossible
     nomatch impossible
 
-theorem MessageMove.retire (key : RecipientKey) (history : List String) (shift : Int)
-    (clock : String → Int) (obs : Messaging.Observation) (ack : Messaging.Ack)
+theorem MessageMove.retire (key : RecipientKey) (obs : Messaging.Observation) (ack : Messaging.Ack)
     (live : Messaging.Live) {rows after : List Storage.MessageRow} {records : List WriteRecord}
     {id : Int} {attempt : Option Queue.Attempt} (verified : obs.ownerVerified = true)
     (exclusive : obs.exclusive = true) (snapshot : Queue.Snapshot rows key.recipient)
     (committed : Queue.retire rows key.recipient attempt = .ok (after, some id)) :
-    MessageMove key (MessageView.ofRows history shift clock key rows live) records (some (.retire ack))
-      (MessageView.ofRows history shift clock key after .down) records := by
-  obtain ⟨_, _, selected, retired⟩ := Queue.retire_projects history shift clock snapshot committed
+    MessageMove key (MessageView.ofRows key rows live) records (some (.retire ack))
+      (MessageView.ofRows key after .down) records := by
+  obtain ⟨_, _, selected, retired⟩ := Queue.retire_projects snapshot committed
   apply MessageMove.quiet
   · simp only [MessageView.ofRows]
     rw [retired]
@@ -504,26 +457,23 @@ theorem MessageProjection.retire_move (projection : MessageProjection) (move : M
   have verified : observation.ownerVerified = true := by
     rcases authorized with valid | terminated <;> simp [observation, retirementAuthorized, *]
   rw [recipient] at committed
-  have retired := MessageMove.retire projection.key projection.creationTimestamps projection.creationShift
-    projection.reservationTime observation .confirmed (projection.phase move.owner move.beforePhase)
+  have retired := MessageMove.retire projection.key observation .confirmed (projection.phase move.owner move.beforePhase)
     (records := writes) verified verified (move.beforeSnapshot _) committed
   simpa [MessageProjection.microstepView, MessageProjection.phase, MessageProjection.eventsAt,
     guard, action, database, recipient, updated, down] using retired
 
-theorem MessageMove.release (key : RecipientKey) (history : List String) (shift : Int)
-    (clock : String → Int) (owner : Nat) (r : Queue.Reservation) (obs : Messaging.Observation)
+theorem MessageMove.release (key : RecipientKey) (owner : Nat) (r : Queue.Reservation) (obs : Messaging.Observation)
     (ack : Messaging.Ack) {rows after : List Storage.MessageRow} {records : List WriteRecord}
     (target : r.recipient = key.recipient) (owns : obs.owns owner) (zero : obs.zeroBytes = true)
     (snapshot : Queue.Snapshot rows r.recipient)
-    (covered : ∀ row ∈ Messaging.sqlQueue r.recipient rows, row.createdAt ∈ history)
     (validated : Queue.validate rows r = .ok ()) (committed : Queue.release rows r = .ok after) :
-    MessageMove key (MessageView.ofRows history shift clock key rows (.planned (r.plan owner clock))) records
-      (some (.release ack)) (MessageView.ofRows history shift clock key after (ack.resume (.idle owner))) records := by
-  obtain ⟨time, matched⟩ := reservationMatches key history shift clock owner r obs target owns snapshot covered validated
-  obtain ⟨rank, previous, replaced⟩ := Queue.stop_projects history shift clock owner r none snapshot committed
+    MessageMove key (MessageView.ofRows key rows (.planned (r.plan owner))) records
+      (some (.release ack)) (MessageView.ofRows key after (ack.resume (.idle owner))) records := by
+  obtain ⟨time, matched⟩ := reservationMatches key owner r obs target owns snapshot validated
+  obtain ⟨storedCreation, previous, replaced⟩ := Queue.stop_projects owner r none snapshot committed
   have equality := congrArg Messaging.Row.createdAt (Option.some.inj (matched.row.symm.trans (target ▸ previous)))
-  change time = rank at equality
-  subst rank
+  change time = storedCreation at equality
+  subst storedCreation
   apply MessageMove.quiet
   · simp only [MessageView.ofRows]
     rw [target] at replaced
@@ -532,20 +482,18 @@ theorem MessageMove.release (key : RecipientKey) (history : List String) (shift 
   · intro message impossible
     nomatch impossible
 
-theorem MessageMove.interrupt (key : RecipientKey) (history : List String) (shift : Int)
-    (clock : String → Int) (owner : Nat) (r : Queue.Reservation) (obs : Messaging.Observation)
+theorem MessageMove.interrupt (key : RecipientKey) (owner : Nat) (r : Queue.Reservation) (obs : Messaging.Observation)
     (attemptedAt : String) (ack : Messaging.Ack)
     {rows after : List Storage.MessageRow} {records : List WriteRecord}
     (target : r.recipient = key.recipient) (owns : obs.owns owner) (snapshot : Queue.Snapshot rows r.recipient)
-    (covered : ∀ row ∈ Messaging.sqlQueue r.recipient rows, row.createdAt ∈ history)
     (validated : Queue.validate rows r = .ok ()) (committed : Queue.uncertain rows r attemptedAt = .ok after) :
-    MessageMove key (MessageView.ofRows history shift clock key rows (.writing (r.plan owner clock))) records
-      (some (.interrupted ack)) (MessageView.ofRows history shift clock key after (ack.resume (.idle owner))) records := by
-  obtain ⟨time, matched⟩ := reservationMatches key history shift clock owner r obs target owns snapshot covered validated
-  obtain ⟨rank, previous, replaced⟩ := Queue.stop_projects history shift clock owner r (some attemptedAt) snapshot committed
+    MessageMove key (MessageView.ofRows key rows (.writing (r.plan owner))) records
+      (some (.interrupted ack)) (MessageView.ofRows key after (ack.resume (.idle owner))) records := by
+  obtain ⟨time, matched⟩ := reservationMatches key owner r obs target owns snapshot validated
+  obtain ⟨storedCreation, previous, replaced⟩ := Queue.stop_projects owner r (some attemptedAt) snapshot committed
   have equality := congrArg Messaging.Row.createdAt (Option.some.inj (matched.row.symm.trans (target ▸ previous)))
-  change time = rank at equality
-  subst rank
+  change time = storedCreation at equality
+  subst storedCreation
   apply MessageMove.quiet
   · simp only [MessageView.ofRows]
     rw [target] at replaced
@@ -554,17 +502,16 @@ theorem MessageMove.interrupt (key : RecipientKey) (history : List String) (shif
   · intro message impossible
     nomatch impossible
 
-theorem MessageMove.restart (key : RecipientKey) (history : List String) (shift : Int)
-    (clock : String → Int) (owner : Nat) (obs : Messaging.Observation) (rows : List Storage.MessageRow)
+theorem MessageMove.restart (key : RecipientKey) (owner : Nat) (obs : Messaging.Observation) (rows : List Storage.MessageRow)
     (records : List WriteRecord) (owns : obs.owns owner)
     (clean : ∀ row ∈ Messaging.sqlQueue key.recipient rows, row.previewReservedAt = none) :
-    MessageMove key (MessageView.ofRows history shift clock key rows .down) records (some .restart)
-      (MessageView.ofRows history shift clock key rows (.idle owner)) records := by
-  exact .quiet (.restart owns (Queue.clean_projects history shift clock rows key.recipient clean))
+    MessageMove key (MessageView.ofRows key rows .down) records (some .restart)
+      (MessageView.ofRows key rows (.idle owner)) records := by
+  exact .quiet (.restart owns (Queue.clean_projects rows key.recipient clean))
     (by intro id impossible; nomatch impossible)
 
 theorem MessageMove.contention (key : RecipientKey) (rows : Messaging.Rows) (plan : Messaging.Plan)
-    (completedAt : Int) (records : List WriteRecord) (observation : Messaging.Observation)
+    (completedAt : String) (records : List WriteRecord) (observation : Messaging.Observation)
     (rolledBack : observation.rollbackConfirmed = true) :
     let view : MessageView := ⟨rows, .pending plan completedAt⟩
     MessageMove key view records (some .contention) view records := by
@@ -585,8 +532,6 @@ theorem MessageProjection.account_move (projection : MessageProjection) (move : 
       | .confirmed => .idle)
     (observed : move.observedOwner = .verified pending.owner)
     (snapshot : Queue.Snapshot move.beforeRows pending.reservation.recipient)
-    (covered : ∀ row ∈ Messaging.sqlQueue pending.reservation.recipient move.beforeRows,
-      row.createdAt ∈ projection.creationTimestamps)
     (validated : Queue.validate move.beforeRows pending.reservation = .ok ())
     (committed : Queue.complete move.beforeRows pending.reservation pending.completedAt = .ok move.afterRows)
     (updated : move.beforeRows ≠ move.afterRows) :
@@ -597,9 +542,8 @@ theorem MessageProjection.account_move (projection : MessageProjection) (move : 
     move.observedOwner == .verified pending.owner, false, false⟩
   have owns : observation.owns projectedOwner := by
     simp [Messaging.Observation.owns, observation, observed]
-  have accounted := MessageMove.account projection.key projection.creationTimestamps projection.creationShift
-    projection.reservationTime projectedOwner pending.reservation observation pending.completedAt
-    (projection.completionTime pending.completedAt) ack (records := writes) recipient owns snapshot covered validated committed
+  have accounted := MessageMove.account projection.key projectedOwner pending.reservation observation
+    pending.completedAt ack (records := writes) recipient owns snapshot validated committed
   cases ack with
   | lost =>
     simpa [MessageProjection.microstepView, MessageProjection.phase, MessageProjection.eventsAt,
@@ -668,10 +612,8 @@ theorem insertMessage_projects (projection : MessageProjection) (state : State) 
     rw [scenario, phase, rows]
     simp only [ite_eq_left database]
     by_cases target : row.recipient = projection.key.recipient
-    · exact ⟨_, MessageMove.insert projection.key projection.creationTimestamps projection.creationShift
-        projection.reservationTime state.queued row _ state.writes target positive fresh queued noReservation⟩
-    · exact ⟨none, MessageMove.insertOther projection.key projection.creationTimestamps projection.creationShift
-        projection.reservationTime state.queued row _ state.writes target⟩
+    · exact ⟨_, MessageMove.insert projection.key state.queued row _ state.writes target positive fresh queued noReservation⟩
+    · exact ⟨none, MessageMove.insertOther projection.key state.queued row _ state.writes target⟩
 
 theorem create_projects (projection : MessageProjection) {scenario : Scenario} {state : State}
     (created : create scenario = .ok state) :
@@ -756,13 +698,12 @@ theorem reserveJournal_advance (projection : MessageProjection) (before after : 
     (recipient : r.recipient = before.scenario.recipient) (idle : before.messagePhase = .idle)
     (phase : after.messagePhase = if result = .committed then .reserved r else .fenced)
     (verified : turn.owner = .verified before.scenario.owner) (locked : turn.paneLocked = true)
-    (covered : ∀ row ∈ Messaging.sqlQueue r.recipient before.queued, row.createdAt ∈ projection.creationTimestamps)
     (committed : Queue.reserve before.queued r = .ok after.queued) (persisted : result.didCommit = true) :
     projection.Advance before (journal before after turn (.reserve r result) (.reserved persisted committed)) := by
   let rowEffect : MessageRows before.queued (.reserve r result) after.queued := .reserved persisted committed
   let entry := messageMicrostep before after turn (.reserve r result) rowEffect
   have moved := projection.reserve_move entry before.writes r result rfl database localRecipient recipient
-    (congrArg Scenario.owner sameScenario) idle phase verified locked covered committed persisted
+    (congrArg Scenario.owner sameScenario) idle phase verified locked committed persisted
   apply journal_advance projection before after turn (.reserve r result) rowEffect sameMessages
   simpa [entry, MessageProjection.microstepView, MessageProjection.view, messageMicrostep, sameWrites,
     localRecipient, sameScenario, database] using moved
@@ -810,16 +751,14 @@ theorem insertMessage_advance (projection : MessageProjection) (state : State) (
     simp only [ite_eq_left database]
     by_cases target : row.recipient = projection.key.recipient
     · have event : projection.eventsAt entry = some
-          (.insert row.id.toNat (Queue.rank projection.creationTimestamps projection.creationShift row.createdAt) .confirmed) := by
+          (.insert row.id.toNat row.createdAt .confirmed) := by
         simp [MessageProjection.eventsAt, owner, database, action, target, guard]
       rw [event]
-      exact MessageSegment.empty.next (MessageMove.insert projection.key projection.creationTimestamps
-        projection.creationShift projection.reservationTime state.queued row _ state.writes target positive fresh queued noReservation)
+      exact MessageSegment.empty.next (MessageMove.insert projection.key state.queued row _ state.writes target positive fresh queued noReservation)
     · have event : projection.eventsAt entry = none := by
         simp [MessageProjection.eventsAt, owner, database, action, target, guard]
       rw [event]
-      exact MessageSegment.empty.next (MessageMove.insertOther projection.key projection.creationTimestamps
-        projection.creationShift projection.reservationTime state.queued row _ state.writes target)
+      exact MessageSegment.empty.next (MessageMove.insertOther projection.key state.queued row _ state.writes target)
 
 theorem insertMessages_advance (projection : MessageProjection) (turn : Turn)
     (rows : List Storage.MessageRow) (state : State) (effects : List Effect)
@@ -919,7 +858,7 @@ theorem MessageProjection.Advance.foreign {projection : MessageProjection} {befo
 
 attribute [spec_entry] messageTarget firstMessageEffect messageAttemptSeen message_count_append MessageView.ofRows
   RequestAuthority.messageObservation RequestAuthority.matches_after_inserts
-  MessageProjection.view MessageProjection.view_local messageTimestampDomain messageTimestamp_covered create_projects
+  MessageProjection.view MessageProjection.view_local create_projects
   MessageProjection.microstepView MessageProjection.eventsAt MessageProjection.events
   MessageProjection.events_append
   MessageSegment MessageJournal.appendSegment MessageSegment.concat MessageProjection.Valid MessageProjection.Advance

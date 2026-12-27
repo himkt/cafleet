@@ -5,30 +5,29 @@ namespace Runner
 
 open Storage (MessageRow)
 
-private def passiveEvent (projection : MessageProjection) (row : MessageRow) : Messaging.Event :=
-  .insert row.id.toNat (Queue.rank projection.creationTimestamps projection.creationShift row.createdAt)
+private def passiveEvent (row : MessageRow) : Messaging.Event :=
+  .insert row.id.toNat row.createdAt
     .confirmed
 
 private def passiveView (projection : MessageProjection) (rows : List MessageRow) :=
-  MessageView.ofRows projection.creationTimestamps projection.creationShift
-    projection.reservationTime projection.key rows (.idle 0)
+  MessageView.ofRows projection.key rows (.idle 0)
 
 private theorem passive_view (projection : MessageProjection) (state : State)
     (database : projection.key.database = state.scenario.owner.database)
     (safe : Passive projection.key.recipient state) :
     projection.view state = passiveView projection (passiveRows projection.key.recipient state.messages) := by
   rw [← safe.rows, projection.view_local state database, ite_eq_right (Ne.symm safe.active)]
-  simp only [passiveView, MessageView.ofRows, Queue.ranked_filter]
+  simp only [passiveView, MessageView.ofRows, Queue.projected_filter]
 
 private theorem passive_events (projection : MessageProjection) (state : State)
     (database : projection.key.database = state.scenario.owner.database)
     (safe : Passive projection.key.recipient state) (entries : List MessageMicrostep)
     (keys : ∀ entry ∈ entries, (⟨entry.owner.database, entry.recipient⟩ : RecipientKey) = state.recipientKey) :
     entries.reverse.filterMap projection.eventsAt =
-      (passiveRows projection.key.recipient entries).reverse.map (passiveEvent projection) := by
+      (passiveRows projection.key.recipient entries).reverse.map passiveEvent := by
   have single (entry : MessageMicrostep) (present : entry ∈ entries) :
       projection.eventsAt entry = (passiveInsert projection.key.recipient entry.action).map
-        (passiveEvent projection) := by
+        passiveEvent := by
     have db : entry.owner.database = projection.key.database :=
       (congrArg RecipientKey.database (keys entry present)).trans database.symm
     have different : entry.recipient ≠ projection.key.recipient := by
@@ -68,7 +67,7 @@ private theorem passive_segment (projection : MessageProjection) (writes : List 
     (rows newest : List MessageRow)
     (valid : ValidInsertions projection.key.recipient (rows ++ newest.reverse)) :
     MessageSegment projection.key (passiveView projection rows) writes
-      (newest.map (passiveEvent projection)) (passiveView projection (rows ++ newest.reverse)) writes := by
+      (newest.map passiveEvent) (passiveView projection (rows ++ newest.reverse)) writes := by
   induction newest with
   | nil =>
     simp only [List.reverse_nil, List.append_nil, List.map_nil]
@@ -76,8 +75,7 @@ private theorem passive_segment (projection : MessageProjection) (writes : List 
   | cons row tail ih =>
     rw [List.reverse_cons, ← List.append_assoc] at valid ⊢
     obtain ⟨earlier, own, positive, fresh, queued, unused⟩ := removeLast valid
-    exact (ih earlier).next (MessageMove.insert projection.key projection.creationTimestamps
-      projection.creationShift projection.reservationTime _ row (.idle 0) writes own positive fresh queued unused)
+    exact (ih earlier).next (MessageMove.insert projection.key _ row (.idle 0) writes own positive fresh queued unused)
 
 theorem Reachable.inactive_advance (projection : MessageProjection)
     (history : Reachable turns effects before) (transition : step before turn emitted after)

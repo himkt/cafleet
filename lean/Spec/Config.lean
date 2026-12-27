@@ -120,10 +120,6 @@ def compareDefault (environment : Environment) (version canonical : String)
     throw "default database canonicalization response does not match the request"
   pure (databaseArgument canonical reply.result)
 
-def spawnDatabase (environment : Environment) (version canonical : String)
-    (reply : Canonicalization) : Except String String := do
-  return (← compareDefault environment version canonical reply).getD "default"
-
 def actionDatabase (environment : Environment) (version canonical : String)
     (reply : Canonicalization) : Except String (List String) := do
   match ← compareDefault environment version canonical reply with
@@ -178,7 +174,7 @@ def cleanupComplete (owned released : List OwnedResource) : Bool :=
   owned.all (fun resource => released.contains resource)
 
 attribute [spec_entry] readVariable resolveBackend memberEnvironment selectDatabase
-  databasePath sqliteFilename defaultPath spawnDatabase actionDatabase operationServer
+  databasePath sqliteFilename defaultPath actionDatabase operationServer
   remaining boundedWait remaining_at_deadline boundedWait_le_limit explicit_database_skips_home
   cleanupComplete
 

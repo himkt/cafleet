@@ -1,10 +1,10 @@
 # Run a fleet
 
-Create independent coding-agent sessions in tmux or herdr, assign work and receive durable replies as previews typed into the Director's pane.
+Create independent coding-agent sessions in tmux or herdr, assign work and receive durable replies through fetch references typed into the Director's pane.
 
 ## Prerequisites
 
-Follow Quickstart to [install](quickstart.md#install) and [configure](quickstart.md#configure), then resolve any native [working-directory consent](concepts/coding-agents.md#working-directory-trust). Put each selected backend on PATH. For automatic previews [launch the Director](concepts/director.md#launch-and-register) before asking it to create the fleet. Use literal returned IDs and one CAFleet command per shell-tool invocation.
+Follow Quickstart to [install](quickstart.md#install) and [configure](quickstart.md#configure), then resolve any native [working-directory consent](concepts/coding-agents.md#working-directory-trust). Put each selected backend on PATH. For automatic delivery [launch the Director](concepts/director.md#launch-and-register) before asking it to create the fleet. Use literal returned IDs and one CAFleet command per shell-tool invocation.
 
 ## Prompt
 
@@ -32,21 +32,15 @@ Example output `1 director=2` identifies fleet 1 and Director 2. Creation regist
 
 ### Create and dispatch a member
 
-Save this prompt as `/home/cafleet-demo/work/demo/.prompts/member.md` with a fresh filename. Keep identity placeholders and double other literal braces:
+Save this prompt as `/home/cafleet-demo/work/demo/.prompts/member.md` with a fresh filename. Write the literal body. CAFleet adds the registration header and ready command.
 
 ```text
 You are an ordinary CAFleet member.
 ROLE DEFINITION: Open /home/cafleet-demo/.claude/skills/cafleet/SKILL.md at the "Member" section before any other action. Use a non-shell text reader when available.
 Resolve your CODING AGENT heading in /home/cafleet-demo/.claude/skills/cafleet/coding-agents.md, then load cafleet through your backend's loader. For absolute-path loading read /home/cafleet-demo/.claude/skills/cafleet/SKILL.md. Reuse supplied sections and follow Member for BASE, broker and command procedures.
-FLEET ID: {fleet_id}
-DIRECTOR MEMBER ID: {director_member_id}
-YOUR MEMBER ID: {member_id}
 BASE: /home/cafleet-demo/work/demo
-CODING AGENT: {coding_agent}
-DATABASE URL: {database_url}
 Honor the session's host rules and route missing prerequisites before dependent work.
-Send ready as your first operational broker command. Run each command separately. If DATABASE URL is other than default, append --database-url with its rendered value to every cafleet command.
-cafleet message send --from-member-id {member_id} --to-member-id {director_member_id} "ready"
+Run the generated READY COMMAND as your first operational broker command. Run each command separately. If DATABASE URL is other than default, append --database-url with its canonical value to subsequent CAFleet commands.
 
 If the role file or heading is unavailable, complete the handshake, send role-unavailable path=<absolute-path> heading=<title> and hold work until the Director resolves it.
 Keep the editor clear to receive your assignment as a standalone message.
@@ -56,7 +50,20 @@ Keep the editor clear to receive your assignment as a standalone message.
 cafleet member create --fleet-id 1 --name alice --file /home/cafleet-demo/work/demo/.prompts/member.md
 ```
 
-Suppose the returned ID is `3`. Record its ready message, then dispatch the assignment:
+If the returned ID is `3`, the default-database prompt begins with this header, a blank line and your file exactly as written.
+
+```text
+FLEET ID: 1
+DIRECTOR MEMBER ID: 2
+YOUR MEMBER ID: 3
+CODING AGENT: claude
+DATABASE URL: default
+READY COMMAND: cafleet message send --from-member-id 3 --to-member-id 2 "ready"
+```
+
+For an existing prompt file, keep the assignment and role instructions in the file and use ordinary braces for literal examples. See [Storage](concepts/storage.md#backend) for the non-default database form.
+
+Record the member's ready message, then dispatch the assignment.
 
 ```bash
 cafleet message send --from-member-id 2 --to-member-id 3 "Review the change and report findings."
@@ -66,7 +73,7 @@ A successful send returns the stored message ID in the text message header or in
 
 ### Receive results
 
-Read the [inline body or fetch the message by ID](concepts/members.md#pane-size) from the Director session. For held or unavailable delivery, follow [Missing replies](concepts/members.md#missing-replies).
+[Fetch and verify the message by ID](concepts/members.md#pane-size) from the Director session. For held or unavailable delivery, follow [Missing replies](concepts/members.md#missing-replies).
 
 Record each message's ID, sender, required action and artifact pointers. Keep deferred questions and approvals in host-owned task state. For a missing message or text left in the editor, follow [generated input recovery](concepts/members.md#deliver-generated-input).
 

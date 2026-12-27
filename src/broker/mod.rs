@@ -7,7 +7,6 @@ pub(crate) mod messaging;
 pub(crate) mod runtime;
 
 use crate::db::{column, invalid_column};
-use crate::multiplexer::layout::ColumnSide;
 
 macro_rules! stored_enum {
     (values $name:ident, $field:literal, {$($variant:ident => $wire:literal),+ $(,)?}) => {
@@ -79,7 +78,6 @@ pub(crate) struct Placement {
     pub(crate) mux_window_id: Option<String>,
     pub(crate) mux_window_name: Option<String>,
     pub(crate) window_ordinal: i64,
-    pub(crate) column_side: ColumnSide,
     pub(crate) mux_pane_id: Option<String>,
     pub(crate) coding_agent: String,
     pub(crate) created_at: String,
@@ -87,7 +85,7 @@ pub(crate) struct Placement {
 }
 
 /// The columns [`Placement::from_row`] reads from placement `p` and member `m`.
-pub(crate) const PLACEMENT_COLUMNS: &str = "p.backend, p.mux_session, p.mux_window_id, p.mux_window_name, p.window_ordinal, p.column_side, p.mux_pane_id, p.coding_agent, m.registered_at, p.mux_server";
+pub(crate) const PLACEMENT_COLUMNS: &str = "p.backend, p.mux_session, p.mux_window_id, p.mux_window_name, p.window_ordinal, p.mux_pane_id, p.coding_agent, m.registered_at, p.mux_server";
 
 impl Placement {
     pub(crate) fn from_row(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Self> {
@@ -99,23 +97,22 @@ impl Placement {
             mux_window_id: column(row, offset + 2, "member_placements.mux_window_id")?,
             mux_window_name: column(row, offset + 3, "member_placements.mux_window_name")?,
             window_ordinal: row.get(offset + 4)?,
-            column_side: row.get(offset + 5)?,
-            mux_pane_id: column(row, offset + 6, "member_placements.mux_pane_id")?,
+            mux_pane_id: column(row, offset + 5, "member_placements.mux_pane_id")?,
             coding_agent: read_placement_name(
                 row,
-                offset + 7,
+                offset + 6,
                 "member_placements.coding_agent",
                 |name| crate::coding_agent::coding_agent(name).is_some(),
             )?,
-            created_at: column(row, offset + 8, "members.registered_at")?,
-            mux_server: column(row, offset + 9, "member_placements.mux_server")?,
+            created_at: column(row, offset + 7, "members.registered_at")?,
+            mux_server: column(row, offset + 8, "member_placements.mux_server")?,
         };
         let present = placement.mux_pane_id.is_some();
         if placement.mux_window_id.is_some() != present
             || placement.mux_window_name.is_some() != present
         {
             return Err(invalid_column(
-                offset + 6,
+                offset + 5,
                 rusqlite::types::Type::Null,
                 "member_placements.pane",
                 "unexpected SQLite value".into(),

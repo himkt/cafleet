@@ -19,16 +19,16 @@
       "claude-2.1.337-bash-user-ask-rule-tmux-130"
     ],
     "notification/member": [
-      "claude-2.1.350-notification-member-tmux-456-inline",
-      "claude-2.1.350-notification-member-tmux-457-fetch",
-      "claude-2.1.350-notification-member-herdr-456-inline",
-      "claude-2.1.350-notification-member-herdr-457-fetch"
+      "claude-2.1.350-fetch-notice-member-tmux-456",
+      "claude-2.1.350-fetch-notice-member-tmux-457",
+      "claude-2.1.350-fetch-notice-member-herdr-456",
+      "claude-2.1.350-fetch-notice-member-herdr-457"
     ],
     "notification/director": [
-      "claude-2.1.350-notification-director-tmux-456-inline",
-      "claude-2.1.350-notification-director-tmux-457-fetch",
-      "claude-2.1.350-notification-director-herdr-456-inline",
-      "claude-2.1.350-notification-director-herdr-457-fetch"
+      "claude-2.1.350-fetch-notice-director-tmux-456",
+      "claude-2.1.350-fetch-notice-director-tmux-457",
+      "claude-2.1.350-fetch-notice-director-herdr-456",
+      "claude-2.1.350-fetch-notice-director-herdr-457"
     ],
     "rule/claude-bash-permission-auto-tip": [
       "claude-2.1.346-bash-tmux-130",
@@ -73217,16 +73217,6 @@
           "reason": "reviewed_privacy"
         }
       ],
-      "notification_evidence": {
-        "role": "director",
-        "multiplexer": "tmux",
-        "kind": "inline",
-        "message_id": 1,
-        "sender_id": 2,
-        "body_scalars": 385,
-        "inline_scalars": 456,
-        "literal": "[cafleet #1 from #2] resume your work if something was running | body: SCREEN_DIRECTOR_456_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghia END"
-      },
       "cell_styles": [
         {
           "row": 38,
@@ -73509,16 +73499,6 @@
           "reason": "reviewed_privacy"
         }
       ],
-      "notification_evidence": {
-        "role": "director",
-        "multiplexer": "tmux",
-        "kind": "fetch",
-        "message_id": 2,
-        "sender_id": 2,
-        "body_scalars": 387,
-        "inline_scalars": 457,
-        "literal": "[cafleet #2 from #2] resume your work if something was running | fetch"
-      },
       "cell_styles": [
         {
           "row": 41,
@@ -73721,16 +73701,6 @@
           "reason": "reviewed_privacy"
         }
       ],
-      "notification_evidence": {
-        "role": "member",
-        "multiplexer": "tmux",
-        "kind": "inline",
-        "message_id": 3,
-        "sender_id": 1,
-        "body_scalars": 385,
-        "inline_scalars": 456,
-        "literal": "[cafleet #3 from #1] resume your work if something was running | body: SCREEN_MEMBER_456_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabc END"
-      },
       "cell_styles": [
         {
           "row": 38,
@@ -73985,16 +73955,6 @@
           "reason": "reviewed_privacy"
         }
       ],
-      "notification_evidence": {
-        "role": "member",
-        "multiplexer": "tmux",
-        "kind": "fetch",
-        "message_id": 4,
-        "sender_id": 1,
-        "body_scalars": 387,
-        "inline_scalars": 457,
-        "literal": "[cafleet #4 from #1] resume your work if something was running | fetch"
-      },
       "cell_styles": [
         {
           "row": 41,
@@ -74262,16 +74222,6 @@
           "reason": "reviewed_privacy"
         }
       ],
-      "notification_evidence": {
-        "role": "director",
-        "multiplexer": "herdr",
-        "kind": "inline",
-        "message_id": 1,
-        "sender_id": 2,
-        "body_scalars": 385,
-        "inline_scalars": 456,
-        "literal": "[cafleet #1 from #2] resume your work if something was running | body: SCREEN_DIRECTOR_456_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghia END"
-      },
       "multiplexer": "herdr",
       "cell_styles": [
         {
@@ -74526,16 +74476,6 @@
           "reason": "reviewed_privacy"
         }
       ],
-      "notification_evidence": {
-        "role": "director",
-        "multiplexer": "herdr",
-        "kind": "fetch",
-        "message_id": 2,
-        "sender_id": 2,
-        "body_scalars": 387,
-        "inline_scalars": 457,
-        "literal": "[cafleet #2 from #2] resume your work if something was running | fetch"
-      },
       "multiplexer": "herdr",
       "cell_styles": [
         {
@@ -74718,16 +74658,6 @@
           "reason": "reviewed_privacy"
         }
       ],
-      "notification_evidence": {
-        "role": "member",
-        "multiplexer": "herdr",
-        "kind": "inline",
-        "message_id": 3,
-        "sender_id": 1,
-        "body_scalars": 385,
-        "inline_scalars": 456,
-        "literal": "[cafleet #3 from #1] resume your work if something was running | body: SCREEN_MEMBER_456_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabc END"
-      },
       "cell_styles": [
         {
           "row": 37,
@@ -74955,16 +74885,6 @@
           "reason": "reviewed_privacy"
         }
       ],
-      "notification_evidence": {
-        "role": "member",
-        "multiplexer": "herdr",
-        "kind": "fetch",
-        "message_id": 4,
-        "sender_id": 1,
-        "body_scalars": 387,
-        "inline_scalars": 457,
-        "literal": "[cafleet #4 from #1] resume your work if something was running | fetch"
-      },
       "cell_styles": [
         {
           "row": 38,
@@ -75063,6 +74983,2010 @@
           ]
         },
         "answers": {}
+      }
+    },
+    "claude-2.1.350-fetch-notice-director-tmux-456": {
+      "alternate_screen": true,
+      "cell_styles": [
+        {
+          "bold": false,
+          "end_col": 129,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          },
+          "inverse": false,
+          "row": 42,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 73,
+          "faint": false,
+          "foreground": null,
+          "inverse": true,
+          "row": 43,
+          "start_col": 72
+        },
+        {
+          "bold": false,
+          "end_col": 129,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          },
+          "inverse": false,
+          "row": 44,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 18,
+          "faint": false,
+          "foreground": {
+            "index": 248,
+            "kind": "indexed"
+          },
+          "inverse": false,
+          "row": 45,
+          "start_col": 2
+        }
+      ],
+      "cols": 129,
+      "cursor_col": 72,
+      "cursor_row": 43,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯ [cafleet #1 from #2] resume your work if something was running | fetch",
+        "─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  ⏸ manual mode on"
+      ],
+      "rows": 46,
+      "masked_rows": [
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 7,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 11,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 13,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 19,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 21,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 22,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 23,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 24,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 25,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 26,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 27,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 28,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 30,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 32,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 34,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 36,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 38,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 41,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #1 from #2] resume your work if something was running | fetch"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      },
+      "native_version": "2.1.350",
+      "screen_seq": 101,
+      "notification_evidence": {
+        "role": "director",
+        "multiplexer": "tmux",
+        "message_id": 1,
+        "sender_id": 2,
+        "body_scalars": 456,
+        "literal": "[cafleet #1 from #2] resume your work if something was running | fetch",
+        "body_boundary_scalars": 456
+      }
+    },
+    "claude-2.1.350-fetch-notice-director-tmux-457": {
+      "alternate_screen": true,
+      "cell_styles": [
+        {
+          "bold": false,
+          "end_col": 129,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          },
+          "inverse": false,
+          "row": 42,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 73,
+          "faint": false,
+          "foreground": null,
+          "inverse": true,
+          "row": 43,
+          "start_col": 72
+        },
+        {
+          "bold": false,
+          "end_col": 129,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          },
+          "inverse": false,
+          "row": 44,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 18,
+          "faint": false,
+          "foreground": {
+            "index": 248,
+            "kind": "indexed"
+          },
+          "inverse": false,
+          "row": 45,
+          "start_col": 2
+        }
+      ],
+      "cols": 129,
+      "cursor_col": 72,
+      "cursor_row": 43,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯ [cafleet #2 from #2] resume your work if something was running | fetch",
+        "─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  ⏸ manual mode on"
+      ],
+      "rows": 46,
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 7,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 11,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 13,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 22,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 24,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 26,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 28,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 30,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 32,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 34,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 36,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 38,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 40,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 41,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #2 from #2] resume your work if something was running | fetch"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      },
+      "native_version": "2.1.350",
+      "screen_seq": 129,
+      "notification_evidence": {
+        "role": "director",
+        "multiplexer": "tmux",
+        "message_id": 2,
+        "sender_id": 2,
+        "body_scalars": 457,
+        "literal": "[cafleet #2 from #2] resume your work if something was running | fetch",
+        "body_boundary_scalars": 456
+      }
+    },
+    "claude-2.1.350-fetch-notice-member-tmux-456": {
+      "alternate_screen": true,
+      "cell_styles": [
+        {
+          "bold": false,
+          "end_col": 130,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          },
+          "inverse": false,
+          "row": 42,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 73,
+          "faint": false,
+          "foreground": null,
+          "inverse": true,
+          "row": 43,
+          "start_col": 72
+        },
+        {
+          "bold": false,
+          "end_col": 130,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          },
+          "inverse": false,
+          "row": 44,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 18,
+          "faint": false,
+          "foreground": {
+            "index": 248,
+            "kind": "indexed"
+          },
+          "inverse": false,
+          "row": 45,
+          "start_col": 2
+        }
+      ],
+      "cols": 130,
+      "cursor_col": 72,
+      "cursor_row": 43,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 2 - Probe ─",
+        "❯ [cafleet #3 from #1] resume your work if something was running | fetch",
+        "──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  ⏸ manual mode on"
+      ],
+      "rows": 46,
+      "masked_rows": [
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 7,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 11,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 19,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 21,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 23,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 25,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 41,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #3 from #1] resume your work if something was running | fetch"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      },
+      "native_version": "2.1.350",
+      "screen_seq": 156,
+      "notification_evidence": {
+        "role": "member",
+        "multiplexer": "tmux",
+        "message_id": 3,
+        "sender_id": 1,
+        "body_scalars": 456,
+        "literal": "[cafleet #3 from #1] resume your work if something was running | fetch",
+        "body_boundary_scalars": 456
+      }
+    },
+    "claude-2.1.350-fetch-notice-member-tmux-457": {
+      "alternate_screen": true,
+      "cell_styles": [
+        {
+          "bold": false,
+          "end_col": 130,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          },
+          "inverse": false,
+          "row": 42,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 73,
+          "faint": false,
+          "foreground": null,
+          "inverse": true,
+          "row": 43,
+          "start_col": 72
+        },
+        {
+          "bold": false,
+          "end_col": 130,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          },
+          "inverse": false,
+          "row": 44,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 18,
+          "faint": false,
+          "foreground": {
+            "index": 248,
+            "kind": "indexed"
+          },
+          "inverse": false,
+          "row": 45,
+          "start_col": 2
+        }
+      ],
+      "cols": 130,
+      "cursor_col": 72,
+      "cursor_row": 43,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 2 - Probe ─",
+        "❯ [cafleet #4 from #1] resume your work if something was running | fetch",
+        "──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  ⏸ manual mode on"
+      ],
+      "rows": 46,
+      "masked_rows": [
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 7,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 11,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 19,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 21,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 23,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 25,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 27,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 29,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 31,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 33,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 35,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 37,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 41,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #4 from #1] resume your work if something was running | fetch"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      },
+      "native_version": "2.1.350",
+      "screen_seq": 183,
+      "notification_evidence": {
+        "role": "member",
+        "multiplexer": "tmux",
+        "message_id": 4,
+        "sender_id": 1,
+        "body_scalars": 457,
+        "literal": "[cafleet #4 from #1] resume your work if something was running | fetch",
+        "body_boundary_scalars": 456
+      }
+    },
+    "claude-2.1.350-fetch-notice-director-herdr-456": {
+      "alternate_screen": null,
+      "cell_styles": [
+        {
+          "bold": false,
+          "end_col": 232,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          },
+          "inverse": false,
+          "row": 39,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 73,
+          "faint": false,
+          "foreground": null,
+          "inverse": true,
+          "row": 40,
+          "start_col": 72
+        },
+        {
+          "bold": false,
+          "end_col": 232,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          },
+          "inverse": false,
+          "row": 41,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 18,
+          "faint": false,
+          "foreground": {
+            "b": 168,
+            "g": 168,
+            "kind": "rgb",
+            "r": 168
+          },
+          "inverse": false,
+          "row": 42,
+          "start_col": 2
+        }
+      ],
+      "cols": 232,
+      "cursor_col": null,
+      "cursor_row": null,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯ [cafleet #1 from #2] resume your work if something was running | fetch",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  ⏸ manual mode on"
+      ],
+      "rows": 43,
+      "multiplexer": "herdr",
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 7,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 11,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 13,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 19,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 21,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 22,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 23,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 24,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 25,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 26,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 27,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 29,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 31,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 33,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 35,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 37,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #1 from #2] resume your work if something was running | fetch"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      },
+      "native_version": "2.1.350",
+      "screen_seq": 104,
+      "notification_evidence": {
+        "role": "director",
+        "multiplexer": "herdr",
+        "message_id": 1,
+        "sender_id": 2,
+        "body_scalars": 456,
+        "literal": "[cafleet #1 from #2] resume your work if something was running | fetch",
+        "body_boundary_scalars": 456
+      }
+    },
+    "claude-2.1.350-fetch-notice-director-herdr-457": {
+      "alternate_screen": null,
+      "cell_styles": [
+        {
+          "bold": false,
+          "end_col": 232,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          },
+          "inverse": false,
+          "row": 39,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 73,
+          "faint": false,
+          "foreground": null,
+          "inverse": true,
+          "row": 40,
+          "start_col": 72
+        },
+        {
+          "bold": false,
+          "end_col": 232,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          },
+          "inverse": false,
+          "row": 41,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 18,
+          "faint": false,
+          "foreground": {
+            "b": 168,
+            "g": 168,
+            "kind": "rgb",
+            "r": 168
+          },
+          "inverse": false,
+          "row": 42,
+          "start_col": 2
+        }
+      ],
+      "cols": 232,
+      "cursor_col": null,
+      "cursor_row": null,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯ [cafleet #2 from #2] resume your work if something was running | fetch",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  ⏸ manual mode on"
+      ],
+      "rows": 43,
+      "multiplexer": "herdr",
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 7,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 11,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 13,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 19,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 21,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 23,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 25,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 27,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 29,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 31,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 33,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 35,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 37,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #2 from #2] resume your work if something was running | fetch"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      },
+      "native_version": "2.1.350",
+      "screen_seq": 132,
+      "notification_evidence": {
+        "role": "director",
+        "multiplexer": "herdr",
+        "message_id": 2,
+        "sender_id": 2,
+        "body_scalars": 457,
+        "literal": "[cafleet #2 from #2] resume your work if something was running | fetch",
+        "body_boundary_scalars": 456
+      }
+    },
+    "claude-2.1.350-fetch-notice-member-herdr-456": {
+      "alternate_screen": null,
+      "cell_styles": [
+        {
+          "bold": false,
+          "end_col": 232,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          },
+          "inverse": false,
+          "row": 39,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 73,
+          "faint": false,
+          "foreground": null,
+          "inverse": true,
+          "row": 40,
+          "start_col": 72
+        },
+        {
+          "bold": false,
+          "end_col": 232,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          },
+          "inverse": false,
+          "row": 41,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 18,
+          "faint": false,
+          "foreground": {
+            "b": 168,
+            "g": 168,
+            "kind": "rgb",
+            "r": 168
+          },
+          "inverse": false,
+          "row": 42,
+          "start_col": 2
+        }
+      ],
+      "cols": 232,
+      "cursor_col": null,
+      "cursor_row": null,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 2 - Probe ─",
+        "❯ [cafleet #3 from #1] resume your work if something was running | fetch",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  ⏸ manual mode on"
+      ],
+      "rows": 43,
+      "multiplexer": "herdr",
+      "masked_rows": [
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 7,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 11,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 13,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 22,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 24,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 38,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #3 from #1] resume your work if something was running | fetch"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      },
+      "native_version": "2.1.350",
+      "screen_seq": 162,
+      "notification_evidence": {
+        "role": "member",
+        "multiplexer": "herdr",
+        "message_id": 3,
+        "sender_id": 1,
+        "body_scalars": 456,
+        "literal": "[cafleet #3 from #1] resume your work if something was running | fetch",
+        "body_boundary_scalars": 456
+      }
+    },
+    "claude-2.1.350-fetch-notice-member-herdr-457": {
+      "alternate_screen": null,
+      "cell_styles": [
+        {
+          "bold": false,
+          "end_col": 232,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          },
+          "inverse": false,
+          "row": 39,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 73,
+          "faint": false,
+          "foreground": null,
+          "inverse": true,
+          "row": 40,
+          "start_col": 72
+        },
+        {
+          "bold": false,
+          "end_col": 232,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          },
+          "inverse": false,
+          "row": 41,
+          "start_col": 0
+        },
+        {
+          "bold": false,
+          "end_col": 18,
+          "faint": false,
+          "foreground": {
+            "b": 168,
+            "g": 168,
+            "kind": "rgb",
+            "r": 168
+          },
+          "inverse": false,
+          "row": 42,
+          "start_col": 2
+        }
+      ],
+      "cols": 232,
+      "cursor_col": null,
+      "cursor_row": null,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 2 - Probe ─",
+        "❯ [cafleet #4 from #1] resume your work if something was running | fetch",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  ⏸ manual mode on"
+      ],
+      "rows": 43,
+      "multiplexer": "herdr",
+      "masked_rows": [
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 7,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 11,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 13,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 22,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 24,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 26,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 28,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 30,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 32,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 34,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 36,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 38,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #4 from #1] resume your work if something was running | fetch"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      },
+      "native_version": "2.1.350",
+      "screen_seq": 189,
+      "notification_evidence": {
+        "role": "member",
+        "multiplexer": "herdr",
+        "message_id": 4,
+        "sender_id": 1,
+        "body_scalars": 457,
+        "literal": "[cafleet #4 from #1] resume your work if something was running | fetch",
+        "body_boundary_scalars": 456
       }
     }
   }

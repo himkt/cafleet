@@ -105,8 +105,7 @@ private def checkRecoveryKeepsTerminalOrigin : IO Unit := do
   let recover := Runtime.Scenario.recover 7 100
   let wall := reviewTime.stamp
   let context (owner : Lifecycle.Ownership) : Events.Context :=
-    ⟨owner, owner.database, .recovery, ⟨1, 1, 1, true, true, true⟩, [],
-      .ok owner.database.canonicalPath, ⟨1, 1, 1⟩⟩
+    ⟨owner, owner.database, .recovery, ⟨1, 1, 1, true, true, true⟩, [], ⟨1, 1, 1⟩⟩
   let takeOver (state : Runtime.State) (path : Lifecycle.RuntimePathEvidence) (now : Nat) := do
     let owner := state.durable.run.owner
     let evidence : Runtime.RecoveryEvidence :=

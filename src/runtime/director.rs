@@ -1213,10 +1213,7 @@ exit 23"#,
         }
 
         fn literal(&self, message: &MessageRecord) -> String {
-            format!(
-                "[cafleet #{} from #{}] resume your work if something was running | body: {}",
-                message.message_id, self.from, message.text,
-            )
+            crate::runtime::preview::test_support::fetch_literal(message)
         }
 
         fn hold_reader_at_paste(&mut self, id: i64) -> Rc<Connection> {
@@ -1266,7 +1263,7 @@ exit 23"#,
         use crate::runtime::preview::test_support::fetch_literal;
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
-        const NARROW: TerminalSize = TerminalSize { rows: 7, cols: 40 };
+        const NARROW: TerminalSize = TerminalSize { rows: 7, cols: 39 };
         const FETCH_SIZE: TerminalSize = TerminalSize { rows: 7, cols: 80 };
 
         fn queue_event(fixture: &mut DeliveryFixture, director: &Director) -> RuntimeEventRecord {
@@ -1277,13 +1274,6 @@ exit 23"#,
                 "UPDATE member_runs SET status='running',owner_kind='runner',owner_epoch=2 WHERE run_id=?1",
                 [run.run_id],
             ).unwrap();
-            fixture
-                .conn
-                .execute(
-                    "INSERT INTO sqlite_sequence(name,seq) VALUES('member_runtime_events',?1)",
-                    [i64::MAX - 1],
-                )
-                .unwrap();
             let run = storage::get_run(&fixture.conn, run.run_id).unwrap();
             let transition = opening(run.run_id, 1, 1, metadata());
             storage::persist_transition(
@@ -1306,10 +1296,9 @@ exit 23"#,
         }
 
         #[test]
-        fn a_bound_event_waits_for_inline_fit_while_identical_ordinary_bytes_use_fetch() {
+        fn a_bound_event_and_its_ordinary_lookalike_both_use_fetch() {
             with_delivery(|fixture, director| {
                 let event = queue_event(fixture, director);
-                assert_eq!(event.event_id, i64::MAX);
                 let id = event.message_id.unwrap();
                 let bound = broker::get_message(&fixture.conn, id).unwrap();
                 let body = &bound.text;
@@ -1328,31 +1317,24 @@ exit 23"#,
                     false,
                 )
                 .unwrap();
-                assert!(preview.verified_empty());
-                assert!(preview.inspection.notification().unwrap().admission);
+                assert!(!preview.verified_empty());
                 assert!(fixture.io.pty.written.is_empty());
                 assert_eq!(fixture.read(&bound), bound);
                 assert_eq!(fixture.read(&ordinary), ordinary);
                 assert_eq!(reservation(&fixture.conn, id), None);
 
                 let io = &mut fixture.io;
-                io.transport.resize(&mut io.pty, SIZE).unwrap();
-                fixture.step(director, Some(""), 250).unwrap();
-                let literal = format!(
-                    "[cafleet #{id} from #{}] resume your work if something was running | body: \
-                    {{\"event_id\":{},\"run_id\":{},\"member_id\":{},\"fleet_id\":{},\"director_member_id\":{},\"kind\":\"interaction_opened\"}}",
-                    fixture.from,
-                    event.event_id,
-                    event.run_id,
-                    fixture.from,
-                    event.payload_json["fleet_id"],
-                    fixture.to,
-                );
+                io.transport.resize(&mut io.pty, FETCH_SIZE).unwrap();
+                repaint(fixture, FETCH_SIZE, "");
+                fixture.step(director, None, 250).unwrap();
+                assert_eq!(fixture.read(&bound).status, Sent);
+                assert_eq!(reservation(&fixture.conn, id), None);
+                assert_eq!(fixture.read(&ordinary), ordinary);
+                let literal = fetch_literal(&bound);
                 assert_eq!(
                     fixture.io.pty.written,
                     format!("\x1b[200~{literal}\x1b[201~").as_bytes()
                 );
-                assert_eq!(fixture.read(&bound).status, Sent);
                 assert_eq!(fixture.read(&bound).text, *body);
                 assert_eq!(
                     storage::get_event(&fixture.conn, event.event_id)
@@ -1361,12 +1343,8 @@ exit 23"#,
                     event
                 );
 
-                let io = &mut fixture.io;
-                io.transport.resize(&mut io.pty, FETCH_SIZE).unwrap();
-                let consumed = io.pty.written.len();
-                repaint(fixture, FETCH_SIZE, "reviewed");
-                fixture.step(director, None, 50).unwrap();
-                fixture.io.terminal.chunks.push_back(b"\r".to_vec());
+                let consumed = fixture.io.pty.written.len();
+                repaint(fixture, FETCH_SIZE, &literal);
                 fixture.step(director, None, 50).unwrap();
                 assert_eq!(&fixture.io.pty.written[consumed..], b"\r");
 
@@ -1429,8 +1407,7 @@ exit 23"#,
                             ).unwrap(),
                             1
                         );
-                        let historical = storage::get_event(&fixture.conn, event.event_id).unwrap();
-                        assert_eq!(historical.event, event);
+                        assert!(storage::get_event(&fixture.conn, event.event_id).is_err());
                     }
                     let head = broker::get_message(&fixture.conn, id).unwrap();
                     let next = fixture.send("following notification");
@@ -1577,11 +1554,7 @@ exit 23"#,
                 let reader =
                     fixture.hold_traced_reader_at_paste(head.message_id, Some(trace.tape()));
                 advance_wall_on_next_commit(&mut fixture.conn, fixture.clock.clone());
-                let literal = if case.manual_clearance() {
-                    crate::runtime::preview::test_support::fetch_literal(&head)
-                } else {
-                    fixture.literal(&head)
-                };
+                let literal = fixture.literal(&head);
                 trace.replay(
                     &mut BusyDirector { fixture, director },
                     &reader,

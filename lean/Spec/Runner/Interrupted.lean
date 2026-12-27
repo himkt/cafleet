@@ -156,7 +156,7 @@ private def reservation : Queue.Reservation := ⟨2, 1, stamp⟩
 
 private def notificationTarget : MessageTarget := ⟨⟨owner.database, 2⟩, 1⟩
 
-private def messageBody : String := "[cafleet #1 from #3] resume your work if something was running | body: 界a"
+private def fetchLiteral : String := "[cafleet #1 from #3] resume your work if something was running | fetch"
 
 private def directorIdentity : DirectorStatus.Identity := Witness.directorTestIdentity owner 2
 
@@ -178,8 +178,8 @@ private def relaySuffix (branch : Branch) : RelaySuffix :=
     ⟨[], [.diagnostic "interrupted paste opening marker", .exit 1], [], .completed 1⟩
   else
     let target := WriteTarget.message notificationTarget
-    let offset := if branch == .utf8Split then 0 else 2
-    let closer : List UInt8 := if branch == .utf8Split then [27, 91, 50, 48, 49, 126] else [50, 48, 49, 126]
+    let offset := 2
+    let closer : List UInt8 := [50, 48, 49, 126]
     let short := branch == .closeShort || branch == .closeTimeout
     let result := if branch == .closeFailed then WriteResult.failed
       else .accepted (if short then 1 else closer.length)
@@ -204,10 +204,9 @@ private def relaySuffix (branch : Branch) : RelaySuffix :=
 private def notificationCase (branch : Branch) : Example :=
   let start := (created .notification).val
   let seq := paintedSeq start
-  let frame := framed "" messageBody
+  let frame := framed "" fetchLiteral
   let target := WriteTarget.message notificationTarget
-  let interruptedOffset := if branch == .utf8Split then 6 + (bytes "[cafleet #1 from #3] resume your work if something was running | body: ").length + 1
-    else frame.length - 4
+  let interruptedOffset := frame.length - 4
   let reserve := Request.reserve owner reservation
   let first := record 1 (literalWrite target 1 frame 0) (.accepted 2)
   let more := record 2 (literalWrite target 1 frame 2) (.accepted (interruptedOffset - 2))
@@ -215,6 +214,7 @@ private def notificationCase (branch : Branch) : Example :=
     ptyReads := [initialFrame]
     inserts := [message]
     headAssociation := some (.ordinary owner.database message.id)
+    preReserveAssociation := some (.ordinary owner.database message.id)
     replies := [reply 0 reserve (.storage .committed), writeReply first] } true
   let continued := { drained 4601 seq with replies := [writeReply more] }
   let opened := branch != .splitOpener
@@ -240,7 +240,7 @@ def scenarioCase (path : Path) (branch : Branch) : Example :=
 def matrix : List (Path × Branch) :=
   ([.prompt, .exec] : List Path).flatMap (fun path =>
     [.splitOpener, .closeComplete, .closeFailed, .closeShort, .utf8Split, .closeRetry, .utf8Retry].map (path, ·)) ++
-  [.splitOpener, .closeComplete, .closeFailed, .closeShort, .closeTimeout, .utf8Split].map (.notification, ·)
+  [.splitOpener, .closeComplete, .closeFailed, .closeShort, .closeTimeout].map (.notification, ·)
 
 def prefixLength (path : Path) : Nat := if path == .notification then 1 else 2
 
@@ -284,7 +284,7 @@ def checkExamples : Except String Unit := do
       throw s!"{label}: cleanup lost the interrupted UTF-8 byte"
     if path == .notification then
       let relayed := actual.any (·.request.stage == .forward)
-      let shouldRelay := [.closeComplete, .closeShort, .utf8Split].contains branch
+      let shouldRelay := [.closeComplete, .closeShort].contains branch
       unless relayed == shouldRelay && final.outer.retained == (if shouldRelay then [] else [120]) do
         throw s!"{label}: retained input or relay boundary differs"
     else

@@ -15,7 +15,7 @@ pub(crate) const MESSAGE_COLUMNS: &str =
 
 const QUEUED_HEAD: &str = "SELECT COALESCE(
     (SELECT message_id FROM messages WHERE to_member_id=?1 AND status_state='queued' AND preview_reserved_at IS NOT NULL),
-    (SELECT message_id FROM messages WHERE to_member_id=?1 AND status_state='queued' ORDER BY created_at, message_id LIMIT 1)
+    (SELECT message_id FROM messages WHERE to_member_id=?1 AND status_state='queued' ORDER BY message_id LIMIT 1)
 )";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -565,7 +565,7 @@ mod tests {
     }
 
     #[test]
-    fn releasing_an_unwritten_head_restores_creation_order_then_id() {
+    fn a_reservation_wins_until_release_then_the_smallest_id_wins() {
         let mut conn = initialized_memory_conn();
         let (head, reservation) = enqueue(&mut conn);
         assert_eq!(head.status, MessageStatus::Queued);
@@ -577,26 +577,41 @@ mod tests {
                 .message_id
         });
         let tx = conn.transaction_with_behavior(Immediate).unwrap();
-        reservation.reserve(&tx, RESERVED).unwrap();
         tx.execute(
-            "UPDATE messages SET created_at='2026-01-01T01:00:00+02:00' WHERE message_id=?1",
+            "UPDATE messages SET created_at='2026-01-02T00:00:00Z', status_state='sent' WHERE message_id=?1",
             [head.message_id],
         )
         .unwrap();
         tx.execute(
-            "UPDATE messages SET created_at='2026-01-01T00:00:00Z' WHERE message_id IN (?1, ?2)",
-            [first, second],
+            "UPDATE messages SET created_at='2026-01-01T00:00:00Z' WHERE message_id=?1",
+            [first],
         )
         .unwrap();
-        let head = get_message(&tx, head.message_id).unwrap();
+        tx.execute(
+            "UPDATE messages SET created_at='2026-01-01T12:00:00Z' WHERE message_id=?1",
+            [second],
+        )
+        .unwrap();
+        let later = PreviewReservation {
+            message_id: first,
+            ..reservation
+        };
+        later.reserve(&tx, RESERVED).unwrap();
+        tx.execute(
+            "UPDATE messages SET status_state='queued' WHERE message_id=?1",
+            [head.message_id],
+        )
+        .unwrap();
+        let reserved = get_message(&tx, first).unwrap();
+        assert_eq!(queued_head_id(&tx, recipient).unwrap(), Some(first));
+        assert!(reservation.reserve(&tx, RESERVED).is_err());
+        later.release(&tx, RESERVED).unwrap();
+        assert_eq!(get_message(&tx, first).unwrap(), reserved);
+        assert_eq!(reserved_at(&tx, first), None);
         assert_eq!(
             queued_head_id(&tx, recipient).unwrap(),
             Some(head.message_id)
         );
-        reservation.release(&tx, RESERVED).unwrap();
-        assert_eq!(get_message(&tx, head.message_id).unwrap(), head);
-        assert_eq!(reserved_at(&tx, head.message_id), None);
-        assert_eq!(queued_head_id(&tx, recipient).unwrap(), Some(first));
-        assert!(reservation.reserve(&tx, RESERVED).is_err());
+        assert!(later.reserve(&tx, RESERVED).is_err());
     }
 }

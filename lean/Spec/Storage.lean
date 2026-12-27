@@ -86,10 +86,6 @@ structure MemberRow where
   status : String := "active"
   deriving DecidableEq, Repr
 
-inductive ColumnSide where
-  | left | right
-  deriving DecidableEq, Repr
-
 structure Pane where
   windowId : String
   windowName : String
@@ -104,7 +100,6 @@ structure Placement where
   agent : String
   createdAt : String
   ordinal : Int
-  side : ColumnSide
   pane : Option Pane
   deriving DecidableEq, Repr
 
@@ -115,7 +110,6 @@ structure PlacementRow where
   backend : String
   agent : String
   ordinal : Int
-  side : String
   windowId : Option String := none
   windowName : Option String := none
   paneId : Option String := none
@@ -288,10 +282,6 @@ def decodeFleet (row : FleetRow) : Except Error Fleet := do
 def decodePlacement (member : MemberRow) (row : PlacementRow) : Except Error Placement := do
   if row.member != member.id then
     throw (.invalidValue "member_placements.member_id" (toString row.member))
-  let side ← match row.side with
-    | "left" => pure ColumnSide.left
-    | "right" => pure ColumnSide.right
-    | other => throw (.invalidValue "member_placements.column_side" other)
   let pane ← match row.windowId, row.windowName, row.paneId with
     | none, none, none => pure none
     | some id, some name, some pane => pure (some (Pane.mk id name pane))
@@ -300,7 +290,7 @@ def decodePlacement (member : MemberRow) (row : PlacementRow) : Except Error Pla
     throw (.invalidValue "member_placements.backend" row.backend)
   if row.agent != "claude" && row.agent != "codex" && row.agent != "opencode" then
     throw (.invalidValue "member_placements.coding_agent" row.agent)
-  return ⟨row.member, row.session, row.server, row.backend, row.agent, member.registeredAt, row.ordinal, side, pane⟩
+  return ⟨row.member, row.session, row.server, row.backend, row.agent, member.registeredAt, row.ordinal, pane⟩
 
 structure WallTime where
   year : Nat

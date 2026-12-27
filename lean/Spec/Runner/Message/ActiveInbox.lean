@@ -74,9 +74,7 @@ private theorem ordinary_stable (state : State) (turn : Turn) (editor : Editor.I
     (fresh : MessageFresh prepared.state) (frontier : prepared.state.authorityFrontier)
     (valid : turn.validReplySupply = true)
     (database : projection.key.database = prepared.state.scenario.owner.database)
-    (recipient : projection.key.recipient = prepared.state.scenario.recipient)
-    (covered : ∀ row ∈ Messaging.sqlQueue prepared.state.scenario.recipient prepared.state.queued,
-      row.createdAt ∈ projection.creationTimestamps) :
+    (recipient : projection.key.recipient = prepared.state.scenario.recipient) :
     MessageLineage (serviceInbox prepared turn).1 ∧ projection.Advance prepared.state (serviceInbox prepared turn).1 := by
   unfold serviceInbox
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
@@ -144,22 +142,17 @@ private theorem ordinary_stable (state : State) (turn : Turn) (editor : Editor.I
     database.trans (congrArg (·.owner.database) fields.scenario).symm
   have ordinaryRecipient : projection.key.recipient = ordinary.scenario.recipient :=
     recipient.trans (congrArg Scenario.recipient fields.scenario).symm
-  have ordinaryCovered : ∀ row ∈ Messaging.sqlQueue ordinary.scenario.recipient ordinary.queued,
-      row.createdAt ∈ projection.creationTimestamps := by
-    rw [fields.scenario, fields.queued]
-    exact covered
   split
   next active present =>
     obtain ⟨laterLineage, laterAdvance⟩ := advanceNotification_supported projection ordinary turn active false
       served ordinaryCoherent ordinaryFrontier present (ordinaryFresh.active active present) ordinaryRunning
-      ordinaryUnfenced valid ordinaryDatabase ordinaryRecipient ordinaryCovered
+      ordinaryUnfenced valid ordinaryDatabase ordinaryRecipient
     exact ⟨laterLineage, projected.trans laterAdvance⟩
   next absent =>
     split
     · obtain ⟨laterLineage, laterAdvance⟩ := startNotification_supported projection ordinary turn prepared.editor
         served ordinaryFrontier ordinaryIdle
         (Option.eq_none_iff_forall_ne_some.mpr absent) ordinaryRunning valid ordinaryDatabase ordinaryRecipient
-        ordinaryCovered
       exact ⟨laterLineage, projected.trans laterAdvance⟩
     · exact ⟨served, projected⟩
 

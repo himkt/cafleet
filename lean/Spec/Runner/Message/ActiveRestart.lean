@@ -8,12 +8,10 @@ private theorem abandonOutstanding_active_advance (projection : MessageProjectio
     (lineage : MessageLineage state) (coherent : ReservationCoherent state)
     (database : projection.key.database = state.scenario.owner.database)
     (recipient : projection.key.recipient = state.scenario.recipient)
-    (live : ∀ active, state.notification = some active → state.status = .running ∧ state.fenced = false)
-    (covered : ∀ row ∈ Messaging.sqlQueue projection.key.recipient state.queued,
-      row.createdAt ∈ projection.creationTimestamps) :
+    (live : ∀ active, state.notification = some active → state.status = .running ∧ state.fenced = false) :
     projection.Advance state (abandonOutstanding state turn) := by
   apply abandonOutstanding_advance projection state turn
-  apply abandonOutstanding_active_provenance projection state turn lineage database recipient _ covered
+  apply abandonOutstanding_active_provenance projection state turn lineage database recipient _
   intro active installed
   obtain ⟨running, unfenced⟩ := live active installed
   obtain ⟨frozen, present, same⟩ := coherent.activeFrozen active installed
@@ -30,35 +28,29 @@ private theorem abandonOutstanding_active_advance (projection : MessageProjectio
     (lineage : MessageLineage state) (coherent : ReservationCoherent state)
     (database : projection.key.database = state.scenario.owner.database)
     (recipient : projection.key.recipient = state.scenario.recipient)
-    (live : ∀ active, state.notification = some active → state.status = .running ∧ state.fenced = false)
-    (covered : ∀ row ∈ Messaging.sqlQueue projection.key.recipient state.queued,
-      row.createdAt ∈ projection.creationTimestamps) :
+    (live : ∀ active, state.notification = some active → state.status = .running ∧ state.fenced = false) :
     projection.Advance state (shutdown state turn).1 :=
   shutdown_advance projection state turn database.symm
-    (abandonOutstanding_active_advance projection state turn lineage coherent database recipient live covered)
+    (abandonOutstanding_active_advance projection state turn lineage coherent database recipient live)
 
 @[spec_entry] theorem reopen_active_advance (projection : MessageProjection) (state : State) (turn : Turn)
     (lineage : MessageLineage state) (coherent : ReservationCoherent state)
     (admitted : Admissible state turn)
     (database : projection.key.database = state.scenario.owner.database)
     (recipient : projection.key.recipient = state.scenario.recipient)
-    (live : ∀ active, state.notification = some active → state.status = .running ∧ state.fenced = false)
-    (covered : ∀ row ∈ Messaging.sqlQueue projection.key.recipient state.queued,
-      row.createdAt ∈ projection.creationTimestamps) :
+    (live : ∀ active, state.notification = some active → state.status = .running ∧ state.fenced = false) :
     projection.Advance state (reopen state turn).1 :=
   reopen_advance projection state turn database.symm admitted
-    (abandonOutstanding_active_advance projection state turn lineage coherent database recipient live covered)
+    (abandonOutstanding_active_advance projection state turn lineage coherent database recipient live)
 
 @[spec_entry] theorem finishProcessLoss_active_advance (projection : MessageProjection) (state : State) (turn : Turn)
     (lineage : MessageLineage state) (coherent : ReservationCoherent state)
     (database : projection.key.database = state.scenario.owner.database)
     (recipient : projection.key.recipient = state.scenario.recipient)
-    (live : ∀ active, state.notification = some active → state.status = .running ∧ state.fenced = false)
-    (covered : ∀ row ∈ Messaging.sqlQueue projection.key.recipient state.queued,
-      row.createdAt ∈ projection.creationTimestamps) :
+    (live : ∀ active, state.notification = some active → state.status = .running ∧ state.fenced = false) :
     projection.Advance state (finishProcessLoss state turn) :=
   finishProcessLoss_advance projection state turn database.symm
-    (abandonOutstanding_active_advance projection state turn lineage coherent database recipient live covered)
+    (abandonOutstanding_active_advance projection state turn lineage coherent database recipient live)
 
 @[spec_entry] theorem beginDirectorStatus_shutdown_active_advance
     (projection : MessageProjection) (transported : State) (turn : Turn)
@@ -66,9 +58,7 @@ private theorem abandonOutstanding_active_advance (projection : MessageProjectio
     (database : projection.key.database = transported.scenario.owner.database)
     (recipient : projection.key.recipient = transported.scenario.recipient)
     (live : ∀ active, transported.notification = some active →
-      transported.status = .running ∧ transported.fenced = false)
-    (covered : ∀ row ∈ Messaging.sqlQueue projection.key.recipient transported.queued,
-      row.createdAt ∈ projection.creationTimestamps) :
+      transported.status = .running ∧ transported.fenced = false) :
     projection.Advance transported (shutdown (beginDirectorStatus transported turn).1 turn).1 := by
   have finish {next : State} (frame : LineageFrame transported next)
       (status : next.status = transported.status) (fenced : next.fenced = transported.fenced)
@@ -84,10 +74,9 @@ private theorem abandonOutstanding_active_advance (projection : MessageProjectio
     · rw [frame.recipient]
       exact recipient
     · simpa only [frame.notification, status, fenced] using live
-    · simpa only [frame.queued] using covered
   unfold beginDirectorStatus
   repeat' first
-    | exact shutdown_active_advance projection transported turn lineage coherent database recipient live covered
+    | exact shutdown_active_advance projection transported turn lineage coherent database recipient live
     | exact finish ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, (fun _ installed => installed),
         (fun _ member => member), rfl, rfl, Nat.le_refl _, ⟨[], by simp, by simp⟩⟩
         rfl rfl (.frame projection rfl rfl rfl rfl rfl)

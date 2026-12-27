@@ -337,7 +337,7 @@ impl CodingAgent {
                 .iter()
                 .map(|arg| (*arg).to_owned()),
         );
-        argv.extend(policy.permission_argv.clone());
+        argv.extend_from_slice(policy.permission_argv());
         if self == Self::Claude {
             argv.extend([
                 "--prompt-suggestions".into(),
@@ -367,14 +367,23 @@ impl CodingAgent {
     }
 }
 
-#[cfg(test)]
 impl CodingAgent {
-    pub(crate) fn validate_spawn_policy_argv(
+    pub(crate) fn spawn_permission_argv<'a>(
         self,
-        argv: &[String],
+        argv: &'a [String],
         policy: &LaunchPolicySelection,
-    ) -> Result<(), CafleetError> {
-        let invalid = || CafleetError::App("capture emitted permission argv mismatch".into());
+    ) -> Result<&'a [String], CafleetError> {
+        let invalid = || {
+            CafleetError::App(
+                "native spawn argv does not match the registered permission policy".into(),
+            )
+        };
+        let start = 1 + self.native_argv_prefix().len();
+        let end = start + policy.permission_argv().len();
+        let permission_argv = argv.get(start..end).ok_or_else(invalid)?;
+        if permission_argv != policy.permission_argv() {
+            return Err(invalid());
+        }
         let flag_prompt = usize::from(self == Self::Opencode);
         let baseline = self.build_spawn_argv_with_policy("", "", None, None, policy)?;
         let name_index = (self == Self::Claude).then(|| {
@@ -389,22 +398,22 @@ impl CodingAgent {
             None => "",
         };
         let mut cursor = baseline.len() - 1 - flag_prompt;
-        let model = if argv.len() > cursor + 1 && argv[cursor] == "--model" {
+        let model = if argv.get(cursor).is_some_and(|arg| arg == "--model") {
             let value = argv.get(cursor + 1).ok_or_else(invalid)?;
             cursor += 2;
             Some(value.as_str())
         } else {
             None
         };
-        let effort = if argv.len() > cursor + 1 {
+        let effort = if let Some(arg) = argv.get(cursor) {
             match self {
-                Self::Claude if argv[cursor] == "--effort" => {
+                Self::Claude if arg == "--effort" => {
                     let value = argv.get(cursor + 1).ok_or_else(invalid)?;
                     cursor += 2;
                     Some(value.as_str())
                 }
                 Self::Codex => {
-                    let value = argv[cursor].strip_prefix("--config=model_reasoning_effort=");
+                    let value = arg.strip_prefix("--config=model_reasoning_effort=");
                     if value.is_some() {
                         cursor += 1;
                     }
@@ -418,10 +427,16 @@ impl CodingAgent {
         let tail = argv.get(cursor..).ok_or_else(invalid)?;
         let prompt = match (self, tail) {
             (_, []) => None,
-            (Self::Opencode, [flag, prompt]) if flag == "--prompt" => Some(prompt.as_str()),
-            (Self::Claude | Self::Codex, [prompt]) => Some(prompt.as_str()),
+            (Self::Opencode, [flag, prompt]) if flag == "--prompt" && !prompt.starts_with('-') => {
+                Some(prompt.as_str())
+            }
+            (Self::Claude | Self::Codex, [prompt]) if !prompt.starts_with('-') => {
+                Some(prompt.as_str())
+            }
             _ => return Err(invalid()),
         };
+        self.validate_model(model).map_err(|_| invalid())?;
+        self.validate_effort(effort).map_err(|_| invalid())?;
         let mut expected = self.build_spawn_argv_with_policy(
             prompt.unwrap_or(""),
             display_name,
@@ -435,7 +450,7 @@ impl CodingAgent {
         if argv.len() != expected.len() || argv.get(1..) != expected.get(1..) {
             return Err(invalid());
         }
-        Ok(())
+        Ok(permission_argv)
     }
 }
 

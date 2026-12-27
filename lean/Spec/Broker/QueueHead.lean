@@ -2,26 +2,14 @@ import Spec.Broker
 
 namespace Storage
 
-inductive QueueCreation where
-  | text (bytes : ByteArray)
-  | blob (bytes : ByteArray)
-
-def QueueCreation.bytes : QueueCreation → ByteArray
-  | .text bytes | .blob bytes => bytes
-
-def QueueCreation.storageOrder : QueueCreation → Nat
-  | .text _ => 0
-  | .blob _ => 1
-
 structure QueueHeadRow where
   id : Int
   recipient : Int
-  createdAt : QueueCreation
   status : String
   reserved : Bool
 
 def QueueHeadRow.ofMessageRow (row : MessageRow) : QueueHeadRow :=
-  ⟨row.id, row.recipient, .text row.createdAt.toByteArray, row.status, row.previewReservedAt.isSome⟩
+  ⟨row.id, row.recipient, row.status, row.previewReservedAt.isSome⟩
 
 end Storage
 
@@ -30,9 +18,7 @@ namespace Messaging
 open Storage (MessageRow QueueHeadRow)
 
 def sqlRawOrder (a b : QueueHeadRow) : Prop :=
-  a.createdAt.storageOrder < b.createdAt.storageOrder ∨
-    (a.createdAt.storageOrder = b.createdAt.storageOrder ∧
-      (a.createdAt.bytes < b.createdAt.bytes ∨ (a.createdAt.bytes = b.createdAt.bytes ∧ a.id ≤ b.id)))
+  a.id ≤ b.id
 
 instance (a b : QueueHeadRow) : Decidable (sqlRawOrder a b) := by
   unfold sqlRawOrder
@@ -48,10 +34,8 @@ def selectRaw (recipient : Int) (rows : List QueueHeadRow) : Option Int :=
   | none => (queued.mergeSort fun a b => decide (sqlRawOrder a b)).head?.map (·.id)
 
 theorem sqlRawOrder_typed (a b : MessageRow) :
-    sqlRawOrder (QueueHeadRow.ofMessageRow a) (QueueHeadRow.ofMessageRow b) ↔ sqlOrder a b := by
-  rw [sqlOrder_binary]
-  simp [sqlRawOrder, QueueHeadRow.ofMessageRow, Storage.QueueCreation.storageOrder, Storage.QueueCreation.bytes,
-    String.toByteArray_inj]
+    sqlRawOrder (QueueHeadRow.ofMessageRow a) (QueueHeadRow.ofMessageRow b) ↔ sqlOrder a b :=
+  Iff.rfl
 
 theorem selectRaw_typed (recipient : Int) (rows : List MessageRow) :
     selectRaw recipient (rows.map QueueHeadRow.ofMessageRow) = select recipient rows := by
@@ -92,7 +76,7 @@ theorem queuedHeadId_typed (recipient : Int) (rows : List Storage.MessageRow) :
 
 end Broker
 
-attribute [spec_entry] Storage.QueueCreation Storage.QueueHeadRow Storage.QueueHeadRow.ofMessageRow
+attribute [spec_entry] Storage.QueueHeadRow Storage.QueueHeadRow.ofMessageRow
   Messaging.sqlRawOrder Messaging.selectRaw Messaging.sqlRawOrder_typed Messaging.selectRaw_typed
   Broker.queuedHeadId Broker.queuedHeadId_typed
 

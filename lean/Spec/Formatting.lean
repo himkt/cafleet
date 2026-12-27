@@ -89,11 +89,12 @@ private def messageFields (id sender recipient : Int) (createdAt state timestamp
 private def messageHeader (id sender : Int) (timestamp : String) : String :=
   s!"[{id} | from:{sender} | {timestamp}]"
 
-def message (row : Message) (json : Bool) : Result :=
+def message (row : Message) (eventId : Option Nat) (json : Bool) : Result :=
   if json then
     let fields := messageFields row.messageId row.fromMemberId row.toMemberId
       row.createdAt row.statusState row.statusTimestamp
-    .json (.obj [("message", .obj (fields ++ [("text", .str row.text)]))])
+    let association := eventId.elim .null (fun id => Wire.Value.num ⟨id, 0⟩)
+    .json (.obj [("message", .obj (fields ++ [("text", .str row.text), ("event_id", association)]))])
   else
     .text (messageHeader row.messageId row.fromMemberId row.statusTimestamp ++ "\n" ++
       truncateScalars 200 row.text)
@@ -101,12 +102,6 @@ def message (row : Message) (json : Bool) : Result :=
 def sentMessage (id sender recipient : Int) (stamp : String) (json : Bool) : Result :=
   if json then .json (.obj [("message", .obj (messageFields id sender recipient stamp "queued" stamp))])
   else .text ("Message sent.\n" ++ messageHeader id sender stamp)
-
-def runtimeNotification (messageId observed director : Int)
-    (createdAt statusState statusTimestamp : String) (event : Wire.Value)
-    (json : Bool) : Except String Result := do
-  let text ← Wire.encode event
-  return message ⟨messageId, observed, director, createdAt, statusState, statusTimestamp, text⟩ json
 
 def doctorDetail (detail : String) : String := Id.run do
   let mut out := ""
@@ -117,16 +112,16 @@ def doctorDetail (detail : String) : String := Id.run do
       | _ => out.push c
   return out
 
+def singleQuotedShellWord (word : String) : String :=
+  (word.toList.foldl (fun out ch => if ch == '\'' then out ++ "'\\''" else out.push ch) "'").push '\''
+
 def shellWord (word : String) : String := Id.run do
   let safe := fun c : Char => (c.toNat < 128 && c.isAlphanum) || "_./:~@%+=,-".contains c
   if !word.isEmpty && word.toList.all safe then return word
   if word.contains '\r' || word.contains '\n' then
     return word.toList.foldl (fun out ch => out ++ match ch with
       | '\r' => "\\r" | '\n' => "\\n" | '\\' => "\\\\" | '\'' => "\\'" | _ => String.singleton ch) "$'" |>.push '\''
-  let mut out := "'"
-  for c in word do
-    out := if c == '\'' then out ++ "'\\''" else out.push c
-  return out.push '\''
+  return singleQuotedShellWord word
 
 def databaseOption (selector : Option String) : String :=
   selector.elim "" (fun value => " --database-url " ++ shellWord value)
@@ -438,11 +433,11 @@ def quoteText (text : String) : String := Id.run do
   return out.push '"'
 
 attribute [spec_entry] render applicationError parseError finish output doctor message sentMessage
-  runtimeNotification doctorDetail shellWord stripCsi stripAnsi quoteText truncateScalars
+  doctorDetail shellWord stripCsi stripAnsi quoteText truncateScalars
 
 end Formatting
 
 attribute [guide_entry] Formatting.render Formatting.message Formatting.sentMessage
   Formatting.truncateScalars Formatting.applicationError Formatting.parseError Formatting.finish
-  Formatting.doctor Formatting.doctorDetail Formatting.shellWord Formatting.runtimeNotification
+  Formatting.doctor Formatting.doctorDetail Formatting.shellWord
   Formatting.stripCsi Formatting.stripAnsi Formatting.quoteText Formatting.output

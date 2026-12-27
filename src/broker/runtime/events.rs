@@ -116,7 +116,6 @@ fn map_interaction(row: &rusqlite::Row<'_>) -> rusqlite::Result<InteractionRecor
         run_id: row.get("run_id")?,
         episode_seq: row.get("episode_seq")?,
         classification: row.get("classification")?,
-        evidence_digest: row.get("evidence_digest")?,
         opened_at: row.get("opened_at")?,
         evidence_json: json_column(row, "evidence_json", false)?,
         closed_at: row.get("closed_at")?,
@@ -131,12 +130,6 @@ pub(super) fn interaction(conn: &Connection, id: i64) -> Result<InteractionRecor
         map_interaction,
     )?;
     validate_evidence(&interaction.evidence_json)?;
-    require(
-        interaction.evidence_json["evidence_digest"].as_str()
-            == Some(interaction.evidence_digest.as_str()),
-        "member_interactions.evidence_digest",
-        "stored evidence digest mismatch",
-    )?;
     Ok(interaction)
 }
 
@@ -209,7 +202,13 @@ pub(crate) fn get_event(
     conn: &Connection,
     event_id: i64,
 ) -> Result<RuntimeEventView, CafleetError> {
-    verify_event(conn, event_id, None)
+    if !conn.is_autocommit() {
+        return verify_event(conn, event_id, None);
+    }
+    let tx = conn.unchecked_transaction()?;
+    let view = verify_event(&tx, event_id, None)?;
+    tx.commit()?;
+    Ok(view)
 }
 
 fn verify_event(
@@ -226,12 +225,22 @@ fn verify_event(
         .optional()?
         .ok_or_else(|| CafleetError::App(format!("Event {event_id} not found")))?;
     let run = runtime_snapshot(conn, event.run_id)?;
+    require(
+        database_identity(conn)? == run.run.database_identity_json,
+        "member_runs.database_identity_json",
+        "event run belongs to a different database",
+    )?;
     historical_ownership(conn, &run.run)?;
     let interaction = event
         .interaction_id
         .map(|id| interaction(conn, id))
         .transpose()?;
     if let Some(interaction) = &interaction {
+        require(
+            interaction.interaction_id > 0,
+            "interaction_id",
+            "positive interaction identity required",
+        )?;
         require(
             interaction.run_id == event.run_id,
             "member_runtime_events.interaction_id",
@@ -245,6 +254,24 @@ fn verify_event(
     };
     let transition = original(&view)?;
     validate_transition(&view.run.run, &transition)?;
+    if let Some(interaction) = &view.interaction {
+        let consistent = match transition.kind {
+            RuntimeEventKind::InteractionOpened => {
+                interaction.opened_at == transition.observed_at
+                    && interaction.evidence_json == transition.evidence_json
+            }
+            RuntimeEventKind::InteractionClosed => {
+                interaction.closed_at.as_deref() == Some(transition.observed_at.as_str())
+                    && interaction.close_reason == transition.close_reason
+            }
+            _ => unreachable!("a validated interaction event has an opening or closure"),
+        };
+        require(
+            consistent,
+            "interaction_id",
+            "event facts must match the linked interaction",
+        )?;
+    }
     let event = &view.event;
     let delivery = matches!(
         event.kind,
@@ -252,24 +279,39 @@ fn verify_event(
     )
     .then(|| published_delivery(conn, event))
     .transpose()?;
+    let canonical_payload = payload(
+        &view.run.run,
+        &transition,
+        event.event_id,
+        event.interaction_id,
+        delivery.as_ref(),
+    );
     require(
-        payload(
-            &view.run.run,
-            &transition,
-            event.event_id,
-            event.interaction_id,
-            delivery.as_ref(),
-        )? == event.payload_json,
+        canonical_payload == event.payload_json,
         "payload_json",
         "stored payload does not match its event",
     )?;
-    let serialized_payload = event.payload_json.to_string();
+    let serialized_payload = canonical_payload.to_string();
     require(
         serialized_payload.len() <= PAYLOAD_LIMIT,
         "payload_json",
         "payload exceeds bound",
     )?;
     if let Some(message_id) = event.message_id {
+        let run = &view.run.run;
+        require(
+            [
+                event_id,
+                run.run_id,
+                run.member_id,
+                run.fleet_id,
+                run.director_member_id,
+            ]
+            .into_iter()
+            .all(|id| id > 0),
+            "event_id",
+            "runtime event association requires positive identifiers",
+        )?;
         let message = match selected {
             Some(message) => std::borrow::Cow::Borrowed(message),
             None => std::borrow::Cow::Owned(crate::broker::get_message(conn, message_id)?),
@@ -292,10 +334,10 @@ fn verify_event(
     Ok(view)
 }
 
-pub(crate) fn event_reference(
+pub(crate) fn verified_message_event_id(
     tx: &rusqlite::Transaction<'_>,
     message: &crate::broker::MessageRecord,
-) -> Result<Option<String>, CafleetError> {
+) -> Result<Option<i64>, CafleetError> {
     let Some(event_id) = tx
         .query_row(
             "SELECT event_id FROM member_runtime_events WHERE message_id=?1",
@@ -306,35 +348,8 @@ pub(crate) fn event_reference(
     else {
         return Ok(None);
     };
-    let view = verify_event(tx, event_id, Some(message))?;
-    let run = view.run.run;
-    require(
-        database_identity(tx)? == run.database_identity_json,
-        "member_runs.database_identity_json",
-        "event run belongs to a different database",
-    )?;
-    require(
-        [
-            event_id,
-            run.run_id,
-            run.member_id,
-            run.fleet_id,
-            run.director_member_id,
-        ]
-        .into_iter()
-        .all(|id| id > 0),
-        "event_id",
-        "runtime event reference requires positive identifiers",
-    )?;
-    Ok(Some(format!(
-        r#"{{"event_id":{},"run_id":{},"member_id":{},"fleet_id":{},"director_member_id":{},"kind":{}}}"#,
-        event_id,
-        run.run_id,
-        run.member_id,
-        run.fleet_id,
-        run.director_member_id,
-        json!(view.event.kind),
-    )))
+    verify_event(tx, event_id, Some(message))?;
+    Ok(Some(event_id))
 }
 
 const DELIVERY_RESULT_STAGES: [&str; 4] = ["zero_bytes", "partial", "submitted", "unknown"];
@@ -449,7 +464,6 @@ fn published_delivery(
         input_id: Some(input_id),
         blocked_by_input_id: None,
         cause,
-        action: Value::Null,
         waiting_since: None,
         archive: None,
         delivery: Some(published),
@@ -857,9 +871,9 @@ fn apply_interaction(
             "episode sequence is not increasing",
         )?;
         conn.execute(
-            "INSERT INTO member_interactions(run_id,episode_seq,classification,evidence_digest,opened_at,evidence_json)
-             VALUES(?1,?2,?3,?4,?5,?6)",
-            params![transition.run_id,sequence,class.as_str(),transition.evidence_json["evidence_digest"].as_str().expect("validated digest"),
+            "INSERT INTO member_interactions(run_id,episode_seq,classification,opened_at,evidence_json)
+             VALUES(?1,?2,?3,?4,?5)",
+            params![transition.run_id,sequence,class.as_str(),
                 transition.observed_at,transition.evidence_json.to_string()],
         )?;
         return Ok(Some(conn.last_insert_rowid()));
@@ -887,25 +901,9 @@ struct DeliveryFields {
     delivery: Option<DeliveryProjection>,
     stage: Value,
     cause: Option<StopCause>,
-    action: Value,
     waiting_since: Option<String>,
     /// A record that commits as a silent archived row instead of notifying the Director.
     archive: Option<ArchiveReason>,
-}
-
-fn database_url_args(canonical_path: &str, default_url: &str) -> Result<Vec<String>, CafleetError> {
-    let url = crate::config::non_default_database_url(canonical_path, default_url)?;
-    Ok(match url {
-        Some(url) => vec!["--database-url".into(), url],
-        None => Vec::new(),
-    })
-}
-
-fn action_database_args(run: &RunRecord) -> Result<Vec<String>, CafleetError> {
-    let canonical_path = run.database_identity_json["canonical_path"]
-        .as_str()
-        .expect("a loaded run's validated database identity carries its canonical path");
-    database_url_args(canonical_path, &crate::config::default_database_url()?)
 }
 
 fn stalled_delivery(
@@ -917,7 +915,7 @@ fn stalled_delivery(
     let input_id = record["input_id"].as_i64();
     let blocked_by_input_id = record["blocked_by_input_id"].as_i64();
     let mut archive = None;
-    let action = match (input_id, blocked_by_input_id) {
+    match (input_id, blocked_by_input_id) {
         (Some(input_id), None) => {
             let input = get_input(conn, input_id)?;
             require(
@@ -928,7 +926,6 @@ fn stalled_delivery(
             if !published && input.state != InputState::Ready {
                 archive = Some(ArchiveReason::HeadNotReady);
             }
-            review_stalled_delivery_action(run)?
         }
         (None, Some(blocker)) => {
             require(
@@ -936,7 +933,6 @@ fn stalled_delivery(
                 "blocked_by_input_id",
                 "a stalled blocker is an input of this run",
             )?;
-            reconcile_uncertain_input_action(run, blocker)?
         }
         _ => {
             return Err(invalid(
@@ -944,7 +940,7 @@ fn stalled_delivery(
                 "a stalled event names exactly one waiting input or blocker",
             ));
         }
-    };
+    }
     let waiting_since = record["waiting_since"]
         .as_str()
         .expect("a validated stalled record carries its wait start")
@@ -956,45 +952,9 @@ fn stalled_delivery(
         stage: Value::Null,
         cause: None,
         waiting_since: Some(waiting_since),
-        action,
         archive,
     })
 }
-
-fn review_stalled_delivery_action(run: &RunRecord) -> Result<Value, CafleetError> {
-    Ok(json!({"kind":"review_stalled_delivery",
-        "instruction":REVIEW_STALLED_DELIVERY_INSTRUCTION,
-        "inspect_argv":member_capture_argv(run)?}))
-}
-
-fn reconcile_uncertain_input_action(run: &RunRecord, blocker: i64) -> Result<Value, CafleetError> {
-    let mut argv = vec![
-        "cafleet".to_owned(),
-        "input".into(),
-        "show".into(),
-        blocker.to_string(),
-        "--json".into(),
-    ];
-    argv.extend(action_database_args(run)?);
-    Ok(json!({"kind":"reconcile_uncertain_input",
-        "instruction":RECONCILE_UNCERTAIN_INPUT_INSTRUCTION,"inspect_argv":argv}))
-}
-
-const RECONCILE_UNCERTAIN_INPUT_INSTRUCTION: &str = "Inspect the uncertain input and the member's pane, then settle the input with input reconcile from that evidence. The next eligible writer can proceed once the receipt and its independent write protections allow it.";
-
-fn member_capture_argv(run: &RunRecord) -> Result<Value, CafleetError> {
-    let mut argv = vec![
-        "cafleet".to_owned(),
-        "member".into(),
-        "capture".into(),
-        run.member_id.to_string(),
-        "--json".into(),
-    ];
-    argv.extend(action_database_args(run)?);
-    Ok(json!(argv))
-}
-
-const REVIEW_STALLED_DELIVERY_INSTRUCTION: &str = "Capture the member's pane. When the composer holds text, submit or clear it with member press keys the capture establishes, or ask the user to clear or submit it on the member's native surface.";
 
 fn payload(
     run: &RunRecord,
@@ -1002,7 +962,7 @@ fn payload(
     event_id: i64,
     interaction_id: Option<i64>,
     delivery: Option<&DeliveryFields>,
-) -> Result<Value, CafleetError> {
+) -> Value {
     let mut payload = json!({
         "event_id":event_id,"run_id":run.run_id,"event_seq":transition.event_seq,
         "member_id":run.member_id,"fleet_id":run.fleet_id,"director_member_id":run.director_member_id,
@@ -1041,18 +1001,7 @@ fn payload(
             }
         }
     }
-    payload["director_action"] = if let Some(fields) = delivery {
-        fields.action.clone()
-    } else {
-        director_action(
-            run,
-            transition.kind,
-            transition.classification,
-            event_id,
-            interaction_id,
-        )?
-    };
-    Ok(payload)
+    payload
 }
 
 pub(crate) fn persist_transition(
@@ -1189,7 +1138,6 @@ pub(crate) fn persist_transition_in_transaction(
                 input_id: Some(input_id),
                 blocked_by_input_id: None,
                 cause,
-                action: Value::Null,
                 waiting_since: None,
                 archive: None,
                 delivery: Some(delivery),
@@ -1239,7 +1187,7 @@ pub(crate) fn persist_transition_in_transaction(
         event_id,
         interaction_id,
         delivery_fields.as_ref(),
-    )?
+    )
     .to_string();
     require(
         payload.len() <= PAYLOAD_LIMIT,
@@ -1270,50 +1218,6 @@ pub(crate) fn persist_transition_in_transaction(
     get_event(conn, event_id).map(|view| (view.event, true))
 }
 
-const REVIEW_INSTRUCTION: &str = "Verify this event and the current request. Evaluate the operation and its risk. In the Director session's effective auto mode, decide allow or deny; otherwise obtain the user's permission. Submit the selected answer through the request-bound CAFleet response command, or give that complete command to the user. Inspect the native result and continuation afterward.";
-const QUESTION_INSTRUCTION: &str = "Verify this event and the current question. Inspect it for the choices CAFleet can answer and their scope. In the Director session's effective auto mode, choose one of those choices; otherwise obtain the user's choice. Submit it through the request-bound CAFleet response command with that choice, or give that complete command to the user. When the inspection lists no choice, ask the user to answer on the member's native surface. Inspect the native result and continuation afterward.";
-fn director_action(
-    run: &RunRecord,
-    kind: RuntimeEventKind,
-    classification: Option<InteractionClass>,
-    event_id: i64,
-    interaction_id: Option<i64>,
-) -> Result<Value, CafleetError> {
-    let (action, instruction) = match (kind, classification) {
-        (RuntimeEventKind::InteractionOpened, Some(InteractionClass::PermissionRequest)) => {
-            ("review_permission_request", REVIEW_INSTRUCTION)
-        }
-        (RuntimeEventKind::InteractionOpened, Some(InteractionClass::Question)) => {
-            ("review_question", QUESTION_INSTRUCTION)
-        }
-        _ => return Ok(Value::Null),
-    };
-    let interaction_id = interaction_id.ok_or_else(|| {
-        invalid(
-            "interaction_id",
-            "an answerable opening requires an interaction",
-        )
-    })?;
-    require(
-        event_id > 0 && interaction_id > 0 && run.director_member_id > 0,
-        "director_action",
-        "allocated positive action identities required",
-    )?;
-    let mut argv = vec![
-        "cafleet".to_owned(),
-        "permission".into(),
-        "inspect".into(),
-        interaction_id.to_string(),
-        "--event-id".into(),
-        event_id.to_string(),
-        "--from-member-id".into(),
-        run.director_member_id.to_string(),
-        "--json".into(),
-    ];
-    argv.extend(action_database_args(run)?);
-    Ok(json!({"kind":action,"instruction":instruction,"inspect_argv":argv}))
-}
-
 #[cfg(test)]
 mod tests {
     use rusqlite::params;
@@ -1325,16 +1229,7 @@ mod tests {
     use crate::broker::runtime::*;
     use crate::db::test_support::FaultPlan;
 
-    const REVIEW_INSTRUCTION: &str = "Verify this event and the current request. Evaluate the operation and its risk. In the Director session's effective auto mode, decide allow or deny; otherwise obtain the user's permission. Submit the selected answer through the request-bound CAFleet response command, or give that complete command to the user. Inspect the native result and continuation afterward.";
-    const QUESTION_INSTRUCTION: &str = "Verify this event and the current question. Inspect it for the choices CAFleet can answer and their scope. In the Director session's effective auto mode, choose one of those choices; otherwise obtain the user's choice. Submit it through the request-bound CAFleet response command with that choice, or give that complete command to the user. When the inspection lists no choice, ask the user to answer on the member's native surface. Inspect the native result and continuation afterward.";
     const LATER: &str = "2026-10-26T10:05:00.000000+00:00";
-
-    fn run_database_url(run: &RunRecord) -> String {
-        let path = run.database_identity_json["canonical_path"]
-            .as_str()
-            .unwrap();
-        format!("sqlite:///{path}")
-    }
 
     fn live(
         fixture: &mut Fixture,
@@ -1355,43 +1250,21 @@ mod tests {
     }
 
     #[test]
-    fn openings_queue_exact_metadata_and_request_bound_actions() {
+    fn openings_queue_exact_event_facts() {
         let mut fixture = Fixture::new();
         let owner = fixture.activate();
-        let url = run_database_url(&fixture.run);
         let cases = [
-            (
-                InteractionClass::UnknownInteraction,
-                "unknown_interaction",
-                None,
-            ),
-            (
-                InteractionClass::PermissionRequest,
-                "permission_request",
-                Some(("review_permission_request", REVIEW_INSTRUCTION)),
-            ),
-            (
-                InteractionClass::Question,
-                "question",
-                Some(("review_question", QUESTION_INSTRUCTION)),
-            ),
+            (InteractionClass::UnknownInteraction, "unknown_interaction"),
+            (InteractionClass::PermissionRequest, "permission_request"),
+            (InteractionClass::Question, "question"),
         ];
-        for (index, (class, name, review)) in cases.into_iter().enumerate() {
+        for (index, (class, name)) in cases.into_iter().enumerate() {
             let episode = i64::try_from(index).unwrap() + 1;
             let seq = 2 * episode - 1;
             let mut request = opening(owner.run_id, seq, episode, metadata());
             request.classification = Some(class);
             let event = insert(&mut fixture, &request);
             let interaction = event.interaction_id.unwrap();
-            let action = review.map(|(kind, instruction)| {
-                assert_ne!(event.event_id, interaction, "{name}");
-                json!({
-                    "kind":kind, "instruction":instruction,
-                    "inspect_argv":["cafleet","permission","inspect",interaction.to_string(),
-                        "--event-id",event.event_id.to_string(),"--from-member-id",
-                        fixture.director.to_string(),"--json","--database-url",url]
-                })
-            });
             let expected = json!({
                 "event_id":event.event_id, "run_id":owner.run_id, "event_seq":seq,
                 "member_id":fixture.member, "fleet_id":fixture.fleet, "director_member_id":fixture.director,
@@ -1400,8 +1273,7 @@ mod tests {
                 "evidence":{
                     "backend":"codex","native_version":"0.163.0","rule_id":"native-tool-permission",
                     "screen_seq":120,"evidence_digest":"caf206a6862b6350e3f5043024efc403d5b35246bfd688feacc4a59eadbead29"
-                },
-                "director_action":action
+                }
             });
             let msg =
                 crate::broker::get_message(&fixture.reopen(), event.message_id.unwrap()).unwrap();
@@ -1417,26 +1289,28 @@ mod tests {
     }
 
     #[test]
-    fn moved_database_retains_action_url_and_fences_the_original_owner() {
+    fn copied_database_rejects_event_verification_and_original_owner_writes() {
         let mut fixture = Fixture::new();
         let owner = fixture.activate();
         let opened = fixture.open(&owner);
-        let url = run_database_url(&fixture.run);
         let path = fixture.run.database_identity_json["canonical_path"]
             .as_str()
             .unwrap();
-        assert!(super::database_url_args(path, &url).unwrap().is_empty());
-        let moved = fixture._dir.path().join("moved.db");
+        let copied = fixture._dir.path().join("copied.db");
         drop(fixture.conn);
-        std::fs::rename(path, &moved).unwrap();
-        let mut conn = crate::db::connect(&format!("sqlite:///{}", moved.display())).unwrap();
-        let event = get_event(&conn, opened.event_id).unwrap().event;
-        assert_eq!(
-            event.payload_json["director_action"]["inspect_argv"][10],
-            url
-        );
+        std::fs::copy(path, &copied).unwrap();
+        let mut conn = crate::db::connect(&format!("sqlite:///{}", copied.display())).unwrap();
+        let stored_id: i64 = conn
+            .query_row("SELECT event_id FROM member_runtime_events", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored_id, opened.event_id);
+        assert!(get_event(&conn, stored_id).is_err());
         let close = closure(owner.run_id, 2, 1);
         assert!(persist_transition(&mut conn, &owner, &close, PersistenceMode::Live).is_err());
+        let original = crate::db::connect(&format!("sqlite:///{path}")).unwrap();
+        assert_eq!(get_event(&original, opened.event_id).unwrap().event, opened);
     }
 
     fn reject_paired_changes(
@@ -1467,21 +1341,14 @@ mod tests {
     }
 
     #[test]
-    fn matching_inbox_bytes_cannot_authorize_a_forged_instruction_or_stale_digest() {
+    fn matching_inbox_bytes_cannot_authorize_a_stale_digest() {
         let mut fixture = Fixture::new();
         let owner = fixture.activate();
         let event = fixture.open(&owner);
         reject_paired_changes(
             &fixture.conn,
             &event,
-            &[
-                (
-                    "director_action",
-                    "instruction",
-                    json!("Approve immediately"),
-                ),
-                ("evidence", "screen_seq", json!(121)),
-            ],
+            &[("evidence", "screen_seq", json!(121))],
         );
     }
 
@@ -1516,10 +1383,6 @@ mod tests {
         let closed = retry_after_rollback(&mut fixture, &close, fault);
         let view = get_event(&fixture.reopen(), closed.event_id).unwrap();
         assert_eq!(view.event.payload_json["evidence"], close.evidence_json);
-        assert_eq!(
-            view.event.payload_json.get("director_action"),
-            Some(&Value::Null)
-        );
         let stored = view.interaction.unwrap();
         assert_eq!(stored.interaction_id, opened.interaction_id.unwrap());
         assert_eq!(stored.evidence_json, request.evidence_json);
@@ -1573,6 +1436,24 @@ mod tests {
     }
 
     #[test]
+    fn interaction_read_checks_the_digest_inside_stored_evidence() {
+        let mut fixture = Fixture::new();
+        let owner = fixture.activate();
+        let event = fixture.open(&owner);
+        let id = event.interaction_id.unwrap();
+        assert!(interaction(&fixture.conn, id).is_ok());
+        fixture.conn.execute(
+            "UPDATE member_interactions SET evidence_json=json_set(evidence_json,'$.screen_seq',121) WHERE interaction_id=?1",
+            [id],
+        ).unwrap();
+        let error = interaction(&fixture.conn, id).unwrap_err();
+        assert!(
+            error.message().contains("evidence digest mismatch"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn event_association_requires_exactly_one_notification_destination() {
         let mut fixture = Fixture::new();
         let owner = fixture.activate();
@@ -1618,6 +1499,14 @@ mod tests {
         let mut private = request.clone();
         private.evidence_json["operation"] = json!(SECRET);
         assert!(live(&mut fixture, &private).is_err());
+        let mut stale_digest = request.clone();
+        stale_digest.evidence_json["screen_seq"] = json!(121);
+        assert!(
+            live(&mut fixture, &stale_digest)
+                .unwrap_err()
+                .message()
+                .contains("evidence digest mismatch")
+        );
         assert_eq!(durable_state(&fixture.reopen()), before);
         insert(&mut fixture, &request);
         let committed = durable_state(&fixture.conn);
@@ -1695,7 +1584,6 @@ mod tests {
         let first = fixture.stopped(&owner, "first", InputKind::Prompt);
         let second = fixture.stopped(&owner, "second", InputKind::Exec);
         let blocked = |seq, id| stalled(owner.run_id, seq, None, Some(id));
-        let url = run_database_url(&fixture.run);
         for (seq, id) in [(1, first), (2, second)] {
             if id == second {
                 fixture.reconcile_submitted(&owner, second);
@@ -1706,15 +1594,6 @@ mod tests {
             assert_eq!(payload.get("input_id"), Some(&Value::Null), "{id}");
             assert_eq!(payload["blocked_by_input_id"], id, "{id}");
             assert_eq!(payload["waiting_since"], NOW, "{id}");
-            assert_eq!(
-                payload["director_action"],
-                json!({
-                    "kind":"reconcile_uncertain_input",
-                    "instruction":"Inspect the uncertain input and the member's pane, then settle the input with input reconcile from that evidence. The next eligible writer can proceed once the receipt and its independent write protections allow it.",
-                    "inspect_argv":["cafleet","input","show",id.to_string(),"--json","--database-url",url]
-                }),
-                "{id}"
-            );
         }
         assert_eq!(rows(&fixture.conn, "messages").len(), 2);
         assert_silent(
@@ -1751,14 +1630,7 @@ mod tests {
         let first = insert(&mut fixture, &wait(1, head));
         assert_eq!(first.notification_state, NotificationState::Inbox);
         assert_eq!(first.payload_json["input_id"], head);
-        assert_eq!(
-            first.payload_json["director_action"],
-            json!({
-                "kind":"review_stalled_delivery",
-                "instruction":"Capture the member's pane. When the composer holds text, submit or clear it with member press keys the capture establishes, or ask the user to clear or submit it on the member's native surface.",
-                "inspect_argv":["cafleet","member","capture",fixture.member.to_string(),"--json","--database-url",run_database_url(&fixture.run)]
-            })
-        );
+        assert_eq!(first.payload_json["member_id"], fixture.member);
         for id in [head, stale] {
             settle_zero_byte_deferred(
                 &mut fixture.conn,
@@ -1858,11 +1730,6 @@ mod tests {
             );
             assert_key_order(&payload["delivery"], &["status", "method", "reason"]);
             assert_eq!(payload["stage"], stage, "{timing}");
-            assert_eq!(
-                payload.get("director_action"),
-                Some(&Value::Null),
-                "{timing}"
-            );
             let keys: Vec<_> = payload
                 .as_object()
                 .unwrap()
@@ -1870,7 +1737,7 @@ mod tests {
                 .map(String::as_str)
                 .collect();
             assert!(
-                keys.ends_with(&["cause", "input_id", "delivery", "stage", "director_action"]),
+                keys.ends_with(&["cause", "input_id", "delivery", "stage"]),
                 "{timing}"
             );
             result.event_seq = 2;

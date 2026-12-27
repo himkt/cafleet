@@ -29,6 +29,13 @@ def fixtureItem (items : List α) (index : Nat) : IO α :=
   | some item => pure item
   | none => throw <| IO.userError s!"review fixture is missing item {index}"
 
+def brokerMessage (id sender recipient : Nat) (body : String) (event : Option Nat) : String :=
+  Lean.Json.compress (Lean.Json.mkObj [("message", Lean.Json.mkObj [
+    ("message_id", Lean.toJson id), ("from_member_id", Lean.toJson sender),
+    ("to_member_id", Lean.toJson recipient), ("created_at", .str "2026-02-03T01:02:00+00:00"),
+    ("status_state", .str "sent"), ("status_timestamp", .str "2026-02-03T01:02:01+00:00"),
+    ("text", .str body), ("event_id", event.map Lean.toJson |>.getD .null)])])
+
 open Runner Runner.WriteBoundary in
 def recordedWriteReceipt (before : State) (turn : Runner.Turn)
     (binding : Binding) : IO WriteBoundary.Receipt := do

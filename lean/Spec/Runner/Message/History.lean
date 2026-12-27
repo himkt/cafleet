@@ -1,31 +1,19 @@
 import Spec.Runner.Message.Inactive
 import Spec.Runner.Message.ActiveStep
 import Spec.Runner.Message.LineageFresh
-import Spec.Runner.TimestampCoverage
 
 namespace Runner
 
-def MessageProjection.forHistory (key : RecipientKey) (turns : List Turn) (state : State) :
-    MessageProjection :=
+def MessageProjection.forHistory (key : RecipientKey) (state : State) : MessageProjection :=
   let owners := state.messages.flatMap (fun entry => [entry.owner, entry.afterOwner])
-  let wallTimes := turns.flatMap fun turn =>
-    turn.wallStamp :: (turn.previewWallStamps.toList.flatMap fun stamps =>
-      [stamps.reservation, stamps.attempt, stamps.completion])
-  { key, creationTimestamps := recipientTimestamps key.recipient turns
-    creationShift := 0
-    ownerGenerations := owners ++ [state.scenario.owner]
-    reservationTime := Queue.rank wallTimes 0
-    completionTime := Queue.rank wallTimes 0 }
+  { key, ownerGenerations := owners ++ [state.scenario.owner] }
 
 theorem Reachable.step_lineage (history : Reachable turns effects before)
     (transition : step before turn emitted after) (lineage : MessageLineage before)
     (fresh : MessageFresh before) : MessageLineage after ∧ MessageFresh after := by
-  let projection := MessageProjection.forHistory before.recipientKey (turns ++ [turn]) after
-  refine ⟨(history.active_supported projection transition rfl rfl lineage fresh ?_ ?_).2,
+  let projection := MessageProjection.forHistory before.recipientKey after
+  exact ⟨(history.active_supported projection transition rfl rfl lineage fresh).2,
     step_messageFresh fresh transition⟩
-  · exact history.recipient_covered_append before.scenario.recipient [turn]
-  · intro row member matching
-    exact recipientTimestamps_of_insert (List.mem_append_right turns (by simp)) member matching
 
 theorem Reachable.lineage (history : Reachable turns effects state) :
     MessageLineage state ∧ MessageFresh state := by
@@ -39,58 +27,38 @@ theorem Reachable.lineage (history : Reachable turns effects state) :
   reached.lineage.2
 
 theorem Reachable.message_advance (projection : MessageProjection)
-    (history : Reachable turns effects before) (transition : step before turn emitted after)
-    (domain : recipientTimestamps projection.key.recipient (turns ++ [turn]) ⊆ projection.creationTimestamps) :
+    (history : Reachable turns effects before) (transition : step before turn emitted after) :
     projection.Advance before after := by
   by_cases database : projection.key.database = before.scenario.owner.database
   · by_cases recipient : projection.key.recipient = before.scenario.recipient
     · obtain ⟨lineage, fresh⟩ := history.lineage
-      apply history.active_advance projection transition database recipient lineage fresh
-      · intro row member
-        apply domain
-        rw [recipient]
-        simp only [recipientTimestamps, List.flatMap_append, List.mem_append]
-        exact Or.inl (history.recipient_covered _ row member)
-      · intro row member addressed
-        apply domain
-        rw [recipient]
-        simp only [recipientTimestamps, List.flatMap_append, List.flatMap_singleton, List.mem_append]
-        exact Or.inr (List.mem_map_of_mem (List.mem_filter.mpr ⟨member, by simp [addressed]⟩))
+      exact history.active_advance projection transition database recipient lineage fresh
     · exact history.inactive_advance projection transition database (Ne.symm recipient)
   · exact history.foreign_advance projection transition database
 
-theorem Reachable.projected (projection : MessageProjection) (history : Reachable turns effects state)
-    (domain : recipientTimestamps projection.key.recipient turns ⊆ projection.creationTimestamps) :
+theorem Reachable.projected (projection : MessageProjection) (history : Reachable turns effects state) :
     projection.Valid state := by
   induction history with
   | initial created => exact projection.initial created
   | extend prior transition ih =>
-    apply (prior.message_advance projection transition domain).valid
-    apply ih
-    intro stamp present
-    apply domain
-    simp only [recipientTimestamps, List.flatMap_append]
-    exact List.mem_append_left _ present
+    exact (prior.message_advance projection transition).valid ih
 
 theorem Reachable.projected_prefix (history : Reachable turns effects state)
-    (key : RecipientKey) (suffix : List Turn) (final : State) :
-    (MessageProjection.forHistory key (turns ++ suffix) final).Valid state := by
-  apply history.projected
-  intro stamp present
-  simp only [MessageProjection.forHistory, recipientTimestamps, List.flatMap_append]
-  exact List.mem_append_left _ present
+    (key : RecipientKey) (final : State) :
+    (MessageProjection.forHistory key final).Valid state :=
+  history.projected (MessageProjection.forHistory key final)
 
 theorem message_projection (history : Reachable turns effects state) (key : RecipientKey) :
-    let projection := MessageProjection.forHistory key turns state
+    let projection := MessageProjection.forHistory key state
     Messaging.Reachable key.recipient.toNat (projection.events state)
       (projection.view state).rows (projection.view state).live :=
-  messaging_projection (history.projected (MessageProjection.forHistory key turns state) (fun _ h => h))
+  messaging_projection (history.projected (MessageProjection.forHistory key state))
 
 theorem message_attempt_count (history : Reachable turns effects state) (key : RecipientKey)
     (id : Int) (positive : 0 < id) :
     countAttempts (messageTarget key id) state.writes =
-      Messaging.attempts id.toNat ((MessageProjection.forHistory key turns state).events state) :=
-  messaging_attempt_count (history.projected (MessageProjection.forHistory key turns state) (fun _ h => h))
+      Messaging.attempts id.toNat ((MessageProjection.forHistory key state).events state) :=
+  messaging_attempt_count (history.projected (MessageProjection.forHistory key state))
     id positive
 
 theorem message_attempt_bound (history : Reachable turns effects state) (key : RecipientKey)

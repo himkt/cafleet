@@ -357,37 +357,17 @@ impl CurrentRequest {
 pub(super) fn inspection_association(
     conn: &Connection,
     run: &RunRecord,
-    input: &PermissionInspectInput,
+    input: &PermissionInspectRequest,
 ) -> Result<storage::RuntimeEventView> {
-    validate_inspection_identity(run, input)?;
     let view = storage::get_event(conn, input.event_id)?;
-    validate_current_event(conn, run, input, &view)?;
+    validate_inspection_association(conn, run, input, &view)?;
     Ok(view)
 }
 
 pub(super) fn validate_inspection_association(
     conn: &Connection,
     run: &RunRecord,
-    input: &PermissionInspectInput,
-    view: &storage::RuntimeEventView,
-) -> Result<()> {
-    validate_inspection_identity(run, input)?;
-    validate_current_event(conn, run, input, view)
-}
-
-fn validate_inspection_identity(run: &RunRecord, input: &PermissionInspectInput) -> Result<()> {
-    ensure(
-        input.event_id > 0
-            && input.interaction_id > 0
-            && input.director_member_id == run.director_member_id,
-        "permission inspection identity mismatch",
-    )
-}
-
-fn validate_current_event(
-    conn: &Connection,
-    run: &RunRecord,
-    input: &PermissionInspectInput,
+    input: &PermissionInspectRequest,
     view: &storage::RuntimeEventView,
 ) -> Result<()> {
     ensure(
@@ -455,7 +435,8 @@ enum InputPhase {
 }
 
 struct PermissionSelection {
-    request: PermissionRespondInput,
+    identity: ControlIdentity,
+    request: PermissionRespondRequest,
     binding: CurrentRequest,
     continuation: Option<ObservedContinuation>,
     gap_count: u64,
@@ -989,7 +970,7 @@ impl InputCoordinator {
     pub(super) fn inspect_received(
         &mut self,
         conn: &mut Connection,
-        input: PermissionInspectInput,
+        input: PermissionInspectRequest,
         live: (&ObservationController, &mut Transport),
         deadline: Instant,
     ) -> std::result::Result<InputControlReply, InputFailure> {
@@ -1428,6 +1409,7 @@ impl InputCoordinator {
             "the permission request changed more than once between answer stages",
         )?;
         let mut rebound = PermissionSelection {
+            identity: selection.identity.clone(),
             request: selection.request.clone(),
             binding: bound.clone(),
             continuation: None,
@@ -1506,6 +1488,7 @@ impl InputCoordinator {
         conn: &Connection,
         selection: &PermissionSelection,
     ) -> Result<()> {
+        selection.identity.validate(&self.run)?;
         let request = &selection.request;
         let view = inspection_association(conn, &self.run, &request.inspection())?;
         let interaction = view
@@ -1517,8 +1500,7 @@ impl InputCoordinator {
             interaction.episode_seq == bound.observed.episode_seq
                 && view.event.message_id == Some(bound.message_id)
                 && view.event.payload_json["evidence"]["rule_id"].as_str()
-                    == Some(bound.opening_rule_id.as_str())
-                && request.expected_owner_epoch == self.run.owner_epoch,
+                    == Some(bound.opening_rule_id.as_str()),
             "permission response current association changed",
         )?;
         let capability = selection.plan.capability();
@@ -1537,18 +1519,13 @@ impl InputCoordinator {
     fn validate_respond_identity(
         &self,
         request: &InputControlRequest,
-        input: &PermissionRespondInput,
+        input: &PermissionRespondRequest,
     ) -> Result<()> {
-        crate::runtime::input_client::validate_respond(input)?;
-        let mut expected = ControlIdentity::from_run(&self.run);
-        expected.owner_epoch = input.expected_owner_epoch;
-        ensure(
-            request.identity == expected && input.expected_run_id == self.run.run_id,
-            "permission response fixed identity mismatch",
-        )
+        input.validate()?;
+        request.identity.validate(&self.run)
     }
 
-    fn answered_refusal(&self, input: &PermissionRespondInput) -> Option<InputControlReply> {
+    fn answered_refusal(&self, input: &PermissionRespondRequest) -> Option<InputControlReply> {
         self.answered_interactions
             .contains(&input.interaction_id)
             .then(|| {
@@ -1588,7 +1565,6 @@ impl InputCoordinator {
             if let Some(reply) = self.answered_refusal(input) {
                 return Ok(Some(reply));
             }
-            request.identity.validate(&self.run)?;
             if let Some(reason) = self.permission_blocker(observation) {
                 return Err(error(format!("permission request is blocked: {reason}")));
             }
@@ -1634,6 +1610,7 @@ impl InputCoordinator {
                 };
             };
             let selection = Arc::new(PermissionSelection {
+                identity: request.identity.clone(),
                 request: input.clone(),
                 binding: binding.clone(),
                 continuation: None,
@@ -1678,14 +1655,14 @@ impl InputCoordinator {
 
     fn permission_reply(
         &self,
-        input: &PermissionRespondInput,
+        input: &PermissionRespondRequest,
         submission: SubmissionResult,
     ) -> PermissionResponseResult {
         PermissionResponseResult {
             submission,
             member_id: self.run.member_id,
             run_id: self.run.run_id,
-            owner_epoch: input.expected_owner_epoch,
+            owner_epoch: self.run.owner_epoch,
             interaction_id: input.interaction_id,
             event_id: input.event_id,
             key: input.key.clone(),
@@ -1694,7 +1671,7 @@ impl InputCoordinator {
 
     fn rejected_response(
         &self,
-        input: &PermissionRespondInput,
+        input: &PermissionRespondRequest,
         reason: impl Into<String>,
     ) -> PermissionResponseResult {
         self.zero_byte_response(input, SubmissionStatus::Rejected, reason)
@@ -1702,7 +1679,7 @@ impl InputCoordinator {
 
     fn zero_byte_response(
         &self,
-        input: &PermissionRespondInput,
+        input: &PermissionRespondRequest,
         status: SubmissionStatus,
         reason: impl Into<String>,
     ) -> PermissionResponseResult {
@@ -1738,7 +1715,7 @@ impl InputCoordinator {
     fn response_failure(
         &self,
         source: CafleetError,
-        input: &PermissionRespondInput,
+        input: &PermissionRespondRequest,
     ) -> InputFailure {
         self.run_failure(source, Some(input.interaction_id), None, None)
     }
@@ -8076,10 +8053,6 @@ mod tests {
                 assert_eq!(stalls.len(), 1);
                 assert_eq!(stalls[0]["blocked_by_input_id"], id);
                 assert!(stalls[0]["input_id"].is_null());
-                assert_eq!(
-                    stalls[0]["director_action"]["kind"],
-                    "reconcile_uncertain_input"
-                );
                 assert_eq!(row(&r, later).state, InputState::Ready);
                 assert_eq!(r.child.written, TEXT.as_bytes());
                 reconcile(
@@ -8188,10 +8161,9 @@ mod tests {
             ids: Opening,
             deadline: Instant,
         ) -> std::result::Result<PermissionInspection, InputFailure> {
-            let input = PermissionInspectInput {
+            let input = PermissionInspectRequest {
                 event_id: ids.0,
                 interaction_id: ids.1,
-                director_member_id: r.fixture.run.director_member_id,
             };
             let reply = r.coordinator.inspect_received(
                 &mut r.fixture.conn,
@@ -8220,19 +8192,16 @@ mod tests {
             view
         }
 
-        fn answer(view: &PermissionInspection, key: AnswerKey) -> PermissionRespondInput {
-            PermissionRespondInput {
+        fn answer(view: &PermissionInspection, key: AnswerKey) -> PermissionRespondRequest {
+            PermissionRespondRequest {
                 event_id: view.event_id,
                 interaction_id: view.interaction_id,
-                director_member_id: view.director_member_id,
-                expected_run_id: view.run_id,
-                expected_owner_epoch: view.owner_epoch,
                 request_token: view.request_token.clone().expect("tested answer"),
                 key,
             }
         }
 
-        fn respond(r: &mut Runner, input: &PermissionRespondInput) {
+        fn respond(r: &mut Runner, input: &PermissionRespondRequest) {
             assert!(r.replies.is_empty());
             quiet(r);
             r.submit(InputControlOperation::PermissionRespond(input.clone()));
@@ -8288,7 +8257,7 @@ mod tests {
             result
         }
 
-        fn refused(r: &mut Runner, input: &PermissionRespondInput) {
+        fn refused(r: &mut Runner, input: &PermissionRespondRequest) {
             let before = r.child.written.clone();
             respond(r, input);
             assert!(reply(r).is_err());
@@ -8296,7 +8265,7 @@ mod tests {
             no_receipts(r);
         }
 
-        fn rejected(r: &mut Runner, input: &PermissionRespondInput, reason: &str) {
+        fn rejected(r: &mut Runner, input: &PermissionRespondRequest, reason: &str) {
             let before = r.child.written.clone();
             respond(r, input);
             let result = response(r, SubmissionStatus::Rejected);
@@ -8309,7 +8278,7 @@ mod tests {
             open(r, inspection_fixture_form(PRIVATE, "synthetic-only"))
         }
 
-        fn allow(r: &mut Runner) -> PermissionRespondInput {
+        fn allow(r: &mut Runner) -> PermissionRespondRequest {
             let ids = permission(r);
             answer(&inspect(r, ids), AnswerKey::Decision(Allow))
         }
@@ -8441,8 +8410,27 @@ mod tests {
             let mut r = synthetic(PermissionScenario::Inspection);
             let ids = permission(&mut r);
             let input = answer(&inspect(&mut r, ids), AnswerKey::Decision(Allow));
+            quiet(&mut r);
+            let mut stale_owner = ControlIdentity::from_run(&r.fixture.run);
+            stale_owner.owner_epoch += 1;
+            let expires = r.clock.now() + Duration::from_secs(5);
+            r.submit_with_identity(
+                InputControlOperation::PermissionRespond(input.clone()),
+                expires,
+                stale_owner,
+            );
+            assert!(reply(&mut r).is_err());
+            assert!(r.child.written.is_empty());
+            no_receipts(&r);
             let mut stale = input.clone();
-            stale.expected_owner_epoch += 1;
+            stale.request_token.replace_range(
+                ..1,
+                if input.request_token.starts_with("a") {
+                    "b"
+                } else {
+                    "a"
+                },
+            );
             refused(&mut r, &stale);
             quiet(&mut r);
             let now = r.clock.now();
@@ -8558,9 +8546,10 @@ mod tests {
             )
             .unwrap();
             conn.execute(
-                "UPDATE member_interactions SET evidence_json=?2, evidence_digest=?3 WHERE interaction_id=?1",
-                rusqlite::params![ids.1, evidence.to_string(), evidence["evidence_digest"].as_str().unwrap()],
-            ).unwrap();
+                "UPDATE member_interactions SET evidence_json=?2 WHERE interaction_id=?1",
+                rusqlite::params![ids.1, evidence.to_string()],
+            )
+            .unwrap();
             let view = inspect(&mut r, ids);
             assert!(view.request_token.is_none());
             assert!(view.supported_decisions.is_empty() && view.supported_choices.is_empty());

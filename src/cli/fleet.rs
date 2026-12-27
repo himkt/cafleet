@@ -284,12 +284,16 @@ pub(crate) trait DeletionHost {
     fn close_pane(&mut self, placement: &Placement, deadline: Deadline)
     -> Result<(), CafleetError>;
     /// Restores the layout after the preceding `close_pane`.
-    fn restore_layout(&mut self) -> Result<(), CafleetError>;
+    fn restore_layout(
+        &mut self,
+        managed_panes: &[String],
+        director_pane: Option<&str>,
+    ) -> Result<(), CafleetError>;
 }
 
 pub(crate) struct MultiplexerDeletionHost<M> {
     mux: M,
-    closing: Option<(Box<dyn Multiplexer>, String)>,
+    closing: Option<(Box<dyn Multiplexer>, String, String)>,
 }
 
 impl<M: std::ops::Deref<Target: Multiplexer>> MultiplexerDeletionHost<M> {
@@ -310,17 +314,29 @@ impl<M: std::ops::Deref<Target: Multiplexer>> DeletionHost for MultiplexerDeleti
             .expect("deletion target has a concrete pane");
         let window = placement.concrete_window_id();
         let mux = self.mux.bounded(deadline);
-        mux.close_pane(pane)?;
-        self.closing = Some((mux, window.to_owned()));
+        if mux.name() != placement.backend || mux.server() != placement.mux_server {
+            return Err(CafleetError::App(format!(
+                "pane {pane} belongs to a different registered multiplexer server"
+            )));
+        }
+        mux.close_owned_pane(pane, &placement.mux_session, window)?;
+        self.closing = Some((mux, window.to_owned(), placement.mux_session.clone()));
         Ok(())
     }
 
-    fn restore_layout(&mut self) -> Result<(), CafleetError> {
-        let (mux, window) = self
+    fn restore_layout(
+        &mut self,
+        managed_panes: &[String],
+        director_pane: Option<&str>,
+    ) -> Result<(), CafleetError> {
+        let (mux, window, session) = self
             .closing
             .take()
             .expect("layout restoration follows a pane close");
-        Ok(mux.restore_after_close(&window)?)
+        if let Some(anchor) = managed_panes.first() {
+            mux.require_pane_context(anchor, &session, &window)?;
+        }
+        Ok(mux.restore_after_close(&window, managed_panes, director_pane)?)
     }
 }
 
@@ -352,8 +368,12 @@ impl DeletionHost for NativeFleetDeletionHost {
         self.host().close_pane(placement, deadline)
     }
 
-    fn restore_layout(&mut self) -> Result<(), CafleetError> {
-        self.host().restore_layout()
+    fn restore_layout(
+        &mut self,
+        managed_panes: &[String],
+        director_pane: Option<&str>,
+    ) -> Result<(), CafleetError> {
+        self.host().restore_layout(managed_panes, director_pane)
     }
 }
 
@@ -471,13 +491,49 @@ pub(crate) fn end_member(
             error.message()
         ))
     })?;
-    let warning = host.restore_layout().err().map(|error| {
-        format!(
-            "Member {member_id} was deregistered; optional layout restoration failed: {}",
-            error.message()
-        )
-    });
+    let warning = restore_member_window(conn, snapshot.fleet_id, &placement, host)
+        .err()
+        .map(|error| {
+            format!(
+                "Member {member_id} was deregistered. Layout restoration failed for window {}: {}",
+                placement.concrete_window_id(),
+                error.message()
+            )
+        });
     Ok((format!("{pane_id} (killed)"), warning))
+}
+
+fn restore_member_window(
+    conn: &Connection,
+    fleet_id: i64,
+    placement: &Placement,
+    host: &mut impl DeletionHost,
+) -> Result<(), CafleetError> {
+    let mut survivors = Vec::new();
+    let mut director_pane = None;
+    for member in broker::members::list_members(conn, fleet_id)? {
+        let survivor = member.placement;
+        if survivor.window_ordinal != placement.window_ordinal {
+            continue;
+        }
+        let Some(pane) = survivor.mux_pane_id.as_ref() else {
+            continue;
+        };
+        if survivor.concrete_window_id() != placement.concrete_window_id()
+            || survivor.mux_session != placement.mux_session
+            || survivor.mux_server != placement.mux_server
+            || survivor.backend != placement.backend
+        {
+            return Err(CafleetError::App(format!(
+                "surviving pane {pane} has a different registered window or multiplexer"
+            )));
+        }
+        if member.kind == crate::broker::MemberKind::Director {
+            director_pane = Some(pane.clone());
+        }
+        survivors.push(pane.clone());
+    }
+    host.restore_layout(&survivors, director_pane.as_deref())
 }
 
 /// Acquires the fleet layout lock for a deletion of `subject` ("member" or "fleet"), moving the
@@ -935,7 +991,7 @@ mod tests {
             Ok(())
         }
 
-        fn restore_layout(&mut self) -> AppResult<()> {
+        fn restore_layout(&mut self, _: &[String], _: Option<&str>) -> AppResult<()> {
             self.restorations += 1;
             Ok(())
         }
@@ -977,7 +1033,12 @@ mod tests {
         let binding = launch.bind(&mut conn);
         let fleet = binding.fleet_id;
         let director = binding.director_id;
-        let worker = register(&mut conn, fleet, "worker", Some("%6"));
+        let mut placement = crate::broker::members::test_support::placement(Some("%6"));
+        placement.mux_server = broker::director_placement(&conn, fleet).unwrap().mux_server;
+        let worker =
+            broker::members::test_support::register_member(&mut conn, fleet, "worker", &placement)
+                .unwrap()
+                .member_id;
         let head = broker::send_message(&mut conn, director, director, "head").unwrap();
         let next = broker::send_message(&mut conn, director, director, "next").unwrap();
         let reserved = "2026-12-19T00:00:01+00:00";
@@ -1392,7 +1453,7 @@ mod tests {
     mod create {
         use super::*;
         use crate::cli::test_support::isolated_cli_with;
-        use crate::multiplexer::{RunError, layout::ColumnSide, test_support::herdr_envelope};
+        use crate::multiplexer::{RunError, test_support::herdr_envelope};
         use crate::runtime::director_session::test_support::Launch;
         use crate::runtime::test_support::FixtureProcessTable;
         use rusqlite::ErrorCode::DatabaseBusy;
@@ -1573,7 +1634,6 @@ mod tests {
                 assert_eq!(bound.placement, *pane, "{backend:?}");
                 assert_eq!(pane.mux_window_name.as_deref(), Some(name), "{backend:?}");
                 assert_eq!(pane.window_ordinal, 0, "{backend:?}");
-                assert_eq!(pane.column_side, ColumnSide::Left, "{backend:?}");
                 assert_eq!(crate::output::format_fleet_create(&fleet), "2 director=2");
                 let mut placement = crate::output::json::placement(pane);
                 placement["mux_window_name"] = json!(name);

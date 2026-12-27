@@ -232,10 +232,10 @@ theorem runner_history {invocation : Runner.Scenario} {start : Runner.Checked.St
     {turns : List Runner.Checked.Turn} {observed : Runner.Observation}
     (accepted : Accepts (.runner invocation) (.runner start) (turns.map Turn.runner)
       (.runner observed)) :
-    ∃ final, Runner.Trace start.planning.runner (turns.map Prod.fst) observed.effects final ∧ World.Reachable final ∧
+    ∃ final, Runner.Trace start.runner (turns.map Prod.fst) observed.effects final ∧ World.Reachable final ∧
       observed.visible = final.visible ∧ observed.status = final.status := by
   obtain ⟨final, steps, reached, checked, visible, status⟩ := ((runner_iff ..).mp accepted).history
-  exact ⟨final.planning.runner, Runner.Planning.run_runner (Runner.Checked.run_checked checked).1,
+  exact ⟨final.runner, Runner.Planning.run_runner (Runner.Checked.run_checked checked).1,
     reached.runner, visible, status⟩
 
 theorem runner_rejects_changed_effects {invocation : Runner.Scenario} {start : Runner.Checked.State}

@@ -30,7 +30,6 @@ use clap::Args;
 use jiff::Timestamp;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::fmt::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -125,15 +124,6 @@ impl CheckStatus {
             Self::Error => "error",
         }
     }
-
-    fn terminal_label(self) -> (&'static str, u8) {
-        match self {
-            Self::Ok => ("OK", 32),
-            Self::Info => ("INFO", 36),
-            Self::Warn => ("WARN", 33),
-            Self::Error => ("ERROR", 31),
-        }
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -204,37 +194,6 @@ struct DoctorInputs<'a> {
     probe: &'a dyn SpawnProbe,
 }
 
-struct Report {
-    environment: Vec<Check>,
-    sessions: Vec<Check>,
-    backends: Vec<BackendReport>,
-}
-
-struct BackendReport {
-    agent: CodingAgent,
-    checks: Vec<Check>,
-}
-
-impl Report {
-    fn checks(&self) -> impl Iterator<Item = &Check> {
-        self.environment
-            .iter()
-            .chain(&self.sessions)
-            .chain(self.backends.iter().flat_map(|backend| &backend.checks))
-    }
-
-    fn has_errors(&self) -> bool {
-        self.checks()
-            .any(|check| check.status == CheckStatus::Error)
-    }
-}
-
-enum Presentation {
-    Flat,
-    Terminal { color: bool },
-    Json,
-}
-
 pub(crate) fn doctor(settings: &Settings, args: DoctorArgs) -> Result<(), CafleetError> {
     doctor_with(settings, args, &SystemProcessTable)
 }
@@ -249,26 +208,15 @@ fn doctor_with(
         settings,
         probe: &SystemProbe,
     });
-    let presentation = if args.json {
-        Presentation::Json
-    } else if cafleet_terminal::attached::is_terminal(&std::io::stdout()) {
-        Presentation::Terminal {
-            color: terminal_color(),
-        }
-    } else {
-        Presentation::Flat
-    };
-    crate::cli::write_output(&render(&report, presentation))?;
-    if report.has_errors() {
+    crate::cli::write_output(&render(&report, args.json))?;
+    if report
+        .iter()
+        .any(|check| check.status == CheckStatus::Error)
+    {
         Err(CafleetError::App("doctor found errors".into()))
     } else {
         Ok(())
     }
-}
-
-fn terminal_color() -> bool {
-    std::env::var("TERM").is_ok_and(|term| !term.is_empty() && term != "dumb")
-        && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
 }
 
 /// The `fleet create` verification without `--pane`, as doctor reports it.
@@ -329,12 +277,12 @@ fn read_caller_pane(
 }
 
 /// Runs every check, the member probes overlapping the backend checks; rows keep their order.
-fn gather(inputs: &DoctorInputs<'_>) -> Report {
+fn gather(inputs: &DoctorInputs<'_>) -> Vec<Check> {
     let backends = resolve_backends(inputs.probe);
     std::thread::scope(|scope| {
-        let mut environment = multiplexer_rows((inputs.caller)());
+        let mut checks = multiplexer_rows((inputs.caller)());
         let (database_check, runs, directors) = database(inputs.settings);
-        environment.push(database_check);
+        checks.push(database_check);
         let probes: Vec<_> = runs
             .into_iter()
             .map(|run| {
@@ -345,7 +293,6 @@ fn gather(inputs: &DoctorInputs<'_>) -> Report {
             })
             .collect();
         let backends = agent_checks(&backends);
-        let mut sessions = Vec::new();
         let now = Timestamp::now();
         let database_url = inputs
             .settings
@@ -353,14 +300,14 @@ fn gather(inputs: &DoctorInputs<'_>) -> Report {
             .then_some(inputs.settings.database_url.as_str());
         for probe in probes {
             let (run, probe) = probe.join().expect("a member probe thread completes");
-            sessions.push(member_runtime_check(
+            checks.push(member_runtime_check(
                 run.member_id,
                 &run,
                 &probe,
                 now,
                 database_url,
             ));
-            sessions.push(member_geometry_check(run.member_id, &run, &probe));
+            checks.push(member_geometry_check(run.member_id, &run, &probe));
             if let Some(message) = probe.message_delivery() {
                 let delivery = Delivery::new(
                     message,
@@ -368,7 +315,7 @@ fn gather(inputs: &DoctorInputs<'_>) -> Report {
                     inputs.settings,
                     &run.database_identity_json,
                 );
-                sessions.push(Check::new(
+                checks.push(Check::new(
                     format!("member.{}.delivery", run.member_id),
                     CheckStatus::Warn,
                     delivery.detail("reason"),
@@ -376,23 +323,19 @@ fn gather(inputs: &DoctorInputs<'_>) -> Report {
             }
         }
         for director in directors {
-            sessions.extend(director.checks(Timestamp::now, inputs.settings));
+            checks.extend(director.checks(Timestamp::now, inputs.settings));
         }
-        Report {
-            environment,
-            sessions,
-            backends,
-        }
+        checks.extend(backends);
+        checks
     })
 }
 
-fn render(report: &Report, presentation: Presentation) -> String {
-    match presentation {
-        Presentation::Json => serde_json::to_string(&report.checks().collect::<Vec<_>>())
-            .expect("doctor checks serialize"),
-        Presentation::Terminal { color } => render_terminal(report, color),
-        Presentation::Flat => report
-            .checks()
+fn render(checks: &[Check], json: bool) -> String {
+    if json {
+        serde_json::to_string(checks).expect("doctor checks serialize")
+    } else {
+        checks
+            .iter()
             .map(|check| {
                 format!(
                     "{} {}: {}",
@@ -402,45 +345,7 @@ fn render(report: &Report, presentation: Presentation) -> String {
                 )
             })
             .collect::<Vec<_>>()
-            .join("\n"),
-    }
-}
-
-fn render_terminal(report: &Report, color: bool) -> String {
-    let mut output = String::from("Environment");
-    append_terminal_checks(&mut output, &report.environment, "  ", color);
-    if !report.sessions.is_empty() {
-        output.push_str("\n\nSessions");
-        append_terminal_checks(&mut output, &report.sessions, "  ", color);
-    }
-    output.push_str("\n\nBackends");
-    let mut separator = "\n";
-    for backend in &report.backends {
-        write!(output, "{separator}  {}", backend.agent.name()).expect("write to String");
-        append_terminal_checks(&mut output, &backend.checks, "    ", color);
-        separator = "\n\n";
-    }
-    output
-}
-
-fn append_terminal_checks(output: &mut String, checks: &[Check], indent: &str, color: bool) {
-    for check in checks {
-        let (label, sgr) = check.status.terminal_label();
-        let padding = 5 - label.len();
-        write!(output, "\n{indent}").expect("write to String");
-        if color {
-            write!(output, "\x1b[{sgr}m{label}\x1b[0m").expect("write to String");
-        } else {
-            output.push_str(label);
-        }
-        write!(
-            output,
-            "{:padding$}  {}: {}",
-            "",
-            check.name,
-            escape(&check.detail)
-        )
-        .expect("write to String");
+            .join("\n")
     }
 }
 
@@ -993,7 +898,7 @@ fn member_geometry_check(member_id: i64, run: &RunRecord, probe: &ObservationPro
         Some(geometry) if geometry.below_minimum => (
             CheckStatus::Warn,
             format!(
-                "run={run_id} rows={} columns={} below the {} minimum {}x{}; previews shorten or hold until the pane grows",
+                "run={run_id} rows={} columns={} below the {} minimum {}x{}; notifications wait until the pane grows",
                 geometry.rows,
                 geometry.columns,
                 run.backend,
@@ -1024,7 +929,7 @@ fn director_geometry_check(
         (
             CheckStatus::Warn,
             format!(
-                "director={director_member_id} rows={} columns={} below the {backend} minimum {}x{}; Director previews shorten or hold until the pane grows",
+                "director={director_member_id} rows={} columns={} below the {backend} minimum {}x{}; Director notifications wait until the pane grows",
                 size.rows, size.cols, minimum.rows, minimum.cols
             ),
         )
@@ -1105,20 +1010,15 @@ fn installation_check(
     }
 }
 
-fn agent_checks(backends: &[Backend]) -> Vec<BackendReport> {
+fn agent_checks(backends: &[Backend]) -> Vec<Check> {
     std::thread::scope(|scope| {
         let probes: Vec<_> = backends
             .iter()
-            .map(|backend| {
-                scope.spawn(move || BackendReport {
-                    agent: backend.agent,
-                    checks: backend_checks(backend),
-                })
-            })
+            .map(|backend| scope.spawn(move || backend_checks(backend)))
             .collect();
         probes
             .into_iter()
-            .map(|probe| probe.join().expect("backend checks complete"))
+            .flat_map(|probe| probe.join().expect("backend checks complete"))
             .collect()
     })
 }
@@ -1734,61 +1634,6 @@ esac"#,
         serde_json::from_str(&doctor_process(path, DoctorFormat::Json, code, None)).unwrap()
     }
 
-    fn expected_terminal_report(checks: &[Value], color: bool) -> String {
-        use std::fmt::Write;
-
-        let mut report = String::from("Environment\n");
-        let append = |report: &mut String, row: &Value, indent: &str| {
-            let (label, padding, sgr) = match row["status"].as_str().unwrap() {
-                "ok" => ("OK", "   ", 32),
-                "info" => ("INFO", " ", 36),
-                "warn" => ("WARN", " ", 33),
-                "error" => ("ERROR", "", 31),
-                status => panic!("unexpected doctor status {status}"),
-            };
-            report.push_str(indent);
-            if color {
-                write!(report, "\x1b[{sgr}m{label}\x1b[0m").unwrap();
-            } else {
-                report.push_str(label);
-            }
-            let name = row["name"].as_str().unwrap();
-            let detail = row["detail"]
-                .as_str()
-                .unwrap()
-                .replace('\n', "\\n")
-                .replace('\r', "\\r");
-            writeln!(report, "{padding}  {name}: {detail}").unwrap();
-        };
-        for row in &checks[..3] {
-            append(&mut report, row, "  ");
-        }
-        let sessions = checks[3..].iter().take_while(|row| {
-            let name = row["name"].as_str().unwrap();
-            name.starts_with("member.") || name.starts_with("fleet.")
-        });
-        if sessions.clone().next().is_some() {
-            report.push_str("\nSessions\n");
-            for row in sessions {
-                append(&mut report, row, "  ");
-            }
-        }
-        report.push_str("\nBackends");
-        for agent in CodingAgent::all() {
-            writeln!(report, "\n  {}", agent.name()).unwrap();
-            for row in checks.iter().filter(|row| {
-                row["name"]
-                    .as_str()
-                    .unwrap()
-                    .split_once('.')
-                    .is_some_and(|(prefix, _)| prefix == agent.name())
-            }) {
-                append(&mut report, row, "    ");
-            }
-        }
-        report
-    }
-
     #[test]
     fn setup_and_doctor_refuse_incompatible_wal_without_disturbing_an_older_reader() {
         let wal = PriorVersionWal::new();
@@ -1865,7 +1710,7 @@ esac"#,
                 code,
                 case,
             );
-            assert_eq!(terminal, expected_terminal_report(&checks, false), "{case}");
+            assert_eq!(terminal, text, "{case}");
         }
     }
 
@@ -1955,10 +1800,7 @@ esac"#,
     }
 
     #[test]
-    fn doctor_terminal_preserves_session_guidance_and_applies_color_policy() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-
+    fn doctor_terminal_preserves_flat_session_guidance() {
         let mut fixture = Fixture::new();
         fixture.activate();
         let path = Path::new(fixture.conn.path().unwrap());
@@ -1993,42 +1835,13 @@ esac"#,
         );
         assert_eq!(terminal_json, json);
 
-        let invalid = OsStr::from_bytes(b"\xff");
-        for (case, term, no_color, color) in [
-            ("color", OsStr::new("xterm"), None, true),
-            (
-                "empty NO_COLOR",
-                OsStr::new("xterm"),
-                Some(OsStr::new("")),
-                true,
-            ),
-            (
-                "NO_COLOR opt-out",
-                OsStr::new("xterm"),
-                Some(OsStr::new("1")),
-                false,
-            ),
-            (
-                "invalid NO_COLOR",
-                OsStr::new("xterm"),
-                Some(invalid),
-                false,
-            ),
-            ("dumb TERM", OsStr::new("dumb"), None, false),
-            ("empty TERM", OsStr::new(""), None, false),
-            ("invalid TERM", invalid, None, false),
-        ] {
-            let mut command = doctor_command(path, DoctorFormat::Text, None);
-            command.env("TERM", term);
-            if let Some(no_color) = no_color {
-                command.env("NO_COLOR", no_color);
-            }
-            assert_eq!(
-                doctor_terminal(&mut command, 1, case),
-                expected_terminal_report(&checks, color),
-                "{case}"
-            );
-        }
+        let text = doctor_process(path, DoctorFormat::Text, 1, None);
+        let terminal_text = doctor_terminal(
+            doctor_command(path, DoctorFormat::Text, None).env("TERM", "xterm"),
+            1,
+            "text with color-capable terminal stdout",
+        );
+        assert_eq!(terminal_text, text);
     }
 
     #[test]

@@ -9,7 +9,7 @@ private def asset (path : List String) (body : String) : Release.Entry :=
 private def modes : List String := (Backend.choices .opencode).map Prod.fst
 
 private def releaseInputs : Release.Inputs := {
-  version := "0.45.0"
+  version := "0.46.0"
   schema := "CREATE TABLE cafleet_database(singleton_id INTEGER, cafleet_version TEXT);".toUTF8
   skills := .ok [asset ["cafleet", "SKILL.md"] "skill"]
   presets := .ok ([asset ["codex", "cafleet.rules"] "codex rules"] ++
@@ -24,13 +24,13 @@ private def environment : Config.Environment := [("HOME", "/review-home".toUTF8)
 
 private def currentFile : Storage.FileObservation := .existing
   ⟨.readable, .ok 1128351299, .ok [⟨.table, "cafleet_database"⟩, ⟨.table, "messages"⟩],
-    .ok (some (.text "0.45.0"))⟩
+    .ok (some (.text "0.46.0"))⟩
 
 private def emptyFile : Storage.FileObservation := .existing
   ⟨.readable, .ok 0, .ok [], .ok none⟩
 
 private def foreignFile : Storage.FileObservation := .existing
-  ⟨.readable, .ok 1128351299, .ok [⟨.table, "cafleet_database"⟩], .ok (some (.text "0.44.0"))⟩
+  ⟨.readable, .ok 1128351299, .ok [⟨.table, "cafleet_database"⟩], .ok (some (.text "0.45.0"))⟩
 
 private def currentDatabase : Cli.DatabaseEvidence := {
   path := dbPath, preflight := currentFile, opened := currentFile, initialized := currentFile
@@ -85,6 +85,18 @@ private def checkLiveOpenFailure : IO Unit := do
 
 #eval checkLiveOpenFailure
 
+private def checkOldDatabaseRefusal : IO Unit := do
+  let base := host { currentDatabase with preflight := foreignFile, opened := foreignFile }
+  let result := invoke ["message", "send", "--from-member-id", "2", "--to-member-id", "3", "ready"] base
+  expectExact "v0.46.0 refuses an explicit v0.45.0 database before mutating its history"
+    (result.exitCode, result.missingEvidence, commits result, result.storage.messages)
+    (1, none, [], base.common.rows.messages)
+  expectExact "version refusal leaves the existing database unopened for writes"
+    ((requests result).any fun request => request.1 == "open database" ||
+      request.1 == "begin SQLite transaction") false
+
+#eval checkOldDatabaseRefusal
+
 private def checkRawMessageRead : IO Unit := do
   let read (createdAt : Storage.Value) : Cli.DatabaseEvidence := { currentDatabase with
     messageReads := [(7, .ok (some [.integer 7, .integer 2, .integer 3, createdAt,
@@ -98,10 +110,73 @@ private def checkRawMessageRead : IO Unit := do
       ((requests corrupt).map Prod.fst |>.filter (fun name => name == "open database" || name == "read message"))
       ["open database", "read message"]
     let valid := invoke command (host (read (.text stamp.stamp)))
-    expectExact "message show: raw public columns ignore preview counters"
+    expectExact "message show: exact public row is readable"
       (valid.exitCode, valid.missingEvidence, valid.stderr.data, valid.stdout.isEmpty) (0, none, #[], false)
 
 #eval checkRawMessageRead
+
+private def checkMessageAssociation : IO Unit := do
+  let identity : Lifecycle.DatabaseIdentity := ⟨dbPath, "0123456789abcdef0123456789abcdef", ⟨1, 2⟩⟩
+  let nonce := String.ofList (List.replicate 64 'a')
+  let owner : Lifecycle.Ownership := ⟨identity, 9, 4, .runner, ⟨5, "runner"⟩, ⟨1, 6⟩, ⟨1, 7⟩, nonce⟩
+  let run : Events.Run := ⟨owner, 2, 1, 3, "codex", some "0.177.3", .running, none, none, none⟩
+  let context : Events.Context := ⟨owner, identity, .live, ⟨1, 1, 3, true, true, true⟩, [], ⟨27, 1, 7⟩⟩
+  let evidence ← succeed "message association lifecycle evidence"
+    (Events.lifecycleEvidence run "runner-lifecycle" 0)
+  let (durable, event, _) ← succeed "persist an event and its associated message"
+    (Events.persist ⟨run, [], [], [], []⟩ context ⟨9, 1, stamp.stamp, evidence, .exited (some 0) none⟩)
+  let read (body : String) (selected : Lifecycle.DatabaseIdentity) (runtime : List Events.State) :=
+    let base := host { currentDatabase with
+      identity := some selected
+      messageReads := [(7, .ok (some [.integer 7, .integer 2, .integer 3, .text stamp.stamp,
+        .text "queued", .text stamp.stamp, .text body]))] }
+    let rows := { base.common.rows with
+      fleets := [⟨1, "fleet", stamp.stamp, none, some 3, 0⟩]
+      members := [⟨2, 1, "worker", stamp.stamp, "active"⟩, ⟨3, 1, "director", stamp.stamp, "active"⟩]
+      messages := [{ sampleMessage with text := body, previewReservedAt := none }] }
+    invoke ["message", "show", "7", "--json"] { base with common := { base.common with runtime, rows } }
+  let expected (eventId : String) :=
+    "{\"message\":{\"message_id\":7,\"from_member_id\":2,\"to_member_id\":3,\"created_at\":\"" ++
+      stamp.stamp ++ "\",\"status_state\":\"queued\",\"status_timestamp\":\"" ++ stamp.stamp ++
+      "\",\"text\":" ++ Lean.Json.compress (.str event.payload) ++ ",\"event_id\":" ++ eventId ++ "}}\n"
+  for (runtime, eventId) in [([durable], "27"), ([], "null")] do
+    let result := read event.payload identity runtime
+    expectExact "message show: only the verified durable link supplies the final JSON field"
+      (result.exitCode, String.fromUTF8? result.stdout) (0, some (expected eventId))
+  for (body, selected) in [(event.payload ++ " ", identity),
+      (event.payload, { identity with instanceId := "fedcba9876543210fedcba9876543210" })] do
+    let result := read body selected [durable]
+    expectExact "message show: altered bytes or a copied database identity emit no record"
+      (result.exitCode, result.missingEvidence, result.stdout.isEmpty) (1, none, true)
+
+#eval checkMessageAssociation
+
+private def checkFlatDoctor : IO Unit := do
+  let checks : List Cli.Doctor.Check := [⟨"database", .ok, "/cafleet.db"⟩,
+    ⟨"codex.skills", .warn, "line one\r\nline two"⟩]
+  let text ← succeed "render flat doctor text" (Formatting.render (Cli.Doctor.render checks false))
+  expectExact "doctor lists checks in order and escapes line breaks in text"
+    (String.fromUTF8? text) (some "ok database: /cafleet.db\nwarn codex.skills: line one\\r\\nline two\n")
+  let json ← succeed "render flat doctor JSON" (Formatting.render (Cli.Doctor.render checks true))
+  expectExact "doctor JSON is the same ordered list of checks"
+    (String.fromUTF8? json)
+    (some (r#"[{"name":"database","status":"ok","detail":"/cafleet.db"},{"name":"codex.skills","status":"warn","detail":"line one\r\nline two"}]"# ++ "\n"))
+  let base := host { currentDatabase with preflight := foreignFile }
+  let run (terminal : Bool) :=
+    let common := { base.common with
+      environment := environment ++ [("TERM", "xterm-256color".toUTF8)]
+      stdoutTerminal := terminal }
+    invoke ["doctor"] { base with common }
+  let pipe := run false
+  let terminal := run true
+  expectExact "doctor writes the same bytes and error status to a terminal and a pipe"
+    (terminal.stdout.data, terminal.stderr.data, terminal.exitCode, terminal.missingEvidence)
+    (pipe.stdout.data, pipe.stderr.data, 1, none)
+  let output := String.fromUTF8Lossy terminal.stdout
+  expectExact "doctor output starts with the first flat check and contains no ANSI controls"
+    (output.startsWith "error multiplexer: ", output.contains '\x1b') (true, false)
+
+#eval checkFlatDoctor
 
 private def checkMessageStatementFailure : IO Unit := do
   let base := host currentDatabase
@@ -181,7 +256,7 @@ private def checkDirectorRetirement : IO Unit := do
   let reserved := "2026-02-03T01:02:10+00:00"
   let attempted := "2026-02-03T01:02:15+00:00"
   let placement : Storage.PlacementRow :=
-    ⟨2, "main", "/tmux", "tmux", "codex", 0, "left", some "@1", some "main", some "%5"⟩
+    ⟨2, "main", "/tmux", "tmux", "codex", 0, some "@1", some "main", some "%5"⟩
   let director : Storage.MemberRow := ⟨2, 1, "director", stamp.stamp, "active"⟩
   let livePlacement ← succeed "decode Director placement with its registered timestamp"
     ((Storage.decodePlacement director placement).mapError (fun cause => s!"{repr cause}"))
@@ -269,7 +344,7 @@ private def checkDirectorRetirement : IO Unit := do
     (early.completeEvidence, (requests early).countP (·.1 == "flock lock descriptor"), commits early)
     (false, 1, [])
   let worker : Storage.PlacementRow :=
-    { placement with member := 3, server := "/worker-mux", windowId := some "@2", paneId := some "%6" }
+    { placement with member := 3, paneId := some "%6" }
   let workerRows := { rows with placements := [placement, worker] }
   let late := invoke args { input with fleet := { delete := some {
     delete with finalRead := .fresh workerRows [] } } }
@@ -281,13 +356,20 @@ private def checkDirectorRetirement : IO Unit := do
   let workerLock ← succeed "worker pane lock path"
     (Multiplexer.Lock.path (.pane "tmux" "main" "%6") canonical)
   let closeArgv := ["tmux", "-S", "/tmux", "kill-pane", "-t", "%6"]
-  let restoreArgv := ["tmux", "-S", "/tmux", "list-panes", "-t", "@2", "-F", "#{pane_id}|#{pane_left}"]
+  let closeContext := ["tmux", "-S", "/tmux", "display-message", "-p", "-t", "%6",
+    "#{session_name}|#{window_id}|#{pane_id}"]
+  let contextArgv := ["tmux", "-S", "/tmux", "display-message", "-p", "-t", "%5",
+    "#{session_name}|#{window_id}|#{pane_id}"]
+  let restoreArgv := ["tmux", "-S", "/tmux", "list-panes", "-t", "@1", "-F",
+    "#{pane_id}|#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}|#{window_height}"]
   let observe argv raw : Multiplexer.HostObservation :=
     ⟨⟨argv, some 5000, true⟩, 0, .aggregate (.succeeded raw)⟩
   let cleanup : Cli.Fleet.MemberCleanup := {
     ownerProcess := .ok .absent, shutdown := .ok .confirmed, recovered := .ok .incomplete
-    close := [observe closeArgv ByteArray.empty], finalize := .ok ()
-    restore := [observe restoreArgv "%7|0\n".toUTF8] }
+    close := [observe closeContext "main|@1|%6\n".toUTF8, observe closeArgv ByteArray.empty]
+    finalize := .ok ()
+    restore := [observe contextArgv "main|@1|%5\n".toUTF8,
+      observe restoreArgv "%5|0|0|80|24|24\n".toUTF8] }
   let locks : List Cli.Fleet.LockObservation :=
     [⟨pane.filename, 0, .held 10, none⟩, ⟨workerLock.filename, 0, .held 12, none⟩]
   let deleteWithWorker := { delete with
@@ -330,11 +412,13 @@ private def checkDirectorRetirement : IO Unit := do
     ((requests partiallyDeleted).filter (fun entry =>
       entry.1 == "preflight fleet multiplexer" || entry.1 == "multiplexer command"))
     [("preflight fleet multiplexer", ["1", "tmux", "/tmux"]),
-      ("multiplexer command", closeArgv), ("multiplexer command", restoreArgv)]
+      ("multiplexer command", closeContext), ("multiplexer command", closeArgv), ("multiplexer command", contextArgv),
+      ("multiplexer command", restoreArgv)]
   let failedRestore : Multiplexer.HostObservation :=
     ⟨⟨restoreArgv, some 5000, true⟩, 0, .aggregate (.binaryNotFound "restore executable missing")⟩
   let warned := invoke args { workerInput with fleet := { delete := some {
-    deleteWithWorker with cleanup := [(3, { cleanup with restore := [failedRestore] })] } } }
+    deleteWithWorker with cleanup := [(3, { cleanup with
+      restore := [observe contextArgv "main|@1|%5\n".toUTF8, failedRestore] })] } } }
   expectExact "fleet delete: partial failure emits the restoration warning after restoring the signal mask"
     (warned.exitCode, warned.missingEvidence, commits warned, warned.effects.filterMap fun effect =>
       match effect with

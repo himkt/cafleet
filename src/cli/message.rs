@@ -61,15 +61,18 @@ pub(crate) fn run(conn: &mut Connection, command: MessageCommand) -> Result<(), 
             })?;
             emit(
                 json,
-                || crate::output::json::message_envelope(&message, false),
+                || crate::output::json::message_receipt(&message),
                 || format_message_sent(&message),
             )
         }
         MessageCommand::Show { message_id, json } => {
-            let message = broker::get_message(conn, message_id)?;
+            let tx = conn.transaction()?;
+            let message = broker::get_message(&tx, message_id)?;
+            let event_id = broker::runtime::verified_message_event_id(&tx, &message)?;
+            tx.commit()?;
             emit(
                 json,
-                || crate::output::json::message_envelope(&message, true),
+                || crate::output::json::message_show(&message, event_id),
                 || format_message(&message),
             )
         }
@@ -242,6 +245,7 @@ mod tests {
         receipt["message"]["status_state"] = serde_json::json!("sent");
         receipt["message"]["status_timestamp"] = serde_json::json!(stamp);
         receipt["message"]["text"] = serde_json::json!(body);
+        receipt["message"]["event_id"] = serde_json::Value::Null;
         assert_eq!(
             run(&[&show[..], &["--json"]].concat()),
             format!("{receipt}\n")
@@ -270,5 +274,82 @@ mod tests {
                 next.message_id, next.created_at
             )
         );
+    }
+
+    #[test]
+    fn show_resolves_the_event_link_in_the_selected_database_and_verifies_its_bytes() {
+        use crate::broker::runtime::test_support::Fixture;
+        use serde_json::{Value, json};
+
+        let mut bound = Fixture::new();
+        let owner = bound.activate();
+        let event = bound.open(&owner);
+        let message_id = event.message_id.unwrap();
+        let body = event.payload_json.to_string();
+        let mut ordinary = Fixture::new();
+        let lookalike = crate::broker::send_message(
+            &mut ordinary.conn,
+            ordinary.member,
+            ordinary.director,
+            &body,
+        )
+        .unwrap();
+        assert_eq!(lookalike.message_id, message_id);
+
+        let run = |fixture: &Fixture, command: &[&str]| {
+            let path = std::path::Path::new(fixture.conn.path().unwrap());
+            let (output, _) = isolated_cli_with(&Settings::for_database(path), command, &[], &[]);
+            output
+        };
+        let message_id_arg = message_id.to_string();
+        let show_message = ["message", "show", &message_id_arg, "--json"];
+        for (fixture, expected) in [(&bound, json!(event.event_id)), (&ordinary, Value::Null)] {
+            let output = run(fixture, &show_message);
+            assert!(output.status.success(), "{output:?}");
+            let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let message = &envelope["message"];
+            crate::broker::runtime::test_support::assert_key_order(
+                message,
+                &[
+                    "message_id",
+                    "from_member_id",
+                    "to_member_id",
+                    "created_at",
+                    "status_state",
+                    "status_timestamp",
+                    "text",
+                    "event_id",
+                ],
+            );
+            assert_eq!(message["message_id"], message_id);
+            assert_eq!(message["from_member_id"], fixture.member);
+            assert_eq!(message["to_member_id"], fixture.director);
+            assert_eq!(message["text"], body);
+            assert_eq!(message["event_id"], expected);
+        }
+
+        let event_id_arg = event.event_id.to_string();
+        let show_event = ["event", "show", &event_id_arg, "--json"];
+        let output = run(&bound, &show_event);
+        assert!(output.status.success(), "{output:?}");
+        let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(view["message_id"], message_id);
+        assert_eq!(view["event"], event.payload_json);
+        let output = run(&ordinary, &show_event);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+
+        bound
+            .conn
+            .execute(
+                "UPDATE messages SET text=text || ' ' WHERE message_id=?1",
+                [message_id],
+            )
+            .unwrap();
+        for command in [&show_message, &show_event] {
+            let output = run(&bound, command);
+            assert_eq!(output.status.code(), Some(1), "{command:?}: {output:?}");
+            assert!(output.stdout.is_empty(), "{command:?}: {output:?}");
+        }
     }
 }

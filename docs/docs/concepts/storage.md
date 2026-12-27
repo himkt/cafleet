@@ -4,7 +4,7 @@ Use one SQLite file for a fleet's registry and durable messages. The CLI accesse
 
 ## Backend
 
-The default path is `~/.local/share/cafleet/cafleet_<VERSION>.db`, where `<VERSION>` is the package version (the version field of `cafleet --version`, e.g. `0.31.1`). Pass `--database-url sqlite:///<path>` on a command to select another file. `<path>` is the plain file path after `sqlite:///`, so an absolute path takes four slashes (`sqlite:////srv/fleet.db`); SQLite URI forms are read as file names, and an empty path or `:memory:` is refused. A relative path resolves against the invoking working directory, and the selected file is then canonicalized for shared pane-lock identity. `member create` renders a non-default database into the spawn prompt's `DATABASE URL:` line, and the member passes that URL on every command; for a non-default database, a prompt without the `{database_url}` placeholder is refused ([database selection](https://github.com/himkt/cafleet/blob/main/SPEC.md#database-selection)).
+The default path is `~/.local/share/cafleet/cafleet_<VERSION>.db`, where `<VERSION>` is the package version (the version field of `cafleet --version`, e.g. `0.31.1`). Pass `--database-url sqlite:///<path>` on a command to select another file. `<path>` is the plain file path after `sqlite:///`, so an absolute path takes four slashes (`sqlite:////srv/fleet.db`); SQLite URI forms are read as file names, and an empty path or `:memory:` is refused. A relative path resolves against the invoking working directory, and the selected file is then canonicalized for shared pane-lock identity. `member create` writes the canonical URL into the generated `DATABASE URL` line and shell-quotes it in the generated `READY COMMAND`. Members pass that URL on subsequent commands. A URL containing CR or LF is refused before creation ([database selection](https://github.com/himkt/cafleet/blob/main/SPEC.md#database-selection)).
 
 Set `HOME` to a nonempty absolute UTF-8 path before running `setup`, even when selecting a database explicitly. Commands that only need a database can use an explicit path independently of `HOME`.
 
@@ -14,7 +14,7 @@ Connections enforce foreign keys and normally use `PRAGMA busy_timeout=5000`; PT
 
 ## Relational model
 
-Typed columns store every routing field and required enum. The [database schema](https://github.com/himkt/cafleet/blob/main/SPEC.md#8-database-schema) owns the table definitions. A missing required Director, placement, column or valid enum fails at the read boundary.
+Typed columns store every routing field and required enum. The [database schema](https://github.com/himkt/cafleet/blob/main/SPEC.md#8-database-schema) owns the table definitions. A missing required Director, placement field or valid enum fails at the read boundary.
 
 ## Schema management
 
@@ -38,7 +38,7 @@ Use a fresh database for each CAFleet version or incompatible development build.
 2. After upgrading, run `cafleet setup` once. It creates the version's `~/.local/share/cafleet/cafleet_<VERSION>.db` and installs the embedded assets; until then `cafleet doctor` reports the database as absent.
 3. Create your fleets anew.
 
-For an explicit `--database-url`, select a fresh path when running setup.
+For an explicit `--database-url`, select a fresh path when running setup. When moving from v0.45.0 to v0.46.0, use v0.45.0 to quiesce the old fleets and keep their database and artifacts for history. Use the v0.46.0 executable and its freshly installed assets to launch new sessions.
 
 ## Installed assets
 
@@ -52,4 +52,4 @@ Deregistration and fleet deletion retain message history while active query path
 
 Member runners keep a private runtime namespace beside the canonical database, separate for each database file and instance; replacing the database file at the same pathname fences old runners. The [runner boundary contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#runner-boundary-and-creation-transaction) owns paths, permissions, validation and runtime-record recovery.
 
-Terminal transport continues independently of database contention. Events become durable at SQLite commit, and a runner crash loses only transitions that had not committed. Event evidence stores no screen-derived text or hidden-text hash. The [storage pressure contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#storage-pressure-and-durability-boundary) defines bounded pressure and exclusive recovery.
+Terminal transport continues independently of database contention. Events become durable at SQLite commit, and a runner crash loses only transitions that had not committed. Event evidence stores no screen-derived text or hidden-text hash. Each interaction stores the digest within its evidence object. Authoritative reads validate canonical evidence and expose the validated digest in the interaction summary. The [storage pressure contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#storage-pressure-and-durability-boundary) defines bounded pressure and exclusive recovery.

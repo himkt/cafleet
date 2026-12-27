@@ -16,8 +16,6 @@ use crate::coding_agent::coding_agent;
 use crate::config::Settings;
 use crate::error::CafleetError;
 use crate::multiplexer::Multiplexer;
-use crate::multiplexer::layout::ColumnMember;
-use crate::multiplexer::layout::ColumnSide;
 use crate::multiplexer::layout::SlotChoice;
 use crate::multiplexer::layout::WindowOccupancy;
 use crate::multiplexer::layout::choose_slot;
@@ -44,7 +42,7 @@ use std::time::Duration;
 #[derive(Args)]
 #[group(required = true, multiple = false)]
 pub(crate) struct PromptArgs {
-    /// Inline spawn prompt (backend-neutral template). Exactly one of
+    /// Literal inline spawn prompt. Exactly one of
     /// PROMPT / --file.
     #[arg(value_name = "PROMPT")]
     prompt: Option<String>,
@@ -260,62 +258,82 @@ pub(crate) fn run(
     }
 }
 
-/// Reads occupancy from the registry and each scanned window's live height, stopping at the
-/// first window with a free slot.
 fn choose_member_slot(
     conn: &Connection,
     mux: &dyn Multiplexer,
     fleet_id: i64,
     director: &crate::broker::Placement,
-    creating: CodingAgent,
     database_url: Option<&str>,
 ) -> Result<SlotChoice, CafleetError> {
-    let multiplexer = crate::multiplexer::MuxBackend::parse(&director.backend)?;
+    let backend = crate::multiplexer::MuxBackend::parse(&director.backend)?;
     let director_pane = director
         .mux_pane_id
         .clone()
         .expect("the root Director placement records its pane");
-    let director_window = director.concrete_window_id().to_owned();
-    let last_window_ordinal = broker::members::last_window_ordinal(conn, fleet_id)?;
+    let director_window = director.concrete_window_id();
     let mut occupied = broker::members::concrete_occupancy(conn, fleet_id)?
         .into_iter()
         .peekable();
-    let director_members = match occupied.next_if(|window| window.window_ordinal == 0) {
-        Some(window) => window.right,
-        None => Vec::new(),
-    };
-    let director_occupancy = WindowOccupancy {
-        ordinal: 0,
-        height: mux.window_height(&director_window, std::slice::from_ref(&director_pane))?,
-        window_id: director_window,
-        window_name: director
+    let mut root = broker::members::OccupiedWindow {
+        window_ordinal: 0,
+        mux_window_id: director_window.to_owned(),
+        mux_window_name: director
             .mux_window_name
             .clone()
             .expect("a concrete placement records its window name"),
-        left: Vec::new(),
-        right: director_members,
-        director_pane: Some(director_pane),
+        panes: vec![director_pane.clone()],
     };
-    let overflow = occupied.map(|window| {
-        let height = mux
-            .window_height(&window.mux_window_id, &window.panes)
-            .map_err(|cause| unreadable_window(conn, fleet_id, &window, &cause, database_url))?;
-        Ok(WindowOccupancy {
-            ordinal: window.window_ordinal,
-            window_id: window.mux_window_id,
-            window_name: window.mux_window_name,
-            height,
-            left: window.left,
-            right: window.right,
-            director_pane: None,
-        })
+    if let Some(window) = occupied.next_if(|window| window.window_ordinal == 0) {
+        if window.mux_window_id != director_window {
+            let cause = crate::multiplexer::MultiplexerError::new(
+                "members of the Director window have a different registered window ID",
+            );
+            return Err(unreadable_window(
+                conn,
+                fleet_id,
+                &window,
+                &cause,
+                database_url,
+            ));
+        }
+        root.panes.extend(window.panes);
+    }
+    let director_session = director.mux_session.as_str();
+    let windows = std::iter::once(root).chain(occupied).map(|window| {
+        let director = (window.window_ordinal == 0).then_some(director_pane.as_str());
+        let read = || {
+            let layout =
+                mux.window_layout(director_session, &window.mux_window_id, &window.panes)?;
+            let shared = layout.shared(&window.panes)?;
+            let (left, right) = if shared {
+                (Vec::new(), Vec::new())
+            } else {
+                let columns = layout.columns(director)?;
+                (
+                    crate::multiplexer::layout::column_ids(&columns[0]),
+                    columns.get(1).map_or_else(Vec::new, |column| {
+                        crate::multiplexer::layout::column_ids(column)
+                    }),
+                )
+            };
+            Ok(WindowOccupancy {
+                ordinal: window.window_ordinal,
+                window_id: window.mux_window_id.clone(),
+                window_name: window.mux_window_name.clone(),
+                height: layout.area.height,
+                left,
+                right,
+                director_pane: director.map(str::to_owned),
+                shared,
+            })
+        };
+        read().map_err(|cause| unreadable_window(conn, fleet_id, &window, &cause, database_url))
     });
     choose_slot(
         fleet_id,
-        std::iter::once(Ok(director_occupancy)).chain(overflow),
-        last_window_ordinal,
-        creating,
-        multiplexer,
+        windows,
+        broker::members::last_window_ordinal(conn, fleet_id)?,
+        backend,
     )
 }
 
@@ -334,10 +352,18 @@ fn unreadable_window(
             .join(", "),
         Err(error) => return error,
     };
-    let cause = cause.to_string().lines().collect::<Vec<_>>().join("; ");
+    let cause = cause.to_string().lines().collect::<Vec<_>>().join(". ");
     let suffix = crate::cli::database_option(database_url);
+    let recovery = if members.is_empty() {
+        "Verify the Director anchor and restore the window to a supported layout, then retry."
+            .into()
+    } else {
+        format!(
+            "Restore the registered panes and supported layout or retire any manually closed member among {members} with 'cafleet member delete MEMBER_ID{suffix}', then retry."
+        )
+    };
     CafleetError::App(format!(
-        "window {} (ordinal {}) of fleet {fleet_id} cannot be read: {cause}. Its active members {members} may have lost their panes; run 'cafleet member delete MEMBER_ID{suffix}' for each, then retry.",
+        "window {} (ordinal {}) of fleet {fleet_id} cannot be verified: {cause}. {recovery}",
         window.mux_window_name, window.window_ordinal
     ))
 }
@@ -345,7 +371,6 @@ fn unreadable_window(
 struct SlotTarget {
     pane: crate::multiplexer::PaneTarget,
     window_ordinal: i64,
-    column_side: ColumnSide,
     window_name: String,
     advances_window_ordinal_from: Option<i64>,
 }
@@ -354,33 +379,18 @@ fn slot_target(slot: &SlotChoice, session: &str) -> SlotTarget {
     use crate::multiplexer::ColumnTarget;
     use crate::multiplexer::PaneTarget;
     match slot {
-        SlotChoice::Existing { window, side } => {
-            let panes = |members: &[ColumnMember]| {
-                members
-                    .iter()
-                    .map(|member| member.pane.clone())
-                    .collect::<Vec<_>>()
-            };
-            let (column_panes, other_panes) = match (side, &window.director_pane) {
-                (ColumnSide::Right, Some(director_pane)) => {
-                    (panes(&window.right), vec![director_pane.clone()])
-                }
-                (ColumnSide::Right, None) => (panes(&window.right), panes(&window.left)),
-                (ColumnSide::Left, _) => (panes(&window.left), panes(&window.right)),
-            };
-            SlotTarget {
-                pane: PaneTarget::Column(ColumnTarget {
-                    window_id: window.window_id.clone(),
-                    side: *side,
-                    column_panes,
-                    other_panes,
-                }),
-                window_ordinal: window.ordinal,
-                column_side: *side,
-                window_name: window.window_name.clone(),
-                advances_window_ordinal_from: None,
-            }
-        }
+        SlotChoice::Existing { window, side } => SlotTarget {
+            pane: PaneTarget::Column(ColumnTarget {
+                session: session.to_owned(),
+                window_id: window.window_id.clone(),
+                managed_panes: window.left.iter().chain(&window.right).cloned().collect(),
+                director_pane: window.director_pane.clone(),
+                split: window.split(*side),
+            }),
+            window_ordinal: window.ordinal,
+            window_name: window.window_name.clone(),
+            advances_window_ordinal_from: None,
+        },
         SlotChoice::NewWindow {
             ordinal,
             window_name,
@@ -390,7 +400,6 @@ fn slot_target(slot: &SlotChoice, session: &str) -> SlotTarget {
                 window_name: window_name.clone(),
             },
             window_ordinal: *ordinal,
-            column_side: ColumnSide::Left,
             window_name: window_name.clone(),
             advances_window_ordinal_from: Some(*ordinal - 1),
         },
@@ -454,7 +463,6 @@ fn create_guarded(
     if fleet.deleted_at.is_some() {
         return Err(CafleetError::App(format!("fleet {fleet_id} is deleted")));
     }
-    let director_id = fleet.director_member_id;
     let backend = match args.coding_agent {
         Some(agent) => agent,
         None => {
@@ -470,6 +478,12 @@ fn create_guarded(
     backend.validate_effort(effort)?;
     let policy = backend.resolve_policy(args.permission_mode.as_deref())?;
     let prompt_body = resolve_body(args.body.prompt.as_deref(), args.body.file.as_deref())?;
+    let identity = broker::runtime::database_identity(conn)?;
+    let canonical_path = identity["canonical_path"]
+        .as_str()
+        .expect("canonical database path");
+    let prompt_database_url =
+        spawn_database_url(canonical_path, &crate::config::default_database_url()?)?;
 
     use crate::runtime as runner;
     use std::time::Duration;
@@ -505,7 +519,6 @@ fn create_guarded(
         &*mux.bounded(crate::time::Deadline::until(deadline)),
         fleet_id,
         &director,
-        backend,
         explicit_database_url,
     )?;
     let target = slot_target(&slot, &director.mux_session);
@@ -515,24 +528,6 @@ fn create_guarded(
     let version = backend.probe_native_version(&executable, version_deadline);
     let native = crate::coding_agent::native_launch_identity(backend, version);
     *warning = native.warning;
-    let identity = broker::runtime::database_identity(conn)?;
-    let canonical_path = identity["canonical_path"]
-        .as_str()
-        .expect("canonical database path");
-    let prompt_database_url =
-        spawn_database_url(canonical_path, &crate::config::default_database_url()?)?;
-    let prompt = SpawnPrompt::parse(
-        &prompt_body,
-        fleet_id,
-        director_id,
-        agent_name,
-        &prompt_database_url,
-    )?;
-    if prompt_database_url != DEFAULT_DATABASE && !prompt.cites_database_url() {
-        return Err(CafleetError::App(
-            "the fleet database is not the default; the spawn prompt must include {database_url} so the member passes --database-url".into(),
-        ));
-    }
     let forwarded_config = backend.forwarded_config(&|name| SystemProbe.env_var(name))?;
     let next_run: i64 = conn.query_row(
         "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='member_runs'),0)+1",
@@ -559,7 +554,6 @@ fn create_guarded(
             backend: mux.name().into(),
             mux_session: director.mux_session.clone(),
             window_ordinal: target.window_ordinal,
-            column_side: target.column_side,
             coding_agent: agent_name.into(),
             mux_server: director.mux_server.clone(),
             pane: None,
@@ -573,8 +567,6 @@ fn create_guarded(
         launch_nonce,
         requested_mode: policy.requested_mode().map(str::to_owned),
         resolved_mode: policy.resolved_mode().to_owned(),
-        permission_argv_json: serde_json::to_value(policy.permission_argv())
-            .expect("string argv serializes"),
         native_version: native.native_version,
     };
     let cwd_text = cwd
@@ -599,7 +591,7 @@ fn create_guarded(
         |conn, pending| {
             let artifacts =
                 runner::RunArtifacts::create_with_deadline(conn, pending.run.run_id, deadline)?;
-            let prompt = prompt.render(pending.member.member_id);
+            let prompt = spawn_prompt(&pending.run, &prompt_database_url, &prompt_body);
             let argv = backend.launch_argv(
                 &executable,
                 &prompt,
@@ -1128,100 +1120,34 @@ fn capture(
 
 const DEFAULT_DATABASE: &str = "default";
 
-/// The `{database_url}` value: `default` when the fleet database is the default database,
-/// otherwise its canonical URL.
 fn spawn_database_url(canonical_path: &str, default_url: &str) -> Result<String, CafleetError> {
-    let url = crate::config::non_default_database_url(canonical_path, default_url)?;
-    Ok(url.unwrap_or_else(|| DEFAULT_DATABASE.to_owned()))
+    let Some(url) = crate::config::non_default_database_url(canonical_path, default_url)? else {
+        return Ok(DEFAULT_DATABASE.to_owned());
+    };
+    if url.contains(['\r', '\n']) {
+        return Err(CafleetError::App(
+            "the member startup database URL must fit on one line".into(),
+        ));
+    }
+    Ok(url)
 }
 
-const BRACE_HINT: &str = "Double literal braces ({{, }}) to keep them as text.";
-
-pub(crate) struct SpawnPrompt {
-    text: String,
-    member_offsets: Vec<usize>,
-    cites_database_url: bool,
-}
-
-impl SpawnPrompt {
-    pub(crate) fn parse(
-        mut body: &str,
-        fleet_id: i64,
-        director_member_id: i64,
-        coding_agent: &str,
-        database_url: &str,
-    ) -> Result<Self, CafleetError> {
-        let mut text = String::with_capacity(body.len());
-        let mut member_offsets = Vec::new();
-        let mut cites_database_url = false;
-        while let Some(index) = body.find(['{', '}']) {
-            text.push_str(&body[..index]);
-            let brace = &body[index..=index];
-            body = &body[index + 1..];
-            if let Some(rest) = body.strip_prefix(brace) {
-                text.push_str(brace);
-                body = rest;
-                continue;
-            }
-            if brace == "}" {
-                return Err(malformed("single '}' encountered outside a placeholder"));
-            }
-            let end = body
-                .find(['{', '}'])
-                .ok_or_else(|| malformed("expected '}' before end of string"))?;
-            if body.as_bytes()[end] == b'{' {
-                return Err(malformed("unexpected '{' in placeholder name"));
-            }
-            match &body[..end] {
-                "fleet_id" => text.push_str(&fleet_id.to_string()),
-                "member_id" => member_offsets.push(text.len()),
-                "director_member_id" => text.push_str(&director_member_id.to_string()),
-                "coding_agent" => text.push_str(coding_agent),
-                "database_url" => {
-                    cites_database_url = true;
-                    text.push_str(database_url);
-                }
-                key => {
-                    return Err(CafleetError::Usage(format!(
-                        "Unknown placeholder '{key}' in custom prompt. Supported \
-                         placeholders: {{fleet_id}}, {{member_id}}, \
-                         {{director_member_id}}, {{coding_agent}}, {{database_url}}. {BRACE_HINT}"
-                    )));
-                }
-            }
-            body = &body[end + 1..];
-        }
-        text.push_str(body);
-        Ok(Self {
-            text,
-            member_offsets,
-            cites_database_url,
-        })
+fn spawn_prompt(run: &broker::runtime::RunRecord, database_url: &str, body: &str) -> String {
+    let fleet_id = run.fleet_id;
+    let director_id = run.director_member_id;
+    let member_id = run.member_id;
+    let backend = &run.backend;
+    let mut ready = format!(
+        "cafleet message send --from-member-id {member_id} --to-member-id {director_id} \"ready\""
+    );
+    if database_url != DEFAULT_DATABASE {
+        let quoted = database_url.replace('\'', "'\\''");
+        ready.push_str(&format!(" --database-url '{quoted}'"));
     }
-
-    fn cites_database_url(&self) -> bool {
-        self.cites_database_url
-    }
-
-    pub(crate) fn render(self, member_id: i64) -> String {
-        if self.member_offsets.is_empty() {
-            return self.text;
-        }
-        let id = member_id.to_string();
-        let mut out = String::with_capacity(self.text.len() + self.member_offsets.len() * id.len());
-        let mut start = 0;
-        for offset in self.member_offsets {
-            out.push_str(&self.text[start..offset]);
-            out.push_str(&id);
-            start = offset;
-        }
-        out.push_str(&self.text[start..]);
-        out
-    }
-}
-
-fn malformed(detail: &str) -> CafleetError {
-    CafleetError::Usage(format!("Malformed custom prompt: {detail}. {BRACE_HINT}"))
+    format!(
+        "FLEET ID: {fleet_id}\nDIRECTOR MEMBER ID: {director_id}\nYOUR MEMBER ID: {member_id}\n\
+         CODING AGENT: {backend}\nDATABASE URL: {database_url}\nREADY COMMAND: {ready}\n\n{body}"
+    )
 }
 
 struct MemberCapture {
@@ -1262,7 +1188,9 @@ mod tests {
     use crate::broker::runtime::test_support::Fixture;
     use crate::cli::Command;
     use crate::cli::member::*;
-    use crate::cli::test_support::{expected_recovery, isolated_cli_with, parse_cli};
+    use crate::cli::test_support::{
+        expected_recovery, isolated_cli_args, isolated_cli_with, parse_cli,
+    };
     use crate::db::test_support::{initialized_file_conn, table_snapshot};
     use crate::multiplexer::{CommandRunner, RunError, TmuxMultiplexer};
     use crate::pane_lock::{LayoutLock, PaneLock};
@@ -1318,8 +1246,6 @@ mod tests {
 
     #[test]
     fn unreadable_window_delete_hint_targets_the_explicit_registry_with_overlapping_ids() {
-        use crate::multiplexer::layout::ColumnSide;
-
         let (_dir, mut conn, _, fleet, _, _) = fixture(Some("%9"));
         let (_other_dir, mut other, _, other_fleet, _, _) = fixture(Some("%9"));
         let add_overflow = |conn: &mut Connection, fleet| {
@@ -1328,14 +1254,7 @@ mod tests {
                 [fleet],
             )
             .unwrap();
-            register_in_slot(
-                conn,
-                fleet,
-                "overflow",
-                1,
-                ColumnSide::Left,
-                Some(("@7", "overflow", "%10")),
-            )
+            register_in_slot(conn, fleet, "overflow", 1, Some(("@7", "overflow", "%10")))
         };
         let worker = add_overflow(&mut conn, fleet);
         let other_worker = add_overflow(&mut other, other_fleet);
@@ -1346,10 +1265,11 @@ mod tests {
             "create",
             &format!("--fleet-id={fleet}"),
             "--name=next",
-            "{database_url}",
+            "Read the assigned role.",
         ];
         let tmux = r#"case " $* " in
-  *' display-message -p -t @1 '*) printf '25\n' ;;
+  *' list-panes -t @1 '*) printf '%%0|0|0|120|25|25\n' ;;
+  *' display-message -p -t %0 '*) printf 'main|@1|%%0\n' ;;
   *) exit 2 ;;
 esac"#;
         let (output, _) = isolated_cli_with(
@@ -1363,13 +1283,14 @@ esac"#;
         let words = recovery_args(
             &stderr,
             "cafleet member delete MEMBER_ID",
-            "' for each",
+            "', then retry",
             &explicit,
         );
         let worker = worker.to_string();
         let tmux = r#"case " $* " in
+  *' display-message -p -t %10 '*) printf 'main|@7|%%10\n' ;;
   *' kill-pane '*) exit 0 ;;
-  *' list-panes '*) printf '%%0|0\n' ;;
+  *' list-panes -t @7 '*) printf "can't find window: @7\n" >&2; exit 1 ;;
   *) exit 2 ;;
 esac"#;
         let (output, _) = isolated_cli_with(
@@ -1386,15 +1307,32 @@ esac"#;
 
     #[test]
     fn member_create_renders_identity_and_database_into_the_prompt_and_the_runner_argv() {
-        let dir = crate::runtime::test_support::short_tempdir();
-        let mut conn = initialized_file_conn(&dir);
-        let (fleet, _) = create_fleet_fixture(&mut conn, "member-environment");
+        member_startup_header(false);
+        member_startup_header(true);
+    }
+
+    fn member_startup_header(default_database: bool) {
+        let dir = tempfile::Builder::new()
+            .prefix("cf '")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let database_path = if default_database {
+            let parent = dir.path().join(".local/share/cafleet");
+            std::fs::create_dir_all(&parent).unwrap();
+            parent.join(format!("cafleet_{}.db", crate::cli::VERSION))
+        } else {
+            dir.path().join("broker.db")
+        };
+        let settings = Settings::for_database(&database_path);
+        let mut conn = crate::db::connect(&settings.database_url).unwrap();
+        crate::db::initialize(&mut conn, &settings.database_url).unwrap();
+        let (fleet, director) = create_fleet_fixture(&mut conn, "member-environment");
         let config = dir.path().to_str().unwrap();
         let copy = dir.path().join("descriptor-copy.json");
         let tmux = r#"printf '%s\n' "$*" >> "$CAFLEET_TEST_PANE_LOG"
 case " $* " in
-  *' #{window_height} '*) printf '120\n' ;;
-  *' display-message '*) printf 'main|@1|%%1\n' ;;
+  *' list-panes '*) printf '%%0|0|0|120|51|51\n' ;;
+  *' display-message -p -t %0 '*) printf 'main|@1|%%0\n' ;;
   *' split-window '*)
     while [ "$1" != --descriptor ]; do shift || exit 2; done
     /bin/cp "$2" "$CAFLEET_TEST_DESCRIPTOR_COPY"
@@ -1402,14 +1340,25 @@ case " $* " in
 esac"#;
         let create =
             format!("member create --fleet-id={fleet} --name=worker --model=sonnet --effort=high");
-        let launch = |body| {
-            let mut args = create.split_whitespace().collect::<Vec<_>>();
-            args.push(body);
-            let (output, calls) = isolated_cli_with(
-                &settings(&conn),
+        let body = "  雪 {member_id} {\"state\":\"ready\"}\n\n";
+        let body_path = dir.path().join("body.txt");
+        std::fs::write(&body_path, body).unwrap();
+        let launch = || {
+            let mut args = Vec::new();
+            if !default_database {
+                args.extend(["--database-url", settings.database_url.as_str()]);
+            }
+            args.extend(create.split_whitespace());
+            if default_database {
+                args.push(body);
+            } else {
+                args.extend(["--file", body_path.to_str().unwrap()]);
+            }
+            let (output, calls) = isolated_cli_args(
                 &args,
                 &[("tmux", tmux), ("claude", "exit 0")],
                 &[
+                    ("HOME", config),
                     ("TMUX_PANE", "%0"),
                     ("CLAUDE_CONFIG_DIR", config),
                     ("CAFLEET_TEST_DESCRIPTOR_COPY", copy.to_str().unwrap()),
@@ -1419,14 +1368,7 @@ esac"#;
             assert_eq!(output.status.code(), Some(1), "{stderr}");
             (stderr, calls)
         };
-        let before = table_snapshot(&conn, |_| true);
-        let (error, calls) = launch("escaped {{database_url}}");
-        assert!(error.contains("must include {database_url}"), "{error}");
-        assert!(!calls.contains("split-window"));
-        assert_eq!(table_snapshot(&conn, |_| true), before);
-        assert!(!dir.path().join(".cafleet-runs").exists());
-
-        let (error, calls) = launch("member {member_id} on {database_url}");
+        let (error, calls) = launch();
         assert!(
             error.contains("native version unavailable for claude"),
             "{error}"
@@ -1434,26 +1376,106 @@ esac"#;
         assert!(error.contains("runner pane spawn failed"), "{error}");
         let path = std::fs::canonicalize(conn.path().unwrap()).unwrap();
         let url = format!("sqlite:///{}", path.display());
-        let runner = format!(" --database-url {url} __member-run --descriptor ");
         assert!(
             calls
                 .lines()
-                .any(|s| s.contains(" split-window ") && s.contains(&runner))
+                .any(|s| s.contains(" split-window ") && s.contains(" __member-run --descriptor "))
         );
         let descriptor: crate::runtime::LaunchDescriptor =
             serde_json::from_slice(&std::fs::read(copy).unwrap()).unwrap();
         let id = descriptor.identity.member_id;
         let argv = descriptor.spawn.argv;
         let name = format!("{id} - worker");
-        let prompt = format!("member {id} on {url}");
+        let prompt = argv.last().unwrap();
+        let (header, actual_body) = prompt.split_once("\n\n").unwrap();
+        assert_eq!(actual_body.as_bytes(), body.as_bytes());
+        let ready = format!(
+            "cafleet message send --from-member-id {id} --to-member-id {director} \"ready\""
+        );
+        let quoted_url = url.replace('\'', "'\\''");
+        let (database_line, command_line) = if default_database {
+            ("default", ready)
+        } else {
+            (
+                url.as_str(),
+                format!("{ready} --database-url '{quoted_url}'"),
+            )
+        };
+        assert_eq!(
+            header,
+            format!(
+                "FLEET ID: {fleet}\nDIRECTOR MEMBER ID: {director}\nYOUR MEMBER ID: {id}\nCODING AGENT: claude\nDATABASE URL: {database_line}\nREADY COMMAND: {command_line}"
+            )
+        );
+        let command = header
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix("READY COMMAND: ")
+            .unwrap();
+        let expanded = std::process::Command::new("/bin/bash")
+            .args(["-c", &format!(r#"set -- {command}; printf '%s\000' "$@""#)])
+            .output()
+            .unwrap();
+        assert!(expanded.status.success(), "{command}");
+        let expanded = String::from_utf8(expanded.stdout).unwrap();
+        let words: Vec<_> = expanded.split_terminator('\0').collect();
+        if default_database {
+            assert_eq!(words.last(), Some(&"ready"));
+        } else {
+            assert_eq!(&words[words.len() - 2..], ["--database-url", &url]);
+        }
+        assert!(matches!(
+            parse_cli(&words[1..]).unwrap(),
+            Command::Message(_)
+        ));
         let suffix = [
-            "--name", &name, "--model", "sonnet", "--effort", "high", &prompt,
+            "--name", &name, "--model", "sonnet", "--effort", "high", prompt,
         ];
         assert_eq!(&argv[argv.len() - suffix.len()..], suffix);
         assert_eq!(
             descriptor.spawn.environment,
             [("CLAUDE_CONFIG_DIR".into(), config.into())]
         );
+    }
+
+    #[test]
+    fn member_create_rejects_line_breaks_in_a_non_default_database_path() {
+        let dir = crate::runtime::test_support::short_tempdir();
+        for basename in ["fleet\nname.db", "fleet\rname.db"] {
+            let settings = Settings::for_database(&dir.path().join(basename));
+            let mut conn = crate::db::connect(&settings.database_url).unwrap();
+            crate::db::initialize(&mut conn, &settings.database_url).unwrap();
+            let (fleet, _) = create_fleet_fixture(&mut conn, "newline-path");
+            let before = table_snapshot(&conn, |_| true);
+            let args = [
+                "member",
+                "create",
+                &format!("--fleet-id={fleet}"),
+                "--name=worker",
+                "literal body",
+            ];
+            let (output, calls) = isolated_cli_with(
+                &settings,
+                &args,
+                &[
+                    ("claude", "echo 2.1.350"),
+                    (
+                        "tmux",
+                        r#"case " $* " in
+  *' list-panes '*) printf '%%0|0|0|120|51|51\n' ;;
+  *) exit 2 ;;
+esac"#,
+                    ),
+                ],
+                &[],
+            );
+            let diagnostic = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(output.status.code(), Some(1), "{diagnostic}");
+            assert!(diagnostic.contains("database URL"), "{diagnostic}");
+            assert!(!calls.contains("split-window"));
+            assert_eq!(table_snapshot(&conn, |_| true), before);
+        }
     }
 
     #[test]
@@ -1502,7 +1524,6 @@ esac"#;
         let dir = crate::runtime::test_support::short_tempdir();
         let mut conn = initialized_file_conn(&dir);
         let (fleet, _) = create_fleet_fixture(&mut conn, "member-warning");
-        let before = table_snapshot(&conn, |_| true);
         let settings = settings(&conn);
         let probe = dir.path().join("version-probed");
         let proceed = dir.path().join("allow-version-to-return");
@@ -1512,13 +1533,20 @@ esac"#;
             dir.path(),
             "tmux",
             r#"case " $* " in
-  *' #{window_height} '*) printf '120\n' ;;
+  *' display-message -p -t %0 '*) printf 'main|@1|%%0\n' ;;
+  *' display-message -p -t %9 '*) printf 'main|@1|%%9\n' ;;
   *' split-window '*)
+    test "$CAFLEET_TEST_SPAWN_FAIL" != 1 || exit 2
     while [ "$1" != --descriptor ]; do shift || exit 2; done
     printf '%s\n' "$2" > "$CAFLEET_TEST_CREATE_PATH"
     printf '%%9\n' ;;
   *' select-pane '*) ;;
-  *' list-panes '*) printf '%%0|0\n%%9|60\n' ;;
+  *' list-panes '*)
+    if [ -s "$CAFLEET_TEST_CREATE_PATH" ]; then
+      printf '%%0|0|0|60|51|51\n%%9|61|0|59|51|51\n'
+    else
+      printf '%%0|0|0|120|51|51\n'
+    fi ;;
   *) exit 2 ;;
 esac"#,
         );
@@ -1566,11 +1594,7 @@ exec /bin/sleep 8"#,
             &format!("--fleet-id={fleet}"),
             "--name=worker",
             "--json",
-            if starts {
-                "selected {database_url}"
-            } else {
-                "missing database selector"
-            },
+            "Preserve this literal {body}.",
         ];
         let mut command = Process::new(std::env::current_exe().unwrap());
         command.env_clear();
@@ -1589,6 +1613,7 @@ exec /bin/sleep 8"#,
                 .env("HOME", dir.path())
                 .env("PATH", dir.path())
                 .env("CAFLEET_TEST_VERSION_PROBE", &probe)
+                .env("CAFLEET_TEST_SPAWN_FAIL", if starts { "0" } else { "1" })
                 .env("CAFLEET_TEST_CREATE_PATH", &descriptor_path)
                 .env(
                     "CAFLEET_TEST_ISOLATED_CLI",
@@ -1715,11 +1740,25 @@ exec /bin/sleep 8"#,
         if gate == CreationOutput::ClosedWarning {
             assert!(lines.is_empty());
         } else {
-            assert_eq!(lines.len(), if starts { 1 } else { 2 }, "{diagnostic}");
+            let (warning, remaining) = lines.split_first().expect("native version warning");
             assert!(
-                lines[0].contains("native version unavailable for claude"),
+                warning.contains("native version unavailable for claude"),
                 "{diagnostic}"
             );
+            if starts {
+                assert!(remaining.is_empty(), "{diagnostic}");
+            } else {
+                assert!(
+                    remaining[0].contains("runner pane spawn failed"),
+                    "{diagnostic}"
+                );
+                assert!(
+                    remaining
+                        .iter()
+                        .any(|line| line.contains("pane cleanup unconfirmed")),
+                    "{diagnostic}"
+                );
+            }
         }
         if let Some(run) = running {
             assert_eq!(status.code(), Some(0), "{diagnostic}");
@@ -1741,19 +1780,28 @@ exec /bin/sleep 8"#,
         } else {
             assert_eq!(status.code(), Some(1), "{diagnostic}");
             assert!(output.is_empty(), "{output}");
-            assert!(
-                lines[1].contains("must include {database_url}"),
-                "{diagnostic}"
-            );
-            assert_eq!(table_snapshot(&conn, |_| true), before);
+            let active_workers: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM members WHERE fleet_id=?1 AND name='worker' AND status!='deregistered'",
+                    [fleet],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(active_workers, 0);
         }
     }
 
     #[test]
-    fn member_create_validates_fleet_options_and_body_before_layout_and_placeholders() {
+    fn member_create_validates_fleet_options_and_body_before_layout() {
         let dir = crate::runtime::test_support::short_tempdir();
         let mut conn = initialized_file_conn(&dir);
         let (fleet, _) = create_fleet_fixture(&mut conn, "validation");
+        let fleet_arg = format!("--fleet-id={fleet}");
+        let base = ["member", "create", &fleet_arg, "--name=w"];
+        assert!(parse_cli(&base).is_err());
+        let mut both_sources = base.to_vec();
+        both_sources.extend(["inline body", "--file", "-"]);
+        assert!(parse_cli(&both_sources).is_err());
         let url = settings(&conn).database_url;
         let _held = LayoutLock::try_acquire(&url, fleet).unwrap().unwrap();
         let before = table_snapshot(&conn, |_| true);
@@ -1778,36 +1826,6 @@ exec /bin/sleep 8"#,
             assert!(err.message().contains(reason), "{reason}: {err}");
             assert_eq!(table_snapshot(&conn, |_| true), before, "{reason}");
             assert!(!dir.path().join(".cafleet-runs").exists(), "{reason}");
-        }
-    }
-
-    #[test]
-    fn spawn_database_url_identifies_the_default_file() {
-        let db = tempfile::NamedTempFile::new().unwrap();
-        let canonical = db.path().canonicalize().unwrap();
-        let path = canonical.to_str().unwrap();
-        let url = format!("sqlite:///{path}");
-        assert_eq!(spawn_database_url(path, &url).unwrap(), "default");
-    }
-
-    #[test]
-    fn spawn_placeholders_substitute_and_unescape() {
-        let cases = [
-            (
-                "FLEET ID: {fleet_id}\nYOUR MEMBER ID: {member_id}\n\
-                 DIRECTOR MEMBER ID: {director_member_id}\nCODING AGENT: {coding_agent}\n\
-                 DATABASE URL: {database_url}",
-                "FLEET ID: 3\nYOUR MEMBER ID: 14\nDIRECTOR MEMBER ID: 11\nCODING AGENT: claude\nDATABASE URL: default",
-            ),
-            ("雪{member_id}{member_id}🌱{{{member_id}}}", "雪1414🌱{14}"),
-            ("plain prompt, no braces", "plain prompt, no braces"),
-            ("keep {{fleet_id}} literal", "keep {fleet_id} literal"),
-            ("{{x}} and {fleet_id}", "{x} and 3"),
-        ];
-        for (body, expected) in cases {
-            let prompt = SpawnPrompt::parse(body, 3, 11, "claude", "default")
-                .unwrap_or_else(|error| panic!("{body}: {error}"));
-            assert_eq!(prompt.render(14), expected, "{body}");
         }
     }
 
@@ -1869,7 +1887,6 @@ exec /bin/sleep 8"#,
                     "mux_window_id",
                     "mux_window_name",
                     "window_ordinal",
-                    "column_side",
                     "mux_pane_id",
                     "coding_agent",
                     "created_at",
@@ -2003,7 +2020,7 @@ exec /bin/sleep 8"#,
             assert_eq!(read_fixture_request(&mut probe)["kind"], "health", "{verb}");
             probe
                 .write_all(&wire_frame(&json!({
-                    "protocol_version":2, "result":health(&fixture.run)
+                    "protocol_version":3, "result":health(&fixture.run)
                 })))
                 .unwrap();
             drop(probe);
@@ -2023,7 +2040,7 @@ exec /bin/sleep 8"#,
             }
             submission
                 .write_all(&wire_frame(&json!({
-                    "protocol_version":2, "error":"controlled runner reply"
+                    "protocol_version":3, "error":"controlled runner reply"
                 })))
                 .unwrap();
             let status = child
@@ -2326,8 +2343,6 @@ esac"#;
         (dir, conn, settings, fleet, director, worker)
     }
 
-    const CLOSE_SOCKET: &str = "/tmp/tmux-1000/default";
-
     struct CloseRunner {
         check: Box<dyn Fn()>,
         calls: Cell<usize>,
@@ -2345,15 +2360,58 @@ esac"#;
         }
 
         fn run(&self, argv: &[String]) -> Result<String, RunError> {
+            if argv[3] == "display-message" {
+                return match argv[6].as_str() {
+                    "%9" => Ok("main|@1|%9\n".into()),
+                    "%0" => Ok("main|@1|%0\n".into()),
+                    _ => panic!("unexpected pane identity read {argv:?}"),
+                };
+            }
             if argv[3] == "list-panes" {
                 (self.restore)();
-                return Ok("%0|0\n".into());
+                return Ok("%0|0|0|120|51|51\n".into());
             }
-            assert_eq!(argv, &["tmux", "-S", CLOSE_SOCKET, "kill-pane", "-t", "%9"]);
+            assert_eq!(&argv[3..], &["kill-pane", "-t", "%9"]);
             self.calls.set(self.calls.get() + 1);
             (self.check)();
             Ok(String::new())
         }
+    }
+
+    #[test]
+    fn deletion_refuses_a_moved_native_pane_and_retires_a_missing_one() {
+        let (_dir, conn, settings, fleet, _, member) = fixture(Some("%9"));
+        let stored = broker::members::active_member(&conn, member)
+            .unwrap()
+            .placement;
+        let argv = ["member", "delete", &member.to_string()];
+        let moved = r#"printf '%s\n' "$*" >> "$CAFLEET_TEST_PANE_LOG"
+case " $* " in
+  *' display-message -p -t %9 '*) printf 'main|@8|%%9\n' ;;
+  *) exit 2 ;;
+esac"#;
+        let (result, calls) = isolated_cli_with(&settings, &argv, &[("tmux", moved)], &[]);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(String::from_utf8(result.stderr).unwrap().contains("@1"));
+        assert!(!calls.contains("kill-pane"), "{calls}");
+        assert_eq!(
+            broker::members::active_member(&conn, member)
+                .unwrap()
+                .placement,
+            stored
+        );
+
+        let missing = r#"printf '%s\n' "$*" >> "$CAFLEET_TEST_PANE_LOG"
+case " $* " in
+  *' display-message -p -t %9 '*) printf '||\n' ;;
+  *' display-message -p -t %0 '*) printf 'main|@1|%%0\n' ;;
+  *' list-panes -t @1 '*) printf '%%0|0|0|120|51|51\n' ;;
+  *) exit 2 ;;
+esac"#;
+        let (result, calls) = isolated_cli_with(&settings, &argv, &[("tmux", missing)], &[]);
+        assert_eq!(result.status.code(), Some(0), "{result:?}");
+        assert!(!calls.contains("kill-pane"), "{calls}");
+        assert!(broker::get_member(&conn, member, fleet).unwrap().is_none());
     }
 
     #[test]
@@ -2381,6 +2439,7 @@ esac"#;
             };
             let mut locked = lock_member_deletion(&mut conn, &settings, worker, deadline).unwrap();
             let placement = locked.snapshot.placement.clone();
+            let socket = placement.mux_server.clone();
             assert_eq!(placement.mux_pane_id.as_deref(), Some("%9"));
             let url = settings.database_url.clone();
             let reader = crate::db::connect(&url).unwrap();
@@ -2408,7 +2467,7 @@ esac"#;
                     }
                 }),
             });
-            let mux = TmuxMultiplexer::for_server(runner.clone(), CLOSE_SOCKET);
+            let mux = TmuxMultiplexer::for_server(runner.clone(), &socket);
             assert_eq!(
                 close_member(&mut conn, &settings, worker, &mut locked, &mux, deadline).unwrap(),
                 "%9 (killed)"
@@ -2441,7 +2500,9 @@ esac"#;
             restore: Box::new(|| panic!("restoration requires committed deregistration")),
             check: Box::new(|| {}),
         });
-        let mux = TmuxMultiplexer::for_server(runner.clone(), CLOSE_SOCKET).bounded(deadline);
+        let mux =
+            TmuxMultiplexer::for_server(runner.clone(), &locked.snapshot.placement.mux_server)
+                .bounded(deadline);
         let error = close_member(&mut conn, &settings, worker, &mut locked, &*mux, deadline)
             .unwrap_err()
             .to_string();
@@ -2474,7 +2535,7 @@ esac"#;
         let deadline = Deadline::new();
         let mut locked = lock_member_deletion(conn, &settings, f.member, deadline).unwrap();
         let runner = crate::multiplexer::test_support::FakeRunner::with_binary("tmux");
-        let mux = TmuxMultiplexer::for_server(runner.clone(), CLOSE_SOCKET);
+        let mux = TmuxMultiplexer::for_server(runner.clone(), &placement.mux_server);
         let start = Instant::now();
         let err = close_member_within(conn, &settings, f.member, &mut locked, &mux, deadline, wait)
             .unwrap_err();
@@ -2520,10 +2581,51 @@ esac"#;
     }
 
     #[test]
-    fn slot_selection_keeps_geometry_probe_order_placement_and_window_name() {
-        use crate::multiplexer::layout::ColumnSide::{Left, Right};
-        use crate::multiplexer::test_support::FakeRunner;
-        use crate::multiplexer::{ColumnTarget, PaneTarget};
+    fn slot_selection_skips_a_shared_window_only_after_verifying_its_managed_panes() {
+        use crate::multiplexer::{ColumnSplit, PaneTarget};
+        use std::cell::RefCell;
+
+        struct GeometryRunner {
+            director_layout: &'static str,
+            first_overflow: &'static str,
+            windows_read: RefCell<Vec<String>>,
+        }
+
+        impl CommandRunner for GeometryRunner {
+            fn binary_exists(&self, name: &str) -> bool {
+                name == "tmux"
+            }
+
+            fn run_for(&self, argv: &[String], _: Duration) -> Result<String, RunError> {
+                self.run(argv)
+            }
+
+            fn run(&self, argv: &[String]) -> Result<String, RunError> {
+                let target = &argv[argv.iter().position(|arg| arg == "-t").unwrap() + 1];
+                let output = match argv[3].as_str() {
+                    "list-panes" => {
+                        self.windows_read.borrow_mut().push(target.clone());
+                        match target.as_str() {
+                            "@1" => self.director_layout,
+                            "@7" => self.first_overflow,
+                            "@9" => "%13|0|26|60|25|51\n%14|61|0|59|51|51\n%12|0|0|60|25|51\n",
+                            _ => panic!("unexpected layout target {argv:?}"),
+                        }
+                    }
+                    "display-message" => {
+                        let window = match target.as_str() {
+                            "%0" | "%2" => "@1",
+                            "%10" => "@7",
+                            "%12" | "%13" | "%14" => "@9",
+                            _ => panic!("unexpected identity target {argv:?}"),
+                        };
+                        return Ok(format!("main|{window}|{target}\n"));
+                    }
+                    _ => panic!("unexpected layout command {argv:?}"),
+                };
+                Ok(output.into())
+            }
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let mut conn = initialized_file_conn(&dir);
@@ -2533,101 +2635,68 @@ esac"#;
             [fleet],
         )
         .unwrap();
-        let inherited = "existing window";
-        conn.execute(
-            "UPDATE member_placements SET mux_window_name=?2 WHERE member_id=?1",
-            rusqlite::params![director_id, inherited],
-        )
-        .unwrap();
         let director = broker::members::active_member(&conn, director_id)
             .unwrap()
             .placement;
-        let mut add = |ordinal, window, side, pane| {
+        let mut add = |ordinal, window, pane| {
             let name = format!("cafleet-{fleet}-{ordinal}");
             let name = if ordinal == 0 { "main" } else { &name };
             let target = Some((window, name, pane));
-            register_in_slot(&mut conn, fleet, pane, ordinal, side, target)
+            register_in_slot(&mut conn, fleet, pane, ordinal, target)
         };
-        add(0, "@1", Right, "%2");
-        let first = add(1, "@7", Left, "%10");
-        let second = add(1, "@7", Right, "%11");
-        add(4, "@9", Left, "%12");
-        add(4, "@9", Left, "%13");
-        add(4, "@9", Right, "%14");
-        let choose = |heights: &[&str]| {
-            let runner = FakeRunner::with_binary("tmux");
-            for height in heights {
-                runner.respond(Ok((*height).into()));
-            }
-            let mux = TmuxMultiplexer::for_server(runner.clone(), CLOSE_SOCKET);
-            let result =
-                choose_member_slot(&conn, &mux, fleet, &director, CodingAgent::Claude, None);
-            let calls = runner.run_argvs();
-            assert_eq!(calls.len(), heights.len(), "{heights:?}");
-            for (call, window) in calls.into_iter().zip(["@1", "@7", "@9"]) {
-                let probe = format!(
-                    "tmux -S {CLOSE_SOCKET} display-message -p -t {window} #{{window_height}}"
-                );
-                assert_eq!(
-                    call,
-                    probe.split_whitespace().collect::<Vec<_>>(),
-                    "{heights:?}"
-                );
-            }
-            result.map(|slot| slot_target(&slot, &director.mux_session))
+        add(0, "@1", "%2");
+        add(1, "@7", "%10");
+        add(4, "@9", "%12");
+        add(4, "@9", "%13");
+        add(4, "@9", "%14");
+        let choose = |director_layout, first_overflow| {
+            let runner = Rc::new(GeometryRunner {
+                director_layout,
+                first_overflow,
+                windows_read: RefCell::new(Vec::new()),
+            });
+            let mux = TmuxMultiplexer::for_server(runner.clone(), &director.mux_server);
+            let result = choose_member_slot(&conn, &mux, fleet, &director, None);
+            let windows = runner.windows_read.take();
+            (
+                result.map(|slot| slot_target(&slot, &director.mux_session)),
+                windows,
+            )
         };
-        let left = vec!["%12".into(), "%13".into()];
-        let right = vec!["%14".into()];
-        for (height, side, column_panes, other_panes) in [
-            ("45", Left, left.clone(), right.clone()),
-            ("30", Right, right, left),
-        ] {
-            let target = choose(&["25", "20", height]).unwrap();
-            assert_eq!(target.window_ordinal, 4, "{height}");
-            assert_eq!(target.column_side, side, "{height}");
-            assert_eq!(target.window_name, format!("cafleet-{fleet}-4"), "{height}");
-            assert_eq!(target.advances_window_ordinal_from, None, "{height}");
-            let expected = ColumnTarget {
-                window_id: "@9".into(),
-                side,
-                column_panes,
-                other_panes,
-            };
-            assert_eq!(target.pane, PaneTarget::Column(expected), "{height}");
-        }
-        let new = choose(&["25", "20", "20"]).unwrap();
-        assert_eq!(new.advances_window_ordinal_from, Some(7));
-        assert_eq!((new.window_ordinal, new.column_side), (8, Left));
-        assert_eq!(
-            new.pane,
-            PaneTarget::NewWindow {
-                session: director.mux_session.clone(),
-                window_name: format!("cafleet-{fleet}-8"),
-            }
-        );
+        let busy_director = "%0|0|0|60|25|25\n%2|61|0|59|25|25\n";
+        let (selected, windows) = choose(busy_director, "%10|0|0|60|51|51\n%99|61|0|59|51|51\n");
+        assert_eq!(windows, ["@1", "@7", "@9"]);
+        let selected = selected.unwrap();
+        assert_eq!(selected.window_ordinal, 4);
+        assert_eq!(selected.window_name, format!("cafleet-{fleet}-4"));
+        assert_eq!(selected.advances_window_ordinal_from, None);
+        let PaneTarget::Column(mut column) = selected.pane else {
+            panic!("expected an existing overflow column");
+        };
+        assert_eq!(column.window_id, "@9");
+        assert_eq!(column.session, "main");
+        assert_eq!(column.split, ColumnSplit::Below("%14".into()));
+        column.managed_panes.sort();
+        assert_eq!(column.managed_panes, ["%12", "%13", "%14"]);
 
-        let fit = choose(&["30"]).unwrap();
-        assert_eq!(fit.window_ordinal, 0);
-        assert_eq!(fit.column_side, Right);
-        assert_eq!(fit.window_name, inherited);
-        let err = choose(&["25", ""]).err().unwrap().to_string();
+        let roomy_director = "%0|0|0|60|51|51\n%2|61|0|59|51|51\n";
+        let (selected, windows) = choose(roomy_director, "%99|0|0|120|51|51\n");
+        assert_eq!(windows, ["@1", "@7"]);
+        let error = selected.err().unwrap();
         assert!(
-            err.contains(&format!("window cafleet-{fleet}-1 (ordinal 1)")),
-            "{err}"
+            error.message().contains(&format!("cafleet-{fleet}-1")),
+            "{error}"
         );
+        assert!(error.message().contains("cafleet member delete"), "{error}");
+
+        let (selected, windows) = choose(roomy_director, "%10|0|0|120|20|51\n");
+        assert_eq!(windows, ["@1", "@7"]);
+        let error = selected.err().unwrap();
         assert!(
-            err.contains(&format!("active members {first}, {second}")),
-            "{err}"
-        );
-        conn.execute(
-            "UPDATE member_placements SET coding_agent='broken' WHERE member_id=?1",
-            [first],
-        )
-        .unwrap();
-        let err = choose(&[]).err().unwrap();
-        assert!(
-            err.message().contains("member_placements.coding_agent"),
-            "{err}"
+            error
+                .message()
+                .contains("unsupported full-height stack geometry"),
+            "{error}"
         );
     }
 
@@ -2640,7 +2709,7 @@ esac"#;
             "create",
             &fleet_flag,
             "--name=next",
-            "{database_url}",
+            "Read the assigned role.",
         ];
         let unexpected = r#"printf '%s\n' "$0 $*" >> "$CAFLEET_TEST_PANE_LOG"; exit 1"#;
         for (sql, expected) in [

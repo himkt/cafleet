@@ -126,7 +126,7 @@ impl RunnerLoop<'_> {
         let InputControlOperation::PermissionInspect(input) = &request.operation else {
             unreachable!("inspection receives an inspection operation");
         };
-        let input = input.clone();
+        let input = *input;
         let context = InputContext {
             run_id: Some(self.run.run_id),
             interaction_id: Some(input.interaction_id),
@@ -138,7 +138,7 @@ impl RunnerLoop<'_> {
     fn inspect_within_deadline(
         &mut self,
         request: &InputControlRequest,
-        input: PermissionInspectInput,
+        input: PermissionInspectRequest,
         admitted_at: Instant,
     ) -> Result<InputControlReply> {
         let deadline = input_deadline(request, admitted_at, self.native.clock)?;
@@ -873,7 +873,7 @@ struct RunnerLoop<'a> {
     handshake_deadline: Instant,
     clients: Vec<Client>,
     next_client: u64,
-    creator_connection: Option<u64>,
+    creator_connection: Option<(u64, &'a [String])>,
     started: bool,
     coordinator: Option<InputCoordinator>,
     turns: InputTurns,
@@ -945,7 +945,8 @@ impl RunnerLoop<'_> {
     }
 
     fn creator_lost(&self, client_id: u64) -> bool {
-        self.creator_connection == Some(client_id) && !self.started
+        self.creator_connection
+            .is_some_and(|(creator, _)| creator == client_id && !self.started)
     }
 
     fn serve_client(&mut self, index: usize) -> Result<Option<ShutdownDeadlines>> {
@@ -1073,7 +1074,16 @@ impl RunnerLoop<'_> {
         self.handshake_deadline = self
             .handshake_deadline
             .min(self.native.clock.now() + Duration::from_millis(remaining));
-        self.creator_connection = Some(client_id);
+        let backend = crate::coding_agent::coding_agent(&self.run.backend)
+            .ok_or_else(|| error("native spawn backend unavailable"))?;
+        let policy = backend.resolve_policy(self.run.requested_mode.as_deref())?;
+        ensure(
+            policy.resolved_mode() == self.run.resolved_mode,
+            "native spawn permission mode does not match the registered policy",
+        )?;
+        let permission_argv =
+            backend.spawn_permission_argv(&self.descriptor.spawn.argv, &policy)?;
+        self.creator_connection = Some((client_id, permission_argv));
         *accepted_startup = true;
         self.artifacts.remove_descriptor()?;
         serde_json::to_value(Prepared {
@@ -1084,8 +1094,11 @@ impl RunnerLoop<'_> {
     }
 
     fn start(&mut self, client_id: u64, pane: &str, accepted_startup: &mut bool) -> Result<Value> {
+        let prepared_creator = self
+            .creator_connection
+            .ok_or_else(|| error("start requires prepared creator connection"))?;
         ensure(
-            !self.started && self.creator_connection == Some(client_id),
+            !self.started && prepared_creator.0 == client_id,
             "start requires prepared creator connection",
         )?;
         *accepted_startup = true;
@@ -1119,6 +1132,7 @@ impl RunnerLoop<'_> {
                     &prepared,
                     &placement,
                     &self.descriptor.spawn,
+                    prepared_creator.1,
                     self.native.clock,
                 )?;
                 Some(placement)
@@ -1885,7 +1899,7 @@ pub(crate) mod test_support {
         pub(crate) fn exchange(&mut self, value: &Value) -> std::io::Result<Value> {
             let frame = self.exchange_frame(&wire_frame(value))?;
             let reply: Value = serde_json::from_slice(&frame[4..]).unwrap();
-            assert_eq!(reply["protocol_version"], 2);
+            assert_eq!(reply["protocol_version"], 3);
             assert!(
                 reply.get("result").is_some() ^ reply.get("error").is_some(),
                 "{reply}"
@@ -2040,6 +2054,38 @@ pub(crate) mod test_support {
         pub(crate) startup_deadline: Instant,
     }
 
+    pub(super) const NATIVE_SHELL: &str = r#"
+printf 'review-native-ready\n'
+while IFS= read -r line; do
+    case "$line" in
+        finish) exit 0 ;;
+        *) printf 'review-answer=%s\n' "$line" ;;
+    esac
+done
+"#;
+
+    fn native_argv(fixture: &Fixture, executable: &Path) -> Vec<String> {
+        let backend = crate::coding_agent::coding_agent(&fixture.run.backend).unwrap();
+        let policy = backend
+            .resolve_policy(fixture.run.requested_mode.as_deref())
+            .unwrap();
+        assert_eq!(policy.resolved_mode(), fixture.run.resolved_mode);
+        let mut argv = backend
+            .build_spawn_argv_with_policy("Fixture prompt.", "worker", None, None, &policy)
+            .unwrap();
+        argv[0] = executable.to_str().unwrap().into();
+        argv
+    }
+
+    pub(super) fn native_script(fixture: &Fixture, spec: &mut SpawnSpec, body: &str) {
+        let path = crate::coding_agent::test_support::executable_stub(
+            fixture._dir.path(),
+            "fixture-native",
+            body,
+        );
+        spec.argv = native_argv(fixture, &path);
+    }
+
     impl ServiceFixture {
         pub(crate) fn path(&self, name: impl AsRef<std::path::Path>) -> PathBuf {
             self.fixture._dir.path().join(name)
@@ -2113,12 +2159,12 @@ pub(crate) mod test_support {
                 .unwrap();
             let artifacts = fixture.artifacts();
             let mut spec = fixture.spec();
-            spec.argv = if missing_executable {
+            if missing_executable {
                 let missing = fixture._dir.path().join("missing-native-executable");
-                vec![missing.to_str().unwrap().into()]
+                spec.argv = native_argv(&fixture, &missing);
             } else {
-                vec!["/bin/sh".into(), "-c".into(), "printf 'review-native-ready\\n'; while IFS= read -r line; do case \"$line\" in finish) exit 0 ;; *) printf 'review-answer=%s\\n' \"$line\" ;; esac; done".into()]
-            };
+                native_script(&fixture, &mut spec, NATIVE_SHELL);
+            }
             configure(&mut fixture, &mut spec);
             artifacts
                 .write_descriptor(&LaunchDescriptor::new(&fixture.run, spec).unwrap())
@@ -2211,7 +2257,7 @@ pub(crate) mod test_support {
         }
 
         pub(crate) fn request(&self, kind: &str, identity: &ControlIdentity) -> Value {
-            json!({"protocol_version":2,"kind":kind,"identity":identity})
+            json!({"protocol_version":3,"kind":kind,"identity":identity})
         }
 
         pub(crate) fn prepare(&mut self) {
@@ -2391,13 +2437,21 @@ pub(crate) mod test_support {
             fixture.run = storage::get_run(&fixture.conn, fixture.run.run_id).unwrap();
             let config = fixture._dir.path().join("service-input-native.json");
             private_write(&config, &serde_json::to_vec(&expiration(until)).unwrap());
-            spec.argv = vec![
-                std::env::current_exe().unwrap().to_str().unwrap().into(),
-                "--exact".into(),
-                crate::runtime::service::tests::control_service::service_child_path().into(),
-                "--nocapture".into(),
-                "--test-threads=1".into(),
-            ];
+            native_script(
+                fixture,
+                spec,
+                r#"exec "$CAFLEET_TEST_NATIVE_LIBTEST" --exact "$CAFLEET_TEST_NATIVE_ENTRY" --nocapture --test-threads=1"#,
+            );
+            spec.environment.extend([
+                (
+                    "CAFLEET_TEST_NATIVE_LIBTEST".into(),
+                    std::env::current_exe().unwrap().to_str().unwrap().into(),
+                ),
+                (
+                    "CAFLEET_TEST_NATIVE_ENTRY".into(),
+                    crate::runtime::service::tests::control_service::service_child_path().into(),
+                ),
+            ]);
             spec.environment
                 .push((NATIVE_ENV.into(), config.to_str().unwrap().into()));
             ServiceConfiguration {
@@ -2414,7 +2468,7 @@ pub(crate) mod test_support {
             kind: InputKind,
             until: Instant,
         ) -> Value {
-            json!({"protocol_version":2,"kind":if kind==InputKind::Exec {"submit_exec"} else {"submit_prompt"},
+            json!({"protocol_version":3,"kind":if kind==InputKind::Exec {"submit_exec"} else {"submit_prompt"},
         "identity":fixture.prepared.as_ref().unwrap(),"expires_at_mono_ns":expiration(until),
         "operation_key":key,"literal":literal})
         }
@@ -2694,7 +2748,7 @@ pub(crate) mod test_support {
             fixture.run =
                 crate::broker::runtime::get_run(&fixture.conn, fixture.run.run_id).unwrap();
             let script = fixture._dir.path().join("owned-observation-process");
-            private_write(&script,b"#!/bin/sh\nif [ \"$1\" = --version ]; then printf '0.0.1-synthetic\\n'; exit 0; fi\n/usr/bin/touch \"$CAFLEET_REVIEW_NATIVE_START\"\nprintf 'review-native-ready\\n'\nwhile IFS= read -r line; do case \"$line\" in finish) exit 0 ;; form*) printf '\\033[2J\\033[19;1HSynthetic permission request\\r\\nOperation: write %s.txt\\r\\n> Allow once\\r\\n  Deny once\\r\\nRequest form: synthetic-only\\r\\nSelection: ' \"$line\" ;; transient) printf '\\033[2J\\033[19;1HSynthetic permission request\\r\\nOperation: write transient.txt\\r\\n> Allow once\\r\\n  Deny once\\r\\nRequest form: synthetic-only\\r\\nSelection: \\033[2J\\033[Hworking' ;; *) printf 'review-answer=%s\\n' \"$line\" ;; esac; done\n");
+            private_write(&script,b"#!/bin/sh\nif [ \"$1\" = --version ]; then printf '0.0.1-synthetic\\n'; exit 0; fi\nif [ -n \"$CAFLEET_REVIEW_NATIVE_ARGV\" ]; then printf \"%s\\n\" \"$@\" > \"$CAFLEET_REVIEW_NATIVE_ARGV\"; fi\n/usr/bin/touch \"$CAFLEET_REVIEW_NATIVE_START\"\nprintf 'review-native-ready\\n'\nwhile IFS= read -r line; do case \"$line\" in finish) exit 0 ;; form*) printf '\\033[2J\\033[19;1HSynthetic permission request\\r\\nOperation: write %s.txt\\r\\n> Allow once\\r\\n  Deny once\\r\\nRequest form: synthetic-only\\r\\nSelection: ' \"$line\" ;; transient) printf '\\033[2J\\033[19;1HSynthetic permission request\\r\\nOperation: write transient.txt\\r\\n> Allow once\\r\\n  Deny once\\r\\nRequest form: synthetic-only\\r\\nSelection: \\033[2J\\033[Hworking' ;; *) printf 'review-answer=%s\\n' \"$line\" ;; esac; done\n");
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
             spec.argv = vec![
                 script.to_str().unwrap().into(),
@@ -3754,8 +3808,21 @@ pub(crate) mod test_support {
                 operation: InputControlOperation,
                 expires: Instant,
             ) {
+                self.submit_with_identity(
+                    operation,
+                    expires,
+                    ControlIdentity::from_run(&self.fixture.run),
+                );
+            }
+
+            pub(in crate::runtime) fn submit_with_identity(
+                &mut self,
+                operation: InputControlOperation,
+                expires: Instant,
+                identity: ControlIdentity,
+            ) {
                 let request = InputControlRequest {
-                    identity: ControlIdentity::from_run(&self.fixture.run),
+                    identity,
                     expires_at_mono_ns: InputExpiration::capture(expires, self.clock.as_ref())
                         .unwrap()
                         .monotonic_ns(),
@@ -3783,10 +3850,7 @@ pub(crate) mod test_support {
 
             pub(crate) fn message_line(&self, body: &str) -> String {
                 let message = self.message(body);
-                format!(
-                    "[cafleet #{} from #{}] resume your work if something was running | body: {body}",
-                    message.message_id, message.from_member_id,
-                )
+                crate::runtime::preview::test_support::fetch_literal(&message)
             }
 
             pub(crate) fn message(&self, body: &str) -> crate::broker::MessageRecord {
@@ -4166,6 +4230,104 @@ mod tests {
         }
 
         #[test]
+        fn control_prepare_and_start_use_the_registered_backend_launch_policy() {
+            use crate::coding_agent::CodingAgent::{Claude, Opencode};
+            for backend in [Claude, Opencode] {
+                let mut expected = Vec::new();
+                let mut fixture = ServiceFixture::configured(false, |fixture, spec| {
+                    let policy = backend.resolve_policy(None).unwrap();
+                    fixture
+                        .conn
+                        .execute(
+                            "UPDATE member_runs SET backend=?1,resolved_mode=?2 WHERE run_id=?3",
+                            rusqlite::params![
+                                backend.name(),
+                                policy.resolved_mode(),
+                                fixture.run.run_id
+                            ],
+                        )
+                        .unwrap();
+                    fixture
+                        .conn
+                        .execute(
+                            "UPDATE member_placements SET coding_agent=?1 WHERE member_id=?2",
+                            rusqlite::params![backend.name(), fixture.run.member_id],
+                        )
+                        .unwrap();
+                    fixture.run = storage::get_run(&fixture.conn, fixture.run.run_id).unwrap();
+                    native_script(
+                        fixture,
+                        spec,
+                        &format!("printf '%s\\n' \"$@\" > native-argv\n{NATIVE_SHELL}"),
+                    );
+                    expected.extend_from_slice(&spec.argv[1..]);
+                });
+                let started = fixture.start_running();
+                assert_eq!(
+                    fixture.run().child_pid,
+                    Some(started.child.pid),
+                    "{backend:?}"
+                );
+                let argv = std::fs::read_to_string(fixture.path("native-argv")).unwrap();
+                assert!(
+                    argv.lines().eq(expected.iter().map(String::as_str)),
+                    "{backend:?}"
+                );
+                fixture.finish();
+            }
+        }
+
+        #[test]
+        fn control_prepare_rejects_a_mismatched_native_permission_policy_before_spawn() {
+            let mut fixture = ServiceFixture::configured(false, |fixture, spec| {
+                let backend = crate::coding_agent::CodingAgent::Codex;
+                let wrong = backend.resolve_policy(Some("never")).unwrap();
+                assert_eq!(fixture.run.backend, backend.name());
+                assert_ne!(fixture.run.resolved_mode, wrong.resolved_mode());
+                let executable = fixture._dir.path().join("native-marker");
+                crate::coding_agent::test_support::executable_stub(
+                    fixture._dir.path(),
+                    "native-marker",
+                    r#"/usr/bin/touch "$CAFLEET_TEST_NATIVE_MARKER""#,
+                );
+                spec.argv = backend
+                    .build_spawn_argv_with_policy("literal body", "", None, None, &wrong)
+                    .unwrap();
+                spec.argv[0] = executable.to_str().unwrap().into();
+                spec.environment.push((
+                    "CAFLEET_TEST_NATIVE_MARKER".into(),
+                    fixture
+                        ._dir
+                        .path()
+                        .join("native-spawned")
+                        .to_str()
+                        .unwrap()
+                        .into(),
+                ));
+            });
+            let mut request =
+                fixture.request("prepare", &ControlIdentity::from_run(&fixture.fixture.run));
+            request["remaining_ms"] = json!(9000);
+            let reply = fixture
+                .creator
+                .as_mut()
+                .unwrap()
+                .exchange(&request)
+                .unwrap();
+            assert!(
+                reply["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("permission")),
+                "{reply}"
+            );
+            assert!(reply.get("result").is_none(), "{reply}");
+            let run = fixture.run();
+            assert_ne!(run.status, RunStatus::Prepared);
+            assert_eq!(run.child_pid, None);
+            assert!(!fixture.path("native-spawned").exists());
+        }
+
+        #[test]
         fn control_startup_failure_keeps_published_placement_without_a_child() {
             for (name, wrong_pane) in [("creator disconnect", false), ("wrong pane", true)] {
                 let mut fixture = ServiceFixture::new(false);
@@ -4351,7 +4513,7 @@ mod tests {
                 let literal = "SERVICE_R2_PRIVATE_LITERAL_λ";
                 let value = request(fixture, key, literal, InputKind::Prompt, until);
                 for (field, legacy_value) in [
-                    ("protocol_version", json!(1)),
+                    ("protocol_version", json!(2)),
                     ("input_kind", json!("prompt")),
                 ] {
                     let mut legacy = value.clone();
@@ -4515,8 +4677,8 @@ mod tests {
                 exit 23
             "#;
             for (name, requested) in [("native exit", false), ("termination request", true)] {
-                let mut fixture = ServiceFixture::configured(false, |_, spec| {
-                    spec.argv = vec!["/bin/sh".into(), "-c".into(), NATIVE.into()];
+                let mut fixture = ServiceFixture::configured(false, |fixture, spec| {
+                    native_script(fixture, spec, NATIVE);
                 });
                 let started = fixture.start_running();
                 fixture.resize(3, 20);
@@ -4652,7 +4814,7 @@ mod tests {
                     .input_id
                     .expect("queued cancellation receipt");
                     let reconcile = json!({
-                        "protocol_version":2,
+                        "protocol_version":3,
                         "kind":"receipt",
                         "identity":fixture.prepared.as_ref().unwrap(),
                         "expires_at_mono_ns":expiration(until),
@@ -4779,11 +4941,19 @@ mod tests {
                         crate::broker::runtime::run_evidence(run, "runner-lifecycle", 1).unwrap();
                     if interaction {
                         seeded = Some(evidence.to_string());
-                        fixture.conn.execute("INSERT INTO member_interactions(run_id,episode_seq,classification,evidence_digest,opened_at,evidence_json) VALUES(?1,1,'permission_request',?2,'2026-10-26T17:00:00Z',?3)",rusqlite::params![run.run_id,evidence["evidence_digest"].as_str().unwrap(),evidence.to_string()]).unwrap();
+                        fixture.conn.execute("INSERT INTO member_interactions(run_id,episode_seq,classification,opened_at,evidence_json) VALUES(?1,1,'permission_request','2026-10-26T17:00:00Z',?2)",rusqlite::params![run.run_id,evidence.to_string()]).unwrap();
                     } else {
-                        let payload = json!({"event_id":1,"event_seq":1,"run_id":run.run_id,"member_id":run.member_id,"fleet_id":run.fleet_id,"director_member_id":run.director_member_id,"kind":"runner_degraded","interaction_id":null,"classification":null,"observed_at":"2026-10-26T17:00:00Z","source":"runner_lifecycle","director_action":null,"evidence":evidence,"cause":{"kind":"observer_error"}});
+                        let event_id: i64 = fixture.conn.query_row(
+                            "INSERT INTO member_runtime_events(run_id,event_seq,kind,observed_at,payload_json,archive_reason) VALUES(?1,1,'runner_degraded','2026-10-26T17:00:00Z','{}','member_inactive') RETURNING event_id",
+                            [run.run_id],
+                            |row| row.get(0),
+                        ).unwrap();
+                        let payload = json!({"event_id":event_id,"event_seq":1,"run_id":run.run_id,"member_id":run.member_id,"fleet_id":run.fleet_id,"director_member_id":run.director_member_id,"kind":"runner_degraded","interaction_id":null,"classification":null,"observed_at":"2026-10-26T17:00:00Z","source":"runner_lifecycle","evidence":evidence,"cause":{"kind":"observer_error"}});
                         seeded = Some(payload.to_string());
-                        fixture.conn.execute("INSERT INTO member_runtime_events(run_id,event_seq,kind,observed_at,payload_json,archive_reason) VALUES(?1,1,'runner_degraded','2026-10-26T17:00:00Z',?2,'member_inactive')",rusqlite::params![run.run_id,payload.to_string()]).unwrap();
+                        fixture.conn.execute(
+                            "UPDATE member_runtime_events SET payload_json=?2 WHERE event_id=?1",
+                            rusqlite::params![event_id, payload.to_string()],
+                        ).unwrap();
                     }
                 });
                 let run = fixture.run();
@@ -4805,8 +4975,8 @@ mod tests {
 
         #[test]
         fn resize_failure_preserves_the_native_exit_and_restores_the_terminal() {
-            let mut fixture = ServiceFixture::configured(false, |_, spec| {
-                spec.argv[2].insert_str(0, "trap '' TERM; ");
+            let mut fixture = ServiceFixture::configured(false, |fixture, spec| {
+                native_script(fixture, spec, &format!("trap '' TERM\n{NATIVE_SHELL}"));
             });
             let started = fixture.start_running();
             assert_ne!(
@@ -5214,11 +5384,7 @@ mod tests {
                 let reader =
                     hold_traced_reader_at_literal(&mut runner, head.message_id, Some(trace.tape()));
                 advance_wall_on_next_commit(&mut runner.fixture.conn, runner.clock.clone());
-                let literal = if case.manual_clearance() {
-                    fetch_literal(&head)
-                } else {
-                    runner.message_line(&head.text)
-                };
+                let literal = fetch_literal(&head);
                 trace.replay(&mut runner, &reader, &head, case, &literal, false);
             }
         }
@@ -5341,7 +5507,7 @@ mod tests {
 
             let reply_frame = runner.probe_while_accounting_pending();
             let reply: Value = serde_json::from_slice(&reply_frame[4..]).unwrap();
-            assert_eq!(reply["protocol_version"], 2);
+            assert_eq!(reply["protocol_version"], 3);
             assert!(reply.get("error").is_none(), "{reply}");
             assert_eq!(
                 reply["result"]["message_delivery"]["state"], "accounting_pending",
@@ -5916,31 +6082,34 @@ mod tests {
             for (name, submit) in [("full width", true), ("uncertain suffix", false)] {
                 let mut runner = Runner::new(IDLE, Some(IDLE));
                 runner.child.painter = None;
-                let body = "x".repeat(60);
-                runner.send(&body);
+                let body = "notification with a wrapped fetch reference";
+                runner.send(body);
+                let literal = runner.message_line(body);
+                let (first, last) = literal.split_once(" | ").unwrap();
+                let last = format!("| {last}");
+                let width = first.len();
+                runner.resize_editor(u16::try_from(width + 3).unwrap());
+                composer(&mut runner, "");
                 deferred_deadlines::turn_until(&mut runner, |r| {
-                    r.message_status(&body) == crate::broker::MessageStatus::Sent
+                    r.message_status(body) == crate::broker::MessageStatus::Sent
                 });
                 let staged = runner.child.written.clone();
-                let literal = runner.message_line(&body);
                 assert!(
                     staged
                         .windows(literal.len())
                         .any(|bytes| bytes == literal.as_bytes())
                 );
-                let (first, last) = literal.split_at(117);
                 let screen = runner.transport.snapshot();
-                assert_eq!(screen.cols, 120);
                 let first_row = screen.rows - 3;
                 let end = screen.rows - 2;
                 let (last, row, col) = if submit {
-                    (last.to_owned(), end, last.len() + 3)
+                    (last.clone(), end, last.len() + 3)
                 } else {
-                    let padding = " ".repeat(117 - last.len());
+                    let padding = " ".repeat(width - last.len());
                     (
                         format!("{last}\x1b[31m{padding}\x1b[0;7m \x1b[0m"),
                         first_row,
-                        120,
+                        usize::from(screen.cols),
                     )
                 };
                 let footer = screen.rows;

@@ -37,8 +37,10 @@ pub(crate) use crate::runtime::control::LifecycleRequest;
 pub(crate) use crate::runtime::control::MAX_CONTROL_FRAME;
 pub(crate) use crate::runtime::control::MissingEvidence;
 pub(crate) use crate::runtime::control::PermissionInspectInput;
+pub(crate) use crate::runtime::control::PermissionInspectRequest;
 pub(crate) use crate::runtime::control::PermissionInspection;
 pub(crate) use crate::runtime::control::PermissionRespondInput;
+pub(crate) use crate::runtime::control::PermissionRespondRequest;
 pub(crate) use crate::runtime::control::PermissionResponseResult;
 pub(crate) use crate::runtime::control::ReceiptAction;
 pub(crate) use crate::runtime::control::ReceiptReply;
@@ -201,7 +203,6 @@ pub(crate) mod test_support {
     pub(crate) use crate::runtime::artifacts::test_support::short_tempdir;
     pub(crate) use crate::runtime::process::test_support::{FixtureProcessTable, zombie};
     use rusqlite::Connection;
-    use serde_json::json;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     use std::time::Instant;
@@ -290,7 +291,6 @@ pub(crate) mod test_support {
                     .into(),
                 requested_mode: None,
                 resolved_mode: "approve-for-me".into(),
-                permission_argv_json: json!(["--approve-for-me"]),
                 native_version: None,
                 owner_pid: process.pid,
                 owner_start_identity: process.start_identity,

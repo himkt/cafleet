@@ -3159,12 +3159,12 @@ mod tests {
                 );
             }
 
-            let codex_left = r#"[cafleet #4 from #2] resume your work if something was running | body: ward.","inspect_argv":"#;
-            let codex_middle = r#"["cafleet","permission","inspect","1","--event-id","1","--from-member-id","1","--json","--database-url","sqlite:////private/"#;
-            let codex_right = r#"tmp/v1ziva5se/db"]}} [3/3]"#;
-            let claude_left = "[cafleet #4 from #2] resume your work if something was running | body: -bound CAFleet response command, or give that complete";
-            let claude_middle = r#"command to the user. Inspect the native result and continuation afterward.","inspect_argv":["cafleet","permission","inspect""#;
-            let claude_right = r#","1","--event-id","1","--from-member-id","1","--json","--database-url","sqlite:////private/tmp/vde8tliic/db"]}} [3/3]"#;
+            let codex_left = format!(r#"{{"draft":"{}","items":"#, "x".repeat(73));
+            let codex_middle = format!(r#"["/tmp/{}/"#, "y".repeat(116));
+            let codex_right = format!(r#"{}"]}}"#, "z".repeat(23));
+            let claude_left = format!("draft {} complete", "x".repeat(110));
+            let claude_middle = format!(r#"another line with value "{}""#, "y".repeat(98));
+            let claude_right = format!(r#","{}"]}}"#, "z".repeat(112));
             let rail = "─".repeat(129);
             for (backend, top, cursor, body, literal) in [
                 (
@@ -3215,7 +3215,7 @@ mod tests {
                     "{backend:?}"
                 );
                 assert_eq!(
-                    result.compare_notification(&literal.replace("inspect", "inspectx")),
+                    result.compare_notification(&literal.replace("draft", "edits")),
                     CompareOutcome::Contradicts,
                     "{backend:?}"
                 );
@@ -3225,8 +3225,7 @@ mod tests {
         #[test]
         fn codex_notification_comparison_requires_proven_width_and_suffix() {
             let backend = CodingAgent::Codex;
-            let header = "[cafleet #42 from #2] resume your work if something was running | body: ";
-            let first = format!("{header}{}", "x".repeat(117 - header.len()));
+            let first = "x".repeat(117);
             let literal = format!("{first}z");
             let mut rows = vec![String::new(); 44];
             rows[40] = format!("\x1b[1m›\x1b[0m {first}");

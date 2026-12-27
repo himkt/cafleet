@@ -12,8 +12,6 @@ namespace Runner
     (recipient : projection.key.recipient = state.scenario.recipient)
     (target : active.reservation.recipient = projection.key.recipient)
     (authority : state.literalAuthority id active)
-    (covered : ∀ row ∈ Messaging.sqlQueue active.reservation.recipient state.queued,
-      row.createdAt ∈ projection.creationTimestamps)
     (stage : write.stage = .literal) (sameTarget : write.target = active.write.target)
     (addressed : active.write.target = .message ⟨projection.key, active.reservation.id⟩)
     (effectHistory : active.effective = messageAttemptSeen ⟨projection.key, active.reservation.id⟩
@@ -32,7 +30,7 @@ namespace Runner
   rw [sameId, reservation] at positive
   have proven : AbandonedLiteral projection state id write notificationDestination active :=
     ⟨running, unfenced, idleAccounting, installed, database, recipient, authority, target, positive,
-      covered, rfl, addressed, effectHistory⟩
+      rfl, addressed, effectHistory⟩
   apply abandonOutstandingStep_advance
   have addressedWrite : write.target = .message notificationDestination := sameTarget.trans addressed
   simp [AbandonEntryProvenance, addressedWrite, stage]
@@ -58,9 +56,7 @@ namespace Runner
       let echoed ← active.echoedPrefix state
       return { active with echoed }) = some checkedActive)
     (issued : checkedActive.write.request turn.now = some write)
-    (valid : turn.validReplySupply = true)
-    (covered : ∀ row ∈ Messaging.sqlQueue state.scenario.recipient state.queued,
-      row.createdAt ∈ projection.creationTimestamps) :
+    (valid : turn.validReplySupply = true) :
     projection.Advance state (advanceNotification state turn active echoChecked).1 := by
   let preview : ValidatedPreview state.scenario.owner turn.owner turn.paneLocked :=
     ⟨active.reservation, state.queued, state.queueSnapshot, validated, verified, locked⟩
@@ -95,10 +91,6 @@ namespace Runner
   have stampedRecipient : stamped.reservation.recipient = state.scenario.recipient := by
     rw [← frozenStamped]
     exact activeRecipient
-  have localCoverage : ∀ row ∈ Messaging.sqlQueue stamped.reservation.recipient sent.state.queued,
-      row.createdAt ∈ projection.creationTimestamps := by
-    rw [stampedRecipient]
-    exact covered
   let projectedDestination : MessageTarget := ⟨projection.key, stamped.reservation.id⟩
   have projectedKey : (⟨state.scenario.owner.database, stamped.reservation.recipient⟩ : RecipientKey) =
       projection.key := by
@@ -128,7 +120,7 @@ namespace Runner
   split
   · exact frame.trans (abandonNotificationWrite_authorized_advance projection sent.state turn stamped
       sent.id write running unfenced idleAccounting installed database recipient
-      (stampedRecipient.trans recipient.symm) authority localCoverage pin.stage pin.target addressed (history .possibleIO))
+      (stampedRecipient.trans recipient.symm) authority pin.stage pin.target addressed (history .possibleIO))
   · cases observed : writeResult sent.response with
     | none => exact frame
     | some result =>
@@ -136,7 +128,7 @@ namespace Runner
         (request_response_matches issuing turn (.ptyWrite write) (some preview) valid) observed
       exact frame.trans (resolveNotificationWrite_authorized_advance projection sent.state turn stamped
         sent.id write result running unfenced idleAccounting installed ⟨frozen, frozenAt, frozenStamped⟩
-        database recipient (stampedRecipient.trans recipient.symm) authority localCoverage pin.stage pin.target
+        database recipient (stampedRecipient.trans recipient.symm) authority pin.stage pin.target
         pin.attempt pin.offset pin.bytes addressed resolved (history result))
 
 end Runner

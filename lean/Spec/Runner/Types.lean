@@ -361,6 +361,7 @@ structure Turn where
   outerReads : List (List UInt8) := []
   inserts : List Storage.MessageRow := []
   headAssociation : Option HeadAssociation := none
+  preReserveAssociation : Option HeadAssociation := none
   wallStamp : String
   previewWallStamps : Option PreviewWallStamps := none
   paneLocked : Bool := false

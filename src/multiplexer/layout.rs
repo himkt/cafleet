@@ -1,32 +1,14 @@
-use crate::broker::stored_enum;
-use crate::coding_agent::CodingAgent;
 use crate::error::CafleetError;
-use crate::multiplexer::MuxBackend;
+use crate::multiplexer::{ColumnSplit, MultiplexerError, MuxBackend};
+use std::collections::BTreeSet;
 
-/// The slot floor reserves room for a member even when its editor needs fewer rows.
 pub(crate) const DEFAULT_MIN_ROWS: i64 = 14;
 pub(crate) const MAX_PANES_PER_COLUMN: i64 = 8;
 
-stored_enum!(ColumnSide, "member_placements.column_side", { Left => "left", Right => "right" });
-
-/// The rows a pane's border or separator takes on `multiplexer`.
-fn pane_chrome_rows(multiplexer: MuxBackend) -> i64 {
-    match multiplexer {
-        MuxBackend::Tmux => 1,
-        MuxBackend::Herdr => 2,
-    }
-}
-
-/// The larger of the slot floor and measured editor minimum, plus the pane chrome.
-fn slot_rows_for_minimum((min_rows, _): (u16, u16), multiplexer: MuxBackend) -> i64 {
-    DEFAULT_MIN_ROWS.max(i64::from(min_rows)) + pane_chrome_rows(multiplexer)
-}
-
-/// One concrete member pane of a column and the backend it runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ColumnMember {
-    pub(crate) pane: String,
-    pub(crate) backend: CodingAgent,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColumnSide {
+    Left,
+    Right,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,9 +17,10 @@ pub(crate) struct WindowOccupancy {
     pub(crate) window_id: String,
     pub(crate) window_name: String,
     pub(crate) height: i64,
-    pub(crate) left: Vec<ColumnMember>,
-    pub(crate) right: Vec<ColumnMember>,
+    pub(crate) left: Vec<String>,
+    pub(crate) right: Vec<String>,
     pub(crate) director_pane: Option<String>,
+    pub(crate) shared: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,148 +39,355 @@ pub(crate) fn fleet_window_name(fleet_id: i64, ordinal: i64) -> String {
     format!("cafleet-{fleet_id}-{ordinal}")
 }
 
-/// Whether a column `height` rows high holding `members` admits one more member of `creating`:
-/// at most [`MAX_PANES_PER_COLUMN`] panes, each keeping the largest slot among them.
-fn admits(
+fn eligible_side(
     height: i64,
-    members: &[ColumnMember],
-    minimum: &impl Fn(CodingAgent) -> (u16, u16),
-    creating: CodingAgent,
-    multiplexer: MuxBackend,
-) -> bool {
-    let count = i64::try_from(members.len()).expect("a column's member count fits i64") + 1;
-    let largest = members
-        .iter()
-        .map(|member| slot_rows_for_minimum(minimum(member.backend), multiplexer))
-        .chain(std::iter::once(slot_rows_for_minimum(
-            minimum(creating),
-            multiplexer,
-        )))
-        .max()
-        .expect("the creating member has a slot");
-    count <= MAX_PANES_PER_COLUMN && height.div_euclid(count) >= largest
+    left: usize,
+    right: usize,
+    director: bool,
+    backend: MuxBackend,
+) -> Option<ColumnSide> {
+    let chrome = match backend {
+        MuxBackend::Tmux => 1,
+        MuxBackend::Herdr => 2,
+    };
+    let fits = |count: usize| {
+        let resulting = i64::try_from(count).expect("pane count fits i64") + 1;
+        resulting <= MAX_PANES_PER_COLUMN && height / resulting >= DEFAULT_MIN_ROWS + chrome
+    };
+    if director {
+        return fits(right).then_some(ColumnSide::Right);
+    }
+    if left == 1 && right == 0 {
+        return Some(ColumnSide::Right);
+    }
+    let left_fits = fits(left);
+    let right_fits = right > 0 && fits(right);
+    if left_fits && (!right_fits || left <= right) {
+        Some(ColumnSide::Left)
+    } else {
+        right_fits.then_some(ColumnSide::Right)
+    }
 }
 
 pub(crate) fn choose_slot(
     fleet_id: i64,
     windows: impl Iterator<Item = Result<WindowOccupancy, CafleetError>>,
     last_window_ordinal: i64,
-    creating: CodingAgent,
     multiplexer: MuxBackend,
 ) -> Result<SlotChoice, CafleetError> {
-    choose_slot_with_minimum(
-        fleet_id,
-        windows,
-        last_window_ordinal,
-        CodingAgent::composer_minimum,
-        creating,
-        multiplexer,
-    )
-}
-
-fn choose_slot_with_minimum(
-    fleet_id: i64,
-    mut windows: impl Iterator<Item = Result<WindowOccupancy, CafleetError>>,
-    last_window_ordinal: i64,
-    minimum: impl Fn(CodingAgent) -> (u16, u16),
-    creating: CodingAgent,
-    multiplexer: MuxBackend,
-) -> Result<SlotChoice, CafleetError> {
-    let mut window = windows
-        .next()
-        .expect("slot selection requires a Director window")?;
-    assert_eq!(
-        window.ordinal, 0,
-        "slot selection starts at the Director window"
-    );
-    loop {
-        let fits = |members: &[ColumnMember]| {
-            (window.ordinal > 0 && members.is_empty())
-                || admits(window.height, members, &minimum, creating, multiplexer)
-        };
-        if window.ordinal > 0 && fits(&window.left) {
-            return Ok(SlotChoice::Existing {
-                window,
-                side: ColumnSide::Left,
-            });
+    let mut previous = None;
+    let mut choice = None;
+    for window in windows {
+        let window = window?;
+        match previous {
+            Some(ordinal) => assert!(ordinal < window.ordinal, "window ordinals increase"),
+            None => assert_eq!(window.ordinal, 0, "the Director window comes first"),
         }
-        if fits(&window.right) {
-            return Ok(SlotChoice::Existing {
-                window,
-                side: ColumnSide::Right,
-            });
+        previous = Some(window.ordinal);
+        if choice.is_none()
+            && !window.shared
+            && let Some(side) = eligible_side(
+                window.height,
+                window.left.len(),
+                window.right.len(),
+                window.ordinal == 0,
+                multiplexer,
+            )
+        {
+            choice = Some(SlotChoice::Existing { window, side });
         }
-        let Some(next) = windows.next() else { break };
-        let next = next?;
-        assert!(
-            next.ordinal > window.ordinal,
-            "window ordinals are strictly ascending"
-        );
-        window = next;
     }
+    assert!(
+        previous.is_some(),
+        "slot selection requires a Director window"
+    );
     let ordinal = last_window_ordinal + 1;
-    Ok(SlotChoice::NewWindow {
+    Ok(choice.unwrap_or_else(|| SlotChoice::NewWindow {
         ordinal,
         window_name: fleet_window_name(fleet_id, ordinal),
-    })
+    }))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Rect {
+    pub(crate) x: i64,
+    pub(crate) y: i64,
+    pub(crate) width: i64,
+    pub(crate) height: i64,
+}
+
+impl Rect {
+    pub(crate) fn new(x: i64, y: i64, width: i64, height: i64) -> Result<Self, MultiplexerError> {
+        if [x, y, width, height]
+            .into_iter()
+            .all(|n| u32::try_from(n).is_ok())
+            && width > 0
+            && height > 0
+        {
+            Ok(Self {
+                x,
+                y,
+                width,
+                height,
+            })
+        } else {
+            Err(MultiplexerError::new("invalid pane layout rectangle"))
+        }
+    }
+
+    pub(crate) fn right(self) -> i64 {
+        self.x + self.width
+    }
+
+    pub(crate) fn bottom(self) -> i64 {
+        self.y + self.height
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct PaneRect {
+    pub(crate) pane_id: String,
+    pub(crate) rect: Rect,
+}
+
+#[derive(Debug)]
+pub(crate) struct WindowLayout {
+    pub(crate) area: Rect,
+    pub(crate) panes: Vec<PaneRect>,
+    pub(crate) gap: i64,
+}
+
+impl WindowLayout {
+    pub(crate) fn shared(&self, managed: &[String]) -> Result<bool, MultiplexerError> {
+        let mut live = BTreeSet::new();
+        for pane in &self.panes {
+            if pane.pane_id.is_empty() || !live.insert(pane.pane_id.as_str()) {
+                return Err(MultiplexerError::new(
+                    "invalid or repeated pane ID in live layout",
+                ));
+            }
+        }
+        let mut expected = BTreeSet::new();
+        for pane in managed {
+            if !expected.insert(pane.as_str()) {
+                return Err(MultiplexerError::new(format!(
+                    "managed pane {pane} is recorded more than once"
+                )));
+            }
+            if !live.contains(pane.as_str()) {
+                return Err(MultiplexerError::new(format!(
+                    "managed pane {pane} is missing from the expected live window"
+                )));
+            }
+        }
+        Ok(live.len() > managed.len())
+    }
+
+    pub(crate) fn columns(
+        &self,
+        director_pane: Option<&str>,
+    ) -> Result<Vec<Vec<&PaneRect>>, MultiplexerError> {
+        let unsupported = || MultiplexerError::new("unsupported full-height stack geometry");
+        let mut panes: Vec<_> = self.panes.iter().collect();
+        panes.sort_unstable_by_key(|pane| (pane.rect.x, pane.rect.width, pane.rect.y));
+        let columns: Vec<Vec<_>> = panes
+            .chunk_by(|a, b| a.rect.x == b.rect.x && a.rect.width == b.rect.width)
+            .map(<[_]>::to_vec)
+            .collect();
+        if !(1..=2).contains(&columns.len()) {
+            return Err(unsupported());
+        }
+        let mut x = self.area.x;
+        for column in &columns {
+            let first = column[0].rect;
+            if first.x != x {
+                return Err(unsupported());
+            }
+            let mut y = self.area.y;
+            for pane in column {
+                if pane.rect.y != y {
+                    return Err(unsupported());
+                }
+                y = pane.rect.bottom() + self.gap;
+            }
+            if y - self.gap != self.area.bottom() {
+                return Err(unsupported());
+            }
+            x = first.right() + self.gap;
+        }
+        if x - self.gap != self.area.right() {
+            return Err(unsupported());
+        }
+        if let Some(director_pane) = director_pane
+            && !matches!(columns[0].as_slice(), [pane] if pane.pane_id == director_pane)
+        {
+            return Err(MultiplexerError::new(
+                "Director is not the sole pane of the left column",
+            ));
+        }
+        Ok(columns)
+    }
+
+    pub(crate) fn fully_managed(&self, managed: &[String]) -> Result<(), MultiplexerError> {
+        if self.shared(managed)? {
+            return Err(MultiplexerError::new(
+                "live window contains unrelated panes",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_split(
+        &self,
+        managed: &[String],
+        director: Option<&str>,
+        split: &ColumnSplit,
+        backend: MuxBackend,
+    ) -> Result<(), MultiplexerError> {
+        self.fully_managed(managed)?;
+        let columns = self.columns(director)?;
+        let left = column_ids(&columns[0]);
+        let right = columns
+            .get(1)
+            .map_or_else(Vec::new, |column| column_ids(column));
+        if eligible_side(
+            self.area.height,
+            left.len(),
+            right.len(),
+            director.is_some(),
+            backend,
+        )
+        .is_some_and(|side| column_split(&left, &right, side) == *split)
+        {
+            Ok(())
+        } else {
+            Err(MultiplexerError::new(
+                "live window no longer admits the selected split",
+            ))
+        }
+    }
+}
+
+impl WindowOccupancy {
+    pub(crate) fn split(&self, side: ColumnSide) -> ColumnSplit {
+        column_split(&self.left, &self.right, side)
+    }
+}
+
+fn column_split(left: &[String], right: &[String], side: ColumnSide) -> ColumnSplit {
+    match side {
+        ColumnSide::Left => ColumnSplit::Below(left.last().expect("live left stack").clone()),
+        ColumnSide::Right => match right.last() {
+            Some(bottom) => ColumnSplit::Below(bottom.clone()),
+            None => {
+                let [singleton] = left else {
+                    panic!("opening the right column requires a singleton");
+                };
+                ColumnSplit::RightOf(singleton.clone())
+            }
+        },
+    }
+}
+
+pub(crate) fn column_ids(column: &[&PaneRect]) -> Vec<String> {
+    column.iter().map(|pane| pane.pane_id.clone()).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use CodingAgent::{Claude, Codex};
+    use crate::coding_agent::CodingAgent;
+    use ColumnSide::{Left, Right};
     use MuxBackend::{Herdr, Tmux};
 
-    fn member(backend: CodingAgent) -> ColumnMember {
-        ColumnMember {
-            pane: "p".into(),
-            backend,
+    #[test]
+    fn every_supported_composer_fits_the_placement_row_budget() {
+        for &agent in CodingAgent::all() {
+            let (rows, _) = agent.composer_minimum();
+            assert!(rows <= 14, "{} needs {rows} rows", agent.name());
+        }
+    }
+
+    fn window(ordinal: i64, height: i64, left: &[&str], right: &[&str]) -> WindowOccupancy {
+        WindowOccupancy {
+            ordinal,
+            window_id: format!("@{ordinal}"),
+            window_name: fleet_window_name(3, ordinal),
+            height,
+            left: left.iter().map(|pane| (*pane).into()).collect(),
+            right: right.iter().map(|pane| (*pane).into()).collect(),
+            director_pane: (ordinal == 0).then(|| "director".into()),
+            shared: false,
         }
     }
 
     #[test]
-    fn admission_caps_pane_count_and_reserves_the_largest_slot_with_chrome() {
-        let minimum = |agent| (if agent == Codex { 20 } else { 10 }, 18);
-        let cases = [
-            ("last pane", 7, Claude, Claude, Tmux, 150, true),
-            ("full column", 8, Claude, Claude, Tmux, 150, false),
-            ("tmux short", 1, Claude, Claude, Tmux, 29, false),
-            ("tmux floor", 1, Claude, Claude, Tmux, 30, true),
-            ("herdr short", 1, Claude, Claude, Herdr, 31, false),
-            ("herdr floor", 1, Claude, Claude, Herdr, 32, true),
-            ("larger incoming", 1, Claude, Codex, Tmux, 41, false),
-            ("larger resident", 1, Codex, Claude, Tmux, 41, false),
-            ("exact fit", 1, Codex, Claude, Tmux, 42, true),
-        ];
-        for (name, count, resident, creating, mux, height, expected) in cases {
-            let members = vec![member(resident); count];
+    fn admission_uses_the_backend_chrome_and_caps_stack_size() {
+        let existing = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        for (mux, height, count, expected) in [
+            (Tmux, 29, 1, false),
+            (Tmux, 30, 1, true),
+            (Herdr, 31, 1, false),
+            (Herdr, 32, 1, true),
+            (Tmux, 150, 7, true),
+            (Tmux, 150, 8, false),
+            (Herdr, 150, 7, true),
+            (Herdr, 150, 8, false),
+        ] {
+            let director = window(0, height, &["director"], &existing[..count]);
+            let selected = choose_slot(3, [Ok(director)].into_iter(), 0, mux).unwrap();
             assert_eq!(
-                admits(height, &members, &minimum, creating, mux),
+                matches!(selected, SlotChoice::Existing { side: Right, .. }),
                 expected,
-                "{name}"
+                "{mux:?}, {height} rows, {count} existing panes"
             );
         }
     }
 
     #[test]
-    fn a_short_overflow_accepts_the_first_member_in_its_empty_column() {
-        let window = |ordinal, left| WindowOccupancy {
-            ordinal,
-            window_id: format!("@{ordinal}"),
-            window_name: fleet_window_name(3, ordinal),
-            height: 10,
-            left,
-            right: vec![],
-            director_pane: (ordinal == 0).then(|| "%0".into()),
-        };
-        let overflow = window(1, vec![member(Claude)]);
-        let windows = [Ok(window(0, vec![])), Ok(overflow.clone())];
-        assert_eq!(
-            choose_slot(3, windows.into_iter(), 1, Claude, Herdr).unwrap(),
-            SlotChoice::Existing {
-                window: overflow,
-                side: ColumnSide::Right
+    fn overflow_balances_refills_and_opens_a_right_column_beside_a_singleton() {
+        let director = window(0, 50, &["director"], &["p", "q", "r"]);
+        for mux in [Tmux, Herdr] {
+            for (label, height, left, right, side) in [
+                ("B opens right", 50, &["A"][..], &[][..], Some(Right)),
+                ("C takes the left tie", 50, &["A"], &["B"], Some(Left)),
+                (
+                    "D takes the shorter right",
+                    50,
+                    &["A", "C"],
+                    &["B"],
+                    Some(Right),
+                ),
+                ("E refills the left", 50, &["A"], &["B", "D"], Some(Left)),
+                ("F refills the sole stack", 50, &["B", "D"], &[], Some(Left)),
+                ("G needs a later window", 50, &["B", "D", "F"], &[], None),
+                ("H opens right beside B", 50, &["B"], &[], Some(Right)),
+                (
+                    "a short singleton admits its first neighbor",
+                    10,
+                    &["A"],
+                    &[],
+                    Some(Right),
+                ),
+            ] {
+                let overflow = window(1, height, left, right);
+                let windows = [Ok(director.clone()), Ok(overflow.clone())];
+                let expected = match side {
+                    Some(side) => SlotChoice::Existing {
+                        window: overflow,
+                        side,
+                    },
+                    None => SlotChoice::NewWindow {
+                        ordinal: 5,
+                        window_name: fleet_window_name(3, 5),
+                    },
+                };
+                assert_eq!(
+                    choose_slot(3, windows.into_iter(), 4, mux).unwrap(),
+                    expected,
+                    "{mux:?}: {label}"
+                );
             }
-        );
+        }
     }
 }
