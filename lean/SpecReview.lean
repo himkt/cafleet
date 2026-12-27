@@ -535,6 +535,18 @@ private def checkExtension : IO Unit := do
     superseded.effects.getLast?
     (some (.log "[cafleet goal] persisted status for session session:"
       "{\"objective\":\"new objective\",\"status\":\"active\",\"generation\":2,\"continuations\":4,\"idle_streak\":1}"))
+  let generationKey := ("storage", "goal-generation/session")
+  let concurrent : Extension.HostEvidence := fun request occurrence =>
+    match request with
+    | .readGoal "storage" "goal/session" => .goalObserved (some newer)
+    | .readGeneration "storage" "goal-generation/session" => .generationObserved (some 2)
+    | _ => normalHost request occurrence
+  let resumed := Extension.step { state with goals := [], generations := [(generationKey, 1)] }
+    (.command session (some "resume")) concurrent
+  let context := Extension.step resumed.successor (.context session [{ stale with metadataGeneration := some 2 }]) normalHost
+  expectDecision "resume stores observed counter plus one and drops the old continuation"
+    (resumed.outcome, resumed.successor.generations, resumed.successor.goals.map (fun (_, goal) => (goal.objective, goal.generation)),
+      context.outcome) (.commandDone, [(generationKey, 3)], [("new objective", 3)], .contextMessages [])
 
   let beforeEnqueue : Extension.State :=
     { state with goals := [(key, ⟨"finish", .active, 7, 8, 0⟩)] }
@@ -543,19 +555,15 @@ private def checkExtension : IO Unit := do
     | .synthetic _ _ _ _ none _ => .failed "enqueue unavailable"
     | .storeGeneration .. => if recovery then .done else .failed "pause unavailable"
     | _ => normalHost request occurrence
-  let recovered := Extension.step beforeEnqueue (.event session .succeeded) (failedEnqueue true)
-  expectDecision "Extension.step: failed enqueue recovers by pausing the stored goal"
-    recovered.successor.goals [(key, ⟨"finish", .paused, 8, 9, 1⟩)]
   let recoveryNotice := "[cafleet goal] paused: the goal cannot continue (enqueue unavailable); " ++
     "the operator resumes it with /cafleet-goal resume"
-  expectDecision "Extension.step: failed enqueue recovery notice"
-    recovered.effects.getLast?
-    (some (.queueCommitted (.synthetic "server" "session" recoveryNotice "queue" (some false) []) "queued"))
-  let unrecovered := Extension.step beforeEnqueue (.event session .succeeded) (failedEnqueue false)
-  expectDecision "Extension.step: failed enqueue and recovery preserve the last durable active goal"
-    unrecovered.successor.goals [(key, ⟨"finish", .active, 7, 9, 1⟩)]
-  expectDecision "Extension.step: enqueue recovery failure is logged"
-    unrecovered.effects.getLast? (some (.log "[cafleet goal] pausing session session failed:" "pause unavailable"))
+  for (recovery, goal, event) in [
+      (true, ⟨"finish", .paused, 8, 9, 1⟩,
+        Extension.Effect.queueCommitted (.synthetic "server" "session" recoveryNotice "queue" (some false) []) "queued"),
+      (false, ⟨"finish", .active, 7, 9, 1⟩, .log "[cafleet goal] pausing session session failed:" "pause unavailable")] do
+    let result := Extension.step beforeEnqueue (.event session .succeeded) (failedEnqueue recovery)
+    expectDecision s!"failed enqueue with pause recovery={recovery} preserves the exact goal and final report"
+      (result.successor.goals, result.effects.getLast?) ([(key, goal)], some event)
 
 #eval checkExtension
 
