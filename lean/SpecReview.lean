@@ -978,15 +978,12 @@ private def checkNotificationSubmitAuthority : IO Unit := do
       match reply.request with
       | .account .. => { reply with response := .accounting (.committed true) }
       | _ => reply }
-  let run (label : String) (state : Runner.State) (turn : Runner.Turn) :
-      IO (Runner.State × List Runner.Effect) := do
-    match Runner.evaluate state turn with
-    | .ok result => pure result
-    | .error cause => throw <| IO.userError s!"Runner.evaluate: {label}: {cause}"
+  let run label state turn := succeed label (Runner.evaluate state turn)
+  let paint (state : Runner.State) (reads : List (List UInt8)) :=
+    Terminal.snapshot (reads.foldl (fun term raw => (Terminal.feed term ⟨raw.toArray⟩).1) state.terminal)
   let observe (state : Runner.State) (now : Nat) (reads : List (List UInt8)) : Runner.Turn :=
-    let terminal := reads.foldl (fun term raw => (Terminal.feed term ⟨raw.toArray⟩).1) state.terminal
     { now, owner := opening.owner, wallStamp := opening.wallStamp, ptyReads := reads
-      paneLocked := true, drainedAt := some (Terminal.snapshot terminal).screenSeq
+      paneLocked := true, drainedAt := some (paint state reads).screenSeq
       drainAcquiredAt := some now, drain := some (Runner.DrainInput.quiescent now) }
   let (occupied, _) ← run "open accounted preview" fixture.start opening
   let some enter := occupied.enter
@@ -995,9 +992,7 @@ private def checkNotificationSubmitAuthority : IO Unit := do
     [s!"\x1b[8;1H\x1b[2K  \x1b[1mtab\x1b[0m to queue message\x1b[6;{column}H".toUTF8.data.toList]
   let queuedDraft := withQueueHint submit.ptyReads 24
   let queuedEmpty := withQueueHint clear.ptyReads 3
-  let inspect (role : Runner.Role) (reads : List (List UInt8)) :=
-    let terminal := reads.foldl (fun term raw => (Terminal.feed term ⟨raw.toArray⟩).1) fixture.start.terminal
-    Runner.Editor.inspect .codex role (Terminal.snapshot terminal)
+  let inspect role reads := Runner.Editor.inspect .codex role (paint fixture.start reads)
   for role in [Runner.Role.member, .director] do
     let draft := inspect role queuedDraft
     expectDecision "the styled native queue hint is present in the occupied frame" draft.queued true
@@ -1029,12 +1024,13 @@ private def checkNotificationSubmitAuthority : IO Unit := do
     expectExact "automatic Enter requires its occupied inspection checkpoint"
       cause s!"notification write boundary rejected the issued request: {repr Failure.requestMismatch}"
   | .ok _ => throw <| IO.userError "accepted an automatic Enter checkpoint with occupied due false"
-  let edited := "\x1b[6;1H\x1b[2K\x1b[1m›\x1b[0m revised\x1b[6;10H".toUTF8.data.toList
-  let (conflict, effects) ← run "verified draft conflicts with the staged literal" occupied
-    (observe occupied 50 [edited])
-  expectExact "verified content conflict forwards only child output" effects [.forwardedOutput edited]
+  let edited := "\x1b[?2004l\x1b[6;1H\x1b[2K\x1b[1m›\x1b[0m revised\x1b[6;10H".toUTF8.data.toList
+  let (conflict, effects) ← run "off-poll draft conflicts while paste is disabled" occupied
+    (observe occupied 10 [edited])
+  expectExact "off-poll conflict forwards output and disarms Enter"
+    (effects, conflict.enter.isNone) ([.forwardedOutput edited], true)
   let (restored, effects) ← run "original literal reappears after the conflict" conflict
-    (observe conflict 600050 submit.ptyReads)
+    (observe conflict 50 submit.ptyReads)
   expectExact "restoring the literal leaves automatic Enter disarmed" effects
     (submit.ptyReads.map Runner.Effect.forwardedOutput)
   let (cleared, effects) ← run "editor is cleared without a manual submit" restored
@@ -1049,10 +1045,15 @@ private def checkNotificationSubmitAuthority : IO Unit := do
     (submit.ptyReads.map Runner.Effect.forwardedOutput ++ [.request cleared.nextId (.ptyWrite manual)])
   expectDecision "manual Enter establishes a verified submit boundary"
     (submitted.outer.verifiedSubmit.isSome && submitted.occupied.any (·.submittedAt.isSome)) true
-  let (released, _) ← run "a new empty repaint follows manual Enter" submitted
-    (observe submitted 600200 queuedEmpty)
-  expectExact "post-submit empty repaint releases the slot with the styled native queue hint"
-    released.occupied none
+  let pasteOff := queuedEmpty ++ ["\x1b[?2004l".toUTF8.data.toList]
+  let (latched, _) ← run "off-poll empty repaint follows manual Enter with paste disabled" submitted
+    (observe submitted 600151 pasteOff)
+  expectDecision "the off-poll repaint latches occupied clearance"
+    (latched.occupied.any (·.savedClear)) true
+  let (released, effects) ← run "a later draft follows the saved clearance" latched
+    (observe latched 600200 [edited])
+  expectExact "saved clearance releases the slot without typing over the later draft"
+    (released.occupied, effects) (none, [.forwardedOutput edited])
 
 #eval checkNotificationSubmitAuthority
 
