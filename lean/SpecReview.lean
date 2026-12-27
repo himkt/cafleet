@@ -304,6 +304,9 @@ private def checkCellBoundaries : IO Unit := do
     (Terminal.pendingWrap 3 3 1) true
   expectDecision "Terminal.pendingWrap: width two exactly fits"
     (Terminal.pendingWrap 3 1 2) false
+  for (before, after, enabled) in [("l", "h", true), ("h", "l", false)] do
+    let frame := Terminal.snapshot (Terminal.feedFinal initial s!"\x1b[?2004{before}\x1b(\x1b[?2004{after}".toUTF8)
+    expectExact s!"a new ESC restarts parsing before DEC mode {after}" frame.bracketedPaste enabled
 
 #eval checkCellBoundaries
 
@@ -417,6 +420,18 @@ private def checkCompactPaintedWidth : IO Unit := do
       let ruleIds := (Detector.interactionMatches .opencode screen).map (·.rule.id)
       expectExact s!"{rule} at {painted} painted columns" ruleIds
         (if painted == 36 then [rule] else [])
+  let prompt := "  Tell OpenCode what to do differently"
+  let reject := s!"  △ Reject permission\r\n{prompt}\r\n{prompt}         enter confirm  esc cancel"
+  let ask := " Bash command\r\n╌╌╌\r\n true\r\n╌╌╌\r\n Rule Bash from user settings says to ask.\r\n /permissions to update rules\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. No\r\n Esc to cancel · Tab to amend"
+  for (backend, rule, paint, original, changed) in [
+      (Detector.Backend.opencode, "opencode-reject-reason", reject, "         ", "  x      "),
+      (.claude, "claude-auto-ask-permission", ask, "update rules", "let auto mode decide")] do
+    for valid in [true, false] do
+      let frame := Terminal.snapshot (Terminal.feedFinal terminal
+        (if valid then paint else paint.replace original changed).toUTF8)
+      let screen := Detector.Screen.fromSnapshot frame 80 none (some false)
+      expectExact s!"{rule} form pairing, valid={valid}"
+        ((Detector.interactionMatches backend screen).map (·.rule.id)) (if valid then [rule] else [])
 
 #eval checkCompactPaintedWidth
 
@@ -554,7 +569,7 @@ private def checkAgentReceive : IO Unit := do
     proposal.effects [.received key reference false, .persisted key .receipt]
   let showRequest := Agent.Request.eventShow key 27 ["cafleet", "event", "show", "27", "--json"]
   let document := "{\"event\":" ++ body ++
-    r#","message_id":42,"notification_state":"inbox","run":{"run_id":9,"owner_epoch":4,"current_interaction_id":3,"status":"running"},"interaction":{"interaction_id":3,"run_id":9,"classification":"permission_request","closed_at":null}}"#
+    r#","message_id":42,"notification_state":"inbox","run":{"run_id":9,"owner_epoch":4,"current_interaction_id":3,"status":"running"},"interaction":{"interaction_id":3,"run_id":9,"classification":"permission_request","episode_seq":1,"evidence_json":{"backend":"codex","rule_id":"codex-exec-approval"},"closed_at":null}}"#
   let inspect := ["cafleet", "permission", "inspect", "3", "--event-id", "27", "--from-member-id", "11", "--json"]
   let waiting := Agent.receive proposal.successor (.verify key) host
   expectDecision "Agent.receive: transient broker failure requests only event show"
@@ -610,7 +625,8 @@ private def checkAgentReceive : IO Unit := do
   expectDecision "Agent.receive: matching compact fields cannot validate altered full event bytes"
     (inspected mismatched.effects) []
   let token := String.ofList (List.replicate 64 'a')
-  let binding : Agent.RequestBinding := ⟨"database", 27, 9, 3, 4, token, ["allow", "deny"]⟩
+  let binding : Agent.RequestBinding := ⟨"database", 27, 9, 3, 4, token,
+    [("allow", "single_request"), ("deny", "single_request")], ⟨"codex", "codex-exec-approval", 1⟩⟩
   let facts : Agent.OperationEvidence :=
     ⟨"cargo test", ["cargo", "test"], "/project", [], ["workspace"], "current_user", "off", "single_request"⟩
   let capture : Agent.OperationObservation := ⟨binding, 8, .authorizedCapture "capture-1" 55, facts⟩

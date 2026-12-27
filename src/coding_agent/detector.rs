@@ -2054,7 +2054,7 @@ mod tests {
             ComposerContext, ComposerPhase, ComposerSource, Detector, DirectorRows,
             ObservationKind, ScreenRegion,
         };
-        use crate::broker::runtime::InteractionClass;
+        use crate::broker::runtime::{InteractionClass, PermissionDecision};
         use crate::coding_agent::CodingAgent;
         use crate::coding_agent::detector::test_support::replay_captured_value;
         use crate::coding_agent::terminal::test_support::{
@@ -2063,7 +2063,9 @@ mod tests {
             validate_notification_fixtures, validate_pre_submit_fixtures, validate_provenance,
             verify_bundled_screen,
         };
-        use crate::coding_agent::terminal::{AnswerPlan, ComposerOperation, LiteralFraming};
+        use crate::coding_agent::terminal::{
+            AnswerKey, AnswerPlan, ChoiceScope, ComposerOperation, LiteralFraming,
+        };
         use crate::runtime::ScreenSnapshot;
         use cafleet_terminal::screen::Color;
 
@@ -2494,19 +2496,33 @@ mod tests {
         #[test]
         fn declared_answers_preserve_staged_bytes_and_cite_each_gate() {
             for (backend, file) in bundled_corpus() {
-                let detector = Detector::new(*backend, None);
+                let mut cited = file["citations"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .filter_map(|subject| subject.strip_prefix("answer/"))
+                    .collect::<BTreeSet<_>>();
                 for plan in backend.conformance_answer_plans() {
-                    let request = plan.capability().request_rule_id();
                     let answer = plan.capability().answer_rule_id();
                     let (choice, stages, expects_empty) = expected_answer(answer);
                     assert!(
-                        detector
-                            .answer_plans(request)
-                            .into_iter()
-                            .any(|active| { active.capability().answer_rule_id() == answer }),
-                        "{} / {answer}: missing active plan",
-                        backend.name()
+                        cited.remove(answer),
+                        "{answer}: duplicate or unexpected answer"
                     );
+                    assert_eq!(plan.capability().backend(), *backend, "{answer}");
+                    let (key, scope) = match choice {
+                        "allow-once" => (
+                            AnswerKey::Decision(PermissionDecision::Allow),
+                            ChoiceScope::SingleRequest,
+                        ),
+                        "deny-once" => (
+                            AnswerKey::Decision(PermissionDecision::Deny),
+                            ChoiceScope::SingleRequest,
+                        ),
+                        _ => (AnswerKey::Choice(choice.into()), ChoiceScope::Persistent),
+                    };
+                    assert_eq!(plan.capability().key(), &key, "{answer}");
+                    assert_eq!(plan.choice_scope(), scope, "{answer}");
                     assert_eq!(plan.choice_id(), choice, "{answer}");
                     assert_eq!(plan.stages().len(), stages.len(), "{answer}");
                     for (index, (stage, declared)) in plan.stages().iter().zip(stages).enumerate() {
@@ -2518,6 +2534,11 @@ mod tests {
                     }
                     validate_answer_citations(*backend, file, &plan, expects_empty).unwrap();
                 }
+                assert!(
+                    cited.is_empty(),
+                    "{}: uncataloged answers {cited:?}",
+                    backend.name()
+                );
             }
         }
 
@@ -3127,6 +3148,34 @@ mod tests {
                     CompareOutcome::Contradicts,
                     "{backend:?}"
                 );
+            }
+        }
+
+        #[test]
+        fn codex_notification_comparison_requires_proven_width_and_suffix() {
+            let backend = CodingAgent::Codex;
+            let header = "[cafleet #42 from #2] resume your work if something was running | body: ";
+            let first = format!("{header}{}", "x".repeat(117 - header.len()));
+            let literal = format!("{first}z");
+            let mut rows = vec![String::new(); 44];
+            rows[40] = format!("\x1b[1m›\x1b[0m {first}");
+            rows[43] = codex_footer();
+            for (name, painted, suffix, expected) in [
+                ("full width", 120, "", CompareOutcome::Complete),
+                ("unproven width", 119, "", CompareOutcome::Unreadable),
+                ("clipped suffix", 120, "↓", CompareOutcome::Unreadable),
+            ] {
+                rows[41] = format!("  {:<117}\x1b[2m{suffix}\x1b[0m", "z");
+                let mut screen = replay(&rows, 44, 0, Some((41, 3)), Some(true));
+                screen.painted_cols = painted;
+                let result = inspect(
+                    backend,
+                    &screen,
+                    ComposerSource::Member,
+                    ComposerPhase::PreSubmit,
+                    None,
+                );
+                assert_eq!(result.compare_notification(&literal), expected, "{name}");
             }
         }
 

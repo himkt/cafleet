@@ -1780,21 +1780,53 @@ mod tests {
     #[test]
     fn split_reply_and_pointer_reports_are_forwarded_before_classification() {
         let cases = [
-            ("reply", b"\x1b[24;".as_slice(), b"80R".as_slice(), 0),
-            ("X10", b"\x1b[M\xff", b"\x80\x7f", 6),
+            ("reply", b"\x1b[24;".as_slice(), b"80R".as_slice(), 0, 0),
+            ("X10", b"\x1b[M\xff", b"\x80\x7f", 6, 0),
+            ("restarted focus reply", b"\x1b\x1b", b"[I", 0, 1),
         ];
-        for (name, prefix, suffix, pointers) in cases {
+        for (name, prefix, suffix, pointers, manual) in cases {
             let mut link = Link::new();
             link.human.chunks.push_back(prefix.to_vec());
             link.pending();
             assert_eq!(link.pty.written, prefix, "{name}");
             assert_eq!(link.transport.pointer_generation(), 0, "{name}");
-            assert_eq!(link.transport.human_generation(), 0, "{name}");
+            assert_eq!(link.transport.human_generation(), manual, "{name}");
+            assert_eq!(link.transport.editor_input_generation(), manual, "{name}");
             link.human.chunks.push_back(suffix.to_vec());
             let proof = link.proof();
             assert_eq!(link.pty.written, [prefix, suffix].concat(), "{name}");
             assert_eq!(proof.pointer_generation, pointers, "{name}");
-            assert_eq!(proof.human_generation(), 0, "{name}");
+            assert_eq!(proof.human_generation(), manual, "{name}");
+            assert_eq!(link.transport.editor_input_generation(), manual, "{name}");
+        }
+    }
+
+    #[test]
+    fn split_reply_expires_at_read_completion_in_tick_and_drain() {
+        for drain in [false, true] {
+            for (delay, manual, editor) in [(99, 0, 0), (100, 3, 2), (101, 3, 2)] {
+                let mut link = Link::new();
+                link.human.chunks.push_back(b"\x1b[".to_vec());
+                link.pending();
+                let clock = link.clock.clone();
+                link.human.after_read = Some(Box::new(move || {
+                    clock.advance(Duration::from_millis(delay));
+                }));
+                link.human.chunks.push_back(b"I".to_vec());
+                if drain {
+                    link.drain().unwrap();
+                } else {
+                    link.tick().unwrap();
+                }
+                assert_eq!(link.pty.written, b"\x1b[I", "{drain} {delay}");
+                assert!(!link.transport.manual_input_pending(), "{drain} {delay}");
+                assert_eq!(link.transport.human_generation(), manual, "{drain} {delay}");
+                assert_eq!(
+                    link.transport.editor_input_generation(),
+                    editor,
+                    "{drain} {delay}"
+                );
+            }
         }
     }
 

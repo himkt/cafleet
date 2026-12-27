@@ -8572,6 +8572,42 @@ mod tests {
         }
 
         #[test]
+        fn claude_inspection_refuses_a_different_opening_rule_with_the_same_live_choices() {
+            let mut r = Runner::new("claude-2.1.302-default-permission-1", None);
+            let ids = opening(&mut r);
+            let input = answer(&inspect(&mut r, ids), AnswerKey::Decision(Allow));
+            r.fixture.conn.execute(
+                "UPDATE member_runtime_events SET payload_json=json_set(payload_json, '$.evidence.rule_id', 'claude-read-file-permission') WHERE event_id=?1",
+                [ids.0],
+            ).unwrap();
+            let view = inspect(&mut r, ids);
+            assert!(view.request_token.is_none());
+            assert!(view.supported_decisions.is_empty() && view.supported_choices.is_empty());
+            refused(&mut r, &input);
+        }
+
+        #[test]
+        fn complete_codex_approvals_offer_authority_until_the_footer_is_clipped() {
+            for (id, footer) in [
+                ("codex-0.177.3-exec-approval-tmux-130", 46),
+                ("codex-0.177.3-exec-approval-herdr-232", 43),
+                ("codex-0.177.3-exec-approval-wrapped-resized-tmux-90", 46),
+            ] {
+                let mut r = Runner::new(id, None);
+                let ids = opening(&mut r);
+                let view = inspect(&mut r, ids);
+                assert!(view.request_token.is_some(), "{id}");
+                assert_eq!(view.supported_decisions, [Allow, Deny], "{id}");
+                r.child
+                    .draw(format!("\x1b[{footer};1H\x1b[2K").into_bytes());
+                let view = inspect(&mut r, ids);
+                assert!(view.request_token.is_none(), "{id}");
+                assert!(view.supported_decisions.is_empty(), "{id}");
+                assert!(r.child.written.is_empty(), "{id}");
+            }
+        }
+
+        #[test]
         fn pending_output_blocks_admission_until_a_fresh_drain() {
             let mut r = synthetic(PermissionScenario::Inspection);
             let input = allow(&mut r);
@@ -8718,16 +8754,47 @@ mod tests {
 
         #[test]
         fn gated_choice_enters_only_after_matching_focus() {
-            let mut r = synthetic(PermissionScenario::Question);
-            let ids = open(&mut r, question_fixture_form(&["accept"]));
-            let input = answer(&inspect(&mut r, ids), choice("decline"));
+            for (blank, status, expected) in [
+                (false, SubmissionStatus::Accepted, b"\x0e\r".as_slice()),
+                (true, SubmissionStatus::Uncertain, b"\x0e"),
+            ] {
+                let mut r = synthetic(PermissionScenario::Question);
+                let ids = open(&mut r, question_fixture_form(&["accept"]));
+                let input = answer(&inspect(&mut r, ids), choice("decline"));
+                respond(&mut r, &input);
+                written(&mut r, b"\x0e");
+                r.turn();
+                assert_eq!(r.child.written, b"\x0e", "{blank}");
+                if blank {
+                    r.child.draw(b"\x1b[2J".to_vec());
+                }
+                if blank {
+                    r.child.draw(question_fixture_form(&["decline"]));
+                } else {
+                    r.child.draw(b"\x1b[20;1H \x1b[21;1H>".to_vec());
+                }
+                response(&mut r, status);
+                assert_eq!(r.child.written, expected, "{blank}");
+            }
+        }
+
+        #[test]
+        fn claude_check_stops_after_ctrl_n_if_the_screen_was_blank() {
+            let mut r = Runner::new("claude-2.1.346-auto-check-no-tmux-130", None);
+            let ids = opening(&mut r);
+            let input = answer(&inspect(&mut r, ids), AnswerKey::Decision(Allow));
             respond(&mut r, &input);
             written(&mut r, b"\x0e");
-            r.turn();
+            r.child.draw(b"\x1b[2J".to_vec());
+            r.child
+                .draw(screen_bytes("claude-2.1.346-auto-check-yes-tmux-130"));
+            response(&mut r, SubmissionStatus::Uncertain);
+            rejected(
+                &mut r,
+                &input,
+                "an answer was already sent for this episode",
+            );
             assert_eq!(r.child.written, b"\x0e");
-            r.child.draw(question_fixture_form(&["decline"]));
-            response(&mut r, SubmissionStatus::Accepted);
-            assert_eq!(r.child.written, b"\x0e\r");
         }
 
         #[test]
@@ -8735,11 +8802,14 @@ mod tests {
             let mut r = synthetic(PermissionScenario::Question);
             let ids = permission(&mut r);
             let input = answer(&inspect(&mut r, ids), choice("decline"));
-            rejected(
-                &mut r,
-                &input,
-                "choice answers apply only to question interactions",
+            respond(&mut r, &input);
+            let result = response(&mut r, SubmissionStatus::Rejected);
+            assert_eq!(result.key, input.key);
+            assert_eq!(
+                result.submission.reason.as_deref(),
+                Some("choice answers apply only to question interactions")
             );
+            assert_eq!(result.submission.output_seq, Some(r.transport.screen_seq()));
             assert!(r.child.written.is_empty());
         }
 
@@ -8783,7 +8853,7 @@ mod tests {
 
         #[test]
         fn continuation_requires_the_same_episode_and_no_intervening_input() {
-            for case in ["new episode", "manual input", "nonempty reason"] {
+            for case in ["new episode", "manual input", "nonempty reason", "blank"] {
                 let mut r = gated("allow", Deny);
                 written(&mut r, b"h");
                 r.child.draw(gated_fixture_form(PRIVATE, "deny"));
@@ -8795,6 +8865,9 @@ mod tests {
                 }
                 if case == "manual input" {
                     r.human.chunks.push_back(b"x".to_vec());
+                }
+                if case == "blank" {
+                    r.child.draw(b"\x1b[2J".to_vec());
                 }
                 r.child.draw(gated_reason_dialog(
                     (case == "nonempty reason").then_some("reason"),
@@ -8848,16 +8921,46 @@ mod tests {
 
         #[test]
         fn resized_denial_keeps_the_opening_and_requires_compact_empty_confirmation() {
-            const COMPACT_REASON: &str = "\x1b[2J\x1b[15;1H△ Reject permission\r\n\r\nTell OpenCode what to do differently\r\n\r\nenter reject esc back";
-            const WIDE_REASON: &str = "\x1b[2J\x1b[15;1H  △ Reject permission\r\n\r\n  Tell OpenCode what to do differently\r\n\r\n  Tell OpenCode what to do differently\r\n  enter confirm  esc cancel";
+            const COMPACT_REASON: &str = "\x1b[8;1H△ Reject permission\r\n\r\nTell OpenCode what to do differently\r\n\r\nenter reject esc back";
+            const WIDE_REASON: &str = "\x1b[8;1H  △ Reject permission\r\n\r\n  Tell OpenCode what to do differently\r\n\r\n  Tell OpenCode what to do differently\r\n  enter confirm  esc cancel";
             let wide = TerminalSize {
                 rows: 43,
                 cols: 114,
             };
             let narrow = TerminalSize { rows: 43, cols: 53 };
-            for (name, reason, accepted) in [
-                ("wide", WIDE_REASON, false),
-                ("compact", COMPACT_REASON, true),
+            for (name, reason, redraw_focus, redraw_confirmation, status, bytes) in [
+                (
+                    "wide reason",
+                    WIDE_REASON,
+                    false,
+                    false,
+                    SubmissionStatus::Uncertain,
+                    b"h\r".as_slice(),
+                ),
+                (
+                    "compact reason",
+                    COMPACT_REASON,
+                    false,
+                    false,
+                    SubmissionStatus::Accepted,
+                    b"h\r\r",
+                ),
+                (
+                    "focus redraw",
+                    COMPACT_REASON,
+                    true,
+                    false,
+                    SubmissionStatus::Uncertain,
+                    b"h",
+                ),
+                (
+                    "reason redraw",
+                    COMPACT_REASON,
+                    false,
+                    true,
+                    SubmissionStatus::Uncertain,
+                    b"h\r",
+                ),
             ] {
                 let mut r = Runner::build(
                     None,
@@ -8885,15 +8988,20 @@ mod tests {
                 refused(&mut r, &stale);
                 respond(&mut r, &fresh);
                 written(&mut r, b"h");
-                r.child
-                    .draw(opencode_resize_prompt(narrow.cols, true, Deny));
-                written(&mut r, b"h\r");
-                r.child.draw(reason.as_bytes().to_vec());
-                let (status, bytes): (_, &[u8]) = if accepted {
-                    (SubmissionStatus::Accepted, b"h\r\r")
+                let focus = opencode_resize_prompt(narrow.cols, true, Deny);
+                if redraw_focus {
+                    r.child.draw(focus);
                 } else {
-                    (SubmissionStatus::Uncertain, b"h\r")
-                };
+                    let row = focus.rsplit(|&byte| byte == b'\n').next().unwrap();
+                    r.child.draw([b"\x1b[19;1H".as_slice(), row].concat());
+                    written(&mut r, b"h\r");
+                    let transition = if redraw_confirmation {
+                        format!("\x1b[2J{reason}")
+                    } else {
+                        format!("{reason}\x1b[15;1H\x1b[J")
+                    };
+                    r.child.draw(transition.into_bytes());
+                }
                 let result = response(&mut r, status);
                 assert_eq!(
                     (result.event_id, result.interaction_id),

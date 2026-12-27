@@ -17,10 +17,11 @@ private def checkInheritedAuthority : IO Unit := do
   let reference := r#"{"event_id":27,"run_id":9,"member_id":8,"fleet_id":3,"director_member_id":11,"kind":"interaction_opened"}"#
   let event := r#"{"event_id":27,"run_id":9,"kind":"interaction_opened","member_id":8,"fleet_id":3,"director_member_id":11,"interaction_id":3,"classification":"permission_request","director_action":{"kind":"review_permission_request","inspect_argv":["cafleet","permission","inspect","3","--event-id","27","--from-member-id","11","--json"]}}"#
   let eventShow := "{\"event\":" ++ event ++
-    r#","message_id":42,"notification_state":"inbox","run":{"run_id":9,"owner_epoch":4,"current_interaction_id":3,"status":"running"},"interaction":{"interaction_id":3,"run_id":9,"classification":"permission_request","closed_at":null}}"#
+    r#","message_id":42,"notification_state":"inbox","run":{"run_id":9,"owner_epoch":4,"current_interaction_id":3,"status":"running"},"interaction":{"interaction_id":3,"run_id":9,"classification":"permission_request","episode_seq":1,"evidence_json":{"backend":"codex","rule_id":"codex-exec-approval"},"closed_at":null}}"#
   let inspection :=
-    r#"{"request":{"message_id":42,"member_id":8,"fleet_id":3,"director_member_id":11,"episode_seq":1,"visibility":"visible","answer_capability":"tested","capability_reason":null,"supported_decisions":["allow","deny"],"supported_choices":[],"classification":"permission_request","event_id":27,"run_id":9,"interaction_id":3,"owner_epoch":4,"request_token":"TOKEN","output_seq":55}}"#.replace "TOKEN" token
-  let binding : Agent.RequestBinding := ⟨"database", 27, 9, 3, 4, token, ["allow", "deny"]⟩
+    r#"{"request":{"message_id":42,"member_id":8,"fleet_id":3,"director_member_id":11,"episode_seq":1,"visibility":"visible","answer_capability":"tested","capability_reason":null,"supported_decisions":["allow","deny"],"supported_choices":[],"classification":"permission_request","backend":"codex","evidence":{"backend":"codex","rule_id":"codex-exec-approval"},"event_id":27,"run_id":9,"interaction_id":3,"owner_epoch":4,"request_token":"TOKEN","output_seq":55}}"#.replace "TOKEN" token
+  let binding : Agent.RequestBinding := ⟨"database", 27, 9, 3, 4, token,
+    [("allow", "single_request"), ("deny", "single_request")], ⟨"codex", "codex-exec-approval", 1⟩⟩
   let facts : Agent.OperationEvidence :=
     ⟨"cargo test", ["cargo", "test"], "/project", [], ["workspace"], "current_user", "off", "single_request"⟩
   let approval : Agent.Progress := .decide binding "allow" (.director "local approval mode") facts

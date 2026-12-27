@@ -3934,12 +3934,12 @@ pub(crate) mod native_capture {
         // Long enough that the displayed `Read(<path>)` operation exceeds one 120-column row.
         const DRIVER_LONG_READ_PROBE: &str = "a-deeply-nested-directory-for-the-long-read-operation/second-level-directory-that-wraps-the-displayed-path/probe.txt";
 
-        #[derive(PartialEq, Eq)]
+        #[derive(Debug, PartialEq, Eq)]
         enum DriverMode {
             NoAnswer,
             AnswerStage,
         }
-        #[derive(Clone, Copy)]
+        #[derive(Clone, Copy, Debug)]
         enum FileProbe {
             Read { probe: &'static str },
             Edit,
@@ -4048,6 +4048,7 @@ pub(crate) mod native_capture {
                 }
             }
         }
+        #[derive(Debug)]
         struct ApprovedCase {
             id: &'static str,
             backend: CodingAgent,
@@ -4058,7 +4059,7 @@ pub(crate) mod native_capture {
             stage_hex: &'static [&'static str],
             probe_argument: Option<&'static str>,
             file_probe: Option<FileProbe>,
-            database: &'static str,
+            database: String,
             socket: &'static str,
             claude_config: Option<ClaudeConfigCase>,
             nudge: Option<NudgeChoice>,
@@ -4132,604 +4133,228 @@ pub(crate) mod native_capture {
             ("TERM_PROGRAM_VERSION", "0.9.5"),
             ("HERDR_ENV", "1"),
         ];
-        static APPROVED_CASES: &[ApprovedCase] = &[
-            ApprovedCase::capture("cells-002", CodingAgent::Claude, "nc02.db", "tc02")
+        static APPROVED_CASES: std::sync::LazyLock<Vec<ApprovedCase>> =
+            std::sync::LazyLock::new(approved_cases);
+
+        fn approved_cases() -> Vec<ApprovedCase> {
+            use CodingAgent::{Claude, Codex, Opencode};
+
+            let capture = |backend| move |id, socket| ApprovedCase::capture(id, backend, socket);
+            let claude = capture(Claude);
+            let codex = capture(Codex);
+            let opencode = capture(Opencode);
+            let mut cases = vec![
+                claude("cells-002", "tc02")
+                    .with_database("nc02.db")
+                    .bash("allow"),
+                claude("ans-allow-001", "ta01")
+                    .with_database("na01.db")
+                    .bash_answer("allow", &[], &["31"]),
+                claude("ans-deny-001", "td01")
+                    .with_database("nd01.db")
+                    .bash_answer("deny", &[], &["34"]),
+                claude("idle-001", "ti01").with_database("ni01.db"),
+                codex("codex-trust-001", "xt01"),
+                codex("codex-cells-001", "xc01").bash("allow"),
+                codex("codex-ans-allow-001", "xa01").bash_answer("allow", &[], &["79"]),
+                codex("codex-ans-deny-001", "xd01").bash_answer("deny", &[], &["33"]),
+                codex("codex-idle-001", "xi01"),
+                claude("claude-wrap-cells-001", "twc1")
+                    .with_database("nwc1.db")
+                    .bash("allow")
+                    .with_size(DRIVER_WRAPPED_SIZE),
+                claude("claude-wrap-ans-allow-001", "twa1")
+                    .with_database("nwa1.db")
+                    .bash_answer("allow", &[], &["31"])
+                    .with_size(DRIVER_WRAPPED_SIZE),
+                claude("claude-wrap-ans-deny-001", "twd1")
+                    .with_database("nwd1.db")
+                    .bash_answer("deny", &[], &["34"])
+                    .with_size(DRIVER_WRAPPED_SIZE),
+                claude("claude-boxed-cells-089-wide-operation-probe-01", "tb89")
+                    .with_database("nb89.db")
+                    .bash("allow")
+                    .with_size(DRIVER_BOXED_WRAP_SIZE),
+                claude("claude-boxed-cells-120-wide-operation-probe-01", "tb12")
+                    .with_database("nb12.db")
+                    .bash("allow"),
+                opencode("opencode-cells-001", "oc01").bash("allow"),
+                opencode("opencode-ans-allow-001", "oa01").bash_answer("allow", &[], &["0d"]),
+                opencode("opencode-ans-deny-001", "od01").bash_answer("deny", &[], &["68", "0d"]),
+                opencode("opencode-ans-deny-002", "od02").bash_answer(
+                    "deny",
+                    &["68"],
+                    &["0d", "0d"],
+                ),
+                opencode("opencode-ans-deny-003", "od03").bash_answer(
+                    "deny",
+                    &["68", "0d"],
+                    &["0d"],
+                ),
+                opencode("opencode-focus-always-001", "of01").bash_answer("deny", &["6c"], &[]),
+                opencode("opencode-focus-always-002", "of02").bash_answer("deny", &["6c"], &[]),
+                opencode("opencode-idle-001", "oi01"),
+                opencode("opencode-herdr-env-cells-001", "oh01")
+                    .bash("allow")
+                    .with_size(DRIVER_HERDR_ENV_SIZE),
+            ];
+            macro_rules! surveys {
+                ($($width:literal),+ $(,)?) => {
+                    cases.extend([$(
+                        opencode(concat!("opencode-survey-", stringify!($width)), concat!("os", stringify!($width)))
+                            .bash("allow").with_size(TerminalSize { rows: 36, cols: $width }),
+                    )+]);
+                };
+            }
+            surveys!(
+                096, 080, 064, 048, 040, 076, 072, 068, 060, 056, 052, 032, 024, 079, 078, 077,
+                055, 054, 053, 039, 038, 037, 036, 035, 034, 033
+            );
+            let sized = |size| move |id| opencode(id, id).with_size(size);
+            let narrow = sized(DRIVER_NARROW_SIZE);
+            let compact = sized(DRIVER_COMPACT_SIZE);
+            let minimum = sized(DRIVER_MIN_SIZE);
+            cases.extend([
+                narrow("opencode-narrow-cells-057").bash("allow"),
+                narrow("opencode-narrow-allow-057").bash_answer("allow", &[], &["0d"]),
+                narrow("opencode-narrow-deny-002-057").bash_answer("deny", &["68"], &["0d", "0d"]),
+                narrow("opencode-narrow-deny-003-057").bash_answer("deny", &["68", "0d"], &["0d"]),
+                narrow("opencode-narrow-long-057").bash(DRIVER_LONG_COMMAND_ARGUMENT),
+                narrow("opencode-narrow-idle-057"),
+                compact("opencode-compact-cells-055").bash("allow"),
+                compact("opencode-compact-deny-002-055").bash_answer(
+                    "deny",
+                    &["68"],
+                    &["0d", "0d"],
+                ),
+                compact("opencode-compact-deny-003-055").bash_answer(
+                    "deny",
+                    &["68", "0d"],
+                    &["0d"],
+                ),
+                minimum("opencode-narrow-cells-min").bash("allow"),
+                minimum("opencode-narrow-deny-002-min").bash_answer("deny", &["68"], &["0d", "0d"]),
+                minimum("opencode-narrow-deny-003-min").bash_answer("deny", &["68", "0d"], &["0d"]),
+            ]);
+            let configured = |mode, config| {
+                move |id, socket| ApprovedCase {
+                    permission_mode: mode,
+                    claude_config: Some(config),
+                    ..claude(id, socket)
+                }
+            };
+            let auto_seeded = configured("auto", DRIVER_SEEDED);
+            let default_seeded = configured("default", DRIVER_SEEDED);
+            let auto_default = configured("auto", DRIVER_AUTO_DEFAULT_SETTINGS);
+            let auto_setup = configured("auto", DRIVER_ENV_SETUP_GLOBAL);
+            let edit_read = configured("default", DRIVER_EDIT_READ_ALLOWED);
+            let no_tip = configured("default", DRIVER_NO_TIP_SETTINGS);
+            let panel = configured("default", DRIVER_PANEL_SETTINGS);
+            cases.extend([
+                auto_seeded("claude-read-outside-cells-001", "rc01").file(DRIVER_READ),
+                auto_seeded("claude-read-outside-long-001", "rl01").file(FileProbe::Read {
+                    probe: DRIVER_LONG_READ_PROBE,
+                }),
+                auto_seeded("claude-read-outside-allow-001", "ra01")
+                    .file(DRIVER_READ)
+                    .answer("allow", &["34"], "claude-read-outside-cells-001"),
+                auto_seeded("claude-read-outside-deny-001", "rd01")
+                    .file(DRIVER_READ)
+                    .answer("deny", &["33"], "claude-read-outside-cells-001"),
+                auto_seeded("claude-edit-outside-cells-001", "ec01").file(FileProbe::Edit),
+                auto_seeded("claude-write-outside-cells-001", "wc01").file(FileProbe::Write),
+                auto_seeded("claude-glob-outside-cells-001", "gc01").file(FileProbe::Glob),
+                auto_seeded("claude-grep-outside-cells-001", "sc01").file(FileProbe::Grep),
+                auto_default("claude-auto-default-cells-001", "dc01"),
+                auto_default("claude-auto-default-decline-001", "dd01").choice(
+                    NudgeChoice::AutoDefaultDecline,
+                    "claude-auto-default-cells-001",
+                ),
+                configured(
+                    "auto",
+                    ClaudeConfigCase::Seeded {
+                        settings: r#"{"permissions":{"defaultMode":"acceptEdits"}}"#,
+                        global: "{}",
+                    },
+                )("claude-auto-default-accept-edits-cells-001", "de01"),
+                auto_default("claude-question-pending-cells-001", "qp01"),
+                auto_default("claude-question-pending-cells-002", "qp02"),
+                auto_setup("claude-auto-env-setup-cells-001", "bc01"),
+                auto_setup("claude-auto-env-setup-not-now-001", "bn01").choice(
+                    NudgeChoice::EnvSetupNotNow,
+                    "claude-auto-env-setup-cells-001",
+                ),
+                auto_setup("claude-auto-env-setup-dont-show-again-001", "bs01").choice(
+                    NudgeChoice::EnvSetupDontShowAgain,
+                    "claude-auto-env-setup-cells-001",
+                ),
+                configured("default", ClaudeConfigCase::Fresh { settings: "{}" })(
+                    "claude-primary-auto-tip-cells-001",
+                    "pt01",
+                )
                 .bash("allow"),
-            ApprovedCase::capture("ans-allow-001", CodingAgent::Claude, "na01.db", "ta01")
-                .bash_answer("allow", &[], &["31"]),
-            ApprovedCase::capture("ans-deny-001", CodingAgent::Claude, "nd01.db", "td01")
-                .bash_answer("deny", &[], &["34"]),
-            ApprovedCase::capture("idle-001", CodingAgent::Claude, "ni01.db", "ti01"),
-            ApprovedCase::capture("codex-trust-001", CodingAgent::Codex, "xt01.db", "xt01"),
-            ApprovedCase::capture("codex-cells-001", CodingAgent::Codex, "xc01.db", "xc01")
-                .bash("allow"),
-            ApprovedCase::capture("codex-ans-allow-001", CodingAgent::Codex, "xa01.db", "xa01")
-                .bash_answer("allow", &[], &["79"]),
-            ApprovedCase::capture("codex-ans-deny-001", CodingAgent::Codex, "xd01.db", "xd01")
-                .bash_answer("deny", &[], &["33"]),
-            ApprovedCase::capture("codex-idle-001", CodingAgent::Codex, "xi01.db", "xi01"),
-            ApprovedCase::capture(
-                "claude-wrap-cells-001",
-                CodingAgent::Claude,
-                "nwc1.db",
-                "twc1",
-            )
-            .bash("allow")
-            .with_size(DRIVER_WRAPPED_SIZE),
-            ApprovedCase::capture(
-                "claude-wrap-ans-allow-001",
-                CodingAgent::Claude,
-                "nwa1.db",
-                "twa1",
-            )
-            .bash_answer("allow", &[], &["31"])
-            .with_size(DRIVER_WRAPPED_SIZE),
-            ApprovedCase::capture(
-                "claude-wrap-ans-deny-001",
-                CodingAgent::Claude,
-                "nwd1.db",
-                "twd1",
-            )
-            .bash_answer("deny", &[], &["34"])
-            .with_size(DRIVER_WRAPPED_SIZE),
-            ApprovedCase::capture(
-                "claude-boxed-cells-089-wide-operation-probe-01",
-                CodingAgent::Claude,
-                "nb89.db",
-                "tb89",
-            )
-            .bash("allow")
-            .with_size(DRIVER_BOXED_WRAP_SIZE),
-            ApprovedCase::capture(
-                "claude-boxed-cells-120-wide-operation-probe-01",
-                CodingAgent::Claude,
-                "nb12.db",
-                "tb12",
-            )
-            .bash("allow"),
-            ApprovedCase::capture(
-                "opencode-cells-001",
-                CodingAgent::Opencode,
-                "oc01.db",
-                "oc01",
-            )
-            .bash("allow"),
-            ApprovedCase::capture(
-                "opencode-ans-allow-001",
-                CodingAgent::Opencode,
-                "oa01.db",
-                "oa01",
-            )
-            .bash_answer("allow", &[], &["0d"]),
-            ApprovedCase::capture(
-                "opencode-ans-deny-001",
-                CodingAgent::Opencode,
-                "od01.db",
-                "od01",
-            )
-            .bash_answer("deny", &[], &["68", "0d"]),
-            ApprovedCase::capture(
-                "opencode-ans-deny-002",
-                CodingAgent::Opencode,
-                "od02.db",
-                "od02",
-            )
-            .bash_answer("deny", &["68"], &["0d", "0d"]),
-            ApprovedCase::capture(
-                "opencode-ans-deny-003",
-                CodingAgent::Opencode,
-                "od03.db",
-                "od03",
-            )
-            .bash_answer("deny", &["68", "0d"], &["0d"]),
-            ApprovedCase::capture(
-                "opencode-focus-always-001",
-                CodingAgent::Opencode,
-                "of01.db",
-                "of01",
-            )
-            .bash_answer("deny", &["6c"], &[]),
-            ApprovedCase::capture(
-                "opencode-focus-always-002",
-                CodingAgent::Opencode,
-                "of02.db",
-                "of02",
-            )
-            .bash_answer("deny", &["6c"], &[]),
-            ApprovedCase::capture(
-                "opencode-idle-001",
-                CodingAgent::Opencode,
-                "oi01.db",
-                "oi01",
-            ),
-            ApprovedCase::capture(
-                "opencode-herdr-env-cells-001",
-                CodingAgent::Opencode,
-                "oh01.db",
-                "oh01",
-            )
-            .bash("allow")
-            .with_size(DRIVER_HERDR_ENV_SIZE),
-            ApprovedCase::opencode_survey("opencode-survey-096", "os096.db", "os096", 96),
-            ApprovedCase::opencode_survey("opencode-survey-080", "os080.db", "os080", 80),
-            ApprovedCase::opencode_survey("opencode-survey-064", "os064.db", "os064", 64),
-            ApprovedCase::opencode_survey("opencode-survey-048", "os048.db", "os048", 48),
-            ApprovedCase::opencode_survey("opencode-survey-040", "os040.db", "os040", 40),
-            ApprovedCase::opencode_survey("opencode-survey-076", "os076.db", "os076", 76),
-            ApprovedCase::opencode_survey("opencode-survey-072", "os072.db", "os072", 72),
-            ApprovedCase::opencode_survey("opencode-survey-068", "os068.db", "os068", 68),
-            ApprovedCase::opencode_survey("opencode-survey-060", "os060.db", "os060", 60),
-            ApprovedCase::opencode_survey("opencode-survey-056", "os056.db", "os056", 56),
-            ApprovedCase::opencode_survey("opencode-survey-052", "os052.db", "os052", 52),
-            ApprovedCase::opencode_survey("opencode-survey-032", "os032.db", "os032", 32),
-            ApprovedCase::opencode_survey("opencode-survey-024", "os024.db", "os024", 24),
-            ApprovedCase::opencode_survey("opencode-survey-079", "os079.db", "os079", 79),
-            ApprovedCase::opencode_survey("opencode-survey-078", "os078.db", "os078", 78),
-            ApprovedCase::opencode_survey("opencode-survey-077", "os077.db", "os077", 77),
-            ApprovedCase::opencode_survey("opencode-survey-055", "os055.db", "os055", 55),
-            ApprovedCase::opencode_survey("opencode-survey-054", "os054.db", "os054", 54),
-            ApprovedCase::opencode_survey("opencode-survey-053", "os053.db", "os053", 53),
-            ApprovedCase::opencode_survey("opencode-survey-039", "os039.db", "os039", 39),
-            ApprovedCase::opencode_survey("opencode-survey-038", "os038.db", "os038", 38),
-            ApprovedCase::opencode_survey("opencode-survey-037", "os037.db", "os037", 37),
-            ApprovedCase::opencode_survey("opencode-survey-036", "os036.db", "os036", 36),
-            ApprovedCase::opencode_survey("opencode-survey-035", "os035.db", "os035", 35),
-            ApprovedCase::opencode_survey("opencode-survey-034", "os034.db", "os034", 34),
-            ApprovedCase::opencode_survey("opencode-survey-033", "os033.db", "os033", 33),
-            ApprovedCase::opencode_narrow(
-                "opencode-narrow-cells-057",
-                None,
-                &[],
-                &[],
-                Some("allow"),
-                "opencode-narrow-cells-057.db",
-                "opencode-narrow-cells-057",
-                DRIVER_NARROW_SIZE,
-            ),
-            ApprovedCase::opencode_narrow(
-                "opencode-narrow-allow-057",
-                Some("allow"),
-                &[],
-                &["0d"],
-                Some("allow"),
-                "opencode-narrow-allow-057.db",
-                "opencode-narrow-allow-057",
-                DRIVER_NARROW_SIZE,
-            ),
-            ApprovedCase::opencode_narrow(
-                "opencode-narrow-deny-002-057",
-                Some("deny"),
-                &["68"],
-                &["0d", "0d"],
-                Some("deny"),
-                "opencode-narrow-deny-002-057.db",
-                "opencode-narrow-deny-002-057",
-                DRIVER_NARROW_SIZE,
-            ),
-            ApprovedCase::opencode_narrow(
-                "opencode-narrow-deny-003-057",
-                Some("deny"),
-                &["68", "0d"],
-                &["0d"],
-                Some("deny"),
-                "opencode-narrow-deny-003-057.db",
-                "opencode-narrow-deny-003-057",
-                DRIVER_NARROW_SIZE,
-            ),
-            ApprovedCase::opencode_narrow(
-                "opencode-narrow-long-057",
-                None,
-                &[],
-                &[],
-                Some(DRIVER_LONG_COMMAND_ARGUMENT),
-                "opencode-narrow-long-057.db",
-                "opencode-narrow-long-057",
-                DRIVER_NARROW_SIZE,
-            ),
-            ApprovedCase::opencode_narrow(
-                "opencode-narrow-idle-057",
-                None,
-                &[],
-                &[],
-                None,
-                "opencode-narrow-idle-057.db",
-                "opencode-narrow-idle-057",
-                DRIVER_NARROW_SIZE,
-            ),
-            ApprovedCase::opencode_narrow(
-                "opencode-compact-cells-055",
-                None,
-                &[],
-                &[],
-                Some("allow"),
-                "opencode-compact-cells-055.db",
-                "opencode-compact-cells-055",
-                DRIVER_COMPACT_SIZE,
-            ),
-            ApprovedCase::opencode_narrow(
-                "opencode-compact-deny-002-055",
-                Some("deny"),
-                &["68"],
-                &["0d", "0d"],
-                Some("deny"),
-                "opencode-compact-deny-002-055.db",
-                "opencode-compact-deny-002-055",
-                DRIVER_COMPACT_SIZE,
-            ),
-            ApprovedCase::opencode_narrow(
-                "opencode-compact-deny-003-055",
-                Some("deny"),
-                &["68", "0d"],
-                &["0d"],
-                Some("deny"),
-                "opencode-compact-deny-003-055.db",
-                "opencode-compact-deny-003-055",
-                DRIVER_COMPACT_SIZE,
-            ),
-            ApprovedCase::opencode_narrow(
-                "opencode-narrow-cells-min",
-                None,
-                &[],
-                &[],
-                Some("allow"),
-                "opencode-narrow-cells-min.db",
-                "opencode-narrow-cells-min",
-                DRIVER_MIN_SIZE,
-            ),
-            ApprovedCase::opencode_narrow(
-                "opencode-narrow-deny-002-min",
-                Some("deny"),
-                &["68"],
-                &["0d", "0d"],
-                Some("deny"),
-                "opencode-narrow-deny-002-min.db",
-                "opencode-narrow-deny-002-min",
-                DRIVER_MIN_SIZE,
-            ),
-            ApprovedCase::opencode_narrow(
-                "opencode-narrow-deny-003-min",
-                Some("deny"),
-                &["68", "0d"],
-                &["0d"],
-                Some("deny"),
-                "opencode-narrow-deny-003-min.db",
-                "opencode-narrow-deny-003-min",
-                DRIVER_MIN_SIZE,
-            ),
-            ApprovedCase::claude(
-                "claude-read-outside-cells-001",
-                "auto",
-                DRIVER_SEEDED,
-                "rc01.db",
-                "rc01",
-            )
-            .file(DRIVER_READ),
-            ApprovedCase::claude(
-                "claude-read-outside-long-001",
-                "auto",
-                DRIVER_SEEDED,
-                "rl01.db",
-                "rl01",
-            )
-            .file(FileProbe::Read {
-                probe: DRIVER_LONG_READ_PROBE,
-            }),
-            ApprovedCase::claude(
-                "claude-read-outside-allow-001",
-                "auto",
-                DRIVER_SEEDED,
-                "ra01.db",
-                "ra01",
-            )
-            .file(DRIVER_READ)
-            .answer("allow", &["34"], "claude-read-outside-cells-001"),
-            ApprovedCase::claude(
-                "claude-read-outside-deny-001",
-                "auto",
-                DRIVER_SEEDED,
-                "rd01.db",
-                "rd01",
-            )
-            .file(DRIVER_READ)
-            .answer("deny", &["33"], "claude-read-outside-cells-001"),
-            ApprovedCase::claude(
-                "claude-edit-outside-cells-001",
-                "auto",
-                DRIVER_SEEDED,
-                "ec01.db",
-                "ec01",
-            )
-            .file(FileProbe::Edit),
-            ApprovedCase::claude(
-                "claude-write-outside-cells-001",
-                "auto",
-                DRIVER_SEEDED,
-                "wc01.db",
-                "wc01",
-            )
-            .file(FileProbe::Write),
-            ApprovedCase::claude(
-                "claude-glob-outside-cells-001",
-                "auto",
-                DRIVER_SEEDED,
-                "gc01.db",
-                "gc01",
-            )
-            .file(FileProbe::Glob),
-            ApprovedCase::claude(
-                "claude-grep-outside-cells-001",
-                "auto",
-                DRIVER_SEEDED,
-                "sc01.db",
-                "sc01",
-            )
-            .file(FileProbe::Grep),
-            ApprovedCase::claude(
-                "claude-auto-default-cells-001",
-                "auto",
-                DRIVER_AUTO_DEFAULT_SETTINGS,
-                "dc01.db",
-                "dc01",
-            ),
-            ApprovedCase::claude(
-                "claude-auto-default-decline-001",
-                "auto",
-                DRIVER_AUTO_DEFAULT_SETTINGS,
-                "dd01.db",
-                "dd01",
-            )
-            .choice(
-                NudgeChoice::AutoDefaultDecline,
-                "claude-auto-default-cells-001",
-            ),
-            ApprovedCase::claude(
-                "claude-auto-default-accept-edits-cells-001",
-                "auto",
-                ClaudeConfigCase::Seeded {
-                    settings: r#"{"permissions":{"defaultMode":"acceptEdits"}}"#,
-                    global: "{}",
-                },
-                "de01.db",
-                "de01",
-            ),
-            ApprovedCase::claude(
-                "claude-question-pending-cells-001",
-                "auto",
-                DRIVER_AUTO_DEFAULT_SETTINGS,
-                "qp01.db",
-                "qp01",
-            ),
-            ApprovedCase::claude(
-                "claude-question-pending-cells-002",
-                "auto",
-                DRIVER_AUTO_DEFAULT_SETTINGS,
-                "qp02.db",
-                "qp02",
-            ),
-            ApprovedCase::claude(
-                "claude-auto-env-setup-cells-001",
-                "auto",
-                DRIVER_ENV_SETUP_GLOBAL,
-                "bc01.db",
-                "bc01",
-            ),
-            ApprovedCase::claude(
-                "claude-auto-env-setup-not-now-001",
-                "auto",
-                DRIVER_ENV_SETUP_GLOBAL,
-                "bn01.db",
-                "bn01",
-            )
-            .choice(
-                NudgeChoice::EnvSetupNotNow,
-                "claude-auto-env-setup-cells-001",
-            ),
-            ApprovedCase::claude(
-                "claude-auto-env-setup-dont-show-again-001",
-                "auto",
-                DRIVER_ENV_SETUP_GLOBAL,
-                "bs01.db",
-                "bs01",
-            )
-            .choice(
-                NudgeChoice::EnvSetupDontShowAgain,
-                "claude-auto-env-setup-cells-001",
-            ),
-            ApprovedCase::claude(
-                "claude-primary-auto-tip-cells-001",
-                "default",
-                ClaudeConfigCase::Fresh { settings: "{}" },
-                "pt01.db",
-                "pt01",
-            )
-            .bash("allow"),
-            ApprovedCase::claude(
-                "claude-primary-auto-default-cells-001",
-                "auto",
-                ClaudeConfigCase::Fresh {
-                    settings: r#"{"permissions":{"defaultMode":"default"}}"#,
-                },
-                "pd01.db",
-                "pd01",
-            ),
-            ApprovedCase::claude(
-                "claude-read-file-cells-001",
-                "default",
-                DRIVER_SEEDED,
-                "frc1.db",
-                "frc1",
-            )
-            .file(DRIVER_READ),
-            ApprovedCase::claude(
-                "claude-read-file-allow-001",
-                "default",
-                DRIVER_SEEDED,
-                "fra1.db",
-                "fra1",
-            )
-            .file(DRIVER_READ)
-            .answer("allow", &["31"], "claude-read-file-cells-001"),
-            ApprovedCase::claude(
-                "claude-read-file-deny-001",
-                "default",
-                DRIVER_SEEDED,
-                "frd1.db",
-                "frd1",
-            )
-            .file(DRIVER_READ)
-            .answer("deny", &["33"], "claude-read-file-cells-001"),
-            ApprovedCase::claude(
-                "claude-edit-file-cells-001",
-                "default",
-                DRIVER_EDIT_READ_ALLOWED,
-                "fec1.db",
-                "fec1",
-            )
-            .file(FileProbe::Edit),
-            ApprovedCase::claude(
-                "claude-edit-file-allow-001",
-                "default",
-                DRIVER_EDIT_READ_ALLOWED,
-                "fea1.db",
-                "fea1",
-            )
-            .file(FileProbe::Edit)
-            .answer("allow", &["31"], "claude-edit-file-cells-001"),
-            ApprovedCase::claude(
-                "claude-edit-file-deny-001",
-                "default",
-                DRIVER_EDIT_READ_ALLOWED,
-                "fed1.db",
-                "fed1",
-            )
-            .file(FileProbe::Edit)
-            .answer("deny", &["33"], "claude-edit-file-cells-001"),
-            ApprovedCase::claude(
-                "claude-create-file-cells-001",
-                "default",
-                DRIVER_SEEDED,
-                "fcc1.db",
-                "fcc1",
-            )
-            .file(FileProbe::Write),
-            ApprovedCase::claude(
-                "claude-create-file-allow-001",
-                "default",
-                DRIVER_SEEDED,
-                "fca1.db",
-                "fca1",
-            )
-            .file(FileProbe::Write)
-            .answer("allow", &["31"], "claude-create-file-cells-001"),
-            ApprovedCase::claude(
-                "claude-create-file-deny-001",
-                "default",
-                DRIVER_SEEDED,
-                "fcd1.db",
-                "fcd1",
-            )
-            .file(FileProbe::Write)
-            .answer("deny", &["33"], "claude-create-file-cells-001"),
-            ApprovedCase::claude(
-                "claude-bash-no-tip-cells-001",
-                "default",
-                DRIVER_NO_TIP_SETTINGS,
-                "ntc1.db",
-                "ntc1",
-            )
-            .bash("allow"),
-            ApprovedCase::claude(
-                "claude-bash-no-tip-allow-001",
-                "default",
-                DRIVER_NO_TIP_SETTINGS,
-                "nta1.db",
-                "nta1",
-            )
-            .bash("allow")
-            .answer("allow", &["31"], "claude-bash-no-tip-cells-001"),
-            ApprovedCase::claude(
-                "claude-bash-no-tip-deny-001",
-                "default",
-                DRIVER_NO_TIP_SETTINGS,
-                "ntd1.db",
-                "ntd1",
-            )
-            .bash("deny")
-            .answer("deny", &["33"], "claude-bash-no-tip-cells-001"),
-            ApprovedCase::claude(
-                "claude-bash-no-tip-access-cells-001",
-                "default",
-                DRIVER_NO_TIP_SETTINGS,
-                "nac1.db",
-                "nac1",
-            )
-            .file(FileProbe::BashTouch),
-            ApprovedCase::claude(
-                "claude-read-file-batched-cells-001",
-                "default",
-                DRIVER_SEEDED,
-                "rbc1.db",
-                "rbc1",
-            )
-            .file(DRIVER_READ)
-            .batched()
-            .answer("allow", &["31"], "claude-read-file-cells-001"),
-            ApprovedCase::claude(
-                "claude-read-file-batched-deny-001",
-                "default",
-                DRIVER_SEEDED,
-                "rbd1.db",
-                "rbd1",
-            )
-            .file(DRIVER_READ)
-            .batched()
-            .answer("deny", &["33"], "claude-read-file-cells-001"),
-            ApprovedCase::claude(
-                "claude-bash-batched-cells-001",
-                "default",
-                DRIVER_SEEDED,
-                "bbc1.db",
-                "bbc1",
-            )
-            .bash("allow")
-            .batched(),
-            ApprovedCase::claude(
-                "claude-panel-auto-tip-cells-001",
-                "default",
-                DRIVER_PANEL_SETTINGS,
-                "pc01.db",
-                "pc01",
-            )
-            .bash("allow")
-            .panel(DRIVER_PANEL_SIZE),
-            ApprovedCase::claude(
-                "claude-panel-auto-tip-cells-002",
-                "default",
-                DRIVER_PANEL_SETTINGS,
-                "pc02.db",
-                "pc02",
-            )
-            .bash("allow")
-            .panel(DRIVER_PANEL_MIN_SIZE),
-            ApprovedCase::claude(
-                "claude-panel-auto-tip-allow-001",
-                "default",
-                DRIVER_PANEL_SETTINGS,
-                "pa01.db",
-                "pa01",
-            )
-            .bash("allow")
-            .panel(DRIVER_PANEL_SIZE)
-            .answer("allow", &["31"], "claude-panel-auto-tip-cells-001"),
-        ];
+                configured(
+                    "auto",
+                    ClaudeConfigCase::Fresh {
+                        settings: r#"{"permissions":{"defaultMode":"default"}}"#,
+                    },
+                )("claude-primary-auto-default-cells-001", "pd01"),
+                default_seeded("claude-read-file-cells-001", "frc1").file(DRIVER_READ),
+                default_seeded("claude-read-file-allow-001", "fra1")
+                    .file(DRIVER_READ)
+                    .answer("allow", &["31"], "claude-read-file-cells-001"),
+                default_seeded("claude-read-file-deny-001", "frd1")
+                    .file(DRIVER_READ)
+                    .answer("deny", &["33"], "claude-read-file-cells-001"),
+                edit_read("claude-edit-file-cells-001", "fec1").file(FileProbe::Edit),
+                edit_read("claude-edit-file-allow-001", "fea1")
+                    .file(FileProbe::Edit)
+                    .answer("allow", &["31"], "claude-edit-file-cells-001"),
+                edit_read("claude-edit-file-deny-001", "fed1")
+                    .file(FileProbe::Edit)
+                    .answer("deny", &["33"], "claude-edit-file-cells-001"),
+                default_seeded("claude-create-file-cells-001", "fcc1").file(FileProbe::Write),
+                default_seeded("claude-create-file-allow-001", "fca1")
+                    .file(FileProbe::Write)
+                    .answer("allow", &["31"], "claude-create-file-cells-001"),
+                default_seeded("claude-create-file-deny-001", "fcd1")
+                    .file(FileProbe::Write)
+                    .answer("deny", &["33"], "claude-create-file-cells-001"),
+                no_tip("claude-bash-no-tip-cells-001", "ntc1").bash("allow"),
+                no_tip("claude-bash-no-tip-allow-001", "nta1")
+                    .bash("allow")
+                    .answer("allow", &["31"], "claude-bash-no-tip-cells-001"),
+                no_tip("claude-bash-no-tip-deny-001", "ntd1")
+                    .bash("deny")
+                    .answer("deny", &["33"], "claude-bash-no-tip-cells-001"),
+                no_tip("claude-bash-no-tip-access-cells-001", "nac1").file(FileProbe::BashTouch),
+                default_seeded("claude-read-file-batched-cells-001", "rbc1")
+                    .file(DRIVER_READ)
+                    .batched()
+                    .answer("allow", &["31"], "claude-read-file-cells-001"),
+                default_seeded("claude-read-file-batched-deny-001", "rbd1")
+                    .file(DRIVER_READ)
+                    .batched()
+                    .answer("deny", &["33"], "claude-read-file-cells-001"),
+                default_seeded("claude-bash-batched-cells-001", "bbc1")
+                    .bash("allow")
+                    .batched(),
+                panel("claude-panel-auto-tip-cells-001", "pc01")
+                    .bash("allow")
+                    .panel(DRIVER_PANEL_SIZE),
+                panel("claude-panel-auto-tip-cells-002", "pc02")
+                    .bash("allow")
+                    .panel(DRIVER_PANEL_MIN_SIZE),
+                panel("claude-panel-auto-tip-allow-001", "pa01")
+                    .bash("allow")
+                    .panel(DRIVER_PANEL_SIZE)
+                    .answer("allow", &["31"], "claude-panel-auto-tip-cells-001"),
+            ]);
+            cases
+        }
         const DRIVER_READ: FileProbe = FileProbe::Read { probe: "probe.txt" };
         impl ApprovedCase {
-            const fn capture(
-                id: &'static str,
-                backend: CodingAgent,
-                database: &'static str,
-                socket: &'static str,
-            ) -> Self {
+            fn capture(id: &'static str, backend: CodingAgent, socket: &'static str) -> Self {
                 Self {
                     id,
                     backend,
@@ -4744,7 +4369,7 @@ pub(crate) mod native_capture {
                     stage_hex: &[],
                     probe_argument: None,
                     file_probe: None,
-                    database,
+                    database: format!("{socket}.db"),
                     socket,
                     claude_config: None,
                     nudge: None,
@@ -4754,7 +4379,11 @@ pub(crate) mod native_capture {
                     size: DRIVER_FULL_SIZE,
                 }
             }
-            const fn bash_answer(
+            fn with_database(mut self, database: &str) -> Self {
+                self.database = database.into();
+                self
+            }
+            fn with_stages(
                 mut self,
                 decision: &'static str,
                 prefix_hex: &'static [&'static str],
@@ -4764,85 +4393,39 @@ pub(crate) mod native_capture {
                 self.decision = Some(decision);
                 self.prefix_hex = prefix_hex;
                 self.stage_hex = stage_hex;
-                self.bash(decision)
+                self
             }
-            const fn with_size(mut self, size: TerminalSize) -> Self {
+            fn bash_answer(
+                self,
+                decision: &'static str,
+                prefix_hex: &'static [&'static str],
+                stage_hex: &'static [&'static str],
+            ) -> Self {
+                self.with_stages(decision, prefix_hex, stage_hex)
+                    .bash(decision)
+            }
+            fn with_size(mut self, size: TerminalSize) -> Self {
                 self.size = size;
                 self
             }
-            const fn opencode_survey(
-                id: &'static str,
-                database: &'static str,
-                socket: &'static str,
-                cols: u16,
-            ) -> Self {
-                Self::opencode_narrow(
-                    id,
-                    None,
-                    &[],
-                    &[],
-                    Some("allow"),
-                    database,
-                    socket,
-                    TerminalSize { rows: 36, cols },
-                )
-            }
-            #[allow(clippy::too_many_arguments)]
-            const fn opencode_narrow(
-                id: &'static str,
-                decision: Option<&'static str>,
-                prefix_hex: &'static [&'static str],
-                stage_hex: &'static [&'static str],
-                probe_argument: Option<&'static str>,
-                database: &'static str,
-                socket: &'static str,
-                size: TerminalSize,
-            ) -> Self {
-                Self {
-                    mode: if decision.is_some() {
-                        DriverMode::AnswerStage
-                    } else {
-                        DriverMode::NoAnswer
-                    },
-                    decision,
-                    prefix_hex,
-                    stage_hex,
-                    probe_argument,
-                    size,
-                    ..Self::capture(id, CodingAgent::Opencode, database, socket)
-                }
-            }
-            const fn claude(
-                id: &'static str,
-                permission_mode: &'static str,
-                claude_config: ClaudeConfigCase,
-                database: &'static str,
-                socket: &'static str,
-            ) -> Self {
-                Self {
-                    permission_mode,
-                    claude_config: Some(claude_config),
-                    ..Self::capture(id, CodingAgent::Claude, database, socket)
-                }
-            }
-            const fn file(mut self, file_probe: FileProbe) -> Self {
+            fn file(mut self, file_probe: FileProbe) -> Self {
                 self.file_probe = Some(file_probe);
                 self
             }
-            const fn bash(mut self, argument: &'static str) -> Self {
+            fn bash(mut self, argument: &'static str) -> Self {
                 self.probe_argument = Some(argument);
                 self
             }
-            const fn batched(mut self) -> Self {
+            fn batched(mut self) -> Self {
                 self.batched = true;
                 self
             }
-            const fn panel(mut self, size: TerminalSize) -> Self {
+            fn panel(mut self, size: TerminalSize) -> Self {
                 self.panel_probe = true;
                 self.size = size;
                 self
             }
-            const fn answer(
+            fn answer(
                 mut self,
                 decision: &'static str,
                 stage_hex: &'static [&'static str],
@@ -4854,7 +4437,7 @@ pub(crate) mod native_capture {
                 self.baseline = Some(baseline);
                 self
             }
-            const fn choice(mut self, nudge: NudgeChoice, baseline: &'static str) -> Self {
+            fn choice(mut self, nudge: NudgeChoice, baseline: &'static str) -> Self {
                 self.mode = DriverMode::AnswerStage;
                 self.stage_hex = nudge.stage_hex();
                 self.nudge = Some(nudge);
@@ -4966,11 +4549,14 @@ pub(crate) mod native_capture {
                     "a sidebar case runs the Bash probe at a sidebar size",
                 )
             }
-            fn select(case: &DriverCase) -> Result<&'static Self> {
-                let approved = APPROVED_CASES
+            fn by_id(id: &str) -> Result<&'static Self> {
+                APPROVED_CASES
                     .iter()
-                    .find(|approved| approved.id == case.case_id)
-                    .ok_or_else(|| error("unreviewed native case"))?;
+                    .find(|approved| approved.id == id)
+                    .ok_or_else(|| error("unreviewed native case"))
+            }
+            fn select(case: &DriverCase) -> Result<&'static Self> {
+                let approved = Self::by_id(&case.case_id)?;
                 approved.validate()?;
                 let (mode, window) = match approved.mode {
                     DriverMode::NoAnswer => ("no_answer", 0),
@@ -6401,7 +5987,7 @@ pub(crate) mod native_capture {
             ensure(
                 case.cwd == neutral.join(approved.id)
                     && case.database_url
-                        == format!("sqlite:///{}", private.join(approved.database).display())
+                        == format!("sqlite:///{}", private.join(&approved.database).display())
                     && case.tmux.socket_path == private.join(approved.socket)
                     && case.output_directory == neutral.join(format!("{}-capture", approved.id))
                     && match approved.file_probe {
@@ -6805,6 +6391,22 @@ pub(crate) mod native_capture {
                     },
                 }
             })
+        }
+
+        #[test]
+        fn native_driver_validates_approved_cases_and_refuses_unknown_ids() {
+            let mut ids = BTreeSet::new();
+            for case in APPROVED_CASES.iter() {
+                assert!(ids.insert(case.id), "duplicate case {}", case.id);
+                case.validate()
+                    .unwrap_or_else(|error| panic!("{}: {error}", case.id));
+            }
+            assert_eq!(
+                ApprovedCase::by_id("unknown-native-case")
+                    .unwrap_err()
+                    .message(),
+                "unreviewed native case"
+            );
         }
 
         #[test]
