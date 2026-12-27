@@ -34,25 +34,25 @@ private def activeRun : Events.Run := ⟨owner, 2, 1, 1, "codex", some "0.177.3"
 
 private def selectedFile : Storage.FileObservation :=
   .existing ⟨.readable, .ok 1128351299, .ok [⟨.table, "cafleet_database"⟩],
-    .ok (some (.text "0.43.0"))⟩
+    .ok (some (.text "0.44.0"))⟩
 
 private def baseHost : CommonHost := {
-  release := ⟨"0.43.0", ByteArray.empty, .ok [], .ok [], .ok [], []⟩
+  release := ⟨"0.44.0", ByteArray.empty, .ok [], .ok [], .ok [], []⟩
   wallTime
   canonicalExecutable := "/bin/cafleet"
   stdoutWrites := [.written]
   rows := {
     fleets := [{ id := 1, name := "review", createdAt := wallTime.stamp, director := some 1 }]
-    members := [⟨1, 1, "director", "root Director", wallTime.stamp, "active"⟩,
-      ⟨2, 1, "worker", "live target", wallTime.stamp, "active"⟩]
+    members := [⟨1, 1, "director", wallTime.stamp, "active"⟩,
+      ⟨2, 1, "worker", wallTime.stamp, "active"⟩]
     placements := [⟨1, "review", "/a", "tmux", "codex", wallTime.stamp, 0, "left",
       some "@0", some "director", some "%0"⟩, ⟨2, "review", "/a", "tmux", "codex", wallTime.stamp, 1,
       "left", some "@1", some "review", some "%1"⟩]
     runs := [⟨2, generation, "runner", [.text "registered", .text "/cafleet.db", .text "started"]⟩] }
   runtime := [⟨activeRun, [], [], [], []⟩] }
 
-private def callDispatch (host : CommonHost) (literal : String) (evidence : Control.DispatchEvidence) :
-    Transition :=
+private def callDispatch (host : CommonHost) (literal : String) (evidence : Control.DispatchEvidence)
+    (action : String := "prompt") : Transition :=
   let common := { host with
     environment := [("HOME", "/home/test".toUTF8)]
     database := [{
@@ -70,7 +70,7 @@ private def callDispatch (host : CommonHost) (literal : String) (evidence : Cont
     doctor := {
       mux := ⟨[], .complete, .ok "", .ok (), .ok none, .ok false, .ok none⟩
       databaseIdentity := .error "no doctor command was supplied" } }
-  Cli.runBytes (["--database-url", "sqlite:////cafleet.db", "member", "prompt", "2", literal,
+  Cli.runBytes (["--database-url", "sqlite:////cafleet.db", "member", action, "2", literal,
     "--from-member-id", "1", "--json"].map String.toUTF8) context
 
 private def invokeDispatch (host : CommonHost) (literal : String)
@@ -370,9 +370,10 @@ private def checkDispatchRunBinding : IO Unit := do
   expectExact "historical dispatch binds its database and registered run before lookup"
     outcomes (cases.map fun (label, _, _) => (label, true, true, true))
 
-private def capture (server : Except String Multiplexer.Server) (lines : String := "1") : IO Transition :=
+private def capture (server : Except String Multiplexer.Server) (lines : String := "1")
+    (options : List String := []) : IO Transition :=
   call baseHost { capture := [(2, ⟨server, .ok "first\n\x1b[31mlast\x1b[0m\n"⟩)] }
-    ["member", "capture", "2", "--lines", lines]
+    (["member", "capture", "2", "--lines", lines] ++ options)
 
 private def checkCaptureServer : IO Unit := do
   let matching ← capture (.ok ⟨.tmux, "/a"⟩)
@@ -381,6 +382,11 @@ private def checkCaptureServer : IO Unit := do
   expectExact "capture reads the last clean line from the registered server"
     (matching.exitCode, output, (requests matching).filter (·.1 == "capture pane"))
     (0, "last", [("capture pane", argv)])
+  let json ← capture (.ok ⟨.tmux, "/a"⟩) "1" ["--json"]
+  expectExact "capture JSON keeps the ordered fields and clean bytes"
+    (json.exitCode, String.fromUTF8? json.stdout)
+    (0, some ("{\"member_id\":2,\"pane_id\":\"%1\",\"lines\":1,\"content\":\"last\",\"captured_at\":\"" ++
+      wallTime.stamp ++ "\"}\n"))
   let unavailable ← capture (.error "recorded server unavailable") "0"
   let diagnostic ← utf8 unavailable.stderr
   expectExact "server resolution failure precedes invalid line count"
@@ -390,6 +396,29 @@ private def checkCaptureServer : IO Unit := do
   expectExact "a resolver cannot redirect capture to another server"
     (mismatched.exitCode != 0 || mismatched.missingEvidence.isSome, mismatched.stdout.isEmpty,
       (requests mismatched).any (·.1 == "capture pane")) (true, true, false)
+
+private def checkExecDelivery : IO Unit := do
+  let literal := "echo fixture"
+  let digest ← succeed "exec payload digest" (Control.inputDigest 7 "exec" literal)
+  let accepted : Events.Receipt := ⟨42, 7, .accepted, none, some .profile, none, none⟩
+  let queued : Events.Receipt :=
+    ⟨42, 7, .ready, some (wallTime.stamp, "composer_busy"), none, none, none⟩
+  let submittedReply : Control.Submission :=
+    ⟨.accepted, .submitted, none, some 42, some ⟨.submitted, some .profile, none⟩⟩
+  let queuedReply : Control.Submission :=
+    ⟨.queued, .zeroBytes, some "composer_busy", some 42, some ⟨.queued, none, some "composer_busy"⟩⟩
+  let receiptHeader := "{\"member_id\":2,\"pane_id\":\"%1\",\"coding_agent\":\"codex\",\"command\":\"echo fixture\",\"input_id\":42,\"delivery\":"
+  for (receipt, reply, delivery) in [
+      (accepted, submittedReply, "{\"status\":\"submitted\",\"method\":\"profile\",\"reason\":null}"),
+      (queued, queuedReply, "{\"status\":\"queued\",\"method\":null,\"reason\":\"composer_busy\"}")] do
+    let row : Events.InputRow := ⟨receipt, "exec:7:fixed", "exec", digest, wallTime.stamp, wallTime.stamp, none⟩
+    let evidence : Control.DispatchEvidence := {
+      runId := 7, selectedDatabase := owner.database, interactionId := none,
+      observedLiteral := literal, randomKey := .ok "fixed", response := .ok reply, committed := some row }
+    let result := callDispatch baseHost literal evidence "exec"
+    expectExact s!"exec {delivery} projects the durable receipt in order"
+      (result.exitCode, result.missingEvidence, String.fromUTF8? result.stdout)
+      (0, none, some (receiptHeader ++ delivery ++ "}\n"))
 
 private def checkHiddenRunnerHandshake : IO Unit := do
   let creator : Lifecycle.Ownership :=
@@ -652,6 +681,7 @@ private def checkPermissionLock : IO Unit := do
 #eval checkDegradedDispatch
 #eval checkDispatchRunBinding
 #eval checkCaptureServer
+#eval checkExecDelivery
 #eval checkHiddenRunnerHandshake
 #eval checkPermissionVisibility
 #eval checkPermissionClock

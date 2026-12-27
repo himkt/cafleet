@@ -30,7 +30,7 @@ private def stopFailure (stamp : Option String) : Messaging.Failure :=
 private theorem stop_rows_changed (projection : MessageProjection) (before : State)
     (r : Queue.Reservation) (stamp : Option String) {after : List Storage.MessageRow}
     (stored : stopQueue before.queued r stamp = .ok after) : before.queued ≠ after := by
-  obtain ⟨time, reserved, _, changed⟩ := Queue.stop_projects projection.creationTimestamps
+  obtain ⟨time, reserved, changed⟩ := Queue.stop_projects projection.creationTimestamps
     projection.creationShift projection.reservationTime (projection.owner before.scenario.owner)
     r stamp (before.queueSnapshot r.recipient) stored
   intro same
@@ -54,7 +54,7 @@ private theorem stop_failed_move (projection : MessageProjection) (before after 
   unfold MessageProjection.view
   rw [sameScenario, sameRows, sameWrites, fenced]
   simp only [database, selected, ite_true, MessageProjection.phase]
-  exact .quiet .fence (by intro id part impossible; nomatch impossible)
+  exact .quiet .fence (by intro id impossible; nomatch impossible)
 
 theorem stop_fence_advance (projection : MessageProjection) (state : State) (turn : Turn)
     (database : state.scenario.owner.database = projection.key.database)
@@ -139,7 +139,7 @@ theorem stopNotification_advance (projection : MessageProjection) (state : State
     (noPending : state.pending = none)
     (notification : state.notification.map (fun n => (n.reservation, n.effective)) =
       some (active.reservation, active.effective))
-    (frozen : state.frozen.map (·.reservation) = some active.reservation)
+    (_frozen : state.frozen.map (·.reservation) = some active.reservation)
     (validated : Queue.validate state.queued active.reservation = .ok ())
     (covered : ∀ row ∈ Messaging.sqlQueue active.reservation.recipient state.queued,
       row.createdAt ∈ projection.creationTimestamps)
@@ -163,21 +163,6 @@ theorem stopNotification_advance (projection : MessageProjection) (state : State
     by_cases different : turn.owner = .verified state.scenario.owner
     · exact different
     · exact False.elim (blocked (by simp [State.owns, different]))
-  by_cases reuse : (!(unknown || active.effective) && decide (active.reservation.written > 0)) = true
-  · rw [ite_eq_left reuse]
-    have zero : active.effective = false := by
-      cases effective : active.effective with
-      | false => rfl
-      | true => simp [effective] at reuse
-    have phase : ({ state with notification := none } : State).messagePhase = state.messagePhase := by
-      cases installed : state.frozen with
-      | none => simp [installed] at frozen
-      | some value =>
-        have pinned : value.reservation = active.reservation := by simpa [installed] using frozen
-        rw [source]
-        simp [State.messagePhase, running, unfenced, noPending, pinned, zero]
-    exact stop_stutter projection state _ rfl phase rfl rfl rfl
-  rw [ite_eq_right reuse]
   by_cases missing : ((unknown || active.effective) &&
       (if unknown || active.effective then active.attemptedAt else none).isNone) = true
   · rw [ite_eq_left missing]
@@ -239,7 +224,7 @@ theorem stopNotification_advance (projection : MessageProjection) (state : State
   have occupied (next : State) (step : projection.Advance state next ∧ next.scenario = state.scenario) :
       let after := if unknown || active.effective then
         match active.write.target with
-        | .message part => { next with occupied := some { part }, enter := none }
+        | .message notificationDestination => { next with occupied := some { target := notificationDestination }, enter := none }
         | _ => next
         else next
       projection.Advance state after ∧ after.scenario = state.scenario := by
@@ -319,10 +304,6 @@ theorem stopNotification_fields (state : State) (turn : Turn) (active : Notifica
   · rw [ite_eq_left blocked]
     exact ⟨rfl, rfl⟩
   rw [ite_eq_right blocked]
-  by_cases reuse : (!(unknown || active.effective) && decide (active.reservation.written > 0)) = true
-  · rw [ite_eq_left reuse]
-    exact ⟨rfl, rfl⟩
-  rw [ite_eq_right reuse]
   let attempt := if unknown || active.effective then active.attemptedAt else none
   by_cases missing : ((unknown || active.effective) && attempt.isNone) = true
   · rw [ite_eq_left missing]
@@ -348,7 +329,7 @@ theorem stopNotification_fields (state : State) (turn : Turn) (active : Notifica
   have occupy (next : State) (stable : fields next) :
       fields (if unknown || active.effective then
         match active.write.target with
-        | .message part => { next with occupied := some { part }, enter := none }
+        | .message notificationDestination => { next with occupied := some { target := notificationDestination }, enter := none }
         | _ => next
         else next) := by
     split

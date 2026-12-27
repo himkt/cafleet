@@ -4,10 +4,10 @@ namespace Runner
 
 private theorem retirementRows (snapshot : Queue.Snapshot rows recipient) {retiredId : Option Int}
     (retired : Queue.retire rows recipient attempt = .ok (after, retiredId)) :
-    (∀ row ∈ Messaging.sqlQueue recipient after, row.previewTotal ≤ 0) ∧
+    (∀ row ∈ Messaging.sqlQueue recipient after, row.previewReservedAt = none) ∧
     (retiredId = none → after = rows) ∧
     (∀ messageId, retiredId = some messageId → after ≠ rows) := by
-  let eligible := fun row : Storage.MessageRow => Messaging.queuedFor recipient row && 0 < row.previewTotal
+  let eligible := fun row : Storage.MessageRow => Messaging.queuedFor recipient row && row.previewReservedAt.isSome
   cases found : rows.find? eligible with
   | none =>
     simp only [Queue.retire, eligible, found] at retired
@@ -24,7 +24,7 @@ private theorem retirementRows (snapshot : Queue.Snapshot rows recipient) {retir
       cases incompatible
   | some selected =>
     have chosen := List.mem_of_find?_eq_some found
-    have facts : Messaging.queuedFor recipient selected = true ∧ 0 < selected.previewTotal := by
+    have facts : Messaging.queuedFor recipient selected = true ∧ selected.previewReservedAt.isSome := by
       simpa [eligible] using List.find?_some found
     have selectedQueued : selected ∈ Messaging.sqlQueue recipient rows :=
       List.mem_filter.mpr ⟨chosen, facts.1⟩
@@ -40,8 +40,8 @@ private theorem retirementRows (snapshot : Queue.Snapshot rows recipient) {retir
       subst after
       subst retiredId
       let update (row : Storage.MessageRow) := if row.id == selected.id then replacement else row
-      change (∀ row ∈ Messaging.sqlQueue recipient (rows.map update), row.previewTotal ≤ 0) ∧ _
-      have clean : ∀ row ∈ Messaging.sqlQueue recipient (rows.map update), row.previewTotal ≤ 0 := by
+      change (∀ row ∈ Messaging.sqlQueue recipient (rows.map update), row.previewReservedAt = none) ∧ _
+      have clean : ∀ row ∈ Messaging.sqlQueue recipient (rows.map update), row.previewReservedAt = none := by
         intro row member
         obtain ⟨mapped, queued⟩ := List.mem_filter.mp member
         obtain ⟨old, oldMember, rfl⟩ := List.mem_map.mp mapped
@@ -50,17 +50,19 @@ private theorem retirementRows (snapshot : Queue.Snapshot rows recipient) {retir
             Storage.Status.asText] at queued
         · have oldQueued : old ∈ Messaging.sqlQueue recipient rows :=
             List.mem_filter.mpr ⟨oldMember, by simpa [update, sameId] using queued⟩
-          by_cases positive : 0 < old.previewTotal
-          · have sameRow := snapshot.uniqueReservation old oldQueued selected selectedQueued positive facts.2
+          cases marker : old.previewReservedAt with
+          | some stamp =>
+            have positive : old.previewReservedAt.isSome := by simp [marker]
+            have sameRow := snapshot.uniqueReservation old oldQueued selected selectedQueued positive facts.2
             exact False.elim (sameId (congrArg Storage.MessageRow.id sameRow))
-          · simpa [update, sameId] using Int.not_lt.mp positive
+          | none => simp [update, sameId, marker]
       refine ⟨clean, ?_, ?_⟩
       · intro incompatible
         cases incompatible
       · intro _ _ unchanged
         change rows.map update = rows at unchanged
         rw [unchanged] at clean
-        exact (Int.not_lt.mpr (clean selected selectedQueued)) facts.2
+        simp [clean selected selectedQueued] at facts
 
 private theorem retiredJournal_advance (projection : MessageProjection) (before after : State) (turn : Turn)
     (rowEffect : MessageRows before.queued .retire after.queued)
@@ -86,7 +88,7 @@ private theorem retiredJournal_advance (projection : MessageProjection) (before 
     · simpa [entry, messageMicrostep, MessageProjection.microstepView, MessageProjection.eventsAt,
         sameQueue, database, recipient, down, MessageProjection.phase, guard] using
         (MessageMove.quiet (.crash : Messaging.Step _ _ _ .crash _ .down)
-          (by intro id part impossible; nomatch impossible) (records := before.writes))
+          (by intro id impossible; nomatch impossible) (records := before.writes))
     · have inverse := Ne.symm recipient
       simp only [entry, messageMicrostep, MessageProjection.microstepView, MessageProjection.eventsAt,
         database, recipient, inverse, sameQueue, guard, beq_iff_eq, Bool.false_eq_true, ↓reduceIte]
@@ -99,7 +101,7 @@ private theorem retiredJournal_advance (projection : MessageProjection) (before 
       · simpa [entry, messageMicrostep, MessageProjection.microstepView, MessageProjection.eventsAt,
           sameQueue, database, recipient, down, MessageProjection.phase, guard] using
           (MessageMove.quiet (.crash : Messaging.Step _ _ _ .crash _ .down)
-            (by intro id part impossible; nomatch impossible) (records := before.writes))
+            (by intro id impossible; nomatch impossible) (records := before.writes))
       · have inverse := Ne.symm recipient
         simp only [entry, messageMicrostep, MessageProjection.microstepView, MessageProjection.eventsAt,
           database, recipient, inverse, sameQueue, guard, beq_iff_eq, Bool.false_eq_true, ↓reduceIte]
@@ -124,7 +126,7 @@ private theorem restartJournal_advance (projection : MessageProjection) (before 
     (sameRecipient : after.scenario.recipient = before.scenario.recipient)
     (down : before.messagePhase = .down) (idle : after.messagePhase = .idle)
     (authorized : turn.owner = .verified after.scenario.owner)
-    (clean : ∀ row ∈ Messaging.sqlQueue before.scenario.recipient before.queued, row.previewTotal ≤ 0) :
+    (clean : ∀ row ∈ Messaging.sqlQueue before.scenario.recipient before.queued, row.previewReservedAt = none) :
     projection.Advance before (journal before after turn .restart
       (sameQueue.symm ▸ MessageRows.unchanged)) := by
   apply journal_advance _ _ _ _ _ _ sameMessages
@@ -249,12 +251,13 @@ theorem shutdown_advance (projection : MessageProjection) (state : State) (turn 
 
 
 private theorem noReservations {rows : List Storage.MessageRow} {recipient : Int}
-    (none : ¬(Messaging.sqlQueue recipient rows).any (fun row => 0 < row.previewTotal) = true) :
-    ∀ row ∈ Messaging.sqlQueue recipient rows, row.previewTotal ≤ 0 := by
+    (noReserved : ¬(Messaging.sqlQueue recipient rows).any (fun row => row.previewReservedAt.isSome) = true) :
+    ∀ row ∈ Messaging.sqlQueue recipient rows, row.previewReservedAt = none := by
   intro row member
-  apply Int.not_lt.mp
-  intro positive
-  exact none (List.any_eq_true.mpr ⟨row, member, decide_eq_true positive⟩)
+  cases marker : row.previewReservedAt with
+  | none => rfl
+  | some stamp =>
+    exact False.elim (noReserved (List.any_eq_true.mpr ⟨row, member, by simp [marker]⟩))
 
 private theorem admissible_reopen {state : State} {turn : Turn} {scenario : Scenario}
     (requested : turn.reopen = some scenario) (allowed : Admissible state turn) :
@@ -290,7 +293,7 @@ private theorem restartCompleted_advance (projection : MessageProjection) (state
     (sameDatabase : scenario.owner.database = state.scenario.owner.database)
     (sameRecipient : scenario.recipient = state.scenario.recipient)
     (down : state.messagePhase = .down) (verified : turn.owner = .verified scenario.owner)
-    (clean : ∀ row ∈ Messaging.sqlQueue state.scenario.recipient state.queued, row.previewTotal ≤ 0) :
+    (clean : ∀ row ∈ Messaging.sqlQueue state.scenario.recipient state.queued, row.previewReservedAt = none) :
     projection.Advance state (journal state (restartCompleted state scenario) turn .restart) := by
   exact restartJournal_advance projection state (restartCompleted state scenario) turn rfl rfl rfl
     database sameDatabase sameRecipient down (by simp [restartCompleted, State.messagePhase]) verified clean
@@ -323,7 +326,7 @@ theorem reopen_advance (projection : MessageProjection) (state : State) (turn : 
       · have down : base.messagePhase = .down := by simp [State.messagePhase, sameStatus, running]
         have authorized : turn.owner = .verified base.scenario.owner := by rwa [sameOwner, ← baseScenario] at verified
         by_cases occupied : (Messaging.sqlQueue base.scenario.recipient base.queued).any
-            (fun row => 0 < row.previewTotal) = true
+            (fun row => row.previewReservedAt.isSome) = true
         · simp [sameOwner, running, base, occupied, Id.run]
           split
           · exact abandoned
@@ -491,7 +494,7 @@ private theorem stableView {projection : MessageProjection} {before after : Stat
         · simp [sameOwner, running, MessageProjection.events]
         · rw [← abandonedEvents]
           by_cases occupied : (Messaging.sqlQueue base.scenario.recipient base.queued).any
-              (fun row => 0 < row.previewTotal) = true
+              (fun row => row.previewReservedAt.isSome) = true
           · simp [sameOwner, running, base, occupied, Id.run]
             split
             · rfl

@@ -93,18 +93,16 @@ def roster (rows : List Broker.MemberActivity) (json : Bool) : Formatting.Result
   if json then .json (.arr (rows.map fun row =>
     .obj [("member_id", number row.member.member.id), ("name", .str row.member.member.name),
       ("kind", .str (role row.member.kind)), ("placement", placement row.member.placement),
-      ("last_sent", nullable .str row.lastSent), ("last_recv", nullable .str row.lastReceived),
-      ("idle", nullable number row.idleSeconds)]))
+      ("last_sent", nullable .str row.lastSent), ("last_recv", nullable .str row.lastReceived)]))
   else if rows.isEmpty then .text "0 members."
   else
     let title := s!"{rows.length} member" ++ (if rows.length == 1 then ":" else "s:")
-    let header := "  member_id  name           kind      backend   window         pane_id  idle"
+    let header := "  member_id  name           kind      backend   window         pane_id"
     let lines := rows.map fun row =>
       let member := row.member
       let pane := member.placement
       let columns := [pad 9 (toString member.member.id), pad 13 member.member.name, pad 8 (role member.kind),
-        pad 8 pane.agent, pad 13 (window pane), pad 7 (paneLabel pane),
-        Formatting.idle (row.idleSeconds.map Int.toNat)]
+        pad 8 pane.agent, pad 13 (window pane), paneLabel pane]
       "  " ++ String.intercalate "  " columns
     .text (String.intercalate "\n" (title :: header :: lines))
 
@@ -318,7 +316,7 @@ private def nowNs (host : CommonHost) : Execution Int := do
 
 private def list (host : CommonHost) (inv : Invocation) : Execution Nat := do
   let fleet ← inv.requiredInteger "<FLEET_ID>"
-  let rows ← brokerResult (Broker.listMembers (← currentRows) fleet (← nowNs host))
+  let rows ← brokerResult (Broker.listMembers (← currentRows) fleet)
   emit host (roster rows (inv.flag "--json"))
   return 0
 
@@ -546,10 +544,9 @@ private def showOutput (host : CommonHost) (member : Broker.MemberRecord) (run :
       details := details ++ s!"\nMessage delivery: state={value.state} message={value.message} source={source}. {recovery}"
   if json then
     emit host (.json (.obj [("member_id", number id), ("name", .str record.name),
-      ("description", .str record.description), ("status", .str record.status),
       ("registered_at", .str record.registeredAt), ("kind", .str (role member.kind)),
       ("placement", placement pane), ("runtime", runtime), ("message_delivery", deliveryJson)]))
-  else emit host (.text (s!"{id} {record.name} {record.status} window={window pane}" ++ details))
+  else emit host (.text (s!"{id} {record.name} window={window pane}" ++ details))
 
 @[spec_entry] def showMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) : Execution Nat := do
   let id ← inv.requiredInteger "<MEMBER_ID>"
@@ -830,7 +827,6 @@ structure LaunchIntent where
       let creator ← stepResult "identify creator process" [] observed.creator
       let registration : Broker.MemberRegistration := {
         name := ← inv.requiredText "--name"
-        description := ← inv.requiredText "--description"
         stamp := host.wallTime.stamp
         target
         allocation

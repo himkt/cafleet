@@ -53,7 +53,7 @@ Keep the editor clear to receive your assignment as a standalone message.
 ```
 
 ```bash
-cafleet member create --fleet-id 1 --name alice --description "Independent review" --file /home/cafleet-demo/work/demo/.prompts/member.md
+cafleet member create --fleet-id 1 --name alice --file /home/cafleet-demo/work/demo/.prompts/member.md
 ```
 
 Suppose the returned ID is `3`. Record its ready message, then dispatch the assignment:
@@ -66,7 +66,7 @@ A successful send returns the stored message ID in the text message header or in
 
 ### Receive results
 
-Read the [whole message, joining numbered parts](concepts/members.md#pane-size) in the Director editor. For held or unavailable delivery, follow [Missing replies](concepts/members.md#missing-replies).
+Read the [inline body or fetch the message by ID](concepts/members.md#pane-size) from the Director session. For held or unavailable delivery, follow [Missing replies](concepts/members.md#missing-replies).
 
 Record each message's ID, sender, required action and artifact pointers. Keep deferred questions and approvals in host-owned task state. For a missing message or text left in the editor, follow [generated input recovery](concepts/members.md#deliver-generated-input).
 

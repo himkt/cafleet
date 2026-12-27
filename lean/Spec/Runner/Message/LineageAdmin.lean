@@ -37,10 +37,10 @@ theorem serviceOrdinary_messageLineage {state : State} (safe : MessageLineage st
     MessageLineage (serviceOrdinary state turn editor notificationOwns).1 := by
   have writes := Frame.serviceOrdinary_ordinary_suffix state turn editor notificationOwns
   have frameWrites : ∃ added, (serviceOrdinary state turn editor notificationOwns).1.writes = state.writes ++ added ∧
-      ∀ record ∈ added, ∀ part, record.request.target ≠ .message part := by
+      ∀ record ∈ added, ∀ notificationDestination, record.request.target ≠ .message notificationDestination := by
     obtain ⟨added, appended, ordinary⟩ := writes
     refine ⟨added, appended, ?_⟩
-    intro record member part target
+    intro record member notificationDestination target
     have kind := ordinary record member
     simp [Frame.isOrdinary, target] at kind
   by_cases blocked : (state.scenario.role != .member || !turn.service || state.transportStopped || state.processLost) = true

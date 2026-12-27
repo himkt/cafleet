@@ -754,7 +754,6 @@ impl Director {
         self.reason = match report.reason {
             _ if !self.binding_available => "storage_unavailable",
             "ready" | "composer_busy" if self.marker.busy() => "waiting_for_clear",
-            "planning" => "ready",
             reason => reason,
         };
         if let Some((id, diagnostic)) = report.diagnostic {
@@ -1264,11 +1263,11 @@ exit 23"#,
         use super::*;
         use crate::broker::runtime::test_support::{Fixture, create_run, metadata, opening};
         use crate::broker::runtime::{self as storage, PersistenceMode, RuntimeEventRecord};
-        use crate::runtime::preview::test_support::multipart_payload;
+        use crate::runtime::preview::test_support::fetch_literal;
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
         const NARROW: TerminalSize = TerminalSize { rows: 7, cols: 40 };
-        const MULTIPART: TerminalSize = TerminalSize { rows: 7, cols: 80 };
+        const FETCH_SIZE: TerminalSize = TerminalSize { rows: 7, cols: 80 };
 
         fn queue_event(fixture: &mut DeliveryFixture, director: &Director) -> RuntimeEventRecord {
             let binding = director.session.binding(&fixture.conn).unwrap().unwrap();
@@ -1307,7 +1306,7 @@ exit 23"#,
         }
 
         #[test]
-        fn a_bound_event_waits_for_one_literal_while_identical_ordinary_bytes_split() {
+        fn a_bound_event_waits_for_inline_fit_while_identical_ordinary_bytes_use_fetch() {
             with_delivery(|fixture, director| {
                 let event = queue_event(fixture, director);
                 assert_eq!(event.event_id, i64::MAX);
@@ -1334,7 +1333,7 @@ exit 23"#,
                 assert!(fixture.io.pty.written.is_empty());
                 assert_eq!(fixture.read(&bound), bound);
                 assert_eq!(fixture.read(&ordinary), ordinary);
-                assert_eq!(reservation(&fixture.conn, id), (0, 0, None));
+                assert_eq!(reservation(&fixture.conn, id), None);
 
                 let io = &mut fixture.io;
                 io.transport.resize(&mut io.pty, SIZE).unwrap();
@@ -1363,51 +1362,35 @@ exit 23"#,
                 );
 
                 let io = &mut fixture.io;
-                io.transport.resize(&mut io.pty, MULTIPART).unwrap();
-                let mut consumed = io.pty.written.len();
-                let mut reassembled = String::new();
-                let mut total = None;
-                for index in 1..=body.len() {
-                    repaint(fixture, MULTIPART, "reviewed");
-                    fixture.step(director, None, 50).unwrap();
-                    fixture.io.terminal.chunks.push_back(b"\r".to_vec());
-                    fixture.step(director, None, 50).unwrap();
-                    assert_eq!(&fixture.io.pty.written[consumed..], b"\r");
-                    consumed += 1;
+                io.transport.resize(&mut io.pty, FETCH_SIZE).unwrap();
+                let consumed = io.pty.written.len();
+                repaint(fixture, FETCH_SIZE, "reviewed");
+                fixture.step(director, None, 50).unwrap();
+                fixture.io.terminal.chunks.push_back(b"\r".to_vec());
+                fixture.step(director, None, 50).unwrap();
+                assert_eq!(&fixture.io.pty.written[consumed..], b"\r");
 
-                    repaint(fixture, MULTIPART, "");
-                    for _ in 0..8 {
-                        fixture.step(director, None, 250).unwrap();
-                        if fixture.io.pty.written.len() > consumed {
-                            break;
-                        }
-                    }
-                    let part = std::str::from_utf8(&fixture.io.pty.written[consumed..]).unwrap();
-                    let part = part
-                        .strip_prefix("\x1b[200~")
-                        .unwrap()
-                        .strip_suffix("\x1b[201~")
-                        .unwrap();
-                    let (payload, ordinal, count) = multipart_payload(part, &ordinary);
-                    assert_eq!(ordinal, index);
-                    assert_eq!(*total.get_or_insert(count), count);
-                    reassembled.push_str(payload);
-                    consumed = fixture.io.pty.written.len();
-                    if ordinal == count {
-                        let wide = TerminalSize {
-                            cols: 560,
-                            ..MULTIPART
-                        };
-                        let frame = codex_composer_frame(wide, part);
-                        let io = &mut fixture.io;
-                        io.transport.resize(&mut io.pty, wide).unwrap();
-                        io.pty.output.chunks.push_back(frame);
-                        fixture.step(director, None, 50).unwrap();
-                        assert_eq!(&fixture.io.pty.written[consumed..], b"\r");
-                        break;
-                    }
-                }
-                assert_eq!(reassembled, *body);
+                repaint(fixture, FETCH_SIZE, "");
+                fixture.step(director, None, 250).unwrap();
+                let fetch = fetch_literal(&ordinary);
+                assert_eq!(
+                    &fixture.io.pty.written[consumed..],
+                    format!("\r\x1b[200~{fetch}\x1b[201~").as_bytes()
+                );
+                assert_eq!(fixture.read(&ordinary).text, *body);
+
+                let wide = TerminalSize {
+                    cols: 560,
+                    ..FETCH_SIZE
+                };
+                let io = &mut fixture.io;
+                io.transport.resize(&mut io.pty, wide).unwrap();
+                repaint(fixture, wide, &fetch);
+                fixture.step(director, None, 50).unwrap();
+                assert_eq!(
+                    &fixture.io.pty.written[consumed..],
+                    format!("\r\x1b[200~{fetch}\x1b[201~\r").as_bytes()
+                );
                 assert_eq!(fixture.read(&ordinary).status, Sent);
             });
         }
@@ -1475,11 +1458,7 @@ exit 23"#,
                     assert_eq!(fixture.read(&head), head, "{failure}");
                     assert_eq!(fixture.read(&next), next, "{failure}");
                     for message_id in [id, next.message_id] {
-                        assert_eq!(
-                            reservation(&fixture.conn, message_id),
-                            (0, 0, None),
-                            "{failure}"
-                        );
+                        assert_eq!(reservation(&fixture.conn, message_id), None, "{failure}");
                     }
                 });
             }
@@ -1493,7 +1472,6 @@ exit 23"#,
                 &mut fixture.conn,
                 binding.fleet_id,
                 "worker",
-                "assignment",
                 &placement(None),
             )
             .unwrap()
@@ -1589,7 +1567,7 @@ exit 23"#,
 
         for case in BusyCase::ALL.into_iter().chain([BusyCase::LaterClearance]) {
             with_delivery(|fixture, director| {
-                let body = if case.multipart() {
+                let body = if case.manual_clearance() {
                     "word ".repeat(800)
                 } else {
                     "first".into()
@@ -1599,7 +1577,11 @@ exit 23"#,
                 let reader =
                     fixture.hold_traced_reader_at_paste(head.message_id, Some(trace.tape()));
                 advance_wall_on_next_commit(&mut fixture.conn, fixture.clock.clone());
-                let literal = fixture.literal(&head);
+                let literal = if case.manual_clearance() {
+                    crate::runtime::preview::test_support::fetch_literal(&head)
+                } else {
+                    fixture.literal(&head)
+                };
                 trace.replay(
                     &mut BusyDirector { fixture, director },
                     &reader,
@@ -1669,7 +1651,7 @@ exit 23"#,
             assert_eq!(fixture.read(&first), first);
             let reserved = reservation(&reader, id);
             assert_eq!(reservation(&fixture.conn, id), reserved);
-            assert_ne!(reserved.2.as_deref(), Some(completed_at.as_str()));
+            assert_ne!(reserved.as_deref(), Some(completed_at.as_str()));
 
             fixture.step(director, Some(&literal), 40).unwrap();
             fixture.io.terminal.chunks.push_back(b"\r".to_vec());
@@ -1688,7 +1670,7 @@ exit 23"#,
             sent.status = Sent;
             sent.status_timestamp = completed_at;
             assert_eq!(fixture.read(&sent), sent);
-            assert_eq!(reservation(&fixture.conn, id), (0, 0, None));
+            assert_eq!(reservation(&fixture.conn, id), None);
             assert_eq!(fixture.io.pty.written, submitted.as_bytes());
             fixture.step(director, Some(&literal), 50).unwrap();
             assert_eq!(fixture.io.pty.written, submitted.as_bytes());
@@ -1767,7 +1749,7 @@ exit 23"#,
                     sent.status = Sent;
                     sent.status_timestamp = completed_at;
                     assert_eq!(fixture.read(&sent), sent, "{name}");
-                    assert_eq!(reservation(&fixture.conn, id), (0, 0, None), "{name}");
+                    assert_eq!(reservation(&fixture.conn, id), None, "{name}");
                     result.unwrap();
                 }
             });
@@ -1919,7 +1901,7 @@ exit 23"#,
                         .conn
                         .execute_batch(
                             "CREATE TRIGGER reject_preview_release BEFORE UPDATE ON messages
-                         WHEN OLD.preview_total>0 AND NEW.preview_total=0
+                         WHEN OLD.preview_reserved_at IS NOT NULL AND NEW.preview_reserved_at IS NULL
                          BEGIN SELECT RAISE(ABORT,'fixture rejected release'); END",
                         )
                         .unwrap();
@@ -1955,8 +1937,7 @@ exit 23"#,
                 assert_eq!(fixture.read(&head), head, "{scenario}");
                 assert_eq!(fixture.read(&next), next, "{scenario}");
                 let pinned = reservation(&fixture.conn, id);
-                assert_eq!((pinned.0, pinned.1), (1, 0), "{scenario}");
-                assert!(pinned.2.is_some(), "{scenario}");
+                assert!(pinned.is_some(), "{scenario}");
                 assert_eq!(last_uncertain_message(&fixture.conn), None, "{scenario}");
                 if scenario == "failed_zero_byte_release" {
                     fixture
@@ -1971,7 +1952,7 @@ exit 23"#,
                         .unwrap();
                     let retired = fixture.read(&head);
                     assert_eq!(retired.status, crate::broker::MessageStatus::Uncertain);
-                    assert_eq!(Some(retired.status_timestamp), pinned.2);
+                    assert_eq!(Some(retired.status_timestamp), pinned);
                     assert_eq!(fixture.read(&next), next);
                 }
             });
@@ -2061,7 +2042,7 @@ exit 23"#,
                 }
                 reader.execute_batch("ROLLBACK").unwrap();
                 let reserved = reservation(&fixture.conn, id);
-                let reserved_at = reserved.2.as_deref().unwrap();
+                let reserved_at = reserved.as_deref().unwrap();
                 let attempted_at = attempted_at.get().unwrap().as_str();
                 assert!(reserved_at < attempted_at);
                 if removes_session {
@@ -2091,7 +2072,7 @@ exit 23"#,
                     }
                 );
                 assert_eq!(fixture.read(&next), next);
-                assert_eq!(reservation(&fixture.conn, id), (0, 0, None));
+                assert_eq!(reservation(&fixture.conn, id), None);
             });
         }
     }

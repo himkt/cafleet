@@ -172,13 +172,6 @@ def stripAnsi (text : String) : String := Id.run do
       carriageReturn := false
   return out ++ line
 
-def idle : Option Nat → String
-  | none => "-"
-  | some seconds =>
-    if seconds < 60 then s!"{seconds}s"
-    else if seconds < 3600 then s!"{seconds / 60}m"
-    else s!"{seconds / 3600}h"
-
 -- Inclusive ranges from Rust's Unicode debug classification, Unicode 18.0.0.
 private def quotedRanges : Array (Nat × Nat) := #[
   (0x1, 0x8), (0xb, 0xc), (0xe, 0x1f), (0x7f, 0xa0),
@@ -439,11 +432,11 @@ def quoteText (text : String) : String := Id.run do
   return out.push '"'
 
 attribute [spec_entry] render applicationError parseError finish output doctor message sentMessage
-  runtimeNotification doctorDetail shellWord stripAnsi idle quoteText truncateScalars
+  runtimeNotification doctorDetail shellWord stripAnsi quoteText truncateScalars
 
 end Formatting
 
 attribute [guide_entry] Formatting.render Formatting.message Formatting.sentMessage
   Formatting.truncateScalars Formatting.applicationError Formatting.parseError Formatting.finish
   Formatting.doctor Formatting.doctorDetail Formatting.shellWord Formatting.runtimeNotification
-  Formatting.stripAnsi Formatting.idle Formatting.quoteText Formatting.output
+  Formatting.stripAnsi Formatting.quoteText Formatting.output

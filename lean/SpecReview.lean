@@ -52,123 +52,75 @@ example : ¬ ({ deferredHead 4 with eligible := false } : Input.Check).writable
     (deferredHead 4).observed 5 := by
   simp [Input.Check.writable, deferredHead]
 
-deriving instance DecidableEq, Repr for Messaging.Reservation, Messaging.Status, Messaging.Row,
-  Messaging.Plan, Messaging.Live, Messaging.Ack, Messaging.Failure, Messaging.Event
+deriving instance DecidableEq, Repr for Messaging.Reservation, Messaging.Status
 
 open Runner in
-private def checkMultipartProjection : IO Unit := do
-  let .ok start := create Crash.scenario
-    | throw <| IO.userError "Runner.Crash: cannot create the multipart runner"
-  let (pending, _) ← succeed "Runner.Crash: multipart prefix" (Runner.run start Crash.multipartBeforeCrash)
-  let (retired, _) ← succeed "Runner.Crash: multipart retirement" (Runner.run pending [Crash.shutdownTurn])
-  let owner := Crash.scenario.owner
+private def checkCrashTimes : IO Unit := do
+  expectSuccess "Runner.Crash: notification retirement certificate" Crash.checkRetirement ()
+  expectSuccess "Runner.Crash: unresolved write takeover certificate" Crash.checkTakeover ()
+  let start ← succeed "Runner.Crash: initialize" (create Crash.scenario)
+  let (pending, effects) ← succeed "Runner.Crash: pending accounting prefix" (Runner.run start Crash.beforeCrash)
+  expectExact "Runner.Crash: the durable reservation is retained before retirement"
+    (pending.queued.map (·.previewReservedAt), pending.pending)
+    ([some Crash.initialReservation.reservedAt], some Crash.lastAccount)
+  expectExact "Runner.Crash: exactly one literal attempt precedes retirement"
+    (countAttempts (· == Crash.firstWrite.target) pending.writes) 1
+  expectExact "Runner.Crash: the executed prefix has the certified request history" effects Crash.crashEffects
+  let (retired, _) ← succeed "Runner.Crash: shutdown" (Runner.run pending [Crash.shutdownTurn])
+  expectExact "Runner.Crash: retirement preserves the known attempt and clears the reservation"
+    (retired.queued, retired.pending, retired.writes)
+    ([Crash.retiredRow Crash.attemptedAt], none, pending.writes)
   let projection : MessageProjection := {
     key := Crash.key
-    creationTimestamps := ["2026-02-03T01:02:05+00:00"]
-    ownerGenerations := [1, 2, 3].map (fun epoch => { owner with epoch }) ++ [owner]
+    creationTimestamps := [Crash.message.createdAt]
+    ownerGenerations := [Crash.scenario.owner]
     creationShift := 5
-    reservationTime := Queue.rank ["2026-02-03T01:02:10+00:00"] 10
-    completionTime := fun stamp =>
-      12 + 3 * Queue.rank ["2026-02-03T01:02:12+00:00", "2026-02-03T01:02:15+00:00"] 0 stamp }
-  let first : Messaging.Plan := ⟨2, 3, 1, ⟨2, 0, 10⟩⟩
-  let second : Messaging.Plan := ⟨2, 3, 1, ⟨2, 1, 10⟩⟩
-  let before := projection.view pending
-  let after := projection.view retired
-  expectExact "Runner.Crash projection: pending row retains its reservation and creation rank"
-    (before.rows 1) (some ⟨5, .queued, some ⟨2, 1, 10⟩⟩)
-  expectExact "Runner.Crash projection: retired row preserves its creation rank"
-    (after.rows 1) (some ⟨5, .uncertain, none⟩)
-  expectExact "Runner.Crash projection: live state moves from pending part two to down"
-    (before.live, after.live) (.pending second 15, .down)
-  let completions := pending.messages.filterMap fun entry =>
-    match entry.action with
-    | .complete _ => some (projection.microstepView entry true).live
-    | _ => none
-  expectExact "Runner.Crash projection: part completions preserve distinct times"
-    completions [.pending first 12, .pending second 15]
-  let events : List Messaging.Event :=
-    [.contention, .contention, .complete 1 2, .write 1 2, .account first .confirmed,
-      .complete 1 1, .write 1 1, .reserve first .confirmed, .insert 1 5 .confirmed]
-  expectExact "Runner.Crash projection: exact pending message events" (projection.events pending) events
-  expectExact "Runner.Crash projection: retirement follows both part attempts"
-    (projection.events retired) (.retire .confirmed :: events)
-  for state in [pending, retired] do
-    let observed := projection.events state
-    expectExact "Runner.Crash projection: one attempt for each part"
-      (Messaging.attempts 1 1 observed, Messaging.attempts 1 2 observed) (1, 1)
-
-private def checkCrashTimes : IO Unit := do
-  expectSuccess "Runner.Crash: multipart retirement certificate" Runner.Crash.checkMultipart ()
-  expectSuccess "Runner.Crash: zero-recorded-part takeover certificate" Runner.Crash.checkTakeover ()
-  checkMultipartProjection
-  let first := Runner.Crash.firstAccount
-  let last := Runner.Crash.lastAccount
-  expectDecision "Runner.Crash: fixed creation time" Runner.Crash.message.createdAt "2026-02-03T01:02:05+00:00"
-  expectDecision "Runner.Crash: shared reservation time"
-    (first.reservation.reservedAt, last.reservation.reservedAt)
-    ("2026-02-03T01:02:10+00:00", "2026-02-03T01:02:10+00:00")
-  expectDecision "Runner.Crash: independent completion times"
-    (first.completedAt, last.completedAt) ("2026-02-03T01:02:12+00:00", "2026-02-03T01:02:15+00:00")
-  let requests (effects : List Runner.Effect) := effects.filterMap fun
-    | .request id request => some (id, request)
-    | _ => none
-  let reserve := Runner.Request.reserve Runner.Crash.scenario.owner Runner.Crash.initialReservation
-  let firstWrite := Runner.Request.ptyWrite Runner.Crash.firstWrite
-  let secondWrite := Runner.Request.ptyWrite Runner.Crash.secondWrite
-  let manual (occurrence : Nat) : Runner.Request := .ptyWrite ⟨.human, .forward, occurrence, 0, [13]⟩
-  expectExact "Runner.Crash: reserve, literal, accounting, and manual Enter request order"
-    (requests Runner.Crash.multipartEffects)
-    [(⟨1, 0⟩, reserve), (⟨1, 1⟩, firstWrite), (⟨1, 2⟩, .account first 0),
-     (⟨1, 3⟩, manual 3), (⟨1, 4⟩, secondWrite), (⟨1, 5⟩, .account last 0),
-     (⟨1, 6⟩, manual 6), (⟨1, 7⟩, .account last 0)]
-  expectExact "Runner.Crash: only reserve and the unresolved write precede takeover"
-    (requests Runner.Crash.takeoverEffects) [(⟨1, 0⟩, reserve), (⟨1, 1⟩, firstWrite)]
-  expectExact "Runner.Crash: replacement does not issue another write or accounting request"
-    (requests Runner.Crash.takeoverResumedEffects) []
-  let .ok start := Runner.create Runner.Crash.scenario
-    | throw <| IO.userError "Runner.Crash: multipart scenario did not initialize"
-  let .ok (before, _) := Runner.run start Runner.Crash.multipartBeforeCrash
-    | throw <| IO.userError "Runner.Crash: multipart replay did not reach pending accounting"
-  let reopen : Runner.Turn := {
-    now := 300, service := false, owner := .verified Runner.Crash.replacement.owner,
-    priorOwner := .absent, reopen := some Runner.Crash.replacement, wallStamp := "2026-02-03T01:02:16+00:00" }
-  let .ok (after, effects) := Runner.run before [reopen]
-    | throw <| IO.userError "Runner.Crash: replacement did not accept the service-disabled reopen"
-  expectDecision "Runner.Crash: takeover retires the partly written head at the durable reservation time"
-    after.queued [Runner.Crash.retiredRow "2026-02-03T01:02:10+00:00"]
-  expectExact "Runner.Crash: takeover preserves write history and clears volatile accounting"
-    (after.writes, after.pending.isNone, after.attemptEvidence.isNone) (before.writes, true, true)
-  expectExact "Runner.Crash: service-disabled reopen issues no further effects" effects []
+    reservationTime := Queue.rank [Crash.initialReservation.reservedAt] 10
+    completionTime := Queue.rank [Crash.lastAccount.completedAt] 12 }
+  let reserved := (projection.view pending).rows 1
+  let settled := (projection.view retired).rows 1
+  expectExact "Runner.Crash: the projection keeps the creation rank across retirement"
+    (reserved.map (·.createdAt), settled.map (·.createdAt)) (some 5, some 5)
+  expectExact "Runner.Crash: projection retires the reserved row and retains one attempt"
+    (settled.map (·.status), settled.bind (·.reservation), Messaging.attempts 1 (projection.events retired))
+    (some .uncertain, none, 1)
+  let (before, _) ← succeed "Runner.Crash: unresolved write" (Runner.run start Crash.takeoverBeforeCrash)
+  let (after, resumed) ← succeed "Runner.Crash: verified takeover" (Runner.run before Crash.takeoverTurns)
+  expectExact "Runner.Crash: takeover retires the reserved head at the durable reservation time"
+    (after.queued, after.writes)
+    ([Crash.retiredRow Crash.initialReservation.reservedAt],
+      [⟨⟨1, 1⟩, Crash.firstWrite, .possibleIO⟩])
+  expectExact "Runner.Crash: replacement makes no request for the old notification"
+    (resumed.filter fun | .request .. => true | _ => false) []
 
 #eval checkCrashTimes
 
 open Runner in
 private def checkAccountingTransport : IO Unit := do
-  let .ok initial := create Crash.scenario
-    | throw <| IO.userError "Runner.evaluate: cannot create the accounting transport scenario"
-  let (pending, _) ← succeed "Runner.run: accounting transport prefix"
-    (Runner.run initial (Crash.multipartBeforeCrash.take 4))
-  let some manualTurn := Crash.multipartBeforeCrash[4]?
-    | throw <| IO.userError "Runner.evaluate: missing manual Enter turn"
-  let manual : WriteRequest := ⟨.human, .forward, 6, 0, [13]⟩
-  let manualId : RequestId := ⟨1, 6⟩
-  let accountingId : RequestId := ⟨1, 7⟩
-  let accounting := Request.account Crash.lastAccount 0
-  let reserved : Storage.MessageRow := { Crash.message with
-    previewTotal := 2
-    previewWritten := 1
-    previewReservedAt := some "2026-02-03T01:02:10+00:00" }
-  let sent : Storage.MessageRow := { Crash.message with
+  let fixture := Runner.Witness.pendingAccounting .member
+  let [opening, manualTurn, _, due] := fixture.turns
+    | throw <| IO.userError "Runner.evaluate: expected accounting and manual submission turns"
+  let (pending, _) ← succeed "Runner.run: accounting transport prefix" (Runner.run fixture.start [opening])
+  let some account := pending.pending
+    | throw <| IO.userError "Runner.evaluate: the literal must await durable accounting"
+  let [reserved] := pending.queued
+    | throw <| IO.userError "Runner.evaluate: expected one reserved row"
+  let manualId := pending.nextId
+  let manual : WriteRequest := ⟨.human, .forward, manualId.occurrence, 0, [13]⟩
+  let accountingId := { manualId with occurrence := manualId.occurrence + 1 }
+  let accounting := Request.account account 0
+  let sent := { reserved with
     status := "sent"
-    statusTimestamp := "2026-02-03T01:02:15+00:00" }
-  let pendingPhase := MessagePhase.pending Crash.lastAccount
+    statusTimestamp := account.completedAt
+    previewReservedAt := none }
+  let pendingPhase := MessagePhase.pending account
   let contention := Response.accounting (.failure .begin .busy true .notAttempted)
   for (writeResult, outcome, afterAccount, durableRow) in [
       (WriteResult.possibleIO, Response.accounting (.committed true), MessagePhase.idle, sent),
       (.failed, contention, pendingPhase, reserved),
       (.possibleIO, .accounting (.unconfirmed true), .fenced, sent)] do
     let label := s!"Runner.evaluate: transport {repr writeResult}, accounting {repr outcome}"
-    let failing := { manualTurn with now := 250, replies :=
+    let failing := { manualTurn with now := due.now, replies :=
       [⟨manualId, .ptyWrite manual, .write writeResult⟩, ⟨accountingId, accounting, outcome⟩] }
     let (next, effects) ← succeed label (evaluate pending failing)
     let ordered := effects.filter fun
@@ -179,7 +131,7 @@ private def checkAccountingTransport : IO Unit := do
     let journal := (next.messages.drop pending.messages.length).map fun entry =>
       (entry.beforePhase, entry.action, entry.afterPhase)
     expectDecision s!"{label}: accounting is journaled before transport crash"
-      journal [(pendingPhase, .account Crash.lastAccount outcome, afterAccount),
+      journal [(pendingPhase, .account account outcome, afterAccount),
         (afterAccount, .crash, .down)]
     expectExact s!"{label}: write history records the correlated transport outcome"
       (next.writes.drop pending.writes.length) [⟨manualId, manual, writeResult⟩]
@@ -251,7 +203,7 @@ private def checkTerminationSpan (host : Cli.CommonHost) : IO Unit := do
 
 private def checkCliDiagnostics : IO Unit := do
   let common : Cli.CommonHost := {
-    release := ⟨"0.43.0", ByteArray.empty, .ok [], .ok [], .ok [], []⟩
+    release := ⟨"0.44.0", ByteArray.empty, .ok [], .ok [], .ok [], []⟩
     wallTime := ⟨2026, 1, 1, 0, 0, 0, 0⟩
     canonicalExecutable := "/bin/cafleet" }
   let host : Cli.HostEvidence := {
@@ -361,11 +313,11 @@ private def checkRawQueue : IO Unit := do
   let earlier := "2026-01-01T00:00:00Z"
   let reservedAt := "2026-01-01T02:00:00Z"
   let reserved : Storage.MessageRow :=
-    ⟨1, 4, 5, later, "queued", later, "first", 2, 0, some reservedAt⟩
-  let third : Storage.MessageRow := ⟨3, 4, 5, earlier, "queued", earlier, "third", 0, 0, none⟩
+    ⟨1, 4, 5, later, "queued", later, "first", some reservedAt⟩
+  let third : Storage.MessageRow := ⟨3, 4, 5, earlier, "queued", earlier, "third", none⟩
   let second : Storage.MessageRow := { third with id := 2, text := "second" }
   let rows := [third, reserved, second]
-  let token : Queue.Reservation := ⟨5, 1, 2, 0, reservedAt⟩
+  let token : Queue.Reservation := ⟨5, 1, reservedAt⟩
   expectDecision "Messaging.select: head with a reservation" (Messaging.select 5 rows) (some 1)
   let released ← match Queue.release rows token with
     | .ok released => pure released
@@ -385,12 +337,12 @@ private def checkRawQueue : IO Unit := do
 
 #eval checkRawQueue
 
-private def rawQueueHeadRows (reservedParts : Int) (validStatus : String) : List Storage.QueueHeadRow :=
-  [⟨1, 5, .text ⟨#[255]⟩, "queued", reservedParts⟩,
-   ⟨4, 5, .text "2026-01-01T00:00:00Z".toUTF8, validStatus, 0⟩,
-   ⟨3, 5, .text ⟨#[128]⟩, "queued", 0⟩,
-   ⟨5, 5, .blob ⟨#[0]⟩, "queued", 0⟩,
-   ⟨2, 5, .text ⟨#[128]⟩, "queued", 0⟩]
+private def rawQueueHeadRows (reserved : Bool) (validStatus : String) : List Storage.QueueHeadRow :=
+  [⟨1, 5, .text ⟨#[255]⟩, "queued", reserved⟩,
+   ⟨4, 5, .text "2026-01-01T00:00:00Z".toUTF8, validStatus, false⟩,
+   ⟨3, 5, .text ⟨#[128]⟩, "queued", false⟩,
+   ⟨5, 5, .blob ⟨#[0]⟩, "queued", false⟩,
+   ⟨2, 5, .text ⟨#[128]⟩, "queued", false⟩]
 
 example (recipient : Int) (rows : List Storage.QueueHeadRow) (head : Option Int) :
     Conformance.Accepts (.queueHead recipient) (.queueHead rows) [] (.queueHead head) ↔
@@ -399,11 +351,11 @@ example (recipient : Int) (rows : List Storage.QueueHeadRow) (head : Option Int)
 
 private def checkRawQueueHead : IO Unit := do
   expectExact "Broker.queuedHeadId: reserved invalid TEXT takes priority"
-    (Broker.queuedHeadId 5 (rawQueueHeadRows 2 "queued")) (some 1)
+    (Broker.queuedHeadId 5 (rawQueueHeadRows true "queued")) (some 1)
   expectExact "Broker.queuedHeadId: after release the valid timestamp comes first"
-    (Broker.queuedHeadId 5 (rawQueueHeadRows 0 "queued")) (some 4)
+    (Broker.queuedHeadId 5 (rawQueueHeadRows false "queued")) (some 4)
   expectExact "Broker.queuedHeadId: raw X80 precedes XFF and ties resolve by ID"
-    (Broker.queuedHeadId 5 (rawQueueHeadRows 0 "sent")) (some 2)
+    (Broker.queuedHeadId 5 (rawQueueHeadRows false "sent")) (some 2)
 
 #eval checkRawQueueHead
 
@@ -411,26 +363,20 @@ private def checkReservedRowBoundaries : IO Unit := do
   let createdAt := "2026-01-01T00:00:00Z"
   let reservedAt := "2026-01-01T00:00:01Z"
   let row : Storage.MessageRow :=
-    ⟨1, 4, 5, createdAt, "queued", createdAt, "body", 1, 1, some reservedAt⟩
+    ⟨1, 4, 5, createdAt, "queued", createdAt, "body", some reservedAt⟩
   let database : Storage.Rows := { messages := [row] }
-  let file : Storage.FileObservation :=
-    .existing ⟨.readable, .ok 1128351299,
-      .ok [⟨.table, "cafleet_database"⟩, ⟨.table, "messages"⟩], .ok (some (.text "0.43.0"))⟩
-  expectSuccess "Storage.classify: compatible schema" (Storage.classify "0.43.0" file) .current
-  expectSuccess "Broker.showMessage: public row with hidden progress at total"
+  expectSuccess "Broker.showMessage: the public row carries the original body and status"
     (Broker.showMessage database 1) ⟨1, 4, 5, createdAt, .queued, createdAt, "body"⟩
-  let token : Queue.Reservation := ⟨5, 1, 1, 1, reservedAt⟩
-  match Queue.validate [row] token with
-  | .error (.invalidProgress rejected) =>
-    expectExact "Queue.validate: progress at total" rejected token
-  | other => throw <| IO.userError s!"Queue.validate: expected invalid progress, got {repr other}"
+  let token : Queue.Reservation := ⟨5, 1, reservedAt⟩
+  expectSuccess "Queue.validate: the head matches its durable reservation" (Queue.validate [row] token) ()
+  let follower := { row with id := 2, previewReservedAt := none }
+  let second := { token with id := follower.id }
+  match Queue.reserve [row, follower] second with
+  | .error (.changed id) => expectExact "Queue.reserve: rejects a second reservation" id follower.id
+  | other => throw <| IO.userError s!"Queue.reserve: expected the reserved head to stay selected, got {repr other}"
   let uncertain := { row with
-    status := "uncertain"
-    statusTimestamp := reservedAt
-    previewTotal := 0
-    previewWritten := 0
-    previewReservedAt := none }
-  expectSuccess "Queue.retire: transition to uncertain despite progress at total"
+    status := "uncertain", statusTimestamp := reservedAt, previewReservedAt := none }
+  expectSuccess "Queue.retire: transition to uncertain using the durable reservation time"
     (Queue.retire [row] 5 none) ([uncertain], some 1)
 
 #eval checkReservedRowBoundaries
@@ -588,19 +534,10 @@ private def checkAgentReceive : IO Unit := do
   let director : Agent.Director := ⟨11, 3, database⟩
   let host : Agent.HostEvidence := { reply := fun _ => .unavailable "unexpected broker call" }
   let envelope := "[cafleet #42 from #8] resume your work if something was running | "
-  let second := Agent.receive {} (.preview (some director) database (envelope ++ "part: world [2/2]") 100) host
-  expectDecision "Agent.receive: no delivery effect until the multipart preview is complete" second.effects []
-  let first := Agent.receive second.successor
-    (.preview (some director) database (envelope ++ "part: hello  [1/2]") 101) host
-  expectDecision "Agent.receive: preserve multipart order and trailing space at the cut"
-    first.effects [.received key "hello world" false]
-  let duplicate := Agent.receive first.successor
-    (.preview (some director) database (envelope ++ "body: hello world") 102) host
-  expectDecision "Agent.receive: previously consumed identity has no effects" duplicate.effects []
   let reference := r#"{"event_id":27,"run_id":9,"member_id":8,"fleet_id":3,"director_member_id":11,"kind":"interaction_opened"}"#
   let body := r#"{"event_id":27,"run_id":9,"kind":"interaction_opened","member_id":8,"fleet_id":3,"director_member_id":11,"interaction_id":3,"classification":"permission_request","director_action":{"kind":"review_permission_request","inspect_argv":["cafleet","permission","inspect","3","--event-id","27","--from-member-id","11","--json"]}}"#
   let proposal := Agent.receive {}
-    (.preview (some director) database (envelope ++ "body: " ++ reference) 100) host
+    (.preview (some director) director.member database (envelope ++ "body: " ++ reference)) host
   expectDecision "Agent.receive: compact receipt persists before any authority-dependent action"
     proposal.effects [.received key reference false, .persisted key .receipt]
   let showRequest := Agent.Request.eventShow key 27 ["cafleet", "event", "show", "27", "--json"]
@@ -641,7 +578,7 @@ private def checkAgentReceive : IO Unit := do
   let recover (state : Agent.State) (text : String) :=
     let template := r#"{"message":{"message_id":42,"from_member_id":8,"to_member_id":11,"text":%TEXT%}}"#
     let message := template.replace "%TEXT%" (Lean.Json.compress (.str text))
-    Agent.receive state (.recover (some director) key)
+    Agent.receive state (.recover (some director) director.member key)
       { host with reply := fun request =>
         if request == messageShow then .process 0 message "" else .unavailable "unexpected message show" }
   let recovered := recover waiting.successor body
@@ -678,7 +615,7 @@ private def checkAgentReceive : IO Unit := do
     (Agent.observedOperation live event binding { facts with arguments := ["cargo", "build"] }) none
   let stalledRef := reference.replace "interaction_opened" "input_delivery_stalled"
   let stalled := Agent.receive {}
-    (.preview (some director) database (envelope ++ "body: " ++ stalledRef) 100) host
+    (.preview (some director) director.member database (envelope ++ "body: " ++ stalledRef)) host
   for (kind, input, blocker, inspection) in [
       ("review_stalled_delivery", "5", "null", ["cafleet", "member", "capture", "8", "--json"]),
       ("reconcile_uncertain_input", "null", "5", ["cafleet", "input", "show", "5", "--json"])] do
@@ -699,6 +636,51 @@ private def checkAgentReceive : IO Unit := do
       (inspected settled.effects, settled.successor.pending.isEmpty) ([], true)
 
 #eval checkAgentReceive
+
+private def checkAgentFetch : IO Unit := do
+  let database : Agent.Database := ⟨"receiving database", some "sqlite:///fleet with spaces.db"⟩
+  let key : Agent.MessageKey := ⟨database, 42, 8⟩
+  let envelope := "[cafleet #42 from #8] resume your work if something was running | "
+  let request : Agent.Request :=
+    .messageShow key ["cafleet", "message", "show", "42", "--json", "--database-url", "sqlite:///fleet with spaces.db"]
+  let body := "exact\r\ntext\t\x01  "
+  let reply (id sender recipient : Nat) : Agent.HostEvidence := {
+    reply := fun actual =>
+      let message := Lean.Json.mkObj [
+        ("message_id", Lean.toJson id), ("from_member_id", Lean.toJson sender),
+        ("to_member_id", Lean.toJson recipient), ("text", Lean.toJson body)]
+      let output := Lean.Json.compress (Lean.Json.mkObj [("message", message)])
+      if actual == request then .process 0 output "" else .unavailable "unexpected broker call" }
+  let lead := " resume your work if something was running | "
+  expectDecision "Agent.parsePreview: exact fetch tag" (Agent.parsePreview (lead ++ "fetch")) (some .fetch)
+  expectDecision "Agent.parsePreview: trailing text makes a fetch tag malformed"
+    (Agent.parsePreview (lead ++ "fetch ")) none
+  for (director, recipient) in [
+      (none, 12), (some (⟨11, 3, database⟩ : Agent.Director), 11)] do
+    let preview (tag : String) : Agent.Input := .preview director recipient database (envelope ++ tag)
+    let inline := Agent.receive {} (preview "body: fetch") (reply 42 8 recipient)
+    expectDecision s!"recipient {recipient}: an inline fetch lookalike is body text"
+      inline.effects [.received key "fetch" false]
+    for (id, sender, actualRecipient) in [(43, 8, recipient), (42, 9, recipient), (42, 8, 13)] do
+      let rejected := Agent.receive {} (preview "fetch") (reply id sender actualRecipient)
+      expectDecision s!"recipient {recipient}: mismatched lookup leaves the receive identity unhandled"
+        (rejected.effects, rejected.successor.processed) ([.request request], [])
+      let accepted := Agent.receive rejected.successor (preview "fetch") (reply 42 8 recipient)
+      expectDecision s!"recipient {recipient}: exact fetch immediately looks up and delivers the original body"
+        accepted.effects [.request request, .received key body true]
+      let duplicate := Agent.receive accepted.successor (preview "fetch") (reply 42 8 recipient)
+      expectDecision s!"recipient {recipient}: a handled identity is deduplicated" duplicate.effects []
+    let recovered := Agent.receive {} (.recover director recipient key) (reply 42 8 recipient)
+    expectDecision s!"recipient {recipient}: known-ID recovery uses the same original database and exact body"
+      recovered.effects [.request request, .received key body true]
+    let otherDatabase := { database with identity := "other receiving database" }
+    let otherDirector := director.map fun binding => { binding with database := otherDatabase }
+    let sameNumber := Agent.receive recovered.successor
+      (.preview otherDirector recipient otherDatabase (envelope ++ "body: later")) (reply 42 8 recipient)
+    expectDecision s!"recipient {recipient}: the same message ID in another database is independent"
+      sameNumber.effects [.received { key with database := otherDatabase } "later" false]
+
+#eval checkAgentFetch
 
 private def deliveryKey : Runner.OperationKey :=
   ⟨⟨"/cafleet.db", "0123456789abcdef0123456789abcdef", ⟨1, 2⟩⟩, 3, "exec:native"⟩
@@ -746,25 +728,25 @@ private def checkOperationMatching : IO Unit := do
 
 private def runnerDatabase : Lifecycle.DatabaseIdentity := ⟨"/db", "instance", ⟨1, 2⟩⟩
 
-private def runnerPart : Runner.MessagePart := ⟨⟨runnerDatabase, 5⟩, 11, 1⟩
+private def runnerTarget : Runner.MessageTarget := ⟨⟨runnerDatabase, 5⟩, 11⟩
 
 private def checkRunnerTiming : IO Unit := do
-  let part := runnerPart
-  let nextPart := { part with part := 2 }
+  let target := runnerTarget
+  let nextTarget := { target with id := 12 }
   expectExact "Runner.schedule: first regular and occupied opportunity"
-    (Runner.schedule {} (some part) 100 true) (⟨true, true⟩, ⟨some 350, some (part, 150)⟩)
-  let saved : Runner.Deadlines := ⟨some 350, some (part, 150)⟩
+    (Runner.schedule {} (some target) 100 true) (⟨true, true⟩, ⟨some 350, some (target, 150)⟩)
+  let saved : Runner.Deadlines := ⟨some 350, some (target, 150)⟩
   expectExact "Runner.schedule: no service opportunity preserves both deadlines"
-    (Runner.schedule saved (some part) 350 false) (⟨false, false⟩, saved)
+    (Runner.schedule saved (some target) 350 false) (⟨false, false⟩, saved)
   expectExact "Runner.schedule: before the occupied deadline"
-    (Runner.schedule saved (some part) 149 true) (⟨false, false⟩, saved)
+    (Runner.schedule saved (some target) 149 true) (⟨false, false⟩, saved)
   expectExact "Runner.schedule: occupied work preserves the regular deadline"
-    (Runner.schedule saved (some part) 150 true) (⟨false, true⟩, ⟨some 350, some (part, 200)⟩)
+    (Runner.schedule saved (some target) 150 true) (⟨false, true⟩, ⟨some 350, some (target, 200)⟩)
   expectExact "Runner.schedule: changed identity starts a new occupied cadence"
-    (Runner.schedule saved (some nextPart) 149 true) (⟨false, true⟩, ⟨some 350, some (nextPart, 199)⟩)
+    (Runner.schedule saved (some nextTarget) 149 true) (⟨false, true⟩, ⟨some 350, some (nextTarget, 199)⟩)
   expectExact "Runner.schedule: coincident due work advances each deadline from now"
-    (Runner.schedule ⟨some 350, some (part, 350)⟩ (some part) 351 true)
-    (⟨true, true⟩, ⟨some 601, some (part, 401)⟩)
+    (Runner.schedule ⟨some 350, some (target, 350)⟩ (some target) 351 true)
+    (⟨true, true⟩, ⟨some 601, some (target, 401)⟩)
 
   expectDecision "Runner.attemptDeadline: full five-second attempt" (Runner.attemptDeadline 0 none) 5000
   expectDecision "Runner.attemptDeadline: earlier client expiry" (Runner.attemptDeadline 0 (some 4900)) 4900
@@ -981,7 +963,7 @@ private def checkRequestProcessLoss : IO Unit := do
       expectExact "Runner.evaluate: process loss at a write preserves possible I/O"
         next.writes [⟨lost.id, write, .possibleIO⟩]
       expectDecision "Runner.evaluate: process loss preserves the reservation for verified recovery"
-        (next.queued.any fun row => row.previewTotal == 1 && row.previewWritten == 0) true
+        (next.queued.any fun row => row.previewReservedAt == some opening.wallStamp) true
     let prior := next.scenario.owner
     let owner := { prior with
       epoch := prior.epoch + 1
@@ -1039,7 +1021,7 @@ private def checkNotificationSubmitAuthority : IO Unit := do
     (fresh.queued && fresh.cleared) true
   expectExact "the styled native queue hint holds fresh notification admission"
     (fresh.notificationInsertion enter.literal) none
-  let write : Runner.WriteRequest := ⟨.message enter.part, .submit, enter.attempt, 0, [13]⟩
+  let write : Runner.WriteRequest := ⟨.message enter.target, .submit, enter.attempt, 0, [13]⟩
   let matched := observe occupied 50 queuedDraft
   let eligible := { matched with replies := [⟨occupied.nextId, .ptyWrite write, .outstanding⟩] }
   let (issued, effects) ← run "exact staged literal authorizes Enter" occupied eligible
@@ -1202,8 +1184,8 @@ private def checkRuntimeReferencePlanning : IO Unit := do
   let reference := "{" ++ s!"\"event_id\":{limit},\"run_id\":{eventOwner.runId},\"member_id\":{sender}," ++
     s!"\"fleet_id\":{fleet},\"director_member_id\":{recipient},\"kind\":\"runner_exited\"" ++ "}"
   let literal := Runner.notificationEnvelope row.id row.sender ++ " | body: " ++ reference
-  let reserve := Runner.Request.reserve owner ⟨row.recipient, row.id, 1, 0, stamp⟩
-  let write : Runner.WriteRequest := ⟨.message ⟨⟨database, row.recipient⟩, row.id, 1⟩, .literal, 1, 0,
+  let reserve := Runner.Request.reserve owner ⟨row.recipient, row.id, stamp⟩
+  let write : Runner.WriteRequest := ⟨.message ⟨⟨database, row.recipient⟩, row.id⟩, .literal, 1, 0,
     ("\x1b[200~" ++ literal ++ "\x1b[201~").toUTF8.data.toList⟩
   let expected := [Runner.Effect.request ⟨1, 0⟩ reserve, .request ⟨1, 1⟩ (.ptyWrite write)]
   let opening (columns : Nat) : IO (Runner.State × Runner.Turn) := do
@@ -1242,19 +1224,15 @@ private def checkRuntimeReferencePlanning : IO Unit := do
   let step ← compare wideStart altered
   expectExact "bound lookup rejects even a one-byte change to the selected durable message"
     (requests step.effects, step.candidate) ([], none)
-  let multipart := Runner.Request.reserve owner ⟨row.recipient, row.id, 2, 0, stamp⟩
   let ordinary := { wide with
-    replies := [⟨⟨1, 0⟩, multipart, .storage .rolledBack⟩]
-    planningClock := some { deadline := 1, fitSamples := [0, 0, 0, 0, 0] }
+    replies := [⟨⟨1, 0⟩, reserve, .storage .rolledBack⟩]
     headAssociation := some (.ordinary database row.id) }
   let step ← compare wideStart ordinary
-  let some plan := step.candidate
-    | throw <| IO.userError "the byte-identical unbound message requires an ordinary multipart plan"
-  expectExact "the unbound body splits into two ordinary parts" plan.parts.length 2
-  expectExact "ordinary parts preserve the entire unbound body in order"
-    (String.join plan.parts) stored.text
-  expectExact "Runner and Planning reserve the same ordinary multipart count" (requests step.effects)
-    [.request ⟨1, 0⟩ multipart]
+  let fetch := Runner.notificationEnvelope row.id row.sender ++ " | fetch"
+  expectExact "the byte-identical unbound message uses the ordinary fetch literal"
+    (step.candidate.map (·.literal)) (some fetch)
+  expectExact "the ordinary fetch reserves the same head identity"
+    (requests step.effects) [.request ⟨1, 0⟩ reserve]
 where
   compare (start : Runner.State) (turn : Runner.Turn) : IO Runner.Planning.StepView := do
     let (_, effects) ← succeed "runtime reference runner turn" (Runner.evaluate start turn)
@@ -1265,184 +1243,47 @@ where
 
 #eval checkRuntimeReferencePlanning
 
-private def checkPlanningYield : IO Unit := do
-  let fixture := Runner.Witness.pendingAccounting .member
-  let some original := fixture.turns.head?
-    | throw <| IO.userError "Runner.Planning: missing initial editor observation"
-  let some originalRow := original.inserts.head?
-    | throw <| IO.userError "Runner.Planning: missing queued head"
-  let row := { originalRow with text := String.ofList (List.replicate 16385 'a') }
-  let submission : Runner.Submission := ⟨"expired-during-planning", .prompt, "echo", 0⟩
-  let yielding := { original with
-    inserts := [row]
-    replies := []
-    submissions := [submission]
-    planningPending := true }
-  let beforeDue : Runner.Turn := {
-    now := 249, owner := original.owner, wallStamp := original.wallStamp
-    headAssociation := yielding.headAssociation }
-  let turns := [yielding, beforeDue]
-  let (actual, steps) ← succeed "Runner.Planning: yielded trace" (Runner.Planning.replay fixture.start turns)
-  let key : Runner.OperationKey :=
-    ⟨fixture.scenario.owner.database, fixture.scenario.owner.runId, submission.operationKey⟩
-  expectExact "Runner.Planning: yielded turn preserves ordinary work and issues no preview request"
-    actual.effects (original.ptyReads.map Runner.Effect.forwardedOutput ++
-      [.inputResult key .absent (some "ordinary input is held before insertion")])
-  expectExact "Runner.Planning: the yielded head stays unreserved and running"
-    (actual.visible.queued, actual.status) ([row], .running)
-  expectDecision "Runner.Planning: the first turn yields and the pre-cadence turn bypasses work"
-    (steps.map (·.decision)) [.yielded, .bypass]
-  expectExact "Runner.Planning: the real fold budget stops before fit checks or admission"
-    (steps.map (fun step => (step.work.foldedBytes, step.work.fitChecks, step.candidate.isNone)))
-    [(16384, 0, true), (0, 0, true)]
-  let .ok (staged, _) := Runner.Planning.evaluate (Runner.Planning.start fixture.start) yielding
-    | throw <| IO.userError "Runner.Planning: could not inspect yielded state"
-  let .ok (elapsed, _) := Runner.Planning.evaluate staged beforeDue
-    | throw <| IO.userError "Runner.Planning: could not inspect non-due state"
-  expectExact "Runner.Planning: yielding preserves the clock and regular deadline"
-    (elapsed.runner.clock, elapsed.runner.deadlines.regular) (249, some 250)
-  match Runner.Planning.replay fixture.start [{ yielding with planningPending := false }] with
-  | .error _ => pure ()
-  | .ok _ => throw <| IO.userError "Runner.Planning: accepted a yielded turn with planningPending false"
+private def checkNotificationFit : IO Unit := do
+  let stamp := "2026-02-03T01:02:05+00:00"
+  let row : Storage.MessageRow := ⟨42, 8, 12, stamp, "queued", stamp, "", none⟩
+  let envelope := "[cafleet #42 from #8] resume your work if something was running"
+  let bodyPrefix := envelope ++ " | body: "
+  let fetch := envelope ++ " | fetch"
+  let budget := 512 - bodyPrefix.length
+  let scalarString (count : Nat) (char : Char) := String.ofList (List.replicate count char)
+  let plan (body : String) (fits : String → Bool) :=
+    (Runner.planNotification runnerDatabase { row with text := body }
+      (some (.ordinary runnerDatabase row.id)) fits).map (·.literal)
+  let boundary := scalarString budget '日'
+  expectExact "notification cap counts Unicode scalars across the complete inline literal"
+    (plan boundary (fun _ => true)) (some (bodyPrefix ++ boundary))
+  expectExact "one scalar beyond the cap selects the exact fetch literal"
+    (plan (boundary ++ "日") (fun _ => true)) (some fetch)
+  let crlf := String.join (List.replicate budget "\r\n")
+  expectExact "the input budget admits the maximum CRLF contraction"
+    (plan crlf (fun _ => true)) (some (bodyPrefix ++ scalarString budget '⏎'))
+  expectExact "one scalar beyond the contraction budget selects fetch"
+    (plan (crlf ++ " ") (fun _ => true)) (some fetch)
+  expectExact "inline rendering preserves visible escapes for controls and trailing whitespace"
+    (plan "a\r\n\t\x01 " (fun _ => true)) (some (bodyPrefix ++ "a⏎␉\\x01␠"))
+  expectExact "the live fit check can admit a reference when it rejects the inline literal"
+    (plan boundary (· == fetch)) (some fetch)
+  expectExact "a reference that fails live fit leaves no candidate"
+    (plan boundary (fun _ => false)) none
 
-private def checkPlanningBudgetEdges : IO Unit := do
-  let fixture := Runner.Witness.pendingAccounting .member
-  let some opening := fixture.turns.head?
-    | throw <| IO.userError "Runner.Planning: missing initial editor observation"
-  let some row := opening.inserts.head?
-    | throw <| IO.userError "Runner.Planning: missing queued head"
-  for (name, body, trailing, folded) in [
-      ("CRLF crosses the fold budget", String.ofList (List.replicate 16383 'a') ++ "\r\n", 2, 16385),
-      ("trailing scan hits the budget", String.ofList (List.replicate 16384 ' '), 16384, 0)] do
-    let first := { opening with
-      inserts := [{ row with text := body }]
-      replies := []
-      planningPending := true
-      planningClock := if folded > 0 then some { deadline := 20, fitSamples := [0, 20] } else none }
-    let (next, step) ← succeed name (Runner.Planning.evaluate (Runner.Planning.start fixture.start) first)
-    expectExact s!"{name}: consumed bytes" (step.work.trailingBytes, step.work.foldedBytes)
-      (trailing, folded)
-    expectDecision s!"{name}: enters fitting when the body is fully folded"
-      (decide (0 < step.work.fitChecks)) (decide (0 < folded))
-    expectExact s!"{name}: yield forwards output alone"
-      step.effects (opening.ptyReads.map Runner.Effect.forwardedOutput)
-    expectExact s!"{name}: durable head remains queued and unreserved"
-      next.runner.visible.queued [{ row with text := body }]
-
-#eval checkPlanningBudgetEdges
-
-private def checkPlanningClockBoundary : IO Unit := do
-  let fixture := Runner.Witness.pendingAccounting .member
-  let some opening := fixture.turns.head?
-    | throw <| IO.userError "Runner.Planning: missing initial editor observation"
-  let some row := opening.inserts.head?
-    | throw <| IO.userError "Runner.Planning: missing queued head"
-  let body := String.ofList (List.replicate 1024 'a')
-  let first := { opening with
-    inserts := [{ row with text := body }]
-    replies := []
-    planningPending := true
-    planningClock := some { deadline := 20, fitSamples := [20] } }
-  let (saved, step) ← succeed "Runner.Planning: fit at equality"
-    (Runner.Planning.evaluate (Runner.Planning.start fixture.start) first)
-  expectExact "Runner.Planning: equality yields before the first fit iteration"
-    (step.decision, step.work.fitCutoff, step.work.fitChecks) (.yielded, true, 0)
-  expectExact "Runner.Planning: equality emits output with no reservation or literal"
-    step.effects (opening.ptyReads.map Runner.Effect.forwardedOutput)
-
-  let resume := { first with
-    now := 250
-    inserts := []
-    ptyReads := []
-    drainedAt := none
-    drainAcquiredAt := none
-    drain := some (Runner.DrainInput.quiescent 250)
-    planningClock := some { deadline := 251, fitSamples := [250, 251] } }
-  let (_, resumed) ← succeed "Runner.Planning: same editor" (Runner.Planning.evaluate saved resume)
-  expectExact "Runner.Planning: same editor resumes fitting without folding again"
-    (resumed.resumed, resumed.work.foldedBytes, resumed.work.fitChecks, resumed.work.fitCutoff)
-    (true, 0, 1, true)
-  expectExact "Runner.Planning: continued yield produces no effects" resumed.effects []
-  let (invalidated, held) ← succeed "Runner.Planning: missing fresh head association"
-    (Runner.Planning.evaluate saved
-      { resume with headAssociation := none, planningPending := false, planningClock := none })
-  expectExact "Runner.Planning: missing association discards tentative fit work without I/O"
-    (invalidated.tentative.isNone, held.candidate, held.effects) (true, none, [])
-  match Runner.Planning.evaluate saved { resume with planningClock := none } with
-  | .error cause =>
-    expectExact "Runner.Planning: resuming a fit requires clock samples"
-      cause "planning clock samples differ from the observed fit iterations"
-  | .ok _ => throw <| IO.userError "Runner.Planning accepted a resumed fit without clock evidence"
-
-  let border := String.ofList (List.replicate 79 '─')
-  let paint := s!"\x1b[?1049h\x1b[?2004h\x1b[2J\x1b[5;1H{border}\r\n\x1b[1m›\x1b[0m \x1b[2mAsk Codex\x1b[0m\r\n{border}\r\n  GPT-6\x1b[6;3H"
-  let changed := { resume with resize := some (8, 79), ptyReads := [paint.toUTF8.data.toList] }
-  let (_, restarted) ← succeed "Runner.Planning: changed editor" (Runner.Planning.evaluate saved changed)
-  expectExact "Runner.Planning: a changed editor starts folding from the original bytes"
-    (restarted.resumed, restarted.work.foldedBytes, restarted.work.fitChecks, restarted.work.fitCutoff)
-    (false, 1024, 1, true)
-  expectExact "Runner.Planning: changed editor forwards output without reservation or literal"
-    restarted.effects (changed.ptyReads.map Runner.Effect.forwardedOutput)
-
-  let reversed := { resume with
-    planningClock := some { deadline := 251, fitSamples := [250, 249, 251] } }
-  match Runner.Planning.evaluate saved reversed with
-  | .error cause =>
-    expectExact "Runner.Planning rejects a decreasing fit clock"
-      cause "planning clock samples differ from the observed fit iterations"
-  | .ok _ => throw <| IO.userError "Runner.Planning accepted decreasing fit samples"
-
-#eval checkPlanningClockBoundary
+#eval checkNotificationFit
 
 private def checkPlanningAccountingPriority : IO Unit := do
   let fixture := Runner.Witness.pendingAccounting .member
-  let [_, _, clear, due] := fixture.turns
-    | throw <| IO.userError "Runner.Planning: missing clearance or accounting turn"
+  let some due := fixture.turns.getLast?
+    | throw <| IO.userError "Runner.Planning: missing accounting turn"
   let (prior, _) ← succeed "Runner.Planning: accounting prefix" (Runner.run fixture.start fixture.turns.dropLast)
   let (after, effects) ← succeed "Runner.Planning: due accounting turn" (Runner.evaluate prior due)
   let (actual, steps) ← succeed "Runner.Planning: due accounting trace" (Runner.Planning.replay prior [due])
   expectDecision "Runner.Planning: due accounting bypasses planning" (steps.map (·.decision)) [.bypass]
   expectExact "Runner.Planning: due accounting and occupied state follow the actual runner turn"
     actual ⟨effects, after.visible, after.status⟩
-  let originalRow ← match after.queued.head? with
-    | some row => pure row
-    | none => throw <| IO.userError "Runner.Planning: missing the accounted row"
-  let row := { originalRow with
-    id := 2
-    status := "queued"
-    previewTotal := 0
-    previewWritten := 0
-    previewReservedAt := none
-    text := String.ofList (List.replicate 16385 'a') }
-  let draft := "\x1b[6;1H\x1b[2K\x1b[1m›\x1b[0m x\x1b[6;4H".toUTF8.data.toList
-  let release : Runner.Turn := {
-    now := 300
-    owner := due.owner
-    wallStamp := due.wallStamp
-    ptyReads := [draft]
-    inserts := [row]
-    headAssociation := some (.ordinary after.scenario.owner.database row.id)
-    paneLocked := true
-    drain := some (Runner.DrainInput.quiescent 300)
-    planningPending := false }
-  let (released, steps) ← replay "occupied release in a draft" after release
-  expectDecision "an occupied editor suppresses fitting the next row" (steps.map (·.decision)) [.bypass]
-  expectExact "saved clearance releases the slot and preserves the ordinary draft"
-    (released.visible.occupied, released.effects) (none, [.forwardedOutput draft])
-  let empty := { release with ptyReads := clear.ptyReads, planningPending := true }
-  let (released, steps) ← replay "occupied release in an empty editor" after empty
-  expectDecision "the empty editor permits bounded fitting of the next row"
-    (steps.map (·.decision)) [.yielded]
-  expectExact "occupied inspection releases the slot before planning yields"
-    (released.visible.occupied, released.effects) (none, clear.ptyReads.map Runner.Effect.forwardedOutput)
-where
-  replay (label : String) (state : Runner.State) (turn : Runner.Turn) :
-      IO (Runner.Observation × List Runner.Planning.StepView) :=
-    match Runner.Planning.replay state [turn] with
-    | .ok result => pure result
-    | .error cause => throw <| IO.userError s!"Runner.Planning: {label}: {cause}"
 
-#eval checkPlanningYield
 #eval checkPlanningAccountingPriority
 
 example (invocation : Runner.Scenario) (start : Runner.Checked.State) (turns : List Conformance.Turn)
@@ -1456,10 +1297,8 @@ open Runner Runner.WriteBoundary in
 private def checkRunnerWriteEvidence : IO Unit := do
   let .ok start := create Crash.scenario
     | throw <| IO.userError "Runner.WriteBoundary: cannot create strict fixture"
-  let some rawOpening := Crash.multipartBeforeCrash.head?
+  let some opening := Crash.beforeCrash.head?
     | throw <| IO.userError "Runner.WriteBoundary: missing strict fixture opening"
-  let opening := { rawOpening with
-    planningClock := some { deadline := rawOpening.now + 1, fitSamples := List.replicate 12 rawOpening.now } }
   let placement : Storage.Placement := ⟨2, "session", "server", "tmux", "codex", opening.wallStamp,
     0, .left, some ⟨"@1", "worker", "%2"⟩⟩
   let binding := Binding.member placement
@@ -1501,9 +1340,9 @@ private def checkRunnerWriteEvidence : IO Unit := do
 open Runner Runner.WriteBoundary in
 private def checkLiteralBoundary : IO Unit := do
   let .ok initial := create Crash.scenario
-    | throw <| IO.userError "Runner.WriteBoundary: cannot create the multipart runner"
-  let some opening := Crash.multipartBeforeCrash.head?
-    | throw <| IO.userError "Runner.WriteBoundary: missing multipart opening"
+    | throw <| IO.userError "Runner.WriteBoundary: cannot create the notification runner"
+  let some opening := Crash.beforeCrash.head?
+    | throw <| IO.userError "Runner.WriteBoundary: missing notification opening"
   let shortWrite := { opening with
     replies := opening.replies.map fun reply =>
       if reply.request == .ptyWrite Crash.firstWrite then
@@ -1591,6 +1430,9 @@ private def checkRunnerResize : IO Unit := do
   let fixture := Runner.Witness.pendingAccounting .member
   let some opening := fixture.turns.head?
     | throw <| IO.userError "Runner resize: missing initial child output"
+  let [head] := opening.inserts
+    | throw <| IO.userError "Runner resize: expected one queued notification"
+  let head := { head with text := String.ofList (List.replicate 513 'a') }
   let scenario := { fixture.scenario with rows := 20, cols := 36 }
   let frame (columns : Nat) (content : String) :=
     let border := String.ofList (List.replicate columns '─')
@@ -1602,11 +1444,12 @@ private def checkRunnerResize : IO Unit := do
   let narrowTerminal := (Terminal.feed narrow.terminal narrowPaint).1
   let skinny := { opening with
     ptyReads := [narrowPaint.data.toList]
+    inserts := [head]
     drainedAt := some (Terminal.snapshot narrowTerminal).screenSeq
     replies := [] }
   let (before, narrowEffects) ← succeed "Runner resize: initial child output" (Runner.evaluate narrow skinny)
-  expectExact "Runner resize: a 36-column pane forwards output without reserving the queued message"
-    narrowEffects (skinny.ptyReads.map Runner.Effect.forwardedOutput)
+  expectExact "Runner resize: a blocked fetch forwards output and leaves the head unreserved"
+    (narrowEffects, before.queued) (skinny.ptyReads.map Runner.Effect.forwardedOutput, [head])
   let literal := "[cafleet #1 from #3] hi"
   let inspect (width : Nat) (content : String) : IO Runner.Editor.Inspection := do
     let .ok terminal := Terminal.initial 20 width
@@ -1652,10 +1495,10 @@ private def checkRunnerResize : IO Unit := do
   let (sameSize, _) ← succeed "Runner resize: repeated changed size" (Runner.evaluate resized repeated)
   expectExact "Runner resize: repeating the new size neither advances nor clears resize evidence"
     (marks sameSize, Runner.resizeOutputCurrent sameSize) (marks resized, false)
-  let reservation : Queue.Reservation := ⟨2, 1, 1, 0, opening.wallStamp⟩
+  let reservation : Queue.Reservation := ⟨head.recipient, head.id, opening.wallStamp⟩
   let reserve := Runner.Request.reserve owner reservation
-  let bytes := "\x1b[200~[cafleet #1 from #3] resume your work if something was running | body: hi\x1b[201~".toUTF8.data.toList
-  let message : Runner.MessagePart := ⟨⟨owner.database, 2⟩, 1, 1⟩
+  let bytes := "\x1b[200~[cafleet #1 from #3] resume your work if something was running | fetch\x1b[201~".toUTF8.data.toList
+  let message : Runner.MessageTarget := ⟨⟨owner.database, head.recipient⟩, head.id⟩
   let write := Runner.Request.ptyWrite ⟨.message message, .literal, 1, 0, bytes⟩
   let refreshed : Runner.Turn := { resize with
     now := 252
@@ -1668,31 +1511,13 @@ private def checkRunnerResize : IO Unit := do
   let requests := emitted.filter fun
     | .request .. => true
     | _ => false
-  expectExact "Runner resize: a verified repaint enables the pinned first literal"
+  expectExact "Runner resize: a verified repaint enables one exact fetch literal"
     requests [.request ⟨1, 0⟩ reserve, .request ⟨1, 1⟩ write]
 
 #eval checkRunnerResize
 
-private def checkMultipart : IO Unit := do
-  let before ← match Runner.Multipart.verifyBeforeSubmit with
-    | .ok witness => pure witness.val
-    | .error cause => throw <| IO.userError s!"Runner.Multipart: empty editor before submission: {cause}"
-  expectDecision "Runner.Multipart: the unsubmitted first part still occupies the slot"
-    (before.observation.visible.occupied.any (fun slot => slot.part.part == 1 && slot.submittedAt.isNone)) true
-  expectDecision "Runner.Multipart: accounting remains pending before verified submission"
-    before.observation.visible.pending.isSome true
-  let held ← match Runner.Multipart.verifyRelease false with
-    | .ok witness => pure witness.val
-    | .error cause => throw <| IO.userError s!"Runner.Multipart: held continuation: {cause}"
-  let writes := held.observation.effects.filter fun
-    | .request _ (.ptyWrite _) => true
-    | _ => false
-  expectDecision "Runner.Multipart: an occupied editor holds the frozen part" writes []
-  expectDecision "Runner.Multipart: holding preserves the original accounted index and follower"
-    (held.observation.visible.queued.map fun row => (row.id, row.status, row.previewWritten))
-    [(1, "queued", 1), (2, "queued", 0)]
-
-#eval checkMultipart
+#eval expectSuccess "Runner.NotificationTrace: accounting precedes automatic Enter and verified clearance releases the slot"
+  Runner.NotificationTrace.check ()
 
 private def checkStrictPendingAccounting : IO Unit := do
   for role in [Runner.Role.member, .director] do
@@ -1716,26 +1541,11 @@ private def checkStrictPendingAccounting : IO Unit := do
         "runner observation differs from checked execution"
     | .ok () => throw <| IO.userError "Runner.Checked: accepted an omitted accounting effect"
     if role == .member then
-      let some submit := remaining.head?
-        | throw <| IO.userError "Runner.Checked: missing second turn for competing errors"
-      let duplicate := (opening, [receipt, receipt])
-      for (label, second, expected) in [
-          ("the later planning error takes precedence over the extra opening receipt",
-            { submit with planningPending := true }, "planning yield differs from the bounded planner"),
-          ("correcting the later turn exposes the extra opening receipt",
-            submit, "notification write receipts differ in number from issued requests")] do
-        match Runner.Checked.run start [duplicate, (second, [])] with
-        | .error cause => expectExact s!"Runner.Checked: {label}" cause expected
-        | .ok _ => throw <| IO.userError s!"Runner.Checked: {label}: expected {expected}"
-      let forged := { opening with planningPending := true, replies := [] }
-      let suppressed : Runner.Observation :=
-        ⟨opening.ptyReads.map Runner.Effect.forwardedOutput,
-          { fixture.start.visible with queued := opening.inserts }, .running⟩
-      match Runner.Checked.check fixture.scenario start [(forged, [])] suppressed with
+      match Runner.Checked.run start [(opening, [receipt, receipt])] with
       | .error cause =>
-        expectDecision "Runner.Checked: a fitting head cannot claim a yield"
-          cause "planning yield differs from the bounded planner"
-      | .ok () => throw <| IO.userError "Runner.Checked: accepted a forged yield for a fitting head"
+        expectExact "Runner.Checked: duplicate opening receipt"
+          cause "notification write receipts differ in number from issued requests"
+      | .ok _ => throw <| IO.userError "Runner.Checked: accepted a duplicate opening receipt"
 
 #eval checkStrictPendingAccounting
 
@@ -1788,7 +1598,7 @@ private def checkRunnerWrite : IO Unit := do
   expectSuccess "Runner.Closing.advance: verified failed close yields write_failed"
     (verifiedClose.advance fullCloser .failed) .writeFailed
 
-  let notificationTarget : Runner.WriteTarget := .message runnerPart
+  let notificationTarget : Runner.WriteTarget := .message runnerTarget
   let notification := { splitCloser with target := notificationTarget }
   let notificationClose : Runner.Closing := ⟨notificationTarget, 1, 2, 5050⟩
   expectSuccess "Runner.closeInterrupted: notification resumes closer under a separate 250 ms budget"

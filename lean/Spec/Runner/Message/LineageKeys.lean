@@ -3,13 +3,13 @@ import Spec.Runner.Message.Lineage
 
 namespace Runner
 
-theorem messageAttemptSeen_append_existing (part : MessagePart) (records : List WriteRecord)
+theorem messageAttemptSeen_append_existing (notificationDestination : MessageTarget) (records : List WriteRecord)
     (prior probe : WriteRecord)
-    (known : messageTarget part.recipient part.message part.part prior.request.target &&
-      prior.possiblyEffective → messageAttemptSeen part records prior = true) :
-    messageAttemptSeen part (records ++ [prior]) probe = messageAttemptSeen part records probe := by
+    (known : messageTarget notificationDestination.key notificationDestination.id prior.request.target &&
+      prior.possiblyEffective → messageAttemptSeen notificationDestination records prior = true) :
+    messageAttemptSeen notificationDestination (records ++ [prior]) probe = messageAttemptSeen notificationDestination records probe := by
   let eligible (record : WriteRecord) : Bool :=
-    messageTarget part.recipient part.message part.part record.request.target && record.possiblyEffective
+    messageTarget notificationDestination.key notificationDestination.id record.request.target && record.possiblyEffective
   let charged (record : WriteRecord) : Option InputService.AttemptGroup :=
     if eligible record then some record.groupId else none
   change ((records ++ [prior]).filterMap charged).contains probe.groupId =
@@ -26,12 +26,12 @@ theorem messageAttemptSeen_append_existing (part : MessagePart) (records : List 
       ite_true] using stable
   · simp [List.filterMap_append, charged, effective]
 
-private theorem previewSeen_history {state : State} {part : MessagePart} {channel attempt : Nat}
-    (seen : state.previewSeen part channel attempt = true) :
-    ∃ record ∈ state.writes, record.request.target = .message part ∧
+private theorem previewSeen_history {state : State} {notificationDestination : MessageTarget} {channel attempt : Nat}
+    (seen : state.previewSeen notificationDestination channel attempt = true) :
+    ∃ record ∈ state.writes, record.request.target = .message notificationDestination ∧
       record.requestId.invocation = channel ∧ record.request.attempt = attempt := by
   let charged (record : WriteRecord) : Option InputService.AttemptGroup :=
-    if messageTarget part.recipient part.message part.part record.request.target && record.possiblyEffective then
+    if messageTarget notificationDestination.key notificationDestination.id record.request.target && record.possiblyEffective then
       some record.groupId else none
   change (state.writes.filterMap charged).contains (channel, attempt) = true at seen
   obtain ⟨record, member, exactGroup⟩ := List.mem_filterMap.mp (List.contains_iff_mem.mp seen)
@@ -39,7 +39,7 @@ private theorem previewSeen_history {state : State} {part : MessagePart} {channe
   split at exactGroup
   · rename_i eligible
     have matched := (Bool.and_eq_true_iff.mp eligible).1
-    have target : record.request.target = .message part := by
+    have target : record.request.target = .message notificationDestination := by
       cases h : record.request.target <;> simp [h, messageTarget] at matched ⊢
       exact matched
     have group := Option.some.inj exactGroup
@@ -47,10 +47,10 @@ private theorem previewSeen_history {state : State} {part : MessagePart} {channe
   · contradiction
 
 private theorem MessageLineage.previewAttempt_le {state : State} (safe : MessageLineage state)
-    {part : MessagePart} {attempt : Nat}
-    (seen : state.previewSeen part state.requestChannel attempt = true) : attempt ≤ state.occurrence := by
+    {notificationDestination : MessageTarget} {attempt : Nat}
+    (seen : state.previewSeen notificationDestination state.requestChannel attempt = true) : attempt ≤ state.occurrence := by
   obtain ⟨record, member, target, channel, sameAttempt⟩ := previewSeen_history seen
-  obtain ⟨attemptBound, earlier⟩ := safe.messageWriteOrder record member part target
+  obtain ⟨attemptBound, earlier⟩ := safe.messageWriteOrder record member notificationDestination target
   simp only [RequestId.precedes, State.nextId] at earlier
   rw [channel] at earlier
   rcases earlier with impossible | prior
@@ -58,15 +58,15 @@ private theorem MessageLineage.previewAttempt_le {state : State} (safe : Message
   · exact sameAttempt ▸ Nat.le_trans attemptBound (Nat.le_of_lt prior.2)
 
 structure KeyReplyLineage (state : State) (id : RequestId) (write : WriteRequest) : Prop where
-  seen : ∀ part, write.target = .message part → state.previewSeen part id.invocation write.attempt = true
-  ordered : ∀ part, write.target = .message part → write.attempt ≤ id.occurrence ∧ id.precedes state.nextId
+  seen : ∀ notificationDestination, write.target = .message notificationDestination → state.previewSeen notificationDestination id.invocation write.attempt = true
+  ordered : ∀ notificationDestination, write.target = .message notificationDestination → write.attempt ≤ id.occurrence ∧ id.precedes state.nextId
 
 theorem KeyReplyLineage.project {id : RequestId} (valid : KeyReplyLineage state id write) (key : RecipientKey)
     (result : WriteResult) : firstMessageEffect key state.writes ⟨id, write, result⟩ = none := by
   cases target : write.target with
-  | message part =>
-    exact firstMessageEffect_none_of_seen key state.writes ⟨id, write, result⟩ part target
-      (valid.seen part target)
+  | message notificationDestination =>
+    exact firstMessageEffect_none_of_seen key state.writes ⟨id, write, result⟩ notificationDestination target
+      (valid.seen notificationDestination target)
   | ordinary | human | permission => simp [firstMessageEffect, target]
 
 theorem MessageLineage.keyReply {id : RequestId} (safe : MessageLineage state)
@@ -74,25 +74,25 @@ theorem MessageLineage.keyReply {id : RequestId} (safe : MessageLineage state)
     (stage : write.stage = .closePaste ∨ write.stage = .submit) :
     KeyReplyLineage state id write := by
   constructor
-  · intro part target
-    exact safe.awaitingKey id write part awaited target stage
-  · intro part target
-    obtain ⟨attempt, channel, earlier⟩ := safe.awaitingOrder id write part awaited target
+  · intro notificationDestination target
+    exact safe.awaitingKey id write notificationDestination awaited target stage
+  · intro notificationDestination target
+    obtain ⟨attempt, channel, earlier⟩ := safe.awaitingOrder id write notificationDestination awaited target
     exact ⟨attempt, .inr ⟨channel, earlier⟩⟩
 
 private theorem recordKey_lineage {id : RequestId} (safe : MessageLineage state) (valid : KeyReplyLineage state id write)
     (result : WriteResult) : MessageLineage (recordWrite state id write result).1 := by
   let record : WriteRecord := ⟨id, write, result⟩
   let after := (recordWrite state id write result).1
-  have stable (part : MessagePart) (channel attempt : Nat) :
-      after.previewSeen part channel attempt = state.previewSeen part channel attempt := by
-    apply messageAttemptSeen_append_existing part state.writes record
+  have stable (notificationDestination : MessageTarget) (channel attempt : Nat) :
+      after.previewSeen notificationDestination channel attempt = state.previewSeen notificationDestination channel attempt := by
+    apply messageAttemptSeen_append_existing notificationDestination state.writes record
     intro eligible
     have matched := (Bool.and_eq_true_iff.mp eligible).1
-    have target : write.target = .message part := by
+    have target : write.target = .message notificationDestination := by
       cases h : write.target <;> simp [record, h, messageTarget] at matched ⊢
       exact matched
-    exact valid.seen part target
+    exact valid.seen notificationDestination target
   refine { safe with
     activeEffect := ?_
     awaitingKey := ?_
@@ -102,22 +102,22 @@ private theorem recordKey_lineage {id : RequestId} (safe : MessageLineage state)
   · intro active present
     rw [stable]
     exact safe.activeEffect active present
-  · intro waited pending part member target stage
+  · intro waited pending notificationDestination member target stage
     rw [stable]
-    exact safe.awaitingKey waited pending part member target stage
-  · intro closing part present target
+    exact safe.awaitingKey waited pending notificationDestination member target stage
+  · intro closing notificationDestination present target
     rw [stable]
-    exact safe.closingSeen closing part present target
+    exact safe.closingSeen closing notificationDestination present target
   · intro enter present
     rw [stable]
     exact safe.enterSeen enter present
-  · intro logged member part target
+  · intro logged member notificationDestination target
     change logged ∈ state.writes ++ [record] at member
     rcases List.mem_append.mp member with old | appended
-    · exact safe.messageWriteOrder logged old part target
+    · exact safe.messageWriteOrder logged old notificationDestination target
     · have same := List.mem_singleton.mp appended
       subst logged
-      exact valid.ordered part target
+      exact valid.ordered notificationDestination target
 
 private theorem closer_resumption (closing : Closing) (write : WriteRequest) (result : WriteResult)
     (resumed : closing.advance write result = .ok (.resume next)) :
@@ -138,11 +138,11 @@ private theorem resumeClosing_lineage (safe : MessageLineage state)
     (previous : state.closing = some closing) (target : next.target = closing.target)
     (attempt : next.attempt = closing.attempt) : MessageLineage { state with closing := some next } := by
   refine { safe with closingSeen := ?_ }
-  intro installed part present addressed
+  intro installed notificationDestination present addressed
   change some next = some installed at present
   have selected := Option.some.inj present
   subst installed
-  exact attempt.symm ▸ safe.closingSeen closing part previous (target.symm.trans addressed)
+  exact attempt.symm ▸ safe.closingSeen closing notificationDestination previous (target.symm.trans addressed)
 
 theorem resolveClosing_lineage {id : RequestId} (safe : MessageLineage state) (installed : state.closing = some closing)
     (valid : KeyReplyLineage state id write) (turn : Turn) (result : WriteResult) :
@@ -190,8 +190,8 @@ theorem resolveEnter_lineage {id : RequestId} (safe : MessageLineage state) (val
 
 private theorem requestKey_lineage (safe : MessageLineage state)
     (stage : write.stage = .closePaste ∨ write.stage = .submit)
-    (seen : ∀ part, write.target = .message part →
-      state.previewSeen part state.requestChannel write.attempt = true)
+    (seen : ∀ notificationDestination, write.target = .message notificationDestination →
+      state.previewSeen notificationDestination state.requestChannel write.attempt = true)
     (turn : Turn) (due : Due := ⟨false, false⟩) :
     MessageLineage (request state turn (.ptyWrite write) (due := due)).state := by
   let sent := request state turn (.ptyWrite write) (due := due)
@@ -218,43 +218,43 @@ private theorem requestKey_lineage (safe : MessageLineage state)
     awaitingStage := ?_
     singleLiteral := ?_
     messageWriteOrder := ?_ }
-  · intro id pending part member target literal
+  · intro id pending notificationDestination member target literal
     obtain ⟨active, installed, authority, channel, pinned⟩ :=
-      safe.awaitingLiteral id pending part (literalOld member literal) target literal
+      safe.awaitingLiteral id pending notificationDestination (literalOld member literal) target literal
     exact ⟨active, installed, request_preserves_literalAuthority state turn (.ptyWrite write) none id active authority,
       channel, pinned⟩
-  · intro id pending part member target keyStage
+  · intro id pending notificationDestination member target keyStage
     rcases source member with prior | ⟨sameId, sameWrite⟩
-    · exact safe.awaitingKey id pending part prior target keyStage
+    · exact safe.awaitingKey id pending notificationDestination prior target keyStage
     · subst id pending
-      exact seen part target
-  · intro id pending part member target
+      exact seen notificationDestination target
+  · intro id pending notificationDestination member target
     rcases source member with prior | ⟨sameId, sameWrite⟩
-    · obtain ⟨attempt, channel, occurrence⟩ := safe.awaitingOrder id pending part prior target
+    · obtain ⟨attempt, channel, occurrence⟩ := safe.awaitingOrder id pending notificationDestination prior target
       exact ⟨attempt, channel, Nat.lt_succ_of_lt occurrence⟩
     · subst id pending
-      exact ⟨safe.previewAttempt_le (seen part target), rfl, Nat.lt_succ_self _⟩
-  · intro id pending part member target
+      exact ⟨safe.previewAttempt_le (seen notificationDestination target), rfl, Nat.lt_succ_self _⟩
+  · intro id pending notificationDestination member target
     rcases source member with prior | ⟨_, sameWrite⟩
-    · exact safe.awaitingStage id pending part prior target
+    · exact safe.awaitingStage id pending notificationDestination prior target
     · subst pending
       exact .inr stage
-  · intro id prior otherId other part otherPart member otherMember target otherTarget literal otherLiteral
-    exact safe.singleLiteral id prior otherId other part otherPart (literalOld member literal)
+  · intro id prior otherId other notificationDestination otherDestination member otherMember target otherTarget literal otherLiteral
+    exact safe.singleLiteral id prior otherId other notificationDestination otherDestination (literalOld member literal)
       (literalOld otherMember otherLiteral) target otherTarget literal otherLiteral
-  · intro record member part target
-    obtain ⟨attempt, earlier⟩ := safe.messageWriteOrder record member part target
+  · intro record member notificationDestination target
+    obtain ⟨attempt, earlier⟩ := safe.messageWriteOrder record member notificationDestination target
     rcases earlier with previous | ⟨channel, occurrence⟩
     · exact ⟨attempt, .inl previous⟩
     · exact ⟨attempt, .inr ⟨channel, Nat.lt_succ_of_lt occurrence⟩⟩
 
 private theorem requestKey_reply (safe : MessageLineage state)
-    (seen : ∀ part, write.target = .message part →
-      state.previewSeen part state.requestChannel write.attempt = true) (turn : Turn)
+    (seen : ∀ notificationDestination, write.target = .message notificationDestination →
+      state.previewSeen notificationDestination state.requestChannel write.attempt = true) (turn : Turn)
     (due : Due := ⟨false, false⟩) :
     KeyReplyLineage (request state turn (.ptyWrite write) (due := due)).state
       (request state turn (.ptyWrite write) (due := due)).id write := by
-  exact ⟨seen, fun part target => ⟨safe.previewAttempt_le (seen part target),
+  exact ⟨seen, fun notificationDestination target => ⟨safe.previewAttempt_le (seen notificationDestination target),
     .inr ⟨rfl, Nat.lt_succ_self _⟩⟩⟩
 
 theorem abandonKey_lineage {id : RequestId} (safe : MessageLineage state)
@@ -265,7 +265,7 @@ theorem abandonKey_lineage {id : RequestId} (safe : MessageLineage state)
   have journaled : MessageLineage (journal state logged.1 turn (.write logged.2)) :=
     { recorded with frozenValid := recorded.frozenValid }
   cases target : write.target with
-  | message part =>
+  | message notificationDestination =>
     rw [abandonOutstandingStep_message_key turn state id write target notLiteral]
     exact journaled
   | ordinary | human | permission => simpa only [abandonOutstandingStep, target] using recorded
@@ -281,19 +281,19 @@ private theorem closer_request_fields {closing : Closing} {now : Nat} {write : W
 
 private theorem MessageLineage.closerSeen (safe : MessageLineage state)
     (installed : state.closing = some closing) (requested : closing.request now = some write) :
-    ∀ part, write.target = .message part → state.previewSeen part state.requestChannel write.attempt = true := by
+    ∀ notificationDestination, write.target = .message notificationDestination → state.previewSeen notificationDestination state.requestChannel write.attempt = true := by
   obtain ⟨target, _, attempt⟩ := closer_request_fields requested
-  intro part addressed
+  intro notificationDestination addressed
   rw [attempt]
-  exact safe.closingSeen closing part installed (target.symm.trans addressed)
+  exact safe.closingSeen closing notificationDestination installed (target.symm.trans addressed)
 
 private theorem MessageLineage.submitSeen (safe : MessageLineage state)
     (installed : state.enter = some authority) :
-    ∀ part, (enterProjectionRequest state authority).target = .message part →
-      state.previewSeen part state.requestChannel (enterProjectionRequest state authority).attempt = true := by
-  intro part target
-  have same : authority.part = part := WriteTarget.message.inj target
-  subst part
+    ∀ notificationDestination, (enterProjectionRequest state authority).target = .message notificationDestination →
+      state.previewSeen notificationDestination state.requestChannel (enterProjectionRequest state authority).attempt = true := by
+  intro notificationDestination target
+  have same : authority.target = notificationDestination := WriteTarget.message.inj target
+  subst notificationDestination
   exact safe.enterSeen authority installed
 
 theorem serviceClosing_lineage (safe : MessageLineage state) (turn : Turn) :

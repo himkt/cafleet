@@ -58,8 +58,6 @@ structure MessageRow where
   status : String
   statusTimestamp : String
   text : String
-  previewTotal : Int := 0
-  previewWritten : Int := 0
   previewReservedAt : Option String := none
   deriving DecidableEq, Repr
 
@@ -84,7 +82,6 @@ structure MemberRow where
   id : Int
   fleet : Int
   name : String
-  description : String
   registeredAt : String
   status : String := "active"
   deriving DecidableEq, Repr
@@ -289,9 +286,7 @@ def MessageRow.publicValues (row : MessageRow) : List Value :=
   return message
 
 def previewConstraint (row : MessageRow) : Bool :=
-  decide (0 ≤ row.previewWritten ∧ row.previewWritten ≤ row.previewTotal) &&
-    (decide (0 < row.previewTotal) == row.previewReservedAt.isSome) &&
-    (row.previewTotal == 0 || row.status == "queued")
+  row.previewReservedAt.isNone || row.status == "queued"
 
 def decodeFleet (row : FleetRow) : Except Error Fleet := do
   let some director := row.director | throw (.wrongType "fleets.director_member_id")

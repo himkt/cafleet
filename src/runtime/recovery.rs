@@ -977,26 +977,13 @@ mod tests {
         let reservation = broker::PreviewReservation {
             recipient: run.member_id,
             message_id: head,
-            total: 2,
-            written: 0,
         };
         reservation.reserve(&tx, NOW).unwrap();
-        reservation
-            .complete(&tx, NOW, "2026-10-26T20:00:02.000000+00:00")
-            .unwrap();
         tx.commit().unwrap();
 
         let reader = Connection::open(conn.path().unwrap()).unwrap();
-        let counters = || {
-            reader
-                .query_row(
-                    "SELECT preview_total,preview_written,preview_reserved_at FROM messages WHERE message_id=?1",
-                    [head],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<String>>(2)?)),
-                )
-                .unwrap()
-        };
-        assert_eq!(counters(), (2, 1, Some(NOW.into())));
+        let reserved_at = || crate::runtime::preview::test_support::reservation(&reader, head);
+        assert_eq!(reserved_at(), Some(NOW.into()));
         let before = rows(conn);
         let mut host = new_host();
         let report = case.recover(&mut host).unwrap();
@@ -1011,7 +998,7 @@ mod tests {
         expected_head.status = broker::MessageStatus::Uncertain;
         expected_head.status_timestamp = NOW.into();
         assert_eq!(broker::get_message(&reader, head).unwrap(), expected_head);
-        assert_eq!(counters(), (0, 0, None));
+        assert_eq!(reserved_at(), None);
         assert_eq!(
             broker::oldest_queued_message(&reader, run.member_id).unwrap(),
             Some(next)

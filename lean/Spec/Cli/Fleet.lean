@@ -546,8 +546,7 @@ private def createdOutput (created : Broker.CreatedFleet) (json : Bool) : Format
     .json (.obj [("fleet_id", .num (Lean.JsonNumber.fromInt fleet.id)),
       ("name", .str fleet.name), ("created_at", .str fleet.createdAt),
       ("director", .obj [("member_id", .num (Lean.JsonNumber.fromInt director.id)),
-        ("name", .str director.name), ("description", .str director.description),
-        ("status", .str director.status), ("registered_at", .str director.registeredAt),
+        ("name", .str director.name), ("registered_at", .str director.registeredAt),
         ("kind", .str "director"), ("placement", placed), ("runtime", .null)])])
 
 def create (host : CommonHost) (evidence : CreateEvidence) (inv : Invocation) : Execution Nat := do
@@ -1009,14 +1008,6 @@ def delete (host : CommonHost) (evidence : Option DeleteEvidence) (inv : Invocat
   Cli.emit host output
   return 0
 
-def showResult (fleet : Storage.Fleet) (json : Bool) : Formatting.Result :=
-  if json then .json (.obj [("fleet_id", .num (Lean.JsonNumber.fromInt fleet.id)),
-      ("name", .str fleet.name), ("created_at", .str fleet.createdAt),
-      ("deleted_at", fleet.deletedAt.map Wire.Value.str |>.getD .null),
-      ("director_member_id", .num (Lean.JsonNumber.fromInt fleet.director))])
-  else .text (s!"fleet_id: {fleet.id}\nname: {fleet.name}\ncreated_at: {fleet.createdAt}" ++
-    (fleet.deletedAt.map (fun timestamp => s!"\ndeleted_at: {timestamp}") |>.getD ""))
-
 def listResult (fleets : List Broker.FleetSummary) (json : Bool) : Formatting.Result :=
   if json then .json (.arr (fleets.map fun row =>
     .obj [("fleet_id", .num (Lean.JsonNumber.fromInt row.fleet.id)),
@@ -1046,17 +1037,11 @@ def execute (host : CommonHost) (evidence : Evidence) (inv : Invocation) : Execu
     let rows ← brokerResult (Broker.listFleets (← get).storage)
     Cli.emit host (listResult rows (inv.flag "--json"))
     return 0
-  | .fleetShow =>
-    let id ← inv.requiredInteger "<FLEET_ID>"
-    Cli.request "read fleet" [toString id]
-    let row ← brokerResult (Broker.requireFleet (← get).storage id)
-    Cli.emit host (showResult row (inv.flag "--json"))
-    return 0
   | _ => throw (Failure.missingEvidence "a fleet command")
 
 attribute [spec_entry] ancestry linuxProcess linuxNested linuxEntry macParent macArgv macLogin observedProcess
   sharedAncestor sharedRefusal verifyCaller discoverMux
-  discover launchExecutable childStatus attachRelay relay launch namingDiagnostic create delete showResult listResult execute
+  discover launchExecutable childStatus attachRelay relay launch namingDiagnostic create delete listResult execute
 
 end Cli.Fleet
 
@@ -1064,4 +1049,4 @@ attribute [guide_entry] Cli.Fleet.namingDiagnostic Cli.Fleet.create Cli.Fleet.at
   Cli.Fleet.launchExecutable Cli.Fleet.childStatus Cli.Fleet.relay Cli.Fleet.launch
   Cli.Fleet.discoverMux Cli.Fleet.observedProcess Cli.Fleet.macLogin Cli.Fleet.macArgv
   Cli.Fleet.verifyCaller Cli.Fleet.execute Cli.Fleet.discover Cli.Fleet.listResult
-  Cli.Fleet.showResult Cli.Fleet.delete
+  Cli.Fleet.delete

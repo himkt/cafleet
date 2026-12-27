@@ -144,7 +144,7 @@ private theorem enterFrontier (safe : Frontier state) : Frontier (serviceEnter s
     | split
 
 private theorem completeFrontier (safe : Frontier state) :
-    Frontier (completeNotification state turn active part).1 := by
+    Frontier (completeNotification state turn active notificationDestination).1 := by
   unfold completeNotification
   dsimp only
   split
@@ -162,11 +162,6 @@ private theorem stopFrontier (safe : Frontier state) :
   · rw [ite_eq_left retired]
     exact safe.same rfl rfl rfl (Nat.le_refl _)
   rw [ite_eq_right retired]
-  by_cases written :
-      (!(unknown || active.effective) && decide (active.reservation.written > 0)) = true
-  · rw [ite_eq_left written]
-    exact safe.same rfl rfl rfl (Nat.le_refl _)
-  rw [ite_eq_right written]
   by_cases missing : ((unknown || active.effective) &&
       (if unknown || active.effective then active.attemptedAt else none).isNone) = true
   · rw [ite_eq_left missing]
@@ -189,7 +184,7 @@ private theorem stopFrontier (safe : Frontier state) :
   have occupied (next : State) (valid : Frontier next) :
       Frontier (if unknown || active.effective then
         match active.write.target with
-        | .message part => { next with occupied := some {part}, enter := none }
+        | .message notificationDestination => { next with occupied := some { target := notificationDestination }, enter := none }
         | _ => next
         else next) := by
     split
@@ -258,9 +253,9 @@ private theorem advanceFrontier (safe : Frontier state) :
         apply Frontier.request
         exact safe.same rfl rfl rfl (Nat.le_refl _)
 
-private theorem partFrontier {insertion : String} (safe : Frontier state) :
-    Frontier (startPart state turn frozen insertion).1 := by
-  unfold startPart
+private theorem literalFrontier {insertion : String} (safe : Frontier state) :
+    Frontier (startLiteral state turn frozen insertion).1 := by
+  unfold startLiteral
   apply advanceFrontier
   exact safe.same rfl rfl rfl (Nat.le_refl _)
 
@@ -279,9 +274,9 @@ private theorem startFrontier (safe : Frontier state) :
       exact safe.channel
   repeat' first
     | exact safe.same rfl rfl rfl (Nat.le_refl _)
-    | exact partFrontier safe
+    | exact literalFrontier safe
     | exact reserved _ rfl rfl rfl rfl
-    | (apply partFrontier; exact reserved _ rfl rfl rfl rfl)
+    | (apply literalFrontier; exact reserved _ rfl rfl rfl rfl)
     | split
 
 private theorem lateFrontier (safe : Frontier state) :
@@ -465,7 +460,7 @@ private theorem prepareFrontier (safe : Frontier state) : Frontier (prepareInbox
     · exact drainedSafe
     · exact beginStatusFrontier drainedSafe
   let status := (beginInboxStatus drained.1 turn).1
-  let scheduled := schedule status.deadlines (status.occupied.map (·.part)) turn.now turn.service
+  let scheduled := schedule status.deadlines (status.occupied.map (·.target)) turn.now turn.service
   let prepared := { status with deadlines := scheduled.2 }
   let editor := inspectEditor prepared
   let inspected := inspectOccupied prepared scheduled.1 editor

@@ -155,9 +155,7 @@ pub(crate) struct MemberRecord {
     pub(crate) member_id: i64,
     pub(crate) fleet_id: i64,
     pub(crate) name: String,
-    pub(crate) description: String,
     pub(crate) registered_at: String,
-    pub(crate) status: MemberStatus,
     pub(crate) kind: MemberKind,
     pub(crate) placement: Placement,
     pub(crate) runtime: Option<crate::broker::runtime::RuntimeSnapshot>,
@@ -168,7 +166,6 @@ pub(crate) struct MemberActivity {
     pub(crate) member: MemberRecord,
     pub(crate) last_sent: Option<String>,
     pub(crate) last_recv: Option<String>,
-    pub(crate) idle: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

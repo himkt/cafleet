@@ -2594,7 +2594,7 @@ impl InputCoordinator {
     }
 
     fn message_blocks_explicit(&self) -> bool {
-        self.marker.busy() || self.delivery.has_owner()
+        self.marker.busy()
     }
 
     #[cfg(test)]
@@ -2619,7 +2619,6 @@ impl InputCoordinator {
             || !Self::preview_observation_eligible(observation)
         {
             self.marker.invalidate_chat();
-            self.delivery.clear_planning();
         }
     }
 
@@ -2632,7 +2631,6 @@ impl InputCoordinator {
         let observe = self.marker.busy() || allow_stage && self.can_stage_message();
         if !observe {
             self.marker.invalidate_chat();
-            self.delivery.clear_planning();
         }
         observe
     }
@@ -2646,7 +2644,7 @@ impl InputCoordinator {
     }
 
     fn can_stage_message(&self) -> bool {
-        self.can_enter_message() && (self.delivery.has_owner() || self.queue.is_empty())
+        self.can_enter_message() && self.queue.is_empty()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2669,7 +2667,6 @@ impl InputCoordinator {
         self.marker.track(transport);
         if halted() || !Self::preview_observation_eligible(observation) {
             self.marker.invalidate_chat();
-            self.delivery.clear_planning();
             return Ok(());
         }
         let preview = Preview::inspect(

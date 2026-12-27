@@ -74,10 +74,10 @@ namespace Runner
       exact finishes active write preview
     · exact stopNotification_notificationLive _ _ _ _
 
-private theorem startPart_notificationLive (state : State) (turn : Turn) (frozen : FrozenNotification)
+private theorem startLiteral_notificationLive (state : State) (turn : Turn) (frozen : FrozenNotification)
     (insertion : String) (running : state.status = .running) (unfenced : state.fenced = false)
-    (closing : state.closing = none) : NotificationLive (startPart state turn frozen insertion).1 := by
-  unfold startPart
+    (closing : state.closing = none) : NotificationLive (startLiteral state turn frozen insertion).1 := by
+  unfold startLiteral
   apply advanceNotification_notificationLive
   · rfl
   · exact fun _ _ => ⟨running, unfenced, closing⟩
@@ -97,7 +97,7 @@ private theorem startPart_notificationLive (state : State) (turn : Turn) (frozen
     repeat' first
       | exact live.frame rfl rfl rfl rfl
       | exact NotificationLive.empty rfl
-      | exact startPart_notificationLive _ _ _ _ running unfenced closing
+      | exact startLiteral_notificationLive _ _ _ _ running unfenced closing
       | split
 
 end Runner

@@ -2,13 +2,13 @@ import Spec.Runner.Message.TargetsCore
 
 namespace Runner.Message.Targets
 
-theorem completeLocal {active : Notification} {part : MessagePart} {state : State}
-    {key : RecipientKey} {turn : Turn} (safe : At key state) (recipient : part.recipient = key) :
-    At key (completeNotification state turn active part).1 := by
+theorem completeLocal {active : Notification} {notificationDestination : MessageTarget} {state : State}
+    {key : RecipientKey} {turn : Turn} (safe : At key state) (recipient : notificationDestination.key = key) :
+    At key (completeNotification state turn active notificationDestination).1 := by
   let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
-  let enter := notificationEnterAuthority state active part
+  let enter := notificationEnterAuthority state active notificationDestination
   let installed := journal state
-    {state with pending := some pending, notification := none, occupied := some {part}, enter}
+    {state with pending := some pending, notification := none, occupied := some { target := notificationDestination }, enter}
     turn (.complete pending)
   have installedLocal : At key installed := by
     refine ⟨safe.awaiting, safe.closing, (by intro _ impossible; cases impossible), ?_, ?_,
@@ -16,8 +16,8 @@ theorem completeLocal {active : Notification} {part : MessagePart} {state : Stat
     · intro authority present
       change enter = some authority at present
       simpa [(notificationEnterAuthority_fields present).1] using recipient
-    · intro partInSlot present
-      change some ({part} : Occupied) = some partInSlot at present
+    · intro occupiedNotification present
+      change some ({ target := notificationDestination } : Occupied) = some occupiedNotification at present
       cases present
       exact recipient
   let sent := request installed turn (.account pending 0)
@@ -51,10 +51,6 @@ theorem stopLocal {active : Notification} {state : State} {key : RecipientKey}
   · rw [ite_eq_left unowned]
     exact fenceLocal (state := state) (owner := state.scenario.owner) safe
   rw [ite_eq_right unowned]
-  by_cases retained : (!(unknown || active.effective) && decide (active.reservation.written > 0)) = true
-  · rw [ite_eq_left retained]
-    exact withNoNotification safe
-  rw [ite_eq_right retained]
   by_cases missing : ((unknown || active.effective) &&
       (if unknown || active.effective then active.attemptedAt else none).isNone) = true
   · rw [ite_eq_left missing]
@@ -80,12 +76,12 @@ theorem stopLocal {active : Notification} {state : State} {key : RecipientKey}
   have occupiedStable (next : State) (stable : At key next) :
       At key (if unknown || active.effective then
         match active.write.target with
-        | .message part => {next with occupied := some {part}, enter := none}
+        | .message notificationDestination => {next with occupied := some { target := notificationDestination }, enter := none}
         | _ => next
         else next) := by
     split
     · split
-      · rename_i part target
+      · rename_i notificationDestination target
         exact withOccupied stable (by simpa only [target, TargetLocal] using activeSafe)
       · exact stable
     · exact stable
@@ -157,7 +153,7 @@ theorem resolveNotificationLocal {key : RecipientKey} {state : State} {turn : Tu
     have preserved : At key staged :=
       journalLocal (withNotification (state := logged.1) (active := updated) written nextSafe)
     cases target : write.target
-    case message part =>
+    case message notificationDestination =>
       exact completeLocal (state := staged) preserved (by simpa only [target, TargetLocal] using writeSafe)
     all_goals exact preserved
   · let updated := {active with effective := active.effective || logged.2.possiblyEffective}

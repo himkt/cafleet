@@ -10,7 +10,7 @@ For command authority and procedures, see [Member](SKILL.md#member) and the [Dir
 | `doctor` | Diagnose multiplexer, database and agent assets | — | yes |
 | `launch` | Run a command in an interactive PTY inside tmux or herdr | `COMMAND` after `--` | no |
 | `fleet create` | Register the calling Director atomically | — | yes |
-| `fleet list` / `fleet show` | Read fleet registry | `FLEET_ID` for show | yes |
+| `fleet list` | List active fleets | — | yes |
 | `fleet delete` | End a fleet's ordinary members, then deregister the fleet | `FLEET_ID` | yes |
 | `member create` | Register and spawn an independent agent | `--fleet-id` relationship | yes |
 | `member delete` | Kill its owned pane and deregister | `MEMBER_ID` | yes |
@@ -60,16 +60,15 @@ Text output truncates message bodies at 200 codepoints; `--json` returns compact
 | Message | `message_id,from_member_id,to_member_id,created_at,status_state,status_timestamp,text`; `message send` and `message show` return this record under the `message` key |
 | Fleet create | `fleet_id,name,created_at,director` |
 | Fleet list | Array of `fleet_id,name,created_at,director_member_id,member_count`; active members include the Director |
-| Fleet show | `fleet_id,name,created_at,deleted_at,director_member_id`; `deleted_at` is nullable |
 | Fleet delete | `fleet_id,deregistered_count,members` |
 | Member delete | `member_id,pane_status` |
-| Member capture | `member_id,pane_id,lines,content,captured_at,content_sha256` |
+| Member capture | `member_id,pane_id,lines,content,captured_at` |
 
 ### Member list output
 
-Roster rows are sorted by ascending `member_id`. Fields are `member_id,name,kind,placement,last_sent,last_recv,idle`. Kind is `director` or `member`; activity may be null. The ordered placement keys are `backend,mux_session,mux_window_id,mux_window_name,window_ordinal,column_side,mux_pane_id,coding_agent,created_at`. Pending placement has null `mux_window_id`, `mux_window_name` and `mux_pane_id`. `column_side` is `left` or `right`. Managed windows use `cafleet-<fleet_id>-<ordinal>`, with ordinal `0` for the Director.
+Roster rows are sorted by ascending `member_id`. Fields are `member_id,name,kind,placement,last_sent,last_recv`. Kind is `director` or `member`. Each activity timestamp is the maximum stored creation time in its direction across all message states, or null for an empty history. Invalid selected timestamps fail before output. The ordered placement keys are `backend,mux_session,mux_window_id,mux_window_name,window_ordinal,column_side,mux_pane_id,coding_agent,created_at`. Pending placement has null `mux_window_id`, `mux_window_name` and `mux_pane_id`. `column_side` is `left` or `right`. Managed windows use `cafleet-<fleet_id>-<ordinal>`, with ordinal `0` for the Director.
 
-Text prints `N members:` or `1 member:`, then columns `member_id name kind backend window pane_id idle` with the coding agent under `backend`. Pending placement prints `(pending)`; absent activity prints `-`. An empty roster prints only `0 members.`.
+Text prints `N members:` or `1 member:`, then columns `member_id name kind backend window pane_id` with the coding agent under `backend`. Pending placement prints `(pending)`. An empty roster prints only `0 members.`.
 
 ## `permissions.allow` coverage
 
@@ -92,7 +91,7 @@ The CLI derives `--coding-agent` choices for `fleet create`, `member create` and
 
 Registration renames the Director's window or tab to `cafleet-<fleet_id>-0`, verifies the name and pane location, then commits. The rename and both verification calls share five seconds. A naming, verification or registration failure exits 1 with no success payload, even under `--json`, and rolls back. Its diagnostic names the attempted IDs and cause and says the terminal name may have changed. Inspect with `fleet list` and explicit-server multiplexer commands.
 
-`cafleet fleet list [--json]` reads the registry. `cafleet fleet show FLEET_ID [--json]` includes deleted fleets; unknown IDs give `fleet 'X' not found.`, exit 1.
+`cafleet fleet list [--json]` lists active fleets and their Directors.
 
 `cafleet fleet delete FLEET_ID [--json]` deletes active ordinary members through member deletion, then deregisters the remaining members and the fleet, retaining messages and the Director pane. It is idempotent; a rerun resumes partial cleanup.
 
@@ -109,7 +108,7 @@ Each failure exits 1; only a member that cannot be ended leaves earlier members 
 
 ### `message send`
 
-`cafleet message send --from-member-id ID --to-member-id ID (TEXT | --file PATH) [--json]` persists one delivery and returns the ID in the text header or `message.message_id`. A pre-commit storage failure exits 1. Every send starts `queued`, including self-sends. The recipient's PTY loop processes queued messages oldest first. The row stays `queued` through intermediate parts and changes to `sent` when accounting commits for the last complete part. The PTY resumes a short write at the first unwritten byte while safe. When an interrupted write cannot continue safely, CAFleet attempts to settle it as `uncertain` and disarms Enter and automatic retries for that row. See [Message delivery](#message-delivery) for exceptional states.
+`cafleet message send --from-member-id ID --to-member-id ID (TEXT | --file PATH) [--json]` persists one delivery and returns the ID in the text header or `message.message_id`. A pre-commit storage failure exits 1. Every send starts `queued`, including self-sends. The recipient's PTY loop processes queued messages oldest first. The row changes to `sent` when CAFleet records the complete notification write. Check the native transcript for submission. The PTY resumes a short write at the first unwritten byte while safe. When an interrupted write cannot continue safely, CAFleet attempts to settle it as `uncertain` and disarms Enter and automatic retries for that row. See [Message delivery](#message-delivery) for exceptional states.
 
 ### `message show`
 
@@ -121,10 +120,10 @@ Each failure exits 1; only a member that cannot be ended leaves earlier members 
 
 ```text
 [cafleet #ID from #SENDER] resume your work if something was running | body: BODY
-[cafleet #ID from #SENDER] resume your work if something was running | part: CHUNK [i/n]
+[cafleet #ID from #SENDER] resume your work if something was running | fetch
 ```
 
-The first form carries the complete rendered body. Newlines display as `⏎`, tabs as `␉`, other C0/DEL controls as `\xNN` and trailing whitespace as visible escapes. Each insertion includes at most 512 Unicode scalars counting the prefix and numbering. CAFleet splits the rendered text into smaller parts to fit the live editor and framing limits. Numbers start at 1 and repeat the same total. If the smallest part or the next fixed part cannot fit, enlarge the pane.
+The first form carries the complete rendered body. Newlines display as `⏎`, tabs as `␉`, other C0/DEL controls as `\xNN` and trailing whitespace as visible escapes. The entire notification must fit the editor, framing limits and 512 Unicode scalars. When the body exceeds a limit, `fetch` requests immediate lookup by the header ID in the original database. Enlarge the pane if the reference cannot fit.
 
 ### Director previews
 
@@ -132,15 +131,15 @@ The [launched](#launch) Director checks for pending messages oldest first every 
 
 ### Automatic submission
 
-Both roles stage one part at a time in fresh, verified empty chat. After the completed write is recorded, Enter requires a fresh match for that part, including its leading IDs and logical text or recognized paste representation. A resize requires fresh output. A proven zero-byte Enter permits one retry under the same checks.
+Both roles stage one notification at a time in fresh, verified empty chat. After the completed write is recorded, Enter requires a fresh match for that notification, including its leading IDs and logical text or recognized paste representation. A resize requires fresh output. A proven zero-byte Enter permits one retry under the same checks.
 
-Typing, paste, editor-affecting pointer input or a confirmed text conflict disarms automatic Enter for that part, even if the original returns. Follow [Director wake](director.md#director-wake) for manual recovery.
+Typing, paste, editor-affecting pointer input or a confirmed text conflict disarms automatic Enter for that notification, even if the original returns. Follow [Director wake](director.md#director-wake) for manual recovery.
 
-After a qualifying submit, the first eligible inspection that sees fresh, verified empty chat releases the slot. CAFleet can stage the next part on that turn, or select a new message after the final part clears. If admission is held or the queue is empty, the next opportunity is the regular inbox check.
+The slot is free once CAFleet has recorded the write and observed fresh, verified empty chat after a qualifying submit. CAFleet can select another message on that turn if no explicit input is waiting. If admission is held or the queue is empty, the next opportunity is the regular inbox check.
 
-During pending accounting, the same PTY owner retries the database update on regular delivery turns. Manual input continues and automatic Enter stays disarmed. CAFleet retains verified manual submission and clearance across commit or fence. After a commit, any intervening manual submit keeps Enter disarmed. The recorder sets `sent` on the final commit, and the native transcript supplies separate submission evidence.
+While accounting is pending, the same PTY owner retries the database update on regular delivery turns. Manual input continues and automatic Enter stays disarmed. If CAFleet verifies manual submission and clearance while waiting, the commit releases the slot without another Enter.
 
-Earlier [explicit input](#delivery-reporting) takes priority over new previews. Later prompt and exec requests wait for the last part to clear. Reconcile uncertain explicit input, and wait for fresh, verified empty chat after any possible explicit literal write before preview admission.
+Earlier [explicit input](#delivery-reporting) takes priority over new previews. Later prompt and exec requests wait for the notification to clear. Reconcile uncertain explicit input, and wait for fresh, verified empty chat after any possible explicit literal write before preview admission.
 
 ## Member commands
 
@@ -148,9 +147,9 @@ Pane operations require active placement. Individual deletion protects the Direc
 
 ### `member create`
 
-`cafleet member create --fleet-id ID --name NAME --description DESCRIPTION [--coding-agent AGENT] [--model MODEL] [--permission-mode MODE] [--effort LEVEL] (PROMPT | --file PATH) [--json]`
+`cafleet member create --fleet-id ID --name NAME [--coding-agent AGENT] [--model MODEL] [--permission-mode MODE] [--effort LEVEL] (PROMPT | --file PATH) [--json]`
 
-Registers and spawns under the fleet's Director; an omitted backend inherits the Director's placement backend. Description is one sentence. Each member pane is named `<member_id> - <name>`, such as `12 - drafter`; `member list` `window` and `pane_id` locate it. `--model` forwards to the native CLI: OpenCode requires `<provider-id>/<model-id>`.
+Registers and spawns under the fleet's Director; an omitted backend inherits the Director's placement backend. Each member pane is named `<member_id> - <name>`, such as `12 - drafter`; `member list` `window` and `pane_id` locate it. `--model` forwards to the native CLI: OpenCode requires `<provider-id>/<model-id>`.
 
 Resolve permission modes, their `auto` or `manual` classes, defaults and supported `{effort_levels}` from the selected [backend's Runtime bindings and notes](coding-agents.md). An invalid permission selection exits 2 with `--permission-mode for BACKEND must be one of CHOICES (got 'VALUE')`.
 
@@ -203,7 +202,7 @@ Text output is `Member deleted.`, `  member_id: <member-id>` and `  pane_id:   <
 
 ### `member show`
 
-`cafleet member show MEMBER_ID [--json]` reads any active member, Director included, without a multiplexer. Text is `ID NAME STATUS window=WINDOW`, then the runtime line for an ordinary member. For a `running` or `degraded` run it probes runner health (1 s deadline) into the runtime object (§ Runtime presentation); a failed probe still exits 0.
+`cafleet member show MEMBER_ID [--json]` reads any active member, Director included, without a multiplexer. Text is `ID NAME window=WINDOW`, then the runtime line for an ordinary member. For a `running` or `degraded` run it probes runner health (1 s deadline) into the runtime object (§ Runtime presentation); a failed probe still exits 0.
 
 ### `member prompt`
 
@@ -211,7 +210,7 @@ Text output is `Member deleted.`, `  member_id: <member-id>` and `  pane_id:   <
 
 ### `member exec`
 
-`cafleet member exec MEMBER_ID --from-member-id DIRECTOR_ID (COMMAND | --file PATH) [--json]` accepts UTF-8 stdin as `--file -` and strips at most one final LF/CRLF from a file or stdin body. A blank line or any C0/DEL control gives `command must be one non-empty line without control characters.`, exit 2. A one-line script invocation can carry multiline work. The runner submits `! ` plus the command. The host owns cwd, environment, permissions, output and exit. JSON fields are `member_id,pane_id,coding_agent,command,dispatched,input_id,delivery`, with `dispatched=false` when queued. Follow [Director-side dispatch](director.md#director-side-dispatch) after native completion.
+`cafleet member exec MEMBER_ID --from-member-id DIRECTOR_ID (COMMAND | --file PATH) [--json]` accepts UTF-8 stdin as `--file -` and strips at most one final LF/CRLF from a file or stdin body. A blank line or any C0/DEL control gives `command must be one non-empty line without control characters.`, exit 2. A one-line script invocation can carry multiline work. The runner submits `! ` plus the command. The host owns cwd, environment, permissions, output and exit. JSON fields are `member_id,pane_id,coding_agent,command,input_id,delivery`. Read `delivery.status` for `submitted` or `queued`. Follow [Director-side dispatch](director.md#director-side-dispatch) after native completion.
 
 See [Delivery reporting](#delivery-reporting) for prompt and exec outcomes and [Director recovery](director.md#reconcile-generated-input) before retrying.
 
@@ -246,7 +245,7 @@ For request-bound decisions use [permission respond](#permission-respond).
 
 ### `member capture`
 
-`cafleet member capture MEMBER_ID [--lines N] [--ansi] [--json]` reads trailing lines (default 20, at least 1) without the input lock; a failure of the capture call, `--lines 0` included, exits 1 with `Error: capture failed: <cause>`, while a missing multiplexer (`tmux binary not found on PATH`) keeps its own error; `--ansi` preserves escapes, otherwise redraws and escapes are cleaned. Pending placement fails. `captured_at` stamps the read; `content_sha256` hashes the emitted `content`.
+`cafleet member capture MEMBER_ID [--lines N] [--ansi] [--json]` reads trailing lines (default 20, at least 1) without the input lock; a failure of the capture call, `--lines 0` included, exits 1 with `Error: capture failed: <cause>`, while a missing multiplexer (`tmux binary not found on PATH`) keeps its own error; `--ansi` preserves escapes, otherwise redraws and escapes are cleaned. Pending placement fails. `captured_at` stamps the read.
 
 ## Pane input and previews
 
@@ -260,7 +259,7 @@ Keys accept printable ASCII U+0021–U+007E, `Space`, `Escape`, `Enter`, `Tab`, 
 
 ### Runtime presentation
 
-Create and show include `member_id,name,registered_at,placement,runtime`; show adds `description,status,kind`. `runtime` is null for the root Director. Runtime fields cover identity (`run_id,resolved_mode,owner_epoch`), state (`status,last_health_at,current_interaction_id`), ownership (`owner_kind,owner_pid,owner_start_identity,runner_pid,runner_start_identity,child_pid,child_start_identity`) and `unresolved_input_ids` in ascending input-ID order. The list includes `ready` only when `deferred_at` is set and the runner owns the queued input. It also includes `in_progress` and `uncertain`, which need Director reconciliation, and `accepted`, which remains listed until settlement and requires no Director action. Only member show's probe keys establish live health.
+Create and show include `member_id,name,registered_at,placement,runtime`; show adds `kind` before `placement` and appends `message_delivery`. The Director in `fleet create` has the same keys as member detail through `runtime`. `runtime` is null for the root Director. Runtime fields cover identity (`run_id,resolved_mode,owner_epoch`), state (`status,last_health_at,current_interaction_id`), ownership (`owner_kind,owner_pid,owner_start_identity,runner_pid,runner_start_identity,child_pid,child_start_identity`) and `unresolved_input_ids` in ascending input-ID order. The list includes `ready` only when `deferred_at` is set and the runner owns the queued input. It also includes `in_progress` and `uncertain`, which need Director reconciliation, and `accepted`, which remains listed until settlement and requires no Director action. Only member show's probe keys establish live health.
 
 Member show appends, after `child_start_identity`:
 
@@ -440,7 +439,7 @@ Application errors print to stderr prefixed `Error: `, even with `--json`; struc
 | Any with output | Writing stdout fails other than by broken pipe | `Error: failed to write output: <cause>` |
 | `member create` | The backend binary is missing | `Error: binary <name> not found on PATH` |
 | `member create` | The selected opencode preset is unreadable | `Error: cannot read opencode agent preset at <preset>: <cause>; run 'cafleet setup --coding-agent opencode' first` |
-| `fleet show` / `fleet delete` / `member list` / `member create` | Unknown fleet ID | `Error: fleet '<fleet-id>' not found.` |
+| `fleet delete` / `member list` / `member create` | Unknown fleet ID | `Error: fleet '<fleet-id>' not found.` |
 | `member create` / `member list` / `member show` | Into or of a soft-deleted fleet | `Error: fleet X is deleted` |
 | `member create` / `member list` / `member show` | The fleet's root Director is inactive | `Error: fleet <fleet-id>'s root Director (member <id>) is not active.` |
 | `setup` | `HOME` is unset (read after database preparation) | `Error: HOME is not set` |

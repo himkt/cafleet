@@ -27,7 +27,7 @@ Apply [Receive](SKILL.md#receive) with your Director ID. Keep a host-owned recor
 
 A bound Director receives messages even after the last member exits. Use known-ID lookup on the original database for a missing reply. Check [message delivery](cli.md#message-delivery) for pending accounting or a fence, and follow [Missing replies](https://www.himkt.dev/cafleet/concepts/members#missing-replies) to recover. A new launch binds to the fleet it creates. For overdue work follow [Stall Response](#stall-response).
 
-Let verified chat repaint after a resize. For `waiting_for_clear`, review the full editor before submitting manually. To discard a staged notice, replace it with a request to retrieve the original by ID and submit that request. If the header is gone, request identification using [Missing replies](https://www.himkt.dev/cafleet/concepts/members#missing-replies). Clearing alone holds the slot. After a qualifying submit, fresh verified empty chat permits the next part. After final clearance, waiting explicit input precedes the next message.
+Let verified chat repaint after a resize. For `waiting_for_clear`, review the full editor before submitting manually. To discard a staged notice, replace it with a request to retrieve the original by ID and submit that request. If the header is gone, request identification using [Missing replies](https://www.himkt.dev/cafleet/concepts/members#missing-replies). Clearing alone holds the slot. After a qualifying submit, fresh verified empty chat releases the editor once accounting commits. Waiting explicit input precedes the next message.
 
 #### Authorization-Scope Guard (CRITICAL)
 
@@ -53,7 +53,7 @@ Relay member questions through {decision_surface} and send the user's answer ver
 
 ## Member Create
 
-Use [member create](cli.md#member-create) with literal fleet ID, `--name`, a one-sentence `--description`, selected backend/model/effort and the rendered `--file PATH`. Model and effort apply at launch. A failed binary, preset or configuration preflight exits 1 before registration. Use a positional prompt for compact unaudited spawns under [BASE rules](#member-create--scratch-and-audit-files).
+Use [member create](cli.md#member-create) with literal fleet ID, `--name`, selected backend/model/effort and the rendered `--file PATH`. Model and effort apply at launch. A failed binary, preset or configuration preflight exits 1 before registration. Use a positional prompt for compact unaudited spawns under [BASE rules](#member-create--scratch-and-audit-files).
 
 ### Member launch policy
 

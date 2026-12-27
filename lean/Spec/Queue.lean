@@ -24,7 +24,7 @@ def sqlQueue (recipient : Int) (rows : List MessageRow) : List MessageRow :=
 
 def sqlHead (recipient : Int) (rows : List MessageRow) : Option MessageRow :=
   let queued := sqlQueue recipient rows
-  match queued.find? (fun row => 0 < row.previewTotal) with
+  match queued.find? (fun row => row.previewReservedAt.isSome) with
   | some reserved => some reserved
   | none => (queued.mergeSort (fun a b => decide (sqlOrder a b))).head?
 
@@ -34,8 +34,8 @@ def select (recipient : Int) (rows : List MessageRow) : Option Int :=
 def SqlSelection (recipient : Int) (rows : List MessageRow) : Option MessageRow → Prop
   | none => sqlQueue recipient rows = []
   | some row => row ∈ sqlQueue recipient rows ∧
-      (0 < row.previewTotal ∨
-        ((∀ other ∈ sqlQueue recipient rows, other.previewTotal ≤ 0) ∧
+      (row.previewReservedAt.isSome ∨
+        ((∀ other ∈ sqlQueue recipient rows, other.previewReservedAt = none) ∧
           ∀ other ∈ sqlQueue recipient rows, sqlOrder row other))
 
 private theorem sqlOrderRefl (row : MessageRow) : sqlOrder row row :=
@@ -62,14 +62,14 @@ theorem sqlHead_agrees (recipient : Int) (rows : List MessageRow) :
   unfold sqlHead
   generalize hq : sqlQueue recipient rows = queued
   dsimp only
-  cases found : queued.find? (fun row => decide (0 < row.previewTotal)) with
+  cases found : queued.find? (fun row => row.previewReservedAt.isSome) with
   | some row =>
     change row ∈ sqlQueue recipient rows ∧ _
     rw [hq]
-    have positive := List.find?_some (p := fun r : MessageRow => decide (0 < r.previewTotal)) found
-    exact ⟨List.mem_of_find?_eq_some found, Or.inl (of_decide_eq_true positive)⟩
+    have positive := List.find?_some (p := fun r : MessageRow => r.previewReservedAt.isSome) found
+    exact ⟨List.mem_of_find?_eq_some found, Or.inl positive⟩
   | none =>
-    have noReservation : ∀ row ∈ queued, row.previewTotal ≤ 0 := by
+    have noReservation : ∀ row ∈ queued, row.previewReservedAt = none := by
       intro row member
       have absent := List.find?_eq_none.mp found row member
       simpa using absent
@@ -114,9 +114,9 @@ theorem select_none_iff (recipient : Int) (rows : List MessageRow) :
     exact List.not_mem_nil member
 
 theorem select_preserves_reserved_on_insert {recipient : Int} {rows : List MessageRow} {reserved inserted : MessageRow}
-    (selected : (sqlQueue recipient rows).find? (fun row => decide (0 < row.previewTotal)) = some reserved) :
+    (selected : (sqlQueue recipient rows).find? (fun row => row.previewReservedAt.isSome) = some reserved) :
     select recipient (rows ++ [inserted]) = some reserved.id := by
-  have head : (sqlQueue recipient (rows ++ [inserted])).find? (fun row => decide (0 < row.previewTotal)) = some reserved := by
+  have head : (sqlQueue recipient (rows ++ [inserted])).find? (fun row => row.previewReservedAt.isSome) = some reserved := by
     simp only [sqlQueue, List.filter_append] at selected ⊢
     rw [List.find?_append, selected]
     rfl
@@ -132,8 +132,6 @@ namespace Queue
 structure Reservation where
   recipient : Int
   id : Int
-  total : Int
-  written : Int
   reservedAt : String
   deriving DecidableEq, Repr
 
@@ -143,25 +141,16 @@ structure Attempt where
   deriving DecidableEq, Repr
 
 inductive Error where
-  | invalidProgress (reservation : Reservation)
   | changed (id : Int)
   | missingReservationTime (id : Int)
   deriving DecidableEq, Repr
 
 def Error.message : Error → String
-  | .invalidProgress r => s!"invalid preview progress {r.written} of {r.total} for message {r.id}"
   | .changed id => s!"queued message {id} changed during preview reservation"
   | .missingReservationTime id => s!"queued message {id} has no preview reservation timestamp"
 
-def checkProgress (reservation : Reservation) (zeroRequired : Bool) : Except Error Unit :=
-  if reservation.written < 0 || reservation.written ≥ reservation.total ||
-      (zeroRequired && reservation.written != 0) then
-    .error (.invalidProgress reservation)
-  else .ok ()
-
 def matchesReservation (reservation : Reservation) (row : MessageRow) : Bool :=
   row.id == reservation.id && row.recipient == reservation.recipient &&
-    row.previewTotal == reservation.total && row.previewWritten == reservation.written &&
     row.previewReservedAt == some reservation.reservedAt
 
 def expected (rows : List MessageRow) (reservation : Reservation) : Except Error MessageRow := do
@@ -169,46 +158,57 @@ def expected (rows : List MessageRow) (reservation : Reservation) : Except Error
   if matchesReservation reservation row then pure row else throw (.changed reservation.id)
 
 def validate (rows : List MessageRow) (reservation : Reservation) : Except Error Unit := do
-  checkProgress reservation false
   let _ ← expected rows reservation
 
 def replace (rows : List MessageRow) (row : MessageRow) : List MessageRow :=
   rows.map fun old => if old.id == row.id then row else old
 
 def clear (row : MessageRow) : MessageRow :=
-  { row with previewTotal := 0, previewWritten := 0, previewReservedAt := none }
+  { row with previewReservedAt := none }
 
 def settle (row : MessageRow) (status : Storage.Status) (timestamp : String) : MessageRow :=
   { clear row with status := status.asText, statusTimestamp := timestamp }
 
 def reserve (rows : List MessageRow) (reservation : Reservation) : Except Error (List MessageRow) := do
-  checkProgress reservation true
   let some row := Messaging.sqlHead reservation.recipient rows | throw (.changed reservation.id)
-  if row.id != reservation.id || row.previewTotal != 0 || row.previewWritten != 0 then
+  if row.id != reservation.id || row.previewReservedAt.isSome then
     throw (.changed reservation.id)
-  return replace rows { row with previewTotal := reservation.total, previewReservedAt := some reservation.reservedAt }
+  return replace rows { row with previewReservedAt := some reservation.reservedAt }
+
+@[spec_entry] theorem reserve_result {rows after : List MessageRow} {r : Reservation}
+    (committed : reserve rows r = .ok after) :
+    ∃ row, Messaging.sqlHead r.recipient rows = some row ∧ row.id = r.id ∧
+      row.previewReservedAt = none ∧
+      after = replace rows { row with previewReservedAt := some r.reservedAt } := by
+  cases chosen : Messaging.sqlHead r.recipient rows with
+  | none => simp [reserve, chosen] at committed
+  | some row =>
+    cases invalid : (row.id != r.id || row.previewReservedAt.isSome) with
+    | true =>
+      simp only [reserve, chosen, invalid, ite_true] at committed
+      nomatch committed
+    | false =>
+      have fields : row.id = r.id ∧ row.previewReservedAt = none := by simpa using invalid
+      simp only [reserve, chosen, invalid, Bool.false_eq_true, ite_false] at committed
+      change Except.ok (replace rows { row with previewReservedAt := some r.reservedAt }) =
+        Except.ok after at committed
+      exact ⟨row, rfl, fields.1, fields.2, (Except.ok.inj committed).symm⟩
 
 def release (rows : List MessageRow) (reservation : Reservation) : Except Error (List MessageRow) := do
-  checkProgress reservation true
   let row ← expected rows reservation
   return replace rows (clear row)
 
 def complete (rows : List MessageRow) (reservation : Reservation) (completedAt : String) : Except Error (List MessageRow) := do
-  checkProgress reservation false
   let row ← expected rows reservation
-  let next := reservation.written + 1
-  let updated := if next == reservation.total then settle row .sent completedAt else
-    { row with previewWritten := next }
-  return replace rows updated
+  return replace rows (settle row .sent completedAt)
 
 def uncertain (rows : List MessageRow) (reservation : Reservation) (attemptedAt : String) : Except Error (List MessageRow) := do
-  checkProgress reservation false
   let row ← expected rows reservation
   return replace rows (settle row .uncertain attemptedAt)
 
 def retire (rows : List MessageRow) (recipient : Int) (attempt : Option Attempt) :
     Except Error (List MessageRow × Option Int) :=
-  match rows.find? (fun row => Messaging.queuedFor recipient row && 0 < row.previewTotal) with
+  match rows.find? (fun row => Messaging.queuedFor recipient row && row.previewReservedAt.isSome) with
   | none => pure (rows, none)
   | some row => do
     let some reservedAt := row.previewReservedAt | throw (.missingReservationTime row.id)
@@ -276,12 +276,10 @@ theorem rank_prefix_stable {history : List String} (shift : Int) (timestamp : St
     rank history shift before.createdAt = rank history shift after.createdAt := by rw [old, new]
 
 def rankedReservation (reservationTime : String → Int) (row : MessageRow) : Option Messaging.Reservation :=
-  if 0 < row.previewTotal then
-    row.previewReservedAt.map (fun t => ⟨row.previewTotal.toNat, row.previewWritten.toNat, reservationTime t⟩)
-  else none
+  row.previewReservedAt.map (fun t => ⟨reservationTime t⟩)
 
 def Reservation.plan (r : Reservation) (owner : Nat) (reservationTime : String → Int) : Messaging.Plan :=
-  ⟨r.recipient.toNat, owner, r.id.toNat, ⟨r.total.toNat, r.written.toNat, reservationTime r.reservedAt⟩⟩
+  ⟨r.recipient.toNat, owner, r.id.toNat, ⟨reservationTime r.reservedAt⟩⟩
 
 def rankedRow (history : List String) (shift : Int) (clock : String → Int) (row : MessageRow) :
     Option Messaging.Row := do
@@ -301,9 +299,9 @@ def rankedRows (historyTimestamps : List String) (shift : Int) (reservationTime 
 structure Snapshot (rows : List MessageRow) (recipient : Int) : Prop where
   uniqueId : ∀ a ∈ rows, ∀ b ∈ rows, a.id = b.id → a = b
   generated : ∀ row ∈ Messaging.sqlQueue recipient rows, 0 < row.id
-  reservedAt : ∀ row ∈ Messaging.sqlQueue recipient rows, 0 < row.previewTotal → row.previewReservedAt.isSome
+  reservedQueued : ∀ row ∈ rows, row.previewReservedAt.isSome → row.status = "queued"
   uniqueReservation : ∀ a ∈ Messaging.sqlQueue recipient rows, ∀ b ∈ Messaging.sqlQueue recipient rows,
-    0 < a.previewTotal → 0 < b.previewTotal → a = b
+    a.previewReservedAt.isSome → b.previewReservedAt.isSome → a = b
 
 theorem ranked_queued {history : List String} {shift : Int} {clock : String → Int}
     {rows : List MessageRow} {recipient : Int} {id : Nat} {t : Int} {r : Option Messaging.Reservation} :
@@ -374,22 +372,23 @@ theorem select_ranked {history : List String} (shift : Int) (clock : String → 
     · intro id reservation reserved
       obtain ⟨time, found⟩ := reserved
       obtain ⟨other, belongs, idMatches, _, isReserved⟩ := ranked_queued found
-      have positive : 0 < other.previewTotal := by
-        by_cases nonzero : 0 < other.previewTotal
-        · exact nonzero
-        · simp [rankedReservation, nonzero] at isReserved
+      have positive : other.previewReservedAt.isSome := by
+        cases stamp : other.previewReservedAt with
+        | none => simp [rankedReservation, stamp] at isReserved
+        | some _ => rfl
       rcases selected with rowReserved | ⟨noReservation, _⟩
       · have equal := snapshot.uniqueReservation other belongs row member positive rowReserved
         rw [equal] at idMatches
         change id = row.id.toNat
         exact (congrArg Int.toNat idMatches).symm
       · have impossible := noReservation other belongs
-        omega
+        simp [impossible] at positive
     · intro noReservation id time reservation found
       obtain ⟨other, belongs, identity, timeMatches, _⟩ := ranked_queued found
       rcases selected with rowReserved | ⟨_, oldest⟩
-      · have hasTime := snapshot.reservedAt row member rowReserved
-        cases stamp : row.previewReservedAt <;> simp [rankedReservation, rowReserved, stamp] at hasTime noReservation
+      · cases stamp : row.previewReservedAt with
+        | none => simp [stamp] at rowReserved
+        | some time => simp [rankedReservation, stamp] at noReservation
       · have rankOrder := rank_comparison shift (covered row member) (covered other belongs)
         rcases oldest other belongs with earlier | ⟨same, smaller⟩
         · exact Or.inl (timeMatches ▸ rankOrder.1.mpr earlier)
@@ -406,15 +405,8 @@ theorem select_ranked_iff {history : List String} (shift : Int) (clock : String 
   ⟨fun proof => Messaging.selection_unique proof (select_ranked shift clock snapshot covered),
     fun equal => equal ▸ select_ranked shift clock snapshot covered⟩
 
-theorem equal_progress_rejected (rows : List MessageRow) (reservation : Reservation)
-    (boundary : reservation.written = reservation.total) :
-    validate rows reservation = .error (.invalidProgress reservation) := by
-  simp only [validate, checkProgress, boundary, Int.le_refl, decide_true, Bool.or_true]
-  rfl
-
-
 attribute [spec_entry] validate reserve release complete uncertain retire timestampDomain rank rankedRows
-  rank_comparison rank_prefix_stable Snapshot select_ranked select_ranked_iff equal_progress_rejected
+  rank_comparison rank_prefix_stable Snapshot select_ranked select_ranked_iff
   Reservation.plan
 
 #print axioms rank_comparison

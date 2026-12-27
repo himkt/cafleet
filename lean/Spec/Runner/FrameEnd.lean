@@ -79,8 +79,8 @@ private theorem pending_quiet (state : State) (turn : Turn) (due : Due) :
   · exact Quiet.same rfl rfl rfl rfl
 
 private theorem complete_quiet (state : State) (turn : Turn) (active : Notification)
-    (part : MessagePart) : Quiet state (completeNotification state turn active part) := by
-  refine ⟨completeNotification_stable state turn active part, ?_, ?_⟩
+    (target : MessageTarget) : Quiet state (completeNotification state turn active target) := by
+  refine ⟨completeNotification_stable state turn active target, ?_, ?_⟩
   all_goals simp only [completeNotification]
   all_goals split
   · exact (accounting_quiet _ _ _).writes
@@ -96,11 +96,6 @@ private theorem stop_quiet (state : State) (turn : Turn) (active : Notification)
   · rw [ite_eq_left retired]
     exact Quiet.fence _ _ _
   rw [ite_eq_right retired]
-  by_cases written :
-      (!(unknown || active.effective) && decide (active.reservation.written > 0)) = true
-  · rw [ite_eq_left written]
-    exact Quiet.same rfl rfl rfl rfl
-  rw [ite_eq_right written]
   by_cases missing : ((unknown || active.effective) &&
       (if unknown || active.effective then active.attemptedAt else none).isNone) = true
   · rw [ite_eq_left missing]
@@ -124,7 +119,7 @@ private theorem stop_quiet (state : State) (turn : Turn) (active : Notification)
   have retained (next : State) (recorded : List Effect) (quiet : Quiet state (next, sent.effect :: recorded)) :
       Quiet state ((if unknown || active.effective then
         match active.write.target with
-        | .message part => { next with occupied := some {part}, enter := none }
+        | .message target => { next with occupied := some {target}, enter := none }
         | _ => next
         else next), sent.effect :: recorded) := by
     split
@@ -242,9 +237,9 @@ private theorem advance_quiet (state : State) (turn : Turn) (active : Notificati
       | apply Quiet.choose
       | split
 
-private theorem startPart_quiet (state : State) (turn : Turn) (frozen : FrozenNotification)
-    (insertion : String) : Quiet state (startPart state turn frozen insertion) := by
-  unfold startPart
+private theorem startLiteral_quiet (state : State) (turn : Turn) (frozen : FrozenNotification)
+    (insertion : String) : Quiet state (startLiteral state turn frozen insertion) := by
+  unfold startLiteral
   apply Quiet.rebase (advance_quiet _ _ _ _ (by trivial)) <;> rfl
 
 private theorem startReserved_quiet (state next : State) (turn : Turn)
@@ -255,11 +250,11 @@ private theorem startReserved_quiet (state next : State) (turn : Turn)
     {rowEffect : MessageRows state.queued (.reserve reservation outcome) next.queued} :
     let sent := request state turn (.reserve state.scenario.owner reservation)
     let reserved := journal sent.state next turn (.reserve reservation outcome) rowEffect
-    let staged := startPart reserved turn frozen insertion
+    let staged := startLiteral reserved turn frozen insertion
     Quiet state (staged.1, sent.effect :: staged.2) := by
   let sent := request state turn (.reserve state.scenario.owner reservation)
   have retained : Quiet sent.state (next, []) := Quiet.same messages writes input rfl
-  have staged := startPart_quiet (journal sent.state next turn (.reserve reservation outcome) rowEffect)
+  have staged := startLiteral_quiet (journal sent.state next turn (.reserve reservation outcome) rowEffect)
     turn frozen insertion
   exact ((Quiet.request state turn (.reserve state.scenario.owner reservation) trivial).append
     (retained.journal turn (.reserve reservation outcome) (rowEffect := rowEffect))).append staged
@@ -270,7 +265,6 @@ private theorem start_quiet (state : State) (turn : Turn) (editor : Editor.Inspe
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   repeat' first
     | exact Quiet.same rfl rfl rfl rfl
-    | exact startPart_quiet _ _ _ _
     | exact Quiet.request _ _ (.reserve _ _) trivial
     | (apply startReserved_quiet <;> rfl)
     | (apply Quiet.journal

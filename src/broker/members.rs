@@ -152,13 +152,12 @@ pub(crate) fn register_member_rows(
     conn: &Connection,
     fleet_id: i64,
     name: &str,
-    description: &str,
     placement: &NewPlacement,
 ) -> Result<(RegisteredMember, i64), CafleetError> {
     let director_member_id =
         crate::broker::fleets::require_live_fleet(conn, fleet_id)?.director_member_id;
     let now = now_stamp();
-    let member_id = insert_member_row(conn, fleet_id, name, description, &now)?;
+    let member_id = insert_member_row(conn, fleet_id, name, &now)?;
     insert_placement_row(conn, member_id, placement, &now)?;
     let member = RegisteredMember {
         member_id,
@@ -172,13 +171,12 @@ pub(super) fn insert_member_row(
     conn: &Connection,
     fleet_id: i64,
     name: &str,
-    description: &str,
     now: &str,
 ) -> Result<i64, CafleetError> {
     conn.query_row(
-        "INSERT INTO members (fleet_id, name, description, status, registered_at)
-         VALUES (?1, ?2, ?3, 'active', ?4) RETURNING member_id",
-        params![fleet_id, name, description, now],
+        "INSERT INTO members (fleet_id, name, status, registered_at)
+         VALUES (?1, ?2, 'active', ?3) RETURNING member_id",
+        params![fleet_id, name, now],
         |row| row.get(0),
     )
     .map_err(CafleetError::from)
@@ -213,12 +211,12 @@ pub(super) fn insert_placement_row(
     Ok(())
 }
 
-const MEMBER_FIELDS: usize = 7;
+const MEMBER_FIELDS: usize = 5;
 const ACTIVITY_OFFSET: usize = MEMBER_FIELDS + crate::broker::PLACEMENT_COLUMN_COUNT;
 
 fn member_columns() -> String {
     format!(
-        "m.member_id, m.fleet_id, m.name, m.description, m.status,
+        "m.member_id, m.fleet_id, m.name,
          m.registered_at, f.director_member_id=m.member_id, {}",
         crate::broker::PLACEMENT_COLUMNS
     )
@@ -232,10 +230,8 @@ fn member_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemberRecord> {
         member_id: row.get(0)?,
         fleet_id: row.get(1)?,
         name: row.get(2)?,
-        description: row.get(3)?,
-        status: row.get(4)?,
-        registered_at: row.get(5)?,
-        kind: if row.get(6)? {
+        registered_at: row.get(3)?,
+        kind: if row.get(4)? {
             MemberKind::Director
         } else {
             MemberKind::Member
@@ -306,8 +302,8 @@ pub(crate) fn deregister_member_rows(
         ));
     }
     let changed = conn.execute(
-        "UPDATE members SET status='deregistered' WHERE member_id=?1 AND status='active'",
-        [member_id],
+        "UPDATE members SET status=?2 WHERE member_id=?1 AND status='active'",
+        params![member_id, MemberStatus::Deregistered.as_str()],
     )?;
     if changed == 0 {
         return Ok(false);
@@ -319,28 +315,11 @@ pub(crate) fn deregister_member_rows(
     Ok(true)
 }
 
-fn idle_seconds(row: &MemberActivity, now: jiff::Timestamp) -> Result<Option<i64>, CafleetError> {
-    let latest = row.last_sent.iter().chain(&row.last_recv).max();
-    let Some(latest) = latest else {
-        return Ok(None);
-    };
-    let parsed = parse_rfc3339(latest).map_err(|_| CafleetError::InvalidStoredValue {
-        field: "messages.created_at".into(),
-        value: latest.clone(),
-    })?;
-    let age = now
-        .as_duration()
-        .checked_sub(parsed.utc_since_epoch)
-        .expect("member activity age fits in a signed duration");
-    Ok(Some(age.as_secs().max(0)))
-}
-
 pub(crate) fn list_members(
     conn: &Connection,
     fleet_id: i64,
 ) -> Result<Vec<MemberActivity>, CafleetError> {
     crate::broker::fleets::require_live_fleet(conn, fleet_id)?;
-    let now = jiff::Timestamp::now();
     let mut stmt = conn.prepare(&format!(
         "SELECT {},
                 (SELECT MAX(created_at) FROM messages WHERE from_member_id=m.member_id),
@@ -355,12 +334,16 @@ pub(crate) fn list_members(
             member: member_row(row)?,
             last_sent: row.get(ACTIVITY_OFFSET)?,
             last_recv: row.get(ACTIVITY_OFFSET + 1)?,
-            idle: None,
         })
     })?;
     rows.map(|row| {
-        let mut activity = row?;
-        activity.idle = idle_seconds(&activity, now)?;
+        let activity = row?;
+        for timestamp in activity.last_sent.iter().chain(&activity.last_recv) {
+            parse_rfc3339(timestamp).map_err(|_| CafleetError::InvalidStoredValue {
+                field: "messages.created_at".into(),
+                value: timestamp.clone(),
+            })?;
+        }
         Ok(activity)
     })
     .collect()
@@ -384,11 +367,10 @@ pub(crate) mod test_support {
         conn: &mut Connection,
         fleet_id: i64,
         name: &str,
-        description: &str,
         placement: &NewPlacement,
     ) -> Result<RegisteredMember, CafleetError> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (member, _) = register_member_rows(&tx, fleet_id, name, description, placement)?;
+        let (member, _) = register_member_rows(&tx, fleet_id, name, placement)?;
         tx.commit()?;
         Ok(member)
     }
@@ -447,7 +429,7 @@ pub(crate) mod test_support {
             }),
             ..placement(None)
         };
-        register_member(conn, fleet, name, "assignment", &placement)
+        register_member(conn, fleet, name, &placement)
             .unwrap()
             .member_id
     }
@@ -458,7 +440,7 @@ pub(crate) mod test_support {
         name: &str,
         pane: Option<&str>,
     ) -> i64 {
-        register_member(conn, fleet, name, "assignment", &placement(pane))
+        register_member(conn, fleet, name, &placement(pane))
             .unwrap()
             .member_id
     }
@@ -504,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn roster_measures_idle_from_the_raw_maximum_across_both_directions() {
+    fn roster_returns_independent_raw_activity_maxima() {
         let mut conn = initialized_memory_conn();
         let (fleet, root) = create_fleet_fixture(&mut conn, "activity");
         let worker = register(&mut conn, fleet, "worker", Some("%2"));
@@ -513,32 +495,40 @@ mod tests {
         let received = "2025-12-31T23:59:50Z";
         send_message(&mut conn, root, worker, "incoming").unwrap();
         send_message(&mut conn, worker, root, "outgoing").unwrap();
-        send_message(&mut conn, worker, worker, "backdated").unwrap();
+        send_message(&mut conn, worker, worker, "lexically earlier").unwrap();
         let sql = "UPDATE messages SET created_at=CASE
-                   WHEN from_member_id=to_member_id THEN '2020-01-01T00:00:00Z'
+                   WHEN from_member_id=to_member_id THEN '2025-12-31T23:59:49-01:00'
                    WHEN from_member_id=?1 THEN ?2 ELSE ?3 END";
         conn.execute(sql, params![worker, sent, received]).unwrap();
+        conn.execute(
+            "UPDATE messages SET status_state='sent' WHERE from_member_id=?1 AND to_member_id=?2",
+            params![worker, root],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE messages SET status_state='uncertain' WHERE from_member_id=?1",
+            [root],
+        )
+        .unwrap();
         let rows = list_members(&conn, fleet).unwrap();
-        let [director, active, idle] = &rows[..] else {
+        let [director, active, pending_row] = &rows[..] else {
             panic!("expected the Director, worker and pending member");
         };
-        assert_eq!(idle.member.member_id, pending);
-        assert_eq!(idle.member.placement.mux_pane_id, None);
-        assert!(idle.last_sent.is_none() && idle.last_recv.is_none() && idle.idle.is_none());
+        assert_eq!(director.member.member_id, root);
+        assert_eq!(director.last_sent.as_deref(), Some(received));
+        assert_eq!(director.last_recv.as_deref(), Some(sent));
+        assert_eq!(active.member.member_id, worker);
         assert_eq!(active.last_sent.as_deref(), Some(sent));
         assert_eq!(active.last_recv.as_deref(), Some(received));
-        let now = "2026-01-01T00:00:00.9Z".parse().unwrap();
-        assert_eq!(idle_seconds(active, now).unwrap(), Some(3600));
-        assert_eq!(idle_seconds(director, now).unwrap(), Some(3600));
-        let earlier = "2025-12-31T22:00:00Z".parse().unwrap();
-        assert_eq!(idle_seconds(active, earlier).unwrap(), Some(0));
-        conn.execute("UPDATE messages SET created_at='z-invalid'", [])
-            .unwrap();
-        assert!(matches!(
-            list_members(&conn, fleet),
-            Err(CafleetError::InvalidStoredValue { field, value })
-                if field == "messages.created_at" && value == "z-invalid"
-        ));
+        assert_eq!(pending_row.member.member_id, pending);
+        assert_eq!(pending_row.member.placement.mux_pane_id, None);
+        assert_eq!(
+            (
+                pending_row.last_sent.as_ref(),
+                pending_row.last_recv.as_ref()
+            ),
+            (None, None)
+        );
     }
 
     #[test]

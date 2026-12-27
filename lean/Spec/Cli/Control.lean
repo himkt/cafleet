@@ -378,8 +378,8 @@ def dispatchMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) 
   let submitted := reply.status == .accepted
   if inv.flag "--json" then
     let body := [("member_id", number id), ("pane_id", .str target.paneId)] ++
-      (if exec then [("coding_agent", .str m.placement.agent), ("command", .str literal),
-        ("dispatched", .bool submitted)] else [("text", .str literal)]) ++
+      (if exec then [("coding_agent", .str m.placement.agent), ("command", .str literal)]
+        else [("text", .str literal)]) ++
       [("input_id", nullable count reply.inputId), ("delivery", deliveryValue delivery)]
     emit host (.json (.obj body))
   else
@@ -552,10 +552,8 @@ def captureMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) :
   let window := Multiplexer.captureWindow raw lines.toNat
   let content := if inv.flag "--ansi" then window else Formatting.stripAnsi window
   if inv.flag "--json" then
-    let digest ← appResult (Digest.sha256 content.toUTF8)
     emit host (.json (.obj [("member_id", number id), ("pane_id", .str target.paneId),
-      ("lines", number lines), ("content", .str content), ("captured_at", .str host.wallTime.stamp),
-      ("content_sha256", .str digest)]))
+      ("lines", number lines), ("content", .str content), ("captured_at", .str host.wallTime.stamp)]))
   else emit host (.capture content)
   return 0
 

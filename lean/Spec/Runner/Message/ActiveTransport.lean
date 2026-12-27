@@ -41,7 +41,7 @@ theorem abandonOutstandingStep_notificationLive (state : State) (turn : Turn)
   split
   · rename_i write
     cases write.target <;> try exact live.frame rfl rfl rfl rfl
-    case message part =>
+    case message notificationDestination =>
       intro active installed
       change (state.notification.map _) = some active at installed
       cases saved : state.notification with
@@ -145,7 +145,7 @@ private theorem activeLateReply (projection : MessageProjection) (state : State)
       exact advance.trans (.frame projection rfl rfl rfl rfl rfl)
     apply lateReply_advance projection state turn reply allow running lost
     dsimp only
-    intro write result operation observed part target
+    intro write result operation observed notificationDestination target
     let filtered := { state with awaiting := state.awaiting.filter (· != (reply.id, reply.request)) }
     have outstanding : (reply.id, .ptyWrite write) ∈ state.awaiting := by simpa only [operation] using waiting
     have key (stage : write.stage = .closePaste ∨ write.stage = .submit) :
@@ -158,7 +158,7 @@ private theorem activeLateReply (projection : MessageProjection) (state : State)
       have timestamps : ∀ row ∈ Messaging.sqlQueue state.scenario.recipient state.queued,
           row.createdAt ∈ projection.creationTimestamps := by
         simpa only [recipient] using covered
-      obtain ⟨recorded, present, next⟩ := lateLiteral_advance projection state turn reply write result part
+      obtain ⟨recorded, present, next⟩ := lateLiteral_advance projection state turn reply write result notificationDestination
         safe coherent running unfenced database recipient operation waiting target stage observed valid member timestamps
       have same := Option.some.inj (present.symm.trans installed)
       simpa only [same] using next

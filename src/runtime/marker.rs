@@ -45,7 +45,7 @@ pub(super) struct SubmissionController {
     next_inspection: Option<Instant>,
 }
 
-pub(super) enum WrittenPart {
+pub(super) enum WrittenNotification {
     Committed(String),
     AwaitingAccounting(String),
     Disarmed,
@@ -58,7 +58,6 @@ pub(super) enum AccountingResolution {
 
 pub(super) struct WriteEvidence {
     pub(super) message_id: i64,
-    pub(super) part_index: usize,
     pub(super) sender_id: i64,
     pub(super) framing: LiteralFraming,
     pub(super) verified_chat: Option<u64>,
@@ -69,7 +68,6 @@ pub(super) struct WriteEvidence {
 impl WriteEvidence {
     pub(super) fn capture(
         message_id: i64,
-        part_index: usize,
         sender_id: i64,
         framing: LiteralFraming,
         transport: &Transport,
@@ -77,7 +75,6 @@ impl WriteEvidence {
     ) -> Self {
         Self {
             message_id,
-            part_index,
             sender_id,
             framing,
             verified_chat,
@@ -89,7 +86,6 @@ impl WriteEvidence {
 
 struct Staged {
     message_id: i64,
-    part_index: usize,
     header: String,
     framing: LiteralFraming,
     phase: SlotPhase,
@@ -130,12 +126,6 @@ impl SubmissionController {
         self.staged.is_some()
     }
 
-    pub(super) fn occupied_part(&self) -> Option<(i64, usize)> {
-        self.staged
-            .as_ref()
-            .map(|slot| (slot.message_id, slot.part_index))
-    }
-
     pub(super) fn due(&mut self, now: Instant) -> bool {
         if !self.busy() || self.next_inspection.is_some_and(|at| now < at) {
             return false;
@@ -164,14 +154,13 @@ impl SubmissionController {
         self.occupy(
             WriteEvidence::capture(
                 message_id,
-                0,
                 sender_id,
                 framing,
                 transport,
                 Some(transport.screen_seq()),
             ),
             transport,
-            WrittenPart::Committed(literal.to_owned()),
+            WrittenNotification::Committed(literal.to_owned()),
         );
     }
 
@@ -185,9 +174,9 @@ impl SubmissionController {
         verified_chat: Option<u64>,
     ) {
         self.occupy(
-            WriteEvidence::capture(message_id, 0, sender_id, framing, transport, verified_chat),
+            WriteEvidence::capture(message_id, sender_id, framing, transport, verified_chat),
             transport,
-            WrittenPart::Disarmed,
+            WrittenNotification::Disarmed,
         );
     }
 
@@ -195,7 +184,7 @@ impl SubmissionController {
         &mut self,
         evidence: WriteEvidence,
         transport: &Transport,
-        state: WrittenPart,
+        state: WrittenNotification,
     ) {
         assert!(!self.busy(), "message would overlap an occupied editor");
         let chat_proof = evidence.verified_chat.map(|sequence| {
@@ -203,19 +192,17 @@ impl SubmissionController {
             transport.verify_preview_chat(sequence, &proof);
             proof
         });
-        let awaiting_accounting = matches!(state, WrittenPart::AwaitingAccounting(_));
+        let awaiting_accounting = matches!(state, WrittenNotification::AwaitingAccounting(_));
         let phase = match state {
-            WrittenPart::Committed(literal) | WrittenPart::AwaitingAccounting(literal) => {
-                SlotPhase::AwaitingEnter {
-                    literal,
-                    attempts: 0,
-                }
-            }
-            WrittenPart::Disarmed => SlotPhase::AwaitingClearance(None),
+            WrittenNotification::Committed(literal)
+            | WrittenNotification::AwaitingAccounting(literal) => SlotPhase::AwaitingEnter {
+                literal,
+                attempts: 0,
+            },
+            WrittenNotification::Disarmed => SlotPhase::AwaitingClearance(None),
         };
         self.staged = Some(Staged {
             message_id: evidence.message_id,
-            part_index: evidence.part_index,
             header: notification_header(evidence.message_id, evidence.sender_id),
             framing: evidence.framing,
             phase,
@@ -229,16 +216,12 @@ impl SubmissionController {
         });
     }
 
-    pub(super) fn resolve_accounting(
-        &mut self,
-        part: (i64, usize),
-        resolution: AccountingResolution,
-    ) {
-        assert_eq!(self.occupied_part(), Some(part));
+    pub(super) fn resolve_accounting(&mut self, message_id: i64, resolution: AccountingResolution) {
+        assert_eq!(self.message_id(), Some(message_id));
         let draft = self
             .staged
             .as_mut()
-            .expect("accounting requires an occupied part");
+            .expect("accounting requires an occupied editor");
         assert!(draft.awaiting_accounting);
         draft.awaiting_accounting = false;
         if matches!(resolution, AccountingResolution::Fenced) {

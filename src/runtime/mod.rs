@@ -271,8 +271,7 @@ pub(crate) mod test_support {
             let (fleet, director) = create_fleet_fixture(&mut conn, "runner-contract");
             let mut placement = placement(Some("%2"));
             placement.coding_agent = "codex".into();
-            let member =
-                register_member(&mut conn, fleet, "worker", "assignment", &placement).unwrap();
+            let member = register_member(&mut conn, fleet, "worker", &placement).unwrap();
             let process = ProcessIdentity::current().unwrap();
             let identity = storage::database_identity(&conn).unwrap();
             let new = NewRun {

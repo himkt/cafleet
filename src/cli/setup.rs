@@ -1422,6 +1422,28 @@ mod tests {
     }
 
     #[test]
+    fn setup_initializes_the_release_specific_default_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_str().unwrap();
+        let (output, _) =
+            crate::cli::test_support::isolated_cli_args(&["setup"], &[], &[("HOME", home)]);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let package_version = env!("CARGO_PKG_VERSION");
+        let path = dir
+            .path()
+            .join(format!(".local/share/cafleet/cafleet_{package_version}.db"));
+        assert!(path.is_file(), "{}", path.display());
+        let url = Settings::for_database(&path).database_url;
+        let conn = db::connect_read_only(&url).unwrap();
+        let version: String = conn
+            .query_row("SELECT cafleet_version FROM cafleet_database", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, package_version);
+    }
+
+    #[test]
     fn setup_rejects_invalid_home_before_initializing_an_explicit_database() {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().join("new");
@@ -1773,6 +1795,7 @@ esac"#,
         let expected = db::incompatible_format(wal.path.to_str().unwrap()).to_string();
         let output = setup(&wal.path, &["setup"], false);
         assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty(), "{output:?}");
         assert_eq!(
             String::from_utf8(output.stderr).unwrap(),
             format!("Error: {expected}\n")

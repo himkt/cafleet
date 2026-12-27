@@ -21,15 +21,14 @@ use crate::time::{Clock, Deadline};
 
 use super::director_session::{Binding, Session};
 use super::marker::{
-    AccountingResolution, Activity, SubmissionController, WriteEvidence, WrittenPart,
+    AccountingResolution, SubmissionController, WriteEvidence, WrittenNotification,
 };
 use super::observation::{GateReason, InputEligibility, ObservationHealth, Visibility};
 use super::transport::{DrainedInput, InputDrain, PreviewReadiness, ScreenObserver};
 use super::{ByteInput, PtyIo, Result, ScreenSnapshot, Transport};
 use accounting::{Accounting, OwnedAttempt, PendingAccounting};
 use attempt::{LiteralAttempt, LiteralResult};
-use plan::{Fit, PlanningInput, PlanningResult};
-use plan::{HeadPlan, Planning};
+use plan::{Fit, PlanningInput};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,18 +74,10 @@ impl PreviewOwner {
 #[derive(Default)]
 pub(super) struct DeliveryController {
     next_delivery: Option<Instant>,
-    planning: Option<Planning>,
-    owner: Option<MessageOwner>,
     pending: Option<PendingAccounting>,
     standby: Option<Connection>,
     fenced_message: Option<i64>,
     fenced_attempt: Option<OwnedAttempt>,
-}
-
-struct MessageOwner {
-    plan: HeadPlan,
-    written: usize,
-    reserved_at: String,
 }
 
 impl DeliveryController {
@@ -103,21 +94,7 @@ impl DeliveryController {
         self.next_delivery.unwrap_or(now)
     }
 
-    pub(super) fn has_owner(&self) -> bool {
-        self.owner.is_some()
-    }
-
-    pub(super) fn clear_planning(&mut self) {
-        self.planning = None;
-    }
-
-    fn lose_owner(&mut self) {
-        self.owner = None;
-        self.clear_planning();
-    }
-
     fn fence(&mut self, message_id: i64, attempt: Option<OwnedAttempt>) {
-        self.lose_owner();
         self.fenced_message = Some(message_id);
         self.fenced_attempt = attempt;
     }
@@ -171,11 +148,10 @@ impl DeliveryController {
 
     pub(super) fn binding_changed(&mut self, submission: &mut SubmissionController) {
         if let Some(pending) = self.pending.take() {
-            let reservation = pending.write.evidence.reservation;
-            submission.resolve_accounting(part_key(reservation), AccountingResolution::Fenced);
-            self.fence(reservation.message_id, Some(pending.write));
+            let id = pending.write.evidence.reservation.message_id;
+            submission.resolve_accounting(id, AccountingResolution::Fenced);
+            self.fence(id, Some(pending.write));
         } else {
-            self.lose_owner();
             submission.cancel();
         }
     }
@@ -215,18 +191,15 @@ impl DeliveryController {
             .pending
             .take()
             .expect("accounting resolves the pending evidence");
-        let reservation = pending.write.evidence.reservation;
-        let id = reservation.message_id;
+        let id = pending.write.evidence.reservation.message_id;
         match result {
             Accounting::Committed => {
-                self.advance_reservation(reservation);
-                submission
-                    .resolve_accounting(part_key(reservation), AccountingResolution::Committed);
+                submission.resolve_accounting(id, AccountingResolution::Committed);
                 None
             }
             Accounting::Fenced(cause) => {
                 self.fence(id, Some(pending.write));
-                submission.resolve_accounting(part_key(reservation), AccountingResolution::Fenced);
+                submission.resolve_accounting(id, AccountingResolution::Fenced);
                 Some((
                     id,
                     format!("message write could not be recorded: {}", cause.message()),
@@ -235,24 +208,6 @@ impl DeliveryController {
             Accounting::Pending => unreachable!("pending accounting stays in the controller"),
         }
     }
-
-    fn advance_reservation(&mut self, reservation: PreviewReservation) {
-        if reservation.written + 1 == reservation.total {
-            self.owner = None;
-        } else {
-            self.owner
-                .as_mut()
-                .expect("committed part has an owner")
-                .written += 1;
-        }
-    }
-}
-
-fn part_key(reservation: PreviewReservation) -> (i64, usize) {
-    (
-        reservation.message_id,
-        usize::try_from(reservation.written).expect("written count fits the part index"),
-    )
 }
 
 pub(super) struct Preview {
@@ -423,7 +378,7 @@ pub(super) struct DeliveryReport {
     pub(super) reason: &'static str,
     pub(super) diagnostic: Option<(i64, String)>,
     pub(super) uncertain: Option<i64>,
-    written: Option<(WriteEvidence, WrittenPart)>,
+    written: Option<(WriteEvidence, WrittenNotification)>,
 }
 
 enum HeadSelection {
@@ -503,7 +458,6 @@ impl Delivery<'_> {
             || io.transport.manual_input_pending()
         {
             submission.invalidate_chat();
-            delivery.clear_planning();
             return Ok(DeliveryReport::held("draining"));
         }
         let result = (|| {
@@ -582,7 +536,6 @@ impl DeliveryController {
             return Ok(DeliveryReport::held("storage_unavailable"));
         }
         if turn.framing == LiteralFraming::BracketedPaste && !io.transport.bracketed_paste() {
-            self.clear_planning();
             return Ok(DeliveryReport::held("paste_disabled"));
         }
         if !preview
@@ -590,7 +543,6 @@ impl DeliveryController {
             .notification()
             .is_some_and(|editor| editor.admission && editor.complete && editor.text.is_empty())
         {
-            self.clear_planning();
             return Ok(DeliveryReport::held("composer_busy"));
         }
 
@@ -600,33 +552,27 @@ impl DeliveryController {
             framing: turn.framing,
             plain_allowed,
         };
-        let new_head = self.owner.is_none();
-        if new_head
-            && let Some(report) =
-                self.plan_head(turn, conn, &fit, io.clock, Activity::read(io.transport))?
-        {
-            return Ok(report);
-        }
-        let (head, written) = match &self.owner {
-            Some(owner) => (&owner.plan, owner.written),
-            None => (
-                self.planning.as_ref().expect("planned a new head").plan(),
-                0,
-            ),
+        let selected = preview_database(conn, Deadline::until(turn.deadline), |conn| {
+            let tx = conn.transaction()?;
+            let selected = select_head(&tx, turn.recipient)?;
+            tx.commit()?;
+            Ok(selected)
+        })?;
+        let input = match selected {
+            HeadSelection::Verified(input) => input,
+            HeadSelection::Empty => return Ok(DeliveryReport::held("ready")),
+            HeadSelection::Held(report) => return Ok(report),
         };
-        let literal = head.literal(written);
-        if fit.insertion(&literal).is_none() {
+        let Some(literal) = input.literal(&fit) else {
             return Ok(DeliveryReport::held("composer_too_small"));
-        }
+        };
         let frame = turn.plan.literal_stage(&literal, turn.framing)?;
         let mut attempt = LiteralAttempt::new(frame, literal, preview, io.transport, turn.framing);
         let reservation = PreviewReservation {
             recipient: turn.recipient,
-            message_id: head.id,
-            total: i64::try_from(head.len()).expect("message parts fit a SQLite counter"),
-            written: i64::try_from(written).expect("message part index fits a SQLite counter"),
+            message_id: input.message.message_id,
         };
-        let sender = head.sender;
+        let sender = input.message.from_member_id;
         let pane = turn.try_pane()?;
         if turn.pane.is_some() && pane.is_none() {
             return Ok(DeliveryReport::held("pane_busy"));
@@ -635,39 +581,25 @@ impl DeliveryController {
             return Ok(DeliveryReport::held("draining"));
         }
         let busy_timeout = accounting::prepare_recovery(&mut self.standby, conn)?;
-        if new_head {
-            let planning = self.planning.take().expect("new head has a plan");
-            let reserved = preview_transaction(conn, turn.deadline, valid, |tx| {
-                match select_head(&tx, turn.recipient)? {
-                    HeadSelection::Verified(input) if input == planning.input => {}
-                    HeadSelection::Held(report) => return Ok(Err(report)),
-                    _ => return Ok(Err(DeliveryReport::held("draining"))),
-                }
-                if !io.ready(&proof, turn.deadline, blocked)? {
-                    return Ok(Err(DeliveryReport::held("draining")));
-                }
-                let stamp = io.clock.wall_stamp();
-                reservation.reserve(&tx, &stamp)?;
-                tx.commit()?;
-                Ok(Ok(stamp))
-            })?;
-            let reserved_at = match reserved {
-                Some(Ok(stamp)) => stamp,
-                Some(Err(report)) => return Ok(report),
-                None => return Ok(DeliveryReport::held("draining")),
-            };
-            self.owner = Some(MessageOwner {
-                plan: planning.into_plan(),
-                written: 0,
-                reserved_at,
-            });
-        }
-        let reserved_at = self
-            .owner
-            .as_ref()
-            .expect("literal requires a reservation")
-            .reserved_at
-            .clone();
+        let reserved = preview_transaction(conn, turn.deadline, valid, |tx| {
+            match select_head(&tx, turn.recipient)? {
+                HeadSelection::Verified(current) if current == input => {}
+                HeadSelection::Held(report) => return Ok(Err(report)),
+                _ => return Ok(Err(DeliveryReport::held("draining"))),
+            }
+            if !io.ready(&proof, turn.deadline, blocked)? {
+                return Ok(Err(DeliveryReport::held("draining")));
+            }
+            let stamp = io.clock.wall_stamp();
+            reservation.reserve(&tx, &stamp)?;
+            tx.commit()?;
+            Ok(Ok(stamp))
+        })?;
+        let reserved_at = match reserved {
+            Some(Ok(stamp)) => stamp,
+            Some(Err(report)) => return Ok(report),
+            None => return Ok(DeliveryReport::held("draining")),
+        };
         let result = attempt.write(
             conn,
             io,
@@ -696,48 +628,6 @@ impl DeliveryController {
             pane.release()?;
         }
         report
-    }
-
-    fn plan_head(
-        &mut self,
-        turn: &Delivery<'_>,
-        conn: &mut Connection,
-        fit: &Fit<'_, impl Fn(&str) -> bool>,
-        clock: &dyn Clock,
-        activity: Activity,
-    ) -> Result<Option<DeliveryReport>> {
-        let deadline = Deadline::until(turn.deadline);
-        let selected = preview_database(conn, deadline, |conn| {
-            let tx = conn.transaction()?;
-            let selected = select_head(&tx, turn.recipient)?;
-            tx.commit()?;
-            Ok(selected)
-        })?;
-        let input = match selected {
-            HeadSelection::Verified(input) => input,
-            HeadSelection::Empty => {
-                self.clear_planning();
-                return Ok(Some(DeliveryReport::held("ready")));
-            }
-            HeadSelection::Held(report) => {
-                self.clear_planning();
-                return Ok(Some(report));
-            }
-        };
-        if self.planning.as_ref().is_none_or(|plan| {
-            plan.input != input || !plan.matches(fit.inspection, fit.framing, activity)
-        }) {
-            self.planning = Some(Planning::new(input, fit.inspection, fit.framing, activity));
-        }
-        let planning = self.planning.as_mut().expect("current head has a planner");
-        match planning.advance(fit, clock, turn.deadline) {
-            PlanningResult::Pending => Ok(Some(DeliveryReport::held("planning"))),
-            PlanningResult::TooSmall => {
-                self.clear_planning();
-                Ok(Some(DeliveryReport::held("composer_too_small")))
-            }
-            PlanningResult::Ready => Ok(None),
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -782,15 +672,14 @@ impl DeliveryController {
                 let mut report = DeliveryReport::held("ready");
                 let state = match accounting {
                     Accounting::Committed => {
-                        self.advance_reservation(reservation);
-                        WrittenPart::Committed(attempt.insertion.clone())
+                        WrittenNotification::Committed(attempt.insertion.clone())
                     }
                     Accounting::Pending => {
                         self.pending = Some(PendingAccounting {
                             write: owned(),
                             completed_at,
                         });
-                        WrittenPart::AwaitingAccounting(attempt.insertion.clone())
+                        WrittenNotification::AwaitingAccounting(attempt.insertion.clone())
                     }
                     Accounting::Fenced(cause) => {
                         self.fence(id, Some(owned()));
@@ -799,7 +688,7 @@ impl DeliveryController {
                             id,
                             format!("message write could not be recorded: {}", cause.message()),
                         ));
-                        WrittenPart::Disarmed
+                        WrittenNotification::Disarmed
                     }
                 };
                 report.written = Some((evidence, state));
@@ -808,24 +697,21 @@ impl DeliveryController {
             other => other,
         };
         if !attempt.possible_write() {
-            if reservation.written == 0 {
-                let released = settle_reservation(conn, io.clock, valid, |tx| {
-                    reservation.release(tx, &reserved_at)
+            let released = settle_reservation(conn, io.clock, valid, |tx| {
+                reservation.release(tx, &reserved_at)
+            });
+            if let Err(cause) = released {
+                self.fence(id, None);
+                return Ok(DeliveryReport {
+                    diagnostic: Some((
+                        id,
+                        format!(
+                            "message reservation could not be released: {}",
+                            cause.message()
+                        ),
+                    )),
+                    ..DeliveryReport::held("storage_unavailable")
                 });
-                if let Err(cause) = released {
-                    self.fence(id, None);
-                    return Ok(DeliveryReport {
-                        diagnostic: Some((
-                            id,
-                            format!(
-                                "message reservation could not be released: {}",
-                                cause.message()
-                            ),
-                        )),
-                        ..DeliveryReport::held("storage_unavailable")
-                    });
-                }
-                self.owner = None;
             }
             return match result {
                 Ok(_) | Err(CafleetError::DeadlineExceeded) => Ok(DeliveryReport::held("draining")),
@@ -838,15 +724,8 @@ impl DeliveryController {
         .then_some(attempt.verified_chat);
         let mut report = DeliveryReport {
             written: Some((
-                WriteEvidence::capture(
-                    id,
-                    part_key(reservation).1,
-                    sender,
-                    turn.framing,
-                    io.transport,
-                    verified_chat,
-                ),
-                WrittenPart::Disarmed,
+                WriteEvidence::capture(id, sender, turn.framing, io.transport, verified_chat),
+                WrittenNotification::Disarmed,
             )),
             diagnostic: Some((
                 id,
@@ -867,7 +746,6 @@ impl DeliveryController {
         let record = settle_reservation(conn, io.clock, valid, |tx| {
             reservation.uncertain(tx, &reserved_at, &live_attempt.evidence.attempted_at)
         });
-        self.owner = None;
         if let Err(cause) = record {
             self.fence(id, Some(live_attempt));
             report.reason = "storage_unavailable";
@@ -946,11 +824,11 @@ pub(crate) mod test_support {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    pub(crate) fn reservation(conn: &Connection, id: i64) -> (i64, i64, Option<String>) {
+    pub(crate) fn reservation(conn: &Connection, id: i64) -> Option<String> {
         conn.query_row(
-            "SELECT preview_total,preview_written,preview_reserved_at FROM messages WHERE message_id=?1",
+            "SELECT preview_reserved_at FROM messages WHERE message_id=?1",
             [id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| row.get(0),
         )
         .unwrap()
     }
@@ -970,10 +848,7 @@ pub(crate) mod test_support {
         let locked = reader.clone();
         (reader, move || {
             locked.execute_batch("BEGIN").unwrap();
-            let (total, written, stamp) = reservation(&locked, id);
-            assert!(total > 0);
-            assert_eq!(written, 0);
-            assert!(stamp.is_some());
+            assert!(reservation(&locked, id).is_some());
             if let Some(tape) = tape {
                 tape.reader_locked();
                 clock.advance_wall(Duration::from_secs(1));
@@ -1018,11 +893,9 @@ pub(crate) mod test_support {
                         let kind = match sql {
                             "BEGIN IMMEDIATE" => "begin",
                             "COMMIT" => "commit_attempt",
-                            "ROLLBACK" => "rollback_attempt",
-                            _ if sql.starts_with("UPDATE messages") => "message_update_attempt",
                             _ => return,
                         };
-                        trace.push(json!({"kind":kind,"sql":sql}));
+                        trace.push(json!({"kind":kind}));
                     }
                 }),
             )
@@ -1067,23 +940,21 @@ pub(crate) mod test_support {
         pub(crate) reserved_at: String,
         attempted_at: String,
         pub(crate) completed_at: String,
-        initial: String,
-        pub(crate) next: Option<String>,
     }
 
     #[derive(Clone, Copy, Debug)]
     pub(crate) enum BusyCase {
         Untouched,
         Edited,
-        Multipart,
+        ManualClearance,
         LaterClearance,
     }
 
     impl BusyCase {
-        pub(crate) const ALL: [Self; 3] = [Self::Untouched, Self::Edited, Self::Multipart];
+        pub(crate) const ALL: [Self; 3] = [Self::Untouched, Self::Edited, Self::ManualClearance];
 
-        pub(crate) fn multipart(self) -> bool {
-            matches!(self, Self::Multipart | Self::LaterClearance)
+        pub(crate) fn manual_clearance(self) -> bool {
+            matches!(self, Self::ManualClearance | Self::LaterClearance)
         }
     }
 
@@ -1187,18 +1058,14 @@ pub(crate) mod test_support {
             assert!(fixture.view().pending, "{case:?}");
             let staged = fixture.view().bytes.to_vec();
             let literal = busy_literal(&staged, bracketed);
-            if case.multipart() {
-                assert_eq!(multipart_payload(literal, head).1, 1);
-            } else {
-                assert_eq!(literal, expected_literal, "{case:?}");
-            }
+            assert_eq!(literal, expected_literal, "{case:?}");
             if bracketed {
                 self.tick(fixture, Paint(literal), if edited { 0 } else { 40 });
             } else {
                 self.tick(fixture, Idle, 0);
             }
             let mut expected = staged.clone();
-            if case.multipart() {
+            if case.manual_clearance() {
                 expected.push(b'\r');
                 self.tick(fixture, Submit, 50);
                 assert_eq!(fixture.view().bytes, expected, "{case:?}");
@@ -1246,32 +1113,18 @@ pub(crate) mod test_support {
             if !later {
                 assert_eq!(fixture.view().bytes, expected, "{case:?}");
             }
-            if case.multipart() {
-                if !later {
-                    self.tick(fixture, Idle, 50);
-                    assert_eq!(fixture.view().bytes, expected, "{case:?}");
-                    assert_eq!(fixture.view().occupied, None, "{case:?}");
-                    assert_eq!(reservation(fixture.view().conn, id).1, 1, "{case:?}");
-                    self.tick(fixture, Paste(true, ""), 0);
-                }
-                for _ in 0..5 {
-                    if fixture.view().bytes.len() > expected.len() {
-                        break;
-                    }
-                    self.tick(fixture, Idle, 50);
-                }
-                let tail = fixture
-                    .view()
-                    .bytes
-                    .strip_prefix(expected.as_slice())
-                    .unwrap();
-                let continuation = busy_literal(tail, bracketed);
-                if !later {
-                    assert_eq!(multipart_payload(continuation, head).1, 2, "{case:?}");
-                }
-                let part = continuation.strip_prefix(' ').unwrap_or(continuation);
-                let frozen = self.account.as_ref().unwrap().next.as_deref().unwrap();
-                assert_eq!(crate::digest::hex(part.as_bytes()), frozen, "{case:?}");
+            let sent = broker::get_message(fixture.view().conn, id).unwrap();
+            assert_eq!(sent.status, broker::MessageStatus::Sent, "{case:?}");
+            assert_eq!(
+                sent.status_timestamp,
+                self.account.as_ref().unwrap().completed_at,
+                "{case:?}"
+            );
+            assert_eq!(reservation(fixture.view().conn, id), None, "{case:?}");
+            if case.manual_clearance() {
+                self.tick(fixture, Idle, 50);
+                assert_eq!(fixture.view().bytes, expected, "{case:?}");
+                assert_eq!(fixture.view().occupied, None, "{case:?}");
                 return;
             }
             if edited {
@@ -1329,48 +1182,18 @@ pub(crate) mod test_support {
         }
 
         fn check_account(&self, events: &[Value], busy: bool) {
-            let Some(accounting) = events.iter().position(|event| {
-                event["kind"] == "message_update_attempt"
-                    && event["sql"]
-                        .as_str()
-                        .unwrap()
-                        .contains("status_state=COALESCE")
-            }) else {
+            let Some(accounting) = events
+                .iter()
+                .rposition(|event| event["kind"] == "message_updated")
+            else {
                 return;
             };
-            let account = self
-                .account
-                .as_ref()
-                .expect("accounting has retained its request");
-            let sql = events[accounting]["sql"].as_str().unwrap();
-            let broker::PreviewReservation {
-                recipient,
-                message_id: id,
-                total,
-                written,
-            } = account.reservation;
-            let reserved_at = &account.reserved_at;
-            let timestamp = if written + 1 == total {
-                format!("status_timestamp=COALESCE('{}',", account.completed_at)
-            } else {
-                "status_timestamp=COALESCE(NULL,".to_owned()
-            };
-            for field in [
-                format!("WHERE message_id={id} AND message_id="),
-                format!("WHERE to_member_id={recipient} AND status_state='queued'"),
-                format!("AND preview_total={total} AND preview_written={written}"),
-                format!("AND preview_reserved_at='{reserved_at}'"),
-                timestamp,
-            ] {
-                assert!(sql.contains(&field), "missing {field} in {sql}");
-            }
             assert!(
                 events[..accounting]
                     .iter()
                     .any(|event| event["kind"] == "begin")
             );
             let mut after = events[accounting + 1..].iter();
-            assert!(after.any(|event| event["kind"] == "message_updated"));
             assert!(after.any(|event| event["kind"] == "commit_attempt"));
             assert_eq!(
                 after.any(|event| event["kind"] == "rollback_observed"),
@@ -1408,44 +1231,19 @@ pub(crate) mod test_support {
         let pending = delivery.pending.as_ref()?;
         let attempt = &pending.write.evidence;
         let reservation = attempt.reservation;
-        let index = usize::try_from(reservation.written + 1).unwrap();
-        let owner = delivery
-            .owner
-            .as_ref()
-            .expect("pending write retains its frozen plan");
-        let initial = crate::digest::hex(owner.plan.literal(index - 1).as_bytes());
-        let next = (index < owner.plan.len())
-            .then(|| crate::digest::hex(owner.plan.literal(index).as_bytes()));
         Some(RetainedAccount {
             reservation,
             reserved_at: attempt.reserved_at.clone(),
             attempted_at: attempt.attempted_at.clone(),
             completed_at: pending.completed_at.clone(),
-            initial,
-            next,
         })
     }
 
-    pub(crate) fn multipart_payload<'a>(
-        literal: &'a str,
-        message: &crate::broker::MessageRecord,
-    ) -> (&'a str, usize, usize) {
-        let envelope = format!(
-            "[cafleet #{} from #{}] resume your work if something was running | part: ",
+    pub(crate) fn fetch_literal(message: &crate::broker::MessageRecord) -> String {
+        format!(
+            "[cafleet #{} from #{}] resume your work if something was running | fetch",
             message.message_id, message.from_member_id,
-        );
-        let (payload, number) = literal
-            .strip_prefix(&envelope)
-            .and_then(|text| text.strip_suffix(']'))
-            .and_then(|text| text.rsplit_once(" ["))
-            .expect("the notification carries a numbered payload");
-        let (index, total) = number.split_once('/').expect("the suffix has index/total");
-        let index: usize = index.parse().expect("a decimal index");
-        let total: usize = total.parse().expect("a decimal total");
-        assert_eq!(number, format!("{index}/{total}"));
-        assert!(total >= 2 && (1..=total).contains(&index));
-        assert!(!payload.is_empty());
-        (payload, index, total)
+        )
     }
 }
 
@@ -1459,7 +1257,7 @@ mod tests {
     use crate::runtime::transport::test_support::{FakeDisplay, FakeInput, FakePty, Observer};
     use crate::runtime::{TerminalSize, TransportLimits};
     use crate::time::test_support::TestClock;
-    use std::cell::RefCell;
+    use std::cell::Cell;
     use std::sync::Arc;
 
     const HEADER: &str = "[cafleet #42 from #2]";
@@ -1664,13 +1462,10 @@ mod tests {
     }
 
     #[test]
-    fn opencode_splits_a_short_body_if_its_projection_fills_the_editor() {
+    fn opencode_uses_fetch_if_the_inline_literal_fills_the_editor() {
         let size = TerminalSize { rows: 40, cols: 80 };
         let empty = opencode_editor_frame(size.cols, &[""]);
-        for (name, words, status) in [
-            ("five rows", 57, MessageStatus::Sent),
-            ("six rows", 64, MessageStatus::Queued),
-        ] {
+        for (name, words, fetch) in [("five rows", 57, false), ("six rows", 64, true)] {
             let mut replay = Replay::new(CodingAgent::Opencode, size);
             let body = "body ".repeat(words);
             let queued = replay.queue(body.trim_end());
@@ -1682,74 +1477,72 @@ mod tests {
                 queued.text
             );
             assert!(whole.chars().count() + 1 < 512, "{name}");
-            if status == MessageStatus::Queued {
-                let (payload, index, total) = test_support::multipart_payload(literal, &queued);
-                assert_eq!((index, total), (1, 2), "{name}");
-                assert!(body.starts_with(payload), "{name}");
+            if fetch {
+                assert_eq!(literal, test_support::fetch_literal(&queued), "{name}");
             } else {
                 assert_eq!(literal, whole, "{name}");
             }
             let stored = broker::get_message(&replay.conn, queued.message_id).unwrap();
-            assert_eq!(stored.status, status, "{name}");
+            assert_eq!(stored.status, MessageStatus::Sent, "{name}");
         }
     }
 
     #[test]
-    fn multipart_round_trip_keeps_boundary_spaces_and_replans_for_a_two_digit_total() {
+    fn codex_delivers_one_literal_at_the_scalar_limit_and_one_fetch_above_it() {
         let size = TerminalSize {
             rows: 20,
             cols: 560,
         };
-        let mut replay = Replay::new(CodingAgent::Codex, size);
-        let beginning = "a ".repeat(1980);
-        let body = format!("{beginning}日本語\r\n🦀\t\x1b\x7f [4/8]  ");
-        let folded = format!("{beginning}日本語⏎🦀␉\\x1b\\x7f [4/8]␠␠");
-        let message = replay.queue(&body);
-        let empty = codex_composer_frame(size, "");
-        let mut reassembled = String::new();
-        let mut cut_a_space = false;
-        for index in 1..=10 {
-            let start = replay.pty.written.len();
-            replay.step(50, &empty);
-            for _ in 0..20 {
-                if replay.pty.written.len() > start {
-                    break;
-                }
-                replay.step(250, b"");
-            }
-            let literal = std::str::from_utf8(&replay.pty.written[start..])
-                .unwrap()
-                .to_owned();
-            let (payload, actual_index, total) =
-                test_support::multipart_payload(&literal, &message);
-            assert_eq!((actual_index, total), (index, 10));
-            if index < total {
-                assert_eq!(literal.chars().count(), 512, "part {index}");
-                cut_a_space |= payload.ends_with(' ') || payload.starts_with(' ');
-            }
-            reassembled.push_str(payload);
-            let stored = broker::get_message(&replay.conn, message.message_id).unwrap();
-            assert_eq!(stored.text, body, "part {index}");
-            assert_eq!(
-                stored.status,
-                if index == total {
-                    MessageStatus::Sent
-                } else {
-                    MessageStatus::Queued
-                },
-                "part {index}"
+        for (name, overflow, crlf) in [
+            ("512 scalars", 0, false),
+            ("513 scalars", 1, false),
+            ("CRLF fills the entire folding budget", 0, true),
+            ("CRLF exceeds the folding budget", 1, true),
+        ] {
+            let mut replay = Replay::new(CodingAgent::Codex, size);
+            let probe = replay.queue("");
+            let prefix = format!(
+                "[cafleet #{} from #{}] resume your work if something was running | body: ",
+                probe.message_id, probe.from_member_id,
             );
-
-            let literal_end = replay.pty.written.len();
-            replay.step(50, &codex_composer_frame(size, &literal));
+            let budget = 512 - prefix.chars().count();
+            let (body, folded) = if crlf {
+                (
+                    "\r\n".repeat(budget) + &"x".repeat(overflow),
+                    "⏎".repeat(budget),
+                )
+            } else {
+                let tail = "日本語⏎🦀␉\\x1b\\x7f [4/8]␠␠";
+                let beginning = "x".repeat(budget - tail.chars().count() + overflow);
+                (
+                    format!("{beginning}日本語\r\n🦀\t\x1b\x7f [4/8]  "),
+                    format!("{beginning}{tail}"),
+                )
+            };
+            replay
+                .conn
+                .execute(
+                    "UPDATE messages SET text=?1 WHERE message_id=?2",
+                    rusqlite::params![body, probe.message_id],
+                )
+                .unwrap();
+            let expected = if overflow == 0 {
+                format!("{prefix}{folded}")
+            } else {
+                test_support::fetch_literal(&probe)
+            };
+            replay.step(0, &codex_composer_frame(size, ""));
+            assert_eq!(replay.pty.written, expected.as_bytes(), "{name}");
+            let stored = broker::get_message(&replay.conn, probe.message_id).unwrap();
+            assert_eq!(stored.text, body, "{name}");
+            assert_eq!(stored.status, MessageStatus::Sent, "{name}");
+            replay.step(50, &codex_composer_frame(size, &expected));
             assert_eq!(
-                &replay.pty.written[literal_end..],
-                replay.plan.submit(),
-                "part {index}"
+                replay.pty.written,
+                [expected.as_bytes(), replay.plan.submit()].concat(),
+                "{name}"
             );
         }
-        assert!(cut_a_space);
-        assert_eq!(reassembled, folded);
     }
 
     #[test]
@@ -1879,120 +1672,97 @@ mod tests {
     }
 
     #[test]
-    fn planning_finishes_crlf_and_yields_at_the_trailing_scan_budget() {
+    fn oversized_body_is_checked_as_one_fetch_literal() {
         let size = TerminalSize {
             rows: 20,
             cols: 560,
         };
-        let frame = codex_composer_frame(size, "");
-        for (name, body, fits_first) in [
-            (
-                "CRLF crosses the fold budget",
-                format!("{}\r\n", "a".repeat(16_383)),
-                true,
-            ),
-            ("trailing scan hits the budget", " ".repeat(16_384), false),
-        ] {
-            let mut replay = Replay::new(CodingAgent::Codex, size);
-            let queued = replay.queue(&body);
-            let clock = replay.clock.clone();
-            let fitted = std::cell::Cell::new(false);
-            let allow = |_: &str| {
-                assert!(!fitted.replace(true), "{name}");
-                clock.advance(Duration::from_millis(200));
-                true
-            };
-            let (_, reason) = replay.check_fit(0, &frame, allow);
-            assert_eq!(reason, "planning", "{name}");
-            assert_eq!(fitted.get(), fits_first, "{name}");
-            if !fits_first {
-                let (_, reason) = replay.check_fit(250, b"", allow);
-                assert_eq!(reason, "planning", "{name}");
-                assert!(fitted.get(), "{name}");
-            }
-            assert!(replay.pty.written.is_empty(), "{name}");
-            assert_eq!(
-                broker::get_message(&replay.conn, queued.message_id).unwrap(),
-                queued,
-                "{name}"
-            );
-        }
+        let mut replay = Replay::new(CodingAgent::Codex, size);
+        let body = " \r\n".repeat(32_768);
+        let message = replay.queue(&body);
+        let fetch = test_support::fetch_literal(&message);
+        let checked = Cell::new(false);
+        replay.check_fit(0, &codex_composer_frame(size, ""), |literal| {
+            assert_eq!(literal, fetch);
+            checked.set(true);
+            true
+        });
+        assert!(checked.get());
+        assert_eq!(replay.pty.written, fetch.as_bytes());
+        let stored = broker::get_message(&replay.conn, message.message_id).unwrap();
+        assert_eq!(stored.text, body);
+        assert_eq!(stored.status, MessageStatus::Sent);
     }
 
     #[test]
-    fn interrupted_fitting_resumes_only_in_verified_empty_chat() {
+    fn a_fetch_that_fails_admission_leaves_the_head_queued_until_a_fresh_fit() {
         let size = TerminalSize {
             rows: 20,
             cols: 560,
         };
-        let body = "x".repeat(ComposerPlan::MAX_PAYLOAD_BYTES + 1);
-        for (name, draft) in [("resume", ""), ("refit", "operator draft")] {
-            let mut replay = Replay::new(CodingAgent::Codex, size);
-            let message = replay.queue(&body);
-            let clock = replay.clock.clone();
-            let empty = codex_composer_frame(size, "");
-            let interrupted = RefCell::new(None);
-            for turn in 0..256 {
-                let frame = if turn == 0 { empty.as_slice() } else { b"" };
-                let (_, reason) = replay.check_fit(250, frame, |literal| {
-                    assert!(
-                        interrupted.replace(Some(literal.to_owned())).is_none(),
-                        "{name}"
-                    );
-                    clock.advance(Duration::from_millis(200));
-                    true
-                });
-                assert_eq!(reason, "planning", "{name}");
-                if interrupted.borrow().is_some() {
-                    break;
-                }
-            }
-            let first = interrupted.into_inner().expect(name);
-            assert_eq!(first.chars().count(), 512, "{name}");
-            assert!(replay.pty.written.is_empty(), "{name}");
-            assert!(!replay.marker.busy(), "{name}");
-            assert_eq!(
-                broker::get_message(&replay.conn, message.message_id).unwrap(),
-                message,
-                "{name}"
-            );
-
-            if !draft.is_empty() {
-                replay.check_fit(250, &codex_composer_frame(size, draft), |_| {
-                    panic!("occupied editor reached fitting")
-                });
-                assert!(replay.pty.written.is_empty(), "{name}");
-            }
-            let next = RefCell::new(None);
-            for turn in 0..256 {
-                let bytes = if turn == 0 && !draft.is_empty() {
-                    empty.as_slice()
-                } else {
-                    b""
-                };
-                replay.check_fit(250, bytes, |literal| {
-                    next.borrow_mut().get_or_insert_with(|| literal.to_owned());
-                    true
-                });
-                if !replay.pty.written.is_empty() {
-                    break;
-                }
-            }
-            let next = next.into_inner().expect(name);
-            let inserted = std::str::from_utf8(&replay.pty.written).unwrap();
-            assert_eq!(inserted.chars().count(), 512, "{name}");
-            if draft.is_empty() {
-                assert_ne!(next, first, "{name}");
-            }
-            let (payload, index, total) = test_support::multipart_payload(inserted, &message);
-            assert_eq!(index, 1, "{name}");
-            assert!(total >= 129, "{name}");
-            assert!(body.starts_with(payload), "{name}");
-            assert_eq!(
-                broker::get_message(&replay.conn, message.message_id).unwrap(),
-                message,
-                "{name}"
-            );
+        let mut replay = Replay::new(CodingAgent::Codex, size);
+        let head = replay.queue(&"x".repeat(513));
+        let next = replay.queue("following notification");
+        let fetch = test_support::fetch_literal(&head);
+        let empty = codex_composer_frame(size, "");
+        let (_, reason) = replay.check_fit(0, &empty, |literal| {
+            assert_eq!(literal, fetch);
+            false
+        });
+        assert_eq!(reason, "composer_too_small");
+        assert!(replay.pty.written.is_empty());
+        for queued in [&head, &next] {
+            let id = queued.message_id;
+            assert_eq!(broker::get_message(&replay.conn, id).unwrap(), *queued);
+            assert_eq!(test_support::reservation(&replay.conn, id), None);
         }
+
+        replay.step(250, &empty);
+        assert_eq!(replay.pty.written, fetch.as_bytes());
+        assert_eq!(
+            broker::get_message(&replay.conn, head.message_id)
+                .unwrap()
+                .status,
+            MessageStatus::Sent
+        );
+        assert_eq!(
+            broker::get_message(&replay.conn, next.message_id).unwrap(),
+            next
+        );
+    }
+
+    #[test]
+    fn expired_fit_waits_for_a_fresh_verified_empty_editor() {
+        let size = TerminalSize {
+            rows: 20,
+            cols: 560,
+        };
+        let mut replay = Replay::new(CodingAgent::Codex, size);
+        let head = replay.queue(&"x".repeat(513));
+        let fetch = test_support::fetch_literal(&head);
+        let empty = codex_composer_frame(size, "");
+        let clock = replay.clock.clone();
+        let (_, reason) = replay.check_fit(0, &empty, |literal| {
+            assert_eq!(literal, fetch);
+            clock.advance(Duration::from_millis(200));
+            true
+        });
+        assert_eq!(reason, "draining");
+        assert!(replay.pty.written.is_empty());
+        assert!(!replay.marker.busy());
+        assert_eq!(
+            test_support::reservation(&replay.conn, head.message_id),
+            None
+        );
+        assert_eq!(
+            broker::get_message(&replay.conn, head.message_id).unwrap(),
+            head
+        );
+
+        let draft = codex_composer_frame(size, "operator draft");
+        replay.check_fit(250, &draft, |_| panic!("occupied editor reached fitting"));
+        assert!(replay.pty.written.is_empty());
+        replay.step(250, &empty);
+        assert_eq!(replay.pty.written, fetch.as_bytes());
     }
 }

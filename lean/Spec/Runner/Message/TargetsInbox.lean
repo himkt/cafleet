@@ -150,7 +150,7 @@ theorem prepareInboxLocal (safe : At key state) : At key (prepareInbox state tur
     split
     · exact third
     · exact beginDirectorLocal third
-  let deadlines := schedule status.1.deadlines (status.1.occupied.map (·.part)) turn.now turn.service
+  let deadlines := schedule status.1.deadlines (status.1.occupied.map (·.target)) turn.now turn.service
   let scheduled := {status.1 with deadlines := deadlines.2}
   let editor := inspectEditor scheduled
   let inspected := inspectOccupied scheduled deadlines.1 editor
@@ -160,7 +160,7 @@ theorem prepareInboxLocal (safe : At key state) : At key (prepareInbox state tur
   split <;> exact fourth
 
 private theorem withEnter {entry : EnterAuthority} (safe : At key state)
-    (recipient : entry.part.recipient = key) : At key {state with enter := some entry} := by
+    (recipient : entry.target.key = key) : At key {state with enter := some entry} := by
   refine ⟨safe.awaiting, safe.closing, safe.notification, ?_, safe.occupied, safe.writes, safe.frozen⟩
   intro authority present
   have same := Option.some.inj present
@@ -173,7 +173,7 @@ theorem serviceEnterLocal (safe : At key state) : At key (serviceEnter state tur
   split
   · rename_i authority present
     have recipient := safe.enter authority present
-    have sent {write : WriteRequest} (target : write.target = .message authority.part) :
+    have sent {write : WriteRequest} (target : write.target = .message authority.target) :
         At key (request state turn (.ptyWrite write) (due := due)).state := by
       apply requestLocalWithDue (turn := turn) (operation := .ptyWrite write) (preview := none) safe _ due
       simpa only [RequestLocal, TargetLocal, target] using recipient

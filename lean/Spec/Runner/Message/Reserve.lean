@@ -8,17 +8,15 @@ namespace Runner
     (recipient : state.scenario.recipient = projection.key.recipient)
     (running : state.status = .running) (noPending : state.pending = none)
     (noActive : state.notification = none)
-    (frozenRecipient : ∀ frozen, state.frozen = some frozen →
-      frozen.reservation.recipient = state.scenario.recipient)
     (covered : ∀ row ∈ Messaging.sqlQueue state.scenario.recipient state.queued,
       row.createdAt ∈ projection.creationTimestamps)
-    (part : ∀ (ready : State) (frozen : FrozenNotification) (insertion : String),
+    (startLiteralAdvance : ∀ (ready : State) (frozen : FrozenNotification) (insertion : String),
       ready.scenario = state.scenario →
       ready.status = .running → ready.fenced = false →
       ready.pending = none → ready.notification = none →
       ready.frozen = some frozen → frozen.reservation.recipient = state.scenario.recipient →
-      (ready.queued = state.queued ∨ Queue.reserve state.queued frozen.reservation = .ok ready.queued) →
-      projection.Advance ready (startPart ready turn frozen insertion).1) :
+      Queue.reserve state.queued frozen.reservation = .ok ready.queued →
+      projection.Advance ready (startLiteral ready turn frozen insertion).1) :
     projection.Advance state (startNotification state turn editor).1 := by
   unfold startNotification
   simp only [Id.run, Pure.pure]
@@ -38,15 +36,12 @@ namespace Runner
   split
   · exact .refl projection state
   split
-  · rename_i frozen frozenEq
-    split
-    · split
-      · exact part state frozen _ rfl running live noPending noActive frozenEq
-          (frozenRecipient frozen frozenEq) (.inl rfl)
-      · exact .refl projection state
-    · exact .refl projection state
-  · have idle : state.messagePhase = .idle := by
-      simp [State.messagePhase, *]
+  · exact .refl projection state
+  · rename_i frozenGuard
+    have unfrozen : state.frozen = none := by
+      cases present : state.frozen <;> simp_all
+    have idle : state.messagePhase = .idle := by
+      simp [State.messagePhase, running, live, noPending, noActive, unfrozen]
     split
     · rename_i id selected
       split
@@ -58,7 +53,7 @@ namespace Runner
         · rename_i plan planned
           split
           · rename_i insertion inserted
-            let reservation : Queue.Reservation := ⟨row.recipient, row.id, plan.parts.length, 0, turn.previewReservationStamp⟩
+            let reservation : Queue.Reservation := ⟨row.recipient, row.id, turn.previewReservationStamp⟩
             let sent := request state turn (.reserve state.scenario.owner reservation)
             have issued : projection.Advance state sent.state := by
               apply MessageProjection.Advance.unrelated (writes := [])
@@ -94,8 +89,8 @@ namespace Runner
                     have recorded := reserveJournal_advance projection sent.state next turn reservation result
                       unchanged rfl rfl database recipient rowRecipient idle phase owner locked
                       reservationCovered stored persisted
-                    exact issued.trans (recorded.trans (part _ frozen insertion rfl running live noPending
-                      noActive rfl rowRecipient (.inr committed)))
+                    exact issued.trans (recorded.trans (startLiteralAdvance _ frozen insertion rfl running live noPending
+                      noActive rfl rowRecipient committed))
                   · rename_i lost
                     have resultLost : result ≠ .committed := by simpa using lost
                     have phase : (fence next state.scenario.owner).1.messagePhase =

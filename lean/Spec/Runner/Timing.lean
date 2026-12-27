@@ -5,7 +5,7 @@ namespace Runner
 
 structure Deadlines where
   regular : Option Nat := none
-  occupied : Option (MessagePart × Nat) := none
+  occupied : Option (MessageTarget × Nat) := none
   deriving DecidableEq, Repr
 
 structure Due where
@@ -13,16 +13,16 @@ structure Due where
   occupied : Bool
   deriving DecidableEq, Repr
 
-def schedule (saved : Deadlines) (slot : Option MessagePart) (now : Nat) (service : Bool) :
+def schedule (saved : Deadlines) (slot : Option MessageTarget) (now : Nat) (service : Bool) :
     Due × Deadlines :=
   if !service then (⟨false, false⟩, saved)
   else
     let regular := saved.regular.all (· ≤ now)
-    let occupied := slot.any fun part =>
-      saved.occupied.all fun (previous, deadline) => part ≠ previous || deadline ≤ now
+    let occupied := slot.any fun target =>
+      saved.occupied.all fun (previous, deadline) => target ≠ previous || deadline ≤ now
     let nextRegular := if regular then some (now + 250) else saved.regular
-    let nextOccupied := slot.bind fun part =>
-      if occupied then some (part, now + 50) else saved.occupied
+    let nextOccupied := slot.bind fun target =>
+      if occupied then some (target, now + 50) else saved.occupied
     (⟨regular, occupied⟩, ⟨nextRegular, nextOccupied⟩)
 
 def attemptDeadline (started : Nat) (clientExpires : Option Nat) : Nat :=

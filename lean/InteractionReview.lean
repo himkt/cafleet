@@ -177,8 +177,8 @@ private def checkNotificationInteractionGate : IO Unit := do
   let (held, effects) ← run "notification at 249 ms of clear time" retained [(early, [])]
   expectExact "retained approval permits insertion but leaves the queue unreserved" held.planning.runner.queued [row]
   expectExact "retained approval emits no reservation or PTY request" effects []
-  let reserve : Request := .reserve owner ⟨row.recipient, row.id, 1, 0, proposal.wallStamp⟩
-  let write : WriteRequest := ⟨.message ⟨⟨owner.database, row.recipient⟩, row.id, 1⟩, .literal, 1, 0,
+  let reserve : Request := .reserve owner ⟨row.recipient, row.id, proposal.wallStamp⟩
+  let write : WriteRequest := ⟨.message ⟨⟨owner.database, row.recipient⟩, row.id⟩, .literal, 1, 0,
     "\x1b[200~[cafleet #1 from #3] resume your work if something was running | body: hi\x1b[201~".toUTF8.data.toList⟩
   let id : RequestId := ⟨1, 1⟩
   let opened := { served proposal 351 with

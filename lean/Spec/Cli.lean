@@ -18,7 +18,7 @@ structure HostEvidence where
 private def dispatchDatabase (host : HostEvidence) (inv : Invocation) (selected : Config.Settings) :
     Execution Nat := do
   match inv.command with
-  | .fleetCreate | .fleetList | .fleetShow | .fleetDelete =>
+  | .fleetCreate | .fleetList | .fleetDelete =>
     Fleet.execute host.common host.fleet inv
   | .setup => setupCommandSelected host.common host.setup inv selected
   | .doctor => Doctor.executeSelected host.common host.doctor inv selected

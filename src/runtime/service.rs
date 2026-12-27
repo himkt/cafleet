@@ -4279,7 +4279,7 @@ mod tests {
         }
     }
 
-    use crate::runtime::preview::test_support::reservation as progress;
+    use crate::runtime::preview::test_support::reservation;
 
     mod input_service {
         use crate::runtime::service::test_support::input_service::*;
@@ -4455,10 +4455,14 @@ mod tests {
                 let message = send(&"word ".repeat(150));
                 let next = send("next");
                 let reserved_at = SystemClock.wall_stamp();
-                assert_eq!(conn.execute(
-                    "UPDATE messages SET preview_total=2,preview_written=0,preview_reserved_at=?1 WHERE message_id=?2",
-                    rusqlite::params![reserved_at,message.message_id],
-                ).unwrap(), 1);
+                assert_eq!(
+                    conn.execute(
+                        "UPDATE messages SET preview_reserved_at=?1 WHERE message_id=?2",
+                        rusqlite::params![reserved_at, message.message_id],
+                    )
+                    .unwrap(),
+                    1
+                );
                 manual(fixture, b"finish\r", until);
                 assert_eq!(fixture.wait().code(), Some(0));
                 assert_stopped(fixture, id, true);
@@ -4467,7 +4471,7 @@ mod tests {
                 assert_eq!(settled.status, Uncertain);
                 assert_eq!(settled.status_timestamp, reserved_at);
                 assert_eq!(settled.text, message.text);
-                assert_eq!(progress(conn, message.message_id), (0, 0, None));
+                assert_eq!(reservation(conn, message.message_id), None);
                 assert_eq!(next.status, Queued);
                 assert_eq!(
                     crate::broker::get_message(conn, next.message_id).unwrap(),
@@ -4891,7 +4895,7 @@ mod tests {
     mod message_delivery {
         use crate::broker::MessageStatus::{Queued, Sent, Uncertain};
         use crate::coding_agent::terminal::LiteralFraming;
-        use crate::runtime::preview::test_support::multipart_payload;
+        use crate::runtime::preview::test_support::fetch_literal;
         use crate::runtime::service::test_support::scenario::*;
         use crate::time::Clock;
         use std::time::Duration;
@@ -4901,23 +4905,6 @@ mod tests {
         const BODY: &str = "first message";
         const NEXT: &str = "next message";
         const LONG: &str = "日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語\nsecond line \x1b \"quoted\"";
-
-        fn reassembled_submissions(bytes: &[u8], message: &crate::broker::MessageRecord) -> String {
-            let submitted = std::str::from_utf8(bytes).unwrap();
-            let parts: Vec<_> = submitted
-                .strip_suffix('\r')
-                .expect("the final part was submitted")
-                .split('\r')
-                .collect();
-            let mut reassembled = String::new();
-            for (part, literal) in parts.iter().enumerate() {
-                let (payload, index, total) = multipart_payload(literal, message);
-                assert_eq!((index, total), (part + 1, parts.len()));
-                assert!(literal.len() <= 128);
-                reassembled.push_str(payload);
-            }
-            reassembled
-        }
 
         fn staged(paint: Paint) -> Runner {
             let mut runner = Runner::message_runner(paint);
@@ -5076,21 +5063,22 @@ mod tests {
         }
 
         #[test]
-        fn an_owned_multipart_message_precedes_waiting_explicit_input_and_a_backdated_message() {
+        fn a_reserved_fetch_precedes_waiting_explicit_input_and_a_backdated_message() {
             use crate::broker::runtime::{InputState, find_input};
             use crate::pane_lock::PaneLock;
 
-            const PROMPT_KEY: &str = "prompt:after-owned-multipart";
+            const PROMPT_KEY: &str = "prompt:after-reserved-fetch";
             const PROMPT: &str = "waiting explicit prompt";
             let mut runner = Runner::message_runner(Paint::Empty);
-            runner.send(LONG);
-            runner.run_for(Duration::from_secs(1));
-            let message = runner.message(LONG);
-            let first = std::str::from_utf8(&runner.child.written)
-                .unwrap()
-                .to_owned();
-            assert_eq!(multipart_payload(&first, &message).1, 1);
-            assert_eq!(message.status, Queued);
+            let message = runner.send(LONG);
+            let reader = hold_reader_at_literal(&mut runner, message.message_id);
+            runner.clock.advance(Duration::from_millis(250));
+            runner.turn_before_idle_sleep().unwrap();
+            let first = fetch_literal(&message);
+            assert_eq!(runner.child.written, first.as_bytes());
+            assert_eq!(runner.message(LONG), message);
+            assert!(super::reservation(&reader, message.message_id).is_some());
+            reader.execute_batch("ROLLBACK").unwrap();
 
             runner.step(Step::Prompt {
                 key: PROMPT_KEY,
@@ -5112,9 +5100,7 @@ mod tests {
                 crate::broker::oldest_queued_message(conn, recipient).unwrap(),
                 Some(message.clone())
             );
-            let (total, written, stamp) = super::progress(conn, message.message_id);
-            assert!(written > 0 && written < total && stamp.is_some());
-            runner.run_for(Duration::from_millis(200));
+            assert!(super::reservation(conn, message.message_id).is_some());
             assert_eq!(runner.child.written, first.as_bytes());
             assert_eq!(runner.message_status(NEXT), Queued);
 
@@ -5138,29 +5124,16 @@ mod tests {
                 runner.run_until(until, |_| false);
             }
             let next_literal = runner.message_line(NEXT);
-            let expected_tail = format!("{PROMPT}\r{next_literal}\r");
-            let writes = std::str::from_utf8(&runner.child.written).unwrap();
-            let parts = writes.strip_suffix(&expected_tail).unwrap_or_else(|| {
-                let tail_start =
-                    writes.floor_char_boundary(writes.len().saturating_sub(expected_tail.len()));
-                panic!(
-                    "explicit input and the next head follow the last part: expected suffix {expected_tail:?}, actual suffix {:?}",
-                    &writes[tail_start..]
-                )
-            });
             assert!(prompt_completed, "the explicit prompt completed durably");
-            assert!(parts.starts_with(&first));
-            assert_eq!(
-                reassembled_submissions(parts.as_bytes(), &message),
-                LONG.replace('\n', "⏎").replace('\x1b', "\\x1b")
-            );
+            let expected = format!("{first}\r{PROMPT}\r{next_literal}\r");
+            assert_eq!(runner.child.written, expected.as_bytes());
             let stored =
                 crate::broker::get_message(&runner.fixture.conn, message.message_id).unwrap();
             assert_eq!(stored.text, LONG);
             assert_eq!(stored.status, Sent);
             assert_eq!(
-                super::progress(&runner.fixture.conn, message.message_id),
-                (0, 0, None)
+                super::reservation(&runner.fixture.conn, message.message_id),
+                None
             );
             assert_eq!(runner.message_status(NEXT), Sent);
         }
@@ -5221,12 +5194,16 @@ mod tests {
             for case in BusyCase::ALL {
                 let mut runner = Runner::message_runner(Paint::Whole);
                 runner.child.redraw = None;
-                let head = runner.send(if case.multipart() { LONG } else { BODY });
+                let head = runner.send(if case.manual_clearance() { LONG } else { BODY });
                 let trace = BusyTrace::new(runner.clock.clone(), &mut runner.fixture.conn, &head);
                 let reader =
                     hold_traced_reader_at_literal(&mut runner, head.message_id, Some(trace.tape()));
                 advance_wall_on_next_commit(&mut runner.fixture.conn, runner.clock.clone());
-                let literal = runner.message_line(&head.text);
+                let literal = if case.manual_clearance() {
+                    fetch_literal(&head)
+                } else {
+                    runner.message_line(&head.text)
+                };
                 trace.replay(&mut runner, &reader, &head, case, &literal, false);
             }
         }
@@ -5304,9 +5281,9 @@ mod tests {
                     .unwrap();
                 assert!(runner.coordinator.message_accounting_pending());
                 let before = runner.fixture.run.clone();
-                let reserved = super::progress(&reader, id);
+                let reserved = super::reservation(&reader, id);
                 reader.execute_batch("ROLLBACK").unwrap();
-                let reserved_at = reserved.2.as_deref().unwrap();
+                let reserved_at = reserved.as_deref().unwrap();
                 let attempted_at = attempted_at.get().unwrap().as_str();
                 assert!(reserved_at < attempted_at);
                 if changed_owner {
@@ -5330,7 +5307,7 @@ mod tests {
                     let retired = runner.message(BODY);
                     assert_eq!(retired.status, Uncertain);
                     assert_eq!(retired.status_timestamp, attempted_at);
-                    assert_eq!(super::progress(&runner.fixture.conn, id), (0, 0, None));
+                    assert_eq!(super::reservation(&runner.fixture.conn, id), None);
                 }
                 assert_eq!(runner.child.written, runner.message_line(BODY).as_bytes());
                 assert_eq!(runner.message(NEXT), later);
@@ -5396,9 +5373,9 @@ mod tests {
             assert!(denied.load(Ordering::SeqCst));
             let literal = runner.message_line(BODY);
             assert_eq!(runner.child.written, literal.as_bytes());
-            let reserved = super::progress(&reader, head.message_id);
+            let reserved = super::reservation(&reader, head.message_id);
             assert_eq!(
-                super::progress(&runner.fixture.conn, head.message_id),
+                super::reservation(&runner.fixture.conn, head.message_id),
                 reserved
             );
             assert_eq!(runner.message(BODY), head);
@@ -5420,7 +5397,7 @@ mod tests {
             assert_eq!(runner.coordinator.staged_message_id(), None);
             assert_eq!(runner.message(BODY), head);
             assert_eq!(
-                super::progress(&runner.fixture.conn, head.message_id),
+                super::reservation(&runner.fixture.conn, head.message_id),
                 reserved
             );
             assert_eq!(runner.message(NEXT), next);
@@ -5474,8 +5451,8 @@ mod tests {
                 let literal = runner.message_line(BODY);
                 assert_eq!(runner.child.written, literal.as_bytes());
                 assert_eq!(updates.load(Ordering::SeqCst), 2, "reserve and account");
-                let reserved = super::progress(&reader, id);
-                let reserved_at = reserved.2.as_deref().unwrap();
+                let reserved = super::reservation(&reader, id);
+                let reserved_at = reserved.as_deref().unwrap();
                 let attempted_at = attempt_stamp.get().unwrap().as_str();
                 assert!(reserved_at < attempted_at && attempted_at < completed_at.as_str());
                 let retained_attempt = runner
@@ -5487,7 +5464,7 @@ mod tests {
                 let account = runner.coordinator.retained_busy_account().unwrap();
                 assert_eq!(account.reserved_at, reserved_at);
                 assert_eq!(account.completed_at, completed_at);
-                assert_eq!(super::progress(&runner.fixture.conn, id), reserved);
+                assert_eq!(super::reservation(&runner.fixture.conn, id), reserved);
                 assert!(runner.fixture.conn.is_autocommit());
                 assert_eq!(runner.message(BODY), head);
 
@@ -5518,7 +5495,7 @@ mod tests {
                     tick(&mut runner, 1);
                     assert_eq!(updates.load(Ordering::SeqCst), expected);
                     assert!(runner.fixture.conn.is_autocommit());
-                    assert_eq!(super::progress(&runner.fixture.conn, id), reserved);
+                    assert_eq!(super::reservation(&runner.fixture.conn, id), reserved);
                     assert_eq!(runner.message(BODY), head);
                     assert_eq!(runner.message(NEXT), next);
                     assert_eq!(runner.child.written, while_pending.as_bytes());
@@ -5532,7 +5509,7 @@ mod tests {
                 sent.status = Sent;
                 sent.status_timestamp = completed_at;
                 assert_eq!(runner.message(BODY), sent);
-                assert_eq!(super::progress(&runner.fixture.conn, id), (0, 0, None));
+                assert_eq!(super::reservation(&runner.fixture.conn, id), None);
                 assert_eq!(updates.load(Ordering::SeqCst), 8);
                 assert_eq!(runner.child.written, while_pending.as_bytes());
 
@@ -5548,7 +5525,7 @@ mod tests {
         }
 
         #[test]
-        fn pending_multipart_keeps_manual_clearance_for_the_frozen_continuation() {
+        fn pending_fetch_keeps_manual_clearance_through_accounting_retry() {
             for draft in ["/a-later-draft", "draft"] {
                 let mut runner = Runner::message_runner(Paint::Empty);
                 let head = runner.send(LONG);
@@ -5558,23 +5535,16 @@ mod tests {
                 runner.clock.advance(Duration::from_millis(250));
                 runner.turn_before_idle_sleep().unwrap();
                 let first = String::from_utf8(runner.child.written.clone()).unwrap();
-                let (_, index, total) = multipart_payload(&first, &head);
-                assert_eq!(index, 1);
-                let frozen = runner
-                    .coordinator
-                    .retained_busy_account()
-                    .and_then(|account| account.next)
-                    .expect("pending multipart retains the next part");
-                let reserved = super::progress(&reader, id);
-                assert_eq!(reserved.0, i64::try_from(total).unwrap());
-                assert_eq!(reserved.1, 0);
+                assert_eq!(first, fetch_literal(&head));
+                let reserved = super::reservation(&reader, id);
+                assert!(reserved.is_some());
                 runner.repaint(Paint::Whole);
                 runner.turn_before_idle_sleep().unwrap();
                 runner.step(Step::Type(b"\r"));
                 runner.run_for(Duration::from_millis(180));
                 assert_eq!(runner.child.written, format!("{first}\r").as_bytes());
                 assert_eq!(runner.message(LONG), head);
-                assert_eq!(super::progress(&runner.fixture.conn, id), reserved);
+                assert_eq!(super::reservation(&runner.fixture.conn, id), reserved);
                 let verified_submit = runner.transport.verified_manual_submit();
                 assert!(verified_submit.is_some());
 
@@ -5583,7 +5553,7 @@ mod tests {
                 let submitted = format!("{first}\r");
                 assert_eq!(runner.child.written, submitted.as_bytes(), "{draft}");
                 assert_eq!(
-                    super::progress(&runner.fixture.conn, id),
+                    super::reservation(&runner.fixture.conn, id),
                     reserved,
                     "{draft}"
                 );
@@ -5592,29 +5562,22 @@ mod tests {
                 assert_eq!(runner.message(NEXT), next, "{draft}");
                 assert_eq!(runner.child.written, submitted.as_bytes(), "{draft}");
                 assert_eq!(runner.coordinator.staged_message_id(), None, "{draft}");
-                assert_eq!(runner.message(LONG), head, "{draft}");
+                assert_eq!(runner.message_status(LONG), Sent, "{draft}");
                 assert_eq!(
-                    super::progress(&runner.fixture.conn, id),
-                    (reserved.0, 1, reserved.2),
+                    super::reservation(&runner.fixture.conn, id),
+                    None,
                     "{draft}"
                 );
                 runner.repaint(Paint::Empty);
                 runner.set_paint(Paint::Whole);
                 runner.run_for(Duration::from_secs(5));
                 let next_literal = runner.message_line(NEXT);
-                let bytes = std::str::from_utf8(&runner.child.written).unwrap();
-                let parts = bytes
-                    .strip_suffix(&format!("{next_literal}\r"))
-                    .expect("the later message follows the frozen continuation");
-                let continuation = parts.strip_prefix(&submitted).unwrap();
-                let second = continuation.split_once('\r').unwrap().0;
-                assert_eq!(crate::digest::hex(second.as_bytes()), frozen, "{draft}");
                 assert_eq!(
-                    reassembled_submissions(parts.as_bytes(), &head),
-                    LONG.replace('\n', "⏎").replace('\x1b', "\\x1b")
+                    runner.child.written,
+                    format!("{submitted}{next_literal}\r").as_bytes(),
+                    "{draft}"
                 );
-                assert_eq!(runner.message_status(LONG), Sent);
-                assert_eq!(super::progress(&runner.fixture.conn, id), (0, 0, None));
+                assert_eq!(runner.message_status(NEXT), Sent, "{draft}");
             }
         }
 
@@ -5765,7 +5728,7 @@ mod tests {
                         [id],
                     ).unwrap();
                 }
-                let reservation = super::progress(&runner.fixture.conn, id);
+                let reservation = super::reservation(&runner.fixture.conn, id);
                 runner.child.draw(synthetic_draft("a later draft"));
                 runner.step(Step::Prompt {
                     key: "prompt:after-accounting-fence",
@@ -5780,7 +5743,7 @@ mod tests {
                 assert_eq!(runner.coordinator.staged_message_id(), None, "{failure}");
                 assert_eq!(runner.message(BODY), head, "{failure}");
                 assert_eq!(
-                    super::progress(&runner.fixture.conn, id),
+                    super::reservation(&runner.fixture.conn, id),
                     reservation,
                     "{failure}"
                 );
@@ -5814,16 +5777,15 @@ mod tests {
                 .conn
                 .execute_batch(
                     "CREATE TRIGGER fail_release BEFORE UPDATE ON messages
-                 WHEN OLD.preview_total > 0 AND NEW.preview_total = 0
+                 WHEN OLD.preview_reserved_at IS NOT NULL AND NEW.preview_reserved_at IS NULL
                  BEGIN SELECT RAISE(ABORT, 'cannot release preview'); END;",
                 )
                 .unwrap();
             runner.child.write_limit = Some(0);
             runner.run_for(Duration::from_millis(500));
             assert!(runner.child.written.is_empty());
-            let reservation = super::progress(&runner.fixture.conn, head.message_id);
-            assert_eq!((reservation.0, reservation.1), (1, 0));
-            assert!(reservation.2.is_some());
+            let reservation = super::reservation(&runner.fixture.conn, head.message_id);
+            assert!(reservation.is_some());
             runner
                 .fixture
                 .conn
@@ -5839,7 +5801,7 @@ mod tests {
             assert_eq!(runner.message(BODY), head);
             assert_eq!(runner.message(NEXT), next);
             assert_eq!(
-                super::progress(&runner.fixture.conn, head.message_id),
+                super::reservation(&runner.fixture.conn, head.message_id),
                 reservation
             );
         }

@@ -25,10 +25,6 @@ theorem stopNotification_passive (safe : Passive recipient state)
   · rw [ite_eq_left retired]
     exact journal_passive (fenced_passive safe) rfl
   rw [ite_eq_right retired]
-  by_cases retained : (!(unknown || active.effective) && decide (active.reservation.written > 0)) = true
-  · rw [ite_eq_left retained]
-    exact ⟨safe.active, safe.pending, by simp, safe.frozen, safe.rows, safe.valid⟩
-  rw [ite_eq_right retained]
   by_cases missing : ((unknown || active.effective) &&
       (if unknown || active.effective then active.attemptedAt else none).isNone) = true
   · rw [ite_eq_left missing]
@@ -58,7 +54,7 @@ theorem stopNotification_passive (safe : Passive recipient state)
   have occupied (next : State) (valid : Passive recipient next) :
       Passive recipient (if unknown || active.effective then
         match active.write.target with
-        | .message part => { next with occupied := some {part}, enter := none }
+        | .message notificationDestination => { next with occupied := some { target := notificationDestination }, enter := none }
         | _ => next
         else next) := by
     split
@@ -187,10 +183,10 @@ theorem advanceNotification_passive (safe : Passive recipient state)
       | apply branch
       | split
 
-private theorem startPart_passive {insertion : String} (safe : Passive recipient state)
+private theorem startLiteral_passive {insertion : String} (safe : Passive recipient state)
     (different : frozen.reservation.recipient ≠ recipient) :
-    Passive recipient (startPart state turn frozen insertion).1 := by
-  unfold startPart
+    Passive recipient (startLiteral state turn frozen insertion).1 := by
+  unfold startLiteral
   apply advanceNotification_passive
   · exact note_passive safe different
   · exact different
@@ -204,12 +200,7 @@ theorem startNotification_passive (safe : Passive recipient state) :
   split
   · exact safe
   split
-  · rename_i frozen found
-    split
-    · split
-      · exact startPart_passive safe (safe.frozen frozen found)
-      · exact safe
-    · exact safe
+  · exact safe
   split
   · split
     · rename_i row found
@@ -220,7 +211,7 @@ theorem startNotification_passive (safe : Passive recipient state) :
       · rename_i plan planned
         split
         · rename_i insertion inserted
-          let reservation : Queue.Reservation := ⟨row.recipient, row.id, plan.parts.length, 0, turn.previewReservationStamp⟩
+          let reservation : Queue.Reservation := ⟨row.recipient, row.id, turn.previewReservationStamp⟩
           let frozen : FrozenNotification := ⟨reservation, plan⟩
           have different : reservation.recipient ≠ recipient := by
             simpa only [reservation, rowRecipient] using safe.active
@@ -233,7 +224,7 @@ theorem startNotification_passive (safe : Passive recipient state) :
             · rename_i outcome responded
               split
               · split
-                · apply startPart_passive _ different
+                · apply startLiteral_passive _ different
                   apply journal_passive
                   · refine ⟨safe.active, safe.pending, safe.notification, ?_, rows, safe.valid⟩
                     intro available selected

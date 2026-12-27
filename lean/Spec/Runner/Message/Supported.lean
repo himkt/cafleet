@@ -8,8 +8,8 @@ namespace Runner
 private theorem noAwaitingLiteral_of_targetFree {state : State} {active : Notification}
     (safe : MessageLineage state) (live : state.notification = some active)
     (clear : notificationTargetFree state active = true) : state.NoAwaitingLiteral := by
-  intro id write part pending target stage
-  obtain ⟨actual, present, _, _, pin⟩ := safe.awaitingLiteral id write part pending target stage
+  intro id write notificationDestination pending target stage
+  obtain ⟨actual, present, _, _, pin⟩ := safe.awaitingLiteral id write notificationDestination pending target stage
   have same := Option.some.inj (present.symm.trans live)
   have blocked : state.awaiting.any (fun entry => match entry.2 with
       | .ptyWrite prior => prior.target == active.write.target
@@ -108,9 +108,9 @@ set_option maxHeartbeats 3000000 in
         change (if sent.response == .outstanding then staging.awaiting ++ [(sent.id, .ptyWrite write)]
           else staging.awaiting) = staging.awaiting
         simp [replied]
-      intro id prior part member target literal
+      intro id prior notificationDestination member target literal
       rw [awaits] at member
-      exact noAwaitingLiteral_of_targetFree staged rfl stageClear id prior part member target literal
+      exact noAwaitingLiteral_of_targetFree staged rfl stageClear id prior notificationDestination member target literal
     have sentOrder : write.attempt ≤ sent.id.occurrence := by
       change write.attempt ≤ staging.occurrence
       simpa only [attempt] using stampOrder
@@ -121,9 +121,6 @@ set_option maxHeartbeats 3000000 in
       change ∀ row ∈ Messaging.sqlQueue stamped.reservation.recipient state.queued,
         row.createdAt ∈ projection.creationTimestamps
       simpa only [stamps.1] using localCoverage
-    obtain ⟨_, _, _, nonnegative, _⟩ := Queue.validated_reservation preview.validated
-    rw [previewStamp] at nonnegative
-    have partIndex : (stamped.reservation.written + 1).toNat = stamped.reservation.written.toNat + 1 := by omega
     have key : (⟨state.scenario.owner.database, stamped.reservation.recipient⟩ : RecipientKey) = projection.key := by
       cases exactKey : projection.key with
       | mk path receiver =>
@@ -131,11 +128,10 @@ set_option maxHeartbeats 3000000 in
         change path = state.scenario.owner.database at database
         change stamped.reservation.recipient = receiver at stampedTarget
         rw [database, stampedTarget]
-    let selected : MessagePart := ⟨projection.key, stamped.reservation.id,
-      (stamped.reservation.plan (projection.owner state.scenario.owner) projection.reservationTime).part⟩
-    have projected : sent.state.previewPart stamped.reservation = selected := by
-      change state.previewPart stamped.reservation = selected
-      simp only [State.previewPart, selected, Queue.Reservation.plan, Messaging.Plan.part, partIndex]
+    let selected : MessageTarget := ⟨projection.key, stamped.reservation.id⟩
+    have projected : sent.state.previewTarget stamped.reservation = selected := by
+      change state.previewTarget stamped.reservation = selected
+      simp only [State.previewTarget, selected]
       rw [key]
     have addressed := (issuedLineage.activeTarget stamped sentActive).trans (congrArg WriteTarget.message projected)
     have history (result : WriteResult) :
@@ -195,7 +191,7 @@ set_option maxHeartbeats 3000000 in
           database recipient stampedTarget authority stampedCoverage stage address attempt offset bytes addressed validResponse
           (history result))⟩
 
-@[spec_entry] theorem startPart_supported (projection : MessageProjection) (state : State) (turn : Turn)
+@[spec_entry] theorem startLiteral_supported (projection : MessageProjection) (state : State) (turn : Turn)
     (frozen : FrozenNotification) (insertion : String) (lineage : MessageLineage state)
     (frontier : state.authorityFrontier) (installed : state.frozen = some frozen) (idleAccounting : state.pending = none)
     (idle : state.notification = none) (running : state.status = .running) (unfenced : state.fenced = false)
@@ -203,18 +199,18 @@ set_option maxHeartbeats 3000000 in
     (recipient : projection.key.recipient = state.scenario.recipient)
     (covered : ∀ row ∈ Messaging.sqlQueue state.scenario.recipient state.queued,
       row.createdAt ∈ projection.creationTimestamps) :
-    MessageLineage (startPart state turn frozen insertion).1 ∧
-      projection.Advance state (startPart state turn frozen insertion).1 := by
+    MessageLineage (startLiteral state turn frozen insertion).1 ∧
+      projection.Advance state (startLiteral state turn frozen insertion).1 := by
   let frame := snapshot state
   let active : Notification := ⟨frozen.reservation,
-    { target := .message (state.previewPart frozen.reservation)
+    { target := .message (state.previewTarget frozen.reservation)
       attempt := state.occurrence
       literal := Literal.pin frame (state.scenario.backend == .codex) insertion
       deadline := turn.now + 200 },
     frame, insertion, state.outer.editorGeneration, 0, false, none⟩
   let started := { state with notification := some active }
-  have issued := startPart_messageLineage state turn frozen insertion lineage idle
-  have path : startPart state turn frozen insertion = advanceNotification started turn active true := issued.1
+  have issued := startLiteral_messageLineage state turn frozen insertion lineage idle
+  have path : startLiteral state turn frozen insertion = advanceNotification started turn active true := issued.1
   have staged : MessageLineage started := issued.2.1
   have coherent : ReservationCoherent started := by
     refine ⟨?_, ?_, ?_⟩

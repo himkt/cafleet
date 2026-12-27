@@ -15,22 +15,18 @@ theorem literalJournal_advance (projection : MessageProjection) (before after : 
     (covered : ∀ row ∈ Messaging.sqlQueue checked.reservation.recipient before.queued,
       row.createdAt ∈ projection.creationTimestamps)
     (stage : record.request.stage = .literal)
-    (addressed : record.request.target = .message ⟨projection.key, checked.reservation.id,
-      (checked.reservation.plan (projection.owner before.scenario.owner) projection.reservationTime).part⟩)
+    (addressed : record.request.target = .message ⟨projection.key, checked.reservation.id⟩)
     (beforePhase : before.messagePhase =
-      if messageAttemptSeen ⟨projection.key, checked.reservation.id,
-        (checked.reservation.plan (projection.owner before.scenario.owner) projection.reservationTime).part⟩
+      if messageAttemptSeen ⟨projection.key, checked.reservation.id⟩
         before.writes record then .writing checked.reservation else .reserved checked.reservation)
     (afterPhase : after.messagePhase =
-      if messageAttemptSeen ⟨projection.key, checked.reservation.id,
-        (checked.reservation.plan (projection.owner before.scenario.owner) projection.reservationTime).part⟩
+      if messageAttemptSeen ⟨projection.key, checked.reservation.id⟩
         before.writes record || record.possiblyEffective then .writing checked.reservation else .reserved checked.reservation) :
     projection.Advance before (journal before after turn (.write record) (sameRows.symm ▸ MessageRows.unchanged)) := by
-  let part : MessagePart := ⟨projection.key, checked.reservation.id,
-    (checked.reservation.plan (projection.owner before.scenario.owner) projection.reservationTime).part⟩
+  let notificationDestination : MessageTarget := ⟨projection.key, checked.reservation.id⟩
   let backing : MessageRows before.queued (.write record) after.queued := sameRows.symm ▸ MessageRows.unchanged
   let entry := messageMicrostep before after turn (.write record) backing
-  have firstEffect := firstMessageEffect_of_target part before.writes record addressed
+  have firstEffect := firstMessageEffect_of_target notificationDestination before.writes record addressed
   have activeDatabase := database.trans (congrArg (·.owner.database) sameScenario).symm
   apply journal_advance projection before after turn (.write record) backing sameMessages
   change MessageMove projection.key (projection.view before) before.writes (projection.eventsAt entry)
@@ -38,13 +34,13 @@ theorem literalJournal_advance (projection : MessageProjection) (before after : 
   rw [projection.view_local before database, projection.view_local after activeDatabase, sameScenario,
     sameRows, appended]
   simp only [ite_eq_left recipient]
-  change before.messagePhase = (if messageAttemptSeen part before.writes record then .writing checked.reservation
+  change before.messagePhase = (if messageAttemptSeen notificationDestination before.writes record then .writing checked.reservation
     else .reserved checked.reservation) at beforePhase
-  change after.messagePhase = (if messageAttemptSeen part before.writes record || record.possiblyEffective
+  change after.messagePhase = (if messageAttemptSeen notificationDestination before.writes record || record.possiblyEffective
     then .writing checked.reservation else .reserved checked.reservation) at afterPhase
   obtain ⟨_, matched⟩ := authority.matches_after_inserts projection checked (move := entry) previousRows target covered
   rw [congrArg projection.owner owner] at matched
-  by_cases seen : messageAttemptSeen part before.writes record = true
+  by_cases seen : messageAttemptSeen notificationDestination before.writes record = true
   · have first : firstMessageEffect projection.key before.writes record = none := by
       simpa [seen] using firstEffect
     by_cases effective : record.possiblyEffective = true
@@ -60,11 +56,11 @@ theorem literalJournal_advance (projection : MessageProjection) (before after : 
       simp only [beforePhase, afterPhase, seen, Bool.true_or, ite_true, event]
       exact .idleRecord first
   · by_cases effective : record.possiblyEffective = true
-    · have first : firstMessageEffect projection.key before.writes record = some (part.message, part.part) := by
+    · have first : firstMessageEffect projection.key before.writes record = some notificationDestination.id := by
         simpa [seen, effective] using firstEffect
-      have event : projection.eventsAt entry = some (.write part.message.toNat part.part) := by
+      have event : projection.eventsAt entry = some (.write notificationDestination.id.toNat) := by
         simp [entry, MessageProjection.eventsAt, messageMicrostep, database, recipient, first, guard]
-      have unseen : messageAttemptSeen part before.writes record = false := Bool.eq_false_iff.mpr seen
+      have unseen : messageAttemptSeen notificationDestination before.writes record = false := Bool.eq_false_iff.mpr seen
       simp only [beforePhase, afterPhase, unseen, effective, Bool.false_or, Bool.false_eq_true, ite_false,
         ite_true, MessageProjection.phase, event, MessageView.ofRows]
       exact .firstWrite positive first (.write matched)
@@ -73,7 +69,7 @@ theorem literalJournal_advance (projection : MessageProjection) (before after : 
       have event : projection.eventsAt entry = none := by
         simp [entry, MessageProjection.eventsAt, messageMicrostep, database, recipient, first, guard,
           beforePhase, seen]
-      have unseen : messageAttemptSeen part before.writes record = false := Bool.eq_false_iff.mpr seen
+      have unseen : messageAttemptSeen notificationDestination before.writes record = false := Bool.eq_false_iff.mpr seen
       have noEffect : record.possiblyEffective = false := Bool.eq_false_iff.mpr effective
       simp only [beforePhase, afterPhase, unseen, noEffect, Bool.false_or, Bool.false_eq_true, ite_false, event]
       exact .idleRecord first
@@ -115,10 +111,8 @@ theorem notificationRecord_advance (projection : MessageProjection) (state : Sta
     (covered : ∀ row ∈ Messaging.sqlQueue active.reservation.recipient state.queued,
       row.createdAt ∈ projection.creationTimestamps)
     (stage : write.stage = .literal)
-    (addressed : write.target = .message ⟨projection.key, active.reservation.id,
-      (active.reservation.plan (projection.owner state.scenario.owner) projection.reservationTime).part⟩)
-    (effectHistory : active.effective = messageAttemptSeen ⟨projection.key, active.reservation.id,
-      (active.reservation.plan (projection.owner state.scenario.owner) projection.reservationTime).part⟩
+    (addressed : write.target = .message ⟨projection.key, active.reservation.id⟩)
+    (effectHistory : active.effective = messageAttemptSeen ⟨projection.key, active.reservation.id⟩
       state.writes ⟨id, write, result⟩) :
     projection.Advance state (notificationRecord state turn id write result next) := by
   let after := { (recordWrite state id write result).1 with notification := some next }
@@ -169,8 +163,8 @@ theorem writeResult_matches (write : WriteRequest) (response : Response) (result
   all_goals (subst result; first | exact valid | rfl)
 
 theorem resolveNotificationWrite_advance (projection : MessageProjection) (state : State) (turn : Turn)
-    (active : Notification) (id : RequestId) (write : WriteRequest) (result : WriteResult) (part : MessagePart)
-    (target : write.target = .message part)
+    (active : Notification) (id : RequestId) (write : WriteRequest) (result : WriteResult) (notificationDestination : MessageTarget)
+    (target : write.target = .message notificationDestination)
     (valid : ∃ next, active.write.advance write result = .ok next)
     (recorded : ∀ next : Notification, next.reservation = active.reservation →
       next.effective = (active.effective || (⟨id, write, result⟩ : WriteRecord).possiblyEffective) →
@@ -178,7 +172,7 @@ theorem resolveNotificationWrite_advance (projection : MessageProjection) (state
     (completion : ∀ next, active.write.advance write result = .ok (.complete next) →
       let completed := { active with write := next, effective := true }
       projection.Advance (notificationRecord state turn id write result completed)
-        (completeNotification (notificationRecord state turn id write result completed) turn completed part).1)
+        (completeNotification (notificationRecord state turn id write result completed) turn completed notificationDestination).1)
     (stop : ∀ unknown, active.write.advance write result = .ok (.stopped unknown) →
       let stopped := { active with effective := active.effective || (⟨id, write, result⟩ : WriteRecord).possiblyEffective }
       projection.Advance (notificationRecord state turn id write result stopped)

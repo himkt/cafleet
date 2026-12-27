@@ -76,7 +76,7 @@ private theorem restartCompleted_passive {scenario : Scenario}
       · simp [reopen, requested, sameOwner, running]
         exact ⟨sameRecipient.symm ▸ safe.active, safe.pending, safe.notification, safe.frozen, safe.rows, safe.valid⟩
       · by_cases occupied : (Messaging.sqlQueue base.scenario.recipient base.queued).any
-            (fun row => 0 < row.previewTotal) = true
+            (·.previewReservedAt.isSome) = true
         · simp [reopen, requested, sameOwner, running, base, occupied, Id.run]
           split
           · exact prior

@@ -79,10 +79,6 @@ run_cmd Elab.Command.liftTermElabM do
   checkTheorem `Messaging.reservation_unique (← `(
     ∀ {db recipient id reservation live history},
       Reachable recipient history db live → Reserved db id reservation → Only db id))
-  checkTheorem `Messaging.reserved_progress (← `(
-    ∀ {db recipient id reservation live history},
-      Reachable recipient history db live → Reserved db id reservation →
-        Reservation.written reservation < Reservation.total reservation))
   checkTheorem `Messaging.reserved_head (← `(
     ∀ {db recipient id reservation live history},
       Reachable recipient history db live → Reserved db id reservation → Select db (some id)))
@@ -96,19 +92,17 @@ run_cmd Elab.Command.liftTermElabM do
     ∀ {db id} {row : Row}, db id = some row → row.status ≠ .queued → ¬ Select db (some id)))
   checkTheorem `Messaging.at_most_one_attempt (← `(
     ∀ {db recipient live history},
-      Reachable recipient history db live → ∀ (id part : Nat), attempts id part history ≤ 1))
+      Reachable recipient history db live → ∀ (id : Nat), attempts id history ≤ 1))
   checkTheorem `Messaging.sent_delivered (← `(
     ∀ {db recipient id createdAt live history reservation},
       Reachable recipient history db live → db id = some ⟨createdAt, .sent, reservation⟩ →
         reservation = none ∧ SentEvidence history id))
-  checkTheorem `Messaging.multipart_crash_retirement (← `(
-    let initialPlan : Plan := ⟨2, 3, 1, ⟨2, 0, 10⟩⟩
-    let finalPlan : Plan := ⟨2, 3, 1, ⟨2, 1, 10⟩⟩
-    let reservedRows := put (fun _ => none) 1 ⟨5, .queued, some finalPlan.reservation⟩
-    ∃ history db, Reachable 2 history reservedRows (.pending finalPlan 15) ∧
+  checkTheorem `Messaging.pending_crash_retirement (← `(
+    let plan : Plan := ⟨2, 3, 1, ⟨10⟩⟩
+    let reservedRows := put (fun _ => none) 1 ⟨5, .queued, some plan.reservation⟩
+    ∃ history db, Reachable 2 history reservedRows (.pending plan 15) ∧
       Reachable 2 (.retire .confirmed :: .crash :: .contention :: history) db .down ∧
-      db 1 = some ⟨5, .uncertain, none⟩ ∧ Event.account initialPlan .confirmed ∈ history ∧
-      Delivered history 1 2 ∧ attempts 1 1 history = 1 ∧ attempts 1 2 history = 1))
+      db 1 = some ⟨5, .uncertain, none⟩ ∧ Delivered history 1 ∧ attempts 1 history = 1))
 
 open Input in
 run_cmd Elab.Command.liftTermElabM do
@@ -403,19 +397,52 @@ run_cmd Elab.Command.liftTermElabM do
 
 open Runner in
 run_cmd Elab.Command.liftTermElabM do
-  checkTheorem `Runner.Multipart.accepted (← `(
-    ∀ (admitted : Bool),
-      (let fixture := Multipart.scenarioCase admitted
-       check fixture.scenario fixture.start fixture.turns fixture.observation = .ok ()) →
-      let fixture := Multipart.scenarioCase admitted
-      Accepts fixture.scenario fixture.start fixture.turns fixture.observation))
-  checkTheorem `Runner.Multipart.successor (← `(
-    ∀ (admitted : Bool) (next : State) (emitted : List Effect),
-      (let fixture := Multipart.scenarioCase admitted
-       check fixture.scenario fixture.start fixture.turns fixture.observation = .ok ()) →
-      Trace (Multipart.scenarioCase admitted).start (Multipart.scenarioCase admitted).turns emitted next →
-      emitted = (Multipart.scenarioCase admitted).observation.effects ∧
-      next.visible = (Multipart.scenarioCase admitted).observation.visible))
+  checkTheorem `Runner.NotificationTrace.accounting_before_submission (← `(
+    NotificationTrace.check = .ok () →
+    let owner := Crash.scenario.owner
+    let account := Request.account Crash.lastAccount 0
+    let follower := NotificationTrace.follower
+    let followerReservation : Queue.Reservation := ⟨follower.recipient, follower.id, NotificationTrace.retryAt⟩
+    let pendingEffects : List Effect := [
+      .forwardedOutput Crash.emptyFrame,
+      .request ⟨1, 0⟩ (.reserve owner Crash.initialReservation),
+      .request ⟨1, 1⟩ (.ptyWrite Crash.firstWrite),
+      .request ⟨1, 2⟩ account,
+      .forwardedOutput Crash.notificationShown]
+    let commitEffects : List Effect := [.request ⟨1, 3⟩ account]
+    let submitEffects : List Effect := [
+      .forwardedOutput Crash.notificationShown,
+      .request ⟨1, 4⟩ (.ptyWrite NotificationTrace.enterWrite),
+      .forwardedOutput Crash.notificationShown]
+    let clearEffects : List Effect := [
+      .forwardedOutput Crash.emptyFrame,
+      .request ⟨1, 5⟩ (.reserve owner followerReservation),
+      .request ⟨1, 6⟩ (.ptyWrite NotificationTrace.followerWrite)]
+    let occupiedByHead (state : State) (submitted : Bool) := state.occupied.any fun slot =>
+      WriteTarget.message slot.target == Crash.firstWrite.target && slot.submittedAt.isSome == submitted
+    let stagedDraftMatches (state : State) := state.enter.any fun authority =>
+      authority.compare state (inspectEditor state) == .complete
+    let reserved : Storage.MessageRow := {
+      Crash.message with previewReservedAt := some Crash.initialReservation.reservedAt }
+    let sent : Storage.MessageRow := {
+      Crash.message with status := "sent", statusTimestamp := Crash.lastAccount.completedAt }
+    let literalRecord : WriteRecord := ⟨⟨1, 1⟩, Crash.firstWrite, .accepted Crash.firstWrite.bytes.length⟩
+    let enterRecord : WriteRecord := ⟨⟨1, 4⟩, NotificationTrace.enterWrite, .accepted 1⟩
+    ∃ pending accounted submitted cleared,
+      Reachable NotificationTrace.pendingTurns pendingEffects pending ∧
+      Reachable NotificationTrace.commitTurns (pendingEffects ++ commitEffects) accounted ∧
+      Reachable NotificationTrace.submitTurns ((pendingEffects ++ commitEffects) ++ submitEffects) submitted ∧
+      Reachable NotificationTrace.clearTurns
+        (((pendingEffects ++ commitEffects) ++ submitEffects) ++ clearEffects) cleared ∧
+      (pending.queued = [reserved, follower] ∧ pending.pending = some Crash.lastAccount ∧
+        occupiedByHead pending false = true ∧ stagedDraftMatches pending = true ∧ pending.writes = [literalRecord] ∧
+        accounted.queued = [sent, follower] ∧ accounted.pending = none ∧ occupiedByHead accounted false = true ∧
+        stagedDraftMatches accounted = true ∧ accounted.writes = pending.writes ∧
+        submitted.queued = accounted.queued ∧ occupiedByHead submitted true = true ∧
+        submitted.writes = [literalRecord, enterRecord] ∧
+        cleared.queued = [sent, { follower with previewReservedAt := some NotificationTrace.retryAt }] ∧
+        cleared.occupied = none ∧ cleared.writes = submitted.writes ∧
+        cleared.awaiting = [(⟨1, 6⟩, .ptyWrite NotificationTrace.followerWrite)])))
 
 open Runner Runner.VerifiedSubmit in
 run_cmd Elab.Command.liftTermElabM do
@@ -483,52 +510,36 @@ run_cmd Elab.Command.liftTermElabM do
 
 open Runner in
 run_cmd Elab.Command.liftTermElabM do
-  checkTheorem `Runner.Crash.multipart_crash_retirement (← `(
-    Crash.checkMultipart = .ok () →
+  checkTheorem `Runner.Crash.notification_crash_retirement (← `(
+    Crash.checkRetirement = .ok () →
     let waitingRow : Storage.MessageRow := { Crash.message with
-      previewTotal := 2
-      previewWritten := 1
-      previewReservedAt := some "2026-02-03T01:02:10+00:00" }
+      previewReservedAt := some Crash.initialReservation.reservedAt }
     let records : List WriteRecord := [
       ⟨⟨1, 1⟩, Crash.firstWrite, .accepted Crash.firstWrite.bytes.length⟩,
-      ⟨⟨1, 3⟩, ⟨.human, .forward, 3, 0, [13]⟩, .accepted 1⟩,
-      ⟨⟨1, 4⟩, Crash.secondWrite, .accepted Crash.secondWrite.bytes.length⟩,
-      ⟨⟨1, 6⟩, ⟨.human, .forward, 6, 0, [13]⟩, .accepted 1⟩]
+      ⟨⟨1, 3⟩, ⟨.human, .forward, 3, 0, [13]⟩, .accepted 1⟩]
     ∃ pending retired,
-      Reachable Crash.multipartBeforeCrash Crash.multipartEffects pending ∧
-      Reachable (Crash.multipartBeforeCrash ++ [Crash.shutdownTurn]) (Crash.multipartEffects ++ [.exit 1]) retired ∧
+      Reachable Crash.beforeCrash Crash.crashEffects pending ∧
+      Reachable (Crash.beforeCrash ++ [Crash.shutdownTurn]) (Crash.crashEffects ++ [.exit 1]) retired ∧
       (pending.queued = [waitingRow] ∧ pending.pending = some Crash.lastAccount ∧
-        pending.occupied.any (fun slot => slot.part == ⟨Crash.key, 1, 2⟩ &&
+        pending.occupied.any (fun slot => slot.target == ⟨Crash.key, 1⟩ &&
           slot.submittedAt.isSome && slot.savedClear) = true ∧
-        pending.messages.any (fun microstep => microstep.action ==
-          .account Crash.firstAccount (.accounting (.committed true))) = true ∧
-        pending.writes = records ∧
-        countAttempts (fun target => target == .message ⟨Crash.key, 1, 1⟩) pending.writes = 1 ∧
-        countAttempts (fun target => target == .message ⟨Crash.key, 1, 2⟩) pending.writes = 1 ∧
-        retired.queued = [{ Crash.message with
-          status := "uncertain"
-          statusTimestamp := "2026-02-03T01:02:15+00:00" }] ∧ retired.pending = none ∧
-        retired.status = .completed 1 ∧ retired.writes = pending.writes ∧
-        Queue.rank [Crash.message.createdAt] 5 Crash.message.createdAt = 5)))
-  checkTheorem `Runner.Crash.takeover_zero_recorded_parts (← `(
+        pending.writes = records ∧ countAttempts (· == Crash.firstWrite.target) pending.writes = 1 ∧
+        retired.queued = [Crash.retiredRow Crash.attemptedAt] ∧ retired.pending = none ∧
+        retired.status = .completed 1 ∧ retired.writes = pending.writes)))
+  checkTheorem `Runner.Crash.takeover_reserved_attempt (← `(
     Crash.checkTakeover = .ok () →
-    let reservedAt := "2026-02-03T01:02:10+00:00"
     let waitingRow : Storage.MessageRow := { Crash.message with
-      previewTotal := 2
-      previewWritten := 0
-      previewReservedAt := some reservedAt }
+      previewReservedAt := some Crash.initialReservation.reservedAt }
     ∃ before after,
       Reachable Crash.takeoverBeforeCrash Crash.takeoverEffects before ∧
       Reachable (Crash.takeoverBeforeCrash ++ Crash.takeoverTurns)
         (Crash.takeoverEffects ++ Crash.takeoverResumedEffects) after ∧
       admissible before Crash.unverifiedHandoff = false ∧
       (before.queued = [waitingRow] ∧ before.awaiting = [(⟨1, 1⟩, .ptyWrite Crash.firstWrite)] ∧
-        before.writes = [] ∧ after.queued =
-          [{ Crash.message with status := "uncertain", statusTimestamp := reservedAt }] ∧ after.awaiting = [] ∧
-        after.scenario = Crash.replacement ∧ after.status = .running ∧ after.occupied = none ∧
-        after.writes = [⟨⟨1, 1⟩, Crash.firstWrite, .possibleIO⟩] ∧
-        countAttempts (fun target => target == .message ⟨Crash.key, 1, 1⟩) after.writes = 1 ∧
-        countAttempts (fun target => target == .message ⟨Crash.key, 1, 2⟩) after.writes = 0)))
+        before.writes = [] ∧ after.queued = [Crash.retiredRow Crash.initialReservation.reservedAt] ∧
+        after.awaiting = [] ∧ after.scenario = Crash.replacement ∧ after.status = .running ∧
+        after.occupied = none ∧ after.writes = [⟨⟨1, 1⟩, Crash.firstWrite, .possibleIO⟩] ∧
+        countAttempts (· == Crash.firstWrite.target) after.writes = 1)))
 
 open Runner Runner.DeferredWitness in
 run_cmd Elab.Command.liftTermElabM do
@@ -613,8 +624,8 @@ run_cmd Elab.Command.liftTermElabM do
   checkTheorem `Runner.Reachable.message_writes_local (← `(
     ∀ {turns : List Turn} {effects : List Effect} {state : State},
       Reachable turns effects state →
-      ∀ record ∈ state.writes, ∀ part, record.request.target = .message part →
-      part.recipient.database = state.scenario.owner.database))
+      ∀ record ∈ state.writes, ∀ target, record.request.target = .message target →
+      target.key.database = state.scenario.owner.database))
   checkTheorem `Runner.Reachable.foreign_advance (← `(
     ∀ {turns : List Turn} {effects : List Effect} {before : State}
       {turn : Turn} {emitted : List Effect} {after : State},
@@ -632,21 +643,21 @@ run_cmd Elab.Command.liftTermElabM do
       ∀ {row : Storage.MessageRow}, (row ∈ move.beforeRows ∨ row ∈ move.afterRows) →
       row.recipient = key.recipient → row.createdAt ∈ messageTimestampDomain key history))
   checkTheorem `Runner.message_count_append (← `(
-    ∀ (key : RecipientKey) (id : Int) (part : Nat) (before : List WriteRecord) (record : WriteRecord),
-      countAttempts (messageTarget key id part) (before ++ [record]) =
-        countAttempts (messageTarget key id part) before +
-          (if firstMessageEffect key before record = some (id, part) then 1 else 0)))
+    ∀ (key : RecipientKey) (id : Int) (before : List WriteRecord) (record : WriteRecord),
+      countAttempts (messageTarget key id) (before ++ [record]) =
+        countAttempts (messageTarget key id) before +
+          (if firstMessageEffect key before record = some id then 1 else 0)))
   checkTheorem `Runner.messaging_projection (← `(
     ∀ {key : RecipientKey} {history : List Messaging.Event} {view : MessageView} {records : List WriteRecord},
       MessageJournal key history view records → Messaging.Reachable key.recipient.toNat history view.rows view.live))
   checkTheorem `Runner.messaging_attempt_count (← `(
     ∀ {key : RecipientKey} {history : List Messaging.Event} {view : MessageView} {records : List WriteRecord},
-      MessageJournal key history view records → ∀ (id : Int), 0 < id → ∀ (part : Nat),
-      countAttempts (messageTarget key id part) records = Messaging.attempts id.toNat part history))
+      MessageJournal key history view records → ∀ (id : Int), 0 < id →
+      countAttempts (messageTarget key id) records = Messaging.attempts id.toNat history))
   checkTheorem `Runner.at_most_one_message_attempt (← `(
     ∀ {key : RecipientKey} {history : List Messaging.Event} {view : MessageView} {records : List WriteRecord},
-      MessageJournal key history view records → ∀ (id : Int), 0 < id → ∀ (part : Nat),
-      countAttempts (messageTarget key id part) records ≤ 1))
+      MessageJournal key history view records → ∀ (id : Int), 0 < id →
+      countAttempts (messageTarget key id) records ≤ 1))
   checkTheorem `Runner.insertMessage_projects (← `(
     ∀ (projection : MessageProjection) (state : State) (turn : Turn) (row : Storage.MessageRow),
       projection.key.database = state.scenario.owner.database →
@@ -722,13 +733,13 @@ run_cmd Elab.Command.liftTermElabM do
         (projection.view state).rows (projection.view state).live))
   checkTheorem `Runner.message_attempt_count (← `(
     ∀ {turns : List Turn} {effects : List Effect} {state : State},
-      Reachable turns effects state → ∀ (key : RecipientKey) (id : Int), 0 < id → ∀ (part : Nat),
-      countAttempts (messageTarget key id part) state.writes =
-        Messaging.attempts id.toNat part ((MessageProjection.forHistory key turns state).events state)))
+      Reachable turns effects state → ∀ (key : RecipientKey) (id : Int), 0 < id →
+      countAttempts (messageTarget key id) state.writes =
+        Messaging.attempts id.toNat ((MessageProjection.forHistory key turns state).events state)))
   checkTheorem `Runner.message_attempt_bound (← `(
     ∀ {turns : List Turn} {effects : List Effect} {state : State},
-      Reachable turns effects state → ∀ (key : RecipientKey) (id : Int), 0 < id → ∀ (part : Nat),
-      countAttempts (messageTarget key id part) state.writes ≤ 1))
+      Reachable turns effects state → ∀ (key : RecipientKey) (id : Int), 0 < id →
+      countAttempts (messageTarget key id) state.writes ≤ 1))
 
 open Runner in
 run_cmd Elab.Command.liftTermElabM do
@@ -818,7 +829,7 @@ run_cmd Elab.Command.liftTermElabM do
         rows.filter (fun row => row.recipient == recipient && row.status == "queued") = []))
   checkTheorem `Messaging.select_preserves_reserved_on_insert (← `(
     ∀ {recipient : Int} {rows : List Storage.MessageRow} {reserved inserted : Storage.MessageRow},
-      (sqlQueue recipient rows).find? (fun row => decide (0 < row.previewTotal)) = some reserved →
+      (sqlQueue recipient rows).find? (fun row => row.previewReservedAt.isSome) = some reserved →
       select recipient (rows ++ [inserted]) = some reserved.id))
 
 open Queue in
@@ -843,10 +854,12 @@ run_cmd Elab.Command.liftTermElabM do
       (∀ row ∈ Messaging.sqlQueue recipient rows, row.createdAt ∈ history) →
       ∀ (candidate : Option Nat), Messaging.Select (rankedRows history shift clock recipient rows) candidate ↔
         candidate = (Messaging.select recipient rows).map Int.toNat))
-  checkTheorem `Queue.equal_progress_rejected (← `(
-    ∀ (rows : List Storage.MessageRow) (reservation : Reservation),
-      reservation.written = reservation.total →
-      validate rows reservation = .error (.invalidProgress reservation)))
+  checkTheorem `Queue.reserve_result (← `(
+    ∀ {rows after : List Storage.MessageRow} {reservation : Reservation},
+      reserve rows reservation = .ok after →
+      ∃ row, Messaging.sqlHead reservation.recipient rows = some row ∧ row.id = reservation.id ∧
+        row.previewReservedAt = none ∧
+        after = replace rows { row with previewReservedAt := some reservation.reservedAt }))
 
 open Broker in
 run_cmd Elab.Command.liftTermElabM do
@@ -942,7 +955,6 @@ private def commandEntry : Cli.Command → Name
   | .doctor => `Cli.Doctor.execute
   | .fleetCreate => `Cli.Fleet.create
   | .fleetList => `Cli.Fleet.listResult
-  | .fleetShow => `Cli.Fleet.showResult
   | .fleetDelete => `Cli.Fleet.delete
   | .memberCreate => `Cli.Member.create
   | .memberDelete => `Cli.Member.delete

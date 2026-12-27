@@ -10,7 +10,7 @@ import Spec.OuterInput
 namespace Runner
 
 structure Occupied where
-  part : MessagePart
+  target : MessageTarget
   submittedAt : Option Nat := none
   savedClear : Bool := false
   deriving DecidableEq, Repr
@@ -31,7 +31,7 @@ structure FrozenNotification where
   deriving DecidableEq, Repr
 
 structure EnterAuthority where
-  part : MessagePart
+  target : MessageTarget
   sender : Int
   literal : String
   attempt : Nat
@@ -62,7 +62,7 @@ inductive MessageAction where
 
 inductive MessageRows (before : List Storage.MessageRow) : MessageAction → List Storage.MessageRow → Prop where
   | unchanged : MessageRows before action before
-  | inserted {row : Storage.MessageRow} (positive : 0 < row.id) (queued : row.status = "queued") (unreserved : row.previewTotal = 0)
+  | inserted {row : Storage.MessageRow} (positive : 0 < row.id) (queued : row.status = "queued") (unreserved : row.previewReservedAt = none)
       (fresh : ∀ prior ∈ before, prior.id ≠ row.id) :
       MessageRows before (.insert row) (before ++ [row])
   | reserved {result : TransactionResult} (committed : result.didCommit = true)
@@ -462,7 +462,7 @@ def ingest (state : State) (turn : Turn) : State × List Effect :=
 def insertMessage (state : State) (turn : Turn) (row : Storage.MessageRow) :
     State × List Effect :=
   if invalid : row.id ≤ 0 || row.sender ≤ 0 || row.recipient ≤ 0 || row.status ≠ "queued" ||
-      row.previewTotal ≠ 0 || row.previewWritten ≠ 0 || row.previewReservedAt ≠ none ||
+      row.previewReservedAt ≠ none ||
       state.queued.any (·.id == row.id) then
     (state, [.diagnostic "invalid concurrent queued message insertion"])
   else
@@ -470,8 +470,8 @@ def insertMessage (state : State) (turn : Turn) (row : Storage.MessageRow) :
       by_cases nonpositive : row.id ≤ 0
       · exact False.elim (invalid (by simp [nonpositive]))
       · omega
-    have unreserved : row.previewTotal = 0 := by
-      by_cases reserved : row.previewTotal = 0
+    have unreserved : row.previewReservedAt = none := by
+      by_cases reserved : row.previewReservedAt = none
       · exact reserved
       · exact False.elim (invalid (by simp [reserved]))
     have queued : row.status = "queued" := by
@@ -495,7 +495,7 @@ theorem insertMessage_journal (state : State) (turn : Turn) (row : Storage.Messa
       (∃ entry, next.messages = state.messages ++ [entry] ∧ entry.action = .insert row ∧
         entry.beforeRows = state.queued ∧ entry.afterRows = next.queued ∧ entry.owner = state.scenario.owner ∧
         next.queued = state.queued ++ [row] ∧
-        0 < row.id ∧ row.status = "queued" ∧ row.previewTotal = 0 ∧
+        0 < row.id ∧ row.status = "queued" ∧ row.previewReservedAt = none ∧
         (∀ old ∈ state.queued, old.id ≠ row.id))) := by
   dsimp only
   unfold insertMessage
@@ -509,7 +509,7 @@ theorem insertMessage_journal (state : State) (turn : Turn) (row : Storage.Messa
     · by_cases h : row.status = "queued"
       · exact h
       · exact False.elim (allowed (by simp [h]))
-    · by_cases h : row.previewTotal = 0
+    · by_cases h : row.previewReservedAt = none
       · exact h
       · exact False.elim (allowed (by simp [h]))
     · intro old present same
@@ -541,15 +541,12 @@ def applyAccounting (state : State) (pending : Accounting) (reply : Response) :
     match committed : Queue.complete state.queued pending.reservation pending.completedAt with
     | .error _ => fence state pending.owner
     | .ok rows =>
-      let frozen := state.frozen.bind fun prior =>
-        let next := { prior.reservation with written := prior.reservation.written + 1 }
-        if next.written < next.total then some { prior with reservation := next } else none
       let recorded := { state with
         queued := rows
         queueSnapshot := fun key => Queue.complete_preserves_snapshot pending.reservation pending.completedAt
           (state.queueSnapshot key) committed
         pending := none
-        frozen }
+        frozen := none }
       if reply.accountingDecision == .committed then (recorded, []) else fence recorded pending.owner
   | .retry => (state, [])
   | .fenced discard _ =>
@@ -583,7 +580,7 @@ def notificationOutputCurrent (state : State) : Bool :=
 def EnterAuthority.compare (authority : EnterAuthority) (state : State)
     (editor : Editor.Inspection) : ComposerComparison :=
   if state.childOutputWatermark > authority.literalBoundary && notificationOutputCurrent state then
-    editor.compareNotification s!"[cafleet #{authority.part.message} from #{authority.sender}]"
+    editor.compareNotification s!"[cafleet #{authority.target.id} from #{authority.sender}]"
       authority.literal
   else .unreadable
 
@@ -788,11 +785,11 @@ def forwardHuman (state : State) (turn : Turn) : State × List Effect := Id.run 
     return ({ state with transportStopped := true }, [sent.effect])
   | .noIO => return (state, [sent.effect])
 
-def notificationEnterAuthority (state : State) (active : Notification) (part : MessagePart) :
+def notificationEnterAuthority (state : State) (active : Notification) (target : MessageTarget) :
     Option EnterAuthority :=
   if active.editorGeneration == state.outer.editorGeneration then
-    (state.queued.find? (·.id == part.message)).map fun row => {
-      part
+    (state.queued.find? (·.id == target.id)).map fun row => {
+      target
       sender := row.sender
       literal := active.insertion
       attempt := active.write.attempt
@@ -801,8 +798,8 @@ def notificationEnterAuthority (state : State) (active : Notification) (part : M
   else none
 
 theorem notificationEnterAuthority_fields
-    (found : notificationEnterAuthority state active part = some authority) :
-    authority.part = part ∧ authority.attempt = active.write.attempt := by
+    (found : notificationEnterAuthority state active target = some authority) :
+    authority.target = target ∧ authority.attempt = active.write.attempt := by
   unfold notificationEnterAuthority at found
   split at found
   · obtain ⟨_, _, rfl⟩ := Option.map_eq_some_iff.mp found
@@ -810,10 +807,10 @@ theorem notificationEnterAuthority_fields
   · contradiction
 
 def completeNotification (state : State) (turn : Turn) (active : Notification)
-    (part : MessagePart) : State × List Effect :=
+    (target : MessageTarget) : State × List Effect :=
   let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
-  let occupied : Occupied := { part }
-  let enter := notificationEnterAuthority state active part
+  let occupied : Occupied := { target }
+  let enter := notificationEnterAuthority state active target
   let next := { state with pending := some pending, notification := none, occupied := some occupied, enter }
   let installed := journal state next turn (.complete pending)
   if installed.owns turn && !turn.shutdown then
@@ -830,8 +827,6 @@ def stopNotification (state : State) (turn : Turn) (active : Notification)
     return (journal state fenced.1 turn .fence, fenced.2)
   let reservation := active.reservation
   let possible := unknown || active.effective
-  if !possible && reservation.written > 0 then
-    return ({ state with notification := none }, [])
   let attempt := if possible then active.attemptedAt else none
   if possible && attempt.isNone then
     let fenced := fence state state.scenario.owner
@@ -885,7 +880,7 @@ def stopNotification (state : State) (turn : Turn) (active : Notification)
   let next := journal sent.state updated.val turn action updated.property
   let next := if possible then
     match active.write.target with
-    | .message part => { next with occupied := some { part }, enter := none }
+    | .message target => { next with occupied := some { target }, enter := none }
     | _ => next
     else next
   match closeInterrupted active.write turn.now unknown with
@@ -911,7 +906,7 @@ def resolveNotificationWrite (state : State) (turn : Turn) (active : Notificatio
     let active := { active with write := next, effective := true }
     let written := journal state { observed with notification := some active } turn (.write record)
     match write.target with
-    | .message part => completeNotification written turn active part
+    | .message target => completeNotification written turn active target
     | _ => (written, [.diagnostic "notification literal lost its recipient"])
   | .ok (.stopped unknown) =>
     let logged := recordWrite state id write result
@@ -970,41 +965,35 @@ def advanceNotification (state : State) (turn : Turn) (active : Notification)
       let (next, effects) := resolveNotificationWrite sent.state turn active sent.id write result
       return (next, sent.effect :: effects)
 
-def startPart (state : State) (turn : Turn) (frozen : FrozenNotification)
+def startLiteral (state : State) (turn : Turn) (frozen : FrozenNotification)
     (insertion : String) : State × List Effect :=
   let reservation := frozen.reservation
-  let part : MessagePart := ⟨⟨state.scenario.owner.database, reservation.recipient⟩,
-    reservation.id, (reservation.written + 1).toNat⟩
+  let target : MessageTarget := ⟨⟨state.scenario.owner.database, reservation.recipient⟩, reservation.id⟩
   let frame := snapshot state
   let byteFrame := Literal.pin frame (state.scenario.backend == .codex) insertion
   let active : Notification := ⟨reservation,
-    { target := .message part, attempt := state.occurrence, literal := byteFrame, deadline := turn.now + 200 },
+    { target := .message target, attempt := state.occurrence, literal := byteFrame, deadline := turn.now + 200 },
     frame, insertion, state.outer.editorGeneration, 0, false, none⟩
   advanceNotification { state with notification := some active } turn active true
 
 def freshNotificationPlan (database : Lifecycle.DatabaseIdentity) (row : Storage.MessageRow)
     (turn : Turn) (editor : Editor.Inspection) :
     Option NotificationPlan :=
-  if turn.planningPending then none
-  else planNotification database row turn.headAssociation
-    (fun text => (editor.notificationInsertion text).isSome) editor.projectedInsertion
+  planNotification database row turn.headAssociation
+    (fun text => (editor.notificationInsertion text).isSome)
 
 def startNotification (state : State) (turn : Turn) (editor : Editor.Inspection) :
     State × List Effect := Id.run do
   if !state.owns turn || !state.directorBound || !turn.paneLocked || !requestDrainReady state turn then return (state, [])
   if state.scenario.role == .director && state.scenario.backend == .codex &&
       !editor.frame.bracketedPaste then return (state, [])
-  if let some frozen := state.frozen then
-    if let some literal := frozen.plan.literal frozen.reservation.written.toNat then
-      if let some insertion := editor.notificationInsertion literal then
-        return startPart state turn frozen insertion
-    return (state, [])
+  if state.frozen.isSome then return (state, [])
   let some id := Messaging.select state.scenario.recipient state.queued | return (state, [])
   let some row := state.queued.find? (fun row => row.id == id && row.recipient == state.scenario.recipient) |
     return (state, [.diagnostic "selected preview head is absent from its snapshot"])
   let some plan := freshNotificationPlan state.scenario.owner.database row turn editor | return (state, [])
-  let some insertion := (plan.literal 0).bind editor.notificationInsertion | return (state, [])
-  let reservation : Queue.Reservation := ⟨row.recipient, row.id, plan.parts.length, 0, turn.previewReservationStamp⟩
+  let some insertion := editor.notificationInsertion plan.literal | return (state, [])
+  let reservation : Queue.Reservation := ⟨row.recipient, row.id, turn.previewReservationStamp⟩
   match committed : Queue.reserve state.queued reservation with
   | .error _ => return (state, [])
   | .ok nextRows =>
@@ -1023,7 +1012,7 @@ def startNotification (state : State) (turn : Turn) (editor : Editor.Inspection)
         frozen := some frozen }
       if outcome == .committed then
         let next := journal sent.state next turn (.reserve reservation outcome) rowsEffect
-        let (next, effects) := startPart next turn frozen insertion
+        let (next, effects) := startLiteral next turn frozen insertion
         return (next, sent.effect :: effects)
       let fenced := fence next state.scenario.owner
       return (journal sent.state fenced.1 turn (.reserve reservation outcome) rowsEffect, sent.effect :: fenced.2)
@@ -1092,7 +1081,7 @@ def serviceEnter (state : State) (turn : Turn) (due : Due) (editor : Editor.Insp
       match entry.2 with | .ptyWrite _ => true | _ => false) then return (state, [], true)
   let role := if state.scenario.role == .member then Detector.Role.member else .director
   let submit := (Detector.submissionPlan state.scenario.backend role .prompt).submit
-  let write : WriteRequest := ⟨.message authority.part, .submit, authority.attempt, 0, submit⟩
+  let write : WriteRequest := ⟨.message authority.target, .submit, authority.attempt, 0, submit⟩
   let sent := request state turn (.ptyWrite write) (due := due)
   let some result := writeResult sent.response | return (sent.state, [sent.effect], true)
   return (resolveEnter sent.state turn sent.id write result, [sent.effect], true)
@@ -1431,7 +1420,7 @@ def reopen (state : State) (turn : Turn) : State × List Effect := Id.run do
   if scenario.owner == state.scenario.owner then
     if state.status == .running then return ({ state with scenario }, [])
     let state := abandonOutstanding state turn
-    if (Messaging.sqlQueue state.scenario.recipient state.queued).any (fun row => 0 < row.previewTotal) then
+    if (Messaging.sqlQueue state.scenario.recipient state.queued).any (·.previewReservedAt.isSome) then
       match committed : Queue.retire state.queued state.scenario.recipient state.attemptEvidence with
       | .error _ => return (state, [.diagnostic "could not retire the previous preview before reopening"])
       | .ok (queued, _) =>
@@ -1598,16 +1587,15 @@ private def lastUncertain (before after : State) : Option Int :=
 
 private def statusFacts (state : State) (turn : Turn) (drainedAtDecision : Bool) : DirectorStatus.Facts :=
   let editor := inspectEditor state
-  let occupied := state.occupied.map (·.part.message)
+  let occupied := state.occupied.map (·.target.id)
   let staged := state.frozen.map (·.reservation.id)
   let affected := (state.attemptEvidence.map (·.reservation.id)).orElse fun _ => occupied.orElse fun _ =>
-    ((Messaging.sqlHead state.scenario.recipient state.queued).filter (fun row => 0 < row.previewTotal)).map (·.id)
+    ((Messaging.sqlHead state.scenario.recipient state.queued).filter (·.previewReservedAt.isSome)).map (·.id)
   let pasteDisabled := state.scenario.backend == .codex && !editor.frame.bracketedPaste
   let nextFits := match state.frozen with
-    | some frozen => (frozen.plan.literal frozen.reservation.written.toNat).any fun literal =>
-        (editor.notificationInsertion literal).isSome
+    | some frozen => (editor.notificationInsertion frozen.plan.literal).isSome
     | none =>
-      turn.planningPending || (Messaging.sqlHead state.scenario.recipient state.queued).all fun row =>
+      (Messaging.sqlHead state.scenario.recipient state.queued).all fun row =>
         (freshNotificationPlan state.scenario.owner.database row turn editor).isSome
   { pending := state.pending.map (·.reservation.id)
     fenced := if state.fenced then affected else none
@@ -1721,7 +1709,7 @@ def prepareInbox (state : State) (turn : Turn) : PreparedInbox :=
   let drainedOutput := drainInbox human.1 turn
   let status := beginInboxStatus drainedOutput.1 turn
   let state := status.1
-  let (due, deadlines) := schedule state.deadlines (state.occupied.map (·.part)) turn.now turn.service
+  let (due, deadlines) := schedule state.deadlines (state.occupied.map (·.target)) turn.now turn.service
   let state := { state with deadlines }
   let beforeInspection := state.occupied
   let editor := inspectEditor state
@@ -1953,13 +1941,13 @@ def serviceInbox (prepared : PreparedInbox) (turn : Turn) : State × List Effect
     let (next, written) := advanceNotification state turn active false
     return (next, effects ++ written)
   if state.occupied.isNone && state.ordinaryBarrier.isNone &&
-      (due.regular || released) && (state.frozen.isSome || !ordinaryOwns state) then
+      (due.regular || released) && !ordinaryOwns state then
     let (next, staged) := startNotification state turn editor
     return (next, effects ++ staged)
   return (state, effects)
 
 def entryDue (state : State) (turn : Turn) : Due :=
-  (schedule state.deadlines (state.occupied.map (·.part)) turn.now turn.service).1
+  (schedule state.deadlines (state.occupied.map (·.target)) turn.now turn.service).1
 
 def service (before : State) (turn : Turn) : State × List Effect :=
   let transported := prepareTransport before turn
@@ -2226,14 +2214,14 @@ private def testRow : Storage.MessageRow :=
     status := "queued", statusTimestamp := "2026-02-03T01:02:00+00:00", text := "hi" }
 
 private def reservation : Queue.Reservation :=
-  ⟨2, 1, 1, 0, "2026-02-03T01:02:01+00:00"⟩
+  ⟨2, 1, "2026-02-03T01:02:01+00:00"⟩
 
 private def pending : Accounting := ⟨owner, reservation, reservation.reservedAt⟩
 
-private def part : MessagePart := ⟨⟨owner.database, 2⟩, 1, 1⟩
+private def target : MessageTarget := ⟨⟨owner.database, 2⟩, 1⟩
 
 private def literal : WriteRequest :=
-  ⟨.message part, .literal, 1, 0, ("\x1b[200~" ++ envelopeBody ++ "\x1b[201~").toUTF8.data.toList⟩
+  ⟨.message target, .literal, 1, 0, ("\x1b[200~" ++ envelopeBody ++ "\x1b[201~").toUTF8.data.toList⟩
 
 private def manual : WriteRequest := ⟨.human, .forward, 3, 0, [13]⟩
 
@@ -2287,7 +2275,7 @@ def pendingAccounting (role : Role) : Example :=
     [.forwardedOutput writtenOutput, .request ⟨1, 3⟩ enter, .forwardedOutput emptyFrame] ++ resolveEffects ++
     [.request ⟨1, 4⟩ due]
   let row := { testRow with status := "sent", statusTimestamp := reservation.reservedAt }
-  let occupied : Occupied := { part, submittedAt := some submitSeq, savedClear := true }
+  let occupied : Occupied := { target, submittedAt := some submitSeq, savedClear := true }
   ⟨scenario role, start, [initial, submit, clear, resolve],
     ⟨observed, ⟨[row], some occupied, none, false, [], [],
       [⟨⟨1, 1⟩, literal, accepted⟩, ⟨⟨1, 3⟩, manual, .accepted 1⟩]⟩, .running⟩⟩

@@ -158,11 +158,11 @@ private theorem literalRequest_notificationIsolated (state : State) (turn : Turn
             next write issued => exact finishes active write preview rfl issued
             next => exact NotificationIsolated.empty (stop_notification_none _ _ _ _)
 
-private theorem startPart_notificationIsolated (state : State) (turn : Turn) (frozen : FrozenNotification)
+private theorem startLiteral_notificationIsolated (state : State) (turn : Turn) (frozen : FrozenNotification)
     (insertion : String) (available : state.transportStopped = false)
     (excluded : ∀ id write, write.target = .human → (id, Request.ptyWrite write) ∉ state.awaiting) :
-    NotificationIsolated (startPart state turn frozen insertion).1 := by
-  unfold startPart
+    NotificationIsolated (startLiteral state turn frozen insertion).1 := by
+  unfold startLiteral
   apply advanceNotification_notificationIsolated
   · rfl
   · intro active installed
@@ -196,8 +196,8 @@ private theorem startPart_notificationIsolated (state : State) (turn : Turn) (fr
     repeat' first
       | exact isolated
       | exact NotificationIsolated.empty rfl
-      | exact startPart_notificationIsolated _ _ _ _ available excluded
-      | (apply startPart_notificationIsolated
+      | exact startLiteral_notificationIsolated _ _ _ _ available excluded
+      | (apply startLiteral_notificationIsolated
          · exact available
          · exact updated _ (by intro write target impossible; cases impossible))
       | exact retained _ (by intro write target impossible; cases impossible)

@@ -313,62 +313,62 @@ theorem advanceNotification_issued (state : State) (turn : Turn) (active : Notif
           · cases h : writeResult sent.response <;>
               simp [lost, h, sent, issuing, attemptEvidence, stamped, preview] at *
 
-theorem messageAttemptSeen_reissue (part : MessagePart) (writes : List WriteRecord)
+theorem messageAttemptSeen_reissue (notificationDestination : MessageTarget) (writes : List WriteRecord)
     (first next : WriteRecord) (channel : next.requestId.invocation = first.requestId.invocation)
     (attempt : next.request.attempt = first.request.attempt) :
-    messageAttemptSeen part writes next = messageAttemptSeen part writes first := by
+    messageAttemptSeen notificationDestination writes next = messageAttemptSeen notificationDestination writes first := by
   unfold messageAttemptSeen
   congr 1
   exact Prod.ext channel attempt
 
-theorem messageAttemptSeen_append (part : MessagePart) (writes : List WriteRecord)
-    (record : WriteRecord) (target : record.request.target = .message part) :
-    messageAttemptSeen part (writes ++ [record]) record =
-      (messageAttemptSeen part writes record || record.possiblyEffective) := by
+theorem messageAttemptSeen_append (notificationDestination : MessageTarget) (writes : List WriteRecord)
+    (record : WriteRecord) (target : record.request.target = .message notificationDestination) :
+    messageAttemptSeen notificationDestination (writes ++ [record]) record =
+      (messageAttemptSeen notificationDestination writes record || record.possiblyEffective) := by
   let identifier (entry : WriteRecord) : Nat × Nat := (entry.requestId.invocation, entry.request.attempt)
   let effective (entry : WriteRecord) : Option (Nat × Nat) :=
-    if messageTarget part.recipient part.message part.part entry.request.target && entry.possiblyEffective then
+    if messageTarget notificationDestination.key notificationDestination.id entry.request.target && entry.possiblyEffective then
       some (identifier entry) else none
   change ((writes ++ [record]).filterMap effective).contains (identifier record) =
     ((writes.filterMap effective).contains (identifier record) || record.possiblyEffective)
   cases effect : record.possiblyEffective <;>
     simp [List.filterMap_append, effective, target, messageTarget, effect]
 
-theorem messageAttemptSeen_append_unrelated (part : MessagePart) (writes : List WriteRecord)
+theorem messageAttemptSeen_append_unrelated (notificationDestination : MessageTarget) (writes : List WriteRecord)
     (prior record : WriteRecord)
-    (unrelated : messageTarget part.recipient part.message part.part prior.request.target = false) :
-    messageAttemptSeen part (writes ++ [prior]) record = messageAttemptSeen part writes record := by
+    (unrelated : messageTarget notificationDestination.key notificationDestination.id prior.request.target = false) :
+    messageAttemptSeen notificationDestination (writes ++ [prior]) record = messageAttemptSeen notificationDestination writes record := by
   let identifier (entry : WriteRecord) : Nat × Nat := (entry.requestId.invocation, entry.request.attempt)
   let effective (entry : WriteRecord) : Option (Nat × Nat) :=
-    if messageTarget part.recipient part.message part.part entry.request.target && entry.possiblyEffective then
+    if messageTarget notificationDestination.key notificationDestination.id entry.request.target && entry.possiblyEffective then
       some (identifier entry) else none
   change ((writes ++ [prior]).filterMap effective).contains (identifier record) =
     (writes.filterMap effective).contains (identifier record)
   simp [List.filterMap_append, effective, unrelated]
 
-theorem messageAttemptSeen_suffix (part : MessagePart) (state : State)
+theorem messageAttemptSeen_suffix (notificationDestination : MessageTarget) (state : State)
     (active : Notification) (written suffix : WriteRecord)
-    (history : active.effective = messageAttemptSeen part state.writes written)
-    (target : written.request.target = .message part)
+    (history : active.effective = messageAttemptSeen notificationDestination state.writes written)
+    (target : written.request.target = .message notificationDestination)
     (channel : suffix.requestId.invocation = written.requestId.invocation)
     (attempt : suffix.request.attempt = written.request.attempt) :
-    messageAttemptSeen part
+    messageAttemptSeen notificationDestination
       (recordWrite state written.requestId written.request written.result).1.writes suffix =
       (active.effective || written.possiblyEffective) := by
-  change messageAttemptSeen part (state.writes ++ [written]) suffix = _
-  rw [messageAttemptSeen_reissue part _ written suffix channel attempt,
-    messageAttemptSeen_append part state.writes written target, history]
+  change messageAttemptSeen notificationDestination (state.writes ++ [written]) suffix = _
+  rw [messageAttemptSeen_reissue notificationDestination _ written suffix channel attempt,
+    messageAttemptSeen_append notificationDestination state.writes written target, history]
 
-theorem messageAttemptSeen_fresh (part : MessagePart) (writes : List WriteRecord)
+theorem messageAttemptSeen_fresh (notificationDestination : MessageTarget) (writes : List WriteRecord)
     (record : WriteRecord)
-    (fresh : ∀ prior ∈ writes, prior.request.target = .message part →
+    (fresh : ∀ prior ∈ writes, prior.request.target = .message notificationDestination →
       prior.requestId.invocation = record.requestId.invocation → prior.request.attempt < record.request.attempt) :
-    messageAttemptSeen part writes record = false := by
+    messageAttemptSeen notificationDestination writes record = false := by
   apply Bool.eq_false_iff.mpr
   intro seen
   let identifier (entry : WriteRecord) : Nat × Nat := (entry.requestId.invocation, entry.request.attempt)
   let effective (entry : WriteRecord) : Option (Nat × Nat) :=
-    if messageTarget part.recipient part.message part.part entry.request.target && entry.possiblyEffective then
+    if messageTarget notificationDestination.key notificationDestination.id entry.request.target && entry.possiblyEffective then
       some (identifier entry) else none
   change (writes.filterMap effective).contains (identifier record) = true at seen
   obtain ⟨prior, member, matched⟩ := List.mem_filterMap.mp (List.contains_iff_mem.mp seen)
@@ -377,12 +377,12 @@ theorem messageAttemptSeen_fresh (part : MessagePart) (writes : List WriteRecord
     split at matched
     · exact Option.some.inj matched
     · contradiction
-  have target : prior.request.target = .message part := by
+  have target : prior.request.target = .message notificationDestination := by
     unfold effective at matched
     split at matched
     next hold =>
-      have addressed : messageTarget part.recipient part.message part.part prior.request.target = true := by
-        cases value : messageTarget part.recipient part.message part.part prior.request.target
+      have addressed : messageTarget notificationDestination.key notificationDestination.id prior.request.target = true := by
+        cases value : messageTarget notificationDestination.key notificationDestination.id prior.request.target
         · simp [value] at hold
         · rfl
       cases observed : prior.request.target <;> simp [observed, messageTarget] at addressed

@@ -4,8 +4,6 @@ import Spec.Guide
 namespace Messaging
 
 structure Reservation where
-  total : Nat
-  written : Nat
   reservedAt : Int
 
 inductive Status where
@@ -41,11 +39,6 @@ structure Plan where
   owner : Nat
   id : Nat
   reservation : Reservation
-
-def Plan.part (p : Plan) := p.reservation.written + 1
-
-def Plan.next (p : Plan) : Plan :=
-  { p with reservation := { p.reservation with written := p.part } }
 
 inductive Live where
   | idle (owner : Nat)
@@ -86,11 +79,10 @@ inductive Failure where
 inductive Event where
   | insert (id : Nat) (createdAt : Int) (ack : Ack)
   | reserve (p : Plan) (ack : Ack)
-  | write (id part : Nat)
+  | write (id : Nat)
   | suffix
-  | zero
   | release (ack : Ack)
-  | complete (id part : Nat)
+  | complete (id : Nat)
   | contention
   | account (plan : Plan) (ack : Ack)
   | interrupted (ack : Ack)
@@ -107,29 +99,21 @@ inductive Step (recipient : Nat) : Rows → Live → Event → Rows → Live →
   | insertLost (fresh : db i = none) :
       Step recipient db l (.insert i t .lost) db l
   | reserve {obs : Observation} (head : Head db p.id) (fresh : db p.id = some ⟨t, .queued, none⟩)
-      (target : p.recipient = recipient) (owns : obs.owns p.owner)
-      (positive : 0 < p.reservation.total) (start : p.reservation.written = 0) :
+      (target : p.recipient = recipient) (owns : obs.owns p.owner) :
       Step recipient db (.idle p.owner) (.reserve p ack)
         (put db p.id ⟨t, .queued, some p.reservation⟩) (ack.resume (.planned p))
   | write (check : Matches recipient db p t obs) :
-      Step recipient db (.planned p) (.write p.id p.part) db (.writing p)
+      Step recipient db (.planned p) (.write p.id) db (.writing p)
   | suffix (check : Matches recipient db p t obs) :
       Step recipient db (.writing p) .suffix db (.writing p)
-  | zero (check : Matches recipient db p t obs) (proof : obs.zeroBytes = true)
-      (prior : 0 < p.reservation.written) :
-      Step recipient db (.planned p) .zero db (.planned p)
-  | release (check : Matches recipient db p t obs) (proof : obs.zeroBytes = true)
-      (fresh : p.reservation.written = 0) :
+  | release (check : Matches recipient db p t obs) (proof : obs.zeroBytes = true) :
       Step recipient db (.planned p) (.release ack)
         (put db p.id ⟨t, .queued, none⟩) (ack.resume (.idle p.owner))
   | complete (check : Matches recipient db p t obs) :
-      Step recipient db (.writing p) (.complete p.id p.part) db (.pending p completedAt)
+      Step recipient db (.writing p) (.complete p.id) db (.pending p completedAt)
   | contention {obs : Observation} (rolledBack : obs.rollbackConfirmed = true) :
       Step recipient db (.pending p atTime) .contention db (.pending p atTime)
-  | intermediate (check : Matches recipient db p t obs) (more : p.part < p.reservation.total) :
-      Step recipient db (.pending p atTime) (.account p ack)
-        (put db p.id ⟨t, .queued, some p.next.reservation⟩) (ack.resume (.planned p.next))
-  | final (check : Matches recipient db p t obs) (last : p.part = p.reservation.total) :
+  | final (check : Matches recipient db p t obs) :
       Step recipient db (.pending p atTime) (.account p ack)
         (put db p.id ⟨t, .sent, none⟩) (ack.resume (.idle p.owner))
   | interrupted (check : Matches recipient db p t obs) :
@@ -153,13 +137,13 @@ inductive Reachable (recipient : Nat) : List Event → Rows → Live → Prop wh
 variable {db db' : Rows} {p : Plan} {obs : Observation} {ack : Ack}
   {recipient i j : Nat} {r : Reservation} {t : Int} {l l' : Live} {e : Event} {h : List Event}
 
-def attempts (i n : Nat) : List Event → Nat
+def attempts (i : Nat) : List Event → Nat
   | [] => 0
-  | .write j m :: h => if i = j ∧ n = m then attempts i n h + 1 else attempts i n h
-  | _ :: h => attempts i n h
+  | .write j :: h => if i = j then attempts i h + 1 else attempts i h
+  | _ :: h => attempts i h
 
-def Delivered (h : List Event) (i total : Nat) : Prop :=
-  ∀ n, 0 < n → n ≤ total → Event.complete i n ∈ h
+def Delivered (h : List Event) (i : Nat) : Prop :=
+  Event.complete i ∈ h
 
 private theorem Head.only (head : Head db i) : Only db i := by
   obtain ⟨_, _, _, only, _⟩ := head
@@ -191,7 +175,7 @@ private theorem unique (reach : Reachable recipient h db l) : Unique db := by
       · simp at hj
       · exact ih i r ⟨t, hi⟩ j s ⟨u, hj⟩
     | reserve head => exact (head.only.put _).unique
-    | release check | intermediate check | final check | interrupted check =>
+    | release check | final check | interrupted check =>
       exact (check.head.only.put _).unique
     | retire _ _ row => exact ((ih _ _ ⟨_, row⟩).put _).unique
     | _ => exact ih
@@ -220,22 +204,18 @@ theorem terminal_excluded {row : Row} (found : db i = some row) (terminal : row.
   exact terminal (by rw [Option.some.inj head])
 
 def SentEvidence (h : List Event) (i : Nat) : Prop :=
-  ∃ p ack, Event.account p ack ∈ h ∧ p.id = i ∧ p.part = p.reservation.total ∧
-    Delivered h i p.reservation.total
+  ∃ p ack, Event.account p ack ∈ h ∧ p.id = i ∧ Delivered h i
 
 private def Planned (l : Live) := ∃ p, l = .planned p
 private def Pending (l : Live) := ∃ p time, l = .pending p time
 
-private structure Progress (h : List Event) (l : Live) (i : Nat) (r : Reservation) : Prop where
-  valid : r.written < r.total
-  future : ∀ n, r.written + 1 < n → attempts i n h = 0
-  clean : Planned l → attempts i (r.written + 1) h = 0
-  delivered : Delivered h i r.written
-  pending : Pending l → Event.complete i (r.written + 1) ∈ h
+private structure Evidence (h : List Event) (l : Live) (i : Nat) : Prop where
+  clean : Planned l → attempts i h = 0
+  pending : Pending l → Delivered h i
 
 private def Safe (h : List Event) (l : Live) (i : Nat) : Option Row → Prop
-  | none | some ⟨_, .queued, none⟩ => ∀ n, 0 < n → attempts i n h = 0
-  | some ⟨_, .queued, some r⟩ => Progress h l i r
+  | none | some ⟨_, .queued, none⟩ => attempts i h = 0
+  | some ⟨_, .queued, some _⟩ => Evidence h l i
   | some ⟨_, .sent, none⟩ => SentEvidence h i
   | some ⟨_, .uncertain, none⟩ => True
   | _ => False
@@ -243,45 +223,32 @@ private def Safe (h : List Event) (l : Live) (i : Nat) : Option Row → Prop
 private def Invariant (h : List Event) (db : Rows) (l : Live) :=
   ∀ i, Safe h l i (db i)
 
-private theorem Delivered.keep {total : Nat} (done : Delivered h i total) :
-    Delivered (e :: h) i total :=
-  fun n pos le => List.mem_cons_of_mem _ (done n pos le)
+private theorem Delivered.keep (done : Delivered h i) : Delivered (e :: h) i :=
+  List.mem_cons_of_mem _ done
 
-private theorem Progress.completed {time : Int} (old : Progress h (.pending p time) i r) :
-    Delivered h i (r.written + 1) := by
-  intro n pos le
-  by_cases last : n = r.written + 1
-  · rw [last]
-    exact old.pending ⟨p, time, rfl⟩
-  · exact old.delivered n pos (by omega)
-
-private theorem Invariant.progress (inv : Invariant h db l)
-    (row : db i = some ⟨t, .queued, some r⟩) : Progress h l i r := by
+private theorem Invariant.evidence (inv : Invariant h db l)
+    (row : db i = some ⟨t, .queued, some r⟩) : Evidence h l i := by
   have atRow := inv i
   rw [row] at atRow
   exact atRow
 
 private theorem Invariant.keep (inv : Invariant h db l)
-    (counts : ∀ n, attempts i n (e :: h) = attempts i n h)
+    (counts : attempts i (e :: h) = attempts i h)
     (mode : ∀ r, Reserved db i r → (Planned l' → Planned l) ∧ (Pending l' → Pending l)) :
     Safe (e :: h) l' i (db i) := by
   have atRow := inv i
   match row : db i with
   | none | some ⟨_, .queued, none⟩ =>
     rw [row] at atRow
-    intro n pos
-    rw [counts]
-    exact atRow n pos
+    exact counts.trans atRow
   | some ⟨t, .queued, some r⟩ =>
-    have old := inv.progress row
+    have old := inv.evidence row
     obtain ⟨planned, pending⟩ := mode r ⟨t, row⟩
-    exact ⟨old.valid, fun n hn => (counts n).trans (old.future n hn),
-      fun hp => (counts _).trans (old.clean (planned hp)), old.delivered.keep,
-      fun hp => List.mem_cons_of_mem _ (old.pending (pending hp))⟩
+    exact ⟨fun hp => counts.trans (old.clean (planned hp)), fun hp => (old.pending (pending hp)).keep⟩
   | some ⟨_, .sent, none⟩ =>
     rw [row] at atRow
-    obtain ⟨plan, ack, commit, target, last, done⟩ := atRow
-    exact ⟨plan, ack, List.mem_cons_of_mem _ commit, target, last, done.keep⟩
+    obtain ⟨plan, ack, commit, target, done⟩ := atRow
+    exact ⟨plan, ack, List.mem_cons_of_mem _ commit, target, done.keep⟩
   | some ⟨_, .uncertain, none⟩ => trivial
   | some ⟨_, .uncertain, some _⟩ | some ⟨_, .sent, some _⟩ =>
     rw [row] at atRow
@@ -289,7 +256,7 @@ private theorem Invariant.keep (inv : Invariant h db l)
 
 private theorem Invariant.focus (inv : Invariant h db l) (only : Only db i)
     (unchanged : ∀ j, j ≠ i → db' j = db j)
-    (counts : ∀ j, j ≠ i → ∀ n, attempts j n (e :: h) = attempts j n h)
+    (counts : ∀ j, j ≠ i → attempts j (e :: h) = attempts j h)
     (atRow : Safe (e :: h) l' i (db' i)) : Invariant (e :: h) db' l' := by
   intro j
   by_cases same : j = i
@@ -298,13 +265,13 @@ private theorem Invariant.focus (inv : Invariant h db l) (only : Only db i)
     exact inv.keep (counts j same) fun r row => False.elim (same (only j r row))
 
 private theorem Invariant.update {row : Row} (inv : Invariant h db l) (only : Only db i)
-    (counts : ∀ j n, attempts j n (e :: h) = attempts j n h)
+    (counts : ∀ j, attempts j (e :: h) = attempts j h)
     (atRow : Safe (e :: h) l' i (some row)) : Invariant (e :: h) (put db i row) l' := by
   apply inv.focus only (fun j ne => by simp [put, ne]) (fun j _ => counts j)
   simpa [put] using atRow
 
 private theorem Invariant.unreserved (inv : Invariant h db l)
-    (row : db i = some ⟨t, .queued, none⟩) : ∀ n, 0 < n → attempts i n h = 0 := by
+    (row : db i = some ⟨t, .queued, none⟩) : attempts i h = 0 := by
   have old := inv i
   rw [row] at old
   exact old
@@ -314,7 +281,7 @@ private theorem noPending (ack : Ack) (p : Plan) : ¬Pending (ack.resume (.plann
 
 private theorem invariant (reach : Reachable recipient h db l) : Invariant h db l := by
   induction reach with
-  | initial => exact fun _ _ _ => rfl
+  | initial => exact fun _ => rfl
   | step before step ih =>
     cases step with
     | insert fresh =>
@@ -326,61 +293,34 @@ private theorem invariant (reach : Reachable recipient h db l) : Invariant h db 
         have old := ih i
         rw [fresh] at old
         exact old
-      · exact ih.keep (fun _ => rfl) fun _ _ => ⟨id, id⟩
-    | reserve head fresh _ _ positive start =>
-      apply ih.update head.only (fun _ _ => rfl)
-      have old := ih.unreserved fresh
-      refine ⟨by omega, fun n hn => old n (by omega), fun _ => old _ (by omega), ?_, ?_⟩
-      · intro n pos le
-        omega
-      · exact fun hp => False.elim (noPending _ _ hp)
+      · exact ih.keep rfl fun _ _ => ⟨id, id⟩
+    | reserve head fresh _ _ =>
+      apply ih.update head.only (fun _ => rfl)
+      exact ⟨fun _ => ih.unreserved fresh, fun hp => False.elim (noPending _ _ hp)⟩
     | write check =>
-      apply ih.focus check.head.only (fun _ _ => rfl) (fun j ne n => by simp [attempts, ne])
+      apply ih.focus check.head.only (fun _ _ => rfl) (fun j ne => by simp [attempts, ne])
       rw [check.row]
-      have old := ih.progress check.row
-      refine ⟨old.valid, ?_, by simp [Planned], old.delivered.keep, by simp [Pending]⟩
-      intro n hn
-      simp [attempts, Plan.part, Nat.ne_of_gt hn, old.future n hn]
-    | release check _ fresh =>
-      apply ih.update check.head.only (fun _ _ => rfl)
-      have old := ih.progress check.row
-      intro n pos
-      by_cases first : n = 1
-      · rw [first]
-        simpa [fresh, attempts] using old.clean ⟨_, rfl⟩
-      · exact old.future n (by omega)
+      exact ⟨by simp [Planned], by simp [Pending]⟩
+    | release check _ =>
+      exact ih.update check.head.only (fun _ => rfl) ((ih.evidence check.row).clean ⟨_, rfl⟩)
     | complete check =>
-      apply ih.focus check.head.only (fun _ _ => rfl) (fun _ _ _ => rfl)
+      apply ih.focus check.head.only (fun _ _ => rfl) (fun _ _ => rfl)
       rw [check.row]
-      have old := ih.progress check.row
-      exact ⟨old.valid, old.future, by simp [Planned], old.delivered.keep,
-        fun _ => List.mem_cons_self⟩
-    | intermediate check more =>
-      apply ih.update check.head.only (fun _ _ => rfl)
-      have old := ih.progress check.row
-      refine ⟨more, fun n hn => old.future n (Nat.lt_trans (Nat.lt_succ_self _) hn),
-        fun _ => old.future _ (Nat.lt_succ_self _), old.completed.keep, ?_⟩
-      exact fun hp => False.elim (noPending _ _ hp)
-    | final check last =>
-      apply ih.update check.head.only (fun _ _ => rfl)
-      have old := ih.progress check.row
-      exact ⟨_, _, List.mem_cons_self, rfl, last, last ▸ old.completed.keep⟩
+      exact ⟨by simp [Planned], fun _ => List.mem_cons_self⟩
+    | final check =>
+      apply ih.update check.head.only (fun _ => rfl)
+      exact ⟨_, _, List.mem_cons_self, rfl, ((ih.evidence check.row).pending ⟨_, _, rfl⟩).keep⟩
     | interrupted check =>
-      exact ih.update check.head.only (fun _ _ => rfl) trivial
+      exact ih.update check.head.only (fun _ => rfl) trivial
     | retire _ _ row =>
-      exact ih.update (reservation_unique before ⟨_, row⟩) (fun _ _ => rfl) trivial
+      exact ih.update (reservation_unique before ⟨_, row⟩) (fun _ => rfl) trivial
     | fence | crash | restart =>
-      exact fun _ => ih.keep (fun _ => rfl) fun _ _ => by simp [Planned, Pending]
-    | insertLost | suffix | zero | contention =>
-      exact fun _ => ih.keep (fun _ => rfl) fun _ _ => ⟨id, id⟩
+      exact fun _ => ih.keep rfl fun _ _ => by simp [Planned, Pending]
+    | insertLost | suffix | contention =>
+      exact fun _ => ih.keep rfl fun _ _ => ⟨id, id⟩
 
-theorem reserved_progress (reach : Reachable recipient h db l) (row : Reserved db i r) :
-    r.written < r.total := by
-  obtain ⟨_, found⟩ := row
-  exact ((invariant reach).progress found).valid
-
-theorem at_most_one_attempt (reach : Reachable recipient h db l) (id part : Nat) :
-    attempts id part h ≤ 1 := by
+theorem at_most_one_attempt (reach : Reachable recipient h db l) (id : Nat) :
+    attempts id h ≤ 1 := by
   induction reach with
   | initial => exact Nat.zero_le _
   | step before step ih =>
@@ -389,9 +329,7 @@ theorem at_most_one_attempt (reach : Reachable recipient h db l) (id part : Nat)
       rw [attempts]
       split
       · next equal =>
-        rw [equal.1, equal.2]
-        have old := (invariant before).progress check.row
-        rw [Plan.part, old.clean ⟨_, rfl⟩]
+        rw [equal, (invariant before).evidence check.row |>.clean ⟨_, rfl⟩]
         exact Nat.le_refl _
       · exact ih
     | _ => exact ih
@@ -431,7 +369,7 @@ theorem selection_unique {a b : Option Nat} (first : Select db a) (second : Sele
           have right := oldest rfl i _ _ row
           omega
 
-private def sample : Plan := ⟨2, 3, 1, ⟨2, 0, 10⟩⟩
+private def sample : Plan := ⟨2, 3, 1, ⟨10⟩⟩
 private def owner : Observation := ⟨3, true, true, false, true⟩
 private def single (r : Option Reservation) := put (fun _ => none) 1 ⟨5, .queued, r⟩
 
@@ -457,45 +395,35 @@ private theorem single_update (old new : Option Reservation) :
   funext j
   by_cases same : j = 1 <;> simp [put, single, same]
 
-theorem multipart_crash_retirement :
-    ∃ h db, Reachable 2 h (single (some sample.next.reservation)) (.pending sample.next 15) ∧
+theorem pending_crash_retirement :
+    ∃ h db, Reachable 2 h (single (some sample.reservation)) (.pending sample 15) ∧
       Reachable 2 (.retire .confirmed :: .crash :: .contention :: h) db .down ∧
-      db 1 = some ⟨5, .uncertain, none⟩ ∧ Event.account sample .confirmed ∈ h ∧
-      Delivered h 1 2 ∧ attempts 1 1 h = 1 ∧ attempts 1 2 h = 1 := by
+      db 1 = some ⟨5, .uncertain, none⟩ ∧ Delivered h 1 ∧ attempts 1 h = 1 := by
   have inserted := (Reachable.initial (recipient := 2) (owner := 3)).step
     (.insert (i := 1) (t := 5) (ack := .confirmed) rfl)
   have reserved := inserted.step (.reserve (p := sample) (obs := owner) (ack := .confirmed)
-    (sampleHead none) rfl rfl ⟨rfl, rfl, rfl⟩ (by decide) rfl)
+    (sampleHead none) rfl rfl ⟨rfl, rfl, rfl⟩)
   change Reachable 2 _ (put (single none) 1 ⟨5, .queued, some sample.reservation⟩) _ at reserved
   rw [single_update] at reserved
-  have first := sampleCheck sample rfl rfl rfl
-  have complete := (reserved.step (.write first)).step (.complete (completedAt := 12) first)
-  have committed := complete.step (.intermediate (ack := .confirmed) first (by decide))
-  change Reachable 2 _ (put (single _) 1 ⟨5, .queued, some sample.next.reservation⟩) _ at committed
-  rw [single_update] at committed
-  have last := sampleCheck sample.next rfl rfl rfl
-  have pending := (committed.step (.write last)).step (.complete (completedAt := 15) last)
+  have checked := sampleCheck sample rfl rfl rfl
+  have pending := (reserved.step (.write checked)).step (.complete (completedAt := 15) checked)
   have crashed := (pending.step (.contention (obs := owner) rfl)).step .crash
   have retired := crashed.step (.retire (obs := owner) (i := 1) (t := 5)
-    (r := sample.next.reservation) (ack := .confirmed) rfl rfl rfl)
-  refine ⟨_, _, pending, retired, rfl, by simp, ?_, rfl, rfl⟩
-  intro n pos le
-  have parts : n = 1 ∨ n = 2 := by omega
-  rcases parts with rfl | rfl <;> simp [sample, Plan.next, Plan.part]
+    (r := sample.reservation) (ack := .confirmed) rfl rfl rfl)
+  exact ⟨_, _, pending, retired, rfl, List.mem_cons_self, rfl⟩
 
-attribute [spec_entry] Select Reachable reservation_unique reserved_progress reserved_head
+attribute [spec_entry] Select Reachable reservation_unique reserved_head
   selection_unique insert_preserves_head terminal_excluded at_most_one_attempt sent_delivered
-  multipart_crash_retirement
+  pending_crash_retirement
 
 #print axioms reservation_unique
-#print axioms reserved_progress
 #print axioms reserved_head
 #print axioms insert_preserves_head
 #print axioms terminal_excluded
 #print axioms selection_unique
 #print axioms at_most_one_attempt
 #print axioms sent_delivered
-#print axioms multipart_crash_retirement
+#print axioms pending_crash_retirement
 
 end Messaging
 

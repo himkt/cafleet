@@ -3,8 +3,8 @@ import Spec.Runner.MessagingProjection
 namespace Runner
 
 theorem firstMessageEffect_none_of_seen (key : RecipientKey) (records : List WriteRecord)
-    (record : WriteRecord) (part : MessagePart) (target : record.request.target = .message part)
-    (seen : messageAttemptSeen part records record = true) :
+    (record : WriteRecord) (notificationDestination : MessageTarget) (target : record.request.target = .message notificationDestination)
+    (seen : messageAttemptSeen notificationDestination records record = true) :
     firstMessageEffect key records record = none := by
   simp [firstMessageEffect, target, seen]
 
@@ -69,7 +69,7 @@ private theorem request_advance (projection : MessageProjection) (state : State)
   exact MessageProjection.Advance.frame (projection := projection) rfl rfl rfl rfl rfl
 
 theorem abandonOutstandingStep_message_key (turn : Turn) (state : State) (id : RequestId)
-    (write : WriteRequest) (target : write.target = .message part) (notLiteral : write.stage ≠ .literal) :
+    (write : WriteRequest) (target : write.target = .message notificationDestination) (notLiteral : write.stage ≠ .literal) :
     let logged := recordWrite state id write .possibleIO
     abandonOutstandingStep turn state (id, .ptyWrite write) = journal state logged.1 turn (.write logged.2) := by
   let logged := recordWrite state id write .possibleIO
@@ -93,7 +93,7 @@ theorem abandonKey_advance (projection : MessageProjection) (state : State) (tur
   have journaled : projection.Advance state (journal state logged.1 turn (.write logged.2)) :=
     keyJournal_advance projection state logged.1 turn logged.2 notLiteral rfl rfl rfl rfl rfl first
   cases target : write.target with
-  | message part =>
+  | message notificationDestination =>
     rw [abandonOutstandingStep_message_key turn state id write target notLiteral]
     exact journaled
   | ordinary | human | permission => simpa only [abandonOutstandingStep, target] using recorded
@@ -142,7 +142,7 @@ theorem serviceClosing_advance (projection : MessageProjection) (state : State) 
 
 def enterProjectionRequest (state : State) (authority : EnterAuthority) : WriteRequest :=
   let role := if state.scenario.role == .member then Detector.Role.member else .director
-  ⟨.message authority.part, .submit, authority.attempt, 0,
+  ⟨.message authority.target, .submit, authority.attempt, 0,
     (Detector.submissionPlan state.scenario.backend role .prompt).submit⟩
 
 theorem serviceEnter_advance (projection : MessageProjection) (state : State) (turn : Turn)

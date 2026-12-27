@@ -3159,10 +3159,10 @@ mod tests {
                 );
             }
 
-            let codex_left = r#"[cafleet #4 from #2] resume your work if something was running | part: ward.","inspect_argv":"#;
+            let codex_left = r#"[cafleet #4 from #2] resume your work if something was running | body: ward.","inspect_argv":"#;
             let codex_middle = r#"["cafleet","permission","inspect","1","--event-id","1","--from-member-id","1","--json","--database-url","sqlite:////private/"#;
             let codex_right = r#"tmp/v1ziva5se/db"]}} [3/3]"#;
-            let claude_left = "[cafleet #4 from #2] resume your work if something was running | part: -bound CAFleet response command, or give that complete";
+            let claude_left = "[cafleet #4 from #2] resume your work if something was running | body: -bound CAFleet response command, or give that complete";
             let claude_middle = r#"command to the user. Inspect the native result and continuation afterward.","inspect_argv":["cafleet","permission","inspect""#;
             let claude_right = r#","1","--event-id","1","--from-member-id","1","--json","--database-url","sqlite:////private/tmp/vde8tliic/db"]}} [3/3]"#;
             let rail = "─".repeat(129);

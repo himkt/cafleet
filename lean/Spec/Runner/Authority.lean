@@ -308,7 +308,7 @@ theorem prepareInboxNonordinary (safe : Nonordinary state) :
     split
     · exact third
     · exact beginDirectorNonordinary third
-  let deadlines := (schedule status.1.deadlines (status.1.occupied.map (·.part)) turn.now turn.service)
+  let deadlines := (schedule status.1.deadlines (status.1.occupied.map (·.target)) turn.now turn.service)
   let scheduled := {status.1 with deadlines := deadlines.2}
   let editor := inspectEditor scheduled
   let inspected := inspectOccupied scheduled deadlines.1 editor
@@ -318,12 +318,12 @@ theorem prepareInboxNonordinary (safe : Nonordinary state) :
   split <;> exact ⟨fourth.awaiting, fourth.closing, fourth.notification⟩
 
 private theorem completeNonordinary (safe : Nonordinary state) :
-    Nonordinary (completeNotification state turn active part).1 := by
+    Nonordinary (completeNotification state turn active target).1 := by
   unfold completeNotification
   let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
-  let enter := notificationEnterAuthority state active part
+  let enter := notificationEnterAuthority state active target
   let installed := journal state
-    {state with pending := some pending, notification := none, occupied := some {part}, enter}
+    {state with pending := some pending, notification := none, occupied := some {target}, enter}
     turn (.complete pending)
   have installedSafe : Nonordinary installed := ⟨safe.awaiting, safe.closing, by simp [installed, journal]⟩
   let sent := request installed turn (.account pending 0)
@@ -343,10 +343,6 @@ private theorem stopNonordinary {active : Notification}
   · rw [ite_eq_left unowned]
     exact fenceNonordinary (state := state) (owner := state.scenario.owner) safe
   rw [ite_eq_right unowned]
-  by_cases retained : (!(unknown || active.effective) && decide (active.reservation.written > 0)) = true
-  · rw [ite_eq_left retained]
-    exact withNoNotification (state := state) safe
-  rw [ite_eq_right retained]
   by_cases missing : ((unknown || active.effective) &&
       (if unknown || active.effective then active.attemptedAt else none).isNone) = true
   · rw [ite_eq_left missing]
@@ -372,7 +368,7 @@ private theorem stopNonordinary {active : Notification}
   have occupiedStable (next : State) (stable : Nonordinary next) :
       Nonordinary (if unknown || active.effective then
         match active.write.target with
-        | .message part => {next with occupied := some {part}, enter := none}
+        | .message target => {next with occupied := some {target}, enter := none}
         | _ => next
         else next) := by
     split
@@ -526,9 +522,9 @@ private theorem advanceNonordinary {active : Notification} (safe : Nonordinary s
       | apply chooseNonordinary
       | split
 
-private theorem startPartNonordinary {insertion : String} (safe : Nonordinary state) :
-    Nonordinary (startPart state turn frozen insertion).1 := by
-  unfold startPart
+private theorem startLiteralNonordinary {insertion : String} (safe : Nonordinary state) :
+    Nonordinary (startLiteral state turn frozen insertion).1 := by
+  unfold startLiteral
   apply advanceNonordinary
   · exact withNotification safe trivial
   · trivial
@@ -551,11 +547,8 @@ private theorem startNonordinary (safe : Nonordinary state) :
       (owner := state.scenario.owner) (reserved reservation)
   repeat' first
     | exact safe
-    | exact startPartNonordinary safe
     | exact reserveRequestNonordinary safe
-    | exact startPartNonordinary ⟨(reserveRequestNonordinary safe).awaiting,
-        (reserveRequestNonordinary safe).closing, (reserveRequestNonordinary safe).notification⟩
-    | (apply startPartNonordinary
+    | (apply startLiteralNonordinary
        apply journalNonordinary
        exact reserved _)
     | (apply journalNonordinary
@@ -569,8 +562,8 @@ private theorem enterResultNonordinary {id : RequestId} (safe : Nonordinary stat
   repeat' first | exact ⟨safe.awaiting, safe.closing, safe.notification⟩ | split
 
 private theorem enterRequestNonordinary {write : WriteRequest} (safe : Nonordinary state)
-    (target : write.target = .message part) : Nonordinary (request state turn (.ptyWrite write)).state :=
-  requestNonordinary (safe := safe) (permitted := by simp [NonordinaryRequest, NonordinaryTarget, target])
+    (targetEq : write.target = .message target) : Nonordinary (request state turn (.ptyWrite write)).state :=
+  requestNonordinary (safe := safe) (permitted := by simp [NonordinaryRequest, NonordinaryTarget, targetEq])
 
 theorem enterNonordinary (safe : Nonordinary state) :
     Nonordinary (serviceEnter state turn due editor).1 := by

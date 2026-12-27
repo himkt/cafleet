@@ -15,8 +15,7 @@ pub(crate) fn placement(row: &Placement) -> Value {
 }
 
 pub(crate) fn member(row: &MemberRecord) -> Value {
-    json!({"member_id":row.member_id,"name":row.name,"description":row.description,
-        "status":row.status.as_str(),"registered_at":row.registered_at,
+    json!({"member_id":row.member_id,"name":row.name,"registered_at":row.registered_at,
         "kind":row.kind.as_str(),
         "placement":placement(&row.placement),
         "runtime":row.runtime.as_ref().map(runtime_snapshot)})
@@ -57,7 +56,7 @@ pub(crate) fn input_operation(row: &crate::broker::runtime::InputOperation) -> V
 pub(crate) fn member_activity(row: &MemberActivity) -> Value {
     json!({"member_id":row.member.member_id,"name":row.member.name,
         "kind":row.member.kind.as_str(),"placement":placement(&row.member.placement),
-        "last_sent":row.last_sent,"last_recv":row.last_recv,"idle":row.idle})
+        "last_sent":row.last_sent,"last_recv":row.last_recv})
 }
 
 pub(crate) fn message(row: &MessageRecord) -> Value {
@@ -78,8 +77,6 @@ pub(crate) fn member_input(row: &super::MemberInputReceipt<'_>) -> Value {
         MemberInput::Exec(command) => {
             result["coding_agent"] = json!(row.coding_agent);
             result["command"] = json!(command);
-            result["dispatched"] =
-                json!(row.delivery.status == crate::broker::runtime::DeliveryStatus::Submitted);
         }
     }
     result["input_id"] = json!(row.input_id);
@@ -93,15 +90,9 @@ pub(crate) fn member_capture(
     lines: i64,
     content: &str,
     captured_at: &str,
-    content_sha256: &str,
 ) -> Value {
     json!({"member_id":member_id,"pane_id":pane_id,"lines":lines,
-        "content":content,"captured_at":captured_at,"content_sha256":content_sha256})
-}
-
-pub(crate) fn fleet(row: &FleetRecord) -> Value {
-    json!({"fleet_id":row.fleet_id, "name":row.name, "created_at":row.created_at,
-        "deleted_at":row.deleted_at, "director_member_id":row.director_member_id})
+        "content":content,"captured_at":captured_at})
 }
 
 pub(crate) fn fleet_summary(row: &FleetSummary) -> Value {
@@ -163,7 +154,7 @@ mod tests {
     }
 
     #[test]
-    fn exec_dispatch_depends_on_submission() {
+    fn exec_receipt_reports_submitted_and_queued_delivery() {
         use crate::output::MemberInput;
         use crate::output::test_support::receipt;
 
@@ -173,11 +164,11 @@ mod tests {
             |delivery| member_input(&receipt(MemberInput::Exec("ls"), 6, delivery)).to_string();
         assert_eq!(
             render(&submitted),
-            r#"{"member_id":7,"pane_id":"%2","coding_agent":"codex","command":"ls","dispatched":true,"input_id":6,"delivery":{"status":"submitted","method":"profile","reason":null}}"#
+            r#"{"member_id":7,"pane_id":"%2","coding_agent":"codex","command":"ls","input_id":6,"delivery":{"status":"submitted","method":"profile","reason":null}}"#
         );
         assert_eq!(
             render(&queued),
-            r#"{"member_id":7,"pane_id":"%2","coding_agent":"codex","command":"ls","dispatched":false,"input_id":6,"delivery":{"status":"queued","method":null,"reason":"interaction_open"}}"#
+            r#"{"member_id":7,"pane_id":"%2","coding_agent":"codex","command":"ls","input_id":6,"delivery":{"status":"queued","method":null,"reason":"interaction_open"}}"#
         );
     }
 
@@ -185,20 +176,34 @@ mod tests {
     fn activity_keeps_pending_placement_fields_in_order() {
         let mut f = Fixture::new();
         members::test_support::register(&mut f.conn, f.fleet, "pending", None);
+        send_message(&mut f.conn, f.director, f.member, "activity").unwrap();
+        let stamp = "2026-01-01 08:00:00+09:00";
+        f.conn
+            .execute("UPDATE messages SET created_at=?1", [stamp])
+            .unwrap();
         let rows = list_members(&f.conn, f.fleet).unwrap();
         let activity = member_activity(&rows[1]);
         ordered(
             &activity,
-            "member_id name kind placement last_sent last_recv idle",
+            "member_id name kind placement last_sent last_recv",
         );
         let place = &activity["placement"];
+        assert_eq!(activity["last_sent"], Value::Null);
+        assert_eq!(activity["last_recv"], stamp);
         let fields = "backend mux_session mux_window_id mux_window_name window_ordinal column_side mux_pane_id coding_agent created_at";
         ordered(place, fields);
         assert_eq!(place["mux_window_id"], "@1");
         assert_eq!(place["mux_window_name"], "main");
         assert_eq!(place["mux_pane_id"], "%2");
-        let pending = placement(&rows[2].member.placement);
-        ordered(&pending, fields);
+        let pending = member_activity(&rows[2]);
+        ordered(
+            &pending,
+            "member_id name kind placement last_sent last_recv",
+        );
+        assert_eq!(pending["last_sent"], Value::Null);
+        assert_eq!(pending["last_recv"], Value::Null);
+        let pending = &pending["placement"];
+        ordered(pending, fields);
         for key in ["mux_window_id", "mux_window_name", "mux_pane_id"] {
             assert_eq!(pending[key], Value::Null, "{key}");
         }
@@ -223,7 +228,7 @@ mod tests {
         let output = member(&record);
         ordered(
             &output,
-            "member_id name description status registered_at kind placement runtime",
+            "member_id name registered_at kind placement runtime",
         );
         let run = &output["runtime"];
         ordered(
@@ -231,6 +236,7 @@ mod tests {
             "run_id resolved_mode status owner_epoch last_health_at current_interaction_id unresolved_input_ids owner_kind owner_pid owner_start_identity runner_pid runner_start_identity child_pid child_start_identity",
         );
         assert_eq!(run["run_id"], owner.run_id);
+        assert_eq!(run["status"], "running");
         assert_eq!(run["current_interaction_id"], event.interaction_id.unwrap());
         assert_eq!(run["owner_start_identity"], "fixture-start-identity");
         assert_eq!(
@@ -240,7 +246,7 @@ mod tests {
         assert_eq!(
             crate::output::format_member_detail(&record),
             format!(
-                "{} worker active window=main\nRuntime: run={} mode=never status=running",
+                "{} worker window=main\nRuntime: run={} mode=never status=running",
                 f.member, owner.run_id
             )
         );
