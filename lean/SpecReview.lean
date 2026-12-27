@@ -211,24 +211,6 @@ private def checkAccountingTransport : IO Unit := do
 
 #eval checkAccountingTransport
 
-private def checkCliSyntax : IO Unit := do
-  let root := ["--database-url", "sqlite:root.db"]
-  let group := ["member", "--database-url", "sqlite:group.db", "show"]
-  let leaf := ["--database-url", "sqlite:leaf.db"]
-  expectSuccess "Cli.parse: deepest database URL wins"
-    (Cli.parse (root ++ group ++ leaf ++ ["42"])) ⟨.memberShow, [("<MEMBER_ID>", .integer 42)],
-      some "sqlite:leaf.db"⟩
-  match Cli.parse (root ++ group ++ leaf ++ ["--database-url", "sqlite:duplicate.db", "42"]) with
-  | .error (.conflict "--database-url <URL>" "--database-url <URL>") => pure ()
-  | other => throw <| IO.userError s!"Cli.parse: expected a same-level database URL conflict, got {repr other}"
-  match Cli.parse ["member", "show"] with
-  | .error diagnostic =>
-    expectDecision "Cli.parse: missing member ID diagnostic" diagnostic.headline
-      (some "the following required arguments were not provided: <MEMBER_ID>")
-  | .ok inv => throw <| IO.userError s!"Cli.parse: expected missing member ID, got {repr inv}"
-
-#eval checkCliSyntax
-
 private def checkTerminationSpan (host : Cli.CommonHost) : IO Unit := do
   let work := Cli.request "complete protected work" []
   let mask : Multiplexer.Lock.SignalMask := ⟨0, []⟩
@@ -277,13 +259,59 @@ private def checkCliDiagnostics : IO Unit := do
     doctor := {
       mux := ⟨[], .complete, .ok "", .ok (), .ok none, .ok false, .ok none⟩
       databaseIdentity := .error "no doctor command was supplied" } }
-  let observed := Cli.runBytes ["member".toUTF8, "show".toUTF8] host
-  expectDecision "Cli.runBytes: missing required positional exit status" observed.exitCode 2
-  expectDecision "Cli.runBytes: missing required positional stdout" observed.stdout.data #[]
-  expectDecision "Cli.runBytes: missing required positional stderr"
-    observed.stderr.data
-    "error: the following required arguments were not provided: <MEMBER_ID>\n".toUTF8.data
-  expectDecision "Cli.runBytes: parser failure has complete evidence" observed.completeEvidence true
+  let selector := ["--database-url", "sqlite:root.db"]
+  let duplicate := selector ++ ["--database-url", "sqlite:duplicate.db"]
+  let nested := selector ++ ["member", "--database-url", "sqlite:group.db", "show", "--database-url", "sqlite:leaf.db"]
+  expectSuccess "deepest database selector wins"
+    (Cli.parse (nested ++ ["42"])) ⟨.memberShow, [("<MEMBER_ID>", .integer 42)], some "sqlite:leaf.db"⟩
+  let director := "--from-member-id <DIRECTOR_MEMBER_ID>"
+  let execUsage := "cafleet member exec [OPTIONS] " ++ director ++ " <MEMBER_ID> <COMMAND|--file <PATH>>"
+  for (argv, diagnostic) in [
+      (nested ++ ["--database-url", "sqlite:duplicate.db", "42"], Cli.Diagnostic.conflict "--database-url <URL>" "--database-url <URL>"),
+      (["__member-run", "--descriptor=", "--help"], .invalidValue "--descriptor <ABSOLUTE_PATH>" ""),
+      (["--database-url"], .invalidValue "--database-url <URL>" ""),
+      (["--bogus=x"], .unexpected "--bogus")] do
+    expectExact s!"{argv}: parser diagnosis" (Cli.parse argv) (.error diagnostic)
+    let some headline := diagnostic.headline | throw <| IO.userError "expected a syntax diagnostic"
+    let observed := Cli.run argv host
+    expectExact s!"{argv}: diagnostic stream, status and evidence"
+      (observed.exitCode, observed.stdout.data, observed.stderr.data, observed.completeEvidence)
+      (2, #[], (Formatting.parseError headline).toUTF8.data, true)
+  for (argv, fields, usage) in [
+      (["member", "show"], ["<MEMBER_ID>"], ""),
+      (["launch"], ["<COMMAND>..."], "cafleet launch [--database-url URL] -- COMMAND [ARG...]"),
+      (["member", "press", "1"], [director, "<KEY>..."], "cafleet member press " ++ director ++ " <MEMBER_ID> <KEY>..."),
+      (["member", "prompt"], [director, "<MEMBER_ID>", "<TEXT>"], "cafleet member prompt " ++ director ++ " <MEMBER_ID> <TEXT>"),
+      (["member", "exec"], [director, "<COMMAND|--file <PATH>>", "<MEMBER_ID>"], execUsage)] do
+    let observed := Cli.run argv host
+    let header := "error: the following required arguments were not provided:"
+    let expected := if usage.isEmpty then "error: the following required arguments were not provided: <MEMBER_ID>\n"
+      else header ++ "\n  " ++ String.intercalate "\n  " fields ++ "\n\nUsage: " ++ usage ++ "\n"
+    expectExact s!"{argv}: required arguments in parser order" (Cli.parse argv) (.error (.missing fields))
+    let stderr := expected.toUTF8
+    let hostReport := { observed with stderr }
+    let rendered ← succeed s!"{argv}: compare independent stderr and Usage"
+      (Cli.compareOutput (argv.map String.toUTF8) host hostReport)
+    expectExact s!"{argv}: exit 2 with exact stderr and empty stdout"
+      (rendered.exitCode, rendered.stdout.data, rendered.stderr.data) (2, #[], stderr.data)
+    if usage.isEmpty then expectExact "member show preserves the compact diagnostic" observed.stderr.data stderr.data
+  let help := (Cli.help []).toUTF8
+  let prefixBytes := help.extract 0 9
+  expectExact "broken-pipe fixture ends within the UTF-8 em dash" prefixBytes.data #[67, 65, 70, 108, 101, 101, 116, 32, 226]
+  for (writer, code, output, error) in [(Formatting.WriteResult.written, 0, help, ""),
+      (.brokenPipe 9, 0, prefixBytes, ""), (.failed "disconnected stdout" 9, 1, prefixBytes,
+        "Error: failed to write output: disconnected stdout\n")] do
+    let host := { host with common := { common with stdoutWrites := [writer] } }
+    let argv := (duplicate ++ ["help"]).map String.toUTF8
+    let observed := Cli.runBytes argv host
+    expectExact "root help short-circuits duplicate selectors and records accepted raw bytes"
+      (observed.exitCode, observed.stdout.data, observed.stderr.data, observed.completeEvidence)
+      (code, output.data, error.toUTF8.data, true)
+    let actual ← succeed "compare rendered root help" (Cli.compareOutput argv host observed)
+    expectExact "help comparison uses the complete original attempt"
+      (actual.effects.filterMap fun | .stdoutAttempt bytes => some bytes.data | _ => none) [help.data]
+  expectDecision "member exec help includes required Director and body alternative"
+    (((Cli.help ["member", "exec"]).splitOn "\n").contains ("Usage: " ++ execUsage)) true
   checkTerminationSpan common
 
 #eval checkCliDiagnostics
