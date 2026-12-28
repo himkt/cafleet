@@ -151,5 +151,3 @@ theorem Reachable.active_advance (projection : MessageProjection)
 attribute [spec_entry] Reachable.active_supported Reachable.active_advance
 
 end Runner
-
-attribute [guide_entry] Runner.Reachable.active_supported Runner.Reachable.active_advance

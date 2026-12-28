@@ -421,14 +421,4 @@ def commandDecision (policy : CommandPolicy) : CommandShape → Option NativeDec
 
 attribute [spec_entry] matchingRule memberBrokerCall codexCommand claudeCommand opencodeShell commandDecision
 
-
 end Backend
-
-attribute [guide_entry] Backend.memberBrokerCall Backend.resolveConfig Backend.resolve
-  Backend.stored Backend.directorArgv Backend.directorPTYEligible Backend.Version.precedence
-  Backend.supportsDirectorVersion Backend.directorEligible Backend.memberEligible
-  Backend.sharedServer Backend.available Backend.launchArgv Backend.validateModel
-  Backend.effortTokens Backend.claudeCommand Backend.codexCommand Backend.matchingRule
-  Backend.opencodeShell Backend.choices Backend.policy Backend.resolveExecutable
-  Backend.parseVersion Backend.probeArgv Backend.probeBudget Backend.interpretProbe
-  Backend.commandDecision

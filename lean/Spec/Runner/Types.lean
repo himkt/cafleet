@@ -1,4 +1,4 @@
-import Spec.Guide
+import Spec.Entries
 import Spec.Input
 import Spec.Lifecycle
 import Spec.Queue
@@ -399,5 +399,3 @@ attribute [spec_entry] Scenario RecipientKey OperationKey MessageTarget WriteReq
   AccountingObservation.classify Response.accountingDecision
 
 end Runner
-
-attribute [guide_entry] Runner.ReceiptControl Runner.ReceiptControlResult Runner.Receipt

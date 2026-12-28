@@ -553,9 +553,3 @@ attribute [spec_entry] validateDelivery determine freshAt freshAt_inclusive fres
   finishTurn step verifyTrace
 
 end DirectorStatus
-
-attribute [guide_entry] DirectorStatus.freshAt DirectorStatus.freshAt_inclusive DirectorStatus.fresh
-  DirectorStatus.selectEvidence DirectorStatus.determine
-  DirectorStatus.publish DirectorStatus.validateDelivery DirectorStatus.decodeFrame
-  DirectorStatus.decodeReply DirectorStatus.validateNamespace DirectorStatus.validateSocket
-  DirectorStatus.step

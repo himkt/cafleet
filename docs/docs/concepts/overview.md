@@ -9,14 +9,14 @@ CAFleet coordinates independent coding-agent sessions in tmux or herdr through d
 | fleet | A namespace identified by a non-secret integer `fleet_id` | [Fleet isolation](#fleet-isolation) |
 | root Director | The current session registered by fleet creation; owns assignments and team lifecycle | [Members](members.md) |
 | member | An independent coding-agent session registered in a fleet | [Members](members.md) |
-| placement | The association between a member and its multiplexer session, window, column, pane and backend | [Database schema](https://github.com/himkt/cafleet/blob/main/SPEC.md#8-database-schema) |
+| placement | The association between a member and its multiplexer session, window, column, pane and backend | [Database schema](https://github.com/himkt/cafleet/blob/main/SPEC.md#database-schema) |
 | window | A tmux window or herdr tab holding fleet panes. Ordinal `0` is the Director's existing window. | [Pane layout](members.md#pane-layout) |
 | broker | The CLI's synchronous SQLite data-access layer | [Storage](storage.md) |
-| message | One point-to-point delivery, whose original body remains readable by ID after delivery | [Output and formatting](https://github.com/himkt/cafleet/blob/main/SPEC.md#64-output--formatting) |
+| message | One point-to-point delivery, whose original body remains readable by ID after delivery | [Output and formatting](https://github.com/himkt/cafleet/blob/main/SPEC.md#follow-a-message) |
 | Message preview | The recipient's PTY displays a fetch reference for exact lookup | [Pane size](members.md#pane-size) |
 | Director delivery | The bound Director's PTY receives previews while the editor is available | [Director sessions](director.md) |
 | runner | The owned PTY observer and input arbiter for a member run | [Member permission events](members.md#member-permission-events) |
-| runtime event | A durable typed terminal/lifecycle observation linked to the Director’s inbox | [Member runtime](https://github.com/himkt/cafleet/blob/main/SPEC.md#69-member-pty-runtime) |
+| runtime event | A durable typed terminal/lifecycle observation linked to the Director’s inbox | [Member runtime](https://github.com/himkt/cafleet/blob/main/SPEC.md#runner-ownership-and-recovery) |
 | coding-agent backend | The selected agent binary recorded in a placement | [Coding agents](coding-agents.md) |
 
 ## Fleet isolation
@@ -35,7 +35,7 @@ Fleet creation atomically registers the calling Director and its current pane, a
 | Multiplexer | Create, read, type into and close panes and overflow windows while preserving layout ownership |
 | Member | Perform its assignment, report through the broker and route required unavailable commands |
 
-The [subcommand summary](https://github.com/himkt/cafleet/blob/main/SPEC.md#subcommand-summary) owns the command registry. The product ships as a CLI with embedded skills/presets and this documentation site.
+The [subcommand summary](https://github.com/himkt/cafleet/blob/main/assets/skills/cafleet/cli.md#subcommand-summary) owns the command registry. The product ships as a CLI with embedded skills/presets and this documentation site.
 
 ## Design document workflow
 

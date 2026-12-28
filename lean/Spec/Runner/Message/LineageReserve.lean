@@ -231,5 +231,3 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
     · exact unchanged
 
 end Runner
-
-attribute [guide_entry] Runner.startNotification_messageLineage

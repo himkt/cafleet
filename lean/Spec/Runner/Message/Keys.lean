@@ -173,5 +173,3 @@ attribute [spec_entry] firstMessageEffect_none_of_seen resolveClosing_advance re
   abandonKey_advance serviceClosing_advance enterProjectionRequest serviceEnter_advance
 
 end Runner
-
-attribute [guide_entry] Runner.resolveClosing_advance

@@ -479,6 +479,3 @@ attribute [spec_entry] inspectEditor rawTextEditor rawEmptyMatches rawMatchRegio
   distinctTrailingSpaces
 
 end Detector
-
-attribute [guide_entry] Detector.inspectEditor Detector.bareCertified Detector.editorSuggestion
-  Detector.distinctTrailingSpaces Detector.rawTextEditor Detector.rawMatchRegions

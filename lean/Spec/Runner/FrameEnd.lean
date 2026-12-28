@@ -372,8 +372,7 @@ theorem serviceInbox_factor (prepared : PreparedInbox) (turn : Turn)
   have entering := enter_quiet state turn due editor
   split
   · exact entering.factor turn
-  let ordinary := serviceOrdinary entered.1 turn editor
-    (entered.1.notification.isSome || entered.1.occupied.isSome || entered.1.frozen.isSome)
+  let ordinary := serviceOrdinary entered.1 turn editor entered.1.notificationOwns
   have served : EndFactor state turn (ordinary.1, entered.2.1 ++ ordinary.2) :=
     EndFactor.prepend entering (ordinary_factor _ _ _ _)
   split
@@ -381,8 +380,8 @@ theorem serviceInbox_factor (prepared : PreparedInbox) (turn : Turn)
   split
   · rename_i active present
     have nextSafe := serviceOrdinaryNonordinary (turn := turn) (editor := editor)
-      (notificationOwns := entered.1.notification.isSome || entered.1.occupied.isSome ||
-        entered.1.frozen.isSome) (enterNonordinary (turn := turn) (due := due) (editor := editor) safe)
+      (notificationOwns := entered.1.notificationOwns)
+      (enterNonordinary (turn := turn) (due := due) (editor := editor) safe)
     exact served.append (advance_quiet _ _ _ _ (nextSafe.notification active present))
   split
   · exact served.append (start_quiet _ _ _)
@@ -537,6 +536,3 @@ attribute [spec_entry] InputFactor EndFactor serviceMandatory_factor serviceInbo
   evaluationInput EvaluationFactor service_factor evaluate_factor
 
 end Runner.Frame
-
-attribute [guide_entry] Runner.Frame.InputFactor Runner.Frame.EndFactor Runner.Frame.evaluationInput
-  Runner.Frame.service_factor Runner.Frame.evaluate_factor

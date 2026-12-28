@@ -8,7 +8,7 @@ Use the pinned build and installation tasks to embed skills, presets and extensi
 
 Run `mise //:typecheck` to check the workspace and the portable terminal library in separate Cargo invocations. Use `cafleet-terminal` for VT parsing, input classification, PTYs, and attached terminals. Keep independent terminal fixture operations inline with the CAFleet tests that exercise them and scope terminal lint exceptions to those operations. `mise //:lint` checks the dependency and source boundaries.
 
-Run `mise //:proof` after changing `SPEC.md` or Lean sources. The task builds the `Spec` library with warnings treated as errors and checks the module graph, public links, required theorem types and axiom dependencies. Import every module through `lean/Spec.lean` and keep imports acyclic. Run `mise //:proof index` to generate the full checked declaration listing. Check the corresponding Rust behavior as described in [Proofs and runtime tests](../../docs/docs/contributing.md#proofs-and-runtime-tests).
+Run `mise //:proof` after changing `SPEC.md` or Lean sources. The task builds the `Spec` library with warnings treated as errors and checks the module graph, required theorem types and axiom dependencies. Import every module through `lean/Spec.lean` and keep imports acyclic. Check guide links and affected inbound anchors when editing `SPEC.md`. Check the corresponding Rust behavior as described in [Proofs and runtime tests](../../docs/docs/contributing.md#proofs-and-runtime-tests).
 
 ## Bash tool
 

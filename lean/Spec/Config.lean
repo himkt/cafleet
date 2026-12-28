@@ -1,4 +1,4 @@
-import Spec.Guide
+import Spec.Entries
 
 namespace Config
 
@@ -179,8 +179,3 @@ attribute [spec_entry] readVariable resolveBackend memberEnvironment selectDatab
   cleanupComplete
 
 end Config
-
-attribute [guide_entry] Config.readVariable Config.resolveBackend Config.memberEnvironment
-  Config.selectDatabase Config.databasePath Config.sqliteFilename Config.defaultPath
-  Config.operationServer Config.remaining Config.boundedWait Config.remaining_at_deadline
-  Config.boundedWait_le_limit Config.cleanupComplete

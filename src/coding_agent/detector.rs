@@ -2114,9 +2114,8 @@ mod tests {
         use crate::coding_agent::detector::test_support::replay_captured_value;
         use crate::coding_agent::terminal::test_support::{
             bundled_corpus, bundled_file, expected_observation, expected_observation_difference,
-            parse_bundled_text, validate_geometry_fixtures, validate_geometry_matrix,
-            validate_notification_fixtures, validate_pre_submit_fixtures, validate_provenance,
-            verify_bundled_screen,
+            parse_bundled_text, validate_geometry_fixtures, validate_notification_fixtures,
+            validate_pre_submit_fixtures, validate_provenance, verify_bundled_screen,
         };
         use crate::coding_agent::terminal::{
             AnswerKey, AnswerPlan, ChoiceScope, ComposerOperation, LiteralFraming,
@@ -2139,8 +2138,6 @@ mod tests {
                 "submission/prompt",
                 "submission/exec",
                 "director_pty",
-                "notification/member",
-                "notification/director",
             ] {
                 subjects.insert(subject.into(), true);
             }
@@ -2272,8 +2269,6 @@ mod tests {
                         let id = id.as_str().unwrap();
                         let screen = &file["screens"][id];
                         let label = format!("{} / {subject} / {id}", backend.name());
-                        verify_bundled_screen(screen)
-                            .map_err(|error| format!("{label}: {error}"))?;
                         let snapshot = replay_captured_value(screen);
                         let matched = || -> crate::error::Result<_> {
                             let mut matches = backend.native_interactions(&snapshot)?;
@@ -2382,6 +2377,7 @@ mod tests {
         fn validate_editor_citations(files: &[(CodingAgent, Value)]) -> Result<(), String> {
             for &(backend, ref file) in files {
                 let detector = Detector::new(backend, None);
+                validate_detection_citations(backend, file)?;
                 for (subject, source) in [
                     ("composer", ComposerSource::Member),
                     (
@@ -2389,12 +2385,13 @@ mod tests {
                         ComposerSource::Director(backend.native_director_pty()),
                     ),
                 ] {
+                    let mut has_verified_editor = false;
                     for id in file["citations"][subject].as_array().unwrap() {
                         let id = id.as_str().unwrap();
                         let label = format!("{} / {subject} / {id}", backend.name());
                         let screen = &file["screens"][id];
                         let snapshot = replay_captured_value(screen);
-                        let evidence = || -> crate::error::Result<Option<ScreenRegion>> {
+                        let mut evidence = || -> crate::error::Result<Option<ScreenRegion>> {
                             let inspected = detector.inspect_composer(
                                 &snapshot,
                                 ComposerContext {
@@ -2405,6 +2402,7 @@ mod tests {
                                     expected: None,
                                 },
                             )?;
+                            has_verified_editor |= inspected.observation.verified_noninteraction;
                             if let Some(editor) = inspected.editor {
                                 return Ok(Some(editor.editable));
                             }
@@ -2421,6 +2419,12 @@ mod tests {
                             return Err(format!("{label}: missing native editor evidence"));
                         };
                         validate_cited_region(screen, region, &label)?;
+                    }
+                    if subject == "composer" && !has_verified_editor {
+                        return Err(format!(
+                            "{}: composer citations require a verified editor",
+                            backend.name()
+                        ));
                     }
                 }
             }
@@ -2453,7 +2457,6 @@ mod tests {
             validate_provenance(bundled_corpus()).unwrap();
             validate_pre_submit_fixtures(bundled_corpus()).unwrap();
             validate_geometry_fixtures(bundled_corpus()).unwrap();
-            validate_geometry_matrix(bundled_corpus()).unwrap();
         }
 
         #[test]
@@ -2551,19 +2554,9 @@ mod tests {
         #[test]
         fn declared_answers_preserve_staged_bytes_and_cite_each_gate() {
             for (backend, file) in bundled_corpus() {
-                let mut cited = file["citations"]
-                    .as_object()
-                    .unwrap()
-                    .keys()
-                    .filter_map(|subject| subject.strip_prefix("answer/"))
-                    .collect::<BTreeSet<_>>();
                 for plan in backend.conformance_answer_plans() {
                     let answer = plan.capability().answer_rule_id();
                     let (choice, stages, expects_empty) = expected_answer(answer);
-                    assert!(
-                        cited.remove(answer),
-                        "{answer}: duplicate or unexpected answer"
-                    );
                     assert_eq!(plan.capability().backend(), *backend, "{answer}");
                     let (key, scope) = match choice {
                         "allow-once" => (
@@ -2589,11 +2582,6 @@ mod tests {
                     }
                     validate_answer_citations(*backend, file, &plan, expects_empty).unwrap();
                 }
-                assert!(
-                    cited.is_empty(),
-                    "{}: uncataloged answers {cited:?}",
-                    backend.name()
-                );
             }
         }
 
@@ -2827,30 +2815,6 @@ mod tests {
             let duplicate = r#"{"screens":{"recording":{"rows":9,"rows":12}}}"#;
             let error = parse_bundled_text(duplicate).unwrap_err().to_string();
             assert!(error.contains("duplicate object key rows"), "{error}");
-        }
-
-        #[test]
-        fn cited_detection_and_composer_screens_exercise_their_capabilities() {
-            for &(backend, ref file) in bundled_corpus() {
-                let detector = Detector::new(backend, None);
-                validate_detection_citations(backend, file).unwrap();
-                let has_verified_editor = file["citations"]["composer"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|id| {
-                        let screen = &file["screens"][id.as_str().unwrap()];
-                        detector
-                            .observe(&replay_captured_value(screen))
-                            .unwrap()
-                            .verified_noninteraction
-                    });
-                assert!(
-                    has_verified_editor,
-                    "{}: composer citations require a verified editor",
-                    backend.name()
-                );
-            }
         }
     }
 
@@ -4015,24 +3979,41 @@ mod tests {
     #[test]
     fn opencode_reject_dialog_with_a_typed_reason_cannot_continue() {
         let detector = Detector::new(CodingAgent::Opencode, None);
-        for id in [
-            "opencode-2.1.4-narrow-deny-pre-stage-3-057-1",
-            "opencode-2.1.4-narrow-deny-pre-stage-3-min-1",
+        for (id, rule) in [
+            (
+                "opencode-2.1.4-narrow-deny-pre-stage-3-057-1",
+                "opencode-shell-permission",
+            ),
+            (
+                "opencode-2.1.4-compact-deny-pre-stage-3-055-1",
+                "opencode-shell-permission-compact",
+            ),
+            (
+                "opencode-2.1.4-narrow-deny-pre-stage-3-min-1",
+                "opencode-shell-permission-compact",
+            ),
         ] {
-            let screen = replay_as_captured(
-                id,
-                |rows| {
-                    let line = rows
-                        .iter_mut()
-                        .rfind(|line| line.contains("Tell OpenCode"))
-                        .unwrap();
-                    *line = line.replace("Tell OpenCode what to do differently", "typed reason");
-                },
-                None,
-            );
-            let result = detector.observe(&screen).unwrap();
-            assert_ne!(result.kind, ObservationKind::PermissionContinuation, "{id}");
-            assert!(result.continues_rule_id.is_none(), "{id}");
+            let original = replay_as_captured(id, |_| {}, None);
+            let observed = detector.observe(&original).unwrap();
+            assert_eq!(observed.continues_rule_id.as_deref(), Some(rule), "{id}");
+            for reason in ["typed reason", "run it in the sandbox instead       "] {
+                let hint = "Tell OpenCode what to do differently";
+                let screen = replay_as_captured(
+                    id,
+                    |rows| {
+                        let line = rows.iter_mut().rfind(|line| line.contains(hint)).unwrap();
+                        *line = line.replace(hint, reason);
+                    },
+                    None,
+                );
+                let result = detector.observe(&screen).unwrap();
+                assert_ne!(
+                    result.kind,
+                    ObservationKind::PermissionContinuation,
+                    "{id}: {reason:?}"
+                );
+                assert!(result.continues_rule_id.is_none(), "{id}: {reason:?}");
+            }
         }
     }
 

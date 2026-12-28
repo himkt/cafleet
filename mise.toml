@@ -30,37 +30,25 @@ run = "RUST_TEST_THREADS=${RUST_TEST_THREADS:-$(cpus=$(if [ \"$(uname)\" = Darwi
 description = "Run inline unit tests (positional args forward to the cargo test harness)"
 
 [tasks.proof]
-description = "Check Lean contracts and proofs or list checked declarations with index"
-usage = '''
-arg "[mode]" {
-  choices "check" "index"
-  default "check"
-}
-'''
+description = "Check Lean contracts and proofs"
 run = '''
 set -eu
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 out=$(realpath "$out")
 mkdir "$out/lean"
-cp SPEC.md "$out/"
 cp -R lean/Spec lean/*.lean "$out/lean/"
 
 sh -eu -c '
   cd -P "$1"
   lake build Spec
-  if [ "$2" = index ]; then
-    lake env lean -DwarningAsError=true GuideIndex.lean
-    exit
-  fi
-
   lake env lean -DwarningAsError=true Verify.lean
   lake build ReviewSupport
   for review in *Review.lean; do
     lake env lean -DwarningAsError=true "$review"
   done
   lake env lean -DwarningAsError=true --run Mutations.lean
-' sh "$out/lean" "$usage_mode"
+' sh "$out/lean"
 '''
 
 [tasks.coverage]

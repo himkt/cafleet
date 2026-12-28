@@ -1110,9 +1110,3 @@ attribute [spec_entry] evidencePreimage validateEvidence diagnosticText validTim
   diagnosticStderr persistDiagnostics composerDiagnostic firstDeliveryResult submittedResultCommitted
 
 end Events
-
-attribute [guide_entry] Events.evidencePreimage Events.validateEvidence Events.decodeEvidence
-  Events.validateTransition Events.validateRead Events.resultDue Events.unpublishedResults
-  Events.stepStallWait Events.stalledAt Events.WriteFailure.transient Events.backoffMs
-  Events.composerDiagnostic Events.projectDelivery Events.cachedStage Events.stoppedWriteCause
-  Events.firstDeliveryResult Events.submittedResultCommitted

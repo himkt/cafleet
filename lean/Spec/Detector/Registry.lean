@@ -1,4 +1,4 @@
-import Spec.Guide
+import Spec.Entries
 
 namespace Detector
 
@@ -122,8 +122,7 @@ def answerPlans : Backend → List AnswerPlan
   | .opencode => opencodeAnswers "" ++ opencodeAnswers "-compact"
 
 def citationSubjects (backend : Backend) : List String :=
-  ["detection", "composer", "director_pty", "submission/prompt", "submission/exec",
-    "notification/member", "notification/director"] ++
+  ["detection", "composer", "director_pty", "submission/prompt", "submission/exec"] ++
     (answerPlans backend).map (fun plan => "answer/" ++ plan.id) ++
     ((rules backend).filter (fun rule => rule.kind == .continuation)).map
       (fun rule => "rule/" ++ rule.id)
@@ -214,7 +213,3 @@ attribute [spec_entry] Backend.all Backend.parse rules answerPlans citationSubje
   literalSettleMs minimumAttemptMs
 
 end Detector
-
-attribute [guide_entry] Detector.Backend.all Detector.Backend.parse Detector.rules Detector.geometry
-  Detector.Geometry.textColumns Detector.Geometry.visibleRows Detector.citationSubjects
-  Detector.admissibleCitation Detector.answerPlans Detector.validChoiceId

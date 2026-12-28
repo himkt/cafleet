@@ -633,8 +633,3 @@ attribute [spec_entry] collectAssets embed versionLine archiveName packageMatche
   observationMatches
 
 end Release
-
-attribute [guide_entry] Release.hostSupports Release.collectAssets Release.embed Release.setupPlan
-  Release.applySetupEffects Release.installedFiles Release.responsibilityOwner Release.versionLine
-  Release.archiveName Release.packageMatches Release.buildMatches Release.setupMatches
-  Release.Accepts

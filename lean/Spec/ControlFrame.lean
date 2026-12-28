@@ -628,6 +628,3 @@ private def admit (conversation : Conversation) (request : Request) : Except Str
 attribute [spec_entry] CleanupState ShutdownOutcome
 
 end ControlFrame
-
-attribute [guide_entry] ControlFrame.decodeRequest ControlFrame.decodeReply
-  ControlFrame.decodeShutdownOutcome ControlFrame.verifyConversation

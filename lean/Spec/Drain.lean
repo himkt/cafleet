@@ -483,5 +483,3 @@ def combineAuthority (progress : Result) (keyboard pointer : Except String Unit)
 attribute [spec_entry] quota roundLimit run invalidate take validate authorizeComposer activity combineAuthority
 
 end Drain
-
-attribute [guide_entry] Drain.runObserved Drain.run Drain.validate

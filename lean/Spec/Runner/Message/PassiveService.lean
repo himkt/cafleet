@@ -115,5 +115,3 @@ attribute [spec_entry] Reachable.passive
 #print axioms Reachable.passive
 
 end Runner
-
-attribute [guide_entry] Runner.Reachable.passive

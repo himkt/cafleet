@@ -851,19 +851,6 @@ theorem input_projection (_reachable : Reachable turns effects state) (key : Ope
   intro entry _
   exact entry.reachable
 
-theorem projected_input_attempt_bound (reachable : Reachable turns effects state)
-    (key : OperationKey) (bound : state.input.entry key = some entry) :
-    Input.attempts entry.history ≤ 1 :=
-  Input.atMostOneAttempt (input_projection reachable key entry bound)
-
-theorem projected_input_settled_continuation (reachable : Reachable turns effects state)
-    (key : OperationKey) (bound : state.input.entry key = some entry)
-    (settled : entry.current.row = .settled disposition)
-    (continuation : Input.Trace entry.identity entry.current suffix target) :
-    target.row = .settled disposition ∧ target.live.permit = false ∧
-      ∀ event ∈ suffix, event.grantsOrWrites = false :=
-  Input.settledContinuation (input_projection reachable key entry bound) settled continuation
-
 attribute [spec_entry] inputWriteRequests freshInputAttempts input_attempt_count_append
   input_write_requests_append input_attempts_append input_unknown_write_counts
   input_untouched_write_counts_zero input_suffix_does_not_add_attempt
@@ -871,8 +858,7 @@ attribute [spec_entry] inputWriteRequests freshInputAttempts input_attempt_count
   InputKeyExtends.retire InputKeyExtends.replace InputKeyExtends.insert
   input_projection input_projection_continuation reachable_input_keys InputKeysUnique
   InputKeyExtends.table_edit projectedInputAttempts input_attempt_count at_most_one_input_attempt
-  input_unbound_no_requests settled_input_continuation projected_input_attempt_bound
-  projected_input_settled_continuation
+  input_unbound_no_requests settled_input_continuation
 
 #print axioms input_projection
 #print axioms input_attempt_count_append
@@ -881,10 +867,5 @@ attribute [spec_entry] inputWriteRequests freshInputAttempts input_attempt_count
 #print axioms at_most_one_input_attempt
 #print axioms input_unbound_no_requests
 #print axioms settled_input_continuation
-#print axioms projected_input_attempt_bound
-#print axioms projected_input_settled_continuation
 
 end Runner
-
-attribute [guide_entry] Runner.at_most_one_input_attempt Runner.input_unbound_no_requests
-  Runner.settled_input_continuation Runner.input_projection

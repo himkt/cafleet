@@ -536,9 +536,7 @@ def recordFinalizationFailure (outcome : Outcome) (key : OperationKey)
   | none => { outcome with failure := some "finalization failure refers to an unknown operation" }
 
 def dispatchBlocked (input : InputService.State) (owner : Lifecycle.Ownership) : Bool :=
-  input.receipts.any fun receipt =>
-    receipt.key.database == owner.database && receipt.key.run == owner.runId &&
-      (receipt.row == .inProgress || receipt.row == .uncertain)
+  input.unresolved owner
 
 def reconcileReady (input : InputService.State) (key : OperationKey) (check : Input.Check)
     (outcome : TransactionResult) : Except String InputService.State := do
@@ -584,7 +582,3 @@ attribute [spec_entry] validateSweep service serviceWithoutResponse
   ShutdownEdit shutdownPending shutdownZeroByte shutdownZeroByteCommitted shutdownPossible
 
 end Runner.Housekeeping
-
-attribute [guide_entry] Runner.Housekeeping.bookkeeping_at_deadline Runner.Housekeeping.InputFrame
-  Runner.Housekeeping.replaceEntry Runner.Housekeeping.service
-  Runner.Housekeeping.serviceWithoutResponse Runner.Housekeeping.validateSweep

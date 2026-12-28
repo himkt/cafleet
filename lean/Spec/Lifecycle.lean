@@ -1,4 +1,4 @@
-import Spec.Guide
+import Spec.Entries
 import Spec.Digest
 import Spec.Wire
 
@@ -477,10 +477,3 @@ attribute [spec_entry] validateSocketPath runnerArgv validateDescriptorEpoch val
   expiredRegistrationRollsBackCommittedRun
 
 end Lifecycle
-
-attribute [guide_entry] Lifecycle.registrationHandoff Lifecycle.advanceCreation
-  Lifecycle.creationCompensation Lifecycle.startRequiresPublishedPlacement
-  Lifecycle.linuxProcessIdentity Lifecycle.macProcessIdentity Lifecycle.terminalOutcome
-  Lifecycle.recoveryDeadline Lifecycle.recoveryAction Lifecycle.takeover
-  Lifecycle.missingLockPreservesUnverifiedOwner Lifecycle.promptToCommitTargetMs
-  Lifecycle.commitToAttemptTargetMs

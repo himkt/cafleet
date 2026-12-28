@@ -391,7 +391,3 @@ attribute [spec_entry] emit runExecution Transition.completeEvidence storageFail
   resolveExec validInputLine withTerminationSpan restoreTermination
 
 end Cli
-
-attribute [guide_entry] Cli.Transition.completeEvidence Cli.runExecution Cli.emit Cli.readBody
-  Cli.resolveBody Cli.resolveExec Cli.validInputLine Cli.preflightDatabase Cli.classifyLiveDatabase
-  Cli.storageFailure Cli.withTerminationSpan Cli.restoreTermination

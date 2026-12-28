@@ -200,13 +200,6 @@ impl MonotonicSample {
     }
 }
 
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClockKind {
-    Real,
-    Deterministic,
-}
-
 pub(crate) trait Clock: Send + Sync {
     fn now(&self) -> Instant;
     fn wall_now(&self) -> Timestamp;
@@ -217,8 +210,6 @@ pub(crate) trait Clock: Send + Sync {
     fn monotonic_sample(&self) -> Result<MonotonicSample, CafleetError>;
     fn sleep(&self, duration: Duration);
     fn shutdown_unit(&self) -> Duration;
-    #[cfg(test)]
-    fn kind(&self) -> ClockKind;
 }
 
 pub(crate) struct SystemClock;
@@ -265,18 +256,12 @@ impl Clock for SystemClock {
     fn shutdown_unit(&self) -> Duration {
         SHUTDOWN_UNIT
     }
-
-    #[cfg(test)]
-    fn kind(&self) -> ClockKind {
-        ClockKind::Real
-    }
 }
 
 #[cfg(test)]
 pub(crate) mod test_support {
     use crate::error::CafleetError;
     use crate::time::Clock;
-    use crate::time::ClockKind;
     use crate::time::MonotonicSample;
     use crate::time::SHUTDOWN_UNIT;
     use jiff::Timestamp;
@@ -382,10 +367,6 @@ pub(crate) mod test_support {
 
         fn shutdown_unit(&self) -> Duration {
             self.state().shutdown_unit
-        }
-
-        fn kind(&self) -> ClockKind {
-            ClockKind::Deterministic
         }
     }
 }

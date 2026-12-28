@@ -245,5 +245,3 @@ attribute [spec_entry] stopNotification_passive resolveNotificationWrite_passive
   advanceNotification_passive startNotification_passive
 
 end Runner.Passive
-
-attribute [guide_entry] Runner.Passive.resolveNotificationWrite_passive

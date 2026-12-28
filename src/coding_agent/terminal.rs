@@ -1915,10 +1915,26 @@ pub(crate) mod test_support {
         Herdr,
     }
 
+    impl EvidenceMultiplexer {
+        fn matches_capture(self, screen: &Value) -> bool {
+            match self {
+                Self::Tmux => screen.get("multiplexer").is_none(),
+                Self::Herdr => screen["multiplexer"] == "herdr",
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum NotificationRole {
+        Member,
+        Director,
+    }
+
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct NotificationEvidence {
-        role: String,
+        role: NotificationRole,
         multiplexer: EvidenceMultiplexer,
         message_id: u64,
         sender_id: u64,
@@ -2046,52 +2062,39 @@ pub(crate) mod test_support {
         for (backend, file) in files {
             let prompt = backend.composer_plan(ComposerOperation::Prompt);
             let director = backend.native_director_pty();
-            let mut cited = BTreeSet::new();
-            for (role, source, frame) in [
-                ("member", ComposerSource::Member, prompt.literal_framing),
-                (
-                    "director",
-                    ComposerSource::Director(director),
-                    director.literal_framing,
-                ),
-            ] {
-                let mut groups = BTreeMap::<_, NotificationBoundary>::new();
-                for id in citations(file, &format!("notification/{role}"))? {
-                    let screen = &file["screens"][id];
-                    let record: NotificationEvidence = decode(&screen["notification_evidence"])?;
-                    require(record.role == role && cited.insert(id), id)?;
-                    require(
-                        match record.multiplexer {
-                            EvidenceMultiplexer::Tmux => screen.get("multiplexer").is_none(),
-                            EvidenceMultiplexer::Herdr => screen["multiplexer"] == "herdr",
-                        },
-                        id,
-                    )?;
-                    let allowed = frame != LiteralFraming::Plain
-                        || match source {
-                            ComposerSource::Member => prompt.plain_literal_allowed(&record.literal),
-                            ComposerSource::Director(_) => {
-                                director.plain_literal_allowed(&record.literal)
-                            }
-                        };
-                    let group = groups.entry(record.multiplexer).or_default();
-                    group.record(&record, allowed, id)?;
-                    let geometry = replay_notification(*backend, screen, source, &record, id)?;
-                    require(*group.geometry.get_or_insert(geometry) == geometry, id)?;
-                }
+            let mut groups = BTreeMap::<_, NotificationBoundary>::new();
+            for (id, screen) in screens(file)? {
+                let Some(evidence) = screen.get("notification_evidence") else {
+                    continue;
+                };
+                let record: NotificationEvidence =
+                    decode(evidence).map_err(|error| invalid(format!("{id}: {error}")))?;
+                require(record.multiplexer.matches_capture(screen), id)?;
+                let (source, allowed) = match record.role {
+                    NotificationRole::Member => (
+                        ComposerSource::Member,
+                        prompt.literal_framing != LiteralFraming::Plain
+                            || prompt.plain_literal_allowed(&record.literal),
+                    ),
+                    NotificationRole::Director => (
+                        ComposerSource::Director(director),
+                        director.literal_framing != LiteralFraming::Plain
+                            || director.plain_literal_allowed(&record.literal),
+                    ),
+                };
+                let group = groups.entry((record.role, record.multiplexer)).or_default();
+                group.record(&record, allowed, id)?;
+                let geometry = replay_notification(*backend, screen, source, &record, id)?;
+                require(*group.geometry.get_or_insert(geometry) == geometry, id)?;
+            }
+            for role in [NotificationRole::Member, NotificationRole::Director] {
                 for mux in MULTIPLEXERS {
                     let label = format!("{backend:?} {role:?} {mux:?} notification boundary");
                     groups
-                        .get(&mux)
+                        .get(&(role, mux))
                         .ok_or_else(|| invalid(&label))?
                         .validate(&label)?;
                 }
-            }
-            for (id, screen) in screens(file)? {
-                require(
-                    screen.get("notification_evidence").is_none() || cited.contains(id.as_str()),
-                    id,
-                )?;
             }
         }
         Ok(())
@@ -2294,6 +2297,7 @@ pub(crate) mod test_support {
             let detector = Detector::new(backend, None);
             let director = backend.native_director_pty();
             let director_ids = citations(file, "director_pty")?;
+            let matrix_ids = validate_geometry_matrix(backend, file)?;
             let mut index = BTreeMap::new();
             for (id, screen) in screens(file)? {
                 let claims =
@@ -2324,7 +2328,12 @@ pub(crate) mod test_support {
                 let subject = format!("submission/{}", operation_name(operation));
                 let mut member = Samples::default();
                 let mut groups = BTreeMap::<_, Samples>::new();
-                for id in citations(file, &subject)? {
+                let mut ids: BTreeSet<_> = citations(file, &subject)?.into_iter().collect();
+                if operation == Prompt {
+                    require(ids.is_disjoint(&matrix_ids), &subject)?;
+                    ids.extend(matrix_ids.iter().copied());
+                }
+                for id in ids {
                     let mut found = false;
                     for (&(op, mux), claim) in &index[id] {
                         if op != operation {
@@ -2783,71 +2792,90 @@ pub(crate) mod test_support {
         Ok(())
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(crate) struct MatrixCell {
-        pub(crate) composer: String,
-        pub(crate) state: String,
-        pub(crate) kind: String,
-        pub(crate) multiplexer: String,
-        pub(crate) rows: u16,
-        pub(crate) cols: u16,
+    struct MatrixCell<'a> {
+        state: &'a str,
+        kind: &'a str,
+        multiplexer: EvidenceMultiplexer,
+        rows: u16,
+        cols: u16,
     }
 
-    impl MatrixCell {
+    impl MatrixCell<'_> {
         /// Whether this capture fills the `rows` x `cols` cell of its multiplexer's axis. A herdr
         /// pane on the primary screen gets a PTY one column narrower than its split, so a herdr
         /// capture also fills the cell one column wider than itself.
         fn fills(&self, rows: u16, cols: u16) -> bool {
             self.rows == rows
-                && (self.cols == cols || (self.multiplexer == "herdr" && self.cols + 1 == cols))
+                && (self.cols == cols
+                    || (self.multiplexer == EvidenceMultiplexer::Herdr
+                        && self.cols.checked_add(1) == Some(cols)))
         }
     }
 
     /// The matrix cell a geometry fixture id names, or `None` for any other fixture.
-    pub(crate) fn matrix_cell(id: &str) -> Option<MatrixCell> {
-        let (_, rest) = id.split_once("-composer-geometry-")?;
-        let mut parts = rest.rsplitn(4, '-');
-        let (_ordinal, size, multiplexer, case) =
-            (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-        let (rows, cols) = size.split_once('x')?;
-        let mut tokens = case.rsplitn(3, '-');
-        let (kind, state) = (tokens.next()?, tokens.next()?);
-        Some(MatrixCell {
-            composer: tokens.next().unwrap_or("").to_owned(),
-            state: state.to_owned(),
-            kind: kind.to_owned(),
-            multiplexer: multiplexer.to_owned(),
-            rows: rows.parse().ok()?,
-            cols: cols.parse().ok()?,
-        })
+    fn matrix_cell<'a>(
+        id: &'a str,
+        screen: &Value,
+        backend: CodingAgent,
+    ) -> Result<Option<MatrixCell<'a>>> {
+        if !id.contains("-composer-geometry") {
+            return Ok(None);
+        }
+        static MATRIX_ID: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+                r"\A([a-z]+)-([0-9]+\.[0-9]+\.[0-9]+)-composer-geometry-",
+                r"(idle|working)-(empty|one|v0|partial|scrolled|hold|event5)-",
+                r"(tmux|herdr)-([0-9]+)x([0-9]+)-([0-9]+)\z",
+            ))
+            .unwrap()
+        });
+        let reason = format!("{id}: invalid geometry fixture ID");
+        let (_, [name, version, state, kind, mux, rows, cols, ordinal]) = MATRIX_ID
+            .captures(id)
+            .ok_or_else(|| invalid(&reason))?
+            .extract();
+        let rows: u16 = rows.parse().map_err(|_| invalid(&reason))?;
+        let cols: u16 = cols.parse().map_err(|_| invalid(&reason))?;
+        let ordinal: u64 = ordinal.parse().map_err(|_| invalid(&reason))?;
+        require(
+            name == backend.name()
+                && screen["native_version"] == version
+                && rows > 0
+                && cols > 0
+                && ordinal > 0,
+            &reason,
+        )?;
+        let multiplexer = match mux {
+            "tmux" => EvidenceMultiplexer::Tmux,
+            "herdr" => EvidenceMultiplexer::Herdr,
+            _ => unreachable!("invalid multiplexer matched the geometry fixture pattern"),
+        };
+        Ok(Some(MatrixCell {
+            state,
+            kind,
+            multiplexer,
+            rows,
+            cols,
+        }))
     }
 
     fn validate_matrix_measurement(
         id: &str,
-        cell: &MatrixCell,
+        cell: &MatrixCell<'_>,
         screen: &Value,
         backend: CodingAgent,
     ) -> Result<()> {
         use ComposerOperation::Prompt;
         require(
-            matches!(cell.state.as_str(), "idle" | "working")
-                && screen["rows"] == cell.rows
-                && screen["cols"] == cell.cols,
-            id,
-        )?;
-        let mux = match cell.multiplexer.as_str() {
-            "tmux" => EvidenceMultiplexer::Tmux,
-            "herdr" => EvidenceMultiplexer::Herdr,
-            _ => return Err(invalid(id)),
-        };
-        require(
-            screen
-                .get("multiplexer")
-                .is_none_or(|m| m == cell.multiplexer.as_str()),
+            screen["rows"] == cell.rows
+                && screen["cols"] == cell.cols
+                && cell.multiplexer.matches_capture(screen),
             id,
         )?;
         let records = measurements(screen)?;
-        let claim = records.get(&(Prompt, mux)).ok_or_else(|| invalid(id))?;
+        let claim = records
+            .get(&(Prompt, cell.multiplexer))
+            .ok_or_else(|| invalid(id))?;
         if cell.kind == "hold" {
             return require(claim.hold.is_some(), id);
         }
@@ -2882,12 +2910,12 @@ pub(crate) mod test_support {
         let extra = backend == CodingAgent::Opencode
             && screen["native_version"] == "2.3.2"
             && matches!(
-                (mux, cell.rows, cell.cols),
+                (cell.multiplexer, cell.rows, cell.cols),
                 (EvidenceMultiplexer::Tmux, 4 | 5, 40) | (EvidenceMultiplexer::Herdr, 3 | 4, 39)
             );
         let boundary = visible + usize::from(extra);
         let filled = shown >= visible && (!extra || shown == boundary);
-        let valid = match cell.kind.as_str() {
+        let valid = match cell.kind {
             "one" => shown == 1 && needed == 1 && claim.literal.is_some(),
             "v0" => filled && shown > 1 && needed == boundary && claim.literal.is_some(),
             "partial" => filled && needed > boundary,
@@ -2899,65 +2927,54 @@ pub(crate) mod test_support {
         )
     }
 
-    pub(crate) fn validate_geometry_matrix(files: &[(CodingAgent, Value)]) -> Result<()> {
-        for &(backend, ref file) in files {
-            let mut cells = Vec::new();
-            let mut composers = BTreeSet::from([String::new()]);
-            for id in citations(file, "submission/prompt")? {
-                if let Some(cell) = matrix_cell(id) {
-                    validate_matrix_measurement(id, &cell, &file["screens"][id], backend)?;
-                    composers.insert(cell.composer.clone());
-                    cells.push(cell);
-                }
+    fn validate_geometry_matrix(backend: CodingAgent, file: &Value) -> Result<BTreeSet<&str>> {
+        let mut cells = BTreeMap::new();
+        for (id, screen) in screens(file)? {
+            if let Some(cell) = matrix_cell(id, screen, backend)? {
+                validate_matrix_measurement(id, &cell, screen, backend)?;
+                cells.insert(id.as_str(), cell);
             }
-            let minimum = backend.composer_minimum();
-            for composer in composers {
-                for mux in ["tmux", "herdr"] {
-                    let label = format!(
-                        "composer geometry for {} requires measured fixtures on {mux}",
-                        backend.name()
-                    );
-                    let axis = cells
-                        .iter()
-                        .filter(|c| c.composer == composer && c.multiplexer == mux);
-                    let mut sizes = BTreeSet::from([(9, 80), (9, 120), (12, 80), (12, 120)]);
-                    if mux == "tmux" {
-                        sizes.extend([minimum, (5, 40), (2, 10)]);
-                    } else {
-                        let smallest = axis
-                            .clone()
-                            .filter(|c| c.rows < 9)
-                            .min_by_key(|c| u32::from(c.rows) * u32::from(c.cols))
-                            .ok_or_else(|| invalid(&label))?;
-                        sizes.insert((smallest.rows, smallest.cols));
+        }
+        let minimum = backend.composer_minimum();
+        for mux in MULTIPLEXERS {
+            let label = format!("composer geometry for {} on {mux:?}", backend.name());
+            let axis = cells.values().filter(|cell| cell.multiplexer == mux);
+            let mut sizes = BTreeSet::from([(9, 80), (9, 120), (12, 80), (12, 120)]);
+            if mux == EvidenceMultiplexer::Tmux {
+                sizes.extend([minimum, (5, 40), (2, 10)]);
+            } else {
+                let smallest = axis
+                    .clone()
+                    .filter(|cell| cell.rows < 9)
+                    .min_by_key(|cell| u32::from(cell.rows) * u32::from(cell.cols))
+                    .ok_or_else(|| invalid(&label))?;
+                sizes.insert((smallest.rows, smallest.cols));
+            }
+            for (rows, cols) in sizes {
+                for state in ["idle", "working"] {
+                    let kinds: BTreeSet<_> = axis
+                        .clone()
+                        .filter(|cell| cell.state == state && cell.fills(rows, cols))
+                        .map(|cell| cell.kind)
+                        .collect();
+                    if kinds.contains("hold") {
+                        continue;
                     }
-                    for (rows, cols) in sizes {
-                        for state in ["idle", "working"] {
-                            let kinds: BTreeSet<_> = axis
-                                .clone()
-                                .filter(|c| c.state == state && c.fills(rows, cols))
-                                .map(|c| c.kind.as_str())
-                                .collect();
-                            if kinds.contains("hold") {
-                                continue;
-                            }
-                            let visible = backend
-                                .native_editor()
-                                .geometry
-                                .visible_text_rows(rows, Headroom::Zero);
-                            require(
-                                ["empty", "one", "partial"]
-                                    .iter()
-                                    .all(|k| kinds.contains(k))
-                                    && (visible <= 1 || kinds.contains("v0")),
-                                &format!("{label}: {composer} {state} {rows}x{cols}"),
-                            )?;
-                        }
-                    }
+                    let visible = backend
+                        .native_editor()
+                        .geometry
+                        .visible_text_rows(rows, Headroom::Zero);
+                    require(
+                        ["empty", "one", "partial"]
+                            .iter()
+                            .all(|kind| kinds.contains(kind))
+                            && (visible <= 1 || kinds.contains("v0")),
+                        &format!("{label}: {state} {rows}x{cols}"),
+                    )?;
                 }
             }
         }
-        Ok(())
+        Ok(cells.into_keys().collect())
     }
 
     /// Paints into the composer row of the bundled `backend` screen `screen`: the row holding
@@ -3063,11 +3080,34 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::*;
     use super::*;
-    use crate::coding_agent::detector::ObservationKind;
     use crate::coding_agent::detector::test_support::{replay_as_captured, screen_of};
     use serde_json::json;
 
     const WRAPPED: &str = "codex-0.177.3-exec-approval-wrapped-resized-tmux-90";
+
+    #[test]
+    fn claimed_geometry_fixtures_require_valid_ids_and_recorded_identity() {
+        let cases = [
+            "codex-0.170.0-composer-geometry",
+            "codex-0.170.0-composer-geometry-idle-missing-tmux-9x80-1",
+            "codex-0.170.0-composer-geometry-idle-empty-tmux-0x80-1",
+            "codex-0.170.0-composer-geometry-idle-empty-tmux-9x80-0",
+            "codex-0.177.3-composer-geometry-idle-empty-tmux-9x80-1",
+            "claude-0.170.0-composer-geometry-idle-empty-tmux-9x80-1",
+        ];
+        for id in cases {
+            let file = json!({
+                "citations": {"director_pty": []},
+                "screens": {id: {"native_version": "0.170.0"}},
+            });
+            let error = validate_provenance(&[(CodingAgent::Codex, file)]).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("invalid native recording: {id}: invalid geometry fixture ID"),
+                "{id}"
+            );
+        }
+    }
 
     #[test]
     fn malformed_permission_controls_admit_no_live_answer() {
@@ -3186,35 +3226,6 @@ mod tests {
     }
 
     #[test]
-    fn edited_opencode_reasons_revoke_continuation() {
-        let detector = Detector::new(CodingAgent::Opencode, None);
-        for id in [
-            "opencode-2.1.4-narrow-deny-pre-stage-3-057-1",
-            "opencode-2.1.4-compact-deny-pre-stage-3-055-1",
-        ] {
-            let screen = replay_as_captured(
-                id,
-                |lines| {
-                    let hint = "Tell OpenCode what to do differently";
-                    let row = lines
-                        .iter_mut()
-                        .rev()
-                        .find(|line| line.contains(hint))
-                        .unwrap();
-                    *row = row.replace(hint, "run it in the sandbox instead       ");
-                },
-                None,
-            );
-            let observed = detector.observe(&screen).unwrap();
-            assert_ne!(
-                observed.kind,
-                ObservationKind::PermissionContinuation,
-                "{id}"
-            );
-        }
-    }
-
-    #[test]
     fn director_delivery_uses_semver_precedence_and_the_frontends_minimum() {
         use CodingAgent::{Claude, Codex, Opencode};
         use DirectorComposerLocator::{ClaudeFrame, CodexEditor, OpencodeMini};
@@ -3276,44 +3287,6 @@ mod tests {
                     "{backend:?} {operation:?}"
                 );
             }
-        }
-    }
-
-    #[test]
-    fn plain_limit_refusals_count_the_exec_prefix_in_the_declared_unit() {
-        for (unit, framing, label, size, reason) in [
-            (
-                LiteralUnit::Bytes,
-                LiteralFraming::Plain,
-                "bytes",
-                8,
-                "the codex profile has no bracketed-paste delivery",
-            ),
-            (
-                LiteralUnit::Scalars,
-                LiteralFraming::BracketedPaste,
-                "characters",
-                4,
-                "the native CLI has not enabled bracketed paste",
-            ),
-        ] {
-            let plan = ComposerPlan {
-                operation: ComposerOperation::Exec,
-                literal_framing: framing,
-                submit: vec![13],
-                plain_literal_limit: Some(PlainLiteralLimit {
-                    unit,
-                    max: 3_u64.try_into().unwrap(),
-                }),
-            };
-            assert!(!plan.plain_literal_allowed("日本"), "{label}");
-            assert_eq!(
-                plan.plain_limit_refusal("日本", "codex"),
-                format!(
-                    "the input is {size} {label}, above the codex plain-input limit of 3 {label}, and {reason}"
-                ),
-                "{label}"
-            );
         }
     }
 

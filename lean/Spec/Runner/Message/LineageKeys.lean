@@ -371,5 +371,3 @@ attribute [spec_entry] messageAttemptSeen_append_existing KeyReplyLineage KeyRep
   resolveClosing_lineage_advance resolveEnter_lineage_advance serviceClosing_lineage_advance serviceEnter_lineage_advance
 
 end Runner
-
-attribute [guide_entry] Runner.KeyReplyLineage.project

@@ -1,4 +1,4 @@
-import Spec.Guide
+import Spec.Entries
 
 namespace OuterInput
 
@@ -381,6 +381,3 @@ attribute [spec_entry] step hasPendingPrefix prefixTimeoutMs pendingBlocker vali
   forward manualPending configureSubmit generationsMatch writeGenerationsMatch
 
 end OuterInput
-
-attribute [guide_entry] OuterInput.step OuterInput.hasPendingPrefix OuterInput.prefixTimeoutMs
-  OuterInput.pendingBlocker OuterInput.validateQuiescence OuterInput.forward

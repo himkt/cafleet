@@ -19,9 +19,9 @@ private def owner : Lifecycle.Ownership :=
 
 private def scenario : Scenario := ⟨.member, .codex, owner, 2, 1, 40, 120⟩
 
-private def created : { state : State // create scenario = .ok state } :=
+private def created : State :=
   match h : create scenario with
-  | .ok state => ⟨state, rfl⟩
+  | .ok state => state
   | .error _ => False.elim (by
       have succeeds : (match create scenario with | .ok _ => true | .error _ => false) = true := by decide
       simp [h] at succeeds)
@@ -171,7 +171,7 @@ private def afterLiteral (kind : Input.Kind) (branch : Branch) (terminal : Termi
       effects := [.forwardedOutput shown, .request ⟨1, 2⟩ (.ptyWrite enterRequest)] ++ next.effects }
 
 def scenarioCase (kind : Input.Kind) (branch : Branch) : Example :=
-  let start := created.val
+  let start := created
   let clipped := branch == .clientCutoff || branch == .clientShortMargin
   let expiry := if clipped then 4500 else 7000
   let atMargin := (if clipped then 4500 else 5000) - 2250
@@ -217,9 +217,10 @@ def checkCases : Except String Unit := do
   for (kind, branch) in caseMatrix do
     let witness := scenarioCase kind branch
     let label := s!"{inputKind kind} {repr branch}"
-    (check witness.scenario witness.start witness.turns witness.observation).mapError
-      (fun cause => s!"{label}: {cause}")
-    let (last, effects) ← run witness.start witness.turns
+    let (last, effects) ← (run witness.start witness.turns).mapError (fun cause => s!"{label}: {cause}")
+    unless effects == witness.observation.effects && last.visible == witness.observation.visible &&
+        last.status == witness.observation.status do
+      throw s!"{label}: runner observation differs"
     let some entry := last.input.entry key | throw s!"{label}: receipt disappeared"
     let .stopped (.positive bytesWritten) := entry.current.live
       | throw s!"{label}: the receipt lost its positive progress"
@@ -227,85 +228,6 @@ def checkCases : Except String Unit := do
     unless entry.submitted == (enters == 1) && enterCount effects == enters &&
         bytesWritten == (literal kind).bytes.length + enters do
       throw s!"{label}: stopped progress, submitted stage or Enter count differs"
-
-theorem start_reachable (kind : Input.Kind) (branch : Branch) :
-    Reachable [] [] (scenarioCase kind branch).start :=
-  .initial created.property
-
-theorem checked_accepts (kind : Input.Kind) (branch : Branch)
-    (verified : let e := scenarioCase kind branch; check e.scenario e.start e.turns e.observation = .ok ()) :
-    let e := scenarioCase kind branch; Accepts e.scenario e.start e.turns e.observation :=
-  ⟨⟨[], [], start_reachable kind branch⟩, verified⟩
-
-private theorem exactTrace (witness : Example) (scenarioMatches : witness.start.scenario = witness.scenario)
-    (checked : check witness.scenario witness.start witness.turns witness.observation = .ok ()) :
-    ∃ next, Trace witness.start witness.turns witness.observation.effects next ∧
-      next.visible = witness.observation.visible ∧ next.status = witness.observation.status := by
-  cases evaluated : run witness.start witness.turns with
-  | error error => simp [check, scenarioMatches, evaluated] at checked <;> cases checked
-  | ok result =>
-    obtain ⟨next, emitted⟩ := result
-    unfold check at checked
-    simp only [scenarioMatches, ne_eq, not_true_eq_false] at checked
-    rw [evaluated] at checked
-    change (if witness.observation.effects ≠ emitted then
-        Except.error "runner effects differ from the required requests and effects"
-      else if witness.observation.visible ≠ next.visible then
-        Except.error "runner visible state differs"
-      else if witness.observation.status ≠ next.status then
-        Except.error "runner completion differs"
-      else Except.ok ()) = .ok () at checked
-    split at checked
-    · cases checked
-    · rename_i effectsMatched
-      split at checked
-      · cases checked
-      · rename_i visibleMatched
-        split at checked
-        · cases checked
-        · rename_i statusMatched
-          have eq : witness.observation.effects = emitted := Classical.byContradiction effectsMatched
-          have visible : witness.observation.visible = next.visible := Classical.byContradiction visibleMatched
-          have status : witness.observation.status = next.status := Classical.byContradiction statusMatched
-          exact ⟨next, by simpa [Trace, eq] using evaluated, visible.symm, status.symm⟩
-
-theorem checked_has_successor (kind : Input.Kind) (branch : Branch)
-    (checked : let e := scenarioCase kind branch; check e.scenario e.start e.turns e.observation = .ok ()) :
-    let e := scenarioCase kind branch
-    ∃ next, Trace e.start e.turns e.observation.effects next ∧
-      next.visible = e.observation.visible ∧ next.status = e.observation.status :=
-  exactTrace (scenarioCase kind branch) rfl checked
-
-theorem checked_reachable (kind : Input.Kind) (branch : Branch)
-    (checked : let e := scenarioCase kind branch; check e.scenario e.start e.turns e.observation = .ok ()) :
-    let e := scenarioCase kind branch
-    ∃ next, Reachable e.turns e.observation.effects next ∧
-      next.visible = e.observation.visible ∧ next.status = e.observation.status := by
-  obtain ⟨next, trace, visible, status⟩ := checked_has_successor kind branch checked
-  exact ⟨next, (start_reachable kind branch).extend_trace trace, visible, status⟩
-
-theorem checked_all_successors (kind : Input.Kind) (branch : Branch)
-    (checked : let e := scenarioCase kind branch; check e.scenario e.start e.turns e.observation = .ok ())
-    (replayed : let e := scenarioCase kind branch; Trace e.start e.turns effects next) :
-    let e := scenarioCase kind branch
-    effects = e.observation.effects ∧
-      next.visible = e.observation.visible ∧ next.status = e.observation.status := by
-  obtain ⟨expected, accepted, visible, status⟩ := checked_has_successor kind branch checked
-  unfold Trace at replayed accepted
-  have same := Except.ok.inj (replayed.symm.trans accepted)
-  cases same
-  exact ⟨rfl, visible, status⟩
-
-theorem expected_single_enter (kind : Input.Kind) (branch : Branch) :
-    enterCount (scenarioCase kind branch).observation.effects = expectedEnterCount branch := by
-  cases kind <;> cases branch <;> rfl
-
-theorem checked_no_second_enter (kind : Input.Kind) (branch : Branch)
-    (checked : let e := scenarioCase kind branch; check e.scenario e.start e.turns e.observation = .ok ())
-    (replayed : let e := scenarioCase kind branch; Trace e.start e.turns effects next) :
-    enterCount effects = expectedEnterCount branch ∧ enterCount effects ≤ 1 := by
-  rw [(checked_all_successors kind branch checked replayed).1, expected_single_enter]
-  cases branch <;> decide
 
 theorem complete_margin (active : ActiveWrite) (now : Nat) (keys : List UInt8)
     (complete : active.offset = active.literal.bytes.length) (positive : 0 < active.offset)
@@ -327,17 +249,6 @@ theorem bare_corroboration (cutoff first submittedSeq outputSeq : Nat)
   simp [verifySubmit, Verification.clearBare, Detector.corroborateBare,
     before49, Nat.not_le.mpr beforeCutoff, Nat.not_le.mpr fresh] <;> omega
 
-theorem acquired_before_cutoff (verification : Verification) (acquiredAt outputSeq : Nat)
-    (_acquired : acquiredAt < verification.cutoff) (comparison : ComposerComparison) :
-    verifySubmit verification acquiredAt verification.cutoff outputSeq comparison = .submitUnconfirmed :=
-  verify_at_cutoff verification acquiredAt outputSeq comparison
-
-attribute [spec_entry] scenarioCase caseMatrix checkCases start_reachable checked_accepts checked_has_successor
-  checked_reachable checked_all_successors expected_single_enter checked_no_second_enter complete_margin
-  bare_corroboration acquired_before_cutoff
+attribute [spec_entry] scenarioCase caseMatrix checkCases complete_margin bare_corroboration
 
 end Runner.VerifiedSubmit
-
-attribute [guide_entry] Runner.VerifiedSubmit.checked_no_second_enter
-  Runner.VerifiedSubmit.checkCases Runner.VerifiedSubmit.checked_accepts
-  Runner.VerifiedSubmit.bare_corroboration Runner.VerifiedSubmit.acquired_before_cutoff

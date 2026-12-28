@@ -267,5 +267,3 @@ def parse (args : List String) : Except Diagnostic Invocation :=
 attribute [spec_entry] parse Diagnostic.headline blank
 
 end Cli
-
-attribute [guide_entry] Cli.parse Cli.blank Cli.Diagnostic.headline

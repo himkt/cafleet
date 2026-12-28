@@ -125,6 +125,3 @@ attribute [spec_entry] fits admits canAdmit canAdmit_iff admission firstOverflow
 #print axioms composerFitsBudget
 
 end Layout
-
-attribute [guide_entry] Layout.fits Layout.admits Layout.slotRows
-  Layout.eligibleSides Layout.canAdmit

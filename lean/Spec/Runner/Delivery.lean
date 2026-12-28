@@ -256,5 +256,3 @@ attribute [spec_entry] productionCapability select Program.minimumAttemptMs Acti
   nextRequest advance preserves_attempt step replay
 
 end Runner.Delivery
-
-attribute [guide_entry] Runner.Delivery.select Runner.Delivery.step

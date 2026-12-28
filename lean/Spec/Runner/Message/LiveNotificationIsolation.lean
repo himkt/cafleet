@@ -204,5 +204,3 @@ private theorem startLiteral_notificationIsolated (state : State) (turn : Turn) 
       | split
 
 end Runner
-
-attribute [guide_entry] Runner.resolveNotificationWrite_notificationIsolated

@@ -166,5 +166,3 @@ theorem resolveNotificationLocal {key : RecipientKey} {state : State} {turn : Tu
 attribute [spec_entry] completeLocal stopLocal resolveNotificationLocal
 
 end Runner.Message.Targets
-
-attribute [guide_entry] Runner.Message.Targets.resolveNotificationLocal

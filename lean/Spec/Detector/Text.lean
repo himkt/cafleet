@@ -259,5 +259,3 @@ def requiredRows (backend : Backend) (cols : Nat) (literal : String) : Option Na
 attribute [spec_entry] extract compareLiteral requiredRows
 
 end Detector
-
-attribute [guide_entry] Detector.extract Detector.compareLiteral Detector.requiredRows

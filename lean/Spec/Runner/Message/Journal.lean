@@ -110,7 +110,7 @@ theorem serviceInbox
   split
   · exact entering
   let ordinary := serviceOrdinary entered.1 turn editor
-    (entered.1.notification.isSome || entered.1.occupied.isSome || entered.1.frozen.isSome)
+    entered.1.notificationOwns
   have served : P ordinary.1 := same JournalFields.ordinary entering
   split
   · exact served
@@ -203,5 +203,3 @@ attribute [spec_entry] Reachable.message_keys_local
 #print axioms Reachable.message_keys_local
 
 end Runner
-
-attribute [guide_entry] Runner.Reachable.message_keys_local

@@ -25,28 +25,6 @@ pub(crate) fn canonical_json_in_place(value: &mut Value) -> String {
 }
 
 #[cfg(test)]
-pub(crate) mod test_support {
-    use crate::digest::hex;
-    use sha2::Digest;
-    use sha2::Sha256;
-
-    pub(crate) fn sha256_file_hex(path: &std::path::Path) -> std::io::Result<String> {
-        use std::io::Read;
-        let mut file = std::fs::File::open(path)?;
-        let mut hash = Sha256::new();
-        let mut bytes = [0; 65536];
-        loop {
-            let count = file.read(&mut bytes)?;
-            if count == 0 {
-                break;
-            }
-            hash.update(&bytes[..count]);
-        }
-        Ok(hex(&hash.finalize()))
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 

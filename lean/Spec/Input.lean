@@ -1,5 +1,5 @@
 import Std
-import Spec.Guide
+import Spec.Entries
 
 namespace Input
 
@@ -97,7 +97,7 @@ def owned (i : Identity) (r : Row) (l : Live) : State := ⟨r, l, some i.epoch�
 
 def initial (i : Identity) : State := owned i .absent .empty
 
--- §6.9 relies on runtime observations at each transition. The current target
+-- Input settlement relies on runtime observations at each transition. The current target
 -- and epoch are part of the identity revalidated after any storage wait.
 structure Check where
   observed : Identity
@@ -511,5 +511,3 @@ attribute [spec_entry] resolveDeferredAdmission Trace atMostOneAttempt settledCo
 #print axioms interruptedWrite
 
 end Input
-
-attribute [guide_entry] Input.resolveDeferredAdmission Input.Trace Input.atMostOneAttempt Input.settledContinuation

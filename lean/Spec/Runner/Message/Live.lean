@@ -160,7 +160,7 @@ private theorem serviceInbox_operational (prepared : PreparedInbox) (turn : Turn
     enter_operational operational turn prepared.due prepared.editor
   split
   · exact enteredSupport
-  let owns := entered.notification.isSome || entered.occupied.isSome || entered.frozen.isSome
+  let owns := entered.notificationOwns
   let ordinary := (serviceOrdinary entered turn prepared.editor owns).1
   have legal : NotificationOperational ordinary := ordinary_operational enteredSupport turn prepared.editor owns
   split
@@ -254,5 +254,3 @@ private theorem Reachable.notificationOperational (history : Reachable turns eff
   history.notificationOperational.2
 
 end Runner
-
-attribute [guide_entry] Runner.Reachable.notificationLive Runner.Reachable.notificationIsolated

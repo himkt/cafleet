@@ -949,7 +949,6 @@ pub(crate) mod test_support {
     use crate::runtime::test_support::Fixture;
     use crate::runtime::writer::*;
     use crate::time::Clock;
-    use crate::time::ClockKind;
     use crate::time::MonotonicSample;
     use crate::time::test_support::TestClock;
     use std::sync::Condvar;
@@ -1086,9 +1085,6 @@ pub(crate) mod test_support {
         }
         fn shutdown_unit(&self) -> Duration {
             self.0.shutdown_unit()
-        }
-        fn kind(&self) -> ClockKind {
-            ClockKind::Deterministic
         }
     }
 

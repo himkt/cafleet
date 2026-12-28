@@ -21,12 +21,12 @@ Use the `update-readme` skill to reconcile the specification with the shipped CL
 
 | Artifact | Owns |
 |---|---|
-| [`SPEC.md`](../../SPEC.md) | Purpose, vocabulary, actors, boundaries, external assumptions, release inputs and links to the contracts and proofs. Preserve section numbering and linked headings for navigation. |
+| [`SPEC.md`](../../SPEC.md) | Host requirements, actors and operations. Organize headings around the task map and update inbound links when headings change. Link representative contracts by module. |
 | `lean/Spec/` | Observable decisions and proofs, including exact CLI streams and diagnostics, transport, storage decisions and use of release inputs. Connect each decision to a public conformance entry point. |
-| [SPEC §8](../../SPEC.md#8-database-schema) | Tables, column types, keys and constraints. Keep executable SQL in the implementation. |
-| [SPEC §9.2](../../SPEC.md#92-detection-conformance) | Expected behavior for native screen detection. The Rust tests replay recordings from `assets/conformance/screens/`. |
+| [Database schema](../../SPEC.md#database-schema) | Tables, column types, keys and constraints. Keep executable SQL in the implementation. |
+| [Backend terminal behavior](../../SPEC.md#backend-terminal-behavior) | Observable native detection and editor behavior. The contributing guide owns recording and replay requirements. |
 
-Apply `[spec_entry]` to checked declarations in their defining modules. Apply `[guide_entry]` to public starting points among them and link each once by fully qualified name in the guide. When a sentence would change which executions conform, express the constraint in its Lean owner and connect it to the public entry. Follow the [proof and runtime checks](../../docs/docs/contributing.md#proofs-and-runtime-tests) before completing a contract change.
+Apply `[spec_entry]` to checked declarations in their defining modules. Point to the defining modules for representative public contracts and mention declaration names in prose where they help navigation. When a sentence would change which executions conform, express the constraint in its Lean owner and connect it to the public entry. Follow the [proof and runtime checks](../../docs/docs/contributing.md#proofs-and-runtime-tests) before completing a contract change.
 
 ## Audiences and paths
 
@@ -107,7 +107,7 @@ Use the [Template](#template) for each backend in [coding-agents.md](../../asset
 
 Only [cafleet-model-list-refresh](../skills/cafleet-model-list-refresh/SKILL.md) updates catalogs, provenance and context notes, canonical Role defaults and the shared freshness date. Refresh model data from official sources at least every 30 days. Preserve that date during structural edits.
 
-Runtime documentation owns bindings, bound notes, worked resolutions and role eligibility. Whenever backend terminal behavior or supporting evidence changes, recheck both roles through the [contributor procedure](../../docs/docs/contributing.md#extend-a-coding-agent-backend), including Director delivery probes on both multiplexers. Verify extension goals live against the [goal requirement](../../SPEC.md#goal-requirement). Keep dated evidence in the candidate design, publish verdicts and goal mechanisms in [SPEC §6.7](../../SPEC.md#role-eligibility), declare the frontend and minimum version in [SPEC PTY delivery requirement](../../SPEC.md#pty-delivery-requirement) and give installed agents actionable caveats in the Template’s Role eligibility Basis cells.
+Runtime documentation owns bindings, bound notes, worked resolutions and role eligibility. Whenever backend terminal behavior or supporting evidence changes, recheck both roles through the [contributor procedure](../../docs/docs/contributing.md#extend-a-coding-agent-backend), including Director delivery probes on both multiplexers. Verify extension goals live against the [goal requirement](../../SPEC.md#role-requirements). Keep dated evidence in the candidate design, publish verdicts and goal mechanisms in the [backend bindings](../../assets/skills/cafleet/coding-agents.md) and declare the frontend and minimum version in the shipped `director_pty` capability and give installed agents actionable caveats in the Template’s Role eligibility Basis cells.
 
 ### How the base and overlay connect
 

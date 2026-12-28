@@ -1015,7 +1015,10 @@ impl InputCoordinator {
                     && (current.observed.request_generation != observation.request_generation()
                         || current.manual_generation != self.manual_generation
                         || current.pointer_generation != self.pointer_generation
-                        || observed.is_none())
+                        || current.interaction_id != interaction.interaction_id
+                        || current.event_id != view.event.event_id
+                        || current.message_id != message_id
+                        || current.opening_rule_id != opening_rule_id)
                 {
                     self.current_request = None;
                 }
@@ -2302,7 +2305,7 @@ impl InputCoordinator {
                     ))));
                 }
                 Some(OrdinaryBlocker::Interaction) => Err(interaction_cause(&status).as_str()),
-                None if self.message_blocks_explicit()
+                None if self.message_occupied()
                     || self.pending.is_some()
                     || self.pending_reconciliation.is_some()
                     || !self.queue.is_empty()
@@ -2476,9 +2479,12 @@ impl InputCoordinator {
         self.marker.message_id()
     }
 
-    pub(super) fn preview_due(&mut self, now: Instant, inbox_enabled: bool) -> (bool, bool) {
-        let inbox = inbox_enabled && self.delivery.due(now);
-        (inbox, self.marker.due(now))
+    pub(super) fn inbox_sweep_due(&mut self, now: Instant) -> bool {
+        self.delivery.due(now)
+    }
+
+    pub(super) fn draft_inspection_due(&mut self, now: Instant) -> bool {
+        self.marker.due(now)
     }
 
     pub(super) fn message_occupied(&self) -> bool {
@@ -2529,10 +2535,6 @@ impl InputCoordinator {
         Ok(attempt)
     }
 
-    fn message_blocks_explicit(&self) -> bool {
-        self.marker.busy()
-    }
-
     #[cfg(test)]
     pub(super) fn preview_wakes(&self, now: Instant, inbox_enabled: bool) -> [Option<Instant>; 2] {
         [
@@ -2563,14 +2565,6 @@ impl InputCoordinator {
         ordinary_blocker(&status).is_none() && !status.retained_draft
     }
 
-    pub(super) fn message_pane(&mut self, allow_stage: bool) -> bool {
-        let observe = self.marker.busy() || allow_stage && self.can_stage_message();
-        if !observe {
-            self.marker.invalidate_chat();
-        }
-        observe
-    }
-
     fn can_enter_message(&self) -> bool {
         self.pending.is_none()
             && !self.pending_queue_storage()
@@ -2579,7 +2573,7 @@ impl InputCoordinator {
             && !self.delivery.fenced()
     }
 
-    fn can_stage_message(&self) -> bool {
+    pub(super) fn can_stage_message(&self) -> bool {
         self.can_enter_message() && self.queue.is_empty()
     }
 
@@ -2593,7 +2587,6 @@ impl InputCoordinator {
         display: &mut impl Display,
         observation: &mut ObservationController,
         writer: &EventWriter,
-        allow_stage: bool,
         deadline: Instant,
         halted: impl Fn() -> bool,
         resize_pending: impl Fn() -> bool,
@@ -2619,7 +2612,7 @@ impl InputCoordinator {
         let before = transport.human_generation();
         let before_pointer = transport.pointer_generation();
         let allow_enter = self.can_enter_message();
-        let allow_stage = allow_stage && self.can_stage_message() && !explicit_literal_blocks;
+        let allow_stage = self.can_stage_message() && !explicit_literal_blocks;
         let owner = self.preview_owner();
         let result = Delivery {
             recipient: self.run.member_id,
@@ -3181,7 +3174,7 @@ impl InputCoordinator {
         observation: &ObservationController,
         deadline: Instant,
     ) -> Result<()> {
-        if self.input_fenced || self.message_blocks_explicit() {
+        if self.input_fenced || self.message_occupied() {
             return Ok(());
         }
         let Some(head) = self.queue.front() else {
@@ -8718,6 +8711,10 @@ mod tests {
                 "choice accept has no tested answer for this question",
             );
             let input = answer(&view, choice("later"));
+            r.child.draw(b"\x1b[?2026h".to_vec());
+            let pending = inspect(&mut r, ids);
+            assert!(pending.request_token.is_none() && pending.supported_choices.is_empty());
+            r.child.draw(b"\x1b[?2026l".to_vec());
             respond(&mut r, &input);
             assert_eq!(
                 response(&mut r, SubmissionStatus::Accepted).key,
@@ -8755,8 +8752,30 @@ mod tests {
         }
 
         #[test]
+        fn claude_check_waits_while_the_no_marker_moves_to_yes() {
+            let mut r = Runner::new("claude-2.1.346-auto-check-no-tmux-130", None);
+            r.child.painter = None;
+            let ids = opening(&mut r);
+            let input = answer(&inspect(&mut r, ids), AnswerKey::Decision(Allow));
+            respond(&mut r, &input);
+            written(&mut r, b"\x0e");
+            let generation = r.controller.request_generation();
+            r.child.draw(b"\x1b[42;2H ".to_vec());
+            r.turn();
+            assert_eq!(r.child.written, b"\x0e");
+            assert_eq!(r.controller.request_generation(), generation);
+            assert!(r.controller.current_request().is_none());
+            r.child.draw("\x1b[43;2H❯".as_bytes().to_vec());
+            r.turn();
+            assert_eq!(r.controller.request_generation(), generation + 1);
+            response(&mut r, SubmissionStatus::Accepted);
+            assert_eq!(r.child.written, b"\x0e\r");
+        }
+
+        #[test]
         fn claude_check_stops_after_ctrl_n_if_the_screen_was_blank() {
             let mut r = Runner::new("claude-2.1.346-auto-check-no-tmux-130", None);
+            r.child.painter = None;
             let ids = opening(&mut r);
             let input = answer(&inspect(&mut r, ids), AnswerKey::Decision(Allow));
             respond(&mut r, &input);
@@ -8819,12 +8838,16 @@ mod tests {
         }
 
         #[test]
-        fn unexpected_focus_stops_the_answer_before_enter() {
-            let mut r = gated("allow", Deny);
-            written(&mut r, b"h");
-            r.child.draw(gated_fixture_form(PRIVATE, "always"));
-            response(&mut r, SubmissionStatus::Uncertain);
-            assert_eq!(r.child.written, b"h");
+        fn changed_request_or_unexpected_focus_stops_the_answer_before_enter() {
+            for (operation, focus) in [(PRIVATE, "always"), ("OTHER", "deny")] {
+                let mut r = gated("allow", Deny);
+                written(&mut r, b"h");
+                r.child.draw(b"\x1b[?2026h".to_vec());
+                r.child.draw(gated_fixture_form(operation, focus));
+                r.child.draw(b"\x1b[?2026l".to_vec());
+                response(&mut r, SubmissionStatus::Uncertain);
+                assert_eq!(r.child.written, b"h", "{focus}");
+            }
         }
 
         #[test]
@@ -8974,13 +8997,16 @@ mod tests {
                 } else {
                     let row = focus.rsplit(|&byte| byte == b'\n').next().unwrap();
                     r.child
-                        .draw([b"\x1b[40;1H".as_slice(), row, b"\x1b[19;1H\x1b[21M"].concat());
+                        .draw([b"\x1b[?2026h\x1b[19;1H".as_slice(), row].concat());
+                    r.turn();
+                    assert_eq!(r.child.written, b"h", "{name}");
+                    assert!(r.controller.current_request().is_none(), "{name}");
+                    r.child.draw(b"\x1b[?2026l".to_vec());
                     written(&mut r, b"h\r");
                     let transition = if redraw_confirmation {
                         format!("\x1b[2J{reason}")
                     } else {
-                        let (top, bottom) = reason.rsplit_once("\r\n\r\n").unwrap();
-                        format!("{top}\x1b[20;1H{bottom}\x1b[15;1H\x1b[5M")
+                        format!("\x1b[?2026h\x1b[15;1H\x1b[5M{reason}\x1b[?2026l")
                     };
                     r.child.draw(transition.into_bytes());
                 }
@@ -9342,9 +9368,6 @@ pub(crate) mod test_support {
         }
         fn shutdown_unit(&self) -> Duration {
             crate::time::SHUTDOWN_UNIT
-        }
-        fn kind(&self) -> crate::time::ClockKind {
-            crate::time::ClockKind::Deterministic
         }
     }
     pub(crate) fn anchor() -> Instant {

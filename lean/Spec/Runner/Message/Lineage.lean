@@ -15,7 +15,7 @@ structure LiteralPin (active : Notification) (write : WriteRequest) : Prop where
   offset : write.offset = active.write.offset
   bytes : write.bytes = active.write.literal.bytes.drop active.write.offset
 
-@[spec_entry, guide_entry] def MessageWriteOrder (state : State) : Prop :=
+@[spec_entry] def MessageWriteOrder (state : State) : Prop :=
   ∀ record ∈ state.writes, ∀ notificationDestination, record.request.target = .message notificationDestination →
     record.request.attempt ≤ record.requestId.occurrence ∧ record.requestId.precedes state.nextId
 
@@ -167,5 +167,3 @@ attribute [spec_entry] State.previewTarget State.previewSeen LiteralPin LineageF
   MessageLineage.filterAwaiting create_messageLineage
 
 end Runner
-
-attribute [guide_entry] Runner.LiteralPin Runner.MessageLineage

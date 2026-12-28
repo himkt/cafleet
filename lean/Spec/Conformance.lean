@@ -258,7 +258,3 @@ attribute [spec_entry] Accepts deliveryTrace operationMatches World.Reachable ex
 #print axioms runner_rejects_changed_effects
 
 end Conformance
-
-attribute [guide_entry] Conformance.operationMatches Conformance.runner_rejects_changed_effects
-  Conformance.runner_check_iff Conformance.Accepts Conformance.World.Reachable
-  Conformance.extensionTrace Conformance.agentTrace

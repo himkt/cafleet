@@ -338,5 +338,3 @@ private theorem closingOperational (state : State) (turn : Turn) :
   · exact .inr (by simp [State.messagePhase, down])
 
 end Runner
-
-attribute [guide_entry] Runner.InboxFields Runner.InboxFields.running

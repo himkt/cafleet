@@ -17,8 +17,8 @@ response to it. Provider behavior and model quality are outside the measurement.
 ## Plan and run
 
 1. From the checkout root read [the recording procedure](../../../docs/docs/contributing.md#native-screen-recording),
-   [the backend contracts](../../../SPEC.md#67-coding-agent-backends) and
-   [the replay contract](../../../SPEC.md#92-detection-conformance).
+   [the specification guide](../../../SPEC.md) and the recorded evidence under
+   `assets/conformance/screens/`.
    Compare the backend files under `assets/conformance/screens/` and their
    citations with the registered behaviors. Identify the installed frontend
    versions and any Director version gates before interpreting failures.
@@ -74,6 +74,34 @@ response to it. Provider behavior and model quality are outside the measurement.
    `mise //docs:build` for site changes. Report the date, versions, build,
    per-multiplexer results, gaps and artifact locations. A passed replay
    establishes coverage of the recorded layout only.
+
+## Live permission arguments
+
+Use the candidate release binary. The controlled Rust startup fixture checks
+the prepared permission segment with a synthetic child. Run the separate live
+comparison against the installed native clients on tmux and herdr.
+
+```sh
+python3 .claude/skills/cafleet-screen-refresh/record.py --binary /absolute/path/to/candidate/target/release/cafleet --results /absolute/path/to/new/report-directory --form permission-argv --jobs 1
+```
+
+Run the command from the candidate checkout root. Select a focused retry with
+`--backend NAME` or `--mux NAME`. With one backend selected, pass
+`--permission-mode MODE` for a specific launch policy or
+`--permission-mode omit` for its default. The probe reads the actual native child argv
+from the isolated PTY shim. It checks the positional permission slice against
+the independently expected tokens and the member run's resolved mode. The
+startup prompt, explicit model and surrounding native options also exercise
+the report's privacy check. The probe observes native startup output. The
+standard recording scenarios exercise completion of the first provider turn.
+
+Share only `summary.json`. A passed row includes backend, multiplexer,
+versions, resolved mode, permission tokens and comparison status. A failed
+row identifies the case and its fixed failing checkpoint and makes the
+command exit nonzero. Both paths scan the serialized report for private launch
+markers before export. The disposable private working directories hold the
+journal, provider records, raw argv, snapshots, traces and errors during the run.
+Report any observations unique to the synthetic driver as optional coverage.
 
 ## Director write trace
 

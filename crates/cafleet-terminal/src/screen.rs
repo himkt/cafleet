@@ -36,21 +36,44 @@ impl vt100::Callbacks for Callbacks {
 }
 
 #[derive(Default)]
-struct InsertCells(bool);
+struct ScreenControls {
+    insert_cells: bool,
+    synchronized_output: bool,
+}
 
-impl vte::Perform for InsertCells {
-    fn csi_dispatch(&mut self, _: &vte::Params, intermediates: &[u8], _: bool, action: char) {
-        self.0 = intermediates.is_empty() && action == '@';
+impl vte::Perform for ScreenControls {
+    fn csi_dispatch(
+        &mut self,
+        params: &vte::Params,
+        intermediates: &[u8],
+        ignore: bool,
+        action: char,
+    ) {
+        self.insert_cells = intermediates.is_empty() && action == '@';
+        if !ignore
+            && intermediates == b"?"
+            && matches!(action, 'h' | 'l')
+            && params.iter().any(|p| p == [2026])
+        {
+            self.synchronized_output = action == 'h';
+        }
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+        if !ignore && intermediates.is_empty() && byte == b'c' {
+            self.synchronized_output = false;
+        }
     }
 
     fn terminated(&self) -> bool {
-        self.0
+        self.insert_cells
     }
 }
 
 pub struct ScreenModel {
     parser: vt100::Parser<Callbacks>,
     sequences: vte::Parser,
+    controls: ScreenControls,
 }
 
 impl ScreenModel {
@@ -66,6 +89,7 @@ impl ScreenModel {
         Ok(Self {
             parser: vt100::Parser::new_with_callbacks(rows, cols, 0, Callbacks(Box::new(handler))),
             sequences: vte::Parser::new(),
+            controls: ScreenControls::default(),
         })
     }
 
@@ -85,12 +109,13 @@ impl ScreenModel {
 
     fn process(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
-            let mut insert = InsertCells::default();
-            let consumed = self.sequences.advance_until_terminated(&mut insert, bytes);
+            let consumed = self
+                .sequences
+                .advance_until_terminated(&mut self.controls, bytes);
             let (chunk, rest) = bytes.split_at(consumed);
             self.parser.process(chunk);
             bytes = rest;
-            if insert.0 {
+            if std::mem::take(&mut self.controls.insert_cells) {
                 let screen = self.view();
                 let (row, col) = screen.cursor_position();
                 if screen
@@ -134,7 +159,7 @@ impl ScreenModel {
     }
 
     pub fn view(&self) -> ScreenView<'_> {
-        ScreenView(self.parser.screen())
+        ScreenView(self.parser.screen(), self.controls.synchronized_output)
     }
 
     pub fn snapshot(&self) -> ScreenSnapshot {
@@ -151,18 +176,22 @@ fn grid_size(size: Size) -> Result<(NonZeroU16, NonZeroU16), InvalidSize> {
 }
 
 #[derive(Clone, Debug)]
-pub struct ScreenSnapshot(vt100::Screen);
+pub struct ScreenSnapshot(vt100::Screen, bool);
 
 impl ScreenSnapshot {
     pub fn view(&self) -> ScreenView<'_> {
-        ScreenView(&self.0)
+        ScreenView(&self.0, self.1)
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct ScreenView<'a>(&'a vt100::Screen);
+pub struct ScreenView<'a>(&'a vt100::Screen, bool);
 
 impl<'a> ScreenView<'a> {
+    pub fn synchronized_output(self) -> bool {
+        self.1
+    }
+
     pub fn size(self) -> Size {
         let (rows, cols) = self.0.size();
         Size {
@@ -215,7 +244,7 @@ impl<'a> ScreenView<'a> {
     }
 
     pub fn snapshot(self) -> ScreenSnapshot {
-        ScreenSnapshot(self.0.clone())
+        ScreenSnapshot(self.0.clone(), self.1)
     }
 }
 
@@ -310,12 +339,22 @@ mod tests {
     }
 
     #[test]
-    fn restarted_escape_dispatches_bracketed_paste_mode() {
+    fn private_modes_survive_fragmented_and_restarted_escapes() {
         let mut model = ScreenModel::new(Size { rows: 2, cols: 8 }).unwrap();
         for (sequence, enabled) in [(b"\x1b(\x1b[?2004h", true), (b"\x1b(\x1b[?2004l", false)] {
             model.feed(sequence);
             assert_eq!(model.view().bracketed_paste(), enabled, "{sequence:?}");
         }
+        model.feed(b"\x1b[?20");
+        model.feed(b"26h");
+        let frame = model.snapshot();
+        model.feed(b"\x1b[?2026");
+        assert!(model.view().synchronized_output());
+        model.feed(b"l");
+        assert!(frame.view().synchronized_output());
+        assert!(!model.view().synchronized_output());
+        model.feed(b"\x1b[?2026h\x1bc");
+        assert!(!model.view().synchronized_output());
     }
 
     #[test]

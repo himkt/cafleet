@@ -1569,6 +1569,13 @@ def ordinaryOwns (state : State) : Bool :=
     state.input.entries.any InputService.Entry.active ||
     Housekeeping.dispatchBlocked state.input state.scenario.owner
 
+def State.notificationOwns (state : State) : Bool :=
+  state.notification.isSome || state.occupied.isSome || state.frozen.isSome
+
+def freshStageEligible (state : State) (due : Due) (released : Bool) : Bool :=
+  state.occupied.isNone && state.ordinaryBarrier.isNone &&
+    (due.regular || released) && !ordinaryOwns state
+
 def serviceHousekeeping (state : State) (turn : Turn) : State × List Effect :=
   if state.scenario.role != .member || turn.owner != .verified state.scenario.owner ||
       !turn.service || turn.shutdown then (state, [])
@@ -1925,23 +1932,19 @@ def serviceInbox (prepared : PreparedInbox) (turn : Turn) : State × List Effect
     return (next, accounted ++ ordinary)
   if state.status != .running || !turn.service || state.closing.isSome || state.fenced then
     if state.fenced && state.status == .running && turn.service && state.closing.isNone then
-      let notificationOwns := state.notification.isSome || state.occupied.isSome || state.frozen.isSome
-      return serviceOrdinary state turn editor notificationOwns
+      return serviceOrdinary state turn editor state.notificationOwns
     return (state, [])
   if turn.receiptControl.isSome || ordinaryBlocksPreview state then
-    let notificationOwns := state.notification.isSome || state.occupied.isSome || state.frozen.isSome
-    return serviceOrdinary state turn editor notificationOwns
+    return serviceOrdinary state turn editor state.notificationOwns
   let (state, entered, consumesTurn) := serviceEnter state turn due editor
   if consumesTurn then return (state, entered)
-  let notificationOwns := state.notification.isSome || state.occupied.isSome || state.frozen.isSome
-  let (state, ordinary) := serviceOrdinary state turn editor notificationOwns
+  let (state, ordinary) := serviceOrdinary state turn editor state.notificationOwns
   let effects := entered ++ ordinary
   if state.processLost || ordinaryBlocksPreview state then return (state, effects)
   if let some active := state.notification then
     let (next, written) := advanceNotification state turn active false
     return (next, effects ++ written)
-  if state.occupied.isNone && state.ordinaryBarrier.isNone &&
-      (due.regular || released) && !ordinaryOwns state then
+  if freshStageEligible state due released then
     let (next, staged) := startNotification state turn editor
     return (next, effects ++ staged)
   return (state, effects)
@@ -2307,7 +2310,3 @@ attribute [spec_entry] State Observation create entryAdmissible correlatedRespon
   Witness.withoutAccounting Witness.pendingAccounting_start
 
 end Runner
-
-attribute [guide_entry] Runner.entryAdmissible Runner.intakeObserved Runner.correlatedResponses
-  Runner.pending_accounting_exact Runner.pending_accounting_evaluate Runner.accountingRequest
-  Runner.applyAccounting Runner.Reachable

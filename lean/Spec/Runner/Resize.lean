@@ -42,5 +42,3 @@ namespace Runner
     Editor.Inspection.verifiedChat, stale]
 
 end Runner
-
-attribute [guide_entry] Runner.resizeOutputCurrent_after_child

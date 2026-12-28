@@ -6,8 +6,7 @@ private def mutate (source needle replacement expected : String) : IO Unit := do
     | throw <| IO.userError s!"Expected exactly one mutation site in {source}: {needle}"
   try
     IO.FS.writeFile source (before ++ replacement ++ after)
-    if source != "../SPEC.md" then
-      discard <| IO.Process.run { cmd := "lake", args := #["build", "Spec"] }
+    discard <| IO.Process.run { cmd := "lake", args := #["build", "Spec"] }
     let result ← IO.Process.output {
       cmd := "lake", args := #["env", "lean", "-DwarningAsError=true", "Verify.lean"] }
     let output := result.stdout ++ result.stderr
@@ -20,11 +19,8 @@ private def mutate (source needle replacement expected : String) : IO Unit := do
     IO.FS.writeFile source original
 
 def main : IO Unit := do
-  mutate "../SPEC.md" "[`Runtime.initial`](lean/Spec/Runtime.lean)"
-    "[`Runtime.initial`](lean/Spec/Events.lean)"
-    "Runtime.initial is defined in lean/Spec/Runtime.lean, linked to lean/Spec/Events.lean"
-  mutate "Spec.lean" "import Spec.Runner.Interrupted" ""
-    "Spec.lean does not import Spec/Runner/Interrupted.lean"
+  mutate "Spec.lean" "import Spec.Runner.Resize" ""
+    "Spec.lean does not import Spec/Runner/Resize.lean"
   mutate "Spec/Runtime.lean" "theorem rejectsChangedEffects (accepted"
     "theorem rejectsChangedEffects (_mutation : False) (accepted"
     "Runtime.rejectsChangedEffects has a different type"

@@ -141,49 +141,6 @@ theorem serviceMandatory_advance (projection : MessageProjection) (prepared : Pr
   exact (request_advance projection prepared.state turn (.account pending 0)).trans
     (recorded.trans (serviceOrdinary_advance projection installed turn prepared.editor true))
 
-theorem serviceInbox_advance (projection : MessageProjection) (prepared : PreparedInbox) (turn : Turn)
-    (pendingPath : prepared.state.pending.isSome = true →
-      projection.Advance prepared.state (servicePending prepared.state turn { prepared.due with regular := false }).1)
-    (enterPath : projection.Advance prepared.state (serviceEnter prepared.state turn prepared.due prepared.editor).1)
-    (notificationPath :
-      let entered := (serviceEnter prepared.state turn prepared.due prepared.editor).1
-      let notificationOwns := entered.notification.isSome || entered.occupied.isSome || entered.frozen.isSome
-      let ordinary := (serviceOrdinary entered turn prepared.editor notificationOwns).1
-      ∀ active, ordinary.notification = some active →
-        projection.Advance ordinary (advanceNotification ordinary turn active false).1)
-    (reservePath :
-      let entered := (serviceEnter prepared.state turn prepared.due prepared.editor).1
-      let notificationOwns := entered.notification.isSome || entered.occupied.isSome || entered.frozen.isSome
-      let ordinary := (serviceOrdinary entered turn prepared.editor notificationOwns).1
-      ordinary.notification = none → projection.Advance ordinary (startNotification ordinary turn prepared.editor).1) :
-    projection.Advance prepared.state (serviceInbox prepared turn).1 := by
-  unfold serviceInbox
-  dsimp only [Id.run, Pure.pure, Bind.bind, Id.instMonad]
-  split
-  · exact .refl projection _
-  · split
-    · rename_i pending
-      exact (pendingPath pending).trans (serviceOrdinary_advance projection _ turn prepared.editor true)
-    · split
-      · split
-        · exact serviceOrdinary_advance projection _ turn prepared.editor _
-        · exact .refl projection _
-      · split
-        · exact serviceOrdinary_advance projection _ turn prepared.editor _
-        · let entered := (serviceEnter prepared.state turn prepared.due prepared.editor).1
-          let notificationOwns := entered.notification.isSome || entered.occupied.isSome || entered.frozen.isSome
-          have ordinaryPath := enterPath.trans (serviceOrdinary_advance projection entered turn prepared.editor notificationOwns)
-          split
-          · exact enterPath
-          · split
-            · exact ordinaryPath
-            · split
-              next active present => exact ordinaryPath.trans (notificationPath active present)
-              next absent =>
-                split
-                · exact ordinaryPath.trans (reservePath (Option.eq_none_iff_forall_ne_some.mpr absent))
-                · exact ordinaryPath
-
 theorem beginDirectorStatus_advance (projection : MessageProjection) (state : State) (turn : Turn) :
     projection.Advance state (beginDirectorStatus state turn).1 := by
   unfold beginDirectorStatus
@@ -349,5 +306,3 @@ attribute [spec_entry] serviceOrdinary_advance forwardHuman_advance prepareInbox
   Reachable.message_projection_of_step
 
 end Runner
-
-attribute [guide_entry] Runner.Reachable.message_projection_of_step

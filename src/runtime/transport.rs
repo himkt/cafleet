@@ -1233,8 +1233,6 @@ impl InputCounts {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ScreenSnapshot {
-    #[cfg(test)]
-    pub(crate) title: String,
     pub(crate) rows: u16,
     pub(crate) cols: u16,
     pub(crate) covered_rows: std::ops::Range<u16>,
@@ -1256,8 +1254,6 @@ impl ScreenSnapshot {
 
 pub(crate) struct TerminalState {
     model: ScreenModel,
-    #[cfg(test)]
-    title: Arc<std::sync::Mutex<String>>,
     sequence: u64,
     child_output_seq: u64,
     resize_seq: u64,
@@ -1273,22 +1269,9 @@ pub(crate) enum TerminalObservationError {
 impl TerminalState {
     pub(crate) fn new(size: TerminalSize) -> Result<Self> {
         size.validate()?;
-        #[cfg(test)]
-        let (model, title) = {
-            let title = Arc::new(std::sync::Mutex::new(String::new()));
-            let current_title = Arc::clone(&title);
-            let model = ScreenModel::with_title_handler(size.into(), move |bytes| {
-                *current_title.lock().expect("title lock is available") =
-                    String::from_utf8_lossy(bytes).into_owned();
-            });
-            (model, title)
-        };
-        #[cfg(not(test))]
         let model = ScreenModel::new(size.into());
         Ok(Self {
             model: model.map_err(|cause| error(cause.to_string()))?,
-            #[cfg(test)]
-            title,
             sequence: 0,
             child_output_seq: 0,
             resize_seq: 0,
@@ -1333,14 +1316,7 @@ impl TerminalState {
             let sequence = start + consumed as u64;
             self.sequence = sequence;
             self.child_output_seq = sequence;
-            match observer.observe_step(|| {
-                Self::capture_view(
-                    view,
-                    sequence,
-                    #[cfg(test)]
-                    &self.title,
-                )
-            }) {
+            match observer.observe_step(|| Self::capture_view(view, sequence)) {
                 Ok(()) => ControlFlow::Continue(()),
                 Err(cause) => ControlFlow::Break(cause),
             }
@@ -1403,23 +1379,12 @@ impl TerminalState {
     }
 
     pub(crate) fn snapshot(&self) -> ScreenSnapshot {
-        Self::capture_view(
-            self.model.view(),
-            self.sequence,
-            #[cfg(test)]
-            &self.title,
-        )
+        Self::capture_view(self.model.view(), self.sequence)
     }
 
-    fn capture_view(
-        view: ScreenView<'_>,
-        sequence: u64,
-        #[cfg(test)] title: &std::sync::Mutex<String>,
-    ) -> ScreenSnapshot {
+    fn capture_view(view: ScreenView<'_>, sequence: u64) -> ScreenSnapshot {
         let TerminalSize { rows, cols } = view.size().into();
         ScreenSnapshot {
-            #[cfg(test)]
-            title: title.lock().expect("title lock is available").clone(),
             rows,
             cols,
             covered_rows: 0..rows,

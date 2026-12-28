@@ -1,3 +1,4 @@
+import Spec.Cli
 import Spec.Runner.WriteBoundary.Runner
 
 namespace ReviewSupport
@@ -35,6 +36,30 @@ def brokerMessage (id sender recipient : Nat) (body : String) (event : Option Na
     ("to_member_id", Lean.toJson recipient), ("created_at", .str "2026-02-03T01:02:00+00:00"),
     ("status_state", .str "sent"), ("status_timestamp", .str "2026-02-03T01:02:01+00:00"),
     ("text", .str body), ("event_id", event.map Lean.toJson |>.getD .null)])])
+
+def cliRequests (result : Cli.Transition) : List (String × List String) :=
+  result.effects.filterMap fun
+    | .request operation arguments => some (operation, arguments)
+    | _ => none
+
+def cliCommits (result : Cli.Transition) : List String :=
+  result.effects.filterMap fun
+    | .commit operation => some operation
+    | _ => none
+
+def runnerRequests (effects : List Runner.Effect) : List (Runner.RequestId × Runner.Request) :=
+  effects.filterMap fun
+    | .request id request => some (id, request)
+    | _ => none
+
+def approvalScreen (bracketed : Bool) (draft : String := "") : List UInt8 :=
+  let border := String.ofList (List.replicate 120 '─')
+  ("\x1b[?1049h" ++ (if bracketed then "\x1b[?2004h" else "") ++
+    "\x1b[2J\x1b[20;1H  Would you like to run the following command?\r\n" ++
+    "  Environment: local\r\n  Reason: fixture\r\n  $ echo fixture\r\n\r\n\r\n" ++
+    "› 1. Yes, proceed (y)\r\n  3. No, and tell Codex what to do differently (esc)\r\n" ++
+    "  Press enter to confirm or esc to cancel" ++
+    s!"\x1b[36;1H{border}\r\n\x1b[1m›\x1b[0m {draft}\r\n{border}\r\n  GPT-6\x1b[26;1H").toUTF8.data.toList
 
 open Runner Runner.WriteBoundary in
 def recordedWriteReceipt (before : State) (turn : Runner.Turn)

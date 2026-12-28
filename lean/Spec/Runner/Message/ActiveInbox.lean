@@ -118,7 +118,7 @@ private theorem ordinary_stable (state : State) (turn : Turn) (editor : Editor.I
     serviceEnter_lineage_advance projection lineage turn prepared.due prepared.editor
   split
   · exact ⟨enteredLineage, enteredAdvance⟩
-  let owns := entered.notification.isSome || entered.occupied.isSome || entered.frozen.isSome
+  let owns := entered.notificationOwns
   let ordinary := (serviceOrdinary entered turn prepared.editor owns).1
   have served : MessageLineage ordinary := serviceOrdinary_messageLineage enteredLineage turn prepared.editor owns
   have projected : projection.Advance prepared.state ordinary :=

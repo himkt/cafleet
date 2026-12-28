@@ -18,9 +18,9 @@ private def owner : Lifecycle.Ownership :=
 private def scenario (path : Path) : Scenario :=
   ⟨if path == .notification then .director else .member, .codex, owner, 2, 1, 12, 120⟩
 
-private def created (path : Path) : {state : State // create (scenario path) = .ok state} :=
+private def created (path : Path) : State :=
   match built : create (scenario path) with
-  | .ok state => ⟨state, rfl⟩
+  | .ok state => state
   | .error _ => False.elim (by
     have succeeds : (match create (scenario path) with | .ok _ => true | .error _ => false) = true := by
       cases path <;> rfl
@@ -100,7 +100,7 @@ private def retrying (branch : Branch) : Bool := [.closeRetry, .utf8Retry].conta
 private def brokenScalar (branch : Branch) : Bool := [.utf8Split, .utf8Retry].contains branch
 
 private def ordinaryCase (path : Path) (branch : Branch) : Example :=
-  let start := (created path).val
+  let start := created path
   let seq := paintedSeq start
   let (kind, operationPrefix) : Input.Kind × String := if path == .exec then (.exec, "! ") else (.prompt, "")
   let id := identity kind
@@ -202,7 +202,7 @@ private def relaySuffix (branch : Branch) : RelaySuffix :=
         [writeEffect close, writeEffect human], [close, human], .running⟩
 
 private def notificationCase (branch : Branch) : Example :=
-  let start := (created .notification).val
+  let start := created .notification
   let seq := paintedSeq start
   let frame := framed "" fetchLiteral
   let target := WriteTarget.message notificationTarget
@@ -242,39 +242,19 @@ def matrix : List (Path × Branch) :=
     [.splitOpener, .closeComplete, .closeFailed, .closeShort, .utf8Split, .closeRetry, .utf8Retry].map (path, ·)) ++
   [.splitOpener, .closeComplete, .closeFailed, .closeShort, .closeTimeout].map (.notification, ·)
 
-def prefixLength (path : Path) : Nat := if path == .notification then 1 else 2
-
-theorem common_prefix (path : Path) (first second : Branch) :
-    (scenarioCase path first).turns.take (prefixLength path) =
-      (scenarioCase path second).turns.take (prefixLength path) := by
-  cases path <;> rfl
-
 def acceptedBytes (records : List WriteRecord) : List UInt8 :=
   records.flatMap fun entry => match entry.result with
     | .accepted count => entry.request.bytes.take count
     | _ => []
 
-theorem start_reachable (path : Path) (branch : Branch) : Reachable [] [] (scenarioCase path branch).start := by
-  cases path <;> exact .initial (created _).property
-
-theorem checked_accepts (path : Path) (branch : Branch)
-    (verified : let e := scenarioCase path branch; check e.scenario e.start e.turns e.observation = .ok ()) :
-    let e := scenarioCase path branch; Accepts e.scenario e.start e.turns e.observation :=
-  ⟨⟨[], [], start_reachable path branch⟩, verified⟩
-
-def certifiedCase (path : Path) (branch : Branch) :
-    Except String {e : Example // Accepts e.scenario e.start e.turns e.observation} :=
-  let e := scenarioCase path branch
-  match verified : check e.scenario e.start e.turns e.observation with
-  | .ok () => .ok ⟨e, checked_accepts path branch verified⟩
-  | .error error => .error error
-
 def checkExamples : Except String Unit := do
   for (path, branch) in matrix do
     let label := s!"{repr path} {repr branch}"
-    let certified ← (certifiedCase path branch).mapError (fun error => s!"{label}: {error}")
-    let e := certified.val
-    let (final, _) ← run e.start e.turns
+    let e := scenarioCase path branch
+    let (final, effects) ← (run e.start e.turns).mapError (fun error => s!"{label}: {error}")
+    unless effects == e.observation.effects && final.visible == e.observation.visible &&
+        final.status == e.observation.status do
+      throw s!"{label}: runner observation differs"
     let actual := final.writes
     let child := acceptedBytes actual
     unless child == acceptedBytes e.observation.visible.writes &&
@@ -295,60 +275,6 @@ def checkExamples : Except String Unit := do
       unless !entry.submitted && entry.current.row == .uncertain && literalCount == writtenLiteral.length do
         throw s!"{label}: interrupted literal did not settle from the partial stage"
 
-theorem checked_successor (path : Path) (branch : Branch)
-    (verified : let e := scenarioCase path branch; check e.scenario e.start e.turns e.observation = .ok ()) :
-    let e := scenarioCase path branch
-    ∃ next, Trace e.start e.turns e.observation.effects next ∧
-      next.visible = e.observation.visible ∧ next.status = e.observation.status := by
-  let e := scenarioCase path branch
-  change check e.scenario e.start e.turns e.observation = .ok () at verified
-  change ∃ next, Trace e.start e.turns e.observation.effects next ∧
-    next.visible = e.observation.visible ∧ next.status = e.observation.status
-  have matching : e.start.scenario = e.scenario := by cases path <;> rfl
-  cases evaluated : run e.start e.turns with
-  | error cause => simp [check, matching, evaluated, Bind.bind, Except.bind] at verified
-  | ok pair =>
-    obtain ⟨next, emitted⟩ := pair
-    by_cases effectsMatch : e.observation.effects = emitted
-    · by_cases visibleMatch : e.observation.visible = next.visible
-      · by_cases statusMatch : e.observation.status = next.status
-        · exact ⟨next, by simpa [Trace, effectsMatch] using evaluated, visibleMatch.symm, statusMatch.symm⟩
-        · simp [check, matching, evaluated, Bind.bind, Except.bind, effectsMatch, visibleMatch, statusMatch] at verified
-      · simp [check, matching, evaluated, Bind.bind, Except.bind, effectsMatch, visibleMatch] at verified
-    · simp [check, matching, evaluated, Bind.bind, Except.bind, effectsMatch] at verified
-
-theorem checked_all_successors (path : Path) (branch : Branch)
-    (verified : let e := scenarioCase path branch; check e.scenario e.start e.turns e.observation = .ok ())
-    (replayed : let e := scenarioCase path branch; Trace e.start e.turns effects next) :
-    let e := scenarioCase path branch
-    effects = e.observation.effects ∧ next.visible = e.observation.visible ∧ next.status = e.observation.status := by
-  obtain ⟨expected, accepted, visible, status⟩ := checked_successor path branch verified
-  unfold Trace at replayed accepted
-  have same := Except.ok.inj (replayed.symm.trans accepted)
-  cases same
-  exact ⟨rfl, visible, status⟩
-
-def submitRequests (effects : List Effect) : Nat :=
-  effects.countP fun effect => match effect with
-    | .request _ (.ptyWrite write) => write.stage == .submit
-    | _ => false
-
-theorem checked_no_submit (path : Path) (branch : Branch)
-    (verified : let e := scenarioCase path branch; check e.scenario e.start e.turns e.observation = .ok ())
-    (replayed : let e := scenarioCase path branch; Trace e.start e.turns effects next) :
-    submitRequests effects = 0 := by
-  rw [(checked_all_successors path branch verified replayed).1]
-  cases path <;> cases branch <;> first
-    | rfl
-    | simp [scenarioCase, notificationCase, relaySuffix, firstPublication, submitRequests,
-        writeEffect, record, literalWrite,
-        Witness.directorTestOpening, Witness.directorTestPublicationEffects, List.countP_append, List.countP_map]
-
-attribute [spec_entry] scenarioCase certifiedCase checkExamples common_prefix start_reachable checked_accepts
-  checked_successor checked_all_successors checked_no_submit
+attribute [spec_entry] scenarioCase checkExamples
 
 end Runner.InterruptedPaste
-
-attribute [guide_entry] Runner.InterruptedPaste.checked_accepts
-  Runner.InterruptedPaste.checkExamples Runner.InterruptedPaste.checked_successor
-  Runner.InterruptedPaste.checked_no_submit

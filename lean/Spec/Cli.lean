@@ -129,5 +129,3 @@ def checkDispatch (argv : List ByteArray) (host : HostEvidence) (observed : Tran
 attribute [spec_entry] run runBytes admissible acceptsBytes
 
 end Cli
-
-attribute [guide_entry] Cli.acceptsBytes Cli.run Cli.runBytes Cli.admissible

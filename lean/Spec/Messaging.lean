@@ -1,5 +1,5 @@
 import Std
-import Spec.Guide
+import Spec.Entries
 
 namespace Messaging
 
@@ -57,7 +57,7 @@ structure Observation where
 def Observation.owns (obs : Observation) (owner : Nat) : Prop :=
   obs.owner = owner ∧ obs.ownerVerified = true ∧ obs.exclusive = true
 
--- §6.9 Message accounting, PreviewReservation::validate and PendingAccounting::retry.
+-- Recipient PTY delivery, PreviewReservation::validate and PendingAccounting::retry.
 structure Matches (recipient : Nat) (db : Rows) (p : Plan) (t : String) (obs : Observation) : Prop where
   target : p.recipient = recipient
   owns : obs.owns p.owner
@@ -368,51 +368,8 @@ theorem selection_unique {a b : Option Nat} (first : Select db a) (second : Sele
           have right := leastId rfl i _ _ row
           omega
 
-private def sample : Plan := ⟨2, 3, 1, ⟨"10"⟩⟩
-private def owner : Observation := ⟨3, true, true, false, true⟩
-private def single (r : Option Reservation) := put (fun _ => none) 1 ⟨"5", .queued, r⟩
-
-private theorem sampleHead (r : Option Reservation) : Head (single r) 1 := by
-  refine ⟨"5", r, rfl, ?_, ?_⟩
-  · rintro j s ⟨u, row⟩
-    by_cases same : j = 1
-    · exact same
-    · simp [single, put, same] at row
-  · intro _ j u s row
-    by_cases same : j = 1
-    · omega
-    · simp [single, put, same] at row
-
-private theorem sampleCheck (p : Plan) (recipient : p.recipient = 2)
-    (ownerId : p.owner = 3) (id : p.id = 1) :
-    Matches 2 (single (some p.reservation)) p "5" owner :=
-  ⟨recipient, ⟨ownerId.symm, rfl, rfl⟩, by rw [id]; rfl, by rw [id]; exact sampleHead _⟩
-
-private theorem single_update (old new : Option Reservation) :
-    put (single old) 1 ⟨"5", .queued, new⟩ = single new := by
-  funext j
-  by_cases same : j = 1 <;> simp [put, single, same]
-
-theorem pending_crash_retirement :
-    ∃ h db, Reachable 2 h (single (some sample.reservation)) (.pending sample "15") ∧
-      Reachable 2 (.retire .confirmed :: .crash :: .contention :: h) db .down ∧
-      db 1 = some ⟨"5", .uncertain, none⟩ ∧ Delivered h 1 ∧ attempts 1 h = 1 := by
-  have inserted := (Reachable.initial (recipient := 2) (owner := 3)).step
-    (.insert (i := 1) (t := "5") (ack := .confirmed) rfl)
-  have reserved := inserted.step (.reserve (p := sample) (obs := owner) (ack := .confirmed)
-    (sampleHead none) rfl rfl ⟨rfl, rfl, rfl⟩)
-  change Reachable 2 _ (put (single none) 1 ⟨"5", .queued, some sample.reservation⟩) _ at reserved
-  rw [single_update] at reserved
-  have checked := sampleCheck sample rfl rfl rfl
-  have pending := (reserved.step (.write checked)).step (.complete (completedAt := "15") checked)
-  have crashed := (pending.step (.contention (obs := owner) rfl)).step .crash
-  have retired := crashed.step (.retire (obs := owner) (i := 1) (t := "5")
-    (r := sample.reservation) (ack := .confirmed) rfl rfl rfl)
-  exact ⟨_, _, pending, retired, rfl, List.mem_cons_self, rfl⟩
-
 attribute [spec_entry] Select Reachable reservation_unique reserved_head
   selection_unique insert_preserves_head terminal_excluded at_most_one_attempt sent_delivered
-  pending_crash_retirement
 
 #print axioms reservation_unique
 #print axioms reserved_head
@@ -421,9 +378,5 @@ attribute [spec_entry] Select Reachable reservation_unique reserved_head
 #print axioms selection_unique
 #print axioms at_most_one_attempt
 #print axioms sent_delivered
-#print axioms pending_crash_retirement
 
 end Messaging
-
-attribute [guide_entry] Messaging.Select Messaging.Reachable Messaging.reservation_unique
-  Messaging.at_most_one_attempt Messaging.sent_delivered

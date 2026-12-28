@@ -160,6 +160,3 @@ attribute [spec_entry] Registration AttemptKey Ledger Ledger.openFor CheckedTurn
   ValidatedIssues checkTurn checkTurn_validated checkTurn_step replay replay_trace
 
 end Runner.WriteBoundary
-
-attribute [guide_entry] Runner.WriteBoundary.checkTurn Runner.WriteBoundary.checkTurn_validated
-  Runner.WriteBoundary.replay
