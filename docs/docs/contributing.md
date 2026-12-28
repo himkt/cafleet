@@ -54,11 +54,11 @@ Run `mise //:test` separately to check the Rust implementation. Verify command o
 
 | Model and contract | What to verify in Rust |
 |---|---|
-| `Layout.lean` · §6.5 | In `src/multiplexer/layout.rs`, check that `admits` uses a nonnegative height, a positive representable count after insertion and the fixed 14-row allowance plus native chrome. The short overflow window test covers the first member of an empty overflow column separately. |
-| `Messaging.lean` · §6.2 Messaging | Check `QUEUED_HEAD` in `src/broker/messaging.rs` against reservation priority, least message ID with reversed timestamps, and ownership on release and retry. |
-| `Messaging.lean` · §6.9 Message accounting | Compare `PendingAccounting::retry` in `src/runtime/preview/accounting.rs` with the rollback and retry scenarios in `src/runtime/service.rs`. Check exclusive takeover in `src/runtime/recovery.rs` even at zero recorded progress. |
-| `Input.lean` · §6.9 Durable input receipts and settlement | Check `reserve_pending` in `src/runtime/input.rs` for the distinction between a confirmed insert and a receipt reread. Check the pane lock and runner synchronization in `src/runtime/input_client.rs` and the conditional settlement in `src/broker/runtime/inputs.rs`. |
-| `Input.lean` · §6.9 Runner-owned deferred delivery | Compare `advance_zero_transition` and `finalize_zero_bytes` in `src/runtime/input.rs` with the tests for retained handoffs, expiry, suffix writes and reconciliation after possible progress. |
+| `Layout.lean` · Manage member panes | In `src/multiplexer/layout.rs`, check that `admits` uses a nonnegative height, a positive representable count after insertion and the fixed 14-row allowance plus native chrome. The short overflow window test covers the first member of an empty overflow column separately. |
+| `Messaging.lean` · Follow a message | Check `QUEUED_HEAD` in `src/broker/messaging.rs` against reservation priority, least message ID with reversed timestamps, and ownership on release and retry. |
+| `Messaging.lean` · Recipient PTY delivery | Compare `PendingAccounting::retry` in `src/runtime/preview/accounting.rs` with the rollback and retry scenarios in `src/runtime/service.rs`. Check exclusive takeover in `src/runtime/recovery.rs` even at zero recorded progress. |
+| `Input.lean` · Recover interrupted input | Check `reserve_pending` in `src/runtime/input.rs` for the distinction between a confirmed insert and a receipt reread. Check the pane lock and runner synchronization in `src/runtime/input_client.rs` and the conditional settlement in `src/broker/runtime/inputs.rs`. |
+| `Input.lean` · Deliver terminal input | Compare `advance_zero_transition` and `finalize_zero_bytes` in `src/runtime/input.rs` with the tests for retained handoffs, expiry, suffix writes and reconciliation after possible progress. |
 
 The models assume atomic transactions, correct ownership checks and exclusive writers. A retry from the beginning requires evidence of zero cumulative bytes under that exclusion. A short write followed by its remaining suffix counts as one attempt. Use Rust tests to check these assumptions against SQLite state and child bytes. Literal delivery alone establishes neither native execution nor eventual progress.
 

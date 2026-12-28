@@ -57,7 +57,7 @@ structure Observation where
 def Observation.owns (obs : Observation) (owner : Nat) : Prop :=
   obs.owner = owner ∧ obs.ownerVerified = true ∧ obs.exclusive = true
 
--- §6.9 Message accounting, PreviewReservation::validate and PendingAccounting::retry.
+-- Recipient PTY delivery, PreviewReservation::validate and PendingAccounting::retry.
 structure Matches (recipient : Nat) (db : Rows) (p : Plan) (t : String) (obs : Observation) : Prop where
   target : p.recipient = recipient
   owns : obs.owns p.owner

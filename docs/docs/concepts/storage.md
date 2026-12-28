@@ -28,7 +28,7 @@ A compatible file has CAFleet's application identity and records that the runnin
 
 SQLite reserves names beginning with the literal `sqlite_` prefix, ignoring ASCII case. A table named `sqlitebackup` belongs to the user and prevents initialization. Concurrent setup calls check the schema under the write lock. Only the call that creates it reports initialization. If the subsequent read fails, inspect the selected file with `cafleet doctor` before retrying.
 
-Run `cafleet setup` after installation. The same classifier guards normal commands and feeds doctor's read-only diagnosis; the [schema-version guard](https://github.com/himkt/cafleet/blob/main/SPEC.md#database-selection-and-compatibility) has the exact errors.
+Run `cafleet setup` after installation. Normal commands and the read-only `doctor` check use the same [database compatibility rules](https://github.com/himkt/cafleet/blob/main/SPEC.md#database-selection-and-compatibility). See the [CLI error reference](https://github.com/himkt/cafleet/blob/main/assets/skills/cafleet/cli.md#error-messages) for exact messages.
 
 ### Upgrading cafleet
 

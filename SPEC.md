@@ -68,7 +68,7 @@ A member or Director runs `cafleet message send` with the sender ID, recipient I
 
 ### Recipient PTY delivery
 
-The runner can stage a fetch reference when it fits a fresh, verified empty editor under [shared terminal guarantees](#shared-terminal-guarantees). A reserved message goes first, then the lowest eligible queued message ID per recipient. Delivery verifies the ordinary or event-bound association before writing. A message to the sender's own member is available for lookup without a pane notification.
+The runner can stage a fetch reference when it fits a fresh, verified empty editor under [shared terminal guarantees](#shared-terminal-guarantees). A reserved message goes first, then the lowest eligible queued message ID per recipient. Delivery verifies the ordinary or event-bound association before writing. Self-sends follow the same delivery path. Any stored message can be looked up before notification.
 
 `sent` records acceptance of the complete reference write by the terminal and the corresponding database update. A reply gives separate evidence that the recipient acted. If SQLite is busy after the write, the same owner retries accounting for that write. A known zero-byte literal attempt can leave the row queued. A possibly effective interrupted write that cannot safely resume yields uncertainty and disarms automatic retry. Automatic Enter requires a fresh match for the exact staged reference and remains disarmed after interference. Inspect the receipt and pane before arranging a resend. If the reference cannot fit, enlarge the pane and wait for fresh output.
 

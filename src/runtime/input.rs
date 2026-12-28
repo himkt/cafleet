@@ -1015,7 +1015,10 @@ impl InputCoordinator {
                     && (current.observed.request_generation != observation.request_generation()
                         || current.manual_generation != self.manual_generation
                         || current.pointer_generation != self.pointer_generation
-                        || observed.is_none())
+                        || current.interaction_id != interaction.interaction_id
+                        || current.event_id != view.event.event_id
+                        || current.message_id != message_id
+                        || current.opening_rule_id != opening_rule_id)
                 {
                     self.current_request = None;
                 }
@@ -8708,6 +8711,10 @@ mod tests {
                 "choice accept has no tested answer for this question",
             );
             let input = answer(&view, choice("later"));
+            r.child.draw(b"\x1b[?2026h".to_vec());
+            let pending = inspect(&mut r, ids);
+            assert!(pending.request_token.is_none() && pending.supported_choices.is_empty());
+            r.child.draw(b"\x1b[?2026l".to_vec());
             respond(&mut r, &input);
             assert_eq!(
                 response(&mut r, SubmissionStatus::Accepted).key,

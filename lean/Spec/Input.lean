@@ -97,7 +97,7 @@ def owned (i : Identity) (r : Row) (l : Live) : State := ⟨r, l, some i.epoch�
 
 def initial (i : Identity) : State := owned i .absent .empty
 
--- §6.9 relies on runtime observations at each transition. The current target
+-- Input settlement relies on runtime observations at each transition. The current target
 -- and epoch are part of the identity revalidated after any storage wait.
 structure Check where
   observed : Identity

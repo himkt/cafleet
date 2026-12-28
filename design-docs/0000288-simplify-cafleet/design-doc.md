@@ -1,7 +1,7 @@
 # Simplify CAFleet
 
 **Status**: In Progress
-**Progress**: 12/12 tasks complete
+**Progress**: 11/12 tasks complete
 **Last Updated**: 2026-12-28
 
 ## Overview
@@ -74,10 +74,10 @@ The comparison uses the tracked files at `5669fa2c` and the implementation worki
 
 | Measure | Baseline | Candidate | Change |
 |---|---:|---:|---:|
-| Production Rust | 41,935 | 41,871 | −64 |
-| Test-only Rust | 42,583 | 36,990 | −5,593 |
+| Production Rust | 41,935 | 41,874 | −61 |
+| Test-only Rust | 42,583 | 36,994 | −5,589 |
 | Python recorder | 1,568 | 1,735 | +167 |
-| Tests and recording support combined | 44,151 | 38,725 | −5,426 |
+| Tests and recording support combined | 44,151 | 38,729 | −5,422 |
 | Lean | 57,861 | 56,217 | −1,644 |
 | Guide lines | 1,348 | 327 | −1,021 |
 | Guide declaration links | 547 | 0 | −547 |
@@ -109,6 +109,8 @@ The comparison uses the tracked files at `5669fa2c` and the implementation worki
 
 ### Step 5: Consolidate live screen recording
 
+The retained screen suite replays recorded layouts and transitions. The release recorder did not reproduce the private driver's seeded Claude nudge changes, tool batches and panel probes, Codex trust setup or each intermediate OpenCode focus and reason edit. Existing captures still have replay coverage. These driver-specific procedures have no new live results.
+
 - [x] Replace the prepared permission check in the existing Rust startup fixture before removing the collector. Add a minimal `cfg(test)` sink at `service.rs:1084–1088` that receives only the computed permission segment before prepared acknowledgment. Compare it with the positional slice of the synthetic child's actual argv and with an independently expected token list for the declared mode. Give the synthetic child distinct prompt, model and unrelated flag values and assert the sink contains exactly the permission tokens. <!-- completed: 2026-12-28T11:06 -->
 - [x] For live evidence, use the existing isolated native shim on tmux and herdr to read the release binary's actual child argv at `record.py:528`. Verify the positional permission slice against the resolved mode and independently expected tokens. Use a distinctive valid startup prompt and the recorder's supported native model and flags. Keep the journal, provider records, command arguments, snapshots, traces and raw errors in a private working directory throughout the run. Publish an allowlisted report containing versions, backend, mode, permission tokens and comparison status or a fixed failing checkpoint. Scan the report for the prompt, model and unrelated argument markers before export, including on failure. Retarget recorder guidance and the permission evidence requirement in the contributing guide to cover the controlled preparation check and the separate live comparison. <!-- completed: 2026-12-28T11:14 -->
 - [x] Remove the full `cfg(test)` `native_capture` module, its exclusive service hooks, `ClockKind` and exclusive file hash helper. Move `private_write` to its surviving test owner. Keep independent resize and privacy checks and document any driver-only observations outside the release gates. <!-- completed: 2026-12-28T11:06 -->
@@ -116,12 +118,16 @@ The comparison uses the tracked files at `5669fa2c` and the implementation worki
 
 ### Step 6: Verify the isolated release candidate
 
-The local checks passed on macOS with Rust 1.100.1 and Lean 4.37.1. The final Rust run used four test threads and passed 619 tests including doctests. The isolated CAFleet 0.45.0 builds passed the ordering checks in all 12 cases, the 24 notification byte and lookup trials and all 30 permission argument comparisons. Fresh setup matched the packaged assets. Refusal of an incompatible release left the database and both sidecars byte-identical.
+The PR verification used disposable loopback providers and isolated local builds. Release acceptance remains open. The live ordering probes cleared a typed draft or an interaction with one explicit input and one waiting message. Only the controlled runner test exercised a previously reserved notification, explicit input and a fresh follower in that order. The live submission matrix, including persistent edits at 0.3 seconds, pointer interventions and races with Enter, still needs separate evidence on each backend and multiplexer. The account and packaging gates also remain open.
+
+The local checks passed on macOS with Rust 1.100.1 and Lean 4.37.1. The final Rust run used four test threads and passed 619 tests including doctests. The question response test verifies that inspection during a synchronized repaint exposes no token or choices and the original token still authorizes the same request after repaint. A changed request generation or association invalidates that token.
+
+The isolated CAFleet 0.45.0 builds passed the ordering checks in all 12 cases, the 24 notification byte and lookup trials and all 30 permission argument comparisons. Fresh setup matched the packaged assets. Refusal of an incompatible release left the database and both sidecars byte-identical.
 
 The baseline and the initial candidate both stopped during OpenCode Bash denial and Claude auto-unavailable approval. OpenCode 2.5.1 repaints the selected choice and rejection form inside synchronized output. Claude Code 2.1.350 removes the marker from No before painting it beside Yes. The runner now withholds permission actions during synchronized output and recognizes the exact marker erasure in the otherwise unchanged Claude form. The next key still requires a fresh match against the bound request and expected stage.
 
-The full recorder passed all 62 cases in a single run on tmux 3.8 and herdr 0.9.5. Each OpenCode denial sent one selection and both confirmations and left the disposable target absent. Each Claude approval sent one selection and one confirmation and produced the expected file. Codex 0.178.0 also passed its permission checks. Account-backed automatic review and cross-target packaging require separate release verification.
+Before the final inspection change, the full recorder passed all 62 cases in a single run on tmux 3.8 and herdr 0.9.5. Each OpenCode denial sent one selection and both confirmations and left the disposable target absent. Each Claude approval sent one selection and one confirmation and produced the expected file. Codex 0.178.0 also passed its permission checks.
 
 - [x] Run `mise //:proof`, `mise //:test`, `mise //:lint`, `mise //:typecheck` and `mise //docs:build`. Check all 804 screens, unchanged wire and database contracts, and removal of obsolete references. Report net reductions. <!-- completed: 2026-12-28T11:18 -->
 - [x] Use the controlled runner clock to verify that a due draft releases and permits an eligible follower before the next regular sweep when explicit work is absent. Exercise the explicit-priority case separately. Use the existing busy-reader hook around `service.rs:5355–5371` to force accounting rollback after a write and prove a later retry records the original attempt without extra bytes. Verify that a new accounting failure waits for the next eligible sweep. <!-- completed: 2026-12-28T11:06 -->
-- [x] Build the integrated release candidate with `mise //:build` in an isolated checkout. Use it for the [release acceptance](../../docs/docs/contributing.md#release-acceptance) matrix. Pin versions and require live ordering after busy draft clearance, deferred delivery after interaction closure, exact notification writes and body lookup, and native child permission argv and report privacy. Record durable rows and terminal bytes separately. The controlled cases establish the internal sweep and accounting boundaries. Every required live and controlled case must pass. Report driver-only scenarios outside the acceptance requirements as optional coverage gaps. <!-- completed: 2026-12-28T11:47 -->
+- [ ] Build the integrated release candidate with `mise //:build` in an isolated checkout. Use it for the [release acceptance](../../docs/docs/contributing.md#release-acceptance) matrix. Pin versions and require live ordering after busy draft clearance, deferred delivery after interaction closure, exact notification writes and body lookup, and native child permission argv and report privacy. Record durable rows and terminal bytes separately. The controlled cases establish the internal sweep and accounting boundaries. Every required live and controlled case must pass. Report driver-only scenarios outside the acceptance requirements as optional coverage gaps.
