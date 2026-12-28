@@ -22,7 +22,7 @@ theorem Reachable.lineage (history : Reachable turns effects state) :
   | extend prior transition previous =>
     exact prior.step_lineage transition previous.1 previous.2
 
-@[spec_entry, guide_entry] theorem Reachable.messageFresh (reached : Reachable turns effects state) :
+@[spec_entry] theorem Reachable.messageFresh (reached : Reachable turns effects state) :
     MessageFresh state :=
   reached.lineage.2
 
@@ -42,11 +42,6 @@ theorem Reachable.projected (projection : MessageProjection) (history : Reachabl
   | initial created => exact projection.initial created
   | extend prior transition ih =>
     exact (prior.message_advance projection transition).valid ih
-
-theorem Reachable.projected_prefix (history : Reachable turns effects state)
-    (key : RecipientKey) (final : State) :
-    (MessageProjection.forHistory key final).Valid state :=
-  history.projected (MessageProjection.forHistory key final)
 
 theorem message_projection (history : Reachable turns effects state) (key : RecipientKey) :
     let projection := MessageProjection.forHistory key state
@@ -68,14 +63,10 @@ theorem message_attempt_bound (history : Reachable turns effects state) (key : R
   exact Messaging.at_most_one_attempt (message_projection history key) id.toNat
 
 attribute [spec_entry] MessageProjection.forHistory Reachable.step_lineage Reachable.lineage Reachable.message_advance
-  Reachable.projected Reachable.projected_prefix message_projection message_attempt_count message_attempt_bound
+  Reachable.projected message_projection message_attempt_count message_attempt_bound
 
 #print axioms message_projection
 #print axioms message_attempt_count
 #print axioms message_attempt_bound
 
 end Runner
-
-attribute [guide_entry] Runner.Reachable.lineage Runner.message_projection
-  Runner.Reachable.step_lineage Runner.MessageProjection.forHistory Runner.Reachable.projected
-  Runner.message_attempt_bound

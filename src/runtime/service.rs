@@ -376,9 +376,6 @@ impl ShutdownHost for LiveShutdown<'_> {
             coordinator.gate_shutdown();
         }
         self.writer.set_deadline(self.deadlines.storage_deadline());
-        #[cfg(test)]
-        self.controller
-            .begin_capture_shutdown(self.deadlines.storage_deadline());
     }
     fn term_verified_descendants(&mut self) -> Result<()> {
         self.pty.signal_verified(nix::sys::signal::Signal::SIGTERM)
@@ -495,7 +492,7 @@ pub(crate) struct RunnerDependencies {
     pub(crate) writer_hooks: Arc<dyn WriterHooks>,
 
     #[cfg(test)]
-    pub(crate) capture: Option<crate::runtime::observation::native_capture::NativeCapturePort>,
+    pub(crate) prepared_permission_sink: Option<std::path::PathBuf>,
 
     #[cfg(test)]
     pub(crate) observation_hooks: Option<Arc<dyn ObservationHooks>>,
@@ -519,7 +516,7 @@ pub(crate) fn run(settings: &Settings, descriptor_path: &Path) -> Result<i32> {
             writer_hooks: crate::runtime::writer::test_support::default_writer_hooks(),
 
             #[cfg(test)]
-            capture: None,
+            prepared_permission_sink: None,
 
             #[cfg(test)]
             observation_hooks: None,
@@ -667,7 +664,7 @@ pub(crate) fn run_service(
         behavior: services.behavior.take(),
         clock: clock.clone(),
         #[cfg(test)]
-        capture: services.capture.take(),
+        prepared_permission_sink: services.prepared_permission_sink.take(),
         #[cfg(test)]
         input_stage_settle_override: services.input_stage_settle_override,
         handshake_deadline,
@@ -867,13 +864,13 @@ struct RunnerLoop<'a> {
     behavior: Option<crate::coding_agent::test_support::BehaviorOverride>,
     clock: Arc<dyn crate::time::Clock>,
     #[cfg(test)]
-    capture: Option<crate::runtime::observation::native_capture::NativeCapturePort>,
+    prepared_permission_sink: Option<std::path::PathBuf>,
     #[cfg(test)]
     input_stage_settle_override: Option<Duration>,
     handshake_deadline: Instant,
     clients: Vec<Client>,
     next_client: u64,
-    creator_connection: Option<(u64, &'a [String])>,
+    creator_connection: Option<u64>,
     started: bool,
     coordinator: Option<InputCoordinator>,
     turns: InputTurns,
@@ -946,7 +943,7 @@ impl RunnerLoop<'_> {
 
     fn creator_lost(&self, client_id: u64) -> bool {
         self.creator_connection
-            .is_some_and(|(creator, _)| creator == client_id && !self.started)
+            .is_some_and(|creator| creator == client_id && !self.started)
     }
 
     fn serve_client(&mut self, index: usize) -> Result<Option<ShutdownDeadlines>> {
@@ -1083,7 +1080,16 @@ impl RunnerLoop<'_> {
         )?;
         let permission_argv =
             backend.spawn_permission_argv(&self.descriptor.spawn.argv, &policy)?;
-        self.creator_connection = Some((client_id, permission_argv));
+        #[cfg(not(test))]
+        let _ = permission_argv;
+        #[cfg(test)]
+        if let Some(path) = &self.prepared_permission_sink {
+            test_support::observation_services::private_write(
+                path,
+                &serde_json::to_vec(permission_argv).expect("permission tokens serialize"),
+            );
+        }
+        self.creator_connection = Some(client_id);
         *accepted_startup = true;
         self.artifacts.remove_descriptor()?;
         serde_json::to_value(Prepared {
@@ -1098,7 +1104,7 @@ impl RunnerLoop<'_> {
             .creator_connection
             .ok_or_else(|| error("start requires prepared creator connection"))?;
         ensure(
-            !self.started && prepared_creator.0 == client_id,
+            !self.started && prepared_creator == client_id,
             "start requires prepared creator connection",
         )?;
         *accepted_startup = true;
@@ -1116,29 +1122,6 @@ impl RunnerLoop<'_> {
                 "start placement changed",
             )
         })?;
-        #[cfg(test)]
-        let capture_placement = match &mut self.capture {
-            Some(port) => {
-                let (prepared, placement) =
-                    with_database_deadline(self.conn, self.handshake_deadline, |conn| {
-                        let prepared = storage::get_run(conn, self.run.run_id)?;
-                        let placement =
-                            broker::get_member(conn, self.run.member_id, self.run.fleet_id)?
-                                .map(|member| member.placement)
-                                .ok_or_else(|| error("capture prepared placement missing"))?;
-                        Ok((prepared, placement))
-                    })?;
-                port.bind_service_prepared(
-                    &prepared,
-                    &placement,
-                    &self.descriptor.spawn,
-                    prepared_creator.1,
-                    self.native.clock,
-                )?;
-                Some(placement)
-            }
-            None => None,
-        };
         let child = self.native.pty.spawn(&self.descriptor.spawn)?;
         with_database_deadline(self.conn, self.handshake_deadline, |conn| {
             self.lock.validate(conn, &self.run.owner())?;
@@ -1147,12 +1130,6 @@ impl RunnerLoop<'_> {
         })?;
         self.run = storage::get_run(self.conn, self.run.run_id)?;
         self.started = true;
-        #[cfg(test)]
-        if let Some(mut port) = self.capture.take() {
-            let placement = capture_placement.expect("a bound capture retains its placement");
-            port.finalize_source(&self.run, &placement, &child)?;
-            self.native.controller.attach_capture(port)?;
-        }
 
         self.native.controller.started(&self.run)?;
         let mut coordinator = InputCoordinator::new(
@@ -1256,10 +1233,7 @@ impl RunnerLoop<'_> {
         if let Some(deadlines) = io.observe_exit()? {
             return Ok(ControlFlow::Break(deadlines));
         }
-        match self
-            .turns
-            .turn(coordinator, self.conn, &self.run, &mut io)?
-        {
+        match self.turns.turn(coordinator, self.conn, &mut io)? {
             InputTurnOutcome::Continue => {}
             InputTurnOutcome::Shutdown(deadlines) => return Ok(ControlFlow::Break(deadlines)),
             InputTurnOutcome::Reply { client, result } => {
@@ -1331,7 +1305,6 @@ pub(crate) trait InputTurnIo {
         &mut self,
         coordinator: &mut InputCoordinator,
         conn: &mut Connection,
-        allow_stage: bool,
         deadline: Instant,
     ) -> Result<()>;
     /// A termination request, which preempts any further write.
@@ -1380,7 +1353,6 @@ impl InputTurns {
         &mut self,
         coordinator: &mut InputCoordinator,
         conn: &mut Connection,
-        _run: &RunRecord,
         io: &mut impl InputTurnIo,
     ) -> Result<InputTurnOutcome> {
         self.housekeep_queue(coordinator, conn, io)?;
@@ -1390,11 +1362,15 @@ impl InputTurns {
         let inbox_enabled = true;
         #[cfg(test)]
         let inbox_enabled = !self.inbox_disabled;
-        let (inbox_due, draft_due) = coordinator.preview_due(now, inbox_enabled);
+        let inbox_due = inbox_enabled && coordinator.inbox_sweep_due(now);
+        let draft_due = coordinator.draft_inspection_due(now);
+        let message_pane_due = if coordinator.message_occupied() {
+            draft_due
+        } else {
+            (inbox_due || draft_due) && coordinator.can_stage_message()
+        };
         let retry_accounting = inbox_due && coordinator.message_accounting_pending();
-        if (draft_due || (inbox_due && !coordinator.message_occupied()))
-            && coordinator.message_pane(true)
-        {
+        if message_pane_due {
             let deadline = io.clock().now() + Duration::from_millis(200);
             match io.quiesce(coordinator, deadline) {
                 Ok(_) => {
@@ -1404,7 +1380,7 @@ impl InputTurns {
                     if let Some(deadlines) = io.observe_exit()? {
                         return Ok(InputTurnOutcome::Shutdown(deadlines));
                     }
-                    io.advance_message(coordinator, conn, true, deadline)?;
+                    io.advance_message(coordinator, conn, deadline)?;
                 }
                 Err(failure) if failure.source.transient_storage() => {
                     coordinator.invalidate_message_chat();
@@ -1640,7 +1616,6 @@ impl InputTurnIo for LoopIo<'_, '_> {
         &mut self,
         coordinator: &mut InputCoordinator,
         conn: &mut Connection,
-        allow_stage: bool,
         deadline: Instant,
     ) -> Result<()> {
         let terminate = self.terminate;
@@ -1654,7 +1629,6 @@ impl InputTurnIo for LoopIo<'_, '_> {
             &mut output,
             self.native.controller,
             self.native.writer,
-            allow_stage,
             deadline,
             || terminate.load(Ordering::Acquire),
             || resize.load(Ordering::Acquire),
@@ -1767,7 +1741,6 @@ pub(crate) mod test_support {
     use crate::broker::runtime as storage;
     use crate::broker::runtime::*;
     use crate::config::Settings;
-    use crate::digest::sha256_hex;
     use crate::runtime::system::test_support::TestChild;
     use crate::runtime::test_support::*;
     use crate::runtime::*;
@@ -1862,6 +1835,7 @@ pub(crate) mod test_support {
         pub(crate) scenario: ServiceScenario,
         pub(crate) input_stage_settle_ms: Option<u64>,
         pub(crate) observation_fault: Option<injected_failures::DetectorFault>,
+        pub(crate) record_prepared_permission: bool,
     }
 
     impl ServiceConfiguration {
@@ -1870,6 +1844,7 @@ pub(crate) mod test_support {
                 scenario,
                 input_stage_settle_ms: None,
                 observation_fault: None,
+                record_prepared_permission: false,
             }
         }
 
@@ -2171,36 +2146,14 @@ done
                 .unwrap();
             let (master, slave) = pty_files(24, 80);
             set_nonblocking(&master);
-            use crate::runtime::observation::native_capture as capture_tools;
-            let dir = fixture._dir.path();
-            let capture_config = dir.join("capture-config.json");
-            let capture = capture_config.exists();
-            let collector = dir.join("collector-review-entry");
-            let child_path = if collector.exists() {
-                assert!(capture, "collector requires its private configuration");
-                match std::fs::read_to_string(collector).unwrap().as_str() {
-                    "resize" => capture_tools::runner_collector_resize_child_path(),
-                    "export" => capture_tools::runner_collector_export_child_path(),
-                    other => panic!("unknown collector {other}"),
-                }
-            } else if capture {
-                capture_tools::native_capture_service_child_path()
-            } else {
-                crate::runtime::service::tests::control_service::service_child_path()
-            };
+            let child_path = crate::runtime::service::tests::control_service::service_child_path();
             let services_config = fixture._dir.path().join("observation-services.json");
-            let services_selected = services_config.exists() && !capture;
             let mut command = Command::new(std::env::current_exe().unwrap());
             command.env_remove(SERVICES_ENV);
-            if services_selected {
+            if services_config.exists() {
                 command.env(SERVICES_ENV, &services_config);
             }
             command.args(["--exact", child_path, "--nocapture", "--test-threads=1"]);
-            if capture {
-                command
-                    .arg("--ignored")
-                    .env("CAFLEET_NATIVE_CAPTURE_CONFIG", &capture_config);
-            }
             assert!(Instant::now() < until, "original fixture startup deadline");
             let initial_terminal_state = terminal_state(&slave);
             let child = TestChild::new(
@@ -2714,6 +2667,8 @@ done
         use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+        use std::sync::atomic::Ordering;
 
         pub(crate) fn synthetic(fixture: &mut Fixture, spec: &mut SpawnSpec) {
             configure(
@@ -2810,7 +2765,9 @@ done
                 writer_hooks: Arc::new(Hooks {
                     directory: config.parent().unwrap().to_path_buf(),
                 }),
-                capture: None,
+                prepared_permission_sink: selected
+                    .record_prepared_permission
+                    .then(|| config.with_file_name("prepared-permission.json")),
                 observation_hooks: selected
                     .observation_fault
                     .map(|fault| fault.hooks(config.parent().unwrap())),
@@ -2821,7 +2778,26 @@ done
             };
             crate::runtime::service::run_service(settings, descriptor, services)
         }
-        pub(crate) use crate::runtime::observation::native_capture::test_support::private_write;
+        // Polling processes see the marker only after all bytes are available.
+        pub(crate) fn private_write(path: &Path, bytes: &[u8]) {
+            static STAGED: AtomicU64 = AtomicU64::new(0);
+            let staged = path.with_file_name(format!(
+                ".{}.partial-{}-{}",
+                path.file_name().unwrap().to_string_lossy(),
+                std::process::id(),
+                STAGED.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&staged)
+                .unwrap();
+            file.write_all(bytes).unwrap();
+            file.sync_all().unwrap();
+            std::fs::hard_link(&staged, path).unwrap();
+            std::fs::remove_file(&staged).unwrap();
+        }
         pub(crate) fn wait_until(ready: impl FnMut() -> bool) {
             crate::runtime::writer::test_support::wait_until_within(Duration::from_secs(3), ready);
         }
@@ -2849,55 +2825,6 @@ done
         }
         pub(crate) fn health(fixture: &mut ServiceFixture) -> Value {
             fixture.control("health")
-        }
-
-        pub(crate) fn capture(fixture: &mut Fixture, spec: &mut SpawnSpec) {
-            let arm_path = fixture._dir.path().join("capture-arm.json");
-            let arm_parent = arm_path.parent().expect("owned capture arm parent");
-            std::fs::set_permissions(arm_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
-            assert_eq!(
-                std::fs::symlink_metadata(arm_parent)
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o700
-            );
-            synthetic(fixture, spec);
-            let evidence = fixture._dir.path().join("synthetic-source.json");
-            private_write(
-                &evidence,
-                b"{\"kind\":\"synthetic\",\"version\":\"0.0.1-synthetic\"}",
-            );
-            let hash = |path: &Path| sha256_hex(&std::fs::read(path).unwrap());
-            let current = std::env::current_exe().unwrap();
-            let executable = Path::new(&spec.argv[0]);
-            let producer = json!({"schema_version":1,"kind":"synthetic","source_manifest_ref":evidence,"source_manifest_sha256":hash(&evidence),"libtest_executable_path":current,"libtest_executable_sha256":crate::runtime::observation::native_capture::test_support::libtest_digest(),"parser_version":"0.18.1","collector_version":"1","catalog_origin":"bundled_unknown","native_executable":{"path":executable,"sha256":hash(executable),"version":"0.0.1-synthetic","version_evidence_ref":evidence},"launch_evidence_ref":evidence,"environment_evidence_ref":evidence});
-            let producer_path = fixture._dir.path().join("capture-producer.json");
-            private_write(&producer_path, &serde_json::to_vec(&producer).unwrap());
-            let policy = fixture._dir.path().join("capture-policy.json");
-            private_write(&policy, b"{\"schema_version\":1,\"masks\":[]}");
-            let output = fixture._dir.path().join("capture-output");
-            std::fs::create_dir(&output).unwrap();
-            std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o700)).unwrap();
-            let paths =
-                RuntimePaths::for_run(&fixture.run.database_identity_json, fixture.run.run_id)
-                    .unwrap();
-            let config = crate::runtime::observation::native_capture::NativeCaptureConfig {
-                schema_version: 1,
-                database_url: format!("sqlite:///{}", fixture.conn.path().unwrap()),
-                descriptor_path: paths.descriptor,
-                expected_run_id: fixture.run.run_id,
-                expected_launch_nonce: fixture.run.launch_nonce.clone(),
-                arm_path,
-                output_directory: output,
-                producer_manifest_path: producer_path,
-                capture_policy_path: policy,
-            };
-            private_write(
-                &fixture._dir.path().join("capture-config.json"),
-                &serde_json::to_vec(&config).unwrap(),
-            );
         }
     }
 
@@ -3294,7 +3221,6 @@ done
                 &mut self,
                 coordinator: &mut InputCoordinator,
                 conn: &mut rusqlite::Connection,
-                allow_stage: bool,
                 deadline: Instant,
             ) -> Result<()> {
                 self.child.programmatic = true;
@@ -3306,7 +3232,6 @@ done
                     self.display,
                     self.controller,
                     self.writer,
-                    allow_stage,
                     deadline,
                     || false,
                     || false,
@@ -3738,12 +3663,10 @@ done
                     display: &mut self.display,
                     failed_drains: &mut self.failed_drains,
                 };
-                match self.turns.turn(
-                    &mut self.coordinator,
-                    &mut self.fixture.conn,
-                    &self.fixture.run,
-                    &mut io,
-                )? {
+                match self
+                    .turns
+                    .turn(&mut self.coordinator, &mut self.fixture.conn, &mut io)?
+                {
                     InputTurnOutcome::Continue => {}
                     InputTurnOutcome::Reply { result, .. } => self.replies.push(result),
                     InputTurnOutcome::Shutdown(_) => {
@@ -3955,7 +3878,7 @@ done
                     resize: &resize,
                     behavior: None,
                     clock: clock.clone(),
-                    capture: None,
+                    prepared_permission_sink: None,
                     input_stage_settle_override: None,
                     handshake_deadline: clock.now(),
                     clients: Vec::new(),
@@ -4885,12 +4808,96 @@ mod tests {
     }
 
     mod observation_contract {
+        use crate::runtime::service::test_support::observation_services::configure;
         use crate::runtime::service::test_support::observation_services::count;
         use crate::runtime::service::test_support::observation_services::health;
         use crate::runtime::service::test_support::observation_services::private_write;
         use crate::runtime::service::test_support::observation_services::synthetic;
         use crate::runtime::service::test_support::observation_services::wait_until;
         use crate::runtime::service::tests::*;
+
+        #[test]
+        fn prepared_permission_evidence_contains_only_the_child_permission_slice() {
+            use std::os::unix::fs::PermissionsExt;
+
+            const MODE: &str = "approve-for-me";
+            const PERMISSION: [&str; 1] = ["--approve-for-me"];
+            const MODEL: &str = "synthetic-launch-model";
+            const EFFORT: &str = "--config=model_reasoning_effort=high";
+            const PROMPT: &str = "Synthetic launch prompt {body}";
+            let mut fixture = ServiceFixture::configured(false, |fixture, spec| {
+                let mut config = ServiceConfiguration::new(ServiceScenario::Observation);
+                config.record_prepared_permission = true;
+                configure(fixture, spec, config);
+                spec.argv
+                    .extend(["--model", MODEL, EFFORT, PROMPT].map(str::to_owned));
+                spec.environment.push((
+                    "CAFLEET_REVIEW_NATIVE_ARGV".into(),
+                    fixture
+                        ._dir
+                        .path()
+                        .join("native-argv")
+                        .to_str()
+                        .unwrap()
+                        .into(),
+                ));
+            });
+            assert_eq!(fixture.run().resolved_mode, MODE);
+            fixture.prepare();
+            let evidence_path = fixture.path("prepared-permission.json");
+            let evidence = std::fs::read(&evidence_path).unwrap();
+            assert_eq!(
+                std::fs::metadata(evidence_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            assert_eq!(evidence, serde_json::to_vec(&PERMISSION).unwrap());
+            assert!(!fixture.path("native-argv").exists());
+            fixture.publish();
+            let reply = fixture.start().unwrap();
+            assert!(reply.get("error").is_none(), "{reply}");
+            fixture.read_until("review-native-ready");
+            let native_argv = std::fs::read_to_string(fixture.path("native-argv")).unwrap();
+            let native_argv: Vec<_> = native_argv.lines().collect();
+            assert_eq!(
+                native_argv,
+                [
+                    "--no-daemon",
+                    PERMISSION[0],
+                    "--model",
+                    MODEL,
+                    EFFORT,
+                    PROMPT
+                ]
+            );
+            assert_eq!(evidence, serde_json::to_vec(&native_argv[1..2]).unwrap());
+            fixture.finish();
+        }
+
+        #[test]
+        fn actual_pty_resize_publishes_geometry_without_restarting_the_child() {
+            let mut fixture = ServiceFixture::configured(false, synthetic);
+            let started = fixture.start_running();
+            let before = fixture.health().output_seq;
+            fixture.resize(25, 90);
+            wait_until(|| {
+                fixture
+                    .health()
+                    .observation
+                    .unwrap()
+                    .geometry
+                    .is_some_and(|size| (size.rows, size.columns) == (25, 90))
+            });
+            let resized = fixture.health();
+            assert_eq!(resized.output_seq, before + 1);
+            assert_eq!(resized.child, Some(started.child));
+            fixture.assert_manual_io();
+            fixture.finish();
+        }
+
         #[test]
         fn service_sqlite_and_writer_failures_keep_health_manual_display_and_resize_live() {
             for boundary in ["fail-persist", "block-persist"] {
@@ -5130,6 +5137,7 @@ mod tests {
                 }
                 runner.repaint(Paint::Empty);
                 tick(&mut runner, 102);
+                assert!(runner.clock.now() < start + Duration::from_millis(250));
                 if !waiting {
                     runner.step(Step::Message(NEXT));
                     tick(&mut runner, 249);
@@ -5198,13 +5206,16 @@ mod tests {
 
         #[test]
         fn member_gives_queued_explicit_input_priority_on_off_cycle_release() {
+            use crate::broker::runtime::{InputState, find_input};
+
+            const PROMPT_KEY: &str = "prompt:before-off-cycle-admission";
             const PROMPT: &str = "waiting explicit prompt";
             let mut runner = staged(Paint::Empty);
             let literal = runner.message_line(BODY);
             runner.step(Step::Message(NEXT));
             let next = runner.message(NEXT);
             runner.step(Step::Prompt {
-                key: "prompt:before-off-cycle-admission",
+                key: PROMPT_KEY,
                 literal: PROMPT,
             });
             runner.turn();
@@ -5226,6 +5237,10 @@ mod tests {
                 format!("{submitted}{PROMPT}\r{}\r", runner.message_line(NEXT)).as_bytes()
             );
             assert_eq!(runner.message_status(NEXT), Sent);
+            let receipt = find_input(&runner.fixture.conn, runner.fixture.run.run_id, PROMPT_KEY)
+                .unwrap()
+                .unwrap();
+            assert_eq!(receipt.state, InputState::Accepted);
         }
 
         #[test]
@@ -5387,6 +5402,59 @@ mod tests {
                 let literal = fetch_literal(&head);
                 trace.replay(&mut runner, &reader, &head, case, &literal, false);
             }
+        }
+
+        #[test]
+        fn member_retries_new_accounting_failure_at_the_next_inbox_sweep() {
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let mut runner = Runner::message_runner(Paint::Empty);
+            let head = runner.send(BODY);
+            let reader = hold_reader_at_literal(&mut runner, head.message_id);
+            let conn = &mut runner.fixture.conn;
+            conn.busy_timeout(Duration::ZERO).unwrap();
+            let rollbacks = Arc::new(AtomicUsize::new(0));
+            let observed = rollbacks.clone();
+            conn.rollback_hook(Some(move || {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }))
+            .unwrap();
+
+            runner.clock.advance(Duration::from_millis(250));
+            runner.turn_before_idle_sleep().unwrap();
+            let literal = runner.message_line(BODY);
+            let written_at = runner
+                .coordinator
+                .retained_busy_account()
+                .unwrap()
+                .completed_at;
+            assert_eq!(rollbacks.load(Ordering::Relaxed), 1);
+            assert_eq!(runner.child.written, literal.as_bytes());
+            assert_eq!(runner.message(BODY), head);
+            assert!(super::reservation(&reader, head.message_id).is_some());
+            reader.execute_batch("ROLLBACK").unwrap();
+
+            runner.clock.advance_wall(Duration::from_secs(1));
+            let now = runner.clock.now();
+            let sweep = runner.coordinator.preview_wakes(now, true)[0].unwrap();
+            let before_sweep = sweep - Duration::from_millis(1);
+            assert!(now < before_sweep);
+            runner.clock.advance(before_sweep - now);
+            runner.turn_before_idle_sleep().unwrap();
+            assert_eq!(runner.message(BODY), head);
+            assert_eq!(runner.child.written, literal.as_bytes());
+
+            runner.clock.advance(sweep - runner.clock.now());
+            runner.turn_before_idle_sleep().unwrap();
+            let sent = runner.message(BODY);
+            assert_eq!(sent.status, Sent);
+            assert_eq!(sent.status_timestamp, written_at);
+            assert_eq!(runner.child.written, literal.as_bytes());
+            assert_eq!(
+                super::reservation(&runner.fixture.conn, head.message_id),
+                None
+            );
         }
 
         impl crate::runtime::preview::test_support::BusyFixture for Runner {

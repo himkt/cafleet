@@ -8,6 +8,7 @@ mod native_plan;
 mod opencode;
 pub(crate) mod terminal;
 
+pub(crate) use crate::coding_agent::claude::auto_check_marker_erased;
 pub(crate) use crate::coding_agent::detector::AnswerMatch;
 pub(crate) use crate::coding_agent::detector::Detector;
 pub(crate) use crate::coding_agent::detector::MatchEvidence;

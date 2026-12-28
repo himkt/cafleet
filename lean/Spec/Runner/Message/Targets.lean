@@ -172,9 +172,7 @@ private theorem serviceInboxLocal {prepared : PreparedInbox} (safe : At key prep
   have entered := serviceEnterLocal (turn := turn) (due := due) (editor := editor) safe
   split
   · exact entered
-  let owns := (serviceEnter state turn due editor).1.notification.isSome ||
-    (serviceEnter state turn due editor).1.occupied.isSome ||
-    (serviceEnter state turn due editor).1.frozen.isSome
+  let owns := (serviceEnter state turn due editor).1.notificationOwns
   have served := ordinaryLocal (turn := turn) (editor := editor) (notificationOwns := owns) entered
   split
   · exact served

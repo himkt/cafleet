@@ -57,29 +57,19 @@ private def failWithoutOutput (label diagnostic : String) (result : Cli.Transiti
   expectExact label (result.exitCode, result.missingEvidence, result.stdout.data, String.fromUTF8? result.stderr)
     (1, none, #[], some ("Error: " ++ diagnostic ++ "\n"))
 
-private def requests (result : Cli.Transition) : List (String × List String) :=
-  result.effects.filterMap fun
-    | .request operation arguments => some (operation, arguments)
-    | _ => none
-
-private def commits (result : Cli.Transition) : List String :=
-  result.effects.filterMap fun
-    | .commit operation => some operation
-    | _ => none
-
 private def checkLiveOpenFailure : IO Unit := do
   let database := { currentDatabase with opened := .failure (.sqlite "busy") }
   let result := invoke ["message", "show", "7"] (host database)
   failWithoutOutput "message show: live open failure retains its phase and path"
     "failed to open database at '/r3/cafleet.db': busy" result
   expectExact "message show: no query after a failed live open"
-    ((requests result).any (fun item => item.1 == "read message")) false
+    ((cliRequests result).any (fun item => item.1 == "read message")) false
   let pragma := invoke ["message", "show", "7"] (host { currentDatabase with
     livePragmas := .error "denied" })
   failWithoutOutput "message show: configure the opened connection before querying"
     "failed to apply connection PRAGMAs: denied" pragma
   expectExact "message show: distinguish preflight and live connection settings"
-    ((requests pragma).filter (fun entry => entry.1 == "configure database connection"))
+    ((cliRequests pragma).filter (fun entry => entry.1 == "configure database connection"))
     [("configure database connection", [dbPath, "read-only existing", "foreign_keys=ON", "busy_timeout=5000"]),
       ("configure database connection", [dbPath, "read-write existing", "foreign_keys=ON", "busy_timeout=5000"])]
 
@@ -89,10 +79,10 @@ private def checkOldDatabaseRefusal : IO Unit := do
   let base := host { currentDatabase with preflight := foreignFile, opened := foreignFile }
   let result := invoke ["message", "send", "--from-member-id", "2", "--to-member-id", "3", "ready"] base
   expectExact "v0.46.0 refuses an explicit v0.45.0 database before mutating its history"
-    (result.exitCode, result.missingEvidence, commits result, result.storage.messages)
+    (result.exitCode, result.missingEvidence, cliCommits result, result.storage.messages)
     (1, none, [], base.common.rows.messages)
   expectExact "version refusal leaves the existing database unopened for writes"
-    ((requests result).any fun request => request.1 == "open database" ||
+    ((cliRequests result).any fun request => request.1 == "open database" ||
       request.1 == "begin SQLite transaction") false
 
 #eval checkOldDatabaseRefusal
@@ -107,7 +97,7 @@ private def checkRawMessageRead : IO Unit := do
     failWithoutOutput "message show: invalid raw UTF-8 fails at the public field"
       "invalid stored value for messages.created_at: not valid UTF-8" corrupt
     expectExact "message show: database opens before the raw row decode"
-      ((requests corrupt).map Prod.fst |>.filter (fun name => name == "open database" || name == "read message"))
+      ((cliRequests corrupt).map Prod.fst |>.filter (fun name => name == "open database" || name == "read message"))
       ["open database", "read message"]
     let valid := invoke command (host (read (.text stamp.stamp)))
     expectExact "message show: exact public row is readable"
@@ -200,11 +190,11 @@ private def checkMessageStatementFailure : IO Unit := do
   for (label, failure, diagnostic, rollbackRequested, unconfirmed) in cases do
     let result := invoke args { input with messages := { beginWrite := some (.ok ()), statement := some (.error failure) } }
     failWithoutOutput label diagnostic result
-    let phases := (requests result).map Prod.fst |>.filter fun name =>
+    let phases := (cliRequests result).map Prod.fst |>.filter fun name =>
       ["begin SQLite transaction", "validate and insert message", "commit SQLite transaction",
         "roll back SQLite transaction"].contains name
     expectExact s!"{label}: ordered requests and no output or commit"
-      (phases, result.stdoutAttempts, commits result)
+      (phases, result.stdoutAttempts, cliCommits result)
       (["begin SQLite transaction", "validate and insert message"] ++
         (if rollbackRequested then ["roll back SQLite transaction"] else []), 0, [])
     expectExact s!"{label}: rollback certainty" result.messageRollbackUnconfirmed unconfirmed
@@ -215,7 +205,7 @@ private def checkMessageStatementFailure : IO Unit := do
     beginWrite := some (.ok ()), statement := some (.ok ()), commit := some .confirmed } }
   let retry := invoke args ready
   expectExact "message retry: one new committed row after the preserved message"
-    (retry.exitCode, retry.missingEvidence, commits retry, retry.storage.messages.map (·.text))
+    (retry.exitCode, retry.missingEvidence, cliCommits retry, retry.storage.messages.map (·.text))
     (0, none, ["message send"], [sampleMessage.text, "new message"])
   expectExact "text send acknowledges the queued row by ID and timestamp"
     (String.fromUTF8? retry.stdout)
@@ -290,7 +280,7 @@ private def checkDirectorRetirement : IO Unit := do
       (result.exitCode, result.missingEvidence, String.fromUTF8? result.stderr)
       (0, none, some "Director message 7: preview delivery uncertain after session removal\n")
     expectExact s!"launch {label}: commit session removal and clear the head"
-      (commits result, result.storage.sessions.isEmpty, result.storage.messages)
+      (cliCommits result, result.storage.sessions.isEmpty, result.storage.messages)
       (["remove Director session"], true, [retired time, successor])
   let failedLaunch := invoke ["launch", "--", "/bin/codex"] { input with fleet := { launch := some {
     launch with sessionRemoval := .error "injected session removal failure" } } }
@@ -298,7 +288,7 @@ private def checkDirectorRetirement : IO Unit := do
     (failedLaunch.exitCode, failedLaunch.missingEvidence, String.fromUTF8? failedLaunch.stderr)
     (0, none, some "Director session cleanup failed: injected session removal failure\n")
   expectExact "launch: failed session removal preserves the bound session and reserved head"
-    (commits failedLaunch, failedLaunch.storage.sessions.map (·.fleet), failedLaunch.storage.messages)
+    (cliCommits failedLaunch, failedLaunch.storage.sessions.map (·.fleet), failedLaunch.storage.messages)
     ([], [some 1], rows.messages)
 
   let canonical := Except.ok dbPath
@@ -314,20 +304,20 @@ private def checkDirectorRetirement : IO Unit := do
     delete with finalCommit := .error "injected fleet finalization failure" } } }
   failWithoutOutput "fleet delete: failed commit emits no retirement warning" "injected fleet finalization failure" failedDelete
   expectExact "fleet delete: failed commit preserves the bound session and reserved head"
-    (commits failedDelete, failedDelete.storage.sessions.map (·.fleet), failedDelete.storage.messages)
+    (cliCommits failedDelete, failedDelete.storage.sessions.map (·.fleet), failedDelete.storage.messages)
     ([], [some 1], rows.messages)
   let deleted := invoke args { input with fleet := { delete := some delete } }
   expectExact "fleet delete: committed retirement reports the retired ID"
     (deleted.exitCode, deleted.missingEvidence, String.fromUTF8? deleted.stderr)
     (0, none, some "Director message 7: preview delivery uncertain after fleet deletion\n")
   expectExact "fleet delete: committed retirement detaches the Director and preserves the successor"
-    (commits deleted, deleted.storage.sessions.map (·.fleet), deleted.storage.messages)
+    (cliCommits deleted, deleted.storage.sessions.map (·.fleet), deleted.storage.messages)
     (["fleet deregistration"], [none], [retired reserved, successor])
   let noWorkers := invoke args { input with fleet := { delete := some {
     delete with preflight := .error "multiplexer executable missing" } } }
   expectExact "fleet delete: no concrete workers need multiplexer preflight"
-    (noWorkers.exitCode, noWorkers.missingEvidence, commits noWorkers,
-      (requests noWorkers).any (·.1 == "preflight fleet multiplexer"))
+    (noWorkers.exitCode, noWorkers.missingEvidence, cliCommits noWorkers,
+      (cliRequests noWorkers).any (·.1 == "preflight fleet multiplexer"))
     (0, none, ["fleet deregistration"], false)
   let refreshed := { rows with placements := [{ placement with windowName := some "renamed" }] }
   let staleRetry (atMs : Nat) : Cli.Fleet.DeleteEvidence := { delete with
@@ -336,12 +326,12 @@ private def checkDirectorRetirement : IO Unit := do
     layoutLock := [⟨layout.filename, atMs, .held 11, none⟩] }
   let retried := invoke args { input with fleet := { delete := some (staleRetry 50) } }
   expectExact "fleet delete: a stale acquired identity releases its lock before retrying at 50 ms"
-    (retried.exitCode, retried.missingEvidence, commits retried,
-      (requests retried).filter (fun entry => entry.1 == "wait for fleet placement retry"))
+    (retried.exitCode, retried.missingEvidence, cliCommits retried,
+      (cliRequests retried).filter (fun entry => entry.1 == "wait for fleet placement retry"))
     (0, none, ["fleet deregistration"], [("wait for fleet placement retry", ["50"])])
   let early := invoke args { input with fleet := { delete := some (staleRetry 49) } }
   expectExact "fleet delete: a premature stale retry issues no second flock and commits nothing"
-    (early.completeEvidence, (requests early).countP (·.1 == "flock lock descriptor"), commits early)
+    (early.completeEvidence, (cliRequests early).countP (·.1 == "flock lock descriptor"), cliCommits early)
     (false, 1, [])
   let worker : Storage.PlacementRow :=
     { placement with member := 3, paneId := some "%6" }
@@ -351,7 +341,7 @@ private def checkDirectorRetirement : IO Unit := do
   failWithoutOutput "fleet delete: late placement before finalization blocks retirement"
     "fleet 1 placement or runtime ownership changed during cleanup; fleet was not deleted." late
   expectExact "fleet delete: preserve the new placement and the untouched reserved head"
-    (commits late, late.storage.placements.map (·.paneId), late.storage.messages, late.storage.sessions.map (·.fleet))
+    (cliCommits late, late.storage.placements.map (·.paneId), late.storage.messages, late.storage.sessions.map (·.fleet))
     ([], [some "%5", some "%6"], rows.messages, [some 1])
   let workerLock ← succeed "worker pane lock path"
     (Multiplexer.Lock.path (.pane "tmux" "main" "%6") canonical)
@@ -381,10 +371,10 @@ private def checkDirectorRetirement : IO Unit := do
   failWithoutOutput "fleet delete: preflight failure stops before worker cleanup"
     "multiplexer executable missing" missing
   expectExact "fleet delete: preflight fails once on the Director server before shutdown, recovery or effects"
-    ((requests missing).filter (fun entry => [
+    ((cliRequests missing).filter (fun entry => [
       "preflight fleet multiplexer", "revalidate member before cleanup", "request runner shutdown",
       "recover member run", "multiplexer command"
-      ].contains entry.1), commits missing, missing.storage.placements, missing.storage.messages)
+      ].contains entry.1), cliCommits missing, missing.storage.placements, missing.storage.messages)
     ([("preflight fleet multiplexer", ["1", "tmux", "/tmux"])], [], workerRows.placements, rows.messages)
   let additionalRows := { workerRows with
     members := workerRows.members ++ [⟨4, 1, "late", stamp.stamp, "active"⟩]
@@ -396,20 +386,20 @@ private def checkDirectorRetirement : IO Unit := do
     ("fleet 1 was not deleted: member 3: fleet 1 placement or runtime ownership changed during cleanup; " ++
       "fleet was not deleted. Members already deleted: none.") beforeClose
   expectExact "fleet delete: the additional placement leaves every pane and registry entry intact"
-    (commits beforeClose, beforeClose.storage.placements.map (·.paneId), beforeClose.storage.members.map (·.status),
+    (cliCommits beforeClose, beforeClose.storage.placements.map (·.paneId), beforeClose.storage.members.map (·.status),
       beforeClose.effects.any (fun effect => match effect with | .request "multiplexer command" _ => true | _ => false))
     ([], [some "%5", some "%6", some "%7"], ["active", "active", "active"], false)
   let partiallyDeleted := invoke args { workerInput with fleet := { delete := some deleteWithWorker } }
   failWithoutOutput "fleet delete: failed fleet commit after successful worker cleanup"
     "injected fleet finalization failure" partiallyDeleted
   expectExact "fleet delete: keep committed worker deregistration and roll back Director retirement"
-    (commits partiallyDeleted, partiallyDeleted.storage.members.map (·.status),
+    (cliCommits partiallyDeleted, partiallyDeleted.storage.members.map (·.status),
       partiallyDeleted.storage.placements.map (·.paneId))
     (["member deregistration"], ["active", "deregistered"], [some "%5"])
   expectExact "fleet delete: rollback preserves the Director binding and pending messages"
     (partiallyDeleted.storage.sessions.map (·.fleet), partiallyDeleted.storage.messages) ([some 1], rows.messages)
   expectExact "fleet delete: one preflight pins the Director server for worker close and layout restoration"
-    ((requests partiallyDeleted).filter (fun entry =>
+    ((cliRequests partiallyDeleted).filter (fun entry =>
       entry.1 == "preflight fleet multiplexer" || entry.1 == "multiplexer command"))
     [("preflight fleet multiplexer", ["1", "tmux", "/tmux"]),
       ("multiplexer command", closeContext), ("multiplexer command", closeArgv), ("multiplexer command", contextArgv),
@@ -420,7 +410,7 @@ private def checkDirectorRetirement : IO Unit := do
     deleteWithWorker with cleanup := [(3, { cleanup with
       restore := [observe contextArgv "main|@1|%5\n".toUTF8, failedRestore] })] } } }
   expectExact "fleet delete: partial failure emits the restoration warning after restoring the signal mask"
-    (warned.exitCode, warned.missingEvidence, commits warned, warned.effects.filterMap fun effect =>
+    (warned.exitCode, warned.missingEvidence, cliCommits warned, warned.effects.filterMap fun effect =>
       match effect with
       | .request "restore termination signal mask" _ => some "restore mask"
       | .stderr bytes =>
@@ -437,11 +427,11 @@ private def checkDirectorRetirement : IO Unit := do
   let interrupted := invoke args { workerInput with fleet := { delete := some {
     deleteWithWorker with deferredSignals := [.term], rounds := [⟨.unchanged, busyLocks⟩] } } }
   expectExact "fleet delete: SIGTERM waits while acquiring the second pane lock"
-    (interrupted.exitCode, interrupted.missingEvidence, interrupted.stdout.data, commits interrupted)
+    (interrupted.exitCode, interrupted.missingEvidence, interrupted.stdout.data, cliCommits interrupted)
     (143, none, #[], [])
   let .held firstFd := first.result | throw <| IO.userError "fleet delete: expected a held pane lock"
   expectExact "fleet delete: close failed acquisitions and the first pane lock before restoring SIGTERM"
-    ((requests interrupted).filter (fun entry => ["defer termination signals", "flock lock descriptor",
+    ((cliRequests interrupted).filter (fun entry => ["defer termination signals", "flock lock descriptor",
       "wait for pane lock retry", "close lock descriptor", "restore termination signal mask",
       "deliver deferred signal"].contains entry.1))
     [("defer termination signals", ["SIGINT", "SIGTERM", "SIGHUP"]),
@@ -480,7 +470,7 @@ private def checkWalSnapshot : IO Unit := do
   failWithoutOutput "message show: the committed WAL snapshot determines compatibility"
     "database format is incompatible at '/r3/cafleet.db'; choose an empty database path and run 'cafleet setup'." result
   expectExact "message show: read-only source access and bounded private snapshot retry"
-    (requests result)
+    (cliRequests result)
     [("inspect database", [dbPath]), ("open database for read-only preflight", [dbPath]),
       ("configure database connection", [dbPath, "read-only existing", "foreign_keys=ON", "busy_timeout=5000"]),
       ("lock database main file shared", [dbPath, "5000"]),
@@ -493,14 +483,14 @@ private def checkWalSnapshot : IO Unit := do
       ("bound database wait", [dbPath, "4990"]),
       ("restore database busy timeout", [dbPath, "5000"]),
       ("remove private database snapshot directory", [])]
-  expectExact "message show: incompatible preflight records no commit" (commits result) []
+  expectExact "message show: incompatible preflight records no commit" (cliCommits result) []
 
 #eval checkWalSnapshot
 
 private def setupArgs (agent : String) : List String := ["setup", "--coding-agent", agent]
 
 private def setupPhases (result : Cli.Transition) : List String :=
-  (requests result).map Prod.fst |>.filter (fun name => ["begin setup transaction", "classify locked setup database",
+  (cliRequests result).map Prod.fst |>.filter (fun name => ["begin setup transaction", "classify locked setup database",
     "initialize database schema", "insert database version", "validate setup candidate",
     "commit setup transaction", "roll back setup transaction", "revalidate database schema"].contains name)
 
@@ -508,7 +498,7 @@ private def checkSetupTransaction : IO Unit := do
   let observed := { currentDatabase with preflight := emptyFile, opened := emptyFile }
   let first := invoke (setupArgs "claude") (host { observed with initialization := some { locked := emptyFile } })
   expectExact "setup: first caller creates schema only inside the immediate transaction"
-    (first.exitCode, first.missingEvidence, commits first, setupPhases first)
+    (first.exitCode, first.missingEvidence, cliCommits first, setupPhases first)
     (0, none, ["setup schema"], ["begin setup transaction", "classify locked setup database", "initialize database schema",
       "insert database version", "validate setup candidate", "commit setup transaction", "revalidate database schema"])
   let some (path, committed) := first.initializedDatabase
@@ -519,7 +509,7 @@ private def checkSetupTransaction : IO Unit := do
   | .error cause => throw <| IO.userError s!"setup: committed schema could not be read: {repr cause}"
   let second := invoke (setupArgs "claude") (host { observed with initialization := some { locked := committed } })
   expectExact "setup: second caller sees the first caller's commit under the lock"
-    (second.exitCode, second.missingEvidence, commits second, setupPhases second, second.initializedDatabase.isNone)
+    (second.exitCode, second.missingEvidence, cliCommits second, setupPhases second, second.initializedDatabase.isNone)
     (0, none, [], ["begin setup transaction", "classify locked setup database", "roll back setup transaction",
       "revalidate database schema"], true)
   expectExact "setup: serialized callers report different outcomes"
@@ -537,14 +527,14 @@ private def checkSetupTransaction : IO Unit := do
     let failed := invoke (setupArgs "claude") (host { observed with initialization := some evidence })
     failWithoutOutput s!"setup: {label} failure" "database initialization failed: disk full" failed
     expectExact s!"setup: {label} failure rolls back without committing"
-      (setupPhases failed, commits failed, failed.initializedDatabase.isNone) (phases, [], true)
+      (setupPhases failed, cliCommits failed, failed.initializedDatabase.isNone) (phases, [], true)
     expectExact s!"setup: {label} failure leaves installation untouched"
       (failed.effects.any fun | .setup _ => true | _ => false) false
   let invalid := invoke (setupArgs "claude") (host { observed with initialized := foreignFile })
   failWithoutOutput "setup: invalid installed schema fails before commit"
     "database format is incompatible at '/r3/cafleet.db'; choose an empty database path and run 'cafleet setup'." invalid
   expectExact "setup: incompatible revalidation preserves no durable schema write"
-    (setupPhases invalid, commits invalid, invalid.initializedDatabase.isNone)
+    (setupPhases invalid, cliCommits invalid, invalid.initializedDatabase.isNone)
     (["begin setup transaction", "classify locked setup database", "initialize database schema", "insert database version",
       "validate setup candidate", "roll back setup transaction"], [], true)
   let failedRead : Storage.FileObservation := .failure (.sqlite "live setup read failed")
@@ -554,7 +544,7 @@ private def checkSetupTransaction : IO Unit := do
     let result := invoke (setupArgs "claude") (host { database with liveRead := some failedRead })
     failWithoutOutput s!"setup: live verification {label}" "database error: live setup read failed" result
     expectExact s!"setup: live verification {label} preserves the durable outcome"
-      (commits result, result.initializedDatabase.map Prod.fst, (setupPhases result).getLast?, result.stdoutAttempts)
+      (cliCommits result, result.initializedDatabase.map Prod.fst, (setupPhases result).getLast?, result.stdoutAttempts)
       (expectedCommits, durable, some "revalidate database schema", 0)
     expectExact s!"setup: live verification {label} stops before asset installation"
       (result.effects.any fun | .setup _ => true | _ => false) false

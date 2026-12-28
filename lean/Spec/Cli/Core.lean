@@ -373,6 +373,3 @@ attribute [spec_entry] settings openInvocation requireDirector prepareDispatch m
   setupCommand rejectSyntax
 
 end Cli
-
-attribute [guide_entry] Cli.settings Cli.rejectSyntax Cli.requireDirector Cli.prepareDispatch
-  Cli.setupCommand Cli.openInvocation Cli.initializeSetup Cli.messageCommand Cli.readPublicMessage

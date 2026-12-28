@@ -31,16 +31,14 @@ private def propose (before : Runner.State) (turn : Turn) : Proposal := Id.run d
       ordinaryBlocksPreview state then return {}
   let (entered, _, consumesTurn) := serviceEnter state turn prepared.due prepared.editor
   if consumesTurn then return {}
-  let notificationOwns := entered.notification.isSome || entered.occupied.isSome || entered.frozen.isSome
-  let state := (serviceOrdinary entered turn prepared.editor notificationOwns).1
-  if state.processLost || ordinaryBlocksPreview state ||
-      state.notification.isSome || state.occupied.isSome || state.frozen.isSome ||
-      state.ordinaryBarrier.isSome || Runner.ordinaryOwns state || !state.owns turn || !state.directorBound then
+  let state := (serviceOrdinary entered turn prepared.editor entered.notificationOwns).1
+  if state.processLost || state.notificationOwns ||
+      !freshStageEligible state prepared.due prepared.released || !state.owns turn || !state.directorBound then
     return {}
   if state.scenario.role == .director && state.scenario.backend == .codex &&
       !prepared.editor.frame.bracketedPaste then return {}
   let some row := head state | return {}
-  if !prepared.editor.emptyChat || !(prepared.due.regular || prepared.released) then return {}
+  if !prepared.editor.emptyChat then return {}
   let admission := some (state, prepared.editor, row)
   if !requestDrainReady state turn then
     return { view := { decision := .held }, admission }
@@ -204,6 +202,3 @@ theorem runWithTrace_plan (state : Runner.State) (turns : List (Runner.Turn Ã— Î
   simp [Runner.check, same, traced, visible, status, Bind.bind, Except.bind, Pure.pure, Except.pure]
 
 end Runner.Planning
-
-attribute [guide_entry] Runner.Planning.run Runner.Planning.run_runner Runner.Planning.Reachable
-  Runner.Planning.evaluate Runner.Planning.Trace

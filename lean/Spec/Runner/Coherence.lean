@@ -704,7 +704,7 @@ theorem mandatory_coherent_of_pending (prepared : PreparedInbox) (turn : Turn) (
     have enteredCoherent : ReservationCoherent entered := entering.coherent consistent
     split
     · exact enteredCoherent
-    let owns := entered.notification.isSome || entered.occupied.isSome || entered.frozen.isSome
+    let owns := entered.notificationOwns
     let served := (serviceOrdinary entered turn editor owns).1
     have fields := entering.trans (ordinary_fields entered turn editor owns)
     have servedCoherent : ReservationCoherent served := fields.coherent consistent
@@ -767,5 +767,3 @@ private theorem finish_prepared_coherent (before state : State) (turn : Turn) (d
     · simp [step, evaluate, allowed] at advanced
 
 end Runner
-
-attribute [guide_entry] Runner.resolve_literal_coherent Runner.Reachable.reservation_coherent

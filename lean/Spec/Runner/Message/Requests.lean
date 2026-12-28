@@ -211,22 +211,6 @@ theorem foldl_lateReply_unawaited (turn : Turn) (allow : Bool) (replies : List R
     simpa only [List.foldl_cons, lateReply_unawaited initial.1 turn reply allow (fresh reply (by simp)),
       List.append_nil] using ih (fun later member => fresh later (by simp [member]))
 
-theorem request_outstanding_literal (state : State) (turn : Turn) (write : WriteRequest)
-    (active : Notification)
-    (checked : ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)
-    (frontier : state.authorityFrontier) (reservation : checked.reservation = active.reservation)
-    (rows : checked.rows = state.queued) (issued : active.write.request turn.now = some write)
-    (outstanding : (request state turn (.ptyWrite write) (some checked)).response = .outstanding) :
-    let sent := request state turn (.ptyWrite write) (some checked)
-    (sent.id, .ptyWrite write) ∈ sent.state.awaiting ∧ sent.state.literalAuthority sent.id active ∧
-      sent.id.invocation = state.requestChannel ∧ write.target = active.write.target ∧
-      write.stage = .literal ∧ write.attempt = active.write.attempt := by
-  obtain ⟨target, stage, attempt, _, _⟩ := ActiveWrite.request_matches issued
-  refine ⟨?_, request_literalAuthority state turn write active checked frontier reservation rows,
-    rfl, target, stage, attempt⟩
-  rw [request_awaiting state turn (.ptyWrite write) (some checked) outstanding]
-  simp [request]
-
 theorem notificationEcho_preserves (state : State) (active next : Notification) (echoChecked : Bool)
     (checked : (if echoChecked then some active else do
       let echoed ← active.echoedPrefix state
@@ -240,78 +224,6 @@ theorem notificationEcho_preserves (state : State) (active next : Notification) 
     obtain ⟨echoed, _, same⟩ := Option.bind_eq_some_iff.mp checked
     cases same
     exact ⟨rfl, rfl, rfl, rfl⟩
-
-theorem advanceNotification_issued (state : State) (turn : Turn) (active : Notification)
-    (echoChecked : Bool) (checkedActive : Notification) (write : WriteRequest)
-    (clear : state.awaiting.any (fun entry => match entry.2 with
-      | .ptyWrite prior => prior.target == active.write.target
-      | _ => false) = false)
-    (verified : turn.owner = .verified state.scenario.owner)
-    (unfenced : state.fenced = false)
-    (bound : state.directorBound = true) (locked : turn.paneLocked = true)
-    (qualified : requestDrainReady state turn = true)
-    (validated : Queue.validate state.queued active.reservation = .ok ())
-    (checked : (if echoChecked then some active else do
-      let echoed ← active.echoedPrefix state
-      return { active with echoed }) = some checkedActive)
-    (issued : checkedActive.write.request turn.now = some write) :
-    let preview : ValidatedPreview state.scenario.owner turn.owner turn.paneLocked :=
-      ⟨active.reservation, state.queued, state.queueSnapshot, validated, verified, locked⟩
-    let stamped := if checkedActive.attemptedAt.isSome then checkedActive
-      else { checkedActive with attemptedAt := some turn.previewAttemptStamp }
-    let attemptEvidence := stamped.attemptedAt.map fun attemptedAt =>
-      (⟨stamped.reservation, attemptedAt⟩ : Queue.Attempt)
-    let issuing := { state with notification := some stamped, attemptEvidence }
-    let sent := request issuing turn (.ptyWrite write) (some preview)
-    advanceNotification state turn active echoChecked =
-      if sent.response == .processLost then
-        (abandonOutstandingStep turn sent.state (sent.id, .ptyWrite write), [sent.effect])
-      else
-        match writeResult sent.response with
-        | none => (sent.state, [sent.effect])
-        | some result =>
-          let (next, effects) := resolveNotificationWrite sent.state turn stamped sent.id write result
-          (next, sent.effect :: effects) := by
-  intro preview stamped attemptEvidence issuing sent
-  have owns : state.owns turn = true := by simp [State.owns, verified, unfenced]
-  simp only [advanceNotification, Id.run]
-  split
-  · rename_i blocked
-    exact False.elim (Bool.noConfusion (clear.symm.trans blocked))
-  · simp only [owns, bound, locked, Bool.not_true, Bool.false_or, Bool.false_eq_true, ↓reduceDIte]
-    split
-    · rename_i rejected
-      change (!requestDrainReady state turn) = true at rejected
-      simp [qualified] at rejected
-    · split
-      next cause rejected => rw [validated] at rejected; contradiction
-      next accepted =>
-        cases echoChecked
-        · let continuation : Option Notification := do
-            let echoed ← active.echoedPrefix state
-            return { active with echoed }
-          change continuation = some checkedActive at checked
-          dsimp only [continuation, bind, pure] at checked
-          dsimp only [bind, pure, Id.instMonad]
-          simp only [Bool.false_eq_true, ↓reduceIte]
-          erw [checked]
-          dsimp only
-          erw [issued]
-          dsimp only
-          by_cases lost : (sent.response == .processLost) = true
-          · simp [lost, sent, issuing, attemptEvidence, stamped, preview] at *
-          · cases h : writeResult sent.response <;>
-              simp [lost, h, sent, issuing, attemptEvidence, stamped, preview] at *
-        · have selected : active = checkedActive := Option.some.inj checked
-          subst checkedActive
-          dsimp only [bind, pure, Id.instMonad]
-          simp only [↓reduceIte]
-          erw [issued]
-          dsimp only
-          by_cases lost : (sent.response == .processLost) = true
-          · simp [lost, sent, issuing, attemptEvidence, stamped, preview] at *
-          · cases h : writeResult sent.response <;>
-              simp [lost, h, sent, issuing, attemptEvidence, stamped, preview] at *
 
 theorem messageAttemptSeen_reissue (notificationDestination : MessageTarget) (writes : List WriteRecord)
     (first next : WriteRecord) (channel : next.requestId.invocation = first.requestId.invocation)
@@ -392,5 +304,3 @@ theorem messageAttemptSeen_fresh (notificationDestination : MessageTarget) (writ
   exact (Nat.ne_of_lt older) (congrArg Prod.snd identity)
 
 end Runner
-
-attribute [guide_entry] Runner.State.literalAuthority

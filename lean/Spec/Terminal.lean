@@ -1,4 +1,4 @@
-import Spec.Guide
+import Spec.Entries
 
 namespace Terminal
 
@@ -39,6 +39,7 @@ structure Snapshot where
   bracketedPaste : Bool
   screenSeq : Nat
   cursorVisible : Bool := true
+  synchronizedOutput : Bool := false
   deriving Inhabited, BEq, Repr
 
 def validCell (rows cols row col : Nat) : Bool :=
@@ -127,6 +128,7 @@ structure State where
   private parser : Parser := .ground
   private seq : Nat := 0
   private cursorVisible : Bool := true
+  private synchronizedOutput : Bool := false
 
 private def blankRow (cols : Nat) : Row := ⟨Array.replicate cols {}, false⟩
 
@@ -159,7 +161,8 @@ def snapshot (state : State) : Snapshot :=
   let buffer := active state
   { rows := state.rows, cols := state.cols, grid := buffer.grid
     cursor := (buffer.cursor.row, buffer.cursor.col), alternateScreen := state.usingAlternate
-    bracketedPaste := state.paste, screenSeq := state.seq, cursorVisible := state.cursorVisible }
+    bracketedPaste := state.paste, screenSeq := state.seq, cursorVisible := state.cursorVisible
+    synchronizedOutput := state.synchronizedOutput }
 
 private def updateRow (state : State) (row : Nat) (f : Row → Row) : State :=
   edit state fun buffer => { buffer with grid := buffer.grid.modify row f }
@@ -610,6 +613,7 @@ private def decMode (state : State) (set : Bool) (mode : List Nat) : State :=
     if set then { save state with alternate := freshBuffer state.rows state.cols, usingAlternate := true }
     else restore { state with usingAlternate := false }
   | [2004] => { state with paste := set }
+  | [2026] => { state with synchronizedOutput := set }
   | _ => state
 
 private def csiDispatch (state : State) (marker final : Nat) (params : Array (List Nat)) : State :=
@@ -778,8 +782,3 @@ attribute [spec_entry] validCell cell validCell_iff cell_at_pending_wrap pending
   logicalLines scalarWidth resize feed feedFinal feedFinal_eq
 
 end Terminal
-
-attribute [guide_entry] Terminal.initial Terminal.feed Terminal.snapshot Terminal.validCell
-  Terminal.cell Terminal.validCell_iff Terminal.feedFinal Terminal.feedFinal_eq Terminal.scalarWidth
-  Terminal.pendingWrap Terminal.pendingWrap_at_last_column Terminal.resize Terminal.rowText
-  Terminal.rowWrapped Terminal.logicalLines

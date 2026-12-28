@@ -1159,14 +1159,6 @@ private def checkPendingBeginShutdown (committed : Bool) : IO Unit := do
       .request ⟨pending.requestChannel, pending.occurrence + 1⟩ headSettle, report head,
       .request ⟨pending.requestChannel, pending.occurrence + 2⟩ tailSettle, report follower, .exit 0]
 
-private def approvalAndComposer (draft : String) : List UInt8 :=
-  let border := String.ofList (List.replicate 120 '─')
-  ("\x1b[?1049h\x1b[2J\x1b[20;1H  Would you like to run the following command?\r\n" ++
-    "  Environment: local\r\n  Reason: fixture\r\n  $ echo fixture\r\n\r\n\r\n" ++
-    "› 1. Yes, proceed (y)\r\n  3. No, and tell Codex what to do differently (esc)\r\n" ++
-    "  Press enter to confirm or esc to cancel" ++
-    s!"\x1b[36;1H{border}\r\n\x1b[1m›\x1b[0m {draft}\r\n{border}\r\n  GPT-6\x1b[26;1H").toUTF8.data.toList
-
 private def checkMeasuredInteraction : IO Unit := do
   let fixture := Runner.VerifiedSubmit.scenarioCase .prompt .accepted
   let proposal ← fixtureItem fixture.turns 0
@@ -1184,7 +1176,7 @@ private def checkMeasuredInteraction : IO Unit := do
       ("candidate before debounce", "", 99, false),
       ("new measured interaction with a cleared editor", "", 100, true),
       ("new measured interaction with a retained literal", "echo test259", 100, false)] do
-    let frame := approvalAndComposer draft
+    let frame := approvalScreen false draft
     let first := observedFrame submitted template firstTick frame
     let (candidate, before) ← succeed label (Runner.evaluate submitted first)
     expectExact s!"{label}: candidate cannot publish" (publications before) []
@@ -1198,11 +1190,14 @@ private def checkMeasuredInteraction : IO Unit := do
     expectExact s!"{label}: only confirmed storage publishes" (publications emitted).length
       (if confirms then 1 else 0)
     if confirms then
+      let id : RequestId := ⟨candidate.requestChannel, candidate.occurrence⟩
+      let entry ← fixtureItem candidate.input.entries 0
+      expectExact "confirmed approval records and publishes the exact accepted receipt"
+        emitted [.forwardedOutput frame, .request id record, .inputResult entry.key .accepted none metadata]
       let some (episode, rule) := Detector.measuredInteraction after.interactionEpisodes
         | throw <| IO.userError "the positive fixture must measure an interaction"
       expectExact "the measured replacement is the Codex approval rule" rule "codex-exec-approval"
-      let suspended ← fixtureItem candidate.input.entries 0
-      let some verification := suspended.verification
+      let some verification := entry.verification
         | throw <| IO.userError "the measured replacement requires a pending submission verification"
       let context : InputService.Context := {
         scenario := after.scenario, snapshot := Terminal.snapshot after.terminal,
@@ -1210,9 +1205,9 @@ private def checkMeasuredInteraction : IO Unit := do
         notificationOccupied := false, synchronized := true, manualPending := false, fenced := false,
         drainedChildOutput := true, measuredInteraction := some (episode, rule) }
       expectExact "the same fresh measured frame can confirm a newer interaction"
-        (InputService.verifyMeasuredInteraction context suspended.payload verification none next.now next.now) true
+        (InputService.verifyMeasuredInteraction context entry.payload verification none next.now next.now) true
       expectExact "an episode already open at submission cannot confirm"
-        (InputService.verifyMeasuredInteraction context suspended.payload verification (some episode) next.now next.now) false
+        (InputService.verifyMeasuredInteraction context entry.payload verification (some episode) next.now next.now) false
 
 private def checkVerifiedCommitCutoff : IO Unit := do
   let fixture := Runner.VerifiedSubmit.scenarioCase .prompt .accepted

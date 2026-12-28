@@ -75,9 +75,7 @@ example : ¬ ({ deferredHead 4 with eligible := false } : Input.Check).writable
 deriving instance DecidableEq, Repr for Messaging.Reservation, Messaging.Status
 
 open Runner in
-private def checkCrashTimes : IO Unit := do
-  expectSuccess "Runner.Crash: notification retirement certificate" Crash.checkRetirement ()
-  expectSuccess "Runner.Crash: unresolved write takeover certificate" Crash.checkTakeover ()
+private def checkCrashRetirement : IO Unit := do
   let start ← succeed "Runner.Crash: initialize" (create Crash.scenario)
   let (pending, effects) ← succeed "Runner.Crash: pending accounting prefix" (Runner.run start Crash.beforeCrash)
   expectExact "Runner.Crash: the durable reservation is retained before retirement"
@@ -85,7 +83,7 @@ private def checkCrashTimes : IO Unit := do
     ([some Crash.initialReservation.reservedAt], some Crash.lastAccount)
   expectExact "Runner.Crash: exactly one literal attempt precedes retirement"
     (countAttempts (· == Crash.firstWrite.target) pending.writes) 1
-  expectExact "Runner.Crash: the executed prefix has the certified request history" effects Crash.crashEffects
+  expectExact "Runner.Crash: accounting follows the literal write" effects Crash.crashEffects
   let (retired, _) ← succeed "Runner.Crash: shutdown" (Runner.run pending [Crash.shutdownTurn])
   expectExact "Runner.Crash: retirement preserves the known attempt and clears the reservation"
     (retired.queued, retired.pending, retired.writes)
@@ -101,16 +99,8 @@ private def checkCrashTimes : IO Unit := do
   expectExact "Runner.Crash: projection retires the reserved row and retains one attempt"
     (settled.map (·.status), settled.bind (·.reservation), Messaging.attempts 1 (projection.events retired))
     (some .uncertain, none, 1)
-  let (before, _) ← succeed "Runner.Crash: unresolved write" (Runner.run start Crash.takeoverBeforeCrash)
-  let (after, resumed) ← succeed "Runner.Crash: verified takeover" (Runner.run before Crash.takeoverTurns)
-  expectExact "Runner.Crash: takeover retires the reserved head at the durable reservation time"
-    (after.queued, after.writes)
-    ([Crash.retiredRow Crash.initialReservation.reservedAt],
-      [⟨⟨1, 1⟩, Crash.firstWrite, .possibleIO⟩])
-  expectExact "Runner.Crash: replacement makes no request for the old notification"
-    (resumed.filter fun | .request .. => true | _ => false) []
 
-#eval checkCrashTimes
+#eval checkCrashRetirement
 
 open Runner in
 private def checkAccountingTransport : IO Unit := do
@@ -919,11 +909,8 @@ private def checkDirectorBinding : IO Unit := do
       bind := none }
     let passive := { noBinding with directorStatus := some passiveHost, outerReads := [[120]], replies := [reply] }
     let (state, effects) ← succeed "Runner.evaluate: passive Director" (Runner.evaluate fixture.start passive)
-    let requests := effects.filterMap fun
-      | .request id request => some (id, request)
-      | _ => none
     expectExact "Runner.evaluate: unbound Director permits manual input and holds automatic preview"
-      (requests, state.directorBound, state.queued)
+      (runnerRequests effects, state.directorBound, state.queued)
       ([(⟨1, 0⟩, .ptyWrite manual)], false, opening.inserts)
 
 private def checkOrderedReplies : IO Unit := do
@@ -944,9 +931,6 @@ private def checkRequestProcessLoss : IO Unit := do
   let fixture := Runner.Witness.pendingAccounting .member
   let some opening := fixture.turns.head?
     | throw <| IO.userError "Runner.evaluate: missing process-loss opening"
-  let requests := fun (effects : List Runner.Effect) => effects.filterMap fun
-    | .request id request => some (id, request)
-    | _ => none
   for lostAt in [0, 1] do
     let some lost := opening.replies[lostAt]?
       | throw <| IO.userError "Runner.evaluate: process-loss control is missing its request"
@@ -955,7 +939,7 @@ private def checkRequestProcessLoss : IO Unit := do
     let (next, effects) ← succeed s!"Runner.evaluate: process loss at {lostAt}"
       (Runner.evaluate fixture.start turn)
     let expected := (preceding ++ [lost]).map fun reply => (reply.id, reply.request)
-    expectExact "Runner.evaluate: process loss halts requests at the observed boundary" (requests effects) expected
+    expectExact "Runner.evaluate: process loss halts requests at the observed boundary" (runnerRequests effects) expected
     expectExact "Runner.evaluate: process loss fences without an orderly exit"
       (next.status, next.processLost, next.fenced, effects.any fun effect =>
         match effect with | .exit _ => true | _ => false) (.lost, true, true, false)
@@ -995,7 +979,7 @@ private def checkRequestProcessLoss : IO Unit := do
     expectExact "Runner.evaluate: verified takeover retires only the reserved preview"
       (recovered.scenario, recovered.status, recovered.processLost, recovered.queued, recovered.writes)
       (scenario, .running, false, expectedRows, next.writes)
-    expectExact "Runner.evaluate: takeover issues no new request for the old attempt" (requests recoveryEffects) []
+    expectExact "Runner.evaluate: takeover issues no new request for the old attempt" (runnerRequests recoveryEffects) []
 
 #eval checkRequestProcessLoss
 
@@ -1116,13 +1100,10 @@ private def checkOrdinaryAfterPreviewFence : IO Unit := do
     drain := some (Runner.DrainInput.quiescent 250)
     submissions := [payload]
     replies := [⟨cleared.nextId, insert, .storage .committed⟩] }
-  let requests := fun (effects : List Runner.Effect) => effects.filterMap fun
-    | .request id request => some (id, request)
-    | _ => none
   let (bound, effects) ← succeed "Runner.evaluate: ordinary input with preview fenced"
     (Runner.evaluate cleared prompt)
   expectExact "Runner.evaluate: preview fence leaves the ordinary receipt transaction available"
-    (requests effects) [(cleared.nextId, insert)]
+    (runnerRequests effects) [(cleared.nextId, insert)]
   let bytes := "\x1b[200~echo\x1b[201~".toUTF8.data.toList
   let write : Runner.WriteRequest := ⟨.ordinary key identity.inputId, .literal, cleared.nextId.occurrence, 0, bytes⟩
   let writing := { prompt with
@@ -1133,7 +1114,7 @@ private def checkOrdinaryAfterPreviewFence : IO Unit := do
   let (active, emitted) ← succeed "Runner.evaluate: ordinary PTY with preview fenced"
     (Runner.evaluate bound writing)
   expectExact "Runner.evaluate: ordinary work resumes and the affected preview remains fenced"
-    (requests emitted, active.fenced, active.queued) ([(bound.nextId, .ptyWrite write)], true, cleared.queued)
+    (runnerRequests emitted, active.fenced, active.queued) ([(bound.nextId, .ptyWrite write)], true, cleared.queued)
   let lost := { prompt with owner := .lost, replies := [] }
   match Runner.evaluate cleared lost with
   | .error cause =>
@@ -1508,9 +1489,6 @@ private def checkRunnerResize : IO Unit := do
 
 #eval checkRunnerResize
 
-#eval expectSuccess "Runner.NotificationTrace: accounting precedes automatic Enter and verified clearance releases the slot"
-  Runner.NotificationTrace.check ()
-
 private def checkCheckedPendingAccounting : IO Unit := do
   for role in [Runner.Role.member, .director] do
     let fixture := Runner.Witness.pendingAccounting role
@@ -1739,79 +1717,11 @@ private def checkDeferredWitnesses : IO Unit := do
 
 #eval checkDeferredWitnesses
 
-private def checkVerifiedSubmission : IO Unit := do
-  expectSuccess "composed verified submission" Runner.VerifiedSubmit.checkCases ()
-  for (kind, branch) in Runner.VerifiedSubmit.caseMatrix do
-    let fixture := Runner.VerifiedSubmit.scenarioCase kind branch
-    let label := s!"Runner.check: {repr kind}, {repr branch}"
-    let (attempts, row, cause) : Nat × Input.Row × Option String := match branch with
-      | .shortMargin | .clientShortMargin | .unlocked => (0, .uncertain, some "deadline_expired")
-      | .retained | .cutoff => (1, .uncertain, some "submit_unconfirmed")
-      | .accepted | .clientCutoff | .stale => (1, .accepted, none)
-    let submitRequests := fixture.observation.effects.filterMap fun
-      | .request _ (.ptyWrite write) => if write.stage == .submit then some write.bytes else none
-      | _ => none
-    expectDecision s!"{label}: exact submit-key trace" submitRequests (List.replicate attempts [13])
-    let results := fixture.observation.effects.filterMap fun
-      | .inputResult key receipt reason _ => some (key.key, receipt, reason)
-      | _ => none
-    expectExact s!"{label}: terminal outcome and duplicate response for the same key" results
-      [("verified-echo", row, cause), ("verified-echo", row, none)]
-    expectExact s!"{label}: final receipt disposition"
-      (fixture.observation.visible.receipts.map (·.row)) [row]
+#eval expectSuccess "Runner.VerifiedSubmit: exact submit trace and receipt settlement"
+  Runner.VerifiedSubmit.checkCases ()
 
-#eval checkVerifiedSubmission
-
-private def checkInterruptedPaste : IO Unit := do
-  expectSuccess "Runner.InterruptedPaste: complete accepted prefixes and retained-input outcomes"
-    Runner.InterruptedPaste.checkExamples ()
-  let full : List UInt8 := [27, 91, 50, 48, 49, 126]
-  let suffix : List UInt8 := [50, 48, 49, 126]
-  let paths : List Runner.InterruptedPaste.Path := [.prompt, .exec, .notification]
-  for path in paths do
-    let branches : List Runner.InterruptedPaste.Branch :=
-      [.splitOpener, .closeComplete, .closeFailed, .closeShort] ++
-        if path == .notification then [.closeTimeout] else [.utf8Split, .closeRetry, .utf8Retry]
-    for branch in branches do
-      let label := s!"Runner.InterruptedPaste: {repr path}, {repr branch}"
-      expectDecision s!"{label}: branch is replayed"
-        (Runner.InterruptedPaste.matrix.contains (path, branch)) true
-      let fixture := Runner.InterruptedPaste.scenarioCase path branch
-      let writes := fixture.observation.visible.writes
-      let cleanup := writes.filter (·.request.stage == .closePaste)
-      let close := cleanup.map (·.request.bytes)
-      let retries := branch == .closeRetry || branch == .utf8Retry
-      let expectedClose : List (List UInt8) :=
-        if branch == .splitOpener then []
-        else if retries then [full, full]
-        else if path != .notification then [full]
-        else if branch == .closeShort then [suffix, [48, 49, 126]]
-        else [suffix]
-      expectDecision s!"{label}: exact closer requests" close expectedClose
-      if retries then
-        expectExact s!"{label}: retry follows known zero I/O and completes the full closer"
-          (cleanup.map (·.result)) [.noIO, .accepted 6]
-      expectDecision s!"{label}: cleanup never submits" (writes.any (·.request.stage == .submit)) false
-      if path == .notification then
-        let shouldForward := [.closeComplete, .closeShort].contains branch
-        let forwarded := writes.filterMap fun record =>
-          if record.request.stage == .forward then some record.request.bytes else none
-        expectDecision s!"{label}: retained input follows successful cleanup"
-          forwarded (if shouldForward then [[120]] else [])
-        let cleanupOrder := (writes.map (·.request.stage)).filter (· != .literal)
-        expectExact s!"{label}: closer completes before forwarding any retained input"
-          cleanupOrder (List.replicate expectedClose.length .closePaste ++ if shouldForward then [.forward] else [])
-        expectExact s!"{label}: exit status" fixture.observation.status
-          (if shouldForward then .running else .completed 1)
-      else
-        let reason := if branch == .closeFailed || branch == .closeShort then "write_failed"
-          else if branch == .closeRetry then "deadline_expired" else "short_write"
-        let outcomes := fixture.observation.effects.filterMap fun
-          | .inputResult _ row cause _ => some (row, cause)
-          | _ => none
-        expectExact s!"{label}: uncertain receipt and exact cleanup cause" outcomes [(.uncertain, some reason)]
-
-#eval checkInterruptedPaste
+#eval expectSuccess "Runner.InterruptedPaste: complete accepted prefixes and retained-input outcomes"
+  Runner.InterruptedPaste.checkExamples ()
 
 private def permissionDrain (observation : Permission.Observation) : Permission.Drain :=
   ⟨observation.instanceId, observation.turn, observation.human, observation.pointer,

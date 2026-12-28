@@ -425,7 +425,7 @@ private theorem serviceInboxSlots {prepared : PreparedInbox} (safe : Slots prepa
   have enteredSafe : Slots entered := entering.apply safe
   split
   · exact enteredSafe
-  let owns := entered.notification.isSome || entered.occupied.isSome || entered.frozen.isSome
+  let owns := entered.notificationOwns
   let served := (serviceOrdinary entered turn editor owns).1
   have ordinary := ordinaryFrame entered turn editor owns
   have servedSafe : Slots served := ordinary.apply enteredSafe

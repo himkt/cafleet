@@ -167,6 +167,3 @@ theorem Accepts.history {invocation : Runner.Scenario} {initial : State} {turns 
 attribute [spec_entry] Turn State start run run_checked Reachable Reachable.runner replay check Accepts Accepts.history
 
 end Runner.Checked
-
-attribute [guide_entry] Runner.Checked.run Runner.Checked.run_checked Runner.Checked.Reachable
-  Runner.Checked.check Runner.Checked.Accepts

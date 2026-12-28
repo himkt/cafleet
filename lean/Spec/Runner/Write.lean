@@ -133,6 +133,3 @@ attribute [spec_entry] Literal.pin ActiveWrite.request ActiveWrite.advance close
   Closing.request Closing.advance WriteRecord.possiblyEffective countAttempts
 
 end Runner
-
-attribute [guide_entry] Runner.ActiveWrite.request Runner.WriteRecord.possiblyEffective
-  Runner.countAttempts

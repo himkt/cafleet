@@ -805,8 +805,3 @@ attribute [spec_entry] render multiplexerChecks gapExpired
   gather execute
 
 end Cli.Doctor
-
-attribute [guide_entry] Cli.Doctor.execute Cli.Doctor.gather Cli.Doctor.render
-  Cli.Doctor.multiplexerChecks Cli.Doctor.backendChecks
-  Cli.Doctor.parseProbe Cli.Doctor.validateMemberReply Cli.Doctor.memberChecks Cli.Doctor.gapExpired
-  Cli.Doctor.directorChecks

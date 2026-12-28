@@ -436,8 +436,3 @@ attribute [spec_entry] render applicationError parseError finish output doctor m
   doctorDetail shellWord stripCsi stripAnsi quoteText truncateScalars
 
 end Formatting
-
-attribute [guide_entry] Formatting.render Formatting.message Formatting.sentMessage
-  Formatting.truncateScalars Formatting.applicationError Formatting.parseError Formatting.finish
-  Formatting.doctor Formatting.doctorDetail Formatting.shellWord
-  Formatting.stripCsi Formatting.stripAnsi Formatting.quoteText Formatting.output

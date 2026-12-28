@@ -382,6 +382,12 @@ fn auto_check_notice(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
     )
 }
 
+pub(crate) fn auto_check_marker_erased(rule: &str, old: &str, new: &str) -> bool {
+    rule == "claude-auto-check-permission"
+        && old.trim_ascii_end() == " ❯ No"
+        && new.strip_prefix("   ") == old.strip_prefix(" ❯ ")
+}
+
 fn auto_check_permission(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
     let start = native_pattern!(r"^ Bash command\s*$");
     lines.form(

@@ -213,7 +213,3 @@ attribute [spec_entry] DatabaseOptions.select DatabaseOptions.add
   database_duplicate_rejected Command.syntax Command.path
 
 end Cli
-
-attribute [guide_entry] Cli.Command.path Cli.Command.syntax Cli.DatabaseOptions.select
-  Cli.DatabaseOptions.add Cli.database_leaf_precedence Cli.database_group_precedence
-  Cli.database_root_precedence Cli.database_duplicate_rejected

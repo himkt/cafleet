@@ -1029,9 +1029,3 @@ attribute [spec_entry] ancestry linuxProcess linuxNested linuxEntry macParent ma
   discover launchExecutable childStatus attachRelay relay launch create delete listResult execute
 
 end Cli.Fleet
-
-attribute [guide_entry] Cli.Fleet.create Cli.Fleet.attachRelay
-  Cli.Fleet.launchExecutable Cli.Fleet.childStatus Cli.Fleet.relay Cli.Fleet.launch
-  Cli.Fleet.discoverMux Cli.Fleet.observedProcess Cli.Fleet.macLogin Cli.Fleet.macArgv
-  Cli.Fleet.verifyCaller Cli.Fleet.execute Cli.Fleet.discover Cli.Fleet.listResult
-  Cli.Fleet.delete

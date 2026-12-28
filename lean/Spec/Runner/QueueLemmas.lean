@@ -353,5 +353,3 @@ attribute [spec_entry] projected_insert projected_insert_other projected_missing
   complete_projects stop_projects clean_projects validate_append projected_filter projected_same_recipient_rows
 
 end Queue
-
-attribute [guide_entry] Queue.validate_append

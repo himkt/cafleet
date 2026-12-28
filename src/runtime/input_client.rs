@@ -13,25 +13,6 @@ use rusqlite::OptionalExtension;
 use rusqlite::params;
 use std::time::Instant;
 
-pub(crate) struct PreparedSubmission<'a> {
-    pub(crate) request: &'a SubmitInput,
-    expiration: InputExpiration,
-    deadline: Instant,
-}
-impl<'a> PreparedSubmission<'a> {
-    pub(crate) fn new(
-        request: &'a SubmitInput,
-        deadline: Instant,
-        clock: &dyn crate::time::Clock,
-    ) -> Result<Self> {
-        Ok(Self {
-            request,
-            expiration: InputExpiration::capture(deadline, clock)?,
-            deadline,
-        })
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct InputFailure {
     pub(crate) source: CafleetError,
@@ -356,15 +337,6 @@ pub(crate) fn validate_submission_target(
     Ok(())
 }
 
-enum SubmissionPreparation<'a> {
-    History(SubmissionResult),
-    Locked {
-        attempt: PreparedSubmission<'a>,
-        held: PaneLock,
-        deadline: Deadline,
-    },
-}
-
 pub(crate) fn submit_wrapped_input(
     conn: &mut Connection,
     settings: &Settings,
@@ -393,96 +365,34 @@ fn submit_wrapped_input_with_host(
     deadline: Deadline,
     host: &mut impl InputCommandHost,
 ) -> std::result::Result<SubmissionResult, InputFailure> {
-    match prepare_submission_with_host(
-        conn,
-        settings,
-        expected_run,
-        expected_placement,
-        request,
-        deadline,
-        host,
-    )? {
-        SubmissionPreparation::History(result) => Ok(result),
-        SubmissionPreparation::Locked {
-            attempt,
-            held,
-            deadline,
-        } => submit_wrapped_input_under_pane_lock_with_host(
-            conn,
-            settings,
-            expected_run,
-            expected_placement,
-            &held,
-            &attempt,
-            deadline,
-            host,
-        ),
-    }
-}
-
-fn prepare_submission_with_host<'a>(
-    conn: &mut Connection,
-    settings: &Settings,
-    expected_run: &RunRecord,
-    expected_placement: &Placement,
-    request: &'a SubmitInput,
-    deadline: Deadline,
-    host: &mut impl InputCommandHost,
-) -> std::result::Result<SubmissionPreparation<'a>, InputFailure> {
     let clock = host.clock();
+    let deadline = submission_deadline(conn, deadline, clock.as_ref())
+        .map_err(|source| submission_context(expected_run.run_id, request).failure(source))?;
     let identity = PermissionReceiptIdentity::for_run(expected_run);
     let retained = find_submission(conn, &identity, request, deadline, clock.as_ref())?;
     if let Some(result) = retained.as_ref().and_then(historical_submission) {
-        return Ok(SubmissionPreparation::History(result));
+        return Ok(result);
     }
     let mut context = submission_context(expected_run.run_id, request);
     context.input_id = retained.as_ref().map(|input| input.input_id);
-    (|| {
-        let deadline = submission_deadline(conn, deadline, clock.as_ref())?;
+    let (held, expiration) = (|| {
         with_database_budget(conn, deadline, |conn| {
             validate_submission_target(conn, settings, expected_run, expected_placement)
         })?;
-        let attempt = PreparedSubmission::new(request, deadline.instant(), clock.as_ref())?;
+        let expiration = InputExpiration::capture(deadline.instant(), clock.as_ref())?;
         let held = host
             .lock(settings, expected_placement, deadline)?
             .ok_or_else(|| error("pane input remained busy before submission"))?;
         deadline.remaining_at(clock.now())?;
-        Ok(SubmissionPreparation::Locked {
-            attempt,
-            held,
-            deadline,
-        })
+        Ok((held, expiration))
     })()
-    .map_err(|source| context.failure(source))
-}
+    .map_err(|source| context.failure(source))?;
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the approved borrowed submission entry adds its host to the same fixed arguments"
-)]
-pub(crate) fn submit_wrapped_input_under_pane_lock_with_host(
-    conn: &mut Connection,
-    settings: &Settings,
-    expected_run: &RunRecord,
-    expected_placement: &Placement,
-    held: &PaneLock,
-    attempt: &PreparedSubmission<'_>,
-    deadline: Deadline,
-    host: &mut impl InputCommandHost,
-) -> std::result::Result<SubmissionResult, InputFailure> {
-    let clock = host.clock();
-    let deadline = submission_deadline(
-        conn,
-        Deadline::until(deadline.instant().min(attempt.deadline)),
-        clock.as_ref(),
-    )
-    .map_err(|source| submission_context(expected_run.run_id, attempt.request).failure(source))?;
-    let identity = PermissionReceiptIdentity::for_run(expected_run);
-    let retained = find_submission(conn, &identity, attempt.request, deadline, clock.as_ref())?;
+    let retained = find_submission(conn, &identity, request, deadline, clock.as_ref())?;
     if let Some(result) = retained.as_ref().and_then(historical_submission) {
         return Ok(result);
     }
-    let mut context = submission_context(expected_run.run_id, attempt.request);
+    let mut context = submission_context(expected_run.run_id, request);
     context.input_id = retained.as_ref().map(|input| input.input_id);
     let result = (|| {
         deadline.remaining_at(clock.now())?;
@@ -509,25 +419,25 @@ pub(crate) fn submit_wrapped_input_under_pane_lock_with_host(
             tx.commit().map_err(crate::error::CafleetError::from)
         })?;
         let payload = SubmitPayload {
-            operation_key: attempt.request.operation_key.clone(),
-            literal: attempt.request.literal.clone(),
+            operation_key: request.operation_key.clone(),
+            literal: request.literal.clone(),
         };
-        let operation = match attempt.request.input_kind {
+        let operation = match request.input_kind {
             InputKind::Prompt => InputControlOperation::SubmitPrompt(payload),
             InputKind::Exec => InputControlOperation::SubmitExec(payload),
         };
-        let request = control_request(expected_run, &attempt.expiration, operation);
+        let wire_request = control_request(expected_run, &expiration, operation);
         held.validate_binding(&settings.database_url, expected_placement)?;
         deadline.remaining_at(clock.now())?;
         held.release()?;
         let reply = {
             let _span = crate::time::DeferTermination::begin()?;
-            host.exchange(expected_run, &request, deadline.instant())?
+            host.exchange(expected_run, &wire_request, deadline.instant())?
         };
         let InputControlReply::Submission(reply) = reply else {
             return Err(error("ordinary submission requires a submission reply"));
         };
-        let recorded = find_submission(conn, &identity, attempt.request, deadline, clock.as_ref())?;
+        let recorded = find_submission(conn, &identity, request, deadline, clock.as_ref())?;
         context.input_id = recorded.as_ref().map(|input| input.input_id);
         let runner_owned = matches!(
             reply.status,
@@ -1302,7 +1212,7 @@ mod tests {
         ServiceConfiguration, ServiceFixture, ServiceScenario, observation_services,
     };
     use crate::runtime::test_support::write_fixture_bytes;
-    use crate::time::{SystemClock, test_support::TestClock};
+    use crate::time::SystemClock;
     use std::io::Write;
     use std::net::Shutdown;
     use std::time::Duration;
@@ -1880,7 +1790,7 @@ mod tests {
     }
 
     #[test]
-    fn borrowed_history_uses_the_prepared_deadline_before_first_sql() {
+    fn submission_history_respects_the_deadline_and_bypasses_the_busy_pane() {
         let mut case = Case::new();
         let run = &case.fixture.run;
         let conn = &mut case.fixture.conn;
@@ -1891,19 +1801,15 @@ mod tests {
         let held = acquire(&settings.database_url, &placement);
         let mut reads = record_read_budgets(conn, "member_input_operations");
         let now = Instant::now();
-        let deadline = Deadline::new();
         let mut offline = Probe::default();
-        let clock = TestClock::starting_at(now - Duration::from_secs(1));
         let mut submit = |conn: &mut Connection, until| {
-            let attempt = PreparedSubmission::new(&request, until, &clock).unwrap();
-            submit_wrapped_input_under_pane_lock_with_host(
+            submit_wrapped_input_with_host(
                 conn,
                 settings,
                 run,
                 &placement,
-                &held,
-                &attempt,
-                deadline,
+                &request,
+                Deadline::until(until),
                 &mut offline,
             )
         };
@@ -1916,62 +1822,117 @@ mod tests {
         assert_eq!(outcome.status, SubmissionStatus::Uncertain);
         let budgets = reads.take();
         assert!(!budgets.is_empty() && budgets.iter().all(|budget| *budget <= active));
+        held.validate_binding(&settings.database_url, &placement)
+            .unwrap();
     }
 
     #[test]
-    fn borrowed_submission_checks_target_before_releasing_the_lock_for_exchange() {
+    fn submission_uses_a_receipt_accepted_while_acquiring_the_pane() {
+        let mut case = Case::new();
+        let run = &case.fixture.run;
+        let conn = &mut case.fixture.conn;
+        let request = ordinary(run, "settled-during-lock");
+        let receipt = reserve(conn, run, &request);
+        storage::record_input_state(
+            conn,
+            &run.owner(),
+            receipt.input_id,
+            InputState::InProgress,
+            InputState::Ready,
+        )
+        .unwrap();
+        let placement = permission_placement(conn, run).unwrap();
+        let deadline = Deadline::new();
+        let accept = format!(
+            "UPDATE member_input_operations SET state='accepted', delivery_method='profile'
+             WHERE input_id={}",
+            receipt.input_id
+        );
+        let mut host = Probe::live(&case.settings, &placement, deadline.instant());
+        host.after_lock = Some(&accept);
+        host.mock_health(run);
+        let outcome = submit_wrapped_input_with_host(
+            conn,
+            &case.settings,
+            run,
+            &placement,
+            &request,
+            deadline,
+            &mut host,
+        )
+        .unwrap();
+        assert_eq!(outcome.input_id, Some(receipt.input_id));
+        assert_eq!(outcome.status, SubmissionStatus::Accepted);
+        assert!(host.health.is_some() && !host.exchanged);
+    }
+
+    #[test]
+    fn submission_checks_target_and_exchanges_once_when_reply_lock_is_busy() {
         with_input_service(|fixture, outer| {
             let (settings, run, placement) = service_target(fixture);
             let request = ordinary(&run, "contention");
             let until = outer.min(Instant::now() + Duration::from_secs(3));
-            let deadline = Deadline::until(outer);
-            let attempt = PreparedSubmission::new(&request, until, &SystemClock).unwrap();
+            let deadline = Deadline::until(until);
             let url = &settings.database_url;
             let mut foreign = placement.clone();
             foreign.mux_pane_id = Some("%foreign".into());
             let conn = &mut fixture.fixture.conn;
-            let mut submit = |target: &RunRecord, held: &PaneLock, host: &mut Probe<'_>| {
-                submit_wrapped_input_under_pane_lock_with_host(
-                    conn, &settings, target, &placement, held, &attempt, deadline, host,
+            let mut submit = |target: &RunRecord, pane: &Placement, host: &mut Probe<'_>| {
+                submit_wrapped_input_with_host(
+                    conn, &settings, target, pane, &request, deadline, host,
                 )
             };
-            let mut offline = Probe::default();
-            assert!(submit(&run, &acquire(url, &foreign), &mut offline).is_err());
-            let mut host = Probe::live(&settings, &placement, until);
+            let mut foreign_host = Probe::live(&settings, &foreign, until);
+            assert!(submit(&run, &foreign, &mut foreign_host).is_err());
+            assert!(!foreign_host.exchanged);
             let drift = format!(
                 "UPDATE member_placements SET mux_session='foreign' WHERE member_id={}",
                 run.member_id
             );
-            host.after_health = Some(&drift);
-            let held = acquire(url, &placement);
             let mut other = run.clone();
             other.director_member_id += 1;
-            assert!(submit(&other, &held, &mut offline).is_err());
-            assert!(submit(&run, &held, &mut host).is_err());
-            assert!(host.after_health.is_none() && !host.exchanged);
+            let mut host = Probe::live(&settings, &placement, until);
+            assert!(submit(&other, &placement, &mut host).is_err());
+            assert!(!host.exchanged);
             let observer = crate::db::connect(url).unwrap();
-            let row = storage::find_input(&observer, run.run_id, &request.operation_key).unwrap();
-            assert!(row.is_none());
-            observer
-                .execute(
-                    "UPDATE member_placements SET mux_session=?1 WHERE member_id=?2",
-                    params![placement.mux_session, run.member_id],
-                )
-                .unwrap();
+            for phase in ["lock", "health"] {
+                let mut host = Probe::live(&settings, &placement, until);
+                host.after_lock = (phase == "lock").then_some(drift.as_str());
+                host.after_health = (phase == "health").then_some(drift.as_str());
+                assert!(submit(&run, &placement, &mut host).is_err(), "{phase}");
+                assert!(host.after_lock.is_none() && host.after_health.is_none());
+                assert!(!host.exchanged, "{phase}");
+                let row =
+                    storage::find_input(&observer, run.run_id, &request.operation_key).unwrap();
+                assert!(row.is_none(), "{phase}");
+                observer
+                    .execute(
+                        "UPDATE member_placements SET mux_session=?1 WHERE member_id=?2",
+                        params![placement.mux_session, run.member_id],
+                    )
+                    .unwrap();
+            }
             let mut taken = None;
             let mut take = |req: &InputControlRequest| {
-                assert_eq!(req.expires_at_mono_ns, attempt.expiration.monotonic_ns());
+                assert!(taken.is_none(), "submission was dispatched twice");
                 let reply = NativeInputHost.exchange(&run, req, until)?;
                 taken = Some(acquire(url, &placement));
                 Ok(reply)
             };
+            let mut host = Probe::live(&settings, &placement, until);
             host.exchange = Some(&mut take);
-            let result = submit(&run, &held, &mut host).unwrap();
+            let result = submit(&run, &placement, &mut host).unwrap();
             assert_eq!(result.status, SubmissionStatus::Accepted);
             let row = storage::get_input(conn, result.input_id.unwrap()).unwrap();
             assert_eq!(row.operation_key, request.operation_key);
+            assert_eq!(row.state, InputState::Accepted);
+            assert!(PaneLock::try_acquire(url, &placement).unwrap().is_none());
             drop(taken.unwrap());
-            wait_input_service_record(fixture, &request.literal, outer);
+            input_service_barrier(fixture, outer);
+            let records = input_service_records(fixture);
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[0]["line"], request.literal);
+            assert_eq!(records[1]["line"], "barrier");
         });
     }
 

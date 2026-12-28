@@ -79,5 +79,3 @@ end Broker
 attribute [spec_entry] Storage.QueueHeadRow Storage.QueueHeadRow.ofMessageRow
   Messaging.sqlRawOrder Messaging.selectRaw Messaging.sqlRawOrder_typed Messaging.selectRaw_typed
   Broker.queuedHeadId Broker.queuedHeadId_typed
-
-attribute [guide_entry] Messaging.selectRaw Messaging.selectRaw_typed Broker.queuedHeadId_typed

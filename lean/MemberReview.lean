@@ -53,16 +53,6 @@ private def stdout (result : Cli.Transition) : String := String.fromUTF8Lossy re
 private def stderr (result : Cli.Transition) : String := String.fromUTF8Lossy result.stderr
 private def contains (text fragment : String) : Bool := (text.splitOn fragment).length > 1
 
-private def requests (result : Cli.Transition) : List (String × List String) :=
-  result.effects.filterMap fun
-    | .request operation arguments => some (operation, arguments)
-    | _ => none
-
-private def commits (result : Cli.Transition) : List String :=
-  result.effects.filterMap fun
-    | .commit operation => some operation
-    | _ => none
-
 private def complete (label : String) (result : Cli.Transition) (status : Nat) : IO Unit := do
   expectExact s!"{label}: evidence" result.missingEvidence none
   expectExact s!"{label}: exit status ({stderr result})" result.exitCode status
@@ -286,19 +276,19 @@ private def create (beforeProbeMs : Nat) (options : List String := []) : Cli.Tra
 private def checkCreateDeadline : IO Unit := do
   let started := create 0
   complete "create: timely control" started 0
-  require "create: timely control did not start" ((commits started).contains "mark member started")
+  require "create: timely control did not start" ((cliCommits started).contains "mark member started")
   let expired := create 10001
   complete "create: deadline before probe" expired 1
-  expectExact "create: no registration after expiry" (commits expired) []
+  expectExact "create: no registration after expiry" (cliCommits expired) []
   expectExact "create: no stdout after expiry" (stdout expired) ""
   require "create: no version probe launches after expiry"
-    (!(requests expired).any (fun request => request.1 == "probe native version"))
+    (!(cliRequests expired).any (fun request => request.1 == "probe native version"))
   let late := createWith { createEvidence 0 with times := { startMs := some 9999 } }
   complete "create: started reply at deadline" late 1
-  expectExact "create: late reply rolls back the published run" (commits late)
+  expectExact "create: late reply rolls back the published run" (cliCommits late)
     ["register pending member and run", "transfer creator ownership to runner",
       "publish placement", "rollback member registration"]
-  let cleanup := (requests late).filter fun request =>
+  let cleanup := (cliRequests late).filter fun request =>
     ["shutdown owned runner", "close failed launch pane", "restore spawned window",
       "remove launch descriptor", "rollback member registration"].contains request.1
   expectExact "create: compensate the verified owner, pane and descriptor" cleanup [
@@ -313,13 +303,13 @@ private def checkCreateHandshake : IO Unit := do
   complete "create startup handshake" started 0
   let registration := ["register pending member and run", "transfer creator ownership to runner",
     "publish placement"]
-  expectExact "create transfers ownership before publishing the pane" (commits started)
+  expectExact "create transfers ownership before publishing the pane" (cliCommits started)
     (registration ++ ["mark member started"])
   let wrongOwner := { startup with owner := { runnerOwner with runId := 8 } }
   let rejected := createWith { fixture with prepared := .ok wrongOwner }
   complete "create rejects Prepare for a different allocated run" rejected 1
   expectExact "create rejects the wrong run before transfer and publication"
-    (commits rejected, stdout rejected) (["register pending member and run", "rollback member registration"], "")
+    (cliCommits rejected, stdout rejected) (["register pending member and run", "rollback member registration"], "")
   for (label, invalid) in [
       ("connection", { startup with connection := 18 }),
       ("pane", { startup with pane := "%9" }),
@@ -327,11 +317,11 @@ private def checkCreateHandshake : IO Unit := do
     let result := createWith { fixture with started := .ok (1, invalid, child, child) }
     complete s!"create rejects a different Start {label}" result 1
     expectExact s!"create compensates invalid Start {label} without reporting success"
-      (commits result, stdout result) (registration ++ ["rollback member registration"], "")
+      (cliCommits result, stdout result) (registration ++ ["rollback member registration"], "")
   let result := createWith { fixture with started := .error "startup connection closed" }
   complete "create handles disconnect after publication" result 1
   expectExact "create compensates a disconnected startup without marking the child started"
-    (commits result, stdout result) (registration ++ ["rollback member registration"], "")
+    (cliCommits result, stdout result) (registration ++ ["rollback member registration"], "")
   for rollback in [true, false] do
     let result := createWith { fixture with
       remove := fun _ => .error "injected final unlink failure"
@@ -344,9 +334,9 @@ private def checkCreateHandshake : IO Unit := do
     let cleanup := ["remove launch descriptor", "shutdown owned runner", "close failed launch pane",
       "restore spawned window", "remove launch descriptor", "rollback member registration"]
     expectExact "create attempts compensation after final unlink fails"
-      (((requests result).map Prod.fst).filter cleanup.contains) cleanup
+      (((cliRequests result).map Prod.fst).filter cleanup.contains) cleanup
     expectExact "create commits deregistration and the failed-run update together"
-      (commits result, result.storage.placements.any (·.member == 2),
+      (cliCommits result, result.storage.placements.any (·.member == 2),
         result.storage.runs.any (fun run => run.member == 2 &&
           run.payload.any (fun cell => match cell with | .text "failed" => true | _ => false)),
         stdout result)
@@ -467,39 +457,39 @@ private def delete (retryMs : Nat) (pending : Bool := false) (layoutWait : Nat :
 private def checkDeleteBackoff : IO Unit := do
   let timely := delete 50
   complete "delete: 50 ms retry control" timely 0
-  expectExact "delete: retry control deregisters" (commits timely) ["deregister member"]
+  expectExact "delete: retry control deregisters" (cliCommits timely) ["deregister member"]
   let early := delete 0
   require "delete: an early retry was accepted" (!early.completeEvidence || early.exitCode != 0)
-  expectExact "delete: early retry does not deregister" (commits early) []
+  expectExact "delete: early retry does not deregister" (cliCommits early) []
   expectExact "delete: early retry does not issue a second pane lock"
-    ((requests early).countP (·.1 == "try pane input lock")) 1
+    ((cliRequests early).countP (·.1 == "try pane input lock")) 1
   require "delete: early retry does not enter cleanup"
-    (!(requests early).any (fun request => request.1 == "shutdown member runtime"))
+    (!(cliRequests early).any (fun request => request.1 == "shutdown member runtime"))
   let pending := delete 50 true
   complete "delete: fresh snapshot shows a pending placement" pending 0
-  expectExact "delete: pending placement deregisters" (commits pending) ["deregister member"]
+  expectExact "delete: pending placement deregisters" (cliCommits pending) ["deregister member"]
   expectExact "delete: pending placement needs no third pane lock"
-    ((requests pending).countP (·.1 == "try pane input lock")) 2
+    ((cliRequests pending).countP (·.1 == "try pane input lock")) 2
   require "delete: pending placement does not close the stale pane"
-    (!(requests pending).any (fun request => request.1 == "close member pane"))
+    (!(cliRequests pending).any (fun request => request.1 == "close member pane"))
   require "delete: pending output names the absent pane"
     (contains (stdout pending) "(pending — no pane)")
   let inBudget := delete 50 false 200 { recoveryStartsMs := some 5199 }
   complete "delete: recovery at one millisecond before the extended deadline" inBudget 0
   require "delete: recovery receives the remaining budget"
-    ((requests inBudget).contains ("recover member runtime", ["2", "1"]))
+    ((cliRequests inBudget).contains ("recover member runtime", ["2", "1"]))
   let expired := delete 50 false 200 { recoveryStartsMs := some 5200 }
   complete "delete: recovery at the extended deadline" expired 1
   require "delete: elapsed work never starts recovery at the extended deadline"
-    (!(requests expired).any (fun request => request.1 == "recover member runtime"))
-  expectExact "delete: expired recovery does not deregister" (commits expired) []
+    (!(cliRequests expired).any (fun request => request.1 == "recover member runtime"))
+  expectExact "delete: expired recovery does not deregister" (cliCommits expired) []
 
 private def checkDeleteRejected (label : String) (result : Cli.Transition)
     (shutdownRequested : Bool) : IO Unit := do
-  let operations := (requests result).map Prod.fst
+  let operations := (cliRequests result).map Prod.fst
   expectExact s!"{label}: no pane close ({repr operations})" (operations.contains "close member pane") false
   expectExact s!"{label}: no cleanup recovery" (operations.contains "recover member runtime") false
-  expectExact s!"{label}: no deregistration" (commits result) []
+  expectExact s!"{label}: no deregistration" (cliCommits result) []
   expectExact s!"{label}: shutdown request" (operations.contains "shutdown member runtime") shutdownRequested
   expectExact s!"{label}: stdout" (stdout result) ""
   complete label result 1
@@ -511,7 +501,7 @@ private def checkDeleteRunIdentity : IO Unit := do
     (deleteRuntime .exited)
   complete "delete: terminal run is already ready for recovery" terminal 0
   require "delete: terminal owner must not receive shutdown"
-    (!(requests terminal).any (·.1 == "shutdown member runtime"))
+    (!(cliRequests terminal).any (·.1 == "shutdown member runtime"))
   let replacement := (deleteRuntime .exited).map fun state =>
     if state.run.memberId == 2 then
       { state with run := { state.run with owner := { runnerOwner with runId := 9 } } }
@@ -522,18 +512,18 @@ private def checkDeleteRunIdentity : IO Unit := do
   let retired := runDelete { base with close := [missing] }
   complete "delete: a manually closed pane is still deregistered" retired 0
   expectExact "delete: an absent pane requires no kill request"
-    (commits retired, (requests retired).any fun item => item.2.contains "kill-pane")
+    (cliCommits retired, (cliRequests retired).any fun item => item.2.contains "kill-pane")
     (["deregister member"], false)
   for (label, reads, closes) in [
       ("before close", { beforeClose := fresh : Cli.Member.TeardownReads }, 0),
       ("after close", { afterClose := fresh : Cli.Member.TeardownReads }, 1)] do
     let result := runDelete { base with reads }
     complete s!"delete: replacement {label}" result 1
-    let operations := (requests result).map Prod.fst
+    let operations := (cliRequests result).map Prod.fst
     expectExact s!"delete: replacement {label} bounds irreversible pane closes"
       (operations.countP (· == "close member pane")) closes
     expectExact s!"delete: replacement {label} skips deregistration and layout restoration"
-      (commits result, operations.contains "restore recorded window", stdout result) ([], false, "")
+      (cliCommits result, operations.contains "restore recorded window", stdout result) ([], false, "")
     expectExact s!"delete: replacement {label} preserves the placements"
       (result.storage.placements.map (fun placement => (placement.member, placement.paneId)))
       [(1, some "%1"), (2, some "%2")]
@@ -547,22 +537,22 @@ private def checkDeleteRunIdentity : IO Unit := do
     recovery := .ok (.recovered .unchanged) }
   let retried := runDelete (staleRetry 50)
   complete "delete: reload a replacement after acquiring the original pane lock" retried 0
-  let operations := (requests retried).map Prod.fst
+  let operations := (cliRequests retried).map Prod.fst
   expectExact "delete: close the replacement pane after a 50 ms retry"
-    ((requests retried).filter (fun request => request.1 == "try pane input lock"),
+    ((cliRequests retried).filter (fun request => request.1 == "try pane input lock"),
       operations.countP (· == "close member pane"))
     ([("try pane input lock", ["%2", "0", "5000"]),
       ("try pane input lock", ["%2", "50", "5000"])], 1)
   expectExact "delete: terminal replacement deregisters without shutdown"
-    (operations.contains "shutdown member runtime", commits retried) (false, ["deregister member"])
+    (operations.contains "shutdown member runtime", cliCommits retried) (false, ["deregister member"])
   let early := runDelete (staleRetry 49)
   require "delete: stale acquired identity rejects a retry at 49 ms" (!early.completeEvidence)
   expectExact "delete: premature stale retry takes no second lock and commits nothing"
-    ((requests early).countP (·.1 == "try pane input lock"), commits early) (1, [])
+    ((cliRequests early).countP (·.1 == "try pane input lock"), cliCommits early) (1, [])
   let terminated := runDelete (staleRetry 50) (deleteRuntime .prepared) { deferredSignals := [.term] }
   complete "delete: SIGTERM waits for the single stale-retry span" terminated 143
   expectExact "delete: release the stale lock, wait, then release the layout and replacement locks before SIGTERM"
-    ((requests terminated).map Prod.fst |>.filter (fun name => [
+    ((cliRequests terminated).map Prod.fst |>.filter (fun name => [
       "defer termination signals", "try pane input lock", "release pane input lock",
       "wait for member deletion retry", "release fleet layout lock", "restore termination signal mask",
       "deliver deferred signal"].contains name))
@@ -570,13 +560,13 @@ private def checkDeleteRunIdentity : IO Unit := do
       "wait for member deletion retry", "try pane input lock", "release fleet layout lock",
       "release pane input lock", "restore termination signal mask", "deliver deferred signal"]
   expectExact "delete: SIGTERM is delivered after durable deregistration and before success output"
-    (commits terminated, stdout terminated, (requests terminated).filter (·.1 == "deliver deferred signal"))
+    (cliCommits terminated, stdout terminated, (cliRequests terminated).filter (·.1 == "deliver deferred signal"))
     (["deregister member"], "", [("deliver deferred signal", ["SIGTERM"])])
 
 private def checkDeleteIncompleteShutdown : IO Unit := do
   let result := runDelete (deleteEvidence 50)
   complete "delete: explicit complete shutdown with no native exit" result 0
-  expectExact "delete: complete shutdown deregisters" (commits result) ["deregister member"]
+  expectExact "delete: complete shutdown deregisters" (cliCommits result) ["deregister member"]
   let incomplete := runDelete { deleteEvidence 50 with shutdown := shutdownEvidence .incomplete 50 5000 }
   checkDeleteRejected "delete: explicit incomplete shutdown with empty diagnostics" incomplete true
   require s!"delete: decoded shutdown result must report incomplete cleanup: {stderr incomplete}"

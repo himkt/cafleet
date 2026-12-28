@@ -387,5 +387,3 @@ def interactionMatches (backend : Backend) (screen : Screen) : List RuleMatch :=
 attribute [spec_entry] interactionMatches
 
 end Detector
-
-attribute [guide_entry] Detector.interactionMatches

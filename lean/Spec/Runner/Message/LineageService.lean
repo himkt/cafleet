@@ -16,8 +16,7 @@ theorem serviceMandatory_messageLineage (prepared : PreparedInbox) (turn : Turn)
 
 def inboxAfterOrdinary (prepared : PreparedInbox) (turn : Turn) : State :=
   let entered := (serviceEnter prepared.state turn prepared.due prepared.editor).1
-  let notificationOwns := entered.notification.isSome || entered.occupied.isSome || entered.frozen.isSome
-  (serviceOrdinary entered turn prepared.editor notificationOwns).1
+  (serviceOrdinary entered turn prepared.editor entered.notificationOwns).1
 
 structure InboxNotificationLineage (prepared : PreparedInbox) (turn : Turn) : Prop where
   advance : let ordinary := inboxAfterOrdinary prepared turn
@@ -57,7 +56,7 @@ theorem serviceInbox_messageLineage (prepared : PreparedInbox) (turn : Turn)
   have entering : MessageLineage entered := serviceEnter_lineage safe turn prepared.due prepared.editor
   split
   · exact entering
-  let owns := entered.notification.isSome || entered.occupied.isSome || entered.frozen.isSome
+  let owns := entered.notificationOwns
   have served : MessageLineage (inboxAfterOrdinary prepared turn) :=
     serviceOrdinary_messageLineage entering turn prepared.editor owns
   have fields := (enter_fields prepared.state turn prepared.due prepared.editor).trans

@@ -415,5 +415,3 @@ attribute [spec_entry] observe replay check successor_outcomes reachable_outcome
   checkAll
 
 end Runner.DeferredWitness
-
-attribute [guide_entry] Runner.DeferredWitness.check Runner.DeferredWitness.checkAll

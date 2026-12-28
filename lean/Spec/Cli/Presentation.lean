@@ -290,5 +290,3 @@ def Context.line (context : Context) : String :=
 attribute [spec_entry] help Context.line
 
 end Cli
-
-attribute [guide_entry] Cli.help Cli.Context.line

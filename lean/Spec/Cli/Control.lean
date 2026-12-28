@@ -1347,10 +1347,3 @@ attribute [spec_entry] execute dispatchMember deliveryRefusal pressMember pressD
   runMember
 
 end Cli.Control
-
-attribute [guide_entry] Cli.Control.dispatchMember Cli.Control.deliveryRefusal
-  Cli.Control.inputDigest Cli.Control.pressMember Cli.Control.pressDiagnostic
-  Cli.Control.captureMember Cli.Control.runtimeValue Cli.Control.eventPresentation
-  Cli.Control.inputPresentation Cli.Control.reconcileInput Cli.Control.permissionCommand
-  Cli.Control.permissionInspectionPresentation Cli.Control.permissionResponsePresentation
-  Cli.Control.execute Cli.Control.runMember

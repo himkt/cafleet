@@ -126,6 +126,3 @@ attribute [spec_entry] selectStages explicitFit notificationFitFor notificationF
   verifySubmission submit_at_reserve submit_below_reserve
 
 end Detector
-
-attribute [guide_entry] Detector.explicitFit Detector.notificationFit Detector.selectStages
-  Detector.verifySubmission

@@ -613,8 +613,3 @@ attribute [spec_entry] LogExtends prepareTransport_logs prepareInbox_logs prepar
   shutdown_logs serviceOrdinary_ordinary_suffix
 
 end Runner.Frame
-
-attribute [guide_entry] Runner.Frame.LogExtends Runner.Frame.reopen_input
-  Runner.Frame.shutdown_input Runner.Frame.prepareTransport_input
-  Runner.Frame.serviceOrdinary_factor Runner.Frame.ordinaryRequests Runner.Frame.ordinaryWrites
-  Runner.Frame.service_write_projection

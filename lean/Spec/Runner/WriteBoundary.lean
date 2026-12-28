@@ -180,5 +180,3 @@ attribute [spec_entry] Binding Activity Anchor TransactionMode Transaction Readi
   Issue Issue.effect notificationEffect Receipt validateLiteral validate consume consume_clears_drain consume_once
 
 end Runner.WriteBoundary
-
-attribute [guide_entry] Runner.WriteBoundary.consume_once

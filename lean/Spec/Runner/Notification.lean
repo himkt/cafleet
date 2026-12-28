@@ -72,5 +72,3 @@ def planNotification (database : Lifecycle.DatabaseIdentity) (row : Storage.Mess
 attribute [spec_entry] notificationEnvelope NotificationPlan.literal planNotification
 
 end Runner
-
-attribute [guide_entry] Runner.planNotification

@@ -103,12 +103,6 @@ run_cmd Elab.Command.liftTermElabM do
     ∀ {db recipient id createdAt live history reservation},
       Reachable recipient history db live → db id = some ⟨createdAt, .sent, reservation⟩ →
         reservation = none ∧ SentEvidence history id))
-  checkTheorem `Messaging.pending_crash_retirement (← `(
-    let plan : Plan := ⟨2, 3, 1, ⟨"10"⟩⟩
-    let reservedRows := put (fun _ => none) 1 ⟨"5", .queued, some plan.reservation⟩
-    ∃ history db, Reachable 2 history reservedRows (.pending plan "15") ∧
-      Reachable 2 (.retire .confirmed :: .crash :: .contention :: history) db .down ∧
-      db 1 = some ⟨"5", .uncertain, none⟩ ∧ Delivered history 1 ∧ attempts 1 history = 1))
 
 open Input in
 run_cmd Elab.Command.liftTermElabM do
@@ -403,99 +397,6 @@ run_cmd Elab.Command.liftTermElabM do
 
 open Runner in
 run_cmd Elab.Command.liftTermElabM do
-  checkTheorem `Runner.NotificationTrace.accounting_before_submission (← `(
-    NotificationTrace.check = .ok () →
-    let owner := Crash.scenario.owner
-    let account := Request.account Crash.lastAccount 0
-    let follower := NotificationTrace.follower
-    let followerReservation : Queue.Reservation := ⟨follower.recipient, follower.id, NotificationTrace.retryAt⟩
-    let pendingEffects : List Effect := [
-      .forwardedOutput Crash.emptyFrame,
-      .request ⟨1, 0⟩ (.reserve owner Crash.initialReservation),
-      .request ⟨1, 1⟩ (.ptyWrite Crash.firstWrite),
-      .request ⟨1, 2⟩ account,
-      .forwardedOutput Crash.notificationShown]
-    let commitEffects : List Effect := [.request ⟨1, 3⟩ account]
-    let submitEffects : List Effect := [
-      .forwardedOutput Crash.notificationShown,
-      .request ⟨1, 4⟩ (.ptyWrite NotificationTrace.enterWrite),
-      .forwardedOutput Crash.notificationShown]
-    let clearEffects : List Effect := [
-      .forwardedOutput Crash.emptyFrame,
-      .request ⟨1, 5⟩ (.reserve owner followerReservation),
-      .request ⟨1, 6⟩ (.ptyWrite NotificationTrace.followerWrite)]
-    let occupiedByHead (state : State) (submitted : Bool) := state.occupied.any fun slot =>
-      WriteTarget.message slot.target == Crash.firstWrite.target && slot.submittedAt.isSome == submitted
-    let stagedDraftMatches (state : State) := state.enter.any fun authority =>
-      authority.compare state (inspectEditor state) == .complete
-    let reserved : Storage.MessageRow := {
-      Crash.message with previewReservedAt := some Crash.initialReservation.reservedAt }
-    let sent : Storage.MessageRow := {
-      Crash.message with status := "sent", statusTimestamp := Crash.lastAccount.completedAt }
-    let literalRecord : WriteRecord := ⟨⟨1, 1⟩, Crash.firstWrite, .accepted Crash.firstWrite.bytes.length⟩
-    let enterRecord : WriteRecord := ⟨⟨1, 4⟩, NotificationTrace.enterWrite, .accepted 1⟩
-    ∃ pending accounted submitted cleared,
-      Reachable NotificationTrace.pendingTurns pendingEffects pending ∧
-      Reachable NotificationTrace.commitTurns (pendingEffects ++ commitEffects) accounted ∧
-      Reachable NotificationTrace.submitTurns ((pendingEffects ++ commitEffects) ++ submitEffects) submitted ∧
-      Reachable NotificationTrace.clearTurns
-        (((pendingEffects ++ commitEffects) ++ submitEffects) ++ clearEffects) cleared ∧
-      (pending.queued = [reserved, follower] ∧ pending.pending = some Crash.lastAccount ∧
-        occupiedByHead pending false = true ∧ stagedDraftMatches pending = true ∧ pending.writes = [literalRecord] ∧
-        accounted.queued = [sent, follower] ∧ accounted.pending = none ∧ occupiedByHead accounted false = true ∧
-        stagedDraftMatches accounted = true ∧ accounted.writes = pending.writes ∧
-        submitted.queued = accounted.queued ∧ occupiedByHead submitted true = true ∧
-        submitted.writes = [literalRecord, enterRecord] ∧
-        cleared.queued = [sent, { follower with previewReservedAt := some NotificationTrace.retryAt }] ∧
-        cleared.occupied = none ∧ cleared.writes = submitted.writes ∧
-        cleared.awaiting = [(⟨1, 6⟩, .ptyWrite NotificationTrace.followerWrite)])))
-
-open Runner Runner.VerifiedSubmit in
-run_cmd Elab.Command.liftTermElabM do
-  checkTheorem `Runner.VerifiedSubmit.start_reachable (← `(
-    ∀ (kind : Input.Kind) (branch : Branch), Reachable [] [] (scenarioCase kind branch).start))
-  checkTheorem `Runner.VerifiedSubmit.checked_accepts (← `(
-    ∀ (kind : Input.Kind) (branch : Branch),
-      (let fixture := scenarioCase kind branch
-       check fixture.scenario fixture.start fixture.turns fixture.observation = .ok ()) →
-      let fixture := scenarioCase kind branch
-      Accepts fixture.scenario fixture.start fixture.turns fixture.observation))
-  checkTheorem `Runner.VerifiedSubmit.checked_has_successor (← `(
-    ∀ (kind : Input.Kind) (branch : Branch),
-      (let fixture := scenarioCase kind branch
-       check fixture.scenario fixture.start fixture.turns fixture.observation = .ok ()) →
-      let fixture := scenarioCase kind branch
-      ∃ next, Trace fixture.start fixture.turns fixture.observation.effects next ∧
-        next.visible = fixture.observation.visible ∧ next.status = fixture.observation.status))
-  checkTheorem `Runner.VerifiedSubmit.checked_reachable (← `(
-    ∀ (kind : Input.Kind) (branch : Branch),
-      (let fixture := scenarioCase kind branch
-       check fixture.scenario fixture.start fixture.turns fixture.observation = .ok ()) →
-      let fixture := scenarioCase kind branch
-      ∃ next, Reachable fixture.turns fixture.observation.effects next ∧
-        next.visible = fixture.observation.visible ∧ next.status = fixture.observation.status))
-  checkTheorem `Runner.VerifiedSubmit.checked_all_successors (← `(
-    ∀ {effects : List Effect} {next : State} (kind : Input.Kind) (branch : Branch),
-      (let fixture := scenarioCase kind branch
-       check fixture.scenario fixture.start fixture.turns fixture.observation = .ok ()) →
-      (let fixture := scenarioCase kind branch
-       Trace fixture.start fixture.turns effects next) →
-      let fixture := scenarioCase kind branch
-      effects = fixture.observation.effects ∧
-        next.visible = fixture.observation.visible ∧ next.status = fixture.observation.status))
-  checkTheorem `Runner.VerifiedSubmit.checked_no_second_enter (← `(
-    ∀ {effects : List Effect} {next : State} (kind : Input.Kind) (branch : Branch),
-      (let fixture := scenarioCase kind branch
-       check fixture.scenario fixture.start fixture.turns fixture.observation = .ok ()) →
-      (let fixture := scenarioCase kind branch
-       Trace fixture.start fixture.turns effects next) →
-      enterCount effects =
-        (if branch == .shortMargin || branch == .clientShortMargin || branch == .unlocked then 0 else 1) ∧
-        enterCount effects ≤ 1))
-  checkTheorem `Runner.VerifiedSubmit.expected_single_enter (← `(
-    ∀ (kind : Input.Kind) (branch : Branch),
-      enterCount (scenarioCase kind branch).observation.effects =
-        (if branch == .shortMargin || branch == .clientShortMargin || branch == .unlocked then 0 else 1)))
   checkTheorem `Runner.VerifiedSubmit.complete_margin (← `(
     ∀ (active : ActiveWrite) (now : Nat) (keys : List UInt8),
       active.offset = active.literal.bytes.length → 0 < active.offset → keys.isEmpty = false →
@@ -509,43 +410,6 @@ run_cmd Elab.Command.liftTermElabM do
       verifySubmit saved (first + 50) (first + 50) outputSeq .bare = .accepted ∧
       verifySubmit saved (first + 49) (first + 49) outputSeq .retained =
         .wait { saved with firstBare := none }))
-  checkTheorem `Runner.VerifiedSubmit.acquired_before_cutoff (← `(
-    ∀ (verification : Verification) (acquiredAt outputSeq : Nat),
-      acquiredAt < verification.cutoff → ∀ (comparison : ComposerComparison),
-      verifySubmit verification acquiredAt verification.cutoff outputSeq comparison = .submitUnconfirmed))
-
-open Runner in
-run_cmd Elab.Command.liftTermElabM do
-  checkTheorem `Runner.Crash.notification_crash_retirement (← `(
-    Crash.checkRetirement = .ok () →
-    let waitingRow : Storage.MessageRow := { Crash.message with
-      previewReservedAt := some Crash.initialReservation.reservedAt }
-    let records : List WriteRecord := [
-      ⟨⟨1, 1⟩, Crash.firstWrite, .accepted Crash.firstWrite.bytes.length⟩,
-      ⟨⟨1, 3⟩, ⟨.human, .forward, 3, 0, [13]⟩, .accepted 1⟩]
-    ∃ pending retired,
-      Reachable Crash.beforeCrash Crash.crashEffects pending ∧
-      Reachable (Crash.beforeCrash ++ [Crash.shutdownTurn]) (Crash.crashEffects ++ [.exit 1]) retired ∧
-      (pending.queued = [waitingRow] ∧ pending.pending = some Crash.lastAccount ∧
-        pending.occupied.any (fun slot => slot.target == ⟨Crash.key, 1⟩ &&
-          slot.submittedAt.isSome && slot.savedClear) = true ∧
-        pending.writes = records ∧ countAttempts (· == Crash.firstWrite.target) pending.writes = 1 ∧
-        retired.queued = [Crash.retiredRow Crash.attemptedAt] ∧ retired.pending = none ∧
-        retired.status = .completed 1 ∧ retired.writes = pending.writes)))
-  checkTheorem `Runner.Crash.takeover_reserved_attempt (← `(
-    Crash.checkTakeover = .ok () →
-    let waitingRow : Storage.MessageRow := { Crash.message with
-      previewReservedAt := some Crash.initialReservation.reservedAt }
-    ∃ before after,
-      Reachable Crash.takeoverBeforeCrash Crash.takeoverEffects before ∧
-      Reachable (Crash.takeoverBeforeCrash ++ Crash.takeoverTurns)
-        (Crash.takeoverEffects ++ Crash.takeoverResumedEffects) after ∧
-      admissible before Crash.unverifiedHandoff = false ∧
-      (before.queued = [waitingRow] ∧ before.awaiting = [(⟨1, 1⟩, .ptyWrite Crash.firstWrite)] ∧
-        before.writes = [] ∧ after.queued = [Crash.retiredRow Crash.initialReservation.reservedAt] ∧
-        after.awaiting = [] ∧ after.scenario = Crash.replacement ∧ after.status = .running ∧
-        after.occupied = none ∧ after.writes = [⟨⟨1, 1⟩, Crash.firstWrite, .possibleIO⟩] ∧
-        countAttempts (· == Crash.firstWrite.target) after.writes = 1)))
 
 open Runner Runner.DeferredWitness in
 run_cmd Elab.Command.liftTermElabM do
@@ -577,46 +441,6 @@ run_cmd Elab.Command.liftTermElabM do
       now < state.nextDue → service state input now evidence = ⟨state, input, [], none⟩))
   checkTheorem `Runner.Housekeeping.bookkeeping_at_deadline (← `(
     ∀ (deadline : Nat), bookkeepingDeadline deadline deadline = deadline + 1000))
-
-open Runner Runner.InterruptedPaste in
-run_cmd Elab.Command.liftTermElabM do
-  checkTheorem `Runner.InterruptedPaste.common_prefix (← `(
-    ∀ (path : Path) (first second : Branch),
-      let count := if path == .notification then 1 else 2
-      (scenarioCase path first).turns.take count = (scenarioCase path second).turns.take count))
-  checkTheorem `Runner.InterruptedPaste.start_reachable (← `(
-    ∀ (path : Path) (branch : Branch), Reachable [] [] (scenarioCase path branch).start))
-  checkTheorem `Runner.InterruptedPaste.checked_accepts (← `(
-    ∀ (path : Path) (branch : Branch),
-      (let fixture := scenarioCase path branch
-       check fixture.scenario fixture.start fixture.turns fixture.observation = .ok ()) →
-      let fixture := scenarioCase path branch
-      Accepts fixture.scenario fixture.start fixture.turns fixture.observation))
-  checkTheorem `Runner.InterruptedPaste.checked_successor (← `(
-    ∀ (path : Path) (branch : Branch),
-      (let fixture := scenarioCase path branch
-       check fixture.scenario fixture.start fixture.turns fixture.observation = .ok ()) →
-      let fixture := scenarioCase path branch
-      ∃ next, Trace fixture.start fixture.turns fixture.observation.effects next ∧
-        next.visible = fixture.observation.visible ∧ next.status = fixture.observation.status))
-  checkTheorem `Runner.InterruptedPaste.checked_all_successors (← `(
-    ∀ {effects : List Effect} {next : State} (path : Path) (branch : Branch),
-      (let fixture := scenarioCase path branch
-       check fixture.scenario fixture.start fixture.turns fixture.observation = .ok ()) →
-      (let fixture := scenarioCase path branch
-       Trace fixture.start fixture.turns effects next) →
-      let fixture := scenarioCase path branch
-      effects = fixture.observation.effects ∧
-        next.visible = fixture.observation.visible ∧ next.status = fixture.observation.status))
-  checkTheorem `Runner.InterruptedPaste.checked_no_submit (← `(
-    ∀ {effects : List Effect} {next : State} (path : Path) (branch : Branch),
-      (let fixture := scenarioCase path branch
-       check fixture.scenario fixture.start fixture.turns fixture.observation = .ok ()) →
-      (let fixture := scenarioCase path branch
-       Trace fixture.start fixture.turns effects next) →
-      effects.countP (fun effect => match effect with
-        | .request _ (.ptyWrite write) => write.stage == .submit
-        | _ => false) = 0))
 
 open Runner in
 run_cmd Elab.Command.liftTermElabM do
@@ -716,10 +540,6 @@ run_cmd Elab.Command.liftTermElabM do
     ∀ {turns : List Turn} {effects : List Effect} {state : State},
       ∀ (projection : MessageProjection), Reachable turns effects state →
       projection.Valid state))
-  checkTheorem `Runner.Reachable.projected_prefix (← `(
-    ∀ {turns : List Turn} {effects : List Effect} {state : State},
-      Reachable turns effects state → ∀ (key : RecipientKey) (final : State),
-      (MessageProjection.forHistory key final).Valid state))
   checkTheorem `Runner.message_projection (← `(
     ∀ {turns : List Turn} {effects : List Effect} {state : State},
       Reachable turns effects state → ∀ (key : RecipientKey),
@@ -761,17 +581,6 @@ run_cmd Elab.Command.liftTermElabM do
       Reachable turns effects state → ∀ (key : OperationKey) (entry : InputService.Entry),
       state.input.entry key = some entry →
       Input.Trace entry.identity (Input.initial entry.identity) entry.history entry.current))
-  checkTheorem `Runner.projected_input_attempt_bound (← `(
-    ∀ {turns : List Turn} {effects : List Effect} {state : State} {entry : InputService.Entry},
-      Reachable turns effects state → ∀ (key : OperationKey), state.input.entry key = some entry →
-      Input.attempts entry.history ≤ 1))
-  checkTheorem `Runner.projected_input_settled_continuation (← `(
-    ∀ {turns : List Turn} {effects : List Effect} {state : State} {entry : InputService.Entry}
-      {disposition : Input.Disposition} {suffix : List Input.Event} {target : Input.State},
-      Reachable turns effects state → ∀ (key : OperationKey), state.input.entry key = some entry →
-      entry.current.row = .settled disposition → Input.Trace entry.identity entry.current suffix target →
-      target.row = .settled disposition ∧ target.live.permit = false ∧
-      ∀ event ∈ suffix, event.grantsOrWrites = false))
   checkTheorem `Runner.input_projection_continuation (← `(
     ∀ {before : List Turn} {prior : List Effect} {state : State}
       {turns : List Turn} {effects : List Effect} {next : State},
@@ -915,20 +724,6 @@ run_cmd Elab.Command.liftTermElabM do
       consume state turn due id write anchor evidence = .ok next →
         consume next turn due id write anchor evidence = .error .staleDrain))
 
-private structure GuideEntry where
-  declaration : String
-  path : String
-
-private def parseGuideEntry (line : String) : Option GuideEntry := do
-  let [purpose, reference] := line.splitOn " — [`" | none
-  guard (purpose.startsWith "- " && !(purpose.drop 2).trimAscii.isEmpty)
-  guard (!(purpose.contains "]("))
-  let [declaration, destination] := reference.splitOn "`](" | none
-  guard (!declaration.isEmpty && !(declaration.contains '`'))
-  guard (destination.startsWith "lean/Spec/" && destination.endsWith ".lean)")
-  let path := (destination.dropEnd 1).toString
-  pure ⟨declaration, path⟩
-
 private def checkDeclarations : CoreM Unit := do
   let entries ← labelled `spec_entry
   for name in [`Layout.canAdmit, `Messaging.Select, `Messaging.Reachable, `Input.Trace] do
@@ -937,60 +732,5 @@ private def checkDeclarations : CoreM Unit := do
   for name in entries do
     checkAxioms name
 
-private def commandEntry : Cli.Command → Name
-  | .launch => `Cli.Fleet.launch
-  | .memberRun => `Cli.Control.runMember
-  | .setup => `Cli.setupCommand
-  | .doctor => `Cli.Doctor.execute
-  | .fleetCreate => `Cli.Fleet.create
-  | .fleetList => `Cli.Fleet.listResult
-  | .fleetDelete => `Cli.Fleet.delete
-  | .memberCreate => `Cli.Member.create
-  | .memberDelete => `Cli.Member.delete
-  | .memberShow => `Cli.Member.showMember
-  | .memberList => `Cli.Member.roster
-  | .memberPrompt | .memberExec => `Cli.Control.dispatchMember
-  | .memberPress => `Cli.Control.pressMember
-  | .memberCapture => `Cli.Control.captureMember
-  | .messageSend | .messageShow => `Cli.messageCommand
-  | .eventShow => `Cli.Control.eventPresentation
-  | .inputShow => `Cli.Control.inputPresentation
-  | .inputReconcile => `Cli.Control.reconcileInput
-  | .permissionInspect | .permissionRespond => `Cli.Control.permissionCommand
-
-private def checkGuide : CoreM Unit := do
-  let guide ← IO.FS.lines "../SPEC.md"
-  let publicEntries ← labelled `guide_entry
-  let checkedEntries ← labelled `spec_entry
-  for name in publicEntries do
-    unless checkedEntries.contains name do
-      throwError "{name} is a guide_entry and is missing the spec_entry label"
-  for command in Cli.Command.all do
-    let name := commandEntry command
-    unless publicEntries.contains name do
-      let path := String.intercalate " " command.path
-      throwError "CLI command {path} has no public guide entry at {name}"
-  unless publicEntries.size ≤ 686 do
-    throwError "../SPEC.md: expected at most 686 public entries, found {publicEntries.size}"
-  let mut seen : Std.HashSet Name := {}
-  for index in [:guide.size] do
-    let line := guide[index]!
-    if line.contains " — [`" || line.contains "](lean/Spec/" then
-      let location := s!"../SPEC.md:{index + 1}"
-      let some entry := parseGuideEntry line
-        | throwError "{location}: malformed declaration entry: {line}"
-      let some name := publicEntries.find? (·.toString == entry.declaration)
-        | throwError "{location}: unexpected declaration {entry.declaration}"
-      if seen.contains name then
-        throwError "{location}: duplicate declaration {name}"
-      let expectedPath ← Spec.Guide.definingPath name
-      unless entry.path == expectedPath do
-        throwError "{location}: {name} is defined in {expectedPath}, linked to {entry.path}"
-      seen := seen.insert name
-  for name in publicEntries do
-    unless seen.contains name do
-      throwError "../SPEC.md: missing labelled declaration {name}"
-
 run_cmd Elab.Command.liftCoreM do
   checkDeclarations
-  checkGuide

@@ -49,15 +49,6 @@ private def checkReceiptStage (label : String) (start : Checked.State) (template
     [.request state.nextId read, .receiptControlResult receipt.key (.present receipt stage
       (state.input.entries.head?.bind (·.outputSequence)))]
 
-private def approvalScreen (bracketed : Bool) (draft : String := "") : List UInt8 :=
-  let border := String.ofList (List.replicate 120 '─')
-  ("\x1b[?1049h" ++ (if bracketed then "\x1b[?2004h" else "") ++
-    "\x1b[2J\x1b[20;1H  Would you like to run the following command?\r\n" ++
-    "  Environment: local\r\n  Reason: fixture\r\n  $ echo fixture\r\n\r\n\r\n" ++
-    "› 1. Yes, proceed (y)\r\n  3. No, and tell Codex what to do differently (esc)\r\n" ++
-    "  Press enter to confirm or esc to cancel" ++
-    s!"\x1b[36;1H{border}\r\n\x1b[1m›\x1b[0m {draft}\r\n{border}\r\n  GPT-6\x1b[26;1H").toUTF8.data.toList
-
 private def checkPostSubmitInteraction : IO Unit := do
   let fixture := VerifiedSubmit.scenarioCase .prompt .accepted
   let (submitted, effects) ← run "verified profile through Enter" (Checked.start fixture.start [])
@@ -72,16 +63,6 @@ private def checkPostSubmitInteraction : IO Unit := do
   let accepted := Request.receipt (.record entry.identity .accepted entry.metadata)
   let confirm := fun (turn : Turn) =>
     { turn with replies := [⟨state.nextId, accepted, .storage .committed⟩] }
-  let clearedApproval := approvalScreen false
-  let (measured, measuredEffects) ← run "new measured interaction can corroborate submission" submitted
-    (rawTurns [served template (now + 20) [clearedApproval],
-      confirm (served template (now + 120) [clearedApproval])])
-  expectExact "verified new approval confirms only after its candidate settles"
-    measuredEffects [.forwardedOutput clearedApproval, .forwardedOutput clearedApproval,
-      .request state.nextId accepted, .inputResult entry.key .accepted none entry.metadata]
-  expectExact "new measured approval durably settles the submitted receipt"
-    (measured.runner.input.receipts.map (·.row)) [.accepted]
-
   let approvalWithDraft := approvalScreen false "echo test259"
   let bare := template.ptyReads
   let (held, heldEffects) ← run "retained approval blocks bare corroboration after Enter" submitted

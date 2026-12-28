@@ -323,5 +323,3 @@ attribute [spec_entry] validate reserve release complete uncertain retire projec
 #print axioms select_projected_iff
 
 end Queue
-
-attribute [guide_entry] Messaging.sqlHead_agrees Queue.complete Queue.retire

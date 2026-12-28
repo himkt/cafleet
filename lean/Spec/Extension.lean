@@ -1,4 +1,4 @@
-import Spec.Guide
+import Spec.Entries
 import Spec.Wire
 
 namespace Extension
@@ -470,6 +470,3 @@ def step (state : State) (input : Input) (host : HostEvidence) : Transition :=
 attribute [spec_entry] registration goalJson instruction filterContext step
 
 end Extension
-
-attribute [guide_entry] Extension.registration Extension.step Extension.goalJson
-  Extension.instruction Extension.filterContext

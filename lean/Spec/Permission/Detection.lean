@@ -99,8 +99,13 @@ private def fingerprint (semantic : List Detector.SemanticPart) : Except String 
 private def visibleRegion (screen : Detector.Screen) (matched : Detector.RuleMatch) : Region :=
   ⟨matched.top, (screen.lines.extract matched.top matched.bottom).toList⟩
 
-private def Region.unchanged (region : Region) (screen : Detector.Screen) : Bool :=
-  (screen.lines.extract region.top (region.top + region.rows.length)).toList == region.rows
+private def Region.inTransit (region : Region) (screen : Detector.Screen) (previous : Screen) : Bool :=
+  let rows := (screen.lines.extract region.top (region.top + region.rows.length)).toList
+  let moving := match previous with
+    | .request request => request.rule == "claude-auto-check-permission"
+    | _ => false
+  rows.length == region.rows.length && (region.rows.zip rows).all fun (old, new) =>
+    old == new || (moving && old.trimAsciiEnd.toString == " ❯ No" && new == old.replace "❯" " ")
 
 private def episodeBound (expected : Association) (episode : Detector.Episode) : Bool :=
   episode.sequence == expected.episode && episode.opening.ruleId == expected.openingRule
@@ -164,6 +169,7 @@ private def project (expected : Association) (track : Track) (frame : Frame)
   let some episode := frame.episode.active.filter (episodeBound expected)
     | return (.absent, none, [])
   let screen := frame.screen
+  if screen.frame.synchronizedOutput then return (.cursorTransit, track.region, [])
   let candidates := Detector.interactionMatches backend screen
   let observed := Detector.selectRaw screen candidates
   if observed.evidence == "complete" && episode.visible &&
@@ -182,7 +188,7 @@ private def project (expected : Association) (track : Track) (frame : Frame)
   if Detector.nativeMenu backend screen then return (.absent, none, [])
   let outsideInteraction := observed.kind == .unknown && observed.evidence != "conflicting"
   if outsideInteraction && frame.episode.candidate.isNone && frame.episode.clearSince.isNone &&
-      track.region.any (·.unchanged screen) then
+      track.region.any (·.inTransit screen track.current) then
     let native ← (Detector.observeScreen backend screen).getObjVal? "observe"
     let ordinary ← (← native.getObjVal? "verified_noninteraction").getBool?
     if !ordinary then return (.cursorTransit, track.region, [])
@@ -298,7 +304,3 @@ def replay (expected : Association) (actions : List Action) :
 attribute [spec_entry] registeredPlan validatePlan derive validateObservation step replay
 
 end Permission.Detection
-
-attribute [guide_entry] Permission.Detection.registeredPlan Permission.Detection.validatePlan
-  Permission.Detection.derive Permission.Detection.validateObservation Permission.Detection.step
-  Permission.Detection.replay

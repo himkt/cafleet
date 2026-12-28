@@ -1,5 +1,5 @@
 import Std
-import Spec.Guide
+import Spec.Entries
 
 namespace Input
 
@@ -511,5 +511,3 @@ attribute [spec_entry] resolveDeferredAdmission Trace atMostOneAttempt settledCo
 #print axioms interruptedWrite
 
 end Input
-
-attribute [guide_entry] Input.resolveDeferredAdmission Input.Trace Input.atMostOneAttempt Input.settledContinuation

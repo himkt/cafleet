@@ -1,6 +1,6 @@
 import Std
 import Spec.Config
-import Spec.Guide
+import Spec.Entries
 import Spec.Timestamp
 
 namespace Storage
@@ -315,8 +315,3 @@ attribute [spec_entry] classify requireCurrent initializeSchema busyTimeoutMs
   decode decodeFleet decodePlacement previewConstraint memberStatus memberKind WallTime.stamp parseAgeTimestamp
 
 end Storage
-
-attribute [guide_entry] Storage.WallTime.stamp Storage.parseAgeTimestamp Storage.memberStatus
-  Storage.memberKind Storage.decodePlacement Storage.decode Storage.decodeMessageRead
-  Storage.decodeFleet Storage.busyTimeoutMs
-  Storage.requireCurrent Storage.classify Storage.initializeSchema Storage.previewConstraint

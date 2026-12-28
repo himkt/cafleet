@@ -1,4 +1,4 @@
-import Spec.Guide
+import Spec.Entries
 
 namespace Permission
 
@@ -702,8 +702,3 @@ attribute [spec_entry] openingMatches observe drainMatches inspect fixedResponse
 #print axioms unknownWriteCounts
 
 end Permission
-
-attribute [guide_entry] Permission.fixedResponse Permission.inspect Permission.respond
-  Permission.openingMatches Permission.service Permission.pairedFocusGate Permission.observe
-  Permission.step Permission.Trace Permission.attemptCount Permission.atMostOneAttempt
-  Permission.afterProgress Permission.secondAnswerRefused Permission.unknownWriteCounts

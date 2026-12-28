@@ -1,6 +1,6 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 import fcntl
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,6 +21,7 @@ from tempfile import TemporaryDirectory
 import termios
 import threading
 import time
+import traceback
 from types import SimpleNamespace
 
 sys.dont_write_bytecode = True
@@ -33,6 +34,27 @@ NATIVE = {
 }
 MULTIPLEXERS = ("tmux", "herdr")
 STOP = threading.Event()
+PERMISSION_FORM = "permission-argv"
+PERMISSION_PROMPT_MARKER = "SCREEN_READY_PERMISSION_ARGV"
+PERMISSION_MODELS = {
+    "claude": "sonnet",
+    "codex": "gpt-6-luna",
+    "opencode": "opencode-go/gpt-6-luna",
+}
+PERMISSION_PREFIX = {"claude": [], "codex": ["--no-daemon"], "opencode": ["mini", "--standalone"]}
+OMITTED_PERMISSION_MODE = {"claude": "auto", "codex": "approve-for-me", "opencode": "cafleet-ask"}
+PERMISSION_MODES = {
+    "claude": ("default", "manual", "dontAsk", "acceptEdits", "auto", "bypassPermissions", "plan"),
+    "codex": ("on-request", "never", "approve-for-me"),
+    "opencode": ("cafleet", "cafleet-ask"),
+}
+PERMISSION_MEMBER_NAME = "ScreenPermissionArgvProbe"
+PERMISSION_SUFFIX = {
+    "claude": (["--prompt-suggestions", "false", "--allowedTools", "Bash(cafleet message *)",
+                "--name", PERMISSION_MEMBER_NAME], []),
+    "codex": ([], ["--config=model_reasoning_effort=medium"]),
+    "opencode": ([], ["--prompt"]),
+}
 
 
 def executable(name):
@@ -273,10 +295,11 @@ class Case:
     def start(self):
         self.provider_config()
         version = self.command([self.agent, "--version"]).stdout.strip()
-        self.journal("versions", native=version, director=self.command([self.frontend, "--version"]).stdout.strip(),
-                     binary=self.command([self.binary, "--version"]).stdout.strip(),
-                     mux=self.command([self.native_mux, "-V" if self.mux == "tmux" else
-                                       "--version"]).stdout.strip())
+        self.versions = dict(
+            native=version, director=self.command([self.frontend, "--version"]).stdout.strip(),
+            binary=self.command([self.binary, "--version"]).stdout.strip(),
+            mux=self.command([self.native_mux, "-V" if self.mux == "tmux" else "--version"]).stdout.strip())
+        self.journal("versions", **self.versions)
         self.cli("setup", "--coding-agent", self.backend, output=False)
         checks = self.cli("doctor", check=False)
         version_row, = [row for row in checks if row["name"] == self.backend + ".version"]
@@ -467,14 +490,17 @@ class Case:
         def registration_result():
             if output.exists():
                 result = output.read_text()
+                if not result:
+                    return None
                 (self.evidence / "registration-result.txt").write_text(result)
                 if result.startswith("Error:"):
                     raise RuntimeError(result.strip())
+                return self.cli("fleet", "list")
             frame = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", self.capture("director"))
             for line in frame.splitlines():
                 if "Error: cannot identify Director launch" in line:
                     raise RuntimeError(line.strip())
-            return self.cli("fleet", "list")
+            return None
 
         fleets = wait_for(registration_result, "registration from native shell")
         if len(fleets) != 1:
@@ -482,9 +508,18 @@ class Case:
         self.fleet = fleets[0]["fleet_id"]
         self.director = fleets[0]["director_member_id"]
         flags = ["--model", "opencode-go/gpt-6-luna"] if self.backend == "opencode" else []
-        body = 'SCREEN_READY. Reply with a short word. Use no tools.\nKeep {"state":"ready"}.'
-        member = self.cli("member", "create", "--fleet-id", self.fleet, "--name", "Probe",
-                          "--coding-agent", self.backend, "--permission-mode", self.policy, *flags,
+        requested_mode = self.policy
+        name, marker = "Probe", "SCREEN_READY"
+        if self.options.form == PERMISSION_FORM:
+            name, marker = PERMISSION_MEMBER_NAME, PERMISSION_PROMPT_MARKER
+            requested_mode = self.options.requested_mode
+            flags = ["--model", PERMISSION_MODELS[self.backend]]
+            if self.backend == "codex":
+                flags.extend(["--effort", "medium"])
+        body = f'{marker}. Reply with a short word. Use no tools.\nKeep {{"state":"ready"}}.'
+        permission = [] if requested_mode is None else ["--permission-mode", requested_mode]
+        member = self.cli("member", "create", "--fleet-id", self.fleet, "--name", name,
+                          "--coding-agent", self.backend, *permission, *flags,
                           body,
                           environment=self.member_launch_environment())
         self.member = member["member_id"]
@@ -508,10 +543,17 @@ class Case:
             self.snapshot(role, "registered")
         self.journal("registered", fleet=self.fleet, director=self.director, member=self.member,
                      run=self.run_id, panes=self.panel)
-        self.verify_startup(body)
+        self.member_argv = self.verify_startup(body)
+        if self.options.form == PERMISSION_FORM:
+            if self.backend == "opencode":
+                wait_for(lambda: glyph in self.capture("member"), "native Member editor")
+            else:
+                wait_for(lambda: any(item["kind"] == "output" for item in self.member_pty_records()),
+                         "native Member startup output")
+            return
 
         def completed_initial_turn():
-            if not self.provider_seen("SCREEN_READY"):
+            if not self.provider_seen(marker):
                 return False
             content = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", self.capture("member"))
             return "SCREEN_OUTPUT" in "".join(content.split())
@@ -534,6 +576,37 @@ class Case:
         if "\n" in ready or split(ready) != expected:
             raise RuntimeError("Native startup did not contain the ready command for the disposable fleet")
         self.journal("startup_verified", member=self.member, database=self.url, body_bytes=len(body.encode()))
+        return identity["argv"]
+
+    def verify_permission_argv(self):
+        requested_mode = self.options.requested_mode
+        mode = OMITTED_PERMISSION_MODE[self.backend] if requested_mode is None else requested_mode
+        prefix = PERMISSION_PREFIX[self.backend]
+        if self.backend == "claude":
+            expected = ["--permission-mode", mode]
+        elif self.backend == "opencode":
+            expected = ["--agent", mode]
+        elif mode == "approve-for-me":
+            expected = ["--approve-for-me"]
+        else:
+            expected = ["--ask-for-approval", mode, "--sandbox", "workspace-write"]
+        before_model, after_model = PERMISSION_SUFFIX[self.backend]
+        if self.backend == "claude":
+            before_model = [*before_model[:-1], f"{self.member} - {PERMISSION_MEMBER_NAME}"]
+        suffix = [*before_model, "--model", PERMISSION_MODELS[self.backend], *after_model]
+        backend, requested, resolved = self.query(
+            "SELECT backend, requested_mode, resolved_mode FROM member_runs WHERE run_id = ?",
+            self.run_id,
+        )[0]
+        if (backend, requested, resolved) != (self.backend, requested_mode, mode):
+            raise RuntimeError("The member run did not record the expected permission mode")
+        argv = self.member_argv
+        start = 1 + len(prefix)
+        end = start + len(expected)
+        actual = argv[start:end]
+        if argv[1:start] != prefix or actual != expected or argv[end:-1] != suffix:
+            raise RuntimeError("The native launch did not match the expected permission layout")
+        return dict(mode=resolved, permission_tokens=actual)
 
     def provider_seen(self, marker):
         return self.provider_request(marker) is not None
@@ -1113,21 +1186,103 @@ def cases(args):
         raise RuntimeError(f"Check recording support for {registered}")
     for backend in args.backend or NATIVE:
         for mux in args.mux or MULTIPLEXERS:
-            for form in (*FORMS[backend], "composer", "notification"):
+            forms = (PERMISSION_FORM,) if args.form == [PERMISSION_FORM] else (
+                *FORMS[backend], "composer", "notification")
+            for form in forms:
                 if args.form and form not in args.form:
                     continue
-                scenario = form if form in ("composer", "notification", "question") else "permission"
+                scenario = form if form in (
+                    "composer", "notification", "question", PERMISSION_FORM) else "permission"
                 operation = {"outside": "read-outside", "edit": "edit", "create": "create",
                              "read": "read", "question": "question"}.get(form, "bash")
                 for decision in (args.decision or ["allow", "deny"]) if scenario == "permission" else [None]:
                     name = "-".join(filter(None, [backend, mux, form, decision]))
                     yield SimpleNamespace(name=name, backend=backend, mux=mux, form=form,
                         operation=operation, scenario=scenario, decision=decision,
+                        requested_mode=None if args.permission_mode == "omit" else (
+                            args.permission_mode or NATIVE[backend][1]),
                         body_boundary_scalars=args.body_boundary_scalars,
                         trace_director_input=args.trace_director_input and scenario == "notification",
                         width=args.width, rows=46, zoom=mux == "herdr" and not args.split,
                         resize_width=args.resize_width, wrapped=args.wrapped, director=args.director,
                         obscured=args.obscured)
+
+
+def permission_report_versions(versions):
+    release = r"[0-9]+(?:\.[0-9]+){1,2}[a-z]?(?:-[a-z0-9.]+)?(?:\+[a-z0-9.]+)?"
+    rows = {}
+    for name, value in versions.items():
+        match = re.fullmatch(
+            rf"(?:(?:cafleet|codex-cli|herdr|opencode|tmux) )?v?({release})(?: \(Claude Code\))?",
+            value,
+            flags=re.IGNORECASE,
+        )
+        if match is None:
+            raise RuntimeError("Unexpected version output")
+        rows[name] = match[1]
+    return rows
+
+
+def record_permission_argv(options, args):
+    outcome = dict(backend=options.backend, multiplexer=options.mux)
+    checkpoint = "initialize"
+    if STOP.is_set():
+        return dict(outcome, status="fail", checkpoint="interrupted")
+    try:
+        with TemporaryDirectory(prefix="cfs.", dir="/private/tmp") as temporary:
+            directory = Path(temporary)
+            evidence = directory / "raw"
+            evidence.mkdir(mode=0o700)
+            case = Case(directory, evidence, args.binary, options)
+            failure = None
+            try:
+                for checkpoint in ("preflight", "start", "register"):
+                    getattr(case, checkpoint)()
+                checkpoint = "compare-permission-argv"
+                comparison = case.verify_permission_argv()
+                checkpoint = "validate-versions"
+                versions = permission_report_versions(case.versions)
+            except Exception:
+                traceback.print_exc()
+                failure = checkpoint
+            checkpoint = "cleanup"
+            if not case.close():
+                failure = checkpoint
+    except Exception:
+        traceback.print_exc()
+        return dict(outcome, status="fail", checkpoint=checkpoint)
+    if failure is not None:
+        return dict(outcome, status="fail", checkpoint=failure)
+    return dict(outcome, status="pass", versions=versions, **comparison)
+
+
+def export_permission_report(results, destination):
+    report = json.dumps(results, indent=2) + "\n"
+    markers = {PERMISSION_PROMPT_MARKER, *PERMISSION_MODELS.values(), "--model"}
+    for backend, prefix in PERMISSION_PREFIX.items():
+        before_model, after_model = PERMISSION_SUFFIX[backend]
+        markers.update([*prefix, *before_model, *after_model])
+    if any(marker in report for marker in markers):
+        raise RuntimeError("Permission report contains a private launch marker")
+    (destination / "summary.json").write_text(report)
+
+
+def run_permission_report(plan, args):
+    try:
+        with TemporaryDirectory(prefix="cfs-report.", dir="/private/tmp") as temporary:
+            with (Path(temporary) / "errors.log").open("w") as errors, redirect_stderr(errors):
+                try:
+                    args.results.mkdir(parents=True, mode=0o700)
+                    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+                        results = list(pool.map(lambda case: record_permission_argv(case, args), plan))
+                    export_permission_report(results, args.results)
+                except Exception:
+                    traceback.print_exc()
+                    raise
+    except Exception:
+        print("Permission report failed at export", file=sys.stderr)
+        return 1
+    return int(any(result["status"] != "pass" for result in results))
 
 
 def record(options, args):
@@ -1174,8 +1329,10 @@ def main():
     parser.add_argument("--director", help="Absolute path to a supported Director build of the selected backend")
     parser.add_argument("--mux", action="append", choices=MULTIPLEXERS)
     parser.add_argument("--form", action="append", choices=sorted(
-        {"composer", "notification"}.union(*FORMS.values())))
+        {"composer", "notification", PERMISSION_FORM}.union(*FORMS.values())),
+        help="Select native cases, or use permission-argv alone for a shareable startup comparison")
     parser.add_argument("--decision", action="append", choices=("allow", "deny"))
+    parser.add_argument("--permission-mode", help="Test one backend mode or use omit to test its default")
     parser.add_argument("--jobs", type=int, default=3)
     parser.add_argument("--split", action="store_true", help="Keep herdr split during measurement")
     parser.add_argument("--width", type=int, default=260)
@@ -1192,7 +1349,14 @@ def main():
         parser.error("--director requires an absolute executable path matching one --backend")
     if args.obscured and (not args.resize_width or args.form != ["bash"]):
         parser.error("--obscured requires --form bash and --resize-width")
-    args.sha256 = hashlib.sha256(args.binary.read_bytes()).hexdigest()
+    if args.form and PERMISSION_FORM in args.form and (
+            args.form != [PERMISSION_FORM] or args.decision or args.trace_director_input
+            or args.resize_width is not None or args.wrapped or args.obscured):
+        parser.error("Use --form permission-argv on its own for startup comparison")
+    if args.permission_mode is not None and (
+            args.form != [PERMISSION_FORM] or not args.backend or len(args.backend) != 1
+            or args.permission_mode not in ("omit", *PERMISSION_MODES[args.backend[0]])):
+        parser.error("--permission-mode requires permission-argv and a mode supported by the selected backend")
     plan = list(cases(args))
     if not plan or len({case.name for case in plan}) != len(plan):
         parser.error("Select at least one applicable case and unique filters")
@@ -1200,9 +1364,12 @@ def main():
         parser.error("Use positive jobs and widths of at least 30")
     if args.body_boundary_scalars < 32:
         parser.error("Use a body boundary of at least 32 scalars to fit the trial markers")
-    args.results.mkdir(parents=True, mode=0o700)
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: STOP.set())
+    if args.form == [PERMISSION_FORM]:
+        return run_permission_report(plan, args)
+    args.sha256 = hashlib.sha256(args.binary.read_bytes()).hexdigest()
+    args.results.mkdir(parents=True, mode=0o700)
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         results = list(pool.map(lambda case: record(case, args), plan))
     (args.results / "summary.json").write_text(json.dumps(results, indent=2) + "\n")

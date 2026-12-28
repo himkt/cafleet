@@ -89,5 +89,3 @@ attribute [spec_entry] schedule attemptDeadline literalCutoff submitHasMargin ve
   verifySubmit verify_at_cutoff submit_margin_boundary
 
 end Runner
-
-attribute [guide_entry] Runner.verifySubmit Runner.schedule

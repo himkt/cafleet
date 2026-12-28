@@ -29,5 +29,3 @@ theorem NotificationIsolated.cleared {state : State} (isolated : NotificationIso
     contradiction
 
 end Runner
-
-attribute [guide_entry] Runner.NotificationIsolated

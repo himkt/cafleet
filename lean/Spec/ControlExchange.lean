@@ -480,5 +480,3 @@ private def ownerIdentity (owner : Events.Run) : Except String Identity := do
 attribute [spec_entry] Exchange Health Shutdown Service Result
 
 end ControlExchange
-
-attribute [guide_entry] ControlExchange.checkShutdown ControlExchange.run

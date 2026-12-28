@@ -67,11 +67,11 @@ scanners read every file in their slice in full for judgment, skipping only
 binaries and immutable captured screens (the `screens` data in
 [backend terminal behavior](../../../SPEC.md#backend-terminal-behavior)).
 Read the rest of each profile. These prose exceptions leave
-[residue sweeps](#sweep-pattern-catalog) and [detection conformance](../../../SPEC.md#92-detection-conformance) intact.
+[residue sweeps](#sweep-pattern-catalog) and [native screen conformance](../../../docs/docs/contributing.md#native-screen-conformance) intact.
 
 | Surface | In scope | Untouchable |
 |---|---|---|
-| `docs/`, `README.md`, `SPEC.md`, skills, rules | prose structure and wording | specification guide headings and links to `[guide_entry]` declarations, exact literals and command examples, IMPORTANT / lossless-rule lines, backend-neutral base/overlay separation |
+| `docs/`, `README.md`, `SPEC.md`, skills, rules | prose structure and wording | the specification task map and its links to contract modules, exact literals and command examples, IMPORTANT / lossless-rule lines, backend-neutral base/overlay separation |
 | source code | comments, docstrings, affirmative-workflow P4 fallback sites | flags, options, columns, code paths, log/user-facing/error strings |
 | tests | comments, docstrings, sentinel framing | all logic, assertions, fixtures, parametrizations, names |
 

@@ -1169,6 +1169,3 @@ def execute (host : CommonHost) (evidence : Evidence) (inv : Invocation) : Execu
 attribute [spec_entry] renderSpawnPrompt placement roster execute
 
 end Cli.Member
-
-attribute [guide_entry] Cli.Member.roster Cli.Member.placement Cli.Member.execute Cli.Member.create
-  Cli.Member.LaunchIntent.encode Cli.Member.delete Cli.Member.showMember Cli.Member.renderSpawnPrompt

@@ -1196,6 +1196,3 @@ attribute [spec_entry] initial visible step runObservation Reachable Accepts
   rejectsChangedEffects noTurnsAfterCompletion
 
 end Runtime
-
-attribute [guide_entry] Runtime.initial Runtime.step Runtime.visible Runtime.runObservation
-  Runtime.Reachable Runtime.Accepts Runtime.rejectsChangedEffects Runtime.noTurnsAfterCompletion

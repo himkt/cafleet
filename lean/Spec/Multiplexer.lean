@@ -1106,13 +1106,4 @@ def writePressKeys (server : Server) (pane : String) (deadline : Nat)
 attribute [spec_entry] runOperation probeProcess readPaneContext readPanePid readLayout readRegistrationContext
   closePane closeOwnedPane restoreWindow closeAndRestore spawnPane verifyPressTarget writePressKeys
 
-
 end Multiplexer
-
-attribute [guide_entry] Multiplexer.recorded Multiplexer.detect Multiplexer.Error.render
-  Multiplexer.interpret Multiplexer.verifyPressTarget Multiplexer.writePressKeys Multiplexer.parseKeys
-  Multiplexer.keyArgs Multiplexer.Server.argv Multiplexer.choosePlacement Multiplexer.captureArgs
-  Multiplexer.captureWindow Multiplexer.tmuxListPanes Multiplexer.tmuxLayout Multiplexer.tmuxEqualize
-  Multiplexer.Herdr.createPlan Multiplexer.runOperation Multiplexer.readPaneContext
-  Multiplexer.readRegistrationContext Multiplexer.closeAndRestore Multiplexer.spawnPane
-  Multiplexer.Herdr.liveLayout Multiplexer.Herdr.equalize Multiplexer.Herdr.restore Multiplexer.probeProcess

@@ -332,5 +332,3 @@ attribute [spec_entry] State.recipientKey step_recipientKey
 #print axioms step_recipientKey
 
 end Runner
-
-attribute [guide_entry] Runner.State.recipientKey

@@ -9,11 +9,6 @@ private def utf8 (bytes : ByteArray) : IO String :=
   | some value => pure value
   | none => throw <| IO.userError "CLI result was not UTF-8"
 
-private def requests (result : Transition) : List (String × List String) :=
-  result.effects.filterMap fun
-    | .request name args => some (name, args)
-    | _ => none
-
 private def call (host : CommonHost) (evidence : Control.Evidence) (argv : List String) : IO Transition := do
   let inv ← match Cli.parse argv with
     | .ok inv => pure inv
@@ -134,7 +129,7 @@ private def committedReceipt (result : Transition) : Bool :=
     | _ => false
 
 private def submittedToRunner (result : Transition) : Bool :=
-  (requests result).any (·.1 == "runner submit input")
+  (cliRequests result).any (·.1 == "runner submit input")
 
 private def checkRetainedDispatchIsStable (host : CommonHost) (original : Events.InputRow) : IO Unit := do
   let queued : Events.InputRow := { original with receipt :=
@@ -184,7 +179,7 @@ private def checkReconciliation : IO Unit := do
   for (input, code, diagnostic) in [(row, 1, unavailable), (earlier, 0, "")] do
     let result ← reconcile historical input {}
     expectExact "historical reconciliation checks Director authority without a live request"
-      ((requests result).map Prod.fst) ["resolve Director-only subject", "check root Director"]
+      ((cliRequests result).map Prod.fst) ["resolve Director-only subject", "check root Director"]
     expectExact "historical reconciliation reports the retained disposition"
       (result.exitCode, result.missingEvidence, result.stderr.data) (code, none, diagnostic.toUTF8.data)
     if code != 0 then expectExact "unavailable runner has no output" result.stdout.isEmpty true
@@ -380,7 +375,7 @@ private def checkCaptureServer : IO Unit := do
   let output ← utf8 matching.stdout
   let argv := ["tmux", "-S", "/a", "capture-pane", "-p", "-e", "-t", "%1", "-S", "-1001"]
   expectExact "capture reads the last clean line from the registered server"
-    (matching.exitCode, output, (requests matching).filter (·.1 == "capture pane"))
+    (matching.exitCode, output, (cliRequests matching).filter (·.1 == "capture pane"))
     (0, "last", [("capture pane", argv)])
   let json ← capture (.ok ⟨.tmux, "/a"⟩) "1" ["--json"]
   expectExact "capture JSON keeps the ordered fields and clean bytes"
@@ -391,11 +386,11 @@ private def checkCaptureServer : IO Unit := do
   let diagnostic ← utf8 unavailable.stderr
   expectExact "server resolution failure precedes invalid line count"
     (unavailable.exitCode, diagnostic.contains "recorded server unavailable",
-      (requests unavailable).any (·.1 == "capture pane")) (1, true, false)
+      (cliRequests unavailable).any (·.1 == "capture pane")) (1, true, false)
   let mismatched ← capture (.ok ⟨.tmux, "/b"⟩)
   expectExact "a resolver cannot redirect capture to another server"
     (mismatched.exitCode != 0 || mismatched.missingEvidence.isSome, mismatched.stdout.isEmpty,
-      (requests mismatched).any (·.1 == "capture pane")) (true, true, false)
+      (cliRequests mismatched).any (·.1 == "capture pane")) (true, true, false)
 
 private def checkExecDelivery : IO Unit := do
   let literal := "echo fixture"
@@ -464,15 +459,15 @@ private def checkHiddenRunnerHandshake : IO Unit := do
   expectExact "hidden runner persists the child PID and identity" (recordedChild result) [some (6, "child")]
   let startupOperations := ["consume pinned launch descriptor", "send prepared", "spawn native child", "send started"]
   expectExact "hidden runner consumes the descriptor during Prepare"
-    (((requests result).map Prod.fst).filter startupOperations.contains) startupOperations
+    (((cliRequests result).map Prod.fst).filter startupOperations.contains) startupOperations
   expectExact "hidden runner records only the emitted permission segment before sending Prepared"
-    ((requests result).filter fun request => ["record permission argv", "send prepared"].contains request.1)
+    ((cliRequests result).filter fun request => ["record permission argv", "send prepared"].contains request.1)
     [("record permission argv", ["--approve-for-me"]),
       ("send prepared", [toString owner.runId, toString owner.epoch, owner.nonce])]
   let unconsumed ← invoke [(1, .prepare startup (.error "injected Prepare unlink failure"))]
   expectExact "failed Prepare consumption prevents replies, publication and child spawn"
     (unconsumed.exitCode, unconsumed.missingEvidence,
-      ((requests unconsumed).map Prod.fst).filter startupOperations.contains,
+      ((cliRequests unconsumed).map Prod.fst).filter startupOperations.contains,
       unconsumed.storage.placements.findSome? (·.paneId.filter (· == startup.pane)))
     (1, none, ["consume pinned launch descriptor"], none)
   let gone ← invoke (published ++ [(3, .disconnect endedAt)])
@@ -481,7 +476,7 @@ private def checkHiddenRunnerHandshake : IO Unit := do
     (1, none, [(true, some endedAt)])
   expectExact "creator disconnect before Start preserves the placement without spawning"
     (gone.storage.placements.findSome? (·.paneId.filter (· == startup.pane)),
-      ((requests gone).map Prod.fst).contains "spawn native child") (some "%1", false)
+      ((cliRequests gone).map Prod.fst).contains "spawn native child") (some "%1", false)
   expectExact "creator disconnect before Start persists no child identity" (recordedChild gone) [none]
   for (label, altered) in [
       ("connection", { startup with connection := 18 }), ("pane", { startup with pane := "%9" }),
@@ -489,13 +484,13 @@ private def checkHiddenRunnerHandshake : IO Unit := do
     let rejected ← invoke (published ++ [(3, .start altered), (4, .disconnect endedAt)])
     expectExact s!"hidden runner rejects a different Start {label} before spawning"
       (rejected.exitCode, rejected.missingEvidence, rejected.runtime.map (fun state => state.run.status == .failed),
-        ((requests rejected).map Prod.fst).filter (fun name => name == "reject runner start" || name == "spawn native child"))
+        ((cliRequests rejected).map Prod.fst).filter (fun name => name == "reject runner start" || name == "spawn native child"))
       (1, none, [true], ["reject runner start"])
   let badChild := { child with pid := 10 }
   let rejected ← invoke (published ++ [(3, .start startup), (4, .spawn child), (5, .running child),
     (6, .started startup badChild)])
   expectExact "hidden runner refuses a Started reply that disagrees with the committed child"
-    (rejected.exitCode, rejected.missingEvidence, ((requests rejected).map Prod.fst).contains "send started")
+    (rejected.exitCode, rejected.missingEvidence, ((cliRequests rejected).map Prod.fst).contains "send started")
     (1, none, false)
   expectExact "child mismatch retains the committed child identity" (recordedChild rejected) [some (6, "child")]
 
@@ -558,7 +553,7 @@ private def permissionStages (fixture : PermissionFixture) (firstAt : Nat) : Lis
     .complete ⟨fixture.association, 0, 0, [121], seq⟩ (.positive 1)]
 
 private def permissionWrites (transition : Transition) : List (List String) :=
-  (requests transition).filterMap fun (name, argv) =>
+  (cliRequests transition).filterMap fun (name, argv) =>
     if name == "write permission answer stage" then some argv else none
 
 private def permissionSnapshot (fixture : PermissionFixture) : Control.PermissionSnapshot :=
@@ -603,7 +598,7 @@ private def inspectionText (result : Transition) (json : Bool) : IO String := do
   return text
 
 private def permissionLockTrace (result : Transition) : List String :=
-  ((requests result).map Prod.fst).filter (fun name =>
+  ((cliRequests result).map Prod.fst).filter (fun name =>
     name == "acquire permission pane input lock" || name == "release permission pane input lock" ||
       name == "write permission answer stage")
 
@@ -702,7 +697,7 @@ private def checkPermissionOpenedDatabase : IO Unit := do
     let operation := if respond then "respond" else "inspect"
     let result ← permission { fixture with host := copiedHost } facts respond true
     let diagnostic ← utf8 result.stderr
-    let exchanges := (requests result).map Prod.fst |>.filter fun name =>
+    let exchanges := (cliRequests result).map Prod.fst |>.filter fun name =>
       ["synchronize permission owner", "inspect permission request", "respond to permission request"].contains name
     expectExact s!"permission {operation}: refuse the copied database without emitting a result"
       (result.exitCode, result.missingEvidence, result.stdout.isEmpty, diagnostic.contains "database")

@@ -134,7 +134,7 @@ def Entry.finalizing (entry : Entry) : Bool :=
 def State.bookkeepingPending (state : State) : Bool :=
   state.pendingAdmission.isSome || state.entries.any fun entry => entry.finalizing || entry.recordRead.isSome
 
-private def State.unresolved (state : State) (owner : Lifecycle.Ownership) : Bool :=
+def State.unresolved (state : State) (owner : Lifecycle.Ownership) : Bool :=
   state.entries.any fun entry =>
     entry.key.database == owner.database && entry.key.run == owner.runId &&
       (entry.current.row == .inProgress || entry.current.row == .uncertain)
@@ -1915,7 +1915,3 @@ attribute [spec_entry] Entry.receipt State.receipts State.authorizes retire reti
 #print axioms service_settled_no_write
 
 end Runner.InputService
-
-attribute [guide_entry] Runner.InputService.verifyMeasuredInteraction
-  Runner.InputService.settlementCheck Runner.InputService.retire Runner.InputService.AccountingEdit
-  Runner.Housekeeping.bookkeepingDeadline Runner.Housekeeping.immediateFailure
