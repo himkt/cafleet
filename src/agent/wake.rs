@@ -953,6 +953,113 @@ mod tests {
     }
 
     #[test]
+    fn wake_capability_cycle_fences_reservations_and_preserves_submissions() {
+        let (mut fixture, actor) = fixture();
+        let director = Actor {
+            member_id: actor.director_id,
+            run_id: None,
+            ..actor.clone()
+        };
+        let dispatch =
+            |conn: &mut Connection, actor: &Actor, operation: &str, key: &str, params| {
+                crate::agent::execute(
+                conn,
+                actor,
+                operation,
+                &json!({
+                    "version": 1, "request_id": key, "fleet_id": actor.fleet_id, "params": params,
+                }),
+            )
+            .unwrap()
+            };
+        let capability = |conn: &mut Connection, state, generation: i64| {
+            dispatch(
+                conn,
+                &director,
+                "capability",
+                &format!("wake-capability-{generation}"),
+                json!({"name": "wake", "state": state, "expected_generation": generation}),
+            )
+        };
+        let activate = |conn: &mut Connection, key: &str, expected_generation| {
+            dispatch(
+                conn,
+                &actor,
+                "wake-goal",
+                key,
+                json!({"expected_generation": expected_generation, "active": true}),
+            )["generation"]
+                .as_i64()
+                .unwrap()
+        };
+        let poll = |conn: &mut Connection, generation| {
+            dispatch(
+                conn,
+                &actor,
+                "wake-poll",
+                &format!("poll-{generation}"),
+                json!({"goal_generation": generation, "frontend_ready": true}),
+            )
+        };
+        let status =
+            |conn: &mut Connection| dispatch(conn, &actor, "wake-status", "status", json!({}));
+
+        capability(&mut fixture.conn, "enabled", 0);
+        let active = activate(&mut fixture.conn, "activate", 0);
+        let sequence =
+            publish_wake(&fixture.conn, actor.fleet_id, actor.member_id, "assigned").unwrap();
+        let reserved = poll(&mut fixture.conn, active);
+        let old_delivery = json!({
+            "wake_id": reserved["wake"]["wake_id"].as_i64().unwrap(), "goal_generation": active,
+        });
+
+        capability(&mut fixture.conn, "disabled", 1);
+        capability(&mut fixture.conn, "enabled", 2);
+        let mut conn = fixture.reopen();
+        let restored = status(&mut conn);
+        assert_eq!(restored["enabled"], true);
+        assert_eq!(restored["active"], false);
+        assert_eq!(restored["pending"], true);
+        let paused = restored["generation"].as_i64().unwrap();
+        let stale = dispatch(
+            &mut conn,
+            &actor,
+            "wake-submit",
+            "submit-stale",
+            old_delivery,
+        );
+        assert_eq!(stale["submitted"], false);
+
+        let resumed = activate(&mut conn, "resume", paused);
+        assert!(resumed > active);
+        let wake = poll(&mut conn, resumed);
+        assert_ne!(wake["wake"]["wake_id"], reserved["wake"]["wake_id"]);
+        assert_eq!(wake["wake"]["sequences"], json!([sequence]));
+        let delivery = json!({
+            "wake_id": wake["wake"]["wake_id"].as_i64().unwrap(), "goal_generation": resumed,
+        });
+        let submission = dispatch(
+            &mut conn,
+            &actor,
+            "wake-submit",
+            "submit-resumed",
+            delivery.clone(),
+        );
+        assert_eq!(submission["submitted"], true);
+
+        capability(&mut conn, "disabled", 3);
+        let disabled = status(&mut conn);
+        assert_eq!(disabled["enabled"], false);
+        assert_eq!(disabled["pending"], true);
+        assert_eq!(disabled["held"], true);
+        let ack = dispatch(&mut conn, &actor, "wake-ack", "ack", delivery);
+        assert_eq!(ack["acknowledged"], true);
+        let acknowledged = status(&mut conn);
+        assert_eq!(acknowledged["pending"], false);
+        assert_eq!(acknowledged["held"], false);
+    }
+
+    #[test]
     fn stall_deadline_moves_only_on_verified_progress_and_fires_once_per_episode() {
         let (fixture, actor) = fixture();
         let stages = [
