@@ -1,4 +1,5 @@
 use super::{Actor, fail};
+use crate::broker::runtime::UNRESOLVED_INPUT;
 use crate::error::Result;
 use crate::pane_lock::{LayoutLock, OwnerLock, PaneLock};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -234,20 +235,22 @@ pub(crate) fn handle(
 
 fn require_settled(conn: &Connection, actor: &Actor) -> Result<()> {
     let unresolved: Option<(String, i64)> = conn.query_row(
-        "SELECT 'message', message_id FROM messages
+        &format!("SELECT 'message', message_id FROM messages
             WHERE to_member_id=?1 AND preview_reserved_at IS NOT NULL
          UNION ALL
          SELECT 'input receipt', input_id FROM member_input_operations i JOIN member_runs r USING(run_id)
-            WHERE r.fleet_id=?2 AND
-              (i.state IN ('in_progress','uncertain') OR (i.state='ready' AND deferred_at IS NOT NULL))
+            WHERE r.fleet_id=?2 AND {UNRESOLVED_INPUT}
          UNION ALL
          SELECT 'permission interaction', interaction_id FROM agent_permission_attempts a
             JOIN member_interactions i USING(interaction_id) JOIN member_runs r USING(run_id)
             WHERE r.fleet_id=?2 AND i.closed_at IS NULL
          UNION ALL
          SELECT 'message claim', claim_id FROM agent_delivery_claims c JOIN agent_delivery_items i USING(claim_id)
-            WHERE c.member_id=?1 AND i.disposition IN ('claimed','uncertain')
-         LIMIT 1",
+            WHERE c.fleet_id=?2 AND i.disposition IN ('claimed','uncertain')
+         UNION ALL
+         SELECT 'wake', wake_id FROM agent_wake_deliveries
+            WHERE fleet_id=?2 AND state='submitted'
+         LIMIT 1"),
         params![actor.director_id, actor.fleet_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;

@@ -26,7 +26,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -578,18 +578,13 @@ pub(crate) fn run_service(
         ensure(!history, "live startup refuses durable history")
     })?;
     let artifacts = RunArtifacts::from_run(&conn, &run)?;
-    let mut wake_signal = if run.backend == "opencode"
-        && crate::agent::enabled(&conn, run.fleet_id, "wake")?
-    {
-        let signal = WakeSignal::open(artifacts.paths.run_dir.join("wake.signal"), clock.now())?;
-        let database_path = run.database_identity_json["canonical_path"]
-            .as_str()
-            .expect("validated database path");
-        signal.configure(&mut descriptor.spawn, format!("sqlite:///{database_path}"))?;
-        Some(signal)
-    } else {
-        None
-    };
+    let mut wake_signal = WakeSignal::for_member(
+        &conn,
+        &run,
+        artifacts.paths.run_dir.join("wake.signal"),
+        clock.now(),
+        &mut descriptor.spawn,
+    )?;
     let _agent_endpoint = crate::agent::identity::Endpoint::start(
         &settings.database_url,
         &run.database_identity_json,
@@ -911,13 +906,33 @@ struct RunnerLoop<'a> {
 }
 
 pub(super) struct WakeSignal {
-    path: std::path::PathBuf,
+    path: PathBuf,
     next_scan: Instant,
     last_pending: Option<i64>,
 }
 
 impl WakeSignal {
-    pub(super) fn open(path: std::path::PathBuf, now: Instant) -> Result<Self> {
+    fn for_member(
+        conn: &Connection,
+        run: &RunRecord,
+        path: PathBuf,
+        now: Instant,
+        spawn: &mut SpawnSpec,
+    ) -> Result<Option<Self>> {
+        if !crate::agent::enabled(conn, run.fleet_id, "wake")? {
+            return Ok(None);
+        }
+        let signal = Self::open(path, now)?;
+        if run.backend == "opencode" {
+            let database_path = run.database_identity_json["canonical_path"]
+                .as_str()
+                .expect("validated database path");
+            signal.configure(spawn, format!("sqlite:///{database_path}"))?;
+        }
+        Ok(Some(signal))
+    }
+
+    pub(super) fn open(path: PathBuf, now: Instant) -> Result<Self> {
         std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -4160,7 +4175,9 @@ mod tests {
                  WHERE fleet_id=?1 AND member_id=?2 ORDER BY sequence",
             )
             .unwrap()
-            .query_map([fixture.fleet, fixture.member], |row| row.get::<_, String>(0))
+            .query_map([fixture.fleet, fixture.member], |row| {
+                row.get::<_, String>(0)
+            })
             .unwrap()
             .map(|row| serde_json::from_str::<Value>(&row.unwrap()).unwrap())
             .collect::<Vec<_>>()

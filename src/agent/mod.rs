@@ -329,8 +329,14 @@ pub(crate) fn execute_authenticated(
         project(conn, operation, &params)?;
         return Ok(data);
     }
-    if write && !matches!(operation, "handover" | "claim-reconcile" | "assignment-ack") {
-        handover::check_active(&tx, &actor)?;
+    if write && operation != "handover" {
+        if matches!(operation, "claim-reconcile" | "assignment-ack" | "wake-ack") {
+            if actor.generation != handover::generation(&tx, fleet_id)? {
+                return Err(fail("conflict", "owner generation changed"));
+            }
+        } else {
+            handover::check_active(&tx, &actor)?;
+        }
     }
     if let Some(name) = gate
         && !enabled(&tx, fleet_id, name)?
