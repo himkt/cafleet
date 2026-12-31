@@ -805,28 +805,91 @@ mod tests {
     }
 
     #[test]
-    fn reconciliation_coalesces_committed_events_when_frontend_is_ready() {
-        let (mut fixture, actor) = fixture();
+    fn reconciliation_coalesces_committed_broker_notifications_when_frontend_is_ready() {
+        use crate::broker::messaging::{insert_message_validated, send_message};
+
+        let mut fixture = Fixture::new();
+        let owner = fixture.activate();
+        let actor = Actor {
+            fleet_id: fixture.fleet,
+            member_id: fixture.director,
+            director_id: fixture.director,
+            run_id: None,
+            generation: 1,
+            operator: false,
+        };
+        let sender = fixture.member;
+        let recipient = fixture.director;
         let active = set_goal(&fixture.conn, &actor, 0, true).unwrap();
+        send_message(&mut fixture.conn, sender, recipient, "Default capability").unwrap();
         assert!(
             reconcile_wake(&fixture.conn, &actor, active, true)
                 .unwrap()
                 .is_none()
         );
-        let tx = fixture.conn.transaction().unwrap();
-        publish_wake(&tx, actor.fleet_id, actor.member_id, "rolled-back").unwrap();
-        tx.rollback().unwrap();
-        let first =
-            publish_wake(&fixture.conn, actor.fleet_id, actor.member_id, "assigned").unwrap();
-        let second = publish_wake(
+
+        super::super::capability(
             &fixture.conn,
-            actor.fleet_id,
-            actor.member_id,
-            "input-ready",
+            &actor,
+            &json!({"name": "wake", "state": "enabled", "expected_generation": 0}),
         )
         .unwrap();
-
+        let tx = fixture.conn.transaction().unwrap();
+        let rolled_back = insert_message_validated(&tx, sender, recipient, "Rolled back").unwrap();
+        assert!(
+            latest_pending(&tx, actor.fleet_id, recipient)
+                .unwrap()
+                .is_some()
+        );
+        tx.rollback().unwrap();
         let reopened = fixture.reopen();
+        assert!(crate::broker::get_message(&reopened, rolled_back.message_id).is_err());
+        assert_eq!(
+            latest_pending(&reopened, actor.fleet_id, recipient).unwrap(),
+            None
+        );
+
+        let tx = fixture.conn.transaction().unwrap();
+        let message = insert_message_validated(&tx, sender, recipient, "Committed message").unwrap();
+        tx.commit().unwrap();
+        let notification = fixture.open(&owner);
+        let notification_id = notification.message_id.unwrap();
+        let reopened = fixture.reopen();
+        let events = |conn: &Connection| {
+            conn.prepare("SELECT sequence, fleet_id, member_id, event_id FROM agent_wake_events ORDER BY sequence")
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let committed = events(&reopened);
+        assert_eq!(
+            committed
+                .iter()
+                .map(|(_, fleet, member, event)| (*fleet, *member, event.clone()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    actor.fleet_id,
+                    recipient,
+                    format!("message:{}", message.message_id)
+                ),
+                (
+                    actor.fleet_id,
+                    recipient,
+                    format!("message:{notification_id}")
+                ),
+            ]
+        );
+
         assert!(
             reconcile_wake(&reopened, &actor, active, false)
                 .unwrap()
@@ -835,7 +898,7 @@ mod tests {
         let wake = reconcile_wake(&reopened, &actor, active, true)
             .unwrap()
             .unwrap();
-        assert_eq!(wake.sequences, [first, second]);
+        assert_eq!(wake.sequences, [committed[0].0, committed[1].0]);
         assert!(submit_wake(&reopened, &actor, wake.wake_id, active).unwrap());
         assert!(
             reconcile_wake(&reopened, &actor, active, true)
@@ -848,6 +911,16 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+
+        let mut reopened = fixture.reopen();
+        super::super::capability(
+            &reopened,
+            &actor,
+            &json!({"name": "wake", "state": "disabled", "expected_generation": 1}),
+        )
+        .unwrap();
+        send_message(&mut reopened, sender, recipient, "Disabled capability").unwrap();
+        assert_eq!(events(&reopened), committed);
     }
 
     #[test]
