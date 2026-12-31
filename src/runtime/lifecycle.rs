@@ -1089,6 +1089,7 @@ mod tests {
 
         let document = b"# Launch\n\n**Status**: Approved\n\n**Progress**: 0/1 tasks complete\n\n## Implementation\n\n### Step 1: Launch\n\n- [ ] Launch. <!-- completed: -->\n";
         let assignment = "Implement this literal: $(false) {member_id}\n日本語";
+        let database_url = "sqlite:///synthetic/ready fixture.db";
         let cases = [
             ("generic fallback", false, false),
             ("managed ready", true, false),
@@ -1172,7 +1173,7 @@ mod tests {
             tx.commit().unwrap();
             let prepared = plan::test_support::load(&fixture.conn, actor.clone(), plan_id).unwrap();
             let (mut member, settings) = overflow(&fixture);
-            member.managed = Some((&prepared, "default"));
+            member.managed = Some((&prepared, database_url));
             if refuse_prepare {
                 let mut host = Host::new(&fixture, Launch::FastExit);
                 let deadline = host.clock().now() + Duration::from_secs(5);
@@ -1236,12 +1237,51 @@ mod tests {
             result.unwrap();
             let pending = pending.unwrap();
             let startup = pending.managed_prompt.unwrap();
+            let run = pending.run;
             assert!(startup.contains("ROLE: tester\n"));
             assert!(startup.contains(&format!("TASK REVISION: {}\n", task_revision + 1)));
-            assert_eq!(startup.contains("cafleet agent ready --params"), messaging);
+            for binding in [
+                format!("FLEET ID: {}", actor.fleet_id),
+                format!("DIRECTOR MEMBER ID: {}", actor.member_id),
+                format!("YOUR MEMBER ID: {}", run.member_id),
+                format!("DATABASE URL: {database_url}"),
+            ] {
+                assert!(
+                    startup.lines().any(|line| line == binding),
+                    "{name}: {binding}"
+                );
+            }
+            let generic_commands: Vec<_> = startup
+                .lines()
+                .filter(|line| line.contains("cafleet message send --from-member-id"))
+                .collect();
+            let managed_commands: Vec<_> = startup
+                .lines()
+                .filter(|line| line.contains("cafleet agent ready"))
+                .collect();
+            let ready_params = json!({
+                "workflow_id": workflow_id,
+                "assignment_revision": task_revision + 1,
+            });
+            if messaging {
+                let expected = format!(
+                    "MANAGED READY COMMAND: cafleet agent ready --params '{ready_params}' \
+                     --request-id ready-{} --database-url '{database_url}'",
+                    run.run_id
+                );
+                assert_eq!(managed_commands, [expected.as_str()], "{name}");
+                assert!(generic_commands.is_empty(), "{name}: {generic_commands:?}");
+            } else {
+                let expected = format!(
+                    "READY COMMAND: cafleet message send --from-member-id {} --to-member-id {} \
+                     \"ready\" --database-url '{database_url}'",
+                    run.member_id, actor.member_id
+                );
+                assert_eq!(generic_commands, [expected.as_str()], "{name}");
+                assert!(managed_commands.is_empty(), "{name}: {managed_commands:?}");
+            }
             assert_eq!(startup.contains("READY MODE: generic"), !messaging);
             assert!(startup.ends_with("Read the assignment."));
-            let run = pending.run;
             let recipient = Actor {
                 member_id: run.member_id,
                 run_id: Some(run.run_id),
@@ -1322,7 +1362,7 @@ mod tests {
             assert_eq!(snapshot(&fixture.conn), before_running);
             let ready = json!({
                 "version": 1, "request_id": format!("ready-{}", run.run_id), "fleet_id": actor.fleet_id,
-                "params": {"workflow_id": workflow_id, "assignment_revision": task_revision + 1}
+                "params": ready_params
             });
             if messaging {
                 let direct = execute(&mut fixture.conn, &recipient, "ready", &ready).unwrap();
