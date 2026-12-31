@@ -699,6 +699,18 @@ function wakeRpc(args, state) {
       break
     case "wake-ack":
       assert.equal(input.wake_id, 1)
+      if (state.beforeAck === "pause") {
+        state.generation += 1
+        state.active = false
+      } else if (state.beforeAck === "external settlement") {
+        state.pending = state.held = false
+        state.acknowledged.push({wake_id: input.wake_id, goal_generation: input.goal_generation})
+      }
+      if (input.native_confirmation && (!state.held || (state.mode === "enabled" &&
+          (!state.active || input.goal_generation !== state.generation)))) {
+        error = {code: "conflict", message: "conflict: native wake confirmation is no longer current"}
+        break
+      }
       state.pending = state.held = false
       state.acknowledged.push(input)
       data = {acknowledged: true}
@@ -771,6 +783,10 @@ function wakeAcknowledgments(h) {
   return h.state().requests.filter(({operation}) => operation === "wake-ack").map(({input}) => input)
 }
 
+function nativeConfirmation(wake) {
+  return {...wake.metadata.cafleetWake, native_confirmation: true}
+}
+
 test("only managed progress and completion expose an optional wake receipt", async t => {
   t.mock.method(console, "warn", () => {})
   const generic = await host()
@@ -803,12 +819,12 @@ test("authenticated Director queues one actionable wake and falls back after a s
   assert.equal(await h.inContext(wake), 1)
   await h.emit("session.execution.succeeded", {messageID: wake.id})
   assert.equal(h.state().held, false)
-  assert.deepEqual(wakeAcknowledgments(h), [wake.metadata.cafleetWake])
+  assert.deepEqual(wakeAcknowledgments(h), [nativeConfirmation(wake)])
   const settled = h.goal()
   assert.equal((await h.tool("cafleet_goal_complete", {wake_receipt: receipt})).ok, false)
   assert.deepEqual(h.goal(), settled)
   await h.emit("session.execution.succeeded", {messageID: wake.id})
-  assert.deepEqual(wakeAcknowledgments(h), [wake.metadata.cafleetWake])
+  assert.deepEqual(wakeAcknowledgments(h), [nativeConfirmation(wake)])
   assert.equal(h.items.length, 1, "idle success does not queue a managed turn")
   h.disable()
   await h.emit("session.execution.succeeded")
@@ -832,9 +848,9 @@ test("a disabled Director wake stays held until its matching native completion",
   assert.equal(h.state().held, false)
   assert.equal(h.items.length, 2)
   assert.equal(h.items[1].metadata.cafleetWake, undefined)
-  assert.deepEqual(wakeAcknowledgments(h), [wake.metadata.cafleetWake])
+  assert.deepEqual(wakeAcknowledgments(h), [nativeConfirmation(wake)])
   await h.emit("session.execution.succeeded", {messageID: wake.id})
-  assert.deepEqual(wakeAcknowledgments(h), [wake.metadata.cafleetWake])
+  assert.deepEqual(wakeAcknowledgments(h), [nativeConfirmation(wake)])
 })
 
 for (const tool of ["cafleet_goal_progress", "cafleet_goal_complete"]) {
@@ -876,12 +892,43 @@ for (const tool of ["cafleet_goal_progress", "cafleet_goal_complete"]) {
     const settled = h.goal()
     assert.equal(settled.status, completes ? "complete" : "active")
     assert.equal(h.state().held, false)
-    assert.deepEqual(wakeAcknowledgments(h), [wake.metadata.cafleetWake])
+    assert.deepEqual(wakeAcknowledgments(h), [nativeConfirmation(wake)])
 
     assert.equal((await h.tool("cafleet_goal_complete", {wake_receipt: receipt})).ok, false)
     assert.deepEqual(h.goal(), settled)
     await h.emit("session.execution.succeeded", {messageID: wake.id})
-    assert.deepEqual(wakeAcknowledgments(h), [wake.metadata.cafleetWake])
+    assert.deepEqual(wakeAcknowledgments(h), [nativeConfirmation(wake)])
+  })
+}
+
+for (const path of ["keyed success", "receipt tool"]) {
+  test(`${path} preserves the goal when confirmation races with ${path === "keyed success" ? "pause" : "external settlement"}`, async t => {
+    t.mock.method(console, "warn", () => {})
+    const h = await directorWakeHost(t, "enabled", path.replace(" ", "-race-"))
+    await h.command("check acknowledgment fencing")
+    const wake = h.items[0]
+    const goal = h.goal()
+    const delivery = wake.metadata.cafleetWake
+    assert.equal(await h.inContext(wake), 1)
+    const keyed = path === "keyed success"
+    h.state().beforeAck = keyed ? "pause" : "external settlement"
+    const before = h.state().requests.length
+    if (keyed) {
+      await h.emit("session.execution.succeeded", {messageID: wake.id})
+    } else {
+      const reply = await h.tool("cafleet_goal_complete", {wake_receipt: wakeReceipt(wake)})
+      assert.equal(reply.ok, false)
+    }
+    assert.deepEqual(h.state().requests.slice(before, before + 2), [
+      {operation: "wake-status", input: {delivery}},
+      {operation: "wake-ack", input: nativeConfirmation(wake)},
+    ])
+    assert.deepEqual(wakeAcknowledgments(h), [nativeConfirmation(wake)])
+    assert.deepEqual(h.state().acknowledged, keyed ? [] : [delivery])
+    assert.equal(h.state().held, keyed)
+    assert.equal(h.state().generation, delivery.goal_generation + Number(keyed))
+    assert.deepEqual(h.goal(), goal)
+    assert.equal(h.items.length, 1)
   })
 }
 

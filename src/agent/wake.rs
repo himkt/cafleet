@@ -1105,7 +1105,16 @@ mod tests {
                 .expect("wake-status reports acknowledgment for a requested delivery")
         };
         assert!(!delivery_status(&mut conn, &actor, &delivery));
-        let ack = dispatch(&mut conn, &actor, "wake-ack", "ack", delivery.clone());
+        let ack = dispatch(
+            &mut conn,
+            &actor,
+            "wake-ack",
+            "ack-native-disabled",
+            json!({
+                "wake_id": delivery["wake_id"], "goal_generation": delivery["goal_generation"],
+                "native_confirmation": true,
+            }),
+        );
         assert_eq!(ack["acknowledged"], true);
         let acknowledged = dispatch(
             &mut conn,
@@ -1128,6 +1137,101 @@ mod tests {
             &actor,
             &json!({"wake_id": reserved["wake"]["wake_id"], "goal_generation": resumed}),
         ));
+    }
+
+    #[test]
+    fn native_acknowledgment_conflicts_after_goal_changes_or_manual_settlement() {
+        for case in ["pause", "replacement", "manual settlement"] {
+            let (mut fixture, actor) = fixture();
+            let director = Actor {
+                member_id: actor.director_id,
+                run_id: None,
+                ..actor.clone()
+            };
+            let dispatch = |conn: &mut Connection, actor: &Actor, operation, key, params| {
+                crate::agent::execute(
+                    conn,
+                    actor,
+                    operation,
+                    &json!({
+                        "version": 1, "request_id": key, "fleet_id": actor.fleet_id, "params": params,
+                    }),
+                )
+            };
+            let conn = &mut fixture.conn;
+            dispatch(
+                conn,
+                &director,
+                "capability",
+                "enable-wake",
+                json!({"name": "wake", "state": "enabled", "expected_generation": 0}),
+            )
+            .unwrap();
+            let generation = set_goal(conn, &actor, 0, true).unwrap();
+            publish_wake(conn, actor.fleet_id, actor.member_id, "assigned").unwrap();
+            let wake = reconcile_wake(conn, &actor, generation, true)
+                .unwrap()
+                .unwrap();
+            assert!(
+                submit_wake(conn, &actor, wake.wake_id, generation).unwrap(),
+                "{case}"
+            );
+            let delivery = json!({"wake_id": wake.wake_id, "goal_generation": generation});
+            let status = |conn: &mut Connection| {
+                dispatch(
+                    conn,
+                    &actor,
+                    "wake-status",
+                    "inspect-delivery",
+                    json!({"delivery": delivery}),
+                )
+                .unwrap()
+            };
+            let ready = status(conn);
+            assert_eq!(ready["held"], true, "{case}");
+            assert_eq!(ready["generation"], generation, "{case}");
+
+            let settled = case == "manual settlement";
+            if settled {
+                let ack =
+                    dispatch(conn, &actor, "wake-ack", "manual-first", delivery.clone()).unwrap();
+                assert_eq!(ack["acknowledged"], true, "{case}");
+            } else {
+                let replace = case == "replacement";
+                dispatch(
+                    conn,
+                    &actor,
+                    "wake-goal",
+                    "change-goal",
+                    json!({"expected_generation": generation, "active": replace, "replace": replace}),
+                )
+                .unwrap();
+            }
+            let before_confirmation = status(conn);
+            let error = dispatch(
+                conn,
+                &actor,
+                "wake-ack",
+                "confirm-native",
+                json!({
+                    "wake_id": wake.wake_id, "goal_generation": generation, "native_confirmation": true,
+                }),
+            )
+            .unwrap_err();
+            assert!(error.message().starts_with("conflict"), "{case}: {error}");
+            let after_confirmation = status(conn);
+            assert_eq!(after_confirmation, before_confirmation, "{case}");
+            assert_eq!(after_confirmation["acknowledged"], settled, "{case}");
+            assert_eq!(after_confirmation["held"], !settled, "{case}");
+            assert_eq!(after_confirmation["pending"], !settled, "{case}");
+
+            let manual =
+                dispatch(conn, &actor, "wake-ack", "manual-after", delivery.clone()).unwrap();
+            assert_eq!(manual["acknowledged"], true, "{case}");
+            let drained = status(conn);
+            assert_eq!(drained["held"], false, "{case}");
+            assert_eq!(drained["pending"], false, "{case}");
+        }
     }
 
     #[test]
