@@ -2,7 +2,7 @@
 
 **Status**: In Progress
 
-**Progress**: 7/18 tasks complete
+**Progress**: 8/18 tasks complete
 
 **Last Updated**: 2026-12-31
 
@@ -176,19 +176,45 @@ For each matrix cell, create one reproducible manifest per build and configurati
 
 The local implementation uses CAFleet 0.46.0 for its separate schema. Keep the installed runtime and old databases on their matching versions. The experimental operations require authenticated sessions and fleet capability selection. No automatic lookup backend or savings claim has qualified for promotion.
 
-The baseline at `7a1bc5c7` and candidate at `2a06696a` each ran isolated setup and wrapped startup on the following hosts. The candidate binary SHA-256 was `f58893e4c858baa05aa8b9828dfe049c15fd7928157e1595921961ece7e82707`. The observations cover process startup and database selection. Every disposable database had zero fleet, member and message rows at the registration check.
+Initial isolated setup and launch at `7a1bc5c7` and `2a06696a` reached the native authentication screens. Subsequent trials used authorized native CLI authentication with separate CAFleet databases, work directories and multiplexer sessions. The native clients used their normal login stores. The trials did not isolate every native profile or control provider cache state.
 
-| Native executable | tmux 3.8 | herdr 0.9.5 |
+### Authenticated startup and delivery
+
+The comparison used these executable SHA-256 digests on macOS.
+
+| Trial | Revision | Executable SHA-256 |
 |---|---|---|
-| Codex 0.178.0 | Wrapped, 80×23 | Wrapped, 54×23 |
-| Claude Code 2.1.350 | Wrapped, 80×23 | Wrapped, 54×23 |
-| OpenCode 2.5.1, `opencode-go/gpt-6-luna` | Wrapped, 80×23 | Wrapped, 54×23 |
+| pre | `7a1bc5c7` | `1a19b8339ff2d6a2efa3f7718b95323b4c0a5be21043671c7a03fd5c817ae7b3` |
+| after4 | `ec19a392` | `03ac23264a1b59da2b170337170a78791f179af657e2aaf42b10146bbf941962` |
 
-Use fresh, authorized native authentication to continue registration and delivery. The isolated startup trials ended after the process checks. Authenticated turns, acceptance of permission responses, handover, capture continuity across owners, rollback, paired task costs and hook correlation remain open. Keep ordinary PTY delivery and exact message lookup. The paired scorer in [tools](../../tools/README.md) passed synthetic threshold and required-zero checks. There are no measured native task pairs.
+Each trial verified the wrapper arguments and direct native child. Director registration and the model response `CF289-451` succeeded in every cell. The response was observed in the native frontend. The independent broker checks covered registration and message delivery. The tmux 3.8 session started at 300×48 and herdr 0.9.5 used a separate session with a Director pane around 274×47 before the Member split. The candidate explicitly enabled `messaging` at generation 1 in these disposable fleets. Ordinary notifications used the fetch-only PTY path on both builds.
 
-After the startup trial, `f045e52d` added evidence retirement and Create publication tests. `44782587` included bound permission commands in managed event inspection. Repeat the native matrix on the release candidate, including the final permission change. The following results cover the local implementation through `44782587`.
+The trial key combines backend, multiplexer and build. In each fresh fleet, Member 2 sent `native-289-ready` to Director 1 as message 1. The Director sent message 2 with the UTF-8 body `"native-289-fixture\nUnicode: café 東京 🐾\ttrailing spaces  \n"`. In every cell, both rows reached `sent` and the CLI JSON agreed with SQLite on IDs, sender, recipient, status and exact text. The Member was instructed to fetch the reference and acknowledge the fixture with `native-289-exact-fixture-accepted`. The table reports elapsed seconds from Member creation to the exact sent acknowledgment (message 3) or the end of the 60-second reply window. Each entry is one trial.
 
-- `mise //:test` ran 652 CAFleet tests, 18 terminal tests and 3 doctests successfully. The 12 ignored entries are child-process fixtures. The final run used two test threads after temporary process-start failures under concurrent builds.
+| Director / model | Multiplexer | Member / resolved mode | pre | after4 |
+|---|---|---|---|---|
+| Codex 0.178.0 / `gpt-6.2-sol` | tmux | Codex / `approve-for-me` | Sent 22.57 | Sent 18.98 |
+| Codex 0.178.0 / `gpt-6.2-sol` | herdr | Codex / `approve-for-me` | Sent 20.29 | Sent 22.81 |
+| Claude Code 2.1.350 / `sonnet` | tmux | Claude Code / `auto` | Missing 64.47 | Missing 62.75 |
+| Claude Code 2.1.350 / `sonnet` | herdr | Claude Code / `auto` | Queued 62.86 | Missing 62.97 |
+| OpenCode 2.5.1 / `opencode-go/gpt-6-luna` | tmux | Codex / `approve-for-me` | Sent 38.08 | Sent 20.03 |
+| OpenCode 2.5.1 / `opencode-go/gpt-6-luna` | herdr | OpenCode / `cafleet-ask` | Sent 10.46 | Sent 8.95 |
+
+OpenCode Member acceptance applies to herdr. The tmux trial exercised OpenCode as Director with an eligible Codex Member. All Claude trials timed out with a Director observed in `held / composer_busy`. The baseline herdr acknowledgment remained queued. The other three had no acknowledgment row at inspection. The cause of the missing replies remains unknown. Broker delivery alone cannot establish model consumption.
+
+Earlier attempts encountered a long socket path, a narrow composer, a nested launcher with a different executable and a first-run authentication prompt. The trials above used short runtime paths, wider terminals and independent multiplexer servers. An earlier authenticated Codex trial exposed a macOS error setting a read timeout after the RPC peer closed. A committed operation could appear to fail with `EINVAL`. The regression at `a9d3a740` failed before the fix at `ec19a392`. The client now drains buffered bytes under an absolute deadline. Both Codex frontends returned an inbox result after the fix.
+
+### Output size and rollback
+
+In each candidate cell with a sent acknowledgment, submitting `agent reply 1 probe-response --request-id local-response` twice produced one receipt and one sent message 4. Disabling `messaging` advanced the generation to 2, preserved the receipt and allowed the ordinary broker to send `native-289-rollback` as message 5. This covered live disable and generic delivery. Restart, in-flight recovery and handover remain open.
+
+Before disable, compare two `message show ID --json` calls for IDs 1 and 3 with one `agent inbox` call on the same Director. Verify ordered message IDs, both endpoints, null event IDs and exact bodies. Count stdout including line endings. In each of the four eligible trials, five alternating comparisons returned 479 bytes and characters across the two lookups and 369 for the inbox, a 23.0% reduction for these two short messages. The compact projection omits full history metadata. Median elapsed milliseconds including process startup were 18.5 to 12.4 for Codex tmux, 18.8 to 23.4 for Codex herdr, 18.6 to 21.9 for OpenCode tmux and 19.9 to 25.0 for OpenCode herdr. The output reduction came with higher median latency in three cells.
+
+This repeated read of a fixed inbox measures CLI output only. Provider token counts and dedicated fetch calls were unavailable. No capability qualifies for promotion. The paired scorer in [tools](../../tools/README.md) passed synthetic threshold and required-zero checks. Full cold and warm task pairs, native hook correlation, the remaining permission and recovery scenarios and independent review remain open.
+
+### Local checks
+
+- At `ec19a392`, `mise //:test` passed 653 CAFleet tests, 18 terminal tests and 3 doctests with two test threads. The 12 ignored entries are child-process fixtures. Type checking and lint passed. The following earlier verification covered the implementation through `44782587`.
 - `mise //:typecheck`, `mise //:lint`, `mise //:proof` and `mise //docs:build` passed. Lean rejected all four mutations.
 - Full and stripped `mise //:build` outputs produced matching schemas and installed assets in isolated homes. The executable configuration pointed to each build's own binary. The historical database remained readable with its matching build, and candidate rejection preserved the database, WAL and SHM bytes.
 - Local cross-builds produced executable archives and Homebrew bottles for macOS arm64 and Linux musl x86-64 and arm64. Archive members and executable hashes matched the local builds. This checks packaging on the development host. Clean release CI and native acceptance remain separate gates.
@@ -197,9 +223,7 @@ After the startup trial, `f045e52d` added evidence retirement and Create publica
 
 ### Step 1: Establish the baseline, authority and evidence
 
-COMMENT(verifier): Verification gap. The wrapped baseline reached all six isolated panes. Codex tmux is held at login, and the isolated databases had no registrations or delivery rows at the initial check. Complete fresh native authentication in the authorized disposable configurations, then register and run the probes recorded in `.native-evidence.md`.
-
-- [ ] Build and record the isolated `7a1bc5c7` baseline on the real native matrix. Define controlled measurements, per-switch on/off pairs and observable parity oracles. <!-- completed: -->
+- [x] Build and record the isolated `7a1bc5c7` baseline on the real native matrix. Define controlled measurements, per-switch on/off pairs and observable parity oracles. <!-- completed: 2026-12-31T19:58 -->
 - [x] Implement versioned agent envelopes, owner-bound authority, capability switches and fleet-private evidence publication, reads, authorized export and cleanup. Test cross-fleet denial, expiry, open reads at teardown, orphaned publication and integrity failures. Update `SPEC.md`, affected Lean contracts and shipped authorization instructions as each operation lands. <!-- completed: 2026-12-31T19:28 -->
 - [x] Implement revision and outbox primitives, task identities and document projection before dependent operations. Test conflicts, publication crashes and external edits. <!-- completed: 2026-12-31T19:28 -->
 
