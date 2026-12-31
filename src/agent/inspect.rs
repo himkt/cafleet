@@ -1,3 +1,500 @@
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, from_value, json};
+use std::sync::mpsc::{self, SyncSender};
+
+use super::{Actor, evidence, fail};
+use crate::broker::runtime::{self, RunOwner, RuntimeEventKind};
+use crate::error::Result;
+
+pub(crate) const SCHEMA: &str = "
+CREATE TABLE agent_capture_chunks (
+    run_id INTEGER NOT NULL REFERENCES member_runs(run_id),
+    owner_epoch INTEGER NOT NULL,
+    stream_generation INTEGER NOT NULL CHECK(stream_generation > 0),
+    sequence INTEGER NOT NULL CHECK(sequence > 0),
+    rows INTEGER NOT NULL CHECK(rows > 0),
+    columns INTEGER NOT NULL CHECK(columns > 0),
+    evidence_id TEXT NOT NULL REFERENCES agent_evidence(evidence_id) ON DELETE CASCADE,
+    PRIMARY KEY (run_id, owner_epoch, stream_generation, sequence)
+);
+";
+
+const PAGE_SIZE: i64 = 100;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventParams {
+    message_id: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaptureParams {
+    member_id: i64,
+    cursor: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Cursor {
+    database_instance: String,
+    reader_id: i64,
+    reader_generation: i64,
+    capability_generation: i64,
+    target_id: i64,
+    run_id: i64,
+    owner_epoch: i64,
+    stream_generation: i64,
+    sequence: i64,
+}
+
+pub(crate) fn handle(
+    conn: &Connection,
+    actor: &Actor,
+    operation: &str,
+    params: &Value,
+    _request_id: &str,
+) -> Result<Value> {
+    let invalid = |cause: serde_json::Error| fail("invalid_request", cause);
+    match operation {
+        "event-inspect" => {
+            let EventParams { message_id } = from_value(params.clone()).map_err(invalid)?;
+            Ok(inspect_event(conn, actor, message_id)?.0)
+        }
+        "capture" => capture(conn, actor, from_value(params.clone()).map_err(invalid)?),
+        _ => Err(fail("unsupported", "unknown inspection operation")),
+    }
+}
+
+fn inspect_event(
+    conn: &Connection,
+    actor: &Actor,
+    message_id: i64,
+) -> Result<(Value, Option<crate::runtime::PermissionInspectInput>)> {
+    if message_id <= 0 {
+        return Err(fail("invalid_request", "message_id must be positive"));
+    }
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM messages WHERE message_id=?1)",
+        [message_id],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Err(fail("not_found", "message not found"));
+    }
+    let message = crate::broker::get_message(conn, message_id)?;
+    if message.to_member_id != actor.member_id {
+        return Err(fail("forbidden", "message belongs to another inbox"));
+    }
+    let integrity = |cause: crate::error::CafleetError| fail("integrity_error", cause.message());
+    let event_id = runtime::verified_message_event_id(conn, &message).map_err(integrity)?;
+    let mut data = json!({"message_id": message_id, "event_id": event_id, "actionable": false});
+    let Some(event_id) = event_id else {
+        data["reason"] = json!("ordinary_message");
+        return Ok((data, None));
+    };
+    let view = runtime::get_event(conn, event_id).map_err(integrity)?;
+    if view.run.run.fleet_id != actor.fleet_id || view.run.run.director_member_id != actor.member_id
+    {
+        return Err(fail(
+            "forbidden",
+            "event belongs to another fleet or Director",
+        ));
+    }
+    if view.event.kind == RuntimeEventKind::InteractionOpened
+        && let Some(interaction) = view.interaction
+        && interaction.closed_at.is_none()
+    {
+        data["reason"] = json!("live_inspection_unavailable");
+        let input = crate::runtime::PermissionInspectInput {
+            event_id,
+            interaction_id: interaction.interaction_id,
+            director_member_id: actor.member_id,
+        };
+        return Ok((data, Some(input)));
+    }
+    data["reason"] = json!("no_open_request");
+    Ok((data, None))
+}
+
+pub(crate) fn enrich_event(
+    conn: &mut Connection,
+    settings: &crate::config::Settings,
+    actor: &Actor,
+    verified: Value,
+) -> Result<Value> {
+    let message_id = verified["message_id"]
+        .as_i64()
+        .ok_or_else(|| fail("integrity_error", "event inspection omitted the message ID"))?;
+    let tx = conn.transaction()?;
+    let (mut data, request) = inspect_event(&tx, actor, message_id)?;
+    tx.commit()?;
+    if data["event_id"] != verified["event_id"] {
+        return Err(fail(
+            "integrity_error",
+            "message association changed during inspection",
+        ));
+    }
+    let Some(request) = request else {
+        return Ok(data);
+    };
+    if super::handover::generation(conn, actor.fleet_id)? != actor.generation {
+        return Err(fail(
+            "conflict",
+            "Director generation changed before inspection",
+        ));
+    }
+    if let Ok((inspection, missing)) =
+        crate::runtime::inspect_permission(conn, settings, &request, crate::time::Deadline::new())
+    {
+        if super::handover::generation(conn, actor.fleet_id)? != actor.generation {
+            return Err(fail(
+                "conflict",
+                "Director generation changed during inspection",
+            ));
+        }
+        let actionable = inspection.answer_capability == runtime::Coverage::Tested;
+        data["actionable"] = json!(actionable);
+        data["reason"] = json!(inspection.capability_reason);
+        data["request"] =
+            crate::output::json::permission_inspection(&inspection, &missing)["request"].clone();
+        data["owner_generation"] = json!(actor.generation);
+    }
+    Ok(data)
+}
+
+pub(crate) struct CaptureObservation<'a> {
+    pub(crate) stream_generation: i64,
+    pub(crate) sequence: i64,
+    pub(crate) rows: u16,
+    pub(crate) columns: u16,
+    pub(crate) bytes: &'a [u8],
+}
+
+pub(crate) struct CaptureRecorder {
+    sender: SyncSender<Frame>,
+    stream_generation: i64,
+    sequence: i64,
+    tail: Vec<u8>,
+}
+
+struct Frame {
+    stream_generation: i64,
+    sequence: i64,
+    rows: u16,
+    columns: u16,
+    bytes: Vec<u8>,
+}
+
+pub(crate) fn enabled_generation(conn: &Connection, fleet_id: i64) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT generation FROM agent_capabilities
+             WHERE fleet_id=?1 AND name='capture' AND state='enabled'",
+            [fleet_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+impl CaptureRecorder {
+    pub(crate) fn start(
+        database_url: &str,
+        owner: RunOwner,
+        fleet_id: i64,
+        capability_generation: i64,
+    ) -> Result<Self> {
+        let mut conn = crate::db::connect(database_url)?;
+        conn.busy_timeout(std::time::Duration::from_millis(100))?;
+        let (sender, receiver) = mpsc::sync_channel::<Frame>(16);
+        std::thread::Builder::new()
+            .name("cafleet-capture".into())
+            .spawn(move || {
+                for frame in receiver {
+                    let result = (|| -> Result<bool> {
+                        let tx = conn
+                            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                        if enabled_generation(&tx, fleet_id)? != Some(capability_generation) {
+                            return Ok(false);
+                        }
+                        record_capture(
+                            &tx,
+                            &owner,
+                            CaptureObservation {
+                                stream_generation: frame.stream_generation,
+                                sequence: frame.sequence,
+                                rows: frame.rows,
+                                columns: frame.columns,
+                                bytes: &frame.bytes,
+                            },
+                        )?;
+                        tx.commit()?;
+                        Ok(true)
+                    })();
+                    match result {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(cause) => {
+                            eprintln!("Capture chunk {} unavailable: {cause}", frame.sequence);
+                        }
+                    }
+                }
+            })
+            .map_err(crate::runtime::io_error)?;
+        Ok(Self {
+            sender,
+            stream_generation: 1,
+            sequence: 0,
+            tail: Vec::new(),
+        })
+    }
+
+    pub(crate) fn observe(&mut self, rows: u16, columns: u16, bytes: &[u8]) -> bool {
+        if self.redraw_observed(bytes) {
+            self.stream_generation = self
+                .stream_generation
+                .checked_add(1)
+                .expect("capture generation fits i64");
+            self.sequence = 0;
+        }
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .expect("capture sequence fits i64");
+        // The terminal remains responsive under backpressure; a subsequent recorded
+        // sequence exposes the gap to readers.
+        let sent = self.sender.try_send(Frame {
+            stream_generation: self.stream_generation,
+            sequence: self.sequence,
+            rows,
+            columns,
+            bytes: bytes.to_vec(),
+        });
+        !matches!(sent, Err(mpsc::TrySendError::Disconnected(_)))
+    }
+
+    fn redraw_observed(&mut self, bytes: &[u8]) -> bool {
+        const RESET_MARKERS: [&[u8]; 4] = [b"\x1bc", b"\x1b[2J", b"\x1b[?1049h", b"\x1b[?1049l"];
+        const TAIL_LIMIT: usize = 7;
+        let previous_length = self.tail.len();
+        self.tail.extend_from_slice(bytes);
+        let reset = RESET_MARKERS.iter().any(|marker| {
+            self.tail
+                .windows(marker.len())
+                .enumerate()
+                .any(|(start, window)| start + marker.len() > previous_length && window == *marker)
+        });
+        let keep_from = self.tail.len().saturating_sub(TAIL_LIMIT);
+        self.tail.drain(..keep_from);
+        reset
+    }
+}
+
+pub(crate) fn record_capture(
+    conn: &Connection,
+    owner: &RunOwner,
+    observation: CaptureObservation<'_>,
+) -> Result<()> {
+    if conn.is_autocommit() {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        append(&tx, owner, observation)?;
+        tx.commit()?;
+        return Ok(());
+    }
+    append(conn, owner, observation)
+}
+
+fn append(conn: &Connection, owner: &RunOwner, observation: CaptureObservation<'_>) -> Result<()> {
+    let run = runtime::validate_owner(conn, owner)?;
+    if run.status.terminal() {
+        return Err(fail("conflict", "capture requires a live run"));
+    }
+    let CaptureObservation {
+        stream_generation,
+        sequence,
+        rows,
+        columns,
+        bytes,
+    } = observation;
+    if stream_generation <= 0 || sequence <= 0 || rows == 0 || columns == 0 {
+        return Err(fail(
+            "invalid_request",
+            "capture requires positive stream coordinates and geometry",
+        ));
+    }
+    let latest: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT stream_generation, sequence FROM agent_capture_chunks
+         WHERE run_id=?1 AND owner_epoch=?2 ORDER BY stream_generation DESC, sequence DESC LIMIT 1",
+            params![run.run_id, owner.owner_epoch],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if latest.is_some_and(|position| (stream_generation, sequence) <= position) {
+        return Err(fail("conflict", "capture position must advance"));
+    }
+    let producer = Actor {
+        fleet_id: run.fleet_id,
+        member_id: run.member_id,
+        director_id: run.director_member_id,
+        run_id: Some(run.run_id),
+        generation: owner.owner_epoch,
+        operator: false,
+    };
+    let id = evidence::publish(conn, &producer, "capture", "director", bytes)?;
+    conn.execute(
+        "INSERT INTO agent_capture_chunks
+         (run_id, owner_epoch, stream_generation, sequence, rows, columns, evidence_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            run.run_id,
+            owner.owner_epoch,
+            stream_generation,
+            sequence,
+            rows,
+            columns,
+            id
+        ],
+    )?;
+    Ok(())
+}
+
+fn capture(conn: &Connection, actor: &Actor, params: CaptureParams) -> Result<Value> {
+    let CaptureParams { member_id, cursor } = params;
+    if member_id <= 0 {
+        return Err(fail("invalid_request", "member_id must be positive"));
+    }
+    if !actor.is_director() && member_id != actor.member_id {
+        return Err(fail(
+            "forbidden",
+            "capture target belongs to another member",
+        ));
+    }
+    if crate::broker::get_member(conn, member_id, actor.fleet_id)?.is_none() {
+        return Err(fail("forbidden", "capture target is outside the fleet"));
+    }
+    let run_id: i64 = conn.query_row(
+        "SELECT run_id FROM member_runs WHERE member_id=?1 AND fleet_id=?2 ORDER BY run_id DESC LIMIT 1",
+        params![member_id, actor.fleet_id],
+        |row| row.get(0),
+    ).optional()?.ok_or_else(|| fail("not_found", "capture target has no runner"))?;
+    if !actor.is_director() && actor.run_id != Some(run_id) {
+        return Err(fail(
+            "forbidden",
+            "capture caller is outside the current run",
+        ));
+    }
+    let run = runtime::get_run(conn, run_id)?;
+    let identity = runtime::database_identity(conn)?;
+    if identity != run.database_identity_json {
+        return Err(fail(
+            "integrity_error",
+            "capture run belongs to another database instance",
+        ));
+    }
+    let database_instance = identity["instance_id"]
+        .as_str()
+        .expect("validated database instance");
+    let capability_generation = super::capability_generation(conn, actor.fleet_id, "capture")?;
+    let (generation, rows, columns): (i64, u16, u16) = conn
+        .query_row(
+            "SELECT stream_generation, rows, columns FROM agent_capture_chunks
+         WHERE run_id=?1 AND owner_epoch=?2 ORDER BY stream_generation DESC, sequence DESC LIMIT 1",
+            params![run_id, run.owner_epoch],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| fail("unsupported", "no current capture recording is available"))?;
+
+    let mut sequence = 0;
+    let mut reset = false;
+    if let Some(cursor) = cursor {
+        let invalid = || fail("stale_cursor", "invalid or mismatched capture cursor");
+        let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?;
+        let cursor: Cursor = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if cursor.database_instance != database_instance
+            || cursor.reader_id != actor.member_id
+            || cursor.reader_generation != actor.generation
+            || cursor.capability_generation != capability_generation
+            || cursor.target_id != member_id
+            || cursor.sequence < 0
+        {
+            return Err(invalid());
+        }
+        reset = (cursor.run_id, cursor.owner_epoch, cursor.stream_generation)
+            != (run_id, run.owner_epoch, generation);
+        if !reset {
+            let present: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM agent_capture_chunks WHERE run_id=?1
+                 AND owner_epoch=?2 AND stream_generation=?3 AND sequence=?4)",
+                params![run_id, run.owner_epoch, generation, cursor.sequence],
+                |row| row.get(0),
+            )?;
+            if !present {
+                return Err(invalid());
+            }
+            sequence = cursor.sequence;
+        }
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT sequence, evidence_id, rows, columns FROM agent_capture_chunks
+         WHERE run_id=?1 AND owner_epoch=?2 AND stream_generation=?3 AND sequence>?4
+         ORDER BY sequence LIMIT ?5",
+    )?;
+    let mut chunks = stmt.query(params![
+        run_id,
+        run.owner_epoch,
+        generation,
+        sequence,
+        PAGE_SIZE + 1
+    ])?;
+    let mut evidence_ids = Vec::<String>::new();
+    let mut observations = Vec::new();
+    let mut more = false;
+    while let Some(chunk) = chunks.next()? {
+        if evidence_ids.len() == PAGE_SIZE as usize {
+            more = true;
+            break;
+        }
+        let next: i64 = chunk.get(0)?;
+        reset |= sequence.checked_add(1) != Some(next);
+        sequence = next;
+        let id: String = chunk.get(1)?;
+        let rows: u16 = chunk.get(2)?;
+        let columns: u16 = chunk.get(3)?;
+        observations.push(json!({"sequence": next, "rows": rows, "columns": columns}));
+        evidence_ids.push(id);
+    }
+    let cursor = Cursor {
+        database_instance: database_instance.to_owned(),
+        reader_id: actor.member_id,
+        reader_generation: actor.generation,
+        capability_generation,
+        target_id: member_id,
+        run_id,
+        owner_epoch: run.owner_epoch,
+        stream_generation: generation,
+        sequence,
+    };
+    let cursor =
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cursor).expect("capture cursor serializes"));
+    Ok(json!({
+        "run_id": run_id,
+        "stream_generation": generation,
+        "geometry": {"rows": rows, "columns": columns},
+        "reset": reset,
+        "cursor": cursor,
+        "more": more,
+        "evidence_ids": evidence_ids,
+        "observations": observations,
+        "coverage": "recorded_chunks",
+        "screen_reconstruction": "unverified"
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,7 +578,10 @@ mod tests {
             ("capture", json!({"member_id": fixture.member})),
         ] {
             let error = handle(&fixture.conn, &actor, operation, &params, operation).unwrap_err();
-            assert!(error.message().starts_with("forbidden"), "{operation}: {error}");
+            assert!(
+                error.message().starts_with("forbidden"),
+                "{operation}: {error}"
+            );
         }
     }
 

@@ -23,6 +23,7 @@ For command authority and procedures, see [Member](SKILL.md#member) and the [Dir
 | `permission inspect` / `permission respond` | Inspect / answer the current native permission request or question | `INTERACTION_ID` | yes |
 | `message send` | Persist a point-to-point message for the recipient's runner to preview | Sender/recipient flags | yes |
 | `message show` | Read one message | `MESSAGE_ID` | yes |
+| [`agent`](#managed-agent-commands) | Run an authenticated coordination operation | Current session and operation parameters | yes |
 
 `cafleet --version` prints `cafleet <version>` and exits 0. `cafleet help COMMAND…` equals `cafleet COMMAND… --help`; `cafleet` alone, or a group such as `cafleet fleet` without its subcommand, prints help to stderr and exits 2. Repeating a singleton option at one level (`--json --json`) exits 2. `--opt=value` equals `--opt value`.
 
@@ -34,7 +35,7 @@ Place the complete database-assigned integer subject immediately after its subco
 
 `member prompt`, `member exec`, `member press`, `permission respond` and `input reconcile` require `--from-member-id <director-member-id>` (missing: parse error, exit 2). Before any pane access, each requires its subject's fleet live with that ID as root Director; an unknown subject keeps its not-found error. Otherwise it exits 1 with empty stdout and stderr `Error: 'cafleet <command>' is a Director-only command and member <id> is not the root Director of fleet <fleet_id>; send the request to your Director.`
 
-`permission inspect` also requires the Director's `--from-member-id`; every other command carries no guard. The guard is cooperative, checking only the ID a command carries.
+`permission inspect` also requires the Director's `--from-member-id`. The generic command guard is cooperative and checks the ID the command carries. [Managed agent commands](#managed-agent-commands) require a separate authenticated session and enforce operation-specific authority.
 
 ## Database selection
 
@@ -72,6 +73,8 @@ Active rows appear in ascending `member_id` order with `member_id,name,kind,plac
 
 Use recorded broker invocations with a trailing `--database-url URL` to match the scoped Codex and OpenCode grants. Claude members receive a broker group grant at spawn. Recommended Claude host grants use the individual `Bash(cafleet message send *)` and `Bash(cafleet message show *)` prefixes. A leading URL follows normal host review unless a separate grant matches that exact URL and verb. `launch` and Director-only commands follow normal host policy. An operator may keep `Bash(cafleet member prompt *)`, `Bash(cafleet member exec *)` and `Bash(cafleet member press *)` under ask to confirm each Director pane-input dispatch; ask outranks allow.
 
+Managed operations also follow native shell policy. The [Codex rules](../../presets/codex/cafleet.rules) and [OpenCode presets](../../presets/opencode/) grant individual session-bound member operations. Put the database selector after the operation. Use the host's normal policy for other operations, including Director-only and operator actions. Endpoint authorization checks still apply to every granted command.
+
 ## Text bodies
 
 `message send` and `member create` take exactly one positional body or `--file PATH` (`--file -` reads UTF-8 stdin). They preserve nonblank text exactly. Empty or all-Unicode-whitespace text is blank. Missing or conflicting sources and blank positionals exit 2. Blank, unreadable or invalid file or stdin bodies exit 1 ([Error messages](#error-messages)).
@@ -93,6 +96,8 @@ Registration reads the existing window or tab label on the recorded server, rech
 
 `cafleet fleet delete FLEET_ID [--json]` deletes active ordinary members through member deletion, then deregisters the remaining members and the fleet, retaining messages and the Director pane. It is idempotent; a rerun resumes partial cleanup.
 
+Fleet retirement removes private workflow state, spawn plans and admissions. Complete any authorized evidence export before retirement. The fleet-private evidence namespace is fenced on retirement, and recovery resumes any interrupted file cleanup.
+
 Each failure exits 1; only a member that cannot be ended leaves earlier members deregistered:
 
 | Outcome | Error |
@@ -111,6 +116,107 @@ Each failure exits 1; only a member that cannot be ended leaves earlier members 
 ### `message show`
 
 `cafleet message show MESSAGE_ID [--json]` reads the record by ID. JSON includes the exact body, current PTY write state and nullable `event_id` from the unique durable link in the same snapshot. Ordinary messages have a null association. Bound reads verify the event facts, original database identity, member-to-Director envelope and exact canonical payload bytes. Text previews up to 200 Unicode scalars of the body and appends an ellipsis when truncated.
+
+## Managed agent commands
+
+Run a structured request from its registered native session with `cafleet agent OPERATION --file PATH [--json]`. Use `--file -` for UTF-8 JSON on stdin. For a compact call, use `cafleet agent OPERATION --params JSON [--request-id KEY] [--json]`, with a JSON object for the operation parameters. Use the fleet's original database selection on either form. The runtime resolves the acting session and its current owner generation. IDs in the request select records within that authenticated scope.
+
+The structured request contains `version` (currently `1`), `request_id`, `fleet_id` and `params`. Use a key of 1–256 bytes with at least one non-whitespace character. Compact calls derive the fleet ID from the current session and generate a key if `--request-id` is omitted. `--params` accepts up to 16 KiB of inline JSON. For operator operations, pass a fleet-bound `--file` request with `--owner-generation GENERATION` from the verified operator invocation.
+
+An identical write retry under the same actor generation, operation and request ID returns the committed result. Reusing that key with a changed request produces `conflict`. For an uncertain outcome, inspect the corresponding receipt before attempting another write. For a stale cursor, start the read from a fresh snapshot.
+
+Successful requests emit compact JSON on stdout with `version`, `request_id`, `status: "ok"`, `ids` and `data`. Failed agent operations emit compact JSON on stdout and exit 1, with `status: "error"` and `error` containing `code` and `message`. `request_id` is null when the CLI could not recover it. `--json` adds `operation` to both outcomes and adds `provenance` to successful results. Provenance records the authenticated `fleet_id`, `member_id`, nullable `run_id`, `owner_generation` and `operator` flag. Command-line parser errors use the ordinary CLI error path. Follow the reported `retry_after_ms` on `busy` and keep the original key.
+
+Pass a session-bound short form after `cafleet agent` with the same database selection as the structured forms.
+
+| Short form | Selector |
+|---|---|
+| `inbox [--cursor CURSOR]` | Current inbox and optional continuation |
+| `reply MESSAGE_ID TEXT [--request-id KEY]` | Verified inbound message and up to 16 KiB of reply text |
+| `claim-show CLAIM_ID` | Original claim |
+| `event-inspect MESSAGE_ID` | Verified inbound message |
+| `evidence-read EVIDENCE_ID [--offset BYTES] [--length BYTES] [--format utf8\|base64]` | Opaque evidence ID and optional byte range |
+
+Managed capabilities start disabled. The Director uses `capability` with `name`, `state` (`enabled` or `disabled`) and `expected_generation` (initially `0`). The returned generation binds the next change. Enable a capability only for a supported environment after the applicable native and release gates pass. Follow the existing literal, broker and native procedures when a managed capability is unavailable or disabled. Evidence publication and reads require a verified session and access to the evidence's fleet and scope.
+
+```bash
+cafleet agent capability --params '{"name":"repo-query","state":"disabled","expected_generation":0}' --request-id disable-repo-query
+```
+
+### Fleet-private evidence
+
+| Operation | Parameters | Result |
+|---|---|---|
+| `evidence-publish` | `kind`, `scope`, exactly one of `text` or `base64`, optional `source_revision` | `evidence_id`, `digest`, decoded `length` |
+| `evidence-read` | `evidence_id`, optional `offset`, `length`, `format` (`utf8` or `base64`) | Verified `original` metadata, actual byte `offset` and `length`, and exact `text` or `base64` |
+| `evidence-export` | Distinct `evidence_ids`, absolute `destination` and `operator_authorization` | Export ID, destination and exported evidence IDs |
+
+Use `scope: "director"` for evidence shared with your Director. Use `scope: "assignment"` for evidence shared through a current assignment grant. An evidence ID identifies an original within the authenticated fleet and the service checks access on every read. Publish up to 1 MiB of decoded evidence in a structured request. Read up to 64 KiB per page. UTF-8 is the default and offsets must start at code-point boundaries. Advance by the returned byte length. Use `base64` for binary originals or arbitrary byte ranges.
+
+Export runs from the verified operator invocation. Use a new destination directory outside runtime storage and give the operator's authorization for the specified originals. Complete authorized exports before deleting the fleet. Use `message show --json` for broker history independently of the private evidence lifetime.
+
+### Managed messaging
+
+| Operation | Parameters | Result |
+|---|---|---|
+| `ready` | `workflow_id`, optional `assignment_revision` | Ready message ID, `delivery_mode`, and exact assignment text and receipt if returned directly |
+| `assignment-ack` | `ready_request_id`, `assignment_delivery_receipt_id` | Acknowledgment of the original direct receipt |
+| `inbox` | Optional `cursor` | Ordered message page with exact text or original lookup information |
+| `reply` | `inbound_message_id`, exact `text` | Queued reply ID with recipient derived from the verified inbound sender |
+| `claim-show` | `claim_id` | Ordered original message IDs and their claim dispositions |
+| `claim-reconcile` | `claim_id`, `expected_owner_generation`, verified `native_submission_id`, ordered `items` with `message_id` and `disposition` | Updated claim dispositions after the current Director settles verified effects |
+
+In direct mode, acknowledge the assignment receipt from the original ready request. Reuse the original ready request ID after a lost reply. In generic mode, continue receiving through the normal broker path. Inbox reads alone do not acknowledge delivery. Use claim lookup and refer any uncertain dispositions to the Director for reconciliation. Keep the claim held until durable native evidence establishes admission or zero effect.
+
+### Managed startup
+
+The Director publishes the prompt evidence before calling `spawn-plan`. Pass `workflow_id`, `expected_revision`, `role` and `prompt_evidence_id`. To bind a task, pass `expected_task_revision` and include `task_id` when multiple tasks share a revision. Use `assignment_evidence_id` for optional assignment text. Optional launch overrides are `backend`, `model` and `effort`. Inspect the returned plan ID, selections and audit digest against the current assignment, then use `cafleet member create --fleet-id FLEET_ID --name NAME --plan PLAN_ID`. Select either the plan or the literal prompt path. The plan supplies the prompt and launch settings and can be consumed only once. Use the generic `member create` procedure when managed startup is unavailable.
+
+With the `spawn-plan` capability enabled, the Director uses `reuse-plan` to check whether an existing session can continue an assigned task. Pass `workflow_id`, `expected_revision`, `task_id`, `expected_task_revision`, `role`, `backend` and a positive `required_input_tokens`. If the backend exposes an observed budget, pass `observation` with `run_id` and `remaining_tokens`. `selection: "reuse"` identifies the eligible running member and run at the bound revisions. `selection: "fresh"` gives the reason to start a new session, including independent review, missing budget evidence, insufficient context or an ineligible session binding. Recheck eligibility if a bound revision changes.
+
+### Managed inspection
+
+Use `event-inspect` with an inbound `message_id` to verify the exact message and its durable event association. Read `event_id`, `actionable` and the current request or reason before acting. If the result is actionable, follow the native approval procedure with the current binding. On managed ownership, include `--owner-generation GENERATION` with the inspected generation in the complete bound permission response and dispatch it from the verified operator invocation. Reinspect after a stale generation, closed request or superseded request.
+
+Use `capture` with `member_id` and an optional opaque `cursor` for incremental observations of the authorized run. Retrieve original chunk bytes through `evidence-read`. On a reset, adopt the new stream cursor and use `member capture` when you need the current visible pane. Use actual retained evidence to establish what happened before a gap.
+
+### Repository queries
+
+Use `repo-query` with the registered repository path and a query `kind`. Start with `snapshot` and optionally supply `base` to bind the cumulative change, `path` to scope it or `snapshot_id` to check a previous view. Use `search` or `symbols` with a `term`, and optionally `path`, `snapshot_id` or `cursor`. Expand a result with `read`, supplying `path` and optionally `snapshot_id`, `offset` and `length`. Prefer exact originals when a result lacks sufficient coverage or neighboring context.
+
+For review, bind `review-scope` to `snapshot_id`, `reviewer_id`, `paths`, `dependencies` and the `previous` review record where available. Follow the [review scope rules](../cafleet-design-doc/SKILL.md#review-scope-and-evidence) before accepting a delta. For `check-key`, supply `snapshot_id`, the exact `command` argument array, input fingerprints under `dependencies`, `configuration`, `toolchain` and `external_inputs`, and `harness_version`. Pass `previous_key` to check a stored result. Reuse evidence only when the result confirms complete inputs and freshness and the applicable validation gate permits reuse.
+
+Use `project` with `evidence_id`, `format` (`json`, `json_lines` or `lines`), and optional `fields` and `cursor` for bounded views of large originals. Use `check-summary` with the `evidence_id` of a structured check observation to find failures, skipped cases and original output pointers. Use `review-handoff` with `snapshot_id` and `review_record_id` to retrieve the bound handoff. The independent reviewer makes the review decision from the applicable evidence.
+
+### Managed workflows and handover
+
+The Director opens a workflow with `workflow-open`, supplying `kind`, `entry_mode`, the absolute document `path` and `document_condition`. Use `"absent"` for a new target or `{"digest":"SHA256"}` for existing bytes. Create uses `fresh`, `resume` or `review_only`, with `user_choice` when an existing unmarked document requires a decision. Execute uses `kind: "execute"`, `entry_mode: "execute"` and `review_base` with the approved document digest.
+
+Use `workflow-view` with `workflow_id` and optional `task_id` to obtain the authoritative revision and scoped work. Use `workflow-transition` with `workflow_id`, `action`, `target_id`, `expected_workflow_revision`, applicable `expected_task_revision` or `expected_document_revision`, and the action's `payload`. Follow the shipped [Create](../cafleet-design-doc/create.md) or [Execute](../cafleet-design-doc/execute.md) gates. Re-read current state and obtain any required decision again after a document conflict.
+
+The Director saves resume state through `workflow-transition` with action `checkpoint`. Its payload includes `consumed_through`, `pending_decision_ids`, `ownership` and `unresolved_receipt_ids`, plus optional `next_action` and `advisory_note`. Use a monotonic consumed sequence and a payload at most 16 KiB. For recovery, resume from a current checkpoint and use `workflow-view` with `after_sequence` to page the subsequent events. Check the current revision and unresolved native operations before advancing. After a committed transition with a publication conflict, keep the original request ID and resolve the document conflict against the recorded revision.
+
+For an Execute review, bind `record-review` to the current document and pass `implementation` with `repository`, `snapshot_id` and `implementation_revision`. Record `coverage`, `outcome`, `paths`, `requirements`, `dependencies` and `open_finding_paths`. Attach the original findings as `evidence_id` when the outcome is `findings`. Use `coverage: "full"` for the first pass and when the document, requirements or applicable global assumptions change. Use `coverage: "delta"` for the same reviewer only when the recorded full pass and the current review cover the verified impact. Create reviews use a full pass over the current document revision.
+
+Execute verification uses `record-verification` with the current document revision, the same `implementation` binding, `evidence_ids`, `check_evidence_ids` and an `outcome` of `pass`, `finding` or `blocked`. A `pass` requires check evidence for the current implementation scope. Before approval, complete the required tasks and verify that review and verification bind the same current snapshot. `finalize-execute` rechecks the approved implementation snapshot before publishing Complete status.
+
+#### Review findings and corrections
+
+For `record-review` with outcome `findings`, attach the exact original as `evidence_id` and give every finding a distinct, nonempty `finding_id` in `findings`. In Execute, include each finding's `path` and make `open_finding_paths` match the set of those paths. Use the same finding ID when routing and submitting its correction.
+
+The Director uses `route-rework` with `member_id`, `role` and `finding_id` for an open finding in the current review. Select `drafter` for Create or `programmer` for Execute. The transition records the assignee and finding and clears effective review and user approval. The assignee uses `submit-fix` with the same `finding_id`. For both actions, set `target_id` to the workflow ID and supply the current workflow and bound document revisions. In Create, pass the resulting `document_digest`. In Execute, pass the fix `evidence_ids` and `implementation` with the canonical `repository`, corrected `snapshot_id` and pre-fix `implementation_revision`. Review the corrected revision and complete the applicable verification and user approval again.
+
+#### Checkbox task mapping
+
+Keep a task's ID with its checkbox as the checkbox moves or its wording changes. When the mapping is ambiguous, the Director uses `map-checkboxes` during Execute. Set `target_id` to the workflow ID and pass the recorded `expected_document_revision` in the transition. In the payload, supply the digest of the bytes just observed as `document_digest` and a complete `mappings` array of `ordinal` and `task_id`. Count checkbox ordinals from one within the Implementation section and map each current task to exactly one checkbox. The transition publishes the mapped IDs while preserving checkbox text and state, and clears the previous approval. Resolve a recoverable pending projection first. After publication, use `workflow-view` to confirm task identities before assigning or accepting work.
+
+`handover` takes `successor_session_id`, `expected_owner_generation` and `operator_authorization: true` from the verified operator invocation. Set `abort: true` only to reopen the verified original session before transfer after settling outstanding effects. Keep the original pane available during drain. Resume the original handover under the retained request ID after an ambiguous reply. A committed transfer keeps the Director member ID and returns the new owner generation and receipt. Reinspect bound native requests before responding from the new generation.
+
+### Managed wake
+
+Use `wake-status` with an empty parameter object to inspect `enabled`, the goal `generation`, `active`, `pending` and `held`. Where the native integration has been verified and enabled, `wake-goal` uses `expected_generation` and `active` to change the bound goal. Optional `start: true` requests an initial continuation for an active goal. Optional `replace: true` retires the active generation when starting its replacement.
+
+`wake-status` and `wake-ack` remain available while the wake capability is disabled. Use `wake-ack` with `wake_id` and `goal_generation` for an existing wake whose consumption was verified. New admission still requires an enabled capability and the current binding. Use the native goal and resume procedure when managed wake is unavailable.
 
 ## Push notifications
 
@@ -385,11 +491,13 @@ A blocked request writes no byte: `Error: runner control: permission request is 
 
 A wrong-kind answer is a zero-byte `rejected` response (exit 1): `choice answers apply only to question interactions`, `decision answers apply only to permission requests` or `choice CHOICE_ID has no tested answer for this question`.
 
+For a managed fleet, `permission inspect` includes complete response commands for the available decisions or choices. In JSON, use `request.response_commands` and the matching `request.owner_generation`. The verified operator runs the selected command with its explicit database selector and owner generation. A stale generation requires fresh inspection before any response attempt. Manual native answers still follow the applicable host policy.
+
 ## `setup` and `doctor`
 
 `cafleet setup [--coding-agent AGENT...]` initializes the version's database, then installs embedded skills, presets and extensions offline in registry order. Each repeatable `--coding-agent` takes one or more names. Setup installs each selected backend once, defaulting to all. The first failure exits 1: `failed to install skills into <skills_dir>: <error>`, `failed to install preset into <target>: <error>`, `failed to install extension into <target>: <error>` or a config-path error.
 
-Setup installs Codex `<codex home>/rules/cafleet.rules`, allowing the individual broker verb prefixes; the OpenCode `cafleet` and `cafleet-ask` presets (shell rules for member `message send` and `message show`, `"cafleet": "deny"` tool permission) and plugin `<preset base>/plugins/cafleet.ts` with its `cafleet.executable` record. The plugin runs the CAFleet executable named in that record. Setup runs no backend command. Claude prints a skills line, Codex adds a preset line, and OpenCode prints preset and extension lines.
+Setup installs Codex `<codex home>/rules/cafleet.rules` and the OpenCode `cafleet` and `cafleet-ask` presets with scoped [shell grants](#permissionsallow-coverage). It also installs the OpenCode plugin at `<preset base>/plugins/cafleet.ts` with its `cafleet.executable` record. The plugin runs the CAFleet executable named in that record. Setup runs no backend command. Claude prints a skills line, Codex adds a preset line, and OpenCode prints preset and extension lines.
 
 `cafleet doctor [--json]` runs every check once. Text prints one flat `<status> <name>: <detail>` row per check on every stdout, escaping LF and CR in detail. JSON prints a compact array in the same check order with keys `name`, `status` and `detail` in that order and the original detail string. Both formats use lowercase statuses. Any `error` makes doctor print `Error: doctor found errors` to stderr and exit 1 after reporting. Other results exit 0.
 

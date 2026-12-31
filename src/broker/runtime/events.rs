@@ -335,7 +335,7 @@ fn verify_event(
 }
 
 pub(crate) fn verified_message_event_id(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     message: &crate::broker::MessageRecord,
 ) -> Result<Option<i64>, CafleetError> {
     let Some(event_id) = tx

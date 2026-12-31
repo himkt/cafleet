@@ -36,6 +36,26 @@ private def checkTheorem (name : Name) (statement : Syntax) : Elab.Term.TermElab
     throwError "{name} is missing the spec_entry label"
 
 run_cmd Elab.Command.liftTermElabM do
+  checkTheorem `AgentEfficiency.write_replay (← `(
+    ∀ {α : Type} {key : AgentEfficiency.RequestKey}
+      {receipts : List (AgentEfficiency.Receipt α)} {receipt : AgentEfficiency.Receipt α},
+      receipts.find? (fun item => item.key == key) = some receipt →
+      ∀ (digest : String) (expected current : Nat)
+        (execute : Unit → Except AgentEfficiency.Failure α),
+        AgentEfficiency.write key digest receipts expected current execute =
+          if receipt.canonicalDigest == digest then .ok (.replay receipt.result)
+          else .error .conflict))
+  checkTheorem `AgentEfficiency.unknown_claim_stays_held (← `(
+    ∀ (claim : AgentEfficiency.Claim),
+      AgentEfficiency.settle claim .unknown = .uncertain))
+  checkTheorem `AgentEfficiency.paused_wake_refused (← `(
+    ∀ (pending : AgentEfficiency.Wake) (ownerGeneration goalGeneration : Nat),
+      AgentEfficiency.submitWake pending ownerGeneration goalGeneration true = false))
+  checkTheorem `AgentEfficiency.projection_external_edit (← `(
+    ∀ (prior next current : String), current ≠ prior → current ≠ next →
+      AgentEfficiency.recoverProjection prior next current = .externalEdit))
+
+run_cmd Elab.Command.liftTermElabM do
   checkTheorem `ControlFrame.encodeFrame_refuses_version_two (← `(
     ∀ (body : ControlFrame.Fields),
       ControlFrame.encodeFrame (.obj (("protocol_version", .num ⟨2, 0⟩) :: body)) =

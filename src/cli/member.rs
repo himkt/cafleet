@@ -43,12 +43,16 @@ use std::time::Duration;
 #[group(required = true, multiple = false)]
 pub(crate) struct PromptArgs {
     /// Literal inline spawn prompt. Exactly one of
-    /// PROMPT / --file.
+    /// PROMPT / --file / --plan.
     #[arg(value_name = "PROMPT")]
     prompt: Option<String>,
     /// UTF-8 file whose contents are the spawn prompt (`-` = stdin).
     #[arg(long, value_name = "PATH")]
     file: Option<String>,
+    /// Single-use managed spawn plan.
+    #[arg(long, value_name = "PLAN_ID", value_parser = clap::value_parser!(i64).range(1..),
+        conflicts_with_all = ["coding_agent", "model", "effort", "permission_mode"])]
+    plan: Option<i64>,
 }
 
 #[derive(Args)]
@@ -423,23 +427,36 @@ pub(crate) fn create_with_layout_wait(
     let member_id = created.run.member_id;
     let placement_view = created.placement;
     let runtime = broker::runtime::runtime_snapshot(conn, created.started.identity.run_id)?;
+    let receipt = args
+        .body
+        .plan
+        .map(|id| crate::agent::plan::admission_receipt(conn, id, created.run.run_id))
+        .transpose()?;
     emit(
         args.json,
         || {
-            json!({
+            let mut data = json!({
                 "member_id": member_id,
                 "name": name,
                 "registered_at": registered.registered_at,
                 "placement": crate::output::json::placement(&placement_view),
                 "runtime": crate::output::json::runtime_snapshot(&runtime),
-            })
+            });
+            if let Some(receipt) = &receipt {
+                data["plan_receipt"] = receipt.clone();
+            }
+            data
         },
         || {
-            format!(
+            let mut output = format!(
                 "{}\n{}",
                 format_member(&registered, &placement_view),
                 crate::output::format_runtime_snapshot(&runtime)
-            )
+            );
+            if let Some(receipt) = &receipt {
+                output.push_str(&format!("\nPlan receipt: {receipt}"));
+            }
+            output
         },
     )
 }
@@ -453,7 +470,6 @@ fn create_guarded(
 ) -> Result<crate::runtime::LaunchOutcome, CafleetError> {
     let fleet_id = args.fleet_id;
     let name = args.name.as_str();
-    let (model, effort) = (args.model.as_deref(), args.effort.as_deref());
 
     let fleet = if args.coding_agent.is_some() {
         broker::require_fleet(conn, fleet_id)?
@@ -463,21 +479,25 @@ fn create_guarded(
     if fleet.deleted_at.is_some() {
         return Err(CafleetError::App(format!("fleet {fleet_id} is deleted")));
     }
-    let backend = match args.coding_agent {
-        Some(agent) => agent,
-        None => {
-            let placement = broker::director_placement(conn, fleet_id)?;
-            coding_agent(&placement.coding_agent).ok_or(CafleetError::InvalidStoredValue {
-                field: "member_placements.coding_agent".into(),
-                value: placement.coding_agent,
-            })?
-        }
+    let generic = if args.body.plan.is_some() {
+        None
+    } else {
+        let backend = match args.coding_agent {
+            Some(agent) => agent,
+            None => {
+                let placement = broker::director_placement(conn, fleet_id)?;
+                coding_agent(&placement.coding_agent).ok_or(CafleetError::InvalidStoredValue {
+                    field: "member_placements.coding_agent".into(),
+                    value: placement.coding_agent,
+                })?
+            }
+        };
+        backend.validate_model(args.model.as_deref())?;
+        backend.validate_effort(args.effort.as_deref())?;
+        let policy = backend.resolve_policy(args.permission_mode.as_deref())?;
+        let body = resolve_body(args.body.prompt.as_deref(), args.body.file.as_deref())?;
+        Some((backend, policy, body))
     };
-    let agent_name = backend.name();
-    backend.validate_model(model)?;
-    backend.validate_effort(effort)?;
-    let policy = backend.resolve_policy(args.permission_mode.as_deref())?;
-    let prompt_body = resolve_body(args.body.prompt.as_deref(), args.body.file.as_deref())?;
     let identity = broker::runtime::database_identity(conn)?;
     let canonical_path = identity["canonical_path"]
         .as_str()
@@ -492,6 +512,8 @@ fn create_guarded(
         "sqlite:///{}",
         conn.path().expect("the registry is a file database")
     );
+    let _owner = crate::pane_lock::OwnerLock::try_acquire_shared(&database_url, fleet_id)?
+        .ok_or_else(|| crate::agent::fail("busy", "Director ownership is busy"))?;
     let layout = crate::pane_lock::LayoutLock::acquire_within(
         &database_url,
         fleet_id,
@@ -506,6 +528,35 @@ fn create_guarded(
     let _layout = layout;
     let deadline = Instant::now() + Duration::from_secs(10);
 
+    let plan = args
+        .body
+        .plan
+        .map(|id| crate::agent::plan::load(conn, fleet_id, id))
+        .transpose()?;
+    if plan.is_none() && crate::agent::handover::managed(conn, fleet_id)? {
+        let actor = crate::agent::identity::authenticate(conn)?;
+        if !actor.is_director() || actor.fleet_id != fleet_id {
+            return Err(crate::agent::fail(
+                "forbidden",
+                "the current fleet Director creates members",
+            ));
+        }
+        crate::agent::handover::check_active(conn, &actor)?;
+    }
+    let (backend, policy, model, effort) = if let Some(plan) = &plan {
+        let policy = plan.backend.resolve_policy(None)?;
+        plan.verify_mode(policy.resolved_mode())?;
+        (plan.backend, policy, Some(plan.model()), plan.effort())
+    } else {
+        let (backend, policy, _) = generic.as_ref().expect("literal spawn has launch inputs");
+        (
+            *backend,
+            policy.clone(),
+            args.model.as_deref(),
+            args.effort.as_deref(),
+        )
+    };
+    let agent_name = backend.name();
     let director = broker::director_placement(conn, fleet_id)?;
     if director.mux_window_id.is_none() {
         return Err(CafleetError::App(
@@ -560,6 +611,9 @@ fn create_guarded(
         },
         window_name: target.window_name,
         advances_window_ordinal_from: target.advances_window_ordinal_from,
+        managed: plan
+            .as_ref()
+            .map(|plan| (plan, prompt_database_url.as_str())),
     };
     let run_settings = runner::RunSettings {
         database_identity_json: identity,
@@ -591,10 +645,17 @@ fn create_guarded(
         |conn, pending| {
             let artifacts =
                 runner::RunArtifacts::create_with_deadline(conn, pending.run.run_id, deadline)?;
-            let prompt = spawn_prompt(&pending.run, &prompt_database_url, &prompt_body);
+            let literal;
+            let prompt = if let Some(prompt) = &pending.managed_prompt {
+                prompt
+            } else {
+                let (_, _, body) = generic.as_ref().expect("literal spawn has prompt text");
+                literal = spawn_prompt(&pending.run, &prompt_database_url, body);
+                &literal
+            };
             let argv = backend.launch_argv(
                 &executable,
-                &prompt,
+                prompt,
                 &member_pane_name(pending.member.member_id, name),
                 model,
                 effort,
@@ -1132,7 +1193,11 @@ fn spawn_database_url(canonical_path: &str, default_url: &str) -> Result<String,
     Ok(url)
 }
 
-fn spawn_prompt(run: &broker::runtime::RunRecord, database_url: &str, body: &str) -> String {
+pub(crate) fn spawn_prompt(
+    run: &broker::runtime::RunRecord,
+    database_url: &str,
+    body: &str,
+) -> String {
     let fleet_id = run.fleet_id;
     let director_id = run.director_member_id;
     let member_id = run.member_id;
@@ -1797,13 +1862,42 @@ exec /bin/sleep 8"#,
         let cases: [(&str, &[&str], bool); 9] = [
             ("plan alone", &["--plan=7"], true),
             ("positive plan ID required", &["--plan=0"], false),
-            ("inline prompt excluded", &["--plan=7", "literal prompt"], false),
+            (
+                "inline prompt excluded",
+                &["--plan=7", "literal prompt"],
+                false,
+            ),
             ("file prompt excluded", &["--plan=7", "--file=-"], false),
-            ("backend override excluded", &["--plan=7", "--coding-agent=codex"], false),
-            ("model override excluded", &["--plan=7", "--model=gpt-custom"], false),
-            ("effort override excluded", &["--plan=7", "--effort=high"], false),
-            ("permission override excluded", &["--plan=7", "--permission-mode=on-request"], false),
-            ("literal path retains overrides", &["--coding-agent=codex", "--model=gpt-custom", "--effort=high", "literal prompt"], true),
+            (
+                "backend override excluded",
+                &["--plan=7", "--coding-agent=codex"],
+                false,
+            ),
+            (
+                "model override excluded",
+                &["--plan=7", "--model=gpt-custom"],
+                false,
+            ),
+            (
+                "effort override excluded",
+                &["--plan=7", "--effort=high"],
+                false,
+            ),
+            (
+                "permission override excluded",
+                &["--plan=7", "--permission-mode=on-request"],
+                false,
+            ),
+            (
+                "literal path retains overrides",
+                &[
+                    "--coding-agent=codex",
+                    "--model=gpt-custom",
+                    "--effort=high",
+                    "literal prompt",
+                ],
+                true,
+            ),
         ];
         for (name, tail, accepted) in cases {
             let args = [&base[..], tail].concat();

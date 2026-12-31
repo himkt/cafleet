@@ -79,6 +79,9 @@ fn prepare_database_with(
         schema => return schema.require_current(),
     };
     validate_live(&conn)?;
+    if matches!(outcome, db::Initialization::AlreadyCurrent) {
+        crate::agent::evidence::recover(&conn)?;
+    }
     let prefix = match outcome {
         db::Initialization::Applied => "Initialized database at",
         db::Initialization::AlreadyCurrent => "Database already initialized at",

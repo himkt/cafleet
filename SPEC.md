@@ -23,6 +23,7 @@ The [CLI reference](assets/skills/cafleet/cli.md#subcommand-summary) owns syntax
 | [Answer an observed request](#answer-an-observed-request) | `event show`, `permission inspect`, `permission respond` |
 | [Deliver terminal input](#deliver-terminal-input) | `member prompt`, `member exec`, `member press` |
 | [Recover interrupted input](#recover-interrupted-input) | `input show`, `input reconcile` |
+| [Use managed coordination](#managed-coordination) | `agent` |
 
 ## Prepare the host
 
@@ -32,13 +33,15 @@ Run `cafleet setup` to initialize the release's database and install the embedde
 
 By default, CAFleet uses `~/.local/share/cafleet/cafleet_<VERSION>.db`. Pass `--database-url` on each invocation for an explicitly selected file. IDs are scoped to their database and may refer to different records in another file. A runner binds to the original database instance. Replacing a file at the same pathname fences the old runner.
 
-The running release checks the application's identity and release marker before using a database. Before switching across a breaking release, finish old fleets and inspect or reconcile outstanding operations with the matching executable. Initialize the new release's fresh database and keep the old database for lookup. See [database selection](assets/skills/cafleet/cli.md#database-selection) for paths and [storage](lean/Spec/Storage.lean) for classification and initialization.
+The running release checks the application's identity and release marker before using a database. When the version matches, it recomputes the managed schema fingerprint and checks it against `cafleet_database.agent_schema`. Before switching across a breaking release, finish old fleets and inspect or reconcile outstanding operations with the matching executable. Initialize the new release's fresh database and keep the old database for lookup. See [database selection](assets/skills/cafleet/cli.md#database-selection) for paths and [storage](lean/Spec/Storage.lean) for classification and initialization.
 
 ## Start or end a fleet
 
 The operator runs `cafleet launch -- COMMAND [ARG...]` from an interactive tmux or herdr pane with the chosen [supported Director frontend](#role-requirements). From inside that native session, the Director runs `cafleet fleet create --name NAME --coding-agent AGENT` against the database selected for setup and launch. CAFleet verifies the launch, current editor and pane identity and commits the fleet and its Director registration together. Keep the returned IDs. If registration fails, use `doctor` and the [Director launch procedure](assets/skills/cafleet/director.md#director-launch-recovery) before retrying.
 
 Use `fleet list` to find active fleets. Use `fleet delete` to end the ordinary members and retire the fleet registration. When cleanup stops partway, inspect the reported member and the list of members already removed, then retry after resolving the cause. The [fleet reference](assets/skills/cafleet/cli.md#fleet-commands) describes the command outcomes, and the [fleet contract](lean/Spec/Cli/Fleet.lean) defines registration and cleanup decisions.
+
+Fleet retirement removes private workflow state and managed spawn plans, including their admission records. Export authorized evidence that must outlive the fleet before deleting it. Ordinary broker history remains available for exact lookup.
 
 ### Role requirements
 
@@ -74,6 +77,16 @@ The runner can stage a fetch reference when it fits a fresh, verified empty edit
 
 See the [message reference](assets/skills/cafleet/cli.md#messages) and [delivery reporting](assets/skills/cafleet/cli.md#delivery-reporting). The decisions are specified by `Cli.messageCommand` in the [CLI contract](lean/Spec/Cli/Core.lean) and `Runner.applyAccounting` in the [runner contract](lean/Spec/Runner.lean). The [reachable-history contract](lean/Spec/Runner/Message/History.lean) states `Runner.message_attempt_bound`.
 
+### Managed coordination
+
+The generic literal startup, fetch reference, exact message lookup and native permission paths remain available. Use a [managed agent command](assets/skills/cafleet/cli.md#managed-agent-commands) with a verified session binding for the selected database and an enabled capability where required. A managed request binds to the current registered actor and owner generation. Explicit IDs select records within that scope. Operator actions require the separate verified operator invocation. Native permission decisions retain their existing request binding and native authority.
+
+Keep PTY reference writes, verified native admission, assignment acknowledgment, task completion and command results as separate observations. A managed delivery claim preserves queue order. Settle a verified delivery or release a known zero-effect attempt using its recorded receipt. Hold an uncertain head for reconciliation before admitting later work. Use exact lookup for the fetch-reference path and retain the original message ID across recovery.
+
+Managed workflows bind assignments, evidence and decisions to recorded revisions. Expand a summary or evidence pointer to the authorized original whenever the view cannot establish the relevant fact. A changed revision requires fresh approval for the affected scope. Recover from durable receipts and unapplied events before dispatching dependent work.
+
+The [managed agent contract](lean/Spec/AgentEfficiency.lean) covers request replay, uncertainty in delivery claims, wake generation checks and document projection conflicts. Use the CLI reference for operation syntax and the release criteria for activation evidence.
+
 ## Answer an observed request
 
 The Director uses `event show EVENT_ID --json` to verify the durable event linked to a fetched message. Confirm the source, run, interaction and current state. For an actionable native permission or question event, run `permission inspect` to obtain the current bound token and available answers. Follow the launch mode and host permission policy to establish the authority for the selected decision. Use `permission respond` with the inspected binding and decision or choice, or answer on the original native surface when required.
@@ -81,6 +94,8 @@ The Director uses `event show EVENT_ID --json` to verify the durable event linke
 An answer is bound to the current run, interaction, evidence and native activity. While the terminal paints a synchronized update or moves the selection marker, the runner withholds the next key. It resumes only after verifying the expected focus or continuation for that request.
 
 A stale binding requires fresh inspection. Once a potentially effective answer has begun, the runner refuses another answer for that episode. On `uncertain`, inspect the pane for the native outcome. Closure can release deferred work. Verify the decision, any command result and continuation separately.
+
+For a managed fleet, the operator runs the complete inspected response command with its database and owner generation. A stale generation is refused before response bytes. Reinspect any still-actionable request after ownership changes.
 
 The [permission reference](assets/skills/cafleet/cli.md#permission-inspect) gives the inspection and response inputs and outcomes. The [permission contract](lean/Spec/Permission.lean) bounds answers through `Permission.atMostOneAttempt`, and the [agent contract](lean/Spec/Agent.lean) defines event consumption and inherited response authority.
 
@@ -116,7 +131,51 @@ A recognized interaction selects a rule from the backend's measured layouts. The
 
 ## Database schema
 
-SQLite files use application ID `1128351299`. The tables below list columns in storage order. A `?` marks a nullable column. Foreign keys reference the target table’s primary key. A referenced row must remain present unless the relationship specifies cascading deletion.
+SQLite files use application ID `1128351299`. Column listings follow storage order. A `?` marks a nullable column. Foreign keys reference the target table’s primary key. A referenced row remains present unless the relationship specifies cascading deletion.
+
+### Managed agent records
+
+The schema initializer in [`src/agent/mod.rs`](src/agent/mod.rs) assembles the tables defined by the managed operation modules. These records use the same selected database and fleet registry as generic operations.
+
+| Table | Record and binding |
+|---|---|
+| `agent_capabilities` | State and generation for each named fleet capability. An absent row means disabled at generation zero. |
+| `agent_receipts` | Request digest and committed result keyed by fleet, actor, owner generation, operator authority, operation and request ID. Fleet retirement removes receipts and capability settings. |
+| `agent_launch_operators` | Operator PID and start identity associated with a wrapped Director session. |
+| `agent_fleet_operators` | Operator PID and start identity bound to the fleet at registration. |
+| `agent_director_owners` | Current Director generation and any active drain request and successor session. |
+| `agent_permission_attempts` | Outstanding managed response attempt keyed by interaction, cleared on settlement. |
+| `agent_evidence` | Fleet-private original metadata keyed by opaque evidence ID, including producer, kind, scope, byte length, digest, source revision and format version. |
+| `agent_evidence_grants` | Evidence grant scoped to a task and its revision. |
+| `agent_evidence_exports` | Verified export receipt identifying the fleet, operator and generation, request, evidence set, authorized destination and authorization. |
+| `agent_evidence_tombstones` | Fleet retirement marker used to fence and resume private evidence cleanup. |
+| `agent_workflows` | Current revision and phase, unique fleet/document binding, review base, correction routing and revision-bound approval evidence. |
+| `agent_tasks` | Stable task ID, workflow, current revision, assignee, state, document revision, dependencies and approved test commit. |
+| `agent_task_revisions` | Historical assignments and prerequisites keyed by task and revision. |
+| `agent_workflow_events` | Ordered transitions keyed by workflow and sequence, with actor, role, action, target, expected revision, request ID and payload. |
+| `agent_outbox` | Workflow event association with its wake recipient and wake sequence. |
+| `agent_projections` | Pending document replacement for a workflow, with old and new digests and intended bytes for recovery. |
+| `agent_workflow_checkpoints` | Workflow and owner/capability generations, consumed event sequence and bounded Director resume state. |
+| `agent_workflow_implementation` | Current implementation revision, repository binding, verified, reviewed and approved snapshots, and verification evidence references. |
+| `agent_workflow_reviews` | Reviewer, coverage, outcome and exact review record bound to workflow and implementation revisions. |
+| `agent_workflow_findings` | Finding ID and state bound to a review event, exact evidence, document revision and any implementation revision, snapshot and path. |
+| `agent_spawn_plans` | Workflow/task selection and launch audit bound to the Director, owner generation and capability generation, with prompt and optional assignment evidence. |
+| `agent_spawn_admissions` | Single-use plan consumption binding the member, unique run, rendered startup digest and optional assignment message. |
+| `agent_assignments` | Preauthorized assignment for the recipient run, binding its workflow/task revisions and original broker message. |
+| `agent_ready_messages` | Managed ready message identity bound to the member run. |
+| `agent_delivery_claims` | Recipient, run and generation binding for a direct or frontend claim, keyed by request with an optional native submission identity. |
+| `agent_delivery_items` | Per-message claim disposition. A message has at most one row with a disposition other than released. |
+| `agent_delivery_observations` | Verified delivery or zero-effect observations for items in the native claim. |
+| `agent_inbox_cursor_key` | Database-local singleton secret for authenticating inbox cursor bindings. |
+| `agent_wake_events` | Monotonic sequence for each recipient event and its acknowledgment state. |
+| `agent_wake_goals` | Goal generation and active state for the fleet member, run and owner generation. |
+| `agent_wake_deliveries` | Reserved, submitted or acknowledged wake through a recorded sequence, bound to run, owner and goal generation. |
+| `agent_wake_stalls` | Current per-member stall episode, progress receipt, deadline and emission state under its run and generation. |
+| `agent_wake_commands` | Instrumented command execution ID, receipt, child process identity and result under its registered run and generation. |
+| `agent_context_snapshots` | Reader-scoped immutable repository snapshot mapped to original evidence. |
+| `agent_context_blobs` | Reader-scoped content digest mapped to exact repository evidence. |
+| `agent_context_cursors` | Reader and query binding with its next position, keyed by an opaque cursor. Fleet retirement removes the repository context mappings. |
+| `agent_capture_chunks` | Ordered terminal evidence and geometry keyed by run, owner epoch, stream generation and sequence. |
 
 ### `members`
 
@@ -216,12 +275,13 @@ Initialize the single row with key 1 and a fresh random instance ID. The ID dist
 
 ### `cafleet_database`
 
-Store the creating release’s version in the single row with key 1.
+Store the creating release’s version and managed schema fingerprint in the single row with key 1. The fingerprint hashes the compiled managed schema definitions together with the installed managed SQL catalog entries, ordered by name. When the recorded version matches the executable, CAFleet recomputes the combined fingerprint and requires it to match the stored value.
 
 | Column | Type | Constraints |
 |---|---|---|
 | `singleton_id` | integer | Primary key. Always 1 |
 | `cafleet_version` | text | Nonblank |
+| `agent_schema` | text | SHA-256 fingerprint encoded as 64 hexadecimal characters |
 
 ### `member_runs`
 

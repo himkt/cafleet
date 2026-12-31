@@ -5,13 +5,14 @@ resolver = "3"
 
 [package]
 name = "cafleet"
-version = "0.45.0"
+version = "0.46.0"
 edition = "2024"
 
 [lints.rust]
 unsafe_code = "deny"
 
 [dependencies]
+base64 = "0.22"
 cafleet-terminal = { path = "crates/cafleet-terminal", features = ["pty"] }
 clap = { version = "4", features = ["derive"] }
 nix = { version = "0.32", features = ["signal", "fs", "poll", "process", "user", "socket"] }
@@ -19,6 +20,8 @@ jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 rustix = { version = "1", features = ["time"] }
 signal-hook = "0.4"
 regex = "1"
+syn = { version = "2", features = ["full", "visit"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
 rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }

@@ -59,11 +59,13 @@ Keep the chat editor clear for standalone notifications. Automatic Enter submits
 
 Record each message ID, sender, required action and artifact pointers. Directors also follow [Director wake](director.md#director-wake). For a held or missing reply, recover the known ID in the original database. For an unknown ID or persistent delivery problem, follow [Missing replies](https://www.himkt.dev/cafleet/concepts/members#missing-replies).
 
+Use this fetch procedure whenever the frontend presents a reference, including in a managed session. Treat a verified managed receipt separately from a PTY reference write. Use exact originals for ambiguous evidence and let the Director reconcile a held delivery before relying on following work.
+
 ## Member
 
 Use your recorded launch policy ({permission_flags}) and run role-authorized, host-permitted commands. You own `message send` and `message show` for your broker work. Route other CAFleet operations through the Director ([command guard](cli.md#director-only-command-guard)).
 
-Run the generated `READY COMMAND` as your first operational broker command. Use the generated `DATABASE URL` for subsequent CAFleet commands. If the role file or heading is missing, complete the handshake, send `role-unavailable path=<absolute-path> heading=<title>` and hold the assignment until the Director supplies a corrected target or replaces you. Handle received work before ending the turn.
+Use the handshake supplied by your startup as your first operational broker action. For generic startup, run `READY COMMAND`. For managed startup, use the supplied managed ready request and preserve its request ID until the handshake settles. Follow the [managed messaging procedure](cli.md#managed-messaging) for a direct assignment. If the managed request is unavailable before admission, use the supplied generic `READY COMMAND`. Resolve an uncertain managed admission before sending another ready. Use the generated `DATABASE URL` for subsequent CAFleet commands. If the role file or heading is missing, complete the handshake, send `role-unavailable path=<absolute-path> heading=<title>` and hold the assignment until the Director supplies a corrected target or replaces you. Handle received work before ending the turn.
 
 ### BASE
 

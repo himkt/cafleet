@@ -1,3 +1,4 @@
+import Spec.AgentEfficiency
 import Spec.Conformance
 import Spec.Runner.Crash
 import Spec.Runner.Deferred

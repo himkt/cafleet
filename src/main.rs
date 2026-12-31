@@ -24,6 +24,7 @@ macro_rules! assert_not_impl {
     }};
 }
 
+pub(crate) mod agent;
 pub(crate) mod assets;
 pub(crate) mod broker;
 mod cli;
@@ -38,10 +39,18 @@ pub(crate) mod pane_lock;
 pub(crate) mod runtime;
 pub(crate) mod time;
 
+fn write_cli_error(error: &error::CafleetError) {
+    use std::io::Write;
+    if let error::CafleetError::AgentResponse(response) = error {
+        let _ = writeln!(std::io::stdout().lock(), "{response}");
+    } else {
+        let _ = writeln!(std::io::stderr().lock(), "Error: {}", error.message());
+    }
+}
+
 fn main() {
     if let Err(error) = cli::run() {
-        use std::io::Write;
-        let _ = writeln!(std::io::stderr().lock(), "Error: {}", error.message());
+        write_cli_error(&error);
         std::process::exit(error.exit_code());
     }
 }

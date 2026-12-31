@@ -111,6 +111,8 @@ Start with the recommended `auto` profile in [Quickstart](../quickstart.md#claud
 
 CAFleet passes the broker group rule `Bash(cafleet message *)` when spawning a Claude member. A `deny` or `ask` rule matching a broker command, the managed setting `allowManagedPermissionRulesOnly` or a blocking `PreToolUse` hook still stops it. A member whose shell command is denied or refused by auto mode asks its Director to run it, and Director-only commands refuse a member's own ID ([Command routing](members.md#command-routing)).
 
+Managed operations use Claude's native permission policy. If the operator grants a managed member operation, match its individual Bash prefix, for example `Bash(cafleet agent evidence-read *)`. Keep native prompts and Director routing for operations outside the approved scope.
+
 | Symptom | Cause | Resolution |
 |---|---|---|
 | A member reports a refused or denied shell command | Auto mode's classifier refused it, or a `deny` rule matched it | Add an allow entry for the command |
@@ -132,7 +134,9 @@ Each dismissal affects only that dialog's flag. `Don't show again` requires your
 
 #### Command rules and sandbox access
 
-`cafleet setup` installs `~/.codex/rules/cafleet.rules` with individual token prefixes for `cafleet message send` and `cafleet message show`. Matching `allow` rules permit execution outside the sandbox, subject to [stricter rules and managed policy](https://learn.chatgpt.com/docs/agent-configuration/rules). After upgrading, rerun setup, replace any operator-owned CAFleet-wide grants with broker verb grants, and restart affected sessions. Keep custom rules beside the installed file.
+`cafleet setup` installs `~/.codex/rules/cafleet.rules` with individual token prefixes for broker and session-bound member commands. Matching `allow` rules permit execution outside the sandbox, subject to [stricter rules and managed policy](https://learn.chatgpt.com/docs/agent-configuration/rules). After upgrading, rerun setup, replace any operator-owned CAFleet-wide grants with scoped verb grants, and restart affected sessions. Keep custom rules beside the installed file. See the [shipped Codex rules](https://github.com/himkt/cafleet/blob/main/assets/presets/codex/cafleet.rules).
+
+Managed operations follow Codex's native command policy and CAFleet separately verifies the current actor, database and operation scope. For custom grants, match the individual authorized operation.
 
 Put `--database-url URL` after the broker verb to match the shipped Codex rules or the Claude broker entries. A leading URL follows normal host review. To authorize one leading URL spelling and broker verb, use a separate prefix grant. The following Codex rule matches a leading `sqlite:////srv/fleet.db` selector followed by `message show`.
 
@@ -164,7 +168,7 @@ configures the Director; `--permission-mode` selects member policy.
 
 `cafleet setup` installs agent presets in `~/.config/opencode/agents/` and the plugin at `~/.config/opencode/plugins/cafleet.ts`. It records the CLI path in `cafleet.executable`. Rerun setup after moving or upgrading the CLI and check the plugin with `cafleet doctor`. Goal tools require the root Director's ID and are denied by the member presets.
 
-Both presets allow member broker commands. For other shell commands `cafleet-ask` prompts and `cafleet` denies without prompting. Keep panes wide enough to display the entire form and command.
+Both presets allow the member broker commands and explicitly listed session-bound member operations. For other shell commands `cafleet-ask` prompts and `cafleet` denies without prompting. Keep panes wide enough to display the entire form and command. See the [shipped OpenCode presets](https://github.com/himkt/cafleet/tree/main/assets/presets/opencode).
 
 A broker `message send --file` can copy a `.env` file despite file-tool denials. Keep MCP servers out of loaded configurations, submit one shell command per invocation and use Codex for kernel-enforced isolation.
 

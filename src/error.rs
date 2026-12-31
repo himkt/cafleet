@@ -7,6 +7,7 @@ pub(crate) type Result<T> = std::result::Result<T, CafleetError>;
 pub enum CafleetError {
     Usage(String),
     App(String),
+    AgentResponse(String),
     DatabaseBusy(String),
     /// An SQLite I/O-class failure; it behaves like `App` except under `transient_storage`.
     DatabaseIo(String),
@@ -38,6 +39,7 @@ impl CafleetError {
             Self::Usage(_) => Self::Usage(message),
             Self::WithDiagnostics { cause, .. } if cause.exit_code() == 2 => Self::Usage(message),
             Self::App(_)
+            | Self::AgentResponse(_)
             | Self::InvalidStoredValue { .. }
             | Self::DatabaseBusy(_)
             | Self::DatabaseIo(_)
@@ -62,6 +64,7 @@ impl CafleetError {
             Self::DatabaseBusy(_) | Self::DeadlineExceeded | Self::DatabaseIo(_) => true,
             Self::Usage(_)
             | Self::App(_)
+            | Self::AgentResponse(_)
             | Self::DatabaseInterrupted(_)
             | Self::InvalidStoredValue { .. } => false,
         }
@@ -84,6 +87,7 @@ impl CafleetError {
             CafleetError::WithDiagnostics { cause, .. } => cause.exit_code(),
             CafleetError::Usage(_) => 2,
             CafleetError::App(_)
+            | CafleetError::AgentResponse(_)
             | CafleetError::DatabaseBusy(_)
             | CafleetError::DatabaseIo(_)
             | CafleetError::DatabaseInterrupted(_)
@@ -99,6 +103,7 @@ impl CafleetError {
             }
             CafleetError::Usage(message)
             | CafleetError::App(message)
+            | CafleetError::AgentResponse(message)
             | CafleetError::DatabaseBusy(message)
             | CafleetError::DatabaseIo(message)
             | CafleetError::DatabaseInterrupted(message) => Cow::Borrowed(message),

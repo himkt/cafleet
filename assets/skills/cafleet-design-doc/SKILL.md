@@ -68,6 +68,14 @@ In Create and Execute, treat style preferences as nonblocking. Tag each substant
 
 For a pass with findings, place one marker per issue and send `complete (doc) — N issues` with the marker count. Send `approved (doc)` when all review criteria pass and all markers are resolved. Final completion also requires a marker-free document.
 
+### Review scope and evidence
+
+Start with an independent full review of the applicable document or cumulative implementation change. In a managed workflow, bind the review to the exact snapshot and base, record requirement and path coverage, dependencies and exclusions, and carry forward every open finding.
+
+For managed Execute re-review, the same reviewer may use a delta only from a recorded full pass with complete coverage. Inspect changed paths and symbols, their transitive dependencies in both snapshots, affected callers and tests, shared policy, newly covered or skipped scope, and every unresolved finding. Expand summaries to exact sources when needed. Run a fresh full pass when the reviewer, document revision, requirements or global assumptions change, or when coverage or dependency relationships are uncertain. Create and generic workflows use a full read on each routed pass.
+
+Use check summaries to locate the command, scope, exit or signal, failed and skipped checks, and original output. Verify that evidence covers the current revision and matching inputs, configuration and toolchain before reusing it. Run a fresh check for unknown inputs or unproven coverage and follow any proof or release rule that requires a new run. Issue findings or approval for the revision actually reviewed.
+
 ### Payload exemptions
 
 Send full payloads for these exchanges using the [CAFleet send and receive rules](../cafleet/SKILL.md#send-unicast), with `--file` for long bodies and `--json` for full reads:

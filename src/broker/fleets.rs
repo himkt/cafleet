@@ -222,6 +222,7 @@ pub(crate) fn delete_fleet_rows(
         "UPDATE fleets SET deleted_at=?1 WHERE fleet_id=?2 AND deleted_at IS NULL",
         params![now, fleet_id],
     )?;
+    crate::agent::evidence::tombstone(tx, fleet_id)?;
     let deregistered_count = tx.execute(
         "UPDATE members SET status='deregistered' WHERE fleet_id=?1 AND status='active'",
         [fleet_id],

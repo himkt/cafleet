@@ -1,6 +1,7 @@
 import { Plugin } from "@opencode/plugin"
 import { execFile } from "node:child_process"
-import { accessSync, constants, readFileSync, statSync } from "node:fs"
+import { randomUUID } from "node:crypto"
+import { accessSync, constants, readFileSync, statSync, watch } from "node:fs"
 import { fileURLToPath } from "node:url"
 
 const GOAL_PREFIX = "[cafleet goal] "
@@ -9,6 +10,7 @@ const MEMBER_REFUSAL = "cafleet tools run only in a Director session"
 const SETUP_FIX = "run 'cafleet setup --coding-agent opencode'"
 const ENTRY_KEY = "cafleet-goal"
 const GENERATION_KEY = "cafleetGoalGeneration"
+const WAKE_KEY = "cafleetWake"
 const IDLE_LIMIT = 3
 const CONTINUATION_LIMIT = 50
 const VERIFY_TIMEOUT_MS = 10_000
@@ -26,7 +28,70 @@ interface Goal {
 interface EventData {
   sessionID: string
   inboxID?: string
+  messageID?: string
   reason?: string
+}
+
+interface WakeDelivery {
+  wake_id: number
+  goal_generation: number
+}
+
+interface ManagedGoal {
+  sessionID: string
+  generation: number
+  admitting?: WakeDelivery
+  pending?: { inboxID: string; delivery: WakeDelivery }
+}
+
+interface WakeStatus {
+  enabled: boolean
+  generation: number
+  active: boolean
+  pending: boolean
+  held: boolean
+}
+
+class WakeUnavailable extends Error {}
+
+function wakeResponse(stdout: string, stderr: string, failure: Error | null) {
+  const diagnostic = stderr.split("\n").map(line => line.replace(/^Error: /, "").trim())
+    .find(line => line.startsWith("{"))
+  const source = stdout.trim() || diagnostic
+  if (!source) {
+    if (stderr.includes("unrecognized subcommand 'agent'") ||
+        stderr.includes("unexpected argument '--params'")) {
+      throw new WakeUnavailable("installed CLI does not support managed wake")
+    }
+    throw failure ?? new Error("CAFleet wake returned no result")
+  }
+  const response = JSON.parse(source)
+  if (response.error) {
+    const { code, message } = response.error
+    if (code === "unsupported" || (
+      code === "forbidden" && typeof message === "string" &&
+      message.startsWith("forbidden: peer is outside the selected database's registered native sessions")
+    )) throw new WakeUnavailable(message)
+    throw new Error(message)
+  }
+  if (failure || response.data === undefined) throw failure ?? new Error("CAFleet wake response has no data")
+  return response.data
+}
+
+function managedWake<T>(database: string, operation: string, parameters: object): Promise<T> {
+  const args = [
+    ...databaseArgs(database), "agent", operation, "--params", JSON.stringify(parameters),
+    "--request-id", randomUUID(),
+  ]
+  return new Promise((resolve, reject) => {
+    execFile(recordedExecutable(), args, { timeout: VERIFY_TIMEOUT_MS }, (error, stdout, stderr) => {
+      try {
+        resolve(wakeResponse(stdout, stderr, error) as T)
+      } catch (cause) {
+        reject(cause)
+      }
+    })
+  })
 }
 
 interface DirectorInput {
@@ -95,14 +160,121 @@ export default Plugin.define({
     const awaitingProgress = new Set<string>()
     const touched = new Set<string>()
     const goalChains = new Map<string, Promise<void>>()
+    const attachedWakes = new Map<string, string>()
+    const wakeDatabase = process.env.CAFLEET_WAKE_DATABASE_URL
+    const wakeSignal = process.env.CAFLEET_WAKE_SIGNAL
+    const managedKey = wakeSignal && `wake/${wakeSignal}`
+    const wakeDiagnostics = new Map<string, string>()
+
+    function wakeDiagnostic(sessionID: string, reason: string) {
+      if (wakeDiagnostics.get(sessionID) === reason) return
+      wakeDiagnostics.set(sessionID, reason)
+      console.warn(`[cafleet wake] ${sessionID}: ${reason}`)
+    }
+
+    async function readManaged(): Promise<ManagedGoal | undefined> {
+      if (!managedKey) return undefined
+      return (await ctx.storage.get(managedKey)) as unknown as ManagedGoal | undefined
+    }
+
+    async function writeManaged(managed: ManagedGoal) {
+      if (!managedKey) throw new Error("missing CAFleet wake storage key")
+      await ctx.storage.set(managedKey, managed as never)
+    }
+
+    async function readWakeStatus(database: string, sessionID: string, managed?: ManagedGoal) {
+      try {
+        return await managedWake<WakeStatus>(database, "wake-status", {})
+      } catch (cause) {
+        if (!(cause instanceof WakeUnavailable) || managed?.pending || managed?.admitting) throw cause
+        if (managed && managedKey) await ctx.storage.remove(managedKey)
+        wakeDiagnostic(sessionID, cause.message)
+        return undefined
+      }
+    }
+
+    async function fallBackWhenDisabled(sessionID: string, status: WakeStatus, current?: ManagedGoal) {
+      if (status.enabled) return false
+      if (status.held || current?.pending || current?.admitting) {
+        wakeDiagnostic(sessionID, "managed wake disabled with a submission awaiting reconciliation")
+        return false
+      }
+      if (current && managedKey) await ctx.storage.remove(managedKey)
+      wakeDiagnostic(sessionID, "managed wake is disabled")
+      return true
+    }
+
+    async function changeManagedGoal(sessionID: string, active: boolean, start = false) {
+      if (!wakeDatabase || !managedKey) return false
+      const current = await readManaged()
+      if (current && current.sessionID !== sessionID) {
+        wakeDiagnostic(sessionID, "managed wake belongs to another native session")
+        return false
+      }
+      const status = await readWakeStatus(wakeDatabase, sessionID, current)
+      if (!status || await fallBackWhenDisabled(sessionID, status, current)) return false
+      if (!status.enabled) {
+        if (active) throw new Error("managed wake is disabled with a submission awaiting reconciliation")
+        return true
+      }
+      const { generation } = await managedWake<{ generation: number }>(wakeDatabase, "wake-goal", {
+        expected_generation: status.generation, active, replace: active, start,
+      })
+      await writeManaged({ ...current, sessionID, generation })
+      wakeDiagnostics.delete(sessionID)
+      return true
+    }
+
+    async function pollManaged(sessionID: string) {
+      if (!wakeDatabase) return false
+      const managed = await readManaged()
+      if (managed?.sessionID !== sessionID) return false
+      const goal = await readGoal(sessionID)
+      if (goal?.status !== "active") return true
+      const status = await readWakeStatus(wakeDatabase, sessionID, managed)
+      if (!status || await fallBackWhenDisabled(sessionID, status, managed)) return false
+      if (!status.enabled) return true
+      if (status.held || managed.pending || managed.admitting) {
+        wakeDiagnostic(sessionID, "submission is awaiting verified native consumption")
+        return true
+      }
+      if (!status.active || status.generation !== managed.generation) {
+        wakeDiagnostic(sessionID, "managed goal binding changed; resume the native goal to reconcile")
+        return true
+      }
+      if (!status.pending) {
+        return true
+      }
+      const result = await managedWake<{ wake: { wake_id: number; sequences: number[] } | null }>(
+        wakeDatabase, "wake-poll", { goal_generation: managed.generation, frontend_ready: true },
+      )
+      if (!result.wake) return true
+      const delivery = { wake_id: result.wake.wake_id, goal_generation: managed.generation }
+      await writeManaged({ ...managed, admitting: delivery })
+      const { submitted } = await managedWake<{ submitted: boolean }>(wakeDatabase, "wake-submit", delivery)
+      if (!submitted) {
+        await writeManaged(managed)
+        return true
+      }
+      const item = await ctx.session.synthetic({
+        sessionID,
+        text: `${CONTINUE_PREFIX}${goal.objective}. CAFleet wake sequences: ${result.wake.sequences.join(", ")}.`,
+        delivery: "queue",
+        resume: true,
+        metadata: { [GENERATION_KEY]: goal.generation, [WAKE_KEY]: delivery },
+      })
+      await writeManaged({ ...managed, pending: { inboxID: item.id, delivery } })
+      return true
+    }
 
     function serializeGoal<T>(sessionID: string, operation: () => Promise<T>): Promise<T> {
-      const run = (goalChains.get(sessionID) ?? Promise.resolve()).then(operation)
+      const key = managedKey ?? sessionID
+      const run = (goalChains.get(key) ?? Promise.resolve()).then(operation)
       function release() {
-        if (goalChains.get(sessionID) === tail) goalChains.delete(sessionID)
+        if (goalChains.get(key) === tail) goalChains.delete(key)
       }
       const tail = run.then(release, release)
-      goalChains.set(sessionID, tail)
+      goalChains.set(key, tail)
       return run
     }
 
@@ -130,6 +302,7 @@ export default Plugin.define({
     }
 
     async function clearGoal(sessionID: string) {
+      if ((await readManaged())?.sessionID === sessionID) await changeManagedGoal(sessionID, false)
       await nextGeneration(sessionID)
       await ctx.storage.remove(storageKey(sessionID))
       await ctx.session.instructions.entry.remove({ sessionID, key: ENTRY_KEY })
@@ -162,6 +335,7 @@ export default Plugin.define({
 
     async function pause(sessionID: string, goal: Goal) {
       await writeGoal(sessionID, { ...goal, status: "paused", generation: await nextGeneration(sessionID) })
+      if ((await readManaged())?.sessionID === sessionID) await changeManagedGoal(sessionID, false)
     }
 
     function reportPauseFailure(sessionID: string, cause: unknown) {
@@ -219,7 +393,11 @@ export default Plugin.define({
               const goal = await readGoal(sessionID)
               if (!update) return result(goal ?? null)
               if (!goal) return result({ ok: false, error: "no CAFleet goal is set for this session" })
-              await writeGoal(sessionID, await update(goal, sessionID))
+              const next = await update(goal, sessionID)
+              await writeGoal(sessionID, next)
+              if (next.status === "complete" && (await readManaged())?.sessionID === sessionID) {
+                await changeManagedGoal(sessionID, false)
+              }
               awaitingProgress.delete(sessionID)
               return result({ ok: true })
             })
@@ -270,7 +448,12 @@ export default Plugin.define({
               idle_streak: 0,
             }
             try {
-              await queueContinuation(sessionID, active)
+              if (await changeManagedGoal(sessionID, true, argument !== "resume")) {
+                await writeGoal(sessionID, active)
+                await pollManaged(sessionID)
+              } else {
+                await queueContinuation(sessionID, active)
+              }
             } catch (error) {
               await recoverActivation(sessionID, active.generation)
               throw error
@@ -282,6 +465,9 @@ export default Plugin.define({
 
     await ctx.session.hook("context", async (input) => {
       const goal = await readGoal(input.sessionID)
+      const managed = await readManaged()
+      const pending = managed?.sessionID === input.sessionID ? managed.pending : undefined
+      attachedWakes.delete(input.sessionID)
       const lastAssistant = input.messages.findLastIndex((message) => message.role === "assistant")
       input.messages = input.messages.filter((message, index) => {
         if (index < lastAssistant || message.role !== "user") return true
@@ -293,6 +479,15 @@ export default Plugin.define({
         const generation =
           (message.id === undefined ? undefined : continuationGenerations.get(message.id)) ??
           (message.metadata?.[GENERATION_KEY] as number | undefined)
+        const wake = message.metadata?.[WAKE_KEY] as WakeDelivery | undefined
+        if (wake) {
+          if (
+            !pending || message.id === undefined || message.id !== pending.inboxID ||
+            generation !== goal.generation || wake.wake_id !== pending.delivery.wake_id ||
+            wake.goal_generation !== managed?.generation
+          ) return false
+          attachedWakes.set(input.sessionID, message.id)
+        }
         return generation === undefined || generation === goal.generation
       })
     })
@@ -310,9 +505,25 @@ export default Plugin.define({
       }
       const withoutProgress = awaitingProgress.delete(data.sessionID)
       const goal = await readGoal(data.sessionID)
-      if (goal?.status !== "active") return
       if (type === "session.execution.interrupted") {
-        if (data.reason === "user") await pause(data.sessionID, goal)
+        attachedWakes.delete(data.sessionID)
+        if (data.reason === "user" && goal?.status === "active") await pause(data.sessionID, goal)
+        return
+      }
+      const managed = await readManaged()
+      if (wakeDatabase && managed?.sessionID === data.sessionID) {
+        const attached = attachedWakes.get(data.sessionID)
+        attachedWakes.delete(data.sessionID)
+        const completed = data.inboxID ?? data.messageID
+        if (managed.pending && attached === managed.pending.inboxID && completed === attached) {
+          await managedWake(wakeDatabase, "wake-ack", managed.pending.delivery)
+          await writeManaged({ ...managed, pending: undefined })
+        }
+        if (await pollManaged(data.sessionID)) return
+      }
+      if (goal?.status !== "active") return
+      if (wakeDatabase && !managed && await changeManagedGoal(data.sessionID, true)) {
+        await pollManaged(data.sessionID)
         return
       }
       const idle = withoutProgress ? goal.idle_streak + 1 : goal.idle_streak
@@ -365,5 +576,28 @@ export default Plugin.define({
         })
       }
     })()
+
+    if (wakeSignal && wakeDatabase) {
+      let reconciling = false
+      async function reconcileSignal() {
+        const managed = await readManaged()
+        if (managed) await serializeGoal(managed.sessionID, () => pollManaged(managed.sessionID))
+      }
+      const reconcile = () => {
+        if (reconciling) return
+        reconciling = true
+        void reconcileSignal()
+          .catch((error) => console.error("[cafleet wake] reconciliation failed:", error))
+          .finally(() => { reconciling = false })
+      }
+      try {
+        const watcher = watch(wakeSignal, { persistent: false }, reconcile)
+        watcher.on("error", (error) => console.error("[cafleet wake] signal watcher failed:", error))
+      } catch (error) {
+        console.error("[cafleet wake] signal watcher failed:", error)
+      }
+      setInterval(reconcile, 5_000).unref()
+      reconcile()
+    }
   },
 })

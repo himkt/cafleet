@@ -51,6 +51,14 @@ fn executable_identity() -> Result<String> {
 }
 
 impl Session {
+    pub(super) fn record_operator(
+        &self,
+        conn: &Connection,
+        operator: &ProcessIdentity,
+    ) -> Result<()> {
+        crate::agent::identity::register_launch_operator(conn, &self.id, operator)
+    }
+
     pub(super) fn database_identity(&self) -> &Value {
         &self.database
     }
@@ -457,7 +465,147 @@ impl Registration {
         ensure(
             changed == 1,
             "cafleet launch binding changed during registration",
-        )
+        )?;
+        crate::agent::identity::bind_operator(conn, &self.session.id, fleet_id)
+    }
+}
+
+pub(crate) struct HandoverSessions {
+    original: Session,
+    successor: Session,
+    pub(crate) placement: Placement,
+}
+
+impl HandoverSessions {
+    fn load(conn: &Connection, runner: ProcessIdentity) -> Result<(Session, Option<i64>)> {
+        let (session, fleet) = Session::read(conn, &runner)?;
+        let child = session.native.get().ok_or_else(|| {
+            crate::agent::fail(
+                "conflict",
+                "Director session has no registered native child",
+            )
+        })?;
+        if !runner.is_alive()? || !child.is_alive()? || child.parent_pid()? != Some(runner.pid) {
+            return Err(crate::agent::fail(
+                "conflict",
+                "Director session is no longer live",
+            ));
+        }
+        Ok((session, fleet))
+    }
+
+    fn original(conn: &Connection, fleet_id: i64) -> Result<Session> {
+        let runner = conn
+            .query_row(
+                "SELECT runner_pid,runner_started_at FROM director_sessions WHERE fleet_id=?1",
+                [fleet_id],
+                |row| {
+                    Ok(ProcessIdentity {
+                        pid: row.get(0)?,
+                        start_identity: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| {
+                crate::agent::fail("conflict", "fleet has no original Director session")
+            })?;
+        let (session, _) = Self::load(conn, runner)?;
+        session.resolve_binding(conn, fleet_id)?;
+        Ok(session)
+    }
+
+    pub(crate) fn verify_original(conn: &Connection, fleet_id: i64) -> Result<()> {
+        Self::original(conn, fleet_id).map(|_| ())
+    }
+
+    pub(crate) fn verify(conn: &Connection, fleet_id: i64, successor_id: &str) -> Result<Self> {
+        let (runner, attached) = conn.query_row(
+            "SELECT runner_pid,runner_started_at,fleet_id FROM director_sessions WHERE session_id=?1",
+            [successor_id],
+            |row| Ok((ProcessIdentity {pid:row.get(0)?, start_identity:row.get(1)?},
+                row.get::<_, Option<i64>>(2)?)),
+        ).optional()?.ok_or_else(|| crate::agent::fail("not_found", "successor Director session is unknown"))?;
+        if attached.is_some() {
+            return Err(crate::agent::fail(
+                "conflict",
+                "successor Director is already attached",
+            ));
+        }
+        let original = Self::original(conn, fleet_id)?;
+        let (successor, _) = Self::load(conn, runner)?;
+        if successor.backend != original.backend
+            || successor.server != original.server
+            || successor.context.session != original.context.session
+            || successor.context.window_id != original.context.window_id
+            || successor.context.pane_id == original.context.pane_id
+        {
+            return Err(crate::agent::fail(
+                "conflict",
+                "successor must use a distinct pane in the Director window",
+            ));
+        }
+        let occupied: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM member_placements p JOIN members m USING(member_id)
+                            WHERE m.status='active' AND p.backend=?1 AND p.mux_server=?2
+                            AND p.mux_session=?3 AND p.mux_pane_id=?4)",
+            params![
+                successor.backend,
+                successor.server,
+                successor.context.session,
+                successor.context.pane_id
+            ],
+            |row| row.get(0),
+        )?;
+        if occupied {
+            return Err(crate::agent::fail(
+                "conflict",
+                "successor pane has an active member",
+            ));
+        }
+        let mut placement = original.resolve_binding(conn, fleet_id)?.placement;
+        placement.mux_pane_id = Some(successor.context.pane_id.clone());
+        placement.coding_agent.clone_from(&successor.agent);
+        Ok(Self {
+            original,
+            successor,
+            placement,
+        })
+    }
+
+    pub(crate) fn transfer(self, conn: &Connection, fleet_id: i64, director_id: i64) -> Result<()> {
+        let verified = Self::verify(conn, fleet_id, &self.successor.id)?;
+        if verified.original != self.original || verified.successor != self.successor {
+            return Err(crate::agent::fail(
+                "conflict",
+                "Director sessions changed during handover",
+            ));
+        }
+        let detached = conn.execute(
+            "UPDATE director_sessions SET fleet_id=NULL,observed_at=NULL,rows=NULL,
+               columns=NULL,min_rows=NULL,min_columns=NULL,delivery_state=NULL,reason=NULL,message_id=NULL
+             WHERE session_id=?1 AND fleet_id=?2",
+            params![self.original.id, fleet_id],
+        )?;
+        let attached = conn.execute(
+            "UPDATE director_sessions SET fleet_id=?2 WHERE session_id=?1 AND fleet_id IS NULL",
+            params![self.successor.id, fleet_id],
+        )?;
+        let placed = conn.execute(
+            "UPDATE member_placements SET mux_pane_id=?2,coding_agent=?3 WHERE member_id=?1",
+            params![
+                director_id,
+                self.placement.mux_pane_id,
+                self.placement.coding_agent
+            ],
+        )?;
+        if (detached, attached, placed) != (1, 1, 1) {
+            return Err(crate::agent::fail(
+                "conflict",
+                "Director binding changed during handover",
+            ));
+        }
+        Ok(())
     }
 }
 

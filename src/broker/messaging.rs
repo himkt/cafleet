@@ -13,10 +13,15 @@ use rusqlite::types::FromSql;
 pub(crate) const MESSAGE_COLUMNS: &str =
     "message_id, from_member_id, to_member_id, created_at, status_state, status_timestamp, text";
 
-const QUEUED_HEAD: &str = "SELECT COALESCE(
+const QUEUED_HEAD: &str = "SELECT CASE WHEN NOT EXISTS (
+    SELECT 1 FROM agent_delivery_claims c JOIN agent_delivery_items i USING (claim_id)
+    WHERE c.member_id=?1 AND i.disposition IN ('claimed','uncertain')
+) THEN COALESCE(
     (SELECT message_id FROM messages WHERE to_member_id=?1 AND status_state='queued' AND preview_reserved_at IS NOT NULL),
-    (SELECT message_id FROM messages WHERE to_member_id=?1 AND status_state='queued' ORDER BY message_id LIMIT 1)
-)";
+    (SELECT message_id FROM messages m WHERE to_member_id=?1 AND status_state='queued'
+     AND NOT EXISTS (SELECT 1 FROM agent_delivery_items i WHERE i.message_id=m.message_id AND i.disposition='delivered')
+     ORDER BY message_id LIMIT 1)
+) END";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PreviewReservation {
@@ -276,6 +281,28 @@ pub(crate) fn oldest_queued_message(
     )
     .optional()
     .map_err(CafleetError::from)
+}
+
+pub(crate) fn awaiting_managed_ready(
+    conn: &Connection,
+    message_id: i64,
+) -> Result<bool, CafleetError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM agent_assignments a
+            JOIN member_runs r ON r.run_id=a.run_id AND r.member_id=a.member_id
+            JOIN agent_workflows w ON w.workflow_id=a.workflow_id AND w.fleet_id=r.fleet_id
+                AND w.revision=a.workflow_revision
+            JOIN agent_capabilities c ON c.fleet_id=r.fleet_id AND c.name='messaging' AND c.state='enabled'
+            WHERE a.message_id=?1 AND r.status IN ('starting','prepared','running','degraded')
+            AND (a.task_id IS NULL OR EXISTS (
+                SELECT 1 FROM agent_tasks t WHERE t.task_id=a.task_id AND t.workflow_id=a.workflow_id
+                AND t.revision=a.task_revision AND (t.member_id IS NULL OR t.member_id=a.member_id)
+            ))
+        )",
+        [message_id],
+        |row| row.get(0),
+    )?)
 }
 
 #[cfg(test)]

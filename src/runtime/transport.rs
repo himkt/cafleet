@@ -105,6 +105,7 @@ pub(crate) struct TransportLimits {
 pub(crate) struct Transport {
     terminal: TerminalState,
     size: TerminalSize,
+    capture: Option<crate::agent::inspect::CaptureRecorder>,
     limits: TransportLimits,
     input: VecDeque<u8>,
     display: VecDeque<u8>,
@@ -221,6 +222,7 @@ impl Transport {
         Ok(Self {
             terminal: TerminalState::new(size)?,
             size,
+            capture: None,
             limits,
             input: VecDeque::new(),
             display: VecDeque::new(),
@@ -377,11 +379,29 @@ impl Transport {
         if self.child_eof {
             return Ok(None);
         }
-        read_available(
-            pty,
-            (self.limits.display_bytes - self.display.len()).min(self.limits.bytes_per_tick),
-        )
-        .map_err(io_error)
+        let capacity =
+            (self.limits.display_bytes - self.display.len()).min(self.limits.bytes_per_tick);
+        Ok(self.read_pty_output(pty, capacity)?.available())
+    }
+    fn read_pty_output(&mut self, pty: &mut impl PtyIo, capacity: usize) -> Result<AvailableRead> {
+        let result = read_classified(pty, capacity).map_err(io_error)?;
+        if let AvailableRead::Data(bytes) = &result {
+            self.record_output(bytes);
+        }
+        Ok(result)
+    }
+    pub(super) fn enable_output_capture(
+        &mut self,
+        recorder: crate::agent::inspect::CaptureRecorder,
+    ) {
+        self.capture = Some(recorder);
+    }
+    fn record_output(&mut self, bytes: &[u8]) {
+        if let Some(capture) = &mut self.capture
+            && !capture.observe(self.size.rows, self.size.cols, bytes)
+        {
+            self.capture = None;
+        }
     }
     pub(super) fn drain_exited_child(
         &mut self,
@@ -435,6 +455,7 @@ impl Transport {
         self.terminal.resize_at(size, sequence).inspect_err(|_| {
             self.observation_fence = ObservationFence::ParserFailed;
         })?;
+        self.record_output(&[]);
         Ok(())
     }
     pub(super) fn invalidate_input_drain(&mut self) {
@@ -1127,7 +1148,7 @@ impl Transport {
             }
             return Ok(AvailableRead::Data(bytes));
         }
-        read_classified(pty, capacity).map_err(io_error)
+        self.read_pty_output(pty, capacity)
     }
 
     fn observe_drain_child(

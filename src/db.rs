@@ -141,7 +141,8 @@ INSERT INTO runtime_database_identity VALUES(1, lower(hex(randomblob(16))));
 
 CREATE TABLE cafleet_database (
     singleton_id INTEGER PRIMARY KEY CHECK(singleton_id = 1),
-    cafleet_version TEXT NOT NULL CHECK(length(trim(cafleet_version)) > 0)
+    cafleet_version TEXT NOT NULL CHECK(length(trim(cafleet_version)) > 0),
+    agent_schema TEXT NOT NULL CHECK(length(agent_schema)=64)
 );
 
 CREATE TABLE member_runs (
@@ -368,9 +369,10 @@ fn initialize_with(
         Classification::Missing => {}
     }
     tx.execute_batch(SCHEMA_SQL).map_err(failed)?;
+    crate::agent::initialize(&tx).map_err(failed)?;
     tx.execute(
-        "INSERT INTO cafleet_database(singleton_id, cafleet_version) VALUES(1, ?1)",
-        [crate::cli::VERSION],
+        "INSERT INTO cafleet_database(singleton_id, cafleet_version, agent_schema) VALUES(1, ?1, ?2)",
+        rusqlite::params![crate::cli::VERSION, crate::agent::schema_fingerprint(&tx).map_err(failed)?],
     )
     .map_err(failed)?;
     validate(&tx)?;
@@ -430,7 +432,17 @@ fn records_running_version(conn: &Connection, identity: i64) -> Result<bool, Caf
             |row| column(row, 0, "cafleet_database.cafleet_version"),
         )
         .optional()?;
-    Ok(recorded.as_deref() == Some(crate::cli::VERSION))
+    if recorded.as_deref() != Some(crate::cli::VERSION) {
+        return Ok(false);
+    }
+    let Some(schema) = crate::agent::schema_fingerprint(conn)? else {
+        return Ok(false);
+    };
+    Ok(conn.query_row(
+        "SELECT agent_schema=?1 FROM cafleet_database WHERE singleton_id=1",
+        [schema],
+        |row| row.get(0),
+    )?)
 }
 
 pub(crate) fn incompatible_format(path: &str) -> CafleetError {
@@ -1168,6 +1180,7 @@ mod tests {
             ("sqlitebackup", false, "CREATE TABLE sqlitebackup(x)"),
             ("SQLITEbackup", false, "CREATE TABLE SQLITEbackup(x)"),
             ("table", true, "DROP TABLE cafleet_database"),
+            ("missing agent receipts", true, "DROP TABLE agent_receipts"),
             ("row", true, "DELETE FROM cafleet_database"),
             (
                 "version",

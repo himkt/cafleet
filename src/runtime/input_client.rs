@@ -866,6 +866,10 @@ pub(crate) fn respond_permission_with_host(
         let (run, original) = prepare_response(conn, input, deadline, clock.as_ref())?;
         let placement =
             with_database_budget(conn, deadline, |conn| permission_placement(conn, &run))?;
+        let managed = crate::agent::handover::managed(conn, run.fleet_id)?;
+        if managed {
+            crate::agent::handover::begin_permission_attempt(conn, input.interaction_id)?;
+        }
         let (held, reply) = exchange_permission(
             conn,
             settings,
@@ -893,6 +897,9 @@ pub(crate) fn respond_permission_with_host(
             tx.commit().map_err(crate::error::CafleetError::from)
         })?;
         deadline.remaining_at(clock.now())?;
+        if managed && reply.submission.status != super::SubmissionStatus::Uncertain {
+            crate::agent::handover::settle_permission_attempt(conn, input.interaction_id)?;
+        }
         Ok(reply)
     })();
     result.map_err(|source| context.failure(source))

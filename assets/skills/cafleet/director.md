@@ -53,6 +53,10 @@ Relay member questions through {decision_surface} and send the user's answer ver
 
 ## Member Create
 
+Use the literal prompt procedure below for generic fleets and when managed startup is unavailable. For a supported, enabled managed startup, [prepare a plan](cli.md#managed-startup) bound to the current workflow revision, role and exact prompt evidence. Verify the resolved backend, model, effort, policy and rendered instructions against the assignment before spawning. Keep runtime IDs and other variable bindings with the current assignment and use the installed references for recovery.
+
+For managed session reuse, submit the observed token budget through `reuse-plan`. Reuse the returned member only at the verified task and workflow revisions. Start a fresh session when the result selects `fresh` and preserve the independent review gate.
+
 Use [member create](cli.md#member-create) with literal fleet ID, `--name`, selected backend/model/effort and the literal assignment in `--file PATH`. Model and effort apply at launch. A failed binary, preset or configuration preflight exits 1 before registration. Use a positional prompt for compact unaudited spawns under [BASE rules](#member-create--scratch-and-audit-files).
 
 ### Member launch policy
@@ -268,6 +272,8 @@ On `runner_degraded` with `cause.kind=event_rejected` (`rejected_kind`, `rejecte
 When `member show` keeps reporting `degraded` with an open `gap_open_since`, or doctor reports `error` on `member.<id>.runtime`, the runner holds all generated input; follow that row's hint, replacing the member when it does not recover.
 
 ## Recovery
+
+For a managed session, verify the current workflow revision and owner generation before consuming unapplied events or resuming a pending decision. Recover committed operations by their original request IDs. Inspect uncertain delivery, input and permission receipts against native observations before retrying. If an enabled capability must be rolled back, disable it with its current capability generation, then drain or reconcile in-flight operations. Continue through the generic paths after clearance and retain the original evidence and receipts.
 
 Establish loss or an unusable session from [stall evidence](#stall-response). [`member show --json`](cli.md#member-show) reads stored runtime state and probes the runner.
 

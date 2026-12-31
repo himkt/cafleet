@@ -29,6 +29,10 @@ description = "Install the CLI and the working-tree skills"
 run = "RUST_TEST_THREADS=${RUST_TEST_THREADS:-$(cpus=$(if [ \"$(uname)\" = Darwin ]; then sysctl -n hw.logicalcpu; else nproc; fi); echo $(( cpus < 32 ? cpus : 32 )))} cargo test --workspace"
 description = "Run inline unit tests (positional args forward to the cargo test harness)"
 
+[tasks.score-native]
+description = "Score a predeclared native comparison plan and its sanitized observations"
+run = "python3 tools/score-native.py"
+
 [tasks.proof]
 description = "Check Lean contracts and proofs"
 run = '''

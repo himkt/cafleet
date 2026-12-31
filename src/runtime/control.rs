@@ -522,7 +522,7 @@ impl<'de> Deserialize<'de> for UniqueValue {
     }
 }
 
-pub(super) fn decode_strict_json(body: &[u8]) -> Result<Value> {
+pub(crate) fn decode_strict_json(body: &[u8]) -> Result<Value> {
     serde_json::from_slice::<UniqueValue>(body)
         .map(|value| value.0)
         .map_err(|_| error("malformed or duplicate control JSON fields"))

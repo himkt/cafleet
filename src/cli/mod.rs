@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use std::ffi::OsString;
 use std::io::Write;
 
+mod agent;
 mod delivery;
 pub(crate) mod fleet;
 pub(crate) mod member;
@@ -31,6 +32,9 @@ struct CliArgs {
     /// ~/.local/share/cafleet].
     #[arg(long = "database-url", value_name = "URL", global = true)]
     database_url: Option<String>,
+    /// Bind a Director-only command to the owner generation reported by inspection.
+    #[arg(long, value_parser = clap::value_parser!(i64).range(1..), global = true)]
+    owner_generation: Option<i64>,
     #[command(subcommand)]
     command: Command,
 }
@@ -65,6 +69,8 @@ enum Command {
     /// Durable point-to-point messages.
     #[command(subcommand)]
     Message(message::MessageCommand),
+    /// Run a session-bound operation and return compact JSON.
+    Agent(agent::Args),
     /// Read a durable runtime event and current state.
     #[command(subcommand)]
     Event(runtime::EventCommand),
@@ -108,7 +114,11 @@ fn run_args(args: impl IntoIterator<Item = OsString>) -> Result<(), CafleetError
             )?;
             std::process::exit(code)
         }
-        command => dispatch(&Settings::new(args.database_url)?, command),
+        command => dispatch_with_generation(
+            &Settings::new(args.database_url)?,
+            command,
+            args.owner_generation,
+        ),
     }
 }
 
@@ -225,13 +235,13 @@ fn director_only(command: &Command) -> Option<DirectorOnly> {
 /// Requires a Director-only command's `--from-member-id` to be the root Director of the live
 /// fleet that owns its subject. An unknown subject passes, so the command reports its own
 /// not-found error.
-fn require_director(
+fn director_fleet(
     conn: &rusqlite::Connection,
     guarded: Option<&DirectorOnly>,
-) -> Result<(), CafleetError> {
+) -> Result<Option<i64>, CafleetError> {
     use rusqlite::OptionalExtension;
     let Some(guarded) = guarded else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(fleet_id) = conn
         .query_row(guarded.fleet_query, [guarded.subject], |row| {
@@ -239,7 +249,7 @@ fn require_director(
         })
         .optional()?
     else {
-        return Ok(());
+        return Ok(None);
     };
     let is_root_director = conn
         .query_row(
@@ -250,7 +260,7 @@ fn require_director(
         .optional()?
         .is_some();
     if is_root_director {
-        return Ok(());
+        return Ok(Some(fleet_id));
     }
     Err(CafleetError::App(format!(
         "'cafleet {}' is a Director-only command and member {} is not the root Director of fleet {fleet_id}; send the request to your Director.",
@@ -258,10 +268,83 @@ fn require_director(
     )))
 }
 
+#[cfg(test)]
+fn require_director(
+    conn: &rusqlite::Connection,
+    guarded: Option<&DirectorOnly>,
+) -> Result<(), CafleetError> {
+    director_fleet(conn, guarded).map(|_| ())
+}
+
+fn director_permit(
+    conn: &rusqlite::Connection,
+    settings: &Settings,
+    guard: Option<&DirectorOnly>,
+    expected_generation: Option<i64>,
+) -> Result<Option<crate::pane_lock::OwnerLock>, CafleetError> {
+    use crate::agent::{fail, handover, identity};
+    let Some(fleet_id) = director_fleet(conn, guard)? else {
+        return Ok(None);
+    };
+    let permit = crate::pane_lock::OwnerLock::try_acquire_shared(&settings.database_url, fleet_id)?
+        .ok_or_else(|| fail("busy", "another Director operation is settling"))?;
+    if !handover::managed(conn, fleet_id)? && expected_generation.is_none() {
+        return Ok(Some(permit));
+    }
+    let guard = guard.expect("a Director fleet was resolved from a guarded command");
+    let generation = handover::generation(conn, fleet_id)?;
+    if expected_generation.is_some_and(|expected| expected != generation) {
+        return Err(fail("conflict", "owner generation changed"));
+    }
+    let actor = if guard.name == "permission respond" {
+        let expected = expected_generation.ok_or_else(|| {
+            fail(
+                "invalid_request",
+                "inspect the current request for --owner-generation",
+            )
+        })?;
+        identity::authenticate_operator(conn, fleet_id, expected)?
+    } else {
+        identity::authenticate(conn)?
+    };
+    if !actor.is_director()
+        || actor.fleet_id != fleet_id
+        || actor.director_id != guard.director_member_id
+    {
+        return Err(fail(
+            "forbidden",
+            "the caller is not the current Director of the target fleet",
+        ));
+    }
+    if guard.name == "input reconcile" {
+        if actor.generation != generation {
+            return Err(fail("conflict", "owner generation changed"));
+        }
+    } else {
+        handover::check_active(conn, &actor)?;
+    }
+    Ok(Some(permit))
+}
+
+#[cfg(test)]
 fn dispatch(settings: &Settings, command: Command) -> Result<(), CafleetError> {
+    dispatch_with_generation(settings, command, None)
+}
+
+fn dispatch_with_generation(
+    settings: &Settings,
+    command: Command,
+    owner_generation: Option<i64>,
+) -> Result<(), CafleetError> {
     let director = director_only(&command);
+    if owner_generation.is_some() && director.is_none() && !matches!(&command, Command::Agent(_)) {
+        return Err(CafleetError::Usage(
+            "--owner-generation requires a Director-only command".into(),
+        ));
+    }
     match command {
         Command::Launch { .. } => unreachable!("launch dispatches before database settings"),
+        Command::Agent(args) => agent::run(settings, args),
         Command::Setup(cmd) => setup::run(settings, cmd),
         Command::Doctor(cmd) => setup::doctor(settings, cmd),
         Command::MemberRun { descriptor } => {
@@ -285,20 +368,20 @@ fn dispatch(settings: &Settings, command: Command) -> Result<(), CafleetError> {
                         )],
                     }
                 })?;
-            require_director(&conn, director.as_ref())?;
+            let _permit = director_permit(&conn, settings, director.as_ref(), owner_generation)?;
             member::press(&mut conn, settings, member_id, &keys, json, deadline)
         }
         Command::Permission(command) => {
             let deadline = crate::time::Deadline::new();
             let mut conn = invocation_connection(&settings.database_url, deadline)
                 .map_err(|source| runtime::permission_error(&command, source))?;
-            require_director(&conn, director.as_ref())?;
+            let _permit = director_permit(&conn, settings, director.as_ref(), owner_generation)?;
             runtime::permission(&mut conn, settings, command, deadline)
         }
         mut command => {
             let mut conn =
                 invocation_connection(&settings.database_url, crate::time::Deadline::new())?;
-            require_director(&conn, director.as_ref())?;
+            let _permit = director_permit(&conn, settings, director.as_ref(), owner_generation)?;
             if let Command::Member(command) = &mut command {
                 member::prepare_input(command)?;
             }
@@ -310,6 +393,7 @@ fn dispatch(settings: &Settings, command: Command) -> Result<(), CafleetError> {
                 Command::Event(cmd) => runtime::event(&conn, cmd),
                 Command::Input(cmd) => runtime::input(&mut conn, settings, cmd, deadline),
                 Command::Setup(_)
+                | Command::Agent(_)
                 | Command::Launch { .. }
                 | Command::Doctor(_)
                 | Command::MemberRun { .. }
@@ -633,7 +717,7 @@ mod tests {
         match run_cli(&args) {
             Ok(()) => std::process::exit(0),
             Err(error) => {
-                eprintln!("Error: {error}");
+                crate::write_cli_error(&error);
                 std::process::exit(error.exit_code());
             }
         }

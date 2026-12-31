@@ -22,6 +22,7 @@ use std::io::Read;
 use std::io::Write;
 use std::ops::ControlFlow;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
@@ -541,7 +542,7 @@ pub(crate) fn run_service(
 
     let mut conn = crate::db::connect(&settings.database_url)?;
     crate::db::classify_selected_schema(&conn, &settings.database_url).require_current()?;
-    let descriptor = load_descriptor(&conn, descriptor_path)?;
+    let mut descriptor = load_descriptor(&conn, descriptor_path)?;
     let original = storage::get_run(&conn, descriptor.identity.run_id)?;
     let creator = original.owner_process();
     ensure(
@@ -577,6 +578,24 @@ pub(crate) fn run_service(
         ensure(!history, "live startup refuses durable history")
     })?;
     let artifacts = RunArtifacts::from_run(&conn, &run)?;
+    let mut wake_signal = if run.backend == "opencode"
+        && crate::agent::enabled(&conn, run.fleet_id, "wake")?
+    {
+        let signal = WakeSignal::open(artifacts.paths.run_dir.join("wake.signal"), clock.now())?;
+        let database_path = run.database_identity_json["canonical_path"]
+            .as_str()
+            .expect("validated database path");
+        signal.configure(&mut descriptor.spawn, format!("sqlite:///{database_path}"))?;
+        Some(signal)
+    } else {
+        None
+    };
+    let _agent_endpoint = crate::agent::identity::Endpoint::start(
+        &settings.database_url,
+        &run.database_identity_json,
+    )
+    .inspect_err(|cause| eprintln!("Private member agent endpoint unavailable: {cause}"))
+    .ok();
     let mut terminal = AttachedTerminal::new(&std::io::stdin()).map_err(io_error)?;
     let initial_size = terminal.size().map_err(io_error)?.into();
     let mut pty = PtySession::prepare(initial_size, clock.clone())?;
@@ -593,6 +612,17 @@ pub(crate) fn run_service(
         },
         clock.clone(),
     )?;
+    if let Some(generation) = crate::agent::inspect::enabled_generation(&conn, run.fleet_id)? {
+        match crate::agent::inspect::CaptureRecorder::start(
+            &settings.database_url,
+            owner.clone(),
+            run.fleet_id,
+            generation,
+        ) {
+            Ok(recorder) => transport.enable_output_capture(recorder),
+            Err(cause) => eprintln!("Private member capture unavailable: {cause}"),
+        }
+    }
     InputCoordinator::configure_transport(
         #[cfg(test)]
         services.behavior.as_ref(),
@@ -684,7 +714,9 @@ pub(crate) fn run_service(
         shutdown_client: None,
         native_exit: None,
     };
-    let loop_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runner.serve()));
+    let loop_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runner.serve(wake_signal.as_mut())
+    }));
     let RunnerLoop {
         run,
         started,
@@ -878,12 +910,104 @@ struct RunnerLoop<'a> {
     native_exit: Option<ChildExit>,
 }
 
+pub(super) struct WakeSignal {
+    path: std::path::PathBuf,
+    next_scan: Instant,
+    last_pending: Option<i64>,
+}
+
+impl WakeSignal {
+    pub(super) fn open(path: std::path::PathBuf, now: Instant) -> Result<Self> {
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(io_error)?;
+        Ok(Self {
+            path,
+            next_scan: now,
+            last_pending: None,
+        })
+    }
+
+    pub(super) fn configure(&self, spec: &mut SpawnSpec, database_url: String) -> Result<()> {
+        let path = self
+            .path
+            .to_str()
+            .ok_or_else(|| error("wake signal path is not UTF-8"))?;
+        spec.environment.retain(|(name, _)| {
+            name != "CAFLEET_WAKE_SIGNAL" && name != "CAFLEET_WAKE_DATABASE_URL"
+        });
+        spec.environment
+            .push(("CAFLEET_WAKE_SIGNAL".into(), path.into()));
+        spec.environment
+            .push(("CAFLEET_WAKE_DATABASE_URL".into(), database_url));
+        Ok(())
+    }
+
+    pub(super) fn scan(
+        &mut self,
+        conn: &mut Connection,
+        now: Instant,
+        scan_pending: impl FnOnce(&Connection) -> Result<Option<i64>>,
+    ) -> Result<()> {
+        if now < self.next_scan {
+            return Ok(());
+        }
+        self.next_scan = now + Duration::from_secs(1);
+        let pending = with_database_deadline(conn, now + Duration::from_millis(25), |conn| {
+            scan_pending(conn)
+        })?;
+        if pending != self.last_pending {
+            if let Some(sequence) = pending {
+                std::fs::write(&self.path, sequence.to_string()).map_err(io_error)?;
+            }
+            self.last_pending = pending;
+        }
+        Ok(())
+    }
+
+    fn scan_member(
+        &mut self,
+        conn: &mut Connection,
+        run: &RunRecord,
+        clock: &dyn crate::time::Clock,
+    ) -> Result<()> {
+        self.scan(conn, clock.now(), |conn| {
+            if !crate::agent::enabled(conn, run.fleet_id, "wake")? {
+                return Ok(None);
+            }
+            let actor = crate::agent::Actor {
+                fleet_id: run.fleet_id,
+                member_id: run.member_id,
+                director_id: run.director_member_id,
+                run_id: Some(run.run_id),
+                generation: crate::agent::handover::generation(conn, run.fleet_id)?,
+                operator: false,
+            };
+            crate::agent::wake::tick_stall(conn, &actor, clock.wall_now().as_millisecond())?;
+            crate::agent::wake::latest_pending(conn, run.fleet_id, run.member_id)
+        })
+    }
+}
+
+impl Drop for WakeSignal {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.path)
+            && error.kind() != ErrorKind::NotFound
+        {
+            eprintln!("member runtime: could not remove wake signal: {error}");
+        }
+    }
+}
+
 impl RunnerLoop<'_> {
     fn shutdown_deadlines(&self) -> ShutdownDeadlines {
         self.native.shutdown_deadlines()
     }
 
-    fn serve(&mut self) -> Result<ShutdownDeadlines> {
+    fn serve(&mut self, mut wake_signal: Option<&mut WakeSignal>) -> Result<ShutdownDeadlines> {
         loop {
             if self.terminate.load(Ordering::Acquire) {
                 return Ok(self.shutdown_deadlines());
@@ -903,6 +1027,15 @@ impl RunnerLoop<'_> {
             }
             self.clients.retain(|client| !client.closed);
             let progress = if self.started {
+                if let Some(signal) = wake_signal.as_deref_mut()
+                    && let Err(error) = signal.scan_member(self.conn, &self.run, self.native.clock)
+                {
+                    self.native.writer.diagnostics().record(
+                        RunnerDiagnosticSource::QueueHousekeeping,
+                        &format!("wake scan: {error}"),
+                        &self.native.clock.wall_stamp(),
+                    );
+                }
                 match self.tick_running()? {
                     ControlFlow::Break(deadlines) => return Ok(deadlines),
                     ControlFlow::Continue(progress) => progress,

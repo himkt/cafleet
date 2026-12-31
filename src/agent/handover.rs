@@ -1,3 +1,265 @@
+use super::{Actor, fail};
+use crate::error::Result;
+use crate::pane_lock::{LayoutLock, OwnerLock, PaneLock};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+pub(crate) const SCHEMA: &str = "
+CREATE TABLE agent_director_owners (
+    fleet_id INTEGER PRIMARY KEY REFERENCES fleets(fleet_id),
+    generation INTEGER NOT NULL CHECK(generation > 0),
+    drain_request TEXT,
+    successor_session TEXT,
+    CHECK((drain_request IS NULL) = (successor_session IS NULL))
+);
+CREATE TABLE agent_permission_attempts (
+    interaction_id INTEGER PRIMARY KEY REFERENCES member_interactions(interaction_id)
+);";
+
+fn owner(conn: &Connection, fleet_id: i64) -> Result<(i64, Option<String>, Option<String>)> {
+    Ok(conn
+        .query_row(
+            "SELECT generation, drain_request, successor_session
+             FROM agent_director_owners WHERE fleet_id=?1",
+            [fleet_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .unwrap_or((1, None, None)))
+}
+
+pub(crate) fn generation(conn: &Connection, fleet_id: i64) -> Result<i64> {
+    Ok(owner(conn, fleet_id)?.0)
+}
+
+pub(crate) fn draining(conn: &Connection, fleet_id: i64) -> Result<bool> {
+    Ok(owner(conn, fleet_id)?.1.is_some())
+}
+
+pub(crate) fn managed(conn: &Connection, fleet_id: i64) -> Result<bool> {
+    Ok(generation(conn, fleet_id)? > 1
+        || draining(conn, fleet_id)?
+        || super::enabled(conn, fleet_id, "handover")?)
+}
+
+pub(crate) fn check_active(conn: &Connection, actor: &Actor) -> Result<()> {
+    let (generation, drain, _) = owner(conn, actor.fleet_id)?;
+    if actor.generation != generation {
+        return Err(fail("conflict", "owner generation changed"));
+    }
+    if drain.is_some() {
+        return Err(fail("busy", "Director ownership is draining"));
+    }
+    Ok(())
+}
+
+pub(crate) fn begin_permission_attempt(conn: &Connection, interaction_id: i64) -> Result<()> {
+    let inserted = conn.execute(
+        "INSERT INTO agent_permission_attempts(interaction_id) VALUES(?1)
+         ON CONFLICT(interaction_id) DO NOTHING",
+        [interaction_id],
+    )?;
+    if inserted != 1 {
+        return Err(fail(
+            "uncertain",
+            "an earlier response attempt needs a fresh native observation",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn settle_permission_attempt(conn: &Connection, interaction_id: i64) -> Result<()> {
+    conn.execute(
+        "DELETE FROM agent_permission_attempts WHERE interaction_id=?1",
+        [interaction_id],
+    )?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transfer {
+    successor_session_id: String,
+    expected_owner_generation: i64,
+    operator_authorization: bool,
+    #[serde(default)]
+    abort: bool,
+}
+
+fn request(conn: &Connection, actor: &Actor, params: &Value) -> Result<Transfer> {
+    let request: Transfer =
+        serde_json::from_value(params.clone()).map_err(|cause| fail("invalid_request", cause))?;
+    if !actor.operator || !actor.is_director() || !request.operator_authorization {
+        return Err(fail("forbidden", "handover requires the verified operator"));
+    }
+    let current = generation(conn, actor.fleet_id)?;
+    if actor.generation != current || request.expected_owner_generation != current {
+        return Err(fail("conflict", "owner generation changed"));
+    }
+    if crate::broker::require_live_fleet(conn, actor.fleet_id)?.director_member_id
+        != actor.director_id
+    {
+        return Err(fail("forbidden", "Director binding changed"));
+    }
+    Ok(request)
+}
+
+pub(crate) fn prepare(
+    conn: &Connection,
+    actor: &Actor,
+    params: &Value,
+    request_id: &str,
+) -> Result<()> {
+    use crate::runtime::director_session::HandoverSessions;
+
+    let request = request(conn, actor, params)?;
+    let (_, drain, successor) = owner(conn, actor.fleet_id)?;
+    if request.abort {
+        if drain.as_deref() == Some(request_id) {
+            return Err(fail("conflict", "abort requires its own request key"));
+        }
+        return Ok(());
+    }
+    if let Some(drain) = drain {
+        if drain == request_id && successor.as_deref() == Some(&request.successor_session_id) {
+            return Ok(());
+        }
+        return Err(fail("conflict", "another handover is draining"));
+    }
+    HandoverSessions::verify(conn, actor.fleet_id, &request.successor_session_id)?;
+    conn.execute(
+        "INSERT INTO agent_director_owners(fleet_id,generation,drain_request,successor_session)
+         VALUES (?1,?2,?3,?4)
+         ON CONFLICT(fleet_id) DO UPDATE SET drain_request=excluded.drain_request,
+           successor_session=excluded.successor_session",
+        params![
+            actor.fleet_id,
+            actor.generation,
+            request_id,
+            request.successor_session_id
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn handle(
+    conn: &Connection,
+    actor: &Actor,
+    operation: &str,
+    params: &Value,
+    request_id: &str,
+) -> Result<Value> {
+    use crate::runtime::director_session::HandoverSessions;
+
+    assert_eq!(operation, "handover");
+    let request = request(conn, actor, params)?;
+    let sessions = if request.abort {
+        None
+    } else {
+        Some(HandoverSessions::verify(
+            conn,
+            actor.fleet_id,
+            &request.successor_session_id,
+        )?)
+    };
+    let (_, drain, successor) = owner(conn, actor.fleet_id)?;
+    if successor.as_deref() != Some(&request.successor_session_id)
+        || if request.abort {
+            drain.is_none()
+        } else {
+            drain.as_deref() != Some(request_id)
+        }
+    {
+        return Err(fail(
+            "conflict",
+            "handover does not match the durable drain",
+        ));
+    }
+    let path = conn
+        .path()
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| fail("unsupported", "handover requires a file database"))?;
+    let database_url = format!("sqlite:///{path}");
+    let _permit = OwnerLock::try_acquire(&database_url, actor.fleet_id)?
+        .ok_or_else(|| fail("busy", "Director operation is settling"))?;
+    let _layout = LayoutLock::try_acquire(&database_url, actor.fleet_id)?
+        .ok_or_else(|| fail("busy", "fleet layout is busy"))?;
+    let current = crate::broker::director_placement(conn, actor.fleet_id)?;
+    let _old_pane = PaneLock::try_acquire(&database_url, &current)?
+        .ok_or_else(|| fail("busy", "original Director pane is settling"))?;
+    let _new_pane = sessions
+        .as_ref()
+        .map(|sessions| {
+            PaneLock::try_acquire(&database_url, &sessions.placement)?
+                .ok_or_else(|| fail("busy", "successor Director pane is busy"))
+        })
+        .transpose()?;
+    require_settled(conn, actor)?;
+    let last_uncertain_message_id: Option<i64> = conn.query_row(
+        "SELECT MAX(message_id) FROM messages WHERE to_member_id=?1 AND status_state='uncertain'",
+        [actor.director_id],
+        |row| row.get(0),
+    )?;
+    let next = if let Some(sessions) = sessions {
+        let generation = actor
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| fail("conflict", "owner generation exhausted"))?;
+        sessions.transfer(conn, actor.fleet_id, actor.director_id)?;
+        generation
+    } else {
+        HandoverSessions::verify_original(conn, actor.fleet_id)?;
+        actor.generation
+    };
+    let changed = conn.execute(
+        "UPDATE agent_director_owners SET generation=?2, drain_request=NULL, successor_session=NULL
+         WHERE fleet_id=?1 AND generation=?3 AND drain_request IS NOT NULL",
+        params![actor.fleet_id, next, actor.generation],
+    )?;
+    if changed != 1 {
+        return Err(fail(
+            "conflict",
+            "Director ownership changed during handover",
+        ));
+    }
+    Ok(json!({
+        "director_member_id": actor.director_id,
+        "generation": next,
+        "receipt_id": request_id,
+        "last_uncertain_message_id": last_uncertain_message_id,
+        "disposition": if request.abort { "aborted" } else { "transferred" }
+    }))
+}
+
+fn require_settled(conn: &Connection, actor: &Actor) -> Result<()> {
+    let unresolved: Option<(String, i64)> = conn.query_row(
+        "SELECT 'message', message_id FROM messages
+            WHERE to_member_id=?1 AND preview_reserved_at IS NOT NULL
+         UNION ALL
+         SELECT 'input receipt', input_id FROM member_input_operations i JOIN member_runs r USING(run_id)
+            WHERE r.fleet_id=?2 AND
+              (i.state IN ('in_progress','uncertain') OR (i.state='ready' AND deferred_at IS NOT NULL))
+         UNION ALL
+         SELECT 'permission interaction', interaction_id FROM agent_permission_attempts a
+            JOIN member_interactions i USING(interaction_id) JOIN member_runs r USING(run_id)
+            WHERE r.fleet_id=?2 AND i.closed_at IS NULL
+         UNION ALL
+         SELECT 'message claim', claim_id FROM agent_delivery_claims c JOIN agent_delivery_items i USING(claim_id)
+            WHERE c.member_id=?1 AND i.disposition IN ('claimed','uncertain')
+         LIMIT 1",
+        params![actor.director_id, actor.fleet_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    if let Some((kind, id)) = unresolved {
+        return Err(fail(
+            "uncertain",
+            format!("{kind} {id} requires reconciliation before handover"),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -22,8 +284,13 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        let sender = register_member(&mut conn, binding.fleet_id, "worker", &placement(Some("%2")))
-            .unwrap();
+        let sender = register_member(
+            &mut conn,
+            binding.fleet_id,
+            "worker",
+            &placement(Some("%2")),
+        )
+        .unwrap();
         let queued = send_message(
             &mut conn,
             sender.member_id,
@@ -33,9 +300,21 @@ mod tests {
         .unwrap();
 
         for (case, operator, expected_generation, successor, code) in [
-            ("unverified operator", false, 1, "unknown-successor", "forbidden"),
+            (
+                "unverified operator",
+                false,
+                1,
+                "unknown-successor",
+                "forbidden",
+            ),
             ("stale generation", true, 2, "unknown-successor", "conflict"),
-            ("attached successor", true, 1, session_id.as_str(), "conflict"),
+            (
+                "attached successor",
+                true,
+                1,
+                session_id.as_str(),
+                "conflict",
+            ),
         ] {
             let actor = Actor {
                 fleet_id: binding.fleet_id,

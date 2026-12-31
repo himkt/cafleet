@@ -631,6 +631,9 @@ fn delete_fleet_guarded(
         crate::broker::require_fleet(conn, fleet_id)
     })?;
     if fleet.deleted_at.is_some() {
+        with_database_budget(conn, deadline, |conn| {
+            crate::agent::evidence::finish_retirement(conn, fleet_id)
+        })?;
         return Ok(DeletedFleet {
             fleet_id,
             deregistered_count: 0,
@@ -725,6 +728,13 @@ fn delete_fleet_guarded(
     })?;
     drop(layout);
     drop(locked);
+    if let Err(error) = with_database_budget(conn, deadline, |conn| {
+        crate::agent::evidence::finish_retirement(conn, fleet_id)
+    }) {
+        warnings.push(format!(
+            "Fleet {fleet_id}: evidence cleanup pending: {error}"
+        ));
+    }
     if let Some(message_id) = retired {
         warnings.push(format!(
             "Director message {message_id}: preview delivery uncertain after fleet deletion"
@@ -1004,6 +1014,72 @@ mod tests {
         let (fleet, director) = create_fleet_fixture(&mut conn, "alpha");
         let worker = register(&mut conn, fleet, "worker", None);
         let message = broker::send_message(&mut conn, director, worker, "history").unwrap();
+        let (other_fleet, other_director) = create_fleet_fixture(&mut conn, "beta");
+        let other_message =
+            broker::send_message(&mut conn, other_director, other_director, "other history")
+                .unwrap();
+        let workflow_ids =
+            [(fleet, director), (other_fleet, other_director)].map(|(fleet_id, director_id)| {
+                let workflow_id: i64 = conn
+                    .query_row(
+                        "INSERT INTO agent_workflows(fleet_id,version,kind,path,revision,phase)
+                         VALUES(?1,1,'create','design.md',1,'drafting') RETURNING workflow_id",
+                        [fleet_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                conn.execute(
+                    "INSERT INTO agent_projections VALUES(?1,NULL,'digest',?2)",
+                    rusqlite::params![workflow_id, b"private draft".as_slice()],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO agent_workflow_checkpoints VALUES(?1,1,1,1,0,'{}')",
+                    [workflow_id],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO agent_spawn_plans
+                     (fleet_id,director_id,owner_generation,capability_generation,workflow_id,
+                      workflow_revision,prompt_evidence_id,audit,audit_digest)
+                     VALUES(?1,?2,1,1,?3,1,'prompt','{}','audit-digest')",
+                    [fleet_id, director_id, workflow_id],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO agent_wake_events(fleet_id,member_id,event_id)
+                     VALUES(?1,?2,'workflow-changed')",
+                    [fleet_id, director_id],
+                )
+                .unwrap();
+                workflow_id
+            });
+        let [workflow, other_workflow] = workflow_ids;
+        let private_tables = [
+            ("agent_workflows", "workflow_id", workflow, other_workflow),
+            ("agent_projections", "workflow_id", workflow, other_workflow),
+            (
+                "agent_workflow_checkpoints",
+                "workflow_id",
+                workflow,
+                other_workflow,
+            ),
+            ("agent_spawn_plans", "fleet_id", fleet, other_fleet),
+            ("agent_wake_events", "fleet_id", fleet, other_fleet),
+        ];
+        let private_rows = |conn: &Connection, table, key, value| {
+            table_rows(conn, &format!("SELECT * FROM {table} WHERE {key}={value}"))
+        };
+        let surviving_rows = private_tables.map(|(table, key, retired, other)| {
+            assert_eq!(
+                private_rows(&conn, table, key, retired).len(),
+                1,
+                "{table} retired fixture"
+            );
+            let survivor = private_rows(&conn, table, key, other);
+            assert_eq!(survivor.len(), 1, "{table} surviving fixture");
+            survivor
+        });
         let delete = |conn: &mut Connection| delete_fleet(conn, &settings, fleet, Deadline::new());
         let before = rows(&conn);
         conn.execute_batch(
@@ -1018,12 +1094,32 @@ mod tests {
         assert_eq!(delete(&mut conn).unwrap().deregistered_count, 2);
         let stored = broker::require_fleet(&conn, fleet).unwrap();
         assert!(stored.deleted_at.is_some());
-        assert!(table_rows(&conn, "SELECT * FROM member_placements").is_empty());
+        assert!(table_rows(
+            &conn,
+            &format!(
+                "SELECT 1 FROM member_placements JOIN members USING(member_id) WHERE fleet_id={fleet}"
+            )
+        )
+        .is_empty());
+        for ((table, key, retired, other), expected) in
+            private_tables.into_iter().zip(surviving_rows)
+        {
+            assert!(
+                private_rows(&conn, table, key, retired).is_empty(),
+                "{table}"
+            );
+            assert_eq!(private_rows(&conn, table, key, other), expected, "{table}");
+        }
+        assert!(broker::require_live_fleet(&conn, other_fleet).is_ok());
         let deleted = rows(&conn);
         assert_eq!(delete(&mut conn).unwrap().deregistered_count, 0);
         assert_eq!(rows(&conn), deleted);
         let retained = broker::get_message(&conn, message.message_id).unwrap();
         assert_eq!(retained, message);
+        assert_eq!(
+            broker::get_message(&conn, other_message.message_id).unwrap(),
+            other_message
+        );
     }
 
     #[test]

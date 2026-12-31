@@ -49,6 +49,21 @@ impl ProcessIdentity {
     pub(crate) fn is_alive(&self) -> Result<bool> {
         Ok(self.matches()? && !stopped(self.pid)?)
     }
+
+    pub(crate) fn parent_pid(&self) -> Result<Option<i64>> {
+        if !self.is_alive()? {
+            return Ok(None);
+        }
+        #[cfg(target_os = "macos")]
+        let parent = i64::from(process_short_info(self.pid)?.pbsi_ppid);
+        #[cfg(target_os = "linux")]
+        let parent = match std::fs::read(format!("/proc/{}/stat", self.pid)) {
+            Ok(stat) => parse_stat_parent(self.pid, &stat)?,
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(cause) => return Err(io_error(cause)),
+        };
+        Ok((parent > 0 && self.is_alive()?).then_some(parent))
+    }
 }
 
 #[cfg(target_os = "macos")]

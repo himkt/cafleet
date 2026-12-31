@@ -523,20 +523,41 @@ registerHooks({
     if (specifier === "@opencode/plugin") {
       return { url: "data:text/javascript,export const Plugin={define:plugin=>plugin}", shortCircuit: true }
     }
+    if (specifier === "node:child_process") {
+      const shim = `
+        export function execFile(file, args, options, callback) {
+          queueMicrotask(() => {
+            try {
+              const reply = globalThis.cafleetGoalFixture(file, args)
+              if (reply.error) callback(new Error("CLI refused the request"), JSON.stringify(reply), "")
+              else callback(null, JSON.stringify(reply), "")
+            } catch (cause) {
+              callback(cause, "", "")
+            }
+          })
+        }
+      `
+      return { url: "data:text/javascript," + encodeURIComponent(shim), shortCircuit: true }
+    }
     return next(specifier, context)
   },
 })
 const installed = pathToFileURL(process.argv[1])
 const verifier = new URL("./verify", installed)
-writeFileSync(verifier, `#!/bin/sh
-case "$# $*" in
-  "4 member show 17 --json") echo '{"kind":"director"}' ;;
-  "6 --database-url sqlite:goal.db member show 17 --json") echo '{"kind":"director"}' ;;
-  "4 member show 18 --json") echo '{"kind":"member"}' ;;
-  *) exit 1 ;;
-esac
-`, { mode: 0o700 })
+writeFileSync(verifier, "", { mode: 0o700 })
 writeFileSync(new URL("./cafleet.executable", installed), fileURLToPath(verifier) + "\n")
+globalThis.cafleetGoalFixture = (file, args) => {
+  assert.equal(file, fileURLToPath(verifier))
+  if (args[2] === "agent" && globalThis.cafleetWakeFixture) {
+    return globalThis.cafleetWakeFixture(args)
+  }
+  if (args.join(" ") === "member show 17 --json" ||
+      args.join(" ") === "--database-url sqlite:goal.db member show 17 --json") {
+    return {kind: "director"}
+  }
+  assert.deepEqual(args, ["member", "show", "18", "--json"])
+  return {kind: "member"}
+}
 const { default: plugin } = await import(installed.href)
 
 async function host(storage = new Map()) {
@@ -631,6 +652,130 @@ async function host(storage = new Map()) {
     },
   }
 }
+
+function wakeRpc(args, state) {
+  const [selector, database, agent, operation, arg, params, key, requestID] = args
+  assert.deepEqual([selector, database, agent, arg, key], [
+    "--database-url", "sqlite:///director-wake.db", "agent", "--params", "--request-id",
+  ])
+  assert.ok(requestID)
+  const input = JSON.parse(params)
+  state.requests.push({operation, input})
+  let data, error
+  switch (operation) {
+    case "wake-status":
+      if (state.mode === "unbound") {
+        error = {code: "forbidden", message: "forbidden: peer is outside the selected database's registered native sessions"}
+      } else if (state.mode === "unsupported") {
+        error = {code: "unsupported", message: "unsupported: private owner endpoint unavailable"}
+      } else {
+        data = {enabled: state.mode === "enabled", generation: state.generation,
+                active: state.active, held: state.held, pending: state.pending}
+      }
+      break
+    case "wake-goal":
+      assert.equal(input.expected_generation, state.generation)
+      state.active = input.active
+      state.generation += 1
+      if (input.start) state.pending = true
+      data = {generation: state.generation}
+      break
+    case "wake-poll":
+      assert.equal(input.goal_generation, state.generation)
+      data = {wake: state.pending ? {wake_id: 1, sequences: [17]} : null}
+      break
+    case "wake-submit":
+      assert.equal(input.goal_generation, state.generation)
+      state.held = true
+      data = {submitted: true}
+      break
+    case "wake-ack":
+      assert.equal(input.wake_id, 1)
+      state.pending = state.held = false
+      data = {acknowledged: true}
+      break
+    default:
+      throw new Error("unexpected wake operation " + operation)
+  }
+  return error ? {status: "error", error} : {status: "ok", data}
+}
+
+async function directorWakeHost(t, mode, fixture = mode) {
+  const signal = fileURLToPath(new URL("./wake-signal-" + fixture, installed))
+  const environment = {
+    CAFLEET_WAKE_DATABASE_URL: "sqlite:///director-wake.db",
+    CAFLEET_WAKE_SIGNAL: signal,
+  }
+  const state = {mode, generation: 0, active: false, held: false, pending: false, requests: []}
+  globalThis.cafleetWakeFixture = args => wakeRpc(args, state)
+  const original = Object.fromEntries(Object.keys(environment).map(key => [key, process.env[key]]))
+  Object.assign(process.env, environment)
+  t.after(() => {
+    delete globalThis.cafleetWakeFixture
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  })
+  writeFileSync(signal, "")
+  const h = await host()
+  return {
+    ...h,
+    state: () => state,
+    disable() { state.mode = "disabled" },
+  }
+}
+
+for (const mode of ["unbound", "unsupported", "disabled"]) {
+  test(`director goal uses the generic lifecycle when managed wake is ${mode}`, async t => {
+    const diagnostic = t.mock.method(console, "warn", () => {})
+    const h = await directorWakeHost(t, mode)
+    await h.command("retain the generic goal")
+    assert.equal(h.items.length, 1)
+    assert.equal(h.items[0].metadata.cafleetWake, undefined)
+    assert.deepEqual(h.state().requests.map(({operation}) => operation), ["wake-status"])
+    assert.equal(diagnostic.mock.callCount(), 1)
+  })
+}
+
+test("authenticated Director queues one actionable wake and falls back after a settled disable", async t => {
+  t.mock.method(console, "warn", () => {})
+  const h = await directorWakeHost(t, "enabled")
+  await h.command("finish the Director goal")
+  assert.equal(h.items.length, 1)
+  const wake = h.items[0]
+  assert.deepEqual(wake.metadata.cafleetWake, {wake_id: 1, goal_generation: 1})
+  assert.equal(await h.inContext(wake), 1)
+  await h.emit("session.execution.succeeded", {messageID: "unrelated"})
+  assert.equal(h.state().held, true, "unrelated completion keeps the wake held")
+  assert.equal(h.items.length, 1)
+  assert.equal(await h.inContext(wake), 1)
+  await h.emit("session.execution.succeeded", {messageID: wake.id})
+  assert.equal(h.state().held, false)
+  assert.equal(h.items.length, 1, "idle success does not queue a managed turn")
+  h.disable()
+  await h.emit("session.execution.succeeded")
+  assert.equal(h.items.length, 2)
+  assert.equal(h.items[1].metadata.cafleetWake, undefined)
+})
+
+test("a disabled Director wake stays held until its matching native completion", async t => {
+  const diagnostic = t.mock.method(console, "warn", () => {})
+  const h = await directorWakeHost(t, "enabled", "drain")
+  await h.command("finish the submitted Director wake")
+  const wake = h.items[0]
+  h.disable()
+  assert.equal(await h.inContext(wake), 1)
+  await h.emit("session.execution.succeeded", {messageID: "unrelated"})
+  assert.equal(h.state().held, true)
+  assert.equal(h.items.length, 1)
+  assert.match(diagnostic.mock.calls[0].arguments[0], /submission awaiting reconciliation/)
+  assert.equal(await h.inContext(wake), 1)
+  await h.emit("session.execution.succeeded", {messageID: wake.id})
+  assert.equal(h.state().held, false)
+  assert.equal(h.items.length, 2)
+  assert.equal(h.items[1].metadata.cafleetWake, undefined)
+})
 
 function checkPersisted(diagnostic, goal) {
   const serialized = goal === undefined ? "null" : JSON.stringify(goal)
