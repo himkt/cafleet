@@ -3656,10 +3656,17 @@ mod tests {
 
         impl Resume {
             fn open() -> Self {
+                Self::open_existing(
+                    "resume",
+                    None,
+                    &document(&format!("Original wording.\n\n{MARKER}")),
+                )
+            }
+
+            fn open_existing(mode: &str, choice: Option<&str>, original: &str) -> Self {
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("design-doc.md");
-                let original = document(&format!("Original wording.\n\n{MARKER}"));
-                fs::write(&path, &original).unwrap();
+                fs::write(&path, original).unwrap();
                 let mut conn = initialized_file_conn(&dir);
                 let (fleet_id, director_id) = create_fleet_fixture(&mut conn, "create");
                 let actor = |member_id| Actor {
@@ -3688,11 +3695,12 @@ mod tests {
                     "workflow-open",
                     &json!({
                         "kind": "create",
-                        "entry_mode": "resume",
+                        "entry_mode": mode,
+                        "user_choice": choice,
                         "path": path,
                         "document_condition": {"digest": sha256_hex(original.as_bytes())},
                     }),
-                    "resume-create",
+                    "open-create",
                 )
                 .unwrap();
                 tx.commit().unwrap();
@@ -3807,6 +3815,143 @@ mod tests {
             assert!(metadata.contains("**Status**: Approved\n"));
             assert!(metadata.contains("**Progress**: 0/1 tasks complete\n"));
             assert_eq!(body, approved.split_once("\n## Overview\n").unwrap().1);
+        }
+
+        #[test]
+        fn existing_create_preserves_bytes_until_an_authorized_draft_is_published() {
+            use crate::agent::evidence::publish;
+
+            let original = document("Existing wording.");
+            let external = document("Wording changed during clarification.");
+            let draft =
+                document("New draft wording.").replace("**Status**: Approved", "**Status**: Draft");
+            let cases = [
+                ("review only", "review_only", "review", None),
+                ("fresh rewrite", "fresh", "clarification", None),
+                (
+                    "fresh rewrite with external edit",
+                    "fresh",
+                    "clarification",
+                    Some(&external),
+                ),
+            ];
+            for (name, mode, phase, edit) in cases {
+                let mut workflow = Resume::open_existing(mode, Some(mode), &original);
+                let opened = workflow.view();
+                assert_eq!(opened["phase"], phase, "{name}");
+                assert_eq!(
+                    opened["document_revision"],
+                    sha256_hex(original.as_bytes()),
+                    "{name}"
+                );
+                let draft_id = publish(
+                    &workflow.conn,
+                    &workflow.drafter,
+                    "report",
+                    "director",
+                    draft.as_bytes(),
+                )
+                .unwrap();
+                let payload = json!({
+                    "document_evidence_id": draft_id,
+                    "document_digest": sha256_hex(draft.as_bytes()),
+                });
+                workflow
+                    .transition(Role::Drafter, "submit-draft", payload.clone())
+                    .expect_err(name);
+                assert_eq!(
+                    fs::read_to_string(&workflow.path).unwrap(),
+                    original,
+                    "{name}"
+                );
+                if mode == "review_only" {
+                    workflow.review(Role::Reviewer).expect(name);
+                    assert_eq!(
+                        workflow.view()["gates"]["independent_review"],
+                        true,
+                        "{name}"
+                    );
+                    assert_eq!(
+                        fs::read_to_string(&workflow.path).unwrap(),
+                        original,
+                        "{name}"
+                    );
+                    continue;
+                }
+
+                let question = publish(
+                    &workflow.conn,
+                    &workflow.director,
+                    "report",
+                    "director",
+                    b"Which wording should the new draft use?",
+                )
+                .unwrap();
+                let answer = publish(
+                    &workflow.conn,
+                    &workflow.director,
+                    "report",
+                    "director",
+                    b"Use the new wording.",
+                )
+                .unwrap();
+                if let Some(bytes) = edit {
+                    fs::write(&workflow.path, bytes).unwrap();
+                }
+                workflow
+                    .transition(
+                        Role::Director,
+                        "record-answers",
+                        json!({
+                            "member_id": workflow.drafter.member_id,
+                            "question_evidence_id": question,
+                            "answer_evidence_id": answer,
+                        }),
+                    )
+                    .expect(name);
+                let authorized = workflow.view();
+                assert_eq!(authorized["phase"], "draft", "{name}");
+                assert_eq!(
+                    authorized["document_revision"], opened["document_revision"],
+                    "{name}"
+                );
+                let prior = edit.unwrap_or(&original);
+                assert_eq!(
+                    fs::read_to_string(&workflow.path).unwrap(),
+                    *prior,
+                    "{name}"
+                );
+
+                let submitted = workflow.transition(Role::Drafter, "submit-draft", payload);
+                if edit.is_some() {
+                    let error = submitted.expect_err(name);
+                    assert!(error.message().contains("conflict"), "{name}: {error}");
+                    assert_eq!(workflow.view(), authorized, "{name}");
+                    recover_projection(&workflow.conn, workflow.workflow_id).expect(name);
+                    assert_eq!(
+                        fs::read_to_string(&workflow.path).unwrap(),
+                        *prior,
+                        "{name}"
+                    );
+                    continue;
+                }
+
+                submitted.expect(name);
+                assert_eq!(
+                    fs::read_to_string(&workflow.path).unwrap(),
+                    original,
+                    "{name}"
+                );
+                recover_projection(&workflow.conn, workflow.workflow_id).expect(name);
+                assert_eq!(fs::read_to_string(&workflow.path).unwrap(), draft, "{name}");
+                let published = workflow.view();
+                assert_eq!(published["phase"], "review", "{name}");
+                assert_eq!(
+                    published["document_revision"],
+                    sha256_hex(draft.as_bytes()),
+                    "{name}"
+                );
+            }
         }
 
         #[test]

@@ -732,6 +732,43 @@ mod tests {
             assert_eq!(directory.join(file).exists(), survives, "{name}");
         }
         assert_eq!(read(&conn, &actor, &committed).unwrap(), b"committed");
+        let expired = read(&conn, &actor, &abandoned).unwrap_err();
+        assert!(expired.message().starts_with("not_found"), "{expired}");
+    }
+
+    #[test]
+    fn an_open_evidence_read_fences_retirement_and_new_reads_expire_after_commit() {
+        let dir = tempdir().unwrap();
+        let mut conn = initialized_file_conn(&dir);
+        let actor = director(&mut conn, "producer");
+        let bytes = b"Original evidence\n";
+        let id = publish(&conn, &actor, "report", "director", bytes).unwrap();
+        let original_path = path(&conn, &actor, &id).unwrap();
+        let url = format!("sqlite:///{}", conn.path().unwrap());
+        let retirement = crate::db::connect(&url).unwrap();
+        retirement.busy_timeout(Duration::ZERO).unwrap();
+        let retire = || -> Result<()> {
+            let tx = Transaction::new_unchecked(&retirement, TransactionBehavior::Immediate)?;
+            crate::broker::fleets::delete_fleet_rows(&tx, actor.fleet_id)?;
+            tx.commit()?;
+            Ok(())
+        };
+
+        with_lease(&conn, |leased| {
+            let original = lookup(leased, &actor, &id)?;
+            let error = retire().expect_err("retirement must wait for the open read");
+            assert!(matches!(error, CafleetError::DatabaseBusy(_)), "{error}");
+            assert_eq!(verified_bytes(leased, &original)?, bytes);
+            Ok(())
+        })
+        .unwrap();
+
+        retire().unwrap();
+        assert!(original_path.exists());
+        let expired = read(&conn, &actor, &id).unwrap_err();
+        assert!(expired.message().starts_with("not_found"), "{expired}");
+        recover(&conn).unwrap();
+        assert!(!original_path.exists());
     }
 
     #[test]
