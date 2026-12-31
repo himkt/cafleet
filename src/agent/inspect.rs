@@ -160,6 +160,14 @@ pub(crate) fn enrich_event(
         data["request"] =
             crate::output::json::permission_inspection(&inspection, &missing)["request"].clone();
         data["owner_generation"] = json!(actor.generation);
+        if super::handover::managed(conn, actor.fleet_id)? {
+            data["request"]["owner_generation"] = json!(actor.generation);
+            data["request"]["response_commands"] = json!(crate::cli::managed_permission_commands(
+                &inspection,
+                settings,
+                actor.generation
+            ));
+        }
     }
     Ok(data)
 }

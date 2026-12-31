@@ -336,7 +336,7 @@ fn permission_with_host(
     }
 }
 
-fn managed_permission_commands(
+pub(crate) fn managed_permission_commands(
     inspection: &crate::runtime::PermissionInspection,
     settings: &crate::config::Settings,
     generation: i64,

@@ -17,6 +17,7 @@ pub(crate) mod fleet;
 pub(crate) mod member;
 mod message;
 mod runtime;
+pub(crate) use runtime::managed_permission_commands;
 mod setup;
 
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
