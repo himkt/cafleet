@@ -50,6 +50,7 @@ interface WakeStatus {
   active: boolean
   pending: boolean
   held: boolean
+  acknowledged?: boolean
 }
 
 class WakeUnavailable extends Error {}
@@ -183,14 +184,23 @@ export default Plugin.define({
     }
 
     async function readWakeStatus(database: string, sessionID: string, managed?: ManagedGoal) {
+      const delivery = managed?.pending?.delivery ?? managed?.admitting
+      let status: WakeStatus
       try {
-        return await managedWake<WakeStatus>(database, "wake-status", {})
+        status = await managedWake<WakeStatus>(database, "wake-status", delivery ? { delivery } : {})
       } catch (cause) {
         if (!(cause instanceof WakeUnavailable) || managed?.pending || managed?.admitting) throw cause
         if (managed && managedKey) await ctx.storage.remove(managedKey)
         wakeDiagnostic(sessionID, cause.message)
         return undefined
       }
+      if (managed && delivery && status.acknowledged === true) {
+        managed = managed.pending
+          ? { ...managed, pending: undefined }
+          : { ...managed, admitting: undefined }
+        await writeManaged(managed)
+      }
+      return { status, managed }
     }
 
     async function fallBackWhenDisabled(sessionID: string, status: WakeStatus, current?: ManagedGoal) {
@@ -206,13 +216,15 @@ export default Plugin.define({
 
     async function changeManagedGoal(sessionID: string, active: boolean, start = false) {
       if (!wakeDatabase || !managedKey) return false
-      const current = await readManaged()
-      if (current && current.sessionID !== sessionID) {
+      const saved = await readManaged()
+      if (saved && saved.sessionID !== sessionID) {
         wakeDiagnostic(sessionID, "managed wake belongs to another native session")
         return false
       }
-      const status = await readWakeStatus(wakeDatabase, sessionID, current)
-      if (!status || await fallBackWhenDisabled(sessionID, status, current)) return false
+      const reconciled = await readWakeStatus(wakeDatabase, sessionID, saved)
+      if (!reconciled) return false
+      const { status, managed: current } = reconciled
+      if (await fallBackWhenDisabled(sessionID, status, current)) return false
       if (!status.enabled) {
         if (active) throw new Error("managed wake is disabled with a submission awaiting reconciliation")
         return true
@@ -227,13 +239,15 @@ export default Plugin.define({
 
     async function pollManaged(sessionID: string) {
       if (!wakeDatabase) return false
-      const managed = await readManaged()
-      if (managed?.sessionID !== sessionID) return false
+      const saved = await readManaged()
+      if (saved?.sessionID !== sessionID) return false
       const goal = await readGoal(sessionID)
-      if (goal?.status !== "active") return true
-      const status = await readWakeStatus(wakeDatabase, sessionID, managed)
-      if (!status || await fallBackWhenDisabled(sessionID, status, managed)) return false
-      if (!status.enabled) return true
+      if (goal?.status !== "active" && !saved.pending && !saved.admitting) return true
+      const reconciled = await readWakeStatus(wakeDatabase, sessionID, saved)
+      if (!reconciled?.managed) return false
+      const { status, managed } = reconciled
+      if (await fallBackWhenDisabled(sessionID, status, managed)) return false
+      if (!status.enabled || goal?.status !== "active") return true
       if (status.held || managed.pending || managed.admitting) {
         wakeDiagnostic(sessionID, "submission is awaiting verified native consumption")
         return true

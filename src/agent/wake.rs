@@ -703,7 +703,9 @@ fn run_probe(conn: &Connection, actor: &Actor, input_id: i64) -> Result<Value> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StatusParams {}
+struct StatusParams {
+    delivery: Option<DeliveryParams>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -749,7 +751,7 @@ pub(crate) fn handle(
     }
     match operation {
         "wake-status" => {
-            let _: StatusParams = decode(params)?;
+            let input: StatusParams = decode(params)?;
             let (generation, active) = goal(conn, actor)?;
             let pending = latest_pending(conn, actor.fleet_id, actor.member_id)?.is_some();
             let held: bool = conn.query_row(
@@ -758,9 +760,26 @@ pub(crate) fn handle(
                 params![actor.fleet_id, actor.member_id],
                 |row| row.get(0),
             )?;
-            Ok(
-                json!({ "enabled": enabled, "generation": generation, "active": active, "pending": pending, "held": held }),
-            )
+            let mut status = json!({ "enabled": enabled, "generation": generation, "active": active, "pending": pending, "held": held });
+            if let Some(delivery) = input.delivery {
+                let acknowledged: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agent_wake_deliveries
+                     WHERE fleet_id = ?1 AND member_id = ?2 AND run_key = ?3
+                       AND owner_generation = ?4 AND goal_generation = ?5 AND wake_id = ?6
+                       AND state = 'acknowledged')",
+                    params![
+                        actor.fleet_id,
+                        actor.member_id,
+                        run_key(actor),
+                        actor.generation,
+                        delivery.goal_generation,
+                        delivery.wake_id,
+                    ],
+                    |row| row.get(0),
+                )?;
+                status["acknowledged"] = json!(acknowledged);
+            }
+            Ok(status)
         }
         "wake-goal" => {
             let input: GoalParams = decode(params)?;

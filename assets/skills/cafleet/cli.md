@@ -230,6 +230,8 @@ Disabling the wake capability deactivates the fleet's active goals, advances the
 
 `wake-status` and `wake-ack` remain available while the wake capability is disabled. Use `wake-ack` with the original `wake_id` and `goal_generation` after verifying consumption. New admission requires an enabled capability and the current binding. Use the native goal and resume procedure when managed wake is unavailable.
 
+To confirm settlement of a tracked delivery, pass `delivery` to `wake-status` with its original `wake_id` and `goal_generation`. The response adds `acknowledged: true` only for an acknowledged ledger row matching the caller's fleet, member, run and owner generation as well as both delivery fields. Clear the local delivery hold on that exact confirmation.
+
 ## Push notifications
 
 Every automatic PTY notification uses this literal. [Receive](SKILL.md#receive) explains exact lookup in the original database.
