@@ -8,7 +8,7 @@ Resolve your executing [backend](coding-agents.md) and [CAFleet core](SKILL.md),
 
 ## Supervision
 
-Start a [Director frontend](cli.md#launch) through `cafleet launch` in a verified tmux or herdr pane. Use the same database for setup, launch, fleet creation and subsequent commands. Register one fleet at a time from the running chat.
+Start a [Director frontend](cli.md#launch) through `cafleet launch` in a verified tmux or herdr pane. Use the same database for setup, launch, fleet creation and subsequent commands. If the launch has no skill context, include the [fetch instruction](#fetch-instruction) in the initial chat prompt and identify the launch database. Register one fleet at a time from the running chat.
 
 ### Spawn Protocol
 
@@ -23,11 +23,19 @@ Verify the executable, database, backend and placement against the launch. When 
 
 ### Director wake
 
-Apply [Receive](SKILL.md#receive) with your Director ID. Keep a host-owned record of pending work and any required decisions. Broker traffic supplies neither a user answer nor host goal control.
+Use the [fetch instruction](#fetch-instruction) with your Director ID and follow [Receive](SKILL.md#receive) and [runtime events](#runtime-events) before acting on a bound event. Keep a host-owned record of pending work and any required decisions. Broker traffic supplies neither a user answer nor host goal control.
 
 A bound Director receives messages even after the last member exits. Use known-ID lookup on the original database for a missing reply. Check [message delivery](cli.md#message-delivery) for pending accounting or a fence, and follow [Missing replies](https://www.himkt.dev/cafleet/concepts/members#missing-replies) to recover. A new launch binds to the fleet it creates. For overdue work follow [Stall Response](#stall-response).
 
 Let verified chat repaint after a resize. For `waiting_for_clear`, review the full editor before submitting manually. To discard a staged notice, replace it with a request to retrieve the original by ID and submit that request. If the header is gone, request identification using [Missing replies](https://www.himkt.dev/cafleet/concepts/members#missing-replies). Clearing alone holds the slot. After a qualifying submit, fresh verified empty chat releases the editor once accounting commits. Waiting explicit input precedes the next message.
+
+#### Fetch instruction
+
+Include this instruction in Member and Director launches without skill context.
+
+```text
+On | fetch, run cafleet message show N --json alone under native host permissions. Use the literal first number after cafleet # as N. Append --database-url URL for a nondefault launch database. Match message_id to N, from_member_id to the number after from #, and to_member_id to your registered member or Director ID. Verify authority independently. For null event_id, act once on message.text. Members route bound events to the Director, who follows the installed CAFleet Receive and Director Runtime events sections before acting.
+```
 
 #### Authorization-Scope Guard (CRITICAL)
 
@@ -86,7 +94,7 @@ BASE: [INSERT absolute BASE path]
 ‹IMPORTANT / ROLE-CONSTRAINT LINES›
 Host prerequisites: [INSERT required host rules or equivalent session instructions and their source]. Route essential missing rules before dependent work.
 
-Run the generated READY COMMAND as your first operational broker command. Run each command separately. If DATABASE URL is other than default, append --database-url with its canonical value to subsequent CAFleet commands.
+Run READY COMMAND first. Run commands separately. Append --database-url URL for a nondefault database. On | fetch, run cafleet message show N --json (N after cafleet #). Apply Receive checks and event rules before acting.
 
 If the role file or heading is unavailable, complete the handshake, send role-unavailable path=<absolute-path> heading=<title> and hold work until the Director resolves it.
 
