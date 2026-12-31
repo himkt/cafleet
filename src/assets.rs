@@ -552,7 +552,9 @@ globalThis.cafleetGoalFixture = (file, args) => {
     return globalThis.cafleetWakeFixture(args)
   }
   if (args.join(" ") === "member show 17 --json" ||
-      args.join(" ") === "--database-url sqlite:goal.db member show 17 --json") {
+      args.join(" ") === "--database-url sqlite:goal.db member show 17 --json" ||
+      args.join(" ") === "--database-url sqlite:///director-wake.db member show 17 --json" ||
+      args.join(" ") === "--database-url sqlite:///director-wake.db member show 19 --json") {
     return {kind: "director"}
   }
   assert.deepEqual(args, ["member", "show", "18", "--json"])
@@ -654,7 +656,8 @@ async function host(storage = new Map()) {
 }
 
 function wakeRpc(args, state) {
-  const [selector, database, agent, operation, arg, params, key, requestID] = args
+  const expanded = args.includes("--json")
+  const [selector, database, agent, operation, arg, params, key, requestID] = args.filter(flag => flag !== "--json")
   assert.deepEqual([selector, database, agent, arg, key], [
     "--database-url", "sqlite:///director-wake.db", "agent", "--params", "--request-id",
   ])
@@ -703,7 +706,13 @@ function wakeRpc(args, state) {
     default:
       throw new Error("unexpected wake operation " + operation)
   }
-  return error ? {status: "error", error} : {status: "ok", data}
+  if (error) return {status: "error", error}
+  if (operation === "wake-status" && expanded) {
+    return {status: "ok", operation, data, provenance: {
+      fleet_id: 1, member_id: 17, run_id: null, owner_generation: 1, operator: false,
+    }}
+  }
+  return {status: "ok", data}
 }
 
 async function directorWakeHost(t, mode, fixture = mode) {
@@ -728,6 +737,9 @@ async function directorWakeHost(t, mode, fixture = mode) {
   const h = await host()
   return {
     ...h,
+    tool(name, input = {}) {
+      return h.tool(name, {database_url: environment.CAFLEET_WAKE_DATABASE_URL, ...input})
+    },
     state: () => state,
     disable() { state.mode = "disabled" },
     acknowledgeExternally(delivery) {
@@ -749,12 +761,40 @@ for (const mode of ["unbound", "unsupported", "disabled"]) {
   })
 }
 
+function wakeReceipt(wake) {
+  const receipts = [...wake.text.matchAll(/\bwake_receipt=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/g)]
+  assert.equal(receipts.length, 1)
+  return receipts[0][1]
+}
+
+function wakeAcknowledgments(h) {
+  return h.state().requests.filter(({operation}) => operation === "wake-ack").map(({input}) => input)
+}
+
+test("only managed progress and completion expose an optional wake receipt", async t => {
+  t.mock.method(console, "warn", () => {})
+  const generic = await host()
+  const h = await directorWakeHost(t, "enabled")
+  assert.deepEqual(h.schemas.map(([name]) => name), generic.schemas.map(([name]) => name))
+  for (const [name, schema] of generic.schemas) {
+    const {properties, ...shape} = new Map(h.schemas).get(name)
+    const {wake_receipt: receipt, ...directorProperties} = properties
+    assert.deepEqual({ ...shape, properties: directorProperties }, schema, name)
+    if (name === "cafleet_goal_status") {
+      assert.equal(receipt, undefined, name)
+    } else {
+      assert.equal(receipt.type, "string", name)
+    }
+  }
+})
+
 test("authenticated Director queues one actionable wake and falls back after a settled disable", async t => {
   t.mock.method(console, "warn", () => {})
-  const h = await directorWakeHost(t, "enabled")
+  const h = await directorWakeHost(t, "enabled", "keyed-success")
   await h.command("finish the Director goal")
   assert.equal(h.items.length, 1)
   const wake = h.items[0]
+  const receipt = wakeReceipt(wake)
   assert.deepEqual(wake.metadata.cafleetWake, {wake_id: 1, goal_generation: 1})
   assert.equal(await h.inContext(wake), 1)
   await h.emit("session.execution.succeeded", {messageID: "unrelated"})
@@ -763,6 +803,12 @@ test("authenticated Director queues one actionable wake and falls back after a s
   assert.equal(await h.inContext(wake), 1)
   await h.emit("session.execution.succeeded", {messageID: wake.id})
   assert.equal(h.state().held, false)
+  assert.deepEqual(wakeAcknowledgments(h), [wake.metadata.cafleetWake])
+  const settled = h.goal()
+  assert.equal((await h.tool("cafleet_goal_complete", {wake_receipt: receipt})).ok, false)
+  assert.deepEqual(h.goal(), settled)
+  await h.emit("session.execution.succeeded", {messageID: wake.id})
+  assert.deepEqual(wakeAcknowledgments(h), [wake.metadata.cafleetWake])
   assert.equal(h.items.length, 1, "idle success does not queue a managed turn")
   h.disable()
   await h.emit("session.execution.succeeded")
@@ -786,6 +832,73 @@ test("a disabled Director wake stays held until its matching native completion",
   assert.equal(h.state().held, false)
   assert.equal(h.items.length, 2)
   assert.equal(h.items[1].metadata.cafleetWake, undefined)
+  assert.deepEqual(wakeAcknowledgments(h), [wake.metadata.cafleetWake])
+  await h.emit("session.execution.succeeded", {messageID: wake.id})
+  assert.deepEqual(wakeAcknowledgments(h), [wake.metadata.cafleetWake])
+})
+
+for (const tool of ["cafleet_goal_progress", "cafleet_goal_complete"]) {
+  test(`${tool} preserves a managed wake until its current attached receipt is supplied`, async t => {
+    t.mock.method(console, "warn", () => {})
+    const h = await directorWakeHost(t, "enabled", tool)
+    await h.command("check receipt binding")
+    const wake = h.items[0]
+    const receipt = wakeReceipt(wake)
+    const wrong = receipt.replace(/^./, digit => digit === "0" ? "1" : "0")
+    const goal = h.goal()
+    assert.equal(JSON.stringify(wake.metadata).includes(receipt), false)
+    assert.equal(JSON.stringify([...h.entries]).includes(receipt), false)
+    assert.equal(JSON.stringify(await h.tool("cafleet_goal_status")).includes(receipt), false)
+    const cases = [
+      { name: "unattached", input: {wake_receipt: receipt}, attach: false },
+      { name: "missing", input: {}, attach: true },
+      { name: "wrong", input: {wake_receipt: wrong}, attach: true },
+      { name: "wrong Director", input: {director_id: 19, wake_receipt: receipt}, attach: true },
+    ]
+    for (const {name, input, attach} of cases) {
+      if (attach) assert.equal(await h.inContext(wake), 1, name)
+      assert.equal((await h.tool(tool, input)).ok, false, name)
+      assert.deepEqual(h.goal(), goal, name)
+      assert.equal(h.state().held, true, name)
+      assert.deepEqual(wakeAcknowledgments(h), [], name)
+    }
+
+    const completes = tool === "cafleet_goal_complete"
+    if (completes) h.disable()
+    for (const event of [{}, {messageID: "unrelated"}]) {
+      assert.equal(await h.inContext(wake), 1)
+      await h.emit("session.execution.succeeded", event)
+      assert.equal(h.state().held, true)
+      assert.deepEqual(wakeAcknowledgments(h), [])
+    }
+    assert.equal(await h.inContext(wake), 1)
+    assert.deepEqual(await h.tool(tool, {wake_receipt: receipt}), {ok: true})
+    const settled = h.goal()
+    assert.equal(settled.status, completes ? "complete" : "active")
+    assert.equal(h.state().held, false)
+    assert.deepEqual(wakeAcknowledgments(h), [wake.metadata.cafleetWake])
+
+    assert.equal((await h.tool("cafleet_goal_complete", {wake_receipt: receipt})).ok, false)
+    assert.deepEqual(h.goal(), settled)
+    await h.emit("session.execution.succeeded", {messageID: wake.id})
+    assert.deepEqual(wakeAcknowledgments(h), [wake.metadata.cafleetWake])
+  })
+}
+
+test("a CLI generation change fences an attached receipt and filters the queued wake from context", async t => {
+  t.mock.method(console, "warn", () => {})
+  const h = await directorWakeHost(t, "enabled", "stale-generation")
+  await h.command("check CLI generation fencing")
+  const wake = h.items[0]
+  const receipt = wakeReceipt(wake)
+  const goal = h.goal()
+  assert.equal(await h.inContext(wake), 1)
+  h.state().generation += 1
+  assert.equal((await h.tool("cafleet_goal_complete", {wake_receipt: receipt})).ok, false)
+  assert.deepEqual(h.goal(), goal)
+  assert.equal(await h.inContext(wake), 0)
+  assert.equal(h.state().held, true)
+  assert.deepEqual(wakeAcknowledgments(h), [])
 })
 
 test("a disabled Director wake falls back after matching external acknowledgment", async t => {
