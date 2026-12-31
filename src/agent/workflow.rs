@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{Actor, fail};
+use crate::coding_agent::coding_agent;
 use crate::digest::sha256_hex;
 use crate::error::Result;
 
@@ -532,7 +533,7 @@ fn view(conn: &Connection, actor: &Actor, request: View) -> Result<Value> {
     let reuse = request
         .reuse
         .as_ref()
-        .map(|reuse| session_reuse(conn, actor, request.workflow_id, workflow.revision, reuse))
+        .map(|reuse| session_reuse(conn, actor, &request, &workflow, reuse))
         .transpose()?;
     let document = scoped_document(&workflow, &tasks)?;
     let implementation = (workflow.kind == "execute")
@@ -856,8 +857,8 @@ fn workflow_events(
 fn session_reuse(
     conn: &Connection,
     actor: &Actor,
-    id: i64,
-    revision: i64,
+    view: &View,
+    workflow: &Workflow,
     request: &ReuseRequest,
 ) -> Result<Value> {
     if request.member_id != actor.member_id && !actor.is_director() {
@@ -866,7 +867,7 @@ fn session_reuse(
             "member may inspect only their current session",
         ));
     }
-    if request.revision != revision
+    if request.revision != workflow.revision
         || request.independent_first_review
         || request.required_context == 0
         || request.remaining_context < request.required_context
@@ -878,23 +879,35 @@ fn session_reuse(
             "SELECT EXISTS(SELECT 1 FROM agent_workflow_events e
              WHERE e.workflow_id = ?1 AND e.actor_id = ?2 AND e.action = 'record-review'
                AND json_extract(e.payload_json, '$.coverage') = 'full')",
-            params![id, request.member_id],
+            params![view.workflow_id, request.member_id],
             |row| row.get(0),
         )?;
         if !reviewed {
             return Ok(json!({"eligible": false, "reason": "independent_first_review"}));
         }
     }
-    let matching: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agent_spawn_admissions a JOIN agent_spawn_plans p USING(plan_id)
-         JOIN member_runs r ON r.run_id = a.run_id AND r.member_id = a.member_id
-         WHERE p.workflow_id = ?1 AND p.fleet_id = ?2 AND a.member_id = ?3 AND r.status = 'running'
-           AND p.owner_generation = ?4 AND json_extract(p.audit, '$.role') = ?5
-           AND r.backend = ?6 AND p.workflow_revision = ?7
-           AND (?8 IS NULL OR a.run_id = ?8))",
-        params![id, actor.fleet_id, request.member_id, actor.generation, request.role, request.backend, revision, actor.run_id],
-        |row| row.get(0),
-    )?;
+    let (Some(backend), Ok(prefix_digest)) = (
+        coding_agent(&request.backend),
+        super::plan::reuse_prefix_digest(&workflow.kind, &request.role),
+    ) else {
+        return Ok(json!({"eligible": false, "reason": "session_binding"}));
+    };
+    let matching = super::plan::reusable_member(
+        conn,
+        actor,
+        super::plan::ReuseBinding {
+            workflow_id: view.workflow_id,
+            workflow_revision: workflow.revision,
+            task_id: view.task_id,
+            task_revision: None,
+            member_id: Some(request.member_id),
+            run_id: actor.run_id,
+            role: &request.role,
+            backend,
+            prefix_digest: &prefix_digest,
+        },
+    )?
+    .is_some();
     Ok(json!({"eligible": matching, "reason": (!matching).then_some("session_binding")}))
 }
 

@@ -4,7 +4,7 @@ use crate::coding_agent::{CodingAgent, SpawnProbe, coding_agent};
 use crate::digest::sha256_hex;
 use crate::error::Result;
 use crate::runtime::system::{BoundedFailure, SystemProbe, run_until_exit};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, named_params, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -75,6 +75,18 @@ struct ReuseRequest {
 struct ContextObservation {
     run_id: i64,
     remaining_tokens: u64,
+}
+
+pub(super) struct ReuseBinding<'a> {
+    pub(super) workflow_id: i64,
+    pub(super) workflow_revision: i64,
+    pub(super) task_id: Option<i64>,
+    pub(super) task_revision: Option<i64>,
+    pub(super) member_id: Option<i64>,
+    pub(super) run_id: Option<i64>,
+    pub(super) role: &'a str,
+    pub(super) backend: CodingAgent,
+    pub(super) prefix_digest: &'a str,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -587,7 +599,7 @@ fn reuse_plan(conn: &Connection, actor: &Actor, params: &Value) -> Result<Value>
         request.workflow_id,
         request.expected_revision,
     )?;
-    let (_, role_text) = role_fragment(&kind, &request.role)?;
+    let prefix_digest = reuse_prefix_digest(&kind, &request.role)?;
     let revision: Option<i64> = conn
         .query_row(
             "SELECT revision FROM agent_tasks WHERE task_id=?1 AND workflow_id=?2",
@@ -607,39 +619,21 @@ fn reuse_plan(conn: &Connection, actor: &Actor, params: &Value) -> Result<Value>
     if observation.remaining_tokens < request.required_input_tokens {
         return Ok(json!({"selection": "fresh", "reason": "insufficient_context"}));
     }
-    let policy = request.backend.resolve_policy(None)?;
-    let member: Option<i64> = conn
-        .query_row(
-            "SELECT r.member_id FROM member_runs r
-           JOIN agent_spawn_admissions a ON a.run_id=r.run_id AND a.member_id=r.member_id
-           JOIN agent_spawn_plans p ON p.plan_id=a.plan_id AND p.fleet_id=r.fleet_id
-           JOIN agent_tasks t ON t.workflow_id=p.workflow_id AND t.member_id=r.member_id
-           JOIN members m ON m.member_id=r.member_id AND m.fleet_id=r.fleet_id
-           JOIN agent_workflows w ON w.workflow_id=t.workflow_id
-          WHERE r.run_id=?1 AND r.fleet_id=?2 AND r.director_member_id=?3 AND p.owner_generation=?4
-            AND r.backend=?5 AND r.status='running' AND m.status='active'
-            AND w.workflow_id=?6 AND w.phase NOT IN ('blocked','finalized')
-            AND t.task_id=?7 AND t.revision=?8 AND t.role=?9 AND t.state='assigned'
-            AND json_extract(p.audit,'$.role')=?9 AND json_extract(p.audit,'$.version')=?10
-            AND json_extract(p.audit,'$.prefix_digest')=?11
-            AND json_extract(p.audit,'$.permission_mode')=r.resolved_mode AND r.resolved_mode=?12",
-            params![
-                observation.run_id,
-                actor.fleet_id,
-                actor.member_id,
-                actor.generation,
-                request.backend.name(),
-                request.workflow_id,
-                request.task_id,
-                request.expected_task_revision,
-                request.role,
-                MANIFEST_VERSION,
-                instruction_digest(&kind, role_text),
-                policy.resolved_mode(),
-            ],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let member = reusable_member(
+        conn,
+        actor,
+        ReuseBinding {
+            workflow_id: request.workflow_id,
+            workflow_revision: request.expected_revision,
+            task_id: Some(request.task_id),
+            task_revision: Some(request.expected_task_revision),
+            member_id: None,
+            run_id: Some(observation.run_id),
+            role: &request.role,
+            backend: request.backend,
+            prefix_digest: &prefix_digest,
+        },
+    )?;
     Ok(match member {
         Some(member_id) => json!({
             "selection": "reuse", "member_id": member_id, "run_id": observation.run_id,
@@ -650,8 +644,73 @@ fn reuse_plan(conn: &Connection, actor: &Actor, params: &Value) -> Result<Value>
     })
 }
 
+pub(super) fn reusable_member(
+    conn: &Connection,
+    actor: &Actor,
+    binding: ReuseBinding<'_>,
+) -> Result<Option<i64>> {
+    let policy = binding.backend.resolve_policy(None)?;
+    Ok(conn
+        .query_row(
+            "SELECT r.member_id FROM member_runs r
+           JOIN agent_spawn_admissions a ON a.run_id=r.run_id AND a.member_id=r.member_id
+           JOIN agent_spawn_plans p ON p.plan_id=a.plan_id AND p.fleet_id=r.fleet_id
+           JOIN members m ON m.member_id=r.member_id AND m.fleet_id=r.fleet_id
+           JOIN agent_workflows w ON w.workflow_id=p.workflow_id AND w.fleet_id=r.fleet_id
+           JOIN agent_capabilities c ON c.fleet_id=r.fleet_id AND c.name='spawn-plan'
+           LEFT JOIN agent_director_owners o ON o.fleet_id=r.fleet_id
+          WHERE r.fleet_id=:fleet AND r.director_member_id=:director AND p.director_id=:director
+            AND p.owner_generation=:owner AND o.drain_request IS NULL
+            AND c.state='enabled' AND p.capability_generation=c.generation
+            AND (:run IS NULL OR r.run_id=:run) AND (:member IS NULL OR r.member_id=:member)
+            AND r.backend=:backend AND r.status='running' AND m.status='active'
+            AND w.workflow_id=:workflow AND w.revision=:revision
+            AND w.phase NOT IN ('blocked','finalized')
+            AND (
+                (:task IS NULL AND p.task_id IS NULL AND :role IN ('drafter','reviewer'))
+                OR EXISTS (
+                    SELECT 1 FROM agent_tasks t
+                    WHERE t.workflow_id=w.workflow_id AND t.member_id=r.member_id
+                      AND t.role=:role AND t.state='assigned'
+                      AND (p.task_id IS NULL OR t.task_id=p.task_id)
+                      AND (:task IS NULL OR t.task_id=:task)
+                      AND (:task_revision IS NULL OR t.revision=:task_revision)
+                )
+            )
+            AND json_extract(p.audit,'$.role')=:role
+            AND json_extract(p.audit,'$.backend')=:backend
+            AND json_extract(p.audit,'$.version')=:version
+            AND json_extract(p.audit,'$.prefix_digest')=:prefix
+            AND json_extract(p.audit,'$.permission_mode')=r.resolved_mode
+            AND r.resolved_mode=:mode",
+            named_params! {
+                ":fleet": actor.fleet_id,
+                ":director": actor.director_id,
+                ":owner": actor.generation,
+                ":run": binding.run_id,
+                ":member": binding.member_id,
+                ":backend": binding.backend.name(),
+                ":workflow": binding.workflow_id,
+                ":revision": binding.workflow_revision,
+                ":task": binding.task_id,
+                ":task_revision": binding.task_revision,
+                ":role": binding.role,
+                ":version": MANIFEST_VERSION,
+                ":prefix": binding.prefix_digest,
+                ":mode": policy.resolved_mode(),
+            },
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 fn startup_prefix(role_text: &str) -> String {
     format!("{}\n\n{role_text}", STARTUP.trim_end())
+}
+
+pub(super) fn reuse_prefix_digest(kind: &str, role: &str) -> Result<String> {
+    let (_, role_text) = role_fragment(kind, role)?;
+    Ok(instruction_digest(kind, role_text))
 }
 
 fn instruction_digest(kind: &str, role_text: &str) -> String {
