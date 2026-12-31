@@ -259,7 +259,11 @@ The `f92e7ce8` tmux trials used the verified original launcher and a separate su
 
 With Claude Code, `swap16` reached the new owner but stayed in `held / composer_busy` before Member creation. A separate trial, `swap17`, omitted the competing capability commands and used a Claude Code `default` Member. Native interaction 1 opened on run 1. The broker associated event 1 with sent message 1. Inspection issued a generation-2 denial command. The original detached frontend did not exit before the operator prompt deadline. No permission response was attempted.
 
-Trial `swap18` used the same fixture and verified the detached original before closing that frontend. The original launcher reached a manual operator prompt after the transfer, with a current generation-2 denial command for the open request. A completed operator response requires independent observation of submission and the resulting native decision.
+Trial `swap18` used the same fixture and verified the detached original before closing that frontend. The original launcher reached a manual operator prompt after the transfer, with a current generation-2 denial command for the open request. The operator reported entering the command. The trace stopped at `manual-ready` and the request stayed open, so this trial did not establish submission.
+
+Trial `swap19` used a fresh database and tmux session with Claude Code 2.1.350 in `default` mode. After the generation-2 transfer the launcher restored its terminal settings and waited for the operator to attach. It displayed the complete denial command for the disposable `permission-probe deny` request. The operator typed `DENY` and pressed Enter. The original launcher re-inspected the current request and executed the displayed command only after confirming an exact match. The trace recorded one confirmation and one response with exit status 0.
+
+On Member 2, run 1, interaction 1, opening event 1 and closing event 2 each referenced a distinct sent message to Director 1. The close reason was `not_visible`. The owner remained at generation 2 with no pending drain or unresolved response attempt. This verifies operator-authorized submission and closure after handover on Claude Code with tmux. The closure record alone cannot establish the native command outcome. Other release cells and independent native outcome checks remain open.
 
 ## Implementation
 
