@@ -3,6 +3,7 @@ pub(crate) mod evidence;
 pub(crate) mod handover;
 pub(crate) mod identity;
 pub(crate) mod inspect;
+pub(crate) mod lookup;
 pub(crate) mod messaging;
 pub(crate) mod plan;
 pub(crate) mod wake;
