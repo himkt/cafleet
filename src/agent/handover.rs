@@ -375,13 +375,8 @@ mod tests {
             json!({"name": "handover", "state": "enabled", "expected_generation": 0}),
         );
         execute(&mut conn, &actor, "capability", &enable).unwrap();
-        let sender = register_member(
-            &mut conn,
-            actor.fleet_id,
-            "worker",
-            &placement(Some("%2")),
-        )
-        .unwrap();
+        let sender =
+            register_member(&mut conn, actor.fleet_id, "worker", &placement(Some("%2"))).unwrap();
         let queued =
             send_message(&mut conn, sender.member_id, actor.director_id, "queued").unwrap();
         let reservation = PreviewReservation {
@@ -421,10 +416,7 @@ mod tests {
         abort_params["abort"] = json!(true);
         let abort = envelope(&actor, "abort", abort_params);
         let unsettled = execute(&mut conn, &actor, "handover", &abort).unwrap_err();
-        assert!(
-            unsettled.message().starts_with("uncertain:"),
-            "{unsettled}"
-        );
+        assert!(unsettled.message().starts_with("uncertain:"), "{unsettled}");
         assert_eq!(
             launch.session.binding(&conn).unwrap(),
             Some(binding.clone())
@@ -529,7 +521,10 @@ mod tests {
         );
         let stale = execute(&mut conn, &old, "capability", &write).unwrap_err();
         assert_eq!(stale.message(), "conflict: owner generation changed");
-        let current = Actor { generation: 2, ..old };
+        let current = Actor {
+            generation: 2,
+            ..old
+        };
         assert_eq!(
             execute(&mut conn, &current, "capability", &write).unwrap()["generation"],
             1

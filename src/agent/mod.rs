@@ -197,7 +197,7 @@ fn route(op: &str) -> Result<(Option<&'static str>, Handler)> {
         "workflow-open" | "workflow-view" | "workflow-transition" => ("workflow", workflow::handle),
         "spawn-plan" | "reuse-plan" => ("spawn-plan", plan::handle),
         "repo-query" => ("repo-query", context::handle),
-        "inbox" | "reply" | "ready" => ("messaging", messaging::handle),
+        "inbox" | "reply" | "ready" | "control-send" => ("messaging", messaging::handle),
         "assignment-ack" | "claim-show" | "claim-reconcile" => ("", messaging::handle),
         "wake-status" | "wake-ack" => ("", wake::handle),
         "wake-goal" | "wake-poll" | "wake-submit" | "wake-probe" => ("wake", wake::handle),

@@ -30,6 +30,13 @@ CREATE TABLE agent_ready_messages (
     request_id TEXT NOT NULL,
     message_id INTEGER NOT NULL UNIQUE REFERENCES messages(message_id)
 );
+CREATE TABLE agent_message_controls (
+    message_id INTEGER PRIMARY KEY REFERENCES messages(message_id) ON DELETE CASCADE,
+    workflow_id INTEGER NOT NULL,
+    expected_revision INTEGER NOT NULL,
+    evidence_id TEXT REFERENCES agent_evidence(evidence_id) ON DELETE SET NULL,
+    FOREIGN KEY(workflow_id,expected_revision) REFERENCES agent_outbox(workflow_id,sequence) ON DELETE CASCADE
+) STRICT;
 CREATE TABLE agent_delivery_claims (
     claim_id INTEGER PRIMARY KEY AUTOINCREMENT,
     fleet_id INTEGER NOT NULL REFERENCES fleets(fleet_id),
@@ -93,6 +100,16 @@ struct Reply {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ControlSend {
+    workflow_id: i64,
+    expected_revision: i64,
+    transition: String,
+    text: String,
+    evidence_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ClaimId {
     claim_id: i64,
 }
@@ -125,6 +142,7 @@ pub(crate) fn handle(
         "assignment-ack" => assignment_ack(conn, actor, parse(params)?),
         "inbox" => inbox(conn, actor, parse(params)?),
         "reply" => reply(conn, actor, parse(params)?),
+        "control-send" => control_send(conn, actor, parse(params)?),
         "claim-show" => claim_show(conn, actor, parse::<ClaimId>(params)?.claim_id),
         "claim-reconcile" => reconcile(conn, actor, parse(params)?),
         _ => Err(fail("invalid_request", "unknown messaging operation")),
@@ -303,6 +321,85 @@ fn assignment_ack(conn: &Connection, actor: &Actor, args: AssignmentAck) -> Resu
     )
 }
 
+fn control_send(conn: &Connection, actor: &Actor, args: ControlSend) -> Result<Value> {
+    if !actor.is_director() {
+        return Err(fail("forbidden", "sending controls requires the Director"));
+    }
+    if !super::enabled(conn, actor.fleet_id, "workflow")? {
+        return Err(fail("unsupported", "workflow is disabled for this fleet"));
+    }
+    if args.transition != "assign-task" || args.text.trim().is_empty() {
+        return Err(fail(
+            "invalid_request",
+            "control requires an assign-task transition and non-whitespace text",
+        ));
+    }
+    let (recipient, task_id, task_revision): (i64, i64, i64) = conn
+        .query_row(
+            "SELECT o.member_id, t.task_id, t.revision FROM agent_workflows w
+             JOIN agent_workflow_events e ON e.workflow_id=w.workflow_id AND e.sequence=w.revision
+             JOIN agent_outbox o ON o.workflow_id=e.workflow_id AND o.sequence=e.sequence
+             JOIN agent_tasks t ON t.workflow_id=w.workflow_id AND t.task_id=e.target_id
+                AND t.member_id=o.member_id AND t.state='assigned'
+             WHERE w.workflow_id=?1 AND w.revision=?2 AND w.fleet_id=?3 AND e.action=?4",
+            params![
+                args.workflow_id,
+                args.expected_revision,
+                actor.fleet_id,
+                args.transition
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| fail("conflict", "no matching current assignment transition"))?;
+    if let Some(evidence_id) = &args.evidence_id {
+        let granted: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_evidence_grants g
+             JOIN agent_evidence e USING(evidence_id)
+             WHERE g.evidence_id=?1 AND g.task_id=?2 AND g.task_revision=?3 AND e.fleet_id=?4)",
+            params![evidence_id, task_id, task_revision, actor.fleet_id],
+            |row| row.get(0),
+        )?;
+        if !granted {
+            return Err(fail(
+                "forbidden",
+                "evidence requires a current assignment grant",
+            ));
+        }
+    }
+    let message = insert_message_validated(conn, actor.member_id, recipient, &args.text)?;
+    conn.execute(
+        "INSERT INTO agent_message_controls(message_id,workflow_id,expected_revision,evidence_id)
+         VALUES(?1,?2,?3,?4)",
+        params![
+            message.message_id,
+            args.workflow_id,
+            args.expected_revision,
+            args.evidence_id
+        ],
+    )?;
+    Ok(json!({"message_id": message.message_id}))
+}
+
+fn message_control(conn: &Connection, message_id: i64) -> Result<Option<Value>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT c.workflow_id,c.expected_revision,e.action,c.evidence_id
+             FROM agent_message_controls c JOIN agent_workflow_events e
+               ON e.workflow_id=c.workflow_id AND e.sequence=c.expected_revision
+             WHERE c.message_id=?1",
+        )?
+        .query_row([message_id], |row| {
+            Ok(json!({
+                "workflow_id": row.get::<_, i64>(0)?,
+                "expected_revision": row.get::<_, i64>(1)?,
+                "transition": row.get::<_, String>(2)?,
+                "evidence_id": row.get::<_, Option<String>>(3)?,
+            }))
+        })
+        .optional()?)
+}
+
 fn inbox(conn: &Connection, actor: &Actor, args: Inbox) -> Result<Value> {
     let (after, snapshot) = if let Some(cursor) = args.cursor {
         decode_cursor(conn, actor, &cursor)?
@@ -329,15 +426,24 @@ fn inbox(conn: &Connection, actor: &Actor, args: Inbox) -> Result<Value> {
     let mut inlined = 0;
     for message in &messages {
         let event_id = verified_message_event_id(conn, message)?;
+        let control = message_control(conn, message.message_id)?;
+        let kind = match (&control, event_id) {
+            (Some(_), _) => "control",
+            (_, Some(_)) => "runtime_event",
+            _ => "message",
+        };
         let mut item = json!({
             "version": 1, "message_id": message.message_id, "from_member_id": message.from_member_id,
             "to_member_id": message.to_member_id, "event_id": event_id,
-            "kind": if event_id.is_some() { "runtime_event" } else { "message" },
+            "kind": kind,
         });
+        if let Some(control) = control {
+            item["control"] = control;
+        }
         if items.len() == inlined
             && inlined < INLINE_COUNT
             && bytes + message.text.len() <= INLINE_BYTES
-            && event_id.is_none()
+            && kind == "message"
         {
             item["text"] = json!(message.text);
             bytes += message.text.len();
@@ -547,7 +653,10 @@ pub(crate) fn reserve_claim(
         if awaiting_managed_ready(conn, message.message_id)? {
             return Err(fail("busy", "assignment is reserved for managed ready"));
         }
-        if bytes > INLINE_BYTES || verified_message_event_id(conn, &message)?.is_some() {
+        if bytes > INLINE_BYTES
+            || verified_message_event_id(conn, &message)?.is_some()
+            || message_control(conn, message.message_id)?.is_some()
+        {
             return Err(fail(
                 "unsupported",
                 "batch includes a message requiring exact lookup",

@@ -406,12 +406,12 @@ fn capture(conn: &Connection, actor: &Actor, params: CaptureParams) -> Result<Va
         .as_str()
         .expect("validated database instance");
     let capability_generation = super::capability_generation(conn, actor.fleet_id, "capture")?;
-    let (generation, rows, columns): (i64, u16, u16) = conn
+    let (generation, latest_sequence, rows, columns): (i64, i64, u16, u16) = conn
         .query_row(
-            "SELECT stream_generation, rows, columns FROM agent_capture_chunks
+            "SELECT stream_generation, sequence, rows, columns FROM agent_capture_chunks
          WHERE run_id=?1 AND owner_epoch=?2 ORDER BY stream_generation DESC, sequence DESC LIMIT 1",
             params![run_id, run.owner_epoch],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?
         .ok_or_else(|| fail("unsupported", "no current capture recording is available"))?;
@@ -431,8 +431,12 @@ fn capture(conn: &Connection, actor: &Actor, params: CaptureParams) -> Result<Va
         {
             return Err(invalid());
         }
-        reset = (cursor.run_id, cursor.owner_epoch, cursor.stream_generation)
-            != (run_id, run.owner_epoch, generation);
+        let cursor_stream = (cursor.run_id, cursor.owner_epoch, cursor.stream_generation);
+        let current_stream = (run_id, run.owner_epoch, generation);
+        if (cursor_stream, cursor.sequence) > (current_stream, latest_sequence) {
+            return Err(invalid());
+        }
+        reset = cursor_stream != current_stream;
         if !reset {
             let present: bool = conn.query_row(
                 "SELECT EXISTS (SELECT 1 FROM agent_capture_chunks WHERE run_id=?1
@@ -440,10 +444,11 @@ fn capture(conn: &Connection, actor: &Actor, params: CaptureParams) -> Result<Va
                 params![run_id, run.owner_epoch, generation, cursor.sequence],
                 |row| row.get(0),
             )?;
-            if !present {
-                return Err(invalid());
+            if present {
+                sequence = cursor.sequence;
+            } else {
+                reset = true;
             }
-            sequence = cursor.sequence;
         }
     }
 

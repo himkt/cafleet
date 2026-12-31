@@ -44,6 +44,7 @@ CREATE TABLE agent_tasks (
     state TEXT NOT NULL,
     title TEXT NOT NULL,
     document_revision TEXT NOT NULL,
+    tdd_required INTEGER NOT NULL DEFAULT 0 CHECK(tdd_required IN (0, 1)),
     dependency_ids TEXT NOT NULL DEFAULT '[]',
     approved_test_commit TEXT
 );
@@ -136,6 +137,7 @@ struct Open {
     document_condition: DocumentCondition,
     review_base: Option<String>,
     user_choice: Option<String>,
+    tdd_tasks: Option<Vec<usize>>,
 }
 
 #[derive(Deserialize)]
@@ -204,6 +206,7 @@ struct Task {
     state: String,
     title: String,
     document_revision: String,
+    tdd_required: bool,
     approved_test_commit: Option<String>,
     dependency_task_ids: Vec<i64>,
 }
@@ -346,6 +349,20 @@ fn open(conn: &Connection, actor: &Actor, request: Open) -> Result<Value> {
             ));
         }
     };
+    let checkbox_count = text.map_or(0, |document| implementation_tasks(document).count());
+    let tdd_tasks = request.tdd_tasks.as_deref().unwrap_or(&[]);
+    let tdd_ordinals: BTreeSet<_> = tdd_tasks.iter().copied().collect();
+    if (request.tdd_tasks.is_some() && phase != "execute")
+        || tdd_ordinals.len() != tdd_tasks.len()
+        || tdd_ordinals
+            .iter()
+            .any(|ordinal| !(1..=checkbox_count).contains(ordinal))
+    {
+        return Err(fail(
+            "invalid_request",
+            "TDD tasks must identify distinct one-based Execute checkbox ordinals",
+        ));
+    }
     let id = conn.query_row(
         "INSERT INTO agent_workflows(fleet_id, version, kind, path, revision, phase, document_revision, review_base)
          VALUES (?1, 1, ?2, ?3, 1, ?4, ?5, ?6)
@@ -364,7 +381,7 @@ fn open(conn: &Connection, actor: &Actor, request: Open) -> Result<Value> {
                 "Execute workflow requires its approved document",
             ));
         };
-        for line in implementation_tasks(document) {
+        for (index, line) in implementation_tasks(document).enumerate() {
             let title = task_title(line);
             let state = if line.trim_start().starts_with("- [x] ") {
                 "accepted"
@@ -372,9 +389,9 @@ fn open(conn: &Connection, actor: &Actor, request: Open) -> Result<Value> {
                 "pending"
             };
             let task_id = conn.query_row(
-                "INSERT INTO agent_tasks(workflow_id, revision, state, title, document_revision)
-                 VALUES (?1, 1, ?2, ?3, ?4) RETURNING task_id",
-                params![id, state, title, digest],
+                "INSERT INTO agent_tasks(workflow_id, revision, state, title, document_revision, tdd_required)
+                 VALUES (?1, 1, ?2, ?3, ?4, ?5) RETURNING task_id",
+                params![id, state, title, digest, tdd_ordinals.contains(&(index + 1))],
                 |row| row.get(0),
             )?;
             record_task_revision(conn, task_id)?;
@@ -444,7 +461,7 @@ fn load_workflow(conn: &Connection, fleet: i64, id: i64) -> Result<Workflow> {
 fn view(conn: &Connection, actor: &Actor, request: View) -> Result<Value> {
     let workflow = load_workflow(conn, actor.fleet_id, request.workflow_id)?;
     let mut statement = conn.prepare(
-        "SELECT task_id, revision, member_id, role, state, title, document_revision, approved_test_commit, dependency_ids
+        "SELECT task_id, revision, member_id, role, state, title, document_revision, approved_test_commit, dependency_ids, tdd_required
          FROM agent_tasks WHERE workflow_id = ?1 AND (?2 IS NULL OR task_id = ?2)
          AND (?3 OR member_id = ?4) ORDER BY task_id",
     )?;
@@ -465,6 +482,7 @@ fn view(conn: &Connection, actor: &Actor, request: View) -> Result<Value> {
                     state: row.get(4)?,
                     title: row.get(5)?,
                     document_revision: row.get(6)?,
+                    tdd_required: row.get(9)?,
                     approved_test_commit: row.get(7)?,
                     dependency_task_ids: serde_json::from_str(&row.get::<_, String>(8)?).map_err(
                         |error| {
@@ -552,6 +570,7 @@ fn view(conn: &Connection, actor: &Actor, request: View) -> Result<Value> {
             "review" => Some("finalize-create"),
             "execute" if tasks.iter().any(|task| task.state == "pending") => Some("assign-task"),
             "execute" if tasks.iter().any(|task| task.state == "assigned") => Some("submit-task"),
+            "execute" if tasks.iter().any(|task| task.state == "completed" && task.tdd_required && task.role.as_deref() == Some("tester")) => Some("assign-task"),
             "execute" if tasks.iter().any(|task| task.state == "completed") => Some("accept-task"),
             "execute" if workflow.verified_digest.is_none() => Some("record-verification"),
             "execute" if workflow.reviewed_digest.is_none() => Some("record-review"),
@@ -905,8 +924,14 @@ fn verify_assignee(conn: &Connection, actor: &Actor, member_id: i64) -> Result<(
     }
 }
 
-fn assign_task(conn: &Connection, actor: &Actor, request: &Transition) -> Result<i64> {
+fn assign_task(
+    conn: &Connection,
+    actor: &Actor,
+    workflow: &Workflow,
+    request: &Transition,
+) -> Result<i64> {
     director(actor)?;
+    bound_document(workflow)?;
     let assignment: Assign = parse(&request.payload)?;
     verify_assignee(conn, actor, assignment.member_id)?;
     let (has_managed_run, matches): (bool, bool) = conn.query_row(
@@ -954,12 +979,20 @@ fn assign_task(conn: &Connection, actor: &Actor, request: &Transition) -> Result
     let revision = conn
         .query_row(
             "UPDATE agent_tasks SET revision = revision + 1, member_id = ?1, role = ?2,
-          state = 'assigned', approved_test_commit = ?3, dependency_ids = ?7,
+          state = 'assigned', approved_test_commit = CASE
+              WHEN tdd_required AND role = 'programmer' THEN approved_test_commit ELSE ?3 END,
+          dependency_ids = ?7,
           document_revision = (SELECT document_revision FROM agent_workflows WHERE workflow_id = ?4)
          WHERE workflow_id = ?4 AND task_id = ?5 AND revision = ?6
          AND (state IN ('pending', 'assigned', 'needs_review')
              OR (state = 'completed' AND role = 'tester' AND ?2 = 'programmer' AND ?3 IS NOT NULL))
          AND (?2 <> 'programmer' OR role IS NOT 'tester' OR (state = 'completed' AND ?3 IS NOT NULL))
+         AND (NOT tdd_required
+             OR (?2 = 'tester' AND (role IS NULL OR role = 'tester') AND ?3 IS NULL)
+             OR (?2 = 'programmer' AND (
+                 (role = 'tester' AND state = 'completed' AND ?3 IS NOT NULL)
+                 OR (role = 'programmer' AND approved_test_commit IS NOT NULL
+                     AND (?3 IS NULL OR ?3 = approved_test_commit)))))
          RETURNING revision",
             params![
                 assignment.member_id,
@@ -1314,7 +1347,7 @@ fn check_bound_snapshot(
     id: i64,
     current: &Implementation,
     snapshot: &str,
-) -> Result<()> {
+) -> Result<BTreeSet<String>> {
     let repository = current.repository.as_deref().ok_or_else(|| {
         fail(
             "integrity_error",
@@ -1331,8 +1364,7 @@ fn check_bound_snapshot(
             snapshot_id: snapshot.to_owned(),
             implementation_revision: current.revision,
         },
-    )?;
-    Ok(())
+    )
 }
 
 #[derive(Deserialize)]
@@ -1375,6 +1407,7 @@ struct Draft {
 struct Outcome {
     role: String,
     recipient: Option<i64>,
+    resume_task_receipt: Option<String>,
 }
 
 impl Outcome {
@@ -1382,6 +1415,7 @@ impl Outcome {
         Self {
             role: role.to_string(),
             recipient,
+            resume_task_receipt: None,
         }
     }
 }
@@ -1792,6 +1826,25 @@ fn record_review(
             "review must be independent of the document author",
         ));
     }
+    if workflow.kind == "execute" {
+        let contributed: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM agent_task_revisions r JOIN agent_tasks t USING(task_id)
+                WHERE t.workflow_id = ?1 AND r.member_id = ?2 AND r.state = 'completed'
+                  AND r.role IN ('tester', 'programmer')
+                UNION ALL
+                SELECT 1 FROM agent_workflow_events
+                WHERE workflow_id = ?1 AND actor_id = ?2 AND action = 'submit-fix')",
+            params![request.workflow_id, actor.member_id],
+            |row| row.get(0),
+        )?;
+        if contributed {
+            return Err(fail(
+                "forbidden",
+                "review must be independent of implementation contributors",
+            ));
+        }
+    }
     if !matches!(workflow.phase.as_str(), "review" | "execute") {
         return Err(fail("conflict", "workflow is not ready for review"));
     }
@@ -2094,7 +2147,7 @@ fn record_approval(
                 "Execute approval requires all implementation tasks to be accepted",
             ));
         }
-        check_bound_snapshot(
+        recheck_execute_approval(
             conn,
             actor,
             workflow,
@@ -2102,7 +2155,6 @@ fn record_approval(
             &current,
             snapshot,
         )?;
-        recheck_approval_evidence(conn, actor, request.workflow_id, current.revision, snapshot)?;
         conn.execute(
             "UPDATE agent_workflow_implementation SET approved_snapshot = ?1 WHERE workflow_id = ?2",
             params![snapshot, request.workflow_id],
@@ -2155,7 +2207,7 @@ fn finalize(
                 "Execute finalization requires a current approved implementation snapshot",
             )
         })?;
-        check_bound_snapshot(
+        recheck_execute_approval(
             conn,
             actor,
             workflow,
@@ -2245,7 +2297,7 @@ fn step(
         }
         "assign-task" if workflow.kind == "execute" => Ok(Outcome::new(
             "director",
-            Some(assign_task(conn, actor, request)?),
+            Some(assign_task(conn, actor, workflow, request)?),
         )),
         "route-rework" => route_rework(conn, actor, workflow, request),
         "submit-fix" => submit_fix(conn, actor, workflow, request),
@@ -2323,7 +2375,13 @@ fn step(
                 &verification.implementation,
             )?;
             if verification.outcome == "pass" {
-                verify_checks(conn, actor, &verification, &paths)?;
+                verify_checks(
+                    conn,
+                    actor,
+                    &verification.implementation.repository,
+                    &verification.check_evidence_ids,
+                    &paths,
+                )?;
             }
             conn.execute(
                 "UPDATE agent_workflow_implementation SET repository = ?1, verified_snapshot = ?2,
@@ -2345,6 +2403,7 @@ fn step(
         "finalize-create" | "finalize-execute" => finalize(conn, actor, workflow, request),
         "block" | "resume" => block_or_resume(conn, actor, workflow, request),
         "submit-task" | "accept-task" if workflow.kind == "execute" => {
+            bound_document(workflow)?;
             finish_task(conn, actor, request)
         }
         _ => Err(fail(
@@ -2368,13 +2427,44 @@ fn block_or_resume(
             .prior_phase
             .as_deref()
             .ok_or_else(|| fail("conflict", "workflow has no recorded blocked phase"))?;
+        let mut outcome = Outcome::new("director", workflow.correction_member_id);
+        if workflow.kind == "execute" {
+            let (reporter, target): (i64, i64) = conn.query_row(
+                "SELECT actor_id, target_id FROM agent_workflow_events
+                 WHERE workflow_id = ?1 AND action = 'block' ORDER BY sequence DESC LIMIT 1",
+                [request.workflow_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            outcome.recipient = Some(reporter);
+            outcome.resume_task_receipt =
+                blocking_task_receipt(conn, request.workflow_id, reporter, target, None)?;
+        }
         conn.execute(
             "UPDATE agent_workflows SET phase = ?1, prior_phase = NULL WHERE workflow_id = ?2",
             params![phase, request.workflow_id],
         )?;
-        Ok(Outcome::new("director", workflow.correction_member_id))
+        Ok(outcome)
     } else {
-        if workflow.correction_member_id != Some(actor.member_id)
+        let task = if workflow.kind == "execute" {
+            blocking_task_receipt(
+                conn,
+                request.workflow_id,
+                actor.member_id,
+                request.target_id,
+                request.expected_task_revision,
+            )?
+        } else {
+            None
+        };
+        if workflow.kind == "execute" && request.expected_task_revision.is_some() && task.is_none()
+        {
+            return Err(fail(
+                "conflict",
+                "blocked task assignment or revision changed",
+            ));
+        }
+        if task.is_none()
+            && workflow.correction_member_id != Some(actor.member_id)
             && workflow.reviewer_id != Some(actor.member_id)
         {
             return Err(fail(
@@ -2390,6 +2480,39 @@ fn block_or_resume(
     }
 }
 
+fn blocking_task_receipt(
+    conn: &Connection,
+    workflow_id: i64,
+    member_id: i64,
+    target_id: i64,
+    expected_revision: Option<i64>,
+) -> Result<Option<String>> {
+    let mut statement = conn.prepare(
+        "SELECT task_id, revision FROM agent_tasks
+         WHERE workflow_id = ?1 AND member_id = ?2 AND state = 'assigned'
+           AND (task_id = ?3 OR (?3 = ?1 AND ?4 IS NULL))
+           AND (?4 IS NULL OR revision = ?4)
+         ORDER BY (task_id = ?3) DESC LIMIT 2",
+    )?;
+    let mut rows = statement.query(params![
+        workflow_id,
+        member_id,
+        target_id,
+        expected_revision
+    ])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let (task_id, revision): (i64, i64) = (row.get(0)?, row.get(1)?);
+    if task_id != target_id && rows.next()?.is_some() {
+        return Err(fail(
+            "conflict",
+            "block requires a specific task assignment",
+        ));
+    }
+    Ok(Some(format!("task:{task_id}:{revision}")))
+}
+
 fn check_evidence(conn: &Connection, actor: &Actor, evidence_ids: &[String]) -> Result<()> {
     if evidence_ids.is_empty() {
         return Err(fail("invalid_request", "evidence originals are required"));
@@ -2403,23 +2526,24 @@ fn check_evidence(conn: &Connection, actor: &Actor, evidence_ids: &[String]) -> 
 fn verify_checks(
     conn: &Connection,
     actor: &Actor,
-    verification: &Verification,
+    repository: &Path,
+    check_evidence_ids: &[String],
     paths: &BTreeSet<String>,
 ) -> Result<()> {
-    if verification.check_evidence_ids.is_empty() {
+    if check_evidence_ids.is_empty() {
         return Err(fail(
             "invalid_request",
             "passing verification requires check observations",
         ));
     }
     let mut covered = BTreeSet::new();
-    for evidence_id in &verification.check_evidence_ids {
+    for evidence_id in check_evidence_ids {
         let summary = super::context::handle(
             conn,
             actor,
             "repo-query",
             &json!({
-                "kind": "check-summary", "repository": verification.implementation.repository, "evidence_id": evidence_id,
+                "kind": "check-summary", "repository": repository, "evidence_id": evidence_id,
             }),
             "workflow-verification",
         )?;
@@ -2449,31 +2573,40 @@ fn verify_checks(
     Ok(())
 }
 
-fn recheck_approval_evidence(
+fn recheck_execute_approval(
     conn: &Connection,
     actor: &Actor,
+    workflow: &Workflow,
     id: i64,
-    revision: i64,
+    implementation: &Implementation,
     snapshot: &str,
 ) -> Result<()> {
+    let repository = implementation.repository.as_deref().ok_or_else(|| {
+        fail(
+            "integrity_error",
+            "implementation has no repository binding",
+        )
+    })?;
+    let paths = check_bound_snapshot(conn, actor, workflow, id, implementation, snapshot)?;
     let (verification, review): (String, String) = conn.query_row(
         "SELECT i.verification_evidence_json,
            (SELECT r.record_json FROM agent_workflow_reviews r WHERE r.workflow_id = i.workflow_id
             AND r.implementation_revision = i.revision AND r.outcome = 'approved'
             AND json_extract(r.record_json, '$.context.snapshot_id') = ?3 ORDER BY r.workflow_revision DESC LIMIT 1)
          FROM agent_workflow_implementation i WHERE i.workflow_id = ?1 AND i.revision = ?2",
-        params![id, revision, snapshot],
+        params![id, implementation.revision, snapshot],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let verification: Value =
         serde_json::from_str(&verification).map_err(|error| fail("integrity_error", error))?;
     let review: Value =
         serde_json::from_str(&review).map_err(|error| fail("integrity_error", error))?;
-    for kind in ["verification", "checks"] {
-        let evidence: Vec<String> = serde_json::from_value(verification[kind].clone())
-            .map_err(|error| fail("integrity_error", error))?;
-        check_evidence(conn, actor, &evidence)?;
-    }
+    let evidence: Vec<String> = serde_json::from_value(verification["verification"].clone())
+        .map_err(|error| fail("integrity_error", error))?;
+    check_evidence(conn, actor, &evidence)?;
+    let checks: Vec<String> = serde_json::from_value(verification["checks"].clone())
+        .map_err(|error| fail("integrity_error", error))?;
+    verify_checks(conn, actor, Path::new(repository), &checks, &paths)?;
     let review_id = review["evidence_id"].as_str().ok_or_else(|| {
         fail(
             "integrity_error",
@@ -2510,7 +2643,9 @@ fn finish_task(conn: &Connection, actor: &Actor, request: &Transition) -> Result
     let changed = conn.execute(
         "UPDATE agent_tasks SET state = ?1, revision = revision + 1
          WHERE workflow_id = ?2 AND task_id = ?3 AND revision = ?4 AND state = ?5
-         AND (?6 IS NULL OR member_id = ?6)",
+         AND (?6 IS NULL OR member_id = ?6)
+         AND (NOT tdd_required OR ?1 <> 'accepted'
+              OR (role = 'programmer' AND approved_test_commit IS NOT NULL))",
         params![
             next,
             request.workflow_id,
@@ -2922,7 +3057,10 @@ fn observe_workflow_progress(
             };
             (
                 recipient,
-                format!("workflow:{}:document", request.workflow_id),
+                outcome
+                    .resume_task_receipt
+                    .clone()
+                    .unwrap_or_else(|| format!("workflow:{}:document", request.workflow_id)),
                 "verified_progress",
             )
         }
@@ -3254,6 +3392,9 @@ mod tests {
         let blocked = fixture.view(&conn);
         assert_eq!(blocked["phase"], "blocked");
         assert_eq!(blocked["tasks"], assigned["tasks"]);
+        assert_eq!(blocked["blocker"]["prior_phase"], "execute");
+        assert_eq!(blocked["blocker"]["reported_by"], tester.member_id);
+        assert_eq!(blocked["blocker"]["details"], block["payload"]);
         let duplicate =
             fixture.workflow_action(&blocked, "block", json!({"evidence_ids": [failure]}));
         fixture.rejects(
@@ -3282,6 +3423,7 @@ mod tests {
         let resumed = fixture.view(&conn);
         assert_eq!(resumed["phase"], "execute");
         assert_eq!(resumed["tasks"], assigned["tasks"]);
+        assert!(resumed["blocker"].is_null());
         assert_eq!(
             resumed["revision"].as_i64().unwrap(),
             blocked["revision"].as_i64().unwrap() + 1
@@ -3526,6 +3668,11 @@ mod tests {
         let verifier = fixture.member(&mut conn, "verifier", "%3");
         let reviewer = fixture.member(&mut conn, "reviewer", "%4");
         let repository = fixture.path.parent().unwrap();
+        fs::write(
+            repository.join(".git/info/exclude"),
+            "/.design-doc.md.cafleet.lock\n",
+        )
+        .unwrap();
         let change = repository.join("change.txt");
         fs::write(&change, "implemented behavior\n").unwrap();
         let initial = fixture.view(&conn);

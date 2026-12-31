@@ -150,7 +150,7 @@ The schema initializer in [`src/agent/mod.rs`](src/agent/mod.rs) assembles the t
 | `agent_evidence_exports` | Verified export receipt identifying the fleet, operator and generation, request, evidence set, authorized destination and authorization. |
 | `agent_evidence_tombstones` | Fleet retirement marker used to fence and resume private evidence cleanup. |
 | `agent_workflows` | Current revision and phase, unique fleet/document binding, review base, correction routing and revision-bound approval evidence. |
-| `agent_tasks` | Stable task ID, workflow, current revision, assignee, state, document revision, dependencies and approved test commit. |
+| `agent_tasks` | Stable task ID, workflow, current revision, assignee, state, document revision, dependencies, the immutable test-first requirement selected at Execute open and the approved test commit. |
 | `agent_task_revisions` | Historical assignments and prerequisites keyed by task and revision. |
 | `agent_workflow_events` | Ordered transitions keyed by workflow and sequence, with actor, role, action, target, expected revision, request ID and payload. |
 | `agent_outbox` | Workflow event association with its wake recipient and wake sequence. |
@@ -161,6 +161,7 @@ The schema initializer in [`src/agent/mod.rs`](src/agent/mod.rs) assembles the t
 | `agent_workflow_findings` | Finding ID and state bound to a review event, exact evidence, document revision and any implementation revision, snapshot and path. |
 | `agent_spawn_plans` | Workflow/task selection and launch audit bound to the Director, owner generation and capability generation, with prompt and optional assignment evidence. |
 | `agent_spawn_admissions` | Single-use plan consumption binding the member, unique run, rendered startup digest and optional assignment message. |
+| `agent_message_controls` | Original message ID bound to a committed assignment outbox entry and optional evidence granted to the current task revision. The event supplies the transition type. |
 | `agent_assignments` | Preauthorized assignment for the recipient run, binding its workflow/task revisions and original broker message. |
 | `agent_ready_messages` | Managed ready message identity bound to the member run. |
 | `agent_delivery_claims` | Recipient, run and generation binding for a direct or frontend claim, keyed by request with an optional native submission identity. |
