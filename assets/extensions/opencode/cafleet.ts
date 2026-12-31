@@ -65,6 +65,7 @@ interface WakeStatus {
 }
 
 class WakeUnavailable extends Error {}
+class WakeConflict extends Error {}
 
 interface WakeResponse<T> {
   data: T
@@ -89,6 +90,7 @@ function wakeResponse<T>(stdout: string, stderr: string, failure: Error | null):
       code === "forbidden" && typeof message === "string" &&
       message.startsWith("forbidden: peer is outside the selected database's registered native sessions")
     )) throw new WakeUnavailable(message)
+    if (code === "conflict") throw new WakeConflict(message)
     throw new Error(message)
   }
   if (failure || response.data === undefined) throw failure ?? new Error("CAFleet wake response has no data")
@@ -213,10 +215,19 @@ export default Plugin.define({
     }
 
     async function acknowledgeWake(database: string, managed: ManagedGoal, pending: PendingWake) {
-      const { acknowledged } = await managedWake<{ acknowledged: boolean }>(database, "wake-ack", pending.delivery)
-      if (acknowledged !== true) throw new Error("CAFleet wake acknowledgment was not confirmed")
+      try {
+        const { acknowledged } = await managedWake<{ acknowledged: boolean }>(database, "wake-ack", {
+          ...pending.delivery,
+          native_confirmation: true,
+        })
+        if (acknowledged !== true) throw new Error("CAFleet wake acknowledgment was not confirmed")
+      } catch (error) {
+        if (error instanceof WakeConflict) return false
+        throw error
+      }
       await writeManaged({ ...managed, pending: undefined })
       attachedWakes.delete(managed.sessionID)
+      return true
     }
 
     async function readWakeStatus(database: string, sessionID: string, managed?: ManagedGoal) {
@@ -452,7 +463,9 @@ export default Plugin.define({
       if (!canConsumeWake(status, pending.delivery) || attachedWakes.get(sessionID)?.wake !== attached) {
         return "The current CAFleet wake is no longer eligible for confirmation."
       }
-      await acknowledgeWake(wakeDatabase, current, pending)
+      if (!await acknowledgeWake(wakeDatabase, current, pending)) {
+        return "The current CAFleet wake is no longer eligible for confirmation."
+      }
     }
 
     await ctx.tool.transform((editor) => {

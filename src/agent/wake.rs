@@ -356,26 +356,45 @@ pub(crate) fn submit_wake(
     })
 }
 
-pub(crate) fn ack_wake(
+#[cfg(test)]
+fn ack_wake(
     conn: &Connection,
     actor: &Actor,
     wake_id: i64,
     goal_generation: i64,
 ) -> Result<()> {
+    settle_wake(conn, actor, wake_id, goal_generation, false)
+}
+
+fn settle_wake(
+    conn: &Connection,
+    actor: &Actor,
+    wake_id: i64,
+    goal_generation: i64,
+    native_confirmation: bool,
+) -> Result<()> {
     atomic(conn, |conn| {
+        if native_confirmation
+            && super::enabled(conn, actor.fleet_id, "wake")?
+            && goal(conn, actor)? != (goal_generation, true)
+        {
+            return Err(fail("conflict", "native wake goal is no longer current"));
+        }
         let through: i64 = conn
             .query_row(
                 "UPDATE agent_wake_deliveries SET state = 'acknowledged'
              WHERE fleet_id = ?1 AND member_id = ?2 AND run_key = ?3
                AND owner_generation = ?4 AND goal_generation = ?5 AND wake_id = ?6
-               AND state IN ('submitted', 'acknowledged') RETURNING through_sequence",
+               AND (state = 'submitted' OR (NOT ?7 AND state = 'acknowledged'))
+             RETURNING through_sequence",
                 params![
                     actor.fleet_id,
                     actor.member_id,
                     run_key(actor),
                     actor.generation,
                     goal_generation,
-                    wake_id
+                    wake_id,
+                    native_confirmation,
                 ],
                 |row| row.get(0),
             )
@@ -734,6 +753,15 @@ struct DeliveryParams {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct AckParams {
+    wake_id: i64,
+    goal_generation: i64,
+    #[serde(default)]
+    native_confirmation: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProbeParams {
     input_id: i64,
 }
@@ -815,8 +843,14 @@ pub(crate) fn handle(
             Ok(json!({ "submitted": submitted }))
         }
         "wake-ack" => {
-            let input: DeliveryParams = decode(params)?;
-            ack_wake(conn, actor, input.wake_id, input.goal_generation)?;
+            let input: AckParams = decode(params)?;
+            settle_wake(
+                conn,
+                actor,
+                input.wake_id,
+                input.goal_generation,
+                input.native_confirmation,
+            )?;
             Ok(json!({ "acknowledged": true }))
         }
         "wake-probe" => run_probe(conn, actor, decode::<ProbeParams>(params)?.input_id),
