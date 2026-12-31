@@ -883,24 +883,29 @@ pub(crate) fn consume(
     } else {
         String::new()
     };
-    let ready_command = if managed_ready {
-        let ready_key = format!("ready-{}", run.run_id);
-        let database_option =
-            crate::cli::database_option((database_url != "default").then_some(database_url));
-        format!(
-            "MANAGED READY COMMAND: cafleet agent ready --params '{ready_params}' \
-             --request-id {ready_key}{database_option}\n"
-        )
+    let ready_mode = if managed_ready {
+        ""
     } else {
-        "READY MODE: generic. Run the READY COMMAND above.\n".to_owned()
+        "READY MODE: generic. Run the READY COMMAND above.\n"
     };
     let startup = format!(
         "ROLE: {}\nWORKFLOW ID: {}\nWORKFLOW REVISION: {}\n\
          PERMISSION MODE: {}\nDECISION SURFACE: Director-relayed operator message\n\
-         {task_binding}{ready_command}\n{body}",
+         {task_binding}{ready_mode}\n{body}",
         plan.audit.role, plan.workflow_id, workflow_revision, plan.audit.permission_mode,
     );
-    let bindings = crate::cli::member::spawn_prompt(run, database_url, &startup);
+    let bindings = if managed_ready {
+        let ready_key = format!("ready-{}", run.run_id);
+        let database_option =
+            crate::cli::database_option((database_url != "default").then_some(database_url));
+        let ready = format!(
+            "MANAGED READY COMMAND: cafleet agent ready --params '{ready_params}' \
+             --request-id {ready_key}{database_option}"
+        );
+        crate::cli::member::spawn_prompt_with_ready(run, database_url, &ready, &startup)
+    } else {
+        crate::cli::member::spawn_prompt(run, database_url, &startup)
+    };
     let prompt = format!("{prefix}\n\n{bindings}");
     let changed = conn.execute(
         "INSERT INTO agent_spawn_admissions (plan_id,member_id,run_id,startup_digest)

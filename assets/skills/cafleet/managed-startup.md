@@ -6,7 +6,7 @@ Honor role, scope and native host permissions. Keep the editor clear. The Direct
 
 ## Ready
 
-Before work, run the supplied managed ready command. Recover lost replies with the same request ID. A direct receipt contains the exact assignment. Acknowledge it with `agent assignment-ack` using the ready request ID and assignment delivery receipt ID. Use generic ready when selected or managed ready is unavailable before admission. In generic delivery mode, await the broker assignment. Reconcile uncertain admission before sending a new ready.
+Before work, run only the supplied ready command. Recover lost managed replies with the same request ID. A direct receipt contains the exact assignment. Acknowledge it with `agent assignment-ack` using the ready request ID and assignment delivery receipt ID. In generic delivery mode, await the broker assignment. Reconcile uncertain admission. If managed ready is confirmed unsupported before admission, switch only after the Director confirms preauthorization is clear and supplies the generic command.
 
 ## Receive
 

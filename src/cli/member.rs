@@ -1198,20 +1198,31 @@ pub(crate) fn spawn_prompt(
     database_url: &str,
     body: &str,
 ) -> String {
-    let fleet_id = run.fleet_id;
     let director_id = run.director_member_id;
     let member_id = run.member_id;
-    let backend = &run.backend;
     let mut ready = format!(
-        "cafleet message send --from-member-id {member_id} --to-member-id {director_id} \"ready\""
+        "READY COMMAND: cafleet message send --from-member-id {member_id} --to-member-id {director_id} \"ready\""
     );
     if database_url != DEFAULT_DATABASE {
         let quoted = database_url.replace('\'', "'\\''");
         ready.push_str(&format!(" --database-url '{quoted}'"));
     }
+    spawn_prompt_with_ready(run, database_url, &ready, body)
+}
+
+pub(crate) fn spawn_prompt_with_ready(
+    run: &broker::runtime::RunRecord,
+    database_url: &str,
+    ready: &str,
+    body: &str,
+) -> String {
+    let fleet_id = run.fleet_id;
+    let director_id = run.director_member_id;
+    let member_id = run.member_id;
+    let backend = &run.backend;
     format!(
         "FLEET ID: {fleet_id}\nDIRECTOR MEMBER ID: {director_id}\nYOUR MEMBER ID: {member_id}\n\
-         CODING AGENT: {backend}\nDATABASE URL: {database_url}\nREADY COMMAND: {ready}\n\n{body}"
+         CODING AGENT: {backend}\nDATABASE URL: {database_url}\n{ready}\n\n{body}"
     )
 }
 
