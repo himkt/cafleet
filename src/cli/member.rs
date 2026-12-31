@@ -1792,6 +1792,26 @@ exec /bin/sleep 8"#,
     }
 
     #[test]
+    fn managed_member_create_accepts_a_plan_as_its_only_launch_source() {
+        let base = ["member", "create", "--fleet-id=1", "--name=w"];
+        let cases: [(&str, &[&str], bool); 9] = [
+            ("plan alone", &["--plan=7"], true),
+            ("positive plan ID required", &["--plan=0"], false),
+            ("inline prompt excluded", &["--plan=7", "literal prompt"], false),
+            ("file prompt excluded", &["--plan=7", "--file=-"], false),
+            ("backend override excluded", &["--plan=7", "--coding-agent=codex"], false),
+            ("model override excluded", &["--plan=7", "--model=gpt-custom"], false),
+            ("effort override excluded", &["--plan=7", "--effort=high"], false),
+            ("permission override excluded", &["--plan=7", "--permission-mode=on-request"], false),
+            ("literal path retains overrides", &["--coding-agent=codex", "--model=gpt-custom", "--effort=high", "literal prompt"], true),
+        ];
+        for (name, tail, accepted) in cases {
+            let args = [&base[..], tail].concat();
+            assert_eq!(parse_cli(&args).is_ok(), accepted, "{name}: {args:?}");
+        }
+    }
+
+    #[test]
     fn member_create_validates_fleet_options_and_body_before_layout() {
         let dir = crate::runtime::test_support::short_tempdir();
         let mut conn = initialized_file_conn(&dir);
