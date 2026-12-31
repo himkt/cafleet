@@ -1309,23 +1309,48 @@ mod tests {
             );
             assert!(plan::test_support::load(&fixture.conn, actor.clone(), plan_id).is_err());
 
-            let mut reuse = json!({
+            let reuse = json!({
                     "workflow_id": workflow_id, "expected_revision": revision + 1,
                     "task_id": task_id, "expected_task_revision": task_revision + 1,
                     "role": "tester", "backend": "codex", "required_input_tokens": 100,
                     "observation": {"run_id": run.run_id, "remaining_tokens": 100}
             });
-            let select = |conn: &mut Connection, params: &Value| {
+            let dispatch = |conn: &mut Connection, operation, request_id, params: &Value| {
                 execute(
                     conn,
                     &actor,
-                    "reuse-plan",
+                    operation,
                     &json!({
-                        "version": 1, "request_id": "check-reuse", "fleet_id": actor.fleet_id,
+                        "version": 1, "request_id": request_id, "fleet_id": actor.fleet_id,
                         "params": params,
                     }),
                 )
-                .unwrap()
+            };
+            let select = |conn: &mut Connection, params: &Value| {
+                dispatch(conn, "reuse-plan", "check-reuse", params).unwrap()
+            };
+            let view_reuse = |conn: &mut Connection, params: &Value| {
+                dispatch(
+                    conn,
+                    "workflow-view",
+                    "check-reuse-view",
+                    &json!({
+                        "workflow_id": workflow_id,
+                        "task_id": task_id,
+                        "reuse": {
+                            "member_id": run.member_id,
+                            "role": params["role"],
+                            "backend": params["backend"],
+                            "revision": params["expected_revision"],
+                            "remaining_context": params["observation"]["remaining_tokens"],
+                            "required_context": params["required_input_tokens"],
+                            "independent_first_review": false,
+                        }
+                    }),
+                )
+                .unwrap()["session_reuse"]["eligible"]
+                    .as_bool()
+                    .expect("workflow-view reports session reuse eligibility")
             };
             let snapshot =
                 |conn: &Connection| crate::db::test_support::table_snapshot(conn, |_| true);
@@ -1333,6 +1358,10 @@ mod tests {
             assert_eq!(
                 select(&mut fixture.conn, &reuse)["reason"],
                 "no_eligible_session"
+            );
+            assert!(
+                !view_reuse(&mut fixture.conn, &reuse),
+                "{name}: pending run"
             );
             assert_eq!(snapshot(&fixture.conn), before_pending);
             fixture.run = run.clone();
@@ -1343,23 +1372,86 @@ mod tests {
             assert_eq!(selected["selection"], "reuse");
             assert_eq!(selected["member_id"], run.member_id);
             assert_eq!(selected["run_id"], run.run_id);
-            reuse["observation"]["remaining_tokens"] = json!(99);
-            assert_eq!(
-                select(&mut fixture.conn, &reuse)["reason"],
-                "insufficient_context"
+            assert!(
+                view_reuse(&mut fixture.conn, &reuse),
+                "{name}: current task"
             );
-            reuse["observation"]["remaining_tokens"] = json!(100);
-            reuse["role"] = json!("programmer");
-            assert_eq!(
-                select(&mut fixture.conn, &reuse)["reason"],
-                "no_eligible_session"
-            );
-            reuse["role"] = json!("reviewer");
-            assert_eq!(
-                select(&mut fixture.conn, &reuse)["reason"],
-                "independent_review"
-            );
+            for (scenario, role, remaining_tokens, reason) in [
+                ("low context", "tester", 99, "insufficient_context"),
+                ("stale role", "programmer", 100, "no_eligible_session"),
+                ("first review", "reviewer", 100, "independent_review"),
+            ] {
+                let mut request = reuse.clone();
+                request["observation"]["remaining_tokens"] = json!(remaining_tokens);
+                request["role"] = json!(role);
+                let selected = select(&mut fixture.conn, &request);
+                assert_eq!(selected["selection"], "fresh", "{name}: {scenario}");
+                assert_eq!(selected["reason"], reason, "{name}: {scenario}");
+                assert!(
+                    !view_reuse(&mut fixture.conn, &request),
+                    "{name}: {scenario}"
+                );
+            }
             assert_eq!(snapshot(&fixture.conn), before_running);
+
+            let (audit, audit_digest): (String, String) = fixture
+                .conn
+                .query_row(
+                    "SELECT audit,audit_digest FROM agent_spawn_plans WHERE plan_id=?1",
+                    [plan_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            let mut stale_audit: Value = serde_json::from_str(&audit).unwrap();
+            stale_audit["prefix_digest"] = json!(sha256_hex(b"previous instruction policy"));
+            let stale_audit = stale_audit.to_string();
+            let set_audit = |conn: &Connection, audit: &str, digest: &str| {
+                assert_eq!(
+                    conn.execute(
+                        "UPDATE agent_spawn_plans SET audit=?1,audit_digest=?2 WHERE plan_id=?3",
+                        rusqlite::params![audit, digest, plan_id],
+                    )
+                    .unwrap(),
+                    1
+                );
+            };
+            set_audit(
+                &fixture.conn,
+                &stale_audit,
+                &sha256_hex(stale_audit.as_bytes()),
+            );
+            assert_eq!(
+                select(&mut fixture.conn, &reuse)["selection"],
+                "fresh",
+                "{name}: stale instruction policy"
+            );
+            assert!(
+                !view_reuse(&mut fixture.conn, &reuse),
+                "{name}: stale instruction policy"
+            );
+            set_audit(&fixture.conn, &audit, &audit_digest);
+            assert_eq!(snapshot(&fixture.conn), before_running);
+
+            for (state, generation) in [("disabled", 1), ("enabled", 2)] {
+                let changed = dispatch(
+                    &mut fixture.conn,
+                    "capability",
+                    state,
+                    &json!({"name": "spawn-plan", "state": state, "expected_generation": generation}),
+                )
+                .unwrap();
+                assert_eq!(changed["generation"], generation + 1, "{name}: {state}");
+            }
+            assert_eq!(
+                select(&mut fixture.conn, &reuse)["selection"],
+                "fresh",
+                "{name}: re-enabled spawn-plan"
+            );
+            assert!(
+                !view_reuse(&mut fixture.conn, &reuse),
+                "{name}: re-enabled spawn-plan"
+            );
+
             let ready = json!({
                 "version": 1, "request_id": format!("ready-{}", run.run_id), "fleet_id": actor.fleet_id,
                 "params": ready_params
