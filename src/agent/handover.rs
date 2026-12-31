@@ -266,6 +266,10 @@ mod tests {
     use crate::agent::{Actor, execute};
     use crate::broker::PreviewReservation;
     use crate::broker::members::test_support::{placement, register_member};
+    use crate::broker::runtime::test_support::{Fixture, settle_input};
+    use crate::broker::runtime::{
+        DeliveryStatus, InputDisposition, InputKind, InputState, record_input_state,
+    };
     use crate::broker::{get_message, send_message};
     use crate::db::test_support::initialized_file_conn;
     use crate::digest::{canonical_json, sha256_hex};
@@ -280,6 +284,218 @@ mod tests {
             "request_id": request_id,
             "params": params,
         })
+    }
+
+    fn actors(fixture: &Fixture) -> (Actor, Actor) {
+        let director = Actor {
+            fleet_id: fixture.fleet,
+            member_id: fixture.director,
+            director_id: fixture.director,
+            run_id: None,
+            generation: 1,
+            operator: true,
+        };
+        let member = Actor {
+            member_id: fixture.member,
+            run_id: Some(fixture.run.run_id),
+            operator: false,
+            ..director.clone()
+        };
+        (director, member)
+    }
+
+    fn begin_drain(conn: &Connection, director: &Actor) {
+        conn.execute(
+            "INSERT INTO agent_director_owners
+             (fleet_id, generation, drain_request, successor_session)
+             VALUES (?1, 1, 'transfer', 'pending-successor')",
+            [director.fleet_id],
+        )
+        .unwrap();
+    }
+
+    fn advance_generation(conn: &Connection, director: &Actor) {
+        assert_eq!(
+            conn.execute(
+                "UPDATE agent_director_owners SET generation=2, drain_request=NULL,
+                 successor_session=NULL WHERE fleet_id=?1 AND generation=1",
+                [director.fleet_id],
+            )
+            .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn accepted_exec_is_submitted_but_fences_handover_until_reconciled() {
+        let mut fixture = Fixture::new();
+        let owner = fixture.activate();
+        let (director, _) = actors(&fixture);
+        let input_id = fixture
+            .input(&owner, "operator-exec", InputKind::Exec)
+            .input_id;
+        let accepted = record_input_state(
+            &mut fixture.conn,
+            &owner,
+            input_id,
+            InputState::InProgress,
+            InputState::Accepted,
+        )
+        .unwrap();
+        assert_eq!(accepted.delivery().status, DeliveryStatus::Submitted);
+
+        let mut reopened = fixture.reopen();
+        let error = require_settled(&reopened, &director).unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!("uncertain: input receipt {input_id} requires reconciliation before handover")
+        );
+        let settled = settle_input(
+            &mut reopened,
+            &owner,
+            input_id,
+            InputState::Accepted,
+            InputDisposition::Submitted,
+            "audit:pane",
+        )
+        .unwrap();
+        assert_eq!(settled.delivery().status, DeliveryStatus::Submitted);
+        require_settled(&reopened, &director).unwrap();
+    }
+
+    #[test]
+    fn direct_member_assignment_fences_handover_until_acknowledged() {
+        let mut fixture = Fixture::new();
+        fixture.activate();
+        let (director, member) = actors(&fixture);
+        let enable = envelope(
+            &director,
+            "enable-messaging",
+            json!({"name": "messaging", "state": "enabled", "expected_generation": 0}),
+        );
+        execute(&mut fixture.conn, &director, "capability", &enable).unwrap();
+        let tx = fixture.conn.transaction().unwrap();
+        let workflow = crate::agent::workflow::handle(
+            &tx,
+            &director,
+            "workflow-open",
+            &json!({
+                "kind": "create",
+                "entry_mode": "fresh",
+                "path": fixture._dir.path().join("absent.md"),
+                "document_condition": "absent",
+            }),
+            "open-workflow",
+        )
+        .unwrap();
+        let workflow_id = workflow["workflow_id"].as_i64().unwrap();
+        crate::agent::messaging::preauthorize(
+            &tx,
+            member.member_id,
+            member.run_id.unwrap(),
+            workflow_id,
+            workflow["revision"].as_i64().unwrap(),
+            None,
+            "Review the synthetic fixture",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let ready = envelope(&member, "ready", json!({"workflow_id": workflow_id}));
+        let result = execute(&mut fixture.conn, &member, "ready", &ready).unwrap();
+        assert_eq!(result["delivery_mode"], "direct");
+        let claim_id = result["assignment_delivery_receipt_id"].as_i64().unwrap();
+        begin_drain(&fixture.conn, &director);
+
+        let mut reopened = fixture.reopen();
+        let error = require_settled(&reopened, &director).unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!("uncertain: message claim {claim_id} requires reconciliation before handover")
+        );
+        let ack = json!({"ready_request_id": "ready", "assignment_delivery_receipt_id": claim_id});
+        let result = execute(
+            &mut reopened,
+            &member,
+            "assignment-ack",
+            &envelope(&member, "ack", ack.clone()),
+        )
+        .unwrap();
+        assert_eq!(result["disposition"], "delivered");
+        require_settled(&reopened, &director).unwrap();
+
+        advance_generation(&reopened, &director);
+        let current_member = Actor {
+            generation: 2,
+            ..member
+        };
+        let stale = execute(
+            &mut reopened,
+            &current_member,
+            "assignment-ack",
+            &envelope(&current_member, "late-ack", ack),
+        )
+        .unwrap_err();
+        assert_eq!(
+            stale.message(),
+            "not_found: matching assignment delivery receipt not found"
+        );
+    }
+
+    #[test]
+    fn submitted_wake_fences_handover_until_acknowledged_by_its_owner() {
+        use crate::agent::wake::{
+            latest_pending, publish_wake, reconcile_wake, set_goal, submit_wake,
+        };
+
+        let mut fixture = Fixture::new();
+        fixture.activate();
+        let (director, member) = actors(&fixture);
+        let goal = set_goal(&fixture.conn, &member, 0, true).unwrap();
+        let sequence =
+            publish_wake(&fixture.conn, member.fleet_id, member.member_id, "assigned").unwrap();
+        let wake = reconcile_wake(&fixture.conn, &member, goal, true)
+            .unwrap()
+            .unwrap();
+        assert!(submit_wake(&fixture.conn, &member, wake.wake_id, goal).unwrap());
+        begin_drain(&fixture.conn, &director);
+
+        let mut reopened = fixture.reopen();
+        let error = require_settled(&reopened, &director).unwrap_err();
+        assert!(error.message().starts_with("uncertain:"), "{error}");
+        assert_eq!(
+            latest_pending(&reopened, member.fleet_id, member.member_id).unwrap(),
+            Some(sequence)
+        );
+        let ack = json!({"wake_id": wake.wake_id, "goal_generation": goal});
+        let result = execute(
+            &mut reopened,
+            &member,
+            "wake-ack",
+            &envelope(&member, "ack", ack.clone()),
+        )
+        .unwrap();
+        assert_eq!(result["acknowledged"], true);
+        assert_eq!(
+            latest_pending(&reopened, member.fleet_id, member.member_id).unwrap(),
+            None
+        );
+        require_settled(&reopened, &director).unwrap();
+
+        advance_generation(&reopened, &director);
+        let current_member = Actor {
+            generation: 2,
+            ..member.clone()
+        };
+        for actor in [&member, &current_member] {
+            let stale = execute(
+                &mut reopened,
+                actor,
+                "wake-ack",
+                &envelope(actor, "late-ack", ack.clone()),
+            )
+            .unwrap_err();
+            assert!(stale.message().starts_with("conflict:"), "{stale}");
+        }
     }
 
     #[test]

@@ -4095,6 +4095,91 @@ mod tests {
     use crate::runtime::service::test_support::*;
     use crate::runtime::*;
 
+    #[test]
+    fn non_opencode_member_scan_publishes_one_stall_without_native_wake_environment() {
+        use super::WakeSignal;
+        use crate::agent::{Actor, execute, wake::observe_assignment};
+        use crate::broker::runtime::test_support::Fixture;
+        use crate::time::{Clock, test_support::TestClock};
+
+        let mut fixture = Fixture::new();
+        fixture.activate();
+        assert_eq!(fixture.run.backend, "codex");
+        let director = Actor {
+            fleet_id: fixture.fleet,
+            member_id: fixture.director,
+            director_id: fixture.director,
+            run_id: None,
+            generation: 1,
+            operator: false,
+        };
+        execute(
+            &mut fixture.conn,
+            &director,
+            "capability",
+            &json!({
+                "version": 1,
+                "fleet_id": fixture.fleet,
+                "request_id": "enable-wake",
+                "params": {"name": "wake", "state": "enabled", "expected_generation": 0},
+            }),
+        )
+        .unwrap();
+        let clock = TestClock::starting_at(Instant::now());
+        let start_ms = clock.wall_now().as_millisecond();
+        observe_assignment(
+            &fixture.conn,
+            fixture.fleet,
+            fixture.member,
+            "assignment-1",
+            start_ms,
+            "assigned",
+        )
+        .unwrap();
+        let mut spawn = SpawnSpec {
+            argv: vec!["synthetic-codex".into()],
+            cwd: fixture._dir.path().to_path_buf(),
+            environment: vec![("FIXTURE".into(), "present".into())],
+            size: TerminalSize { rows: 24, cols: 80 },
+        };
+        let expected_environment = spawn.environment.clone();
+        let mut signal = WakeSignal::for_member(
+            &fixture.conn,
+            &fixture.run,
+            fixture._dir.path().join("wake.signal"),
+            clock.now(),
+            &mut spawn,
+        )
+        .unwrap()
+        .expect("an enabled member needs a stall scanner");
+        assert_eq!(spawn.environment, expected_environment);
+
+        let events = |conn: &rusqlite::Connection| {
+            conn.prepare(
+                "SELECT event_id FROM agent_wake_events
+                 WHERE fleet_id=?1 AND member_id=?2 ORDER BY sequence",
+            )
+            .unwrap()
+            .query_map([fixture.fleet, fixture.member], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|row| serde_json::from_str::<Value>(&row.unwrap()).unwrap())
+            .collect::<Vec<_>>()
+        };
+        for (advance, expected_events) in [(119, 0), (1, 1), (1, 1)] {
+            clock.advance(Duration::from_secs(advance));
+            signal
+                .scan_member(&mut fixture.conn, &fixture.run, &clock)
+                .unwrap();
+            let observed = events(&fixture.conn);
+            assert_eq!(observed.len(), expected_events, "at {:?}", clock.elapsed());
+            if let [stall] = observed.as_slice() {
+                assert_eq!(stall["kind"], "stall");
+                assert_eq!(stall["receipt"], "assignment-1");
+                assert_eq!(stall["deadline_ms"], start_ms + 120_000);
+            }
+        }
+    }
+
     pub(super) mod control_service {
         use crate::runtime::service::tests::*;
         pub(crate) fn service_child_path() -> &'static str {
