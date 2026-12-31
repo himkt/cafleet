@@ -240,6 +240,60 @@ Additional Claude Code 2.1.350 trials used fresh databases and the previously au
 
 The candidate executable SHA-256 was `264bf820b91952068ce39c05e84153764ed520b39e536a03a8b78d8389cc2226`. The first candidate herdr attempt stopped during member creation because the outer driver selected the wrong multiplexer server. The recorded retry used the verified session configuration after checking that the database had no Member or message. The last two trials waited seven seconds after ready and included the exact acknowledgment command in the startup prompt. These exploratory changes prevent pooling these trials for a savings claim. The intermittent missing acknowledgments remain unresolved.
 
+### Claude Code fetch-only challenge
+
+The earlier driver referred to a command in a notification that contains only IDs and a fetch cue. In fresh trials the Member received the lookup syntax at startup. The Director sent a UTF-8 fixture containing an unpredictable value on its second line. The value was absent from both startup commands. Check the reply bytes, endpoints and status against the original database. From `again6` onward an isolated CLI shim recorded only the operation, lookup ID, database match, process timing and exit status. It rejected a mismatched database before invoking CAFleet. The trace does not identify the calling process. The Director had the same two temporary read grants for messages 1 and 3 as before.
+
+| Trial | Build | Member mode | Director given lookup syntax | tmux | herdr |
+|---|---|---|---|---|---|
+| again5 | `f92e7ce8` | auto | No | Missing at 69.74 s | Sent 13.52 s |
+| again6 | `f92e7ce8` | auto | No | Queued at 70.03 s | Queued at 70.46 s |
+| again7 | `f92e7ce8` | auto | Yes | Sent 18.60 s | Sent 13.79 s |
+| again8 | `f92e7ce8` | default | Yes | Sent 13.54 s | Sent 12.52 s |
+| again9 | `7a1bc5c7` | auto | Yes | Sent 14.05 s | Sent 13.55 s |
+
+Both `again6` cells returned the exact value to the broker. Lookup 2 succeeded, lookups 1 and 3 were absent and the Director was held at `composer_busy`. Giving the Director explicit lookup instructions through the trial's native startup prompt produced successful lookups 1, 2 and 3 and an exact sent reply in every subsequent cell. The first tmux send in `again7` failed the database check and the retry succeeded. Preserve that failure in any analysis. These exploratory trials used one observation per setting. They support making fetch instructions explicit for both roles but do not establish the cause of every timeout, production reliability or token savings.
+
+### Managed ready and assignment
+
+Build `70f65eb4` (SHA-256 `5396db3e8e8d07cb0a2d6d9ef59d85379222cdedfd516e9bf3b7948123452a11`) embedded the explicit fetch guidance. Separate native tmux trials enabled workflow, messaging and spawn plans. Each Director opened a disposable Execute document and bound separate prompt and assignment originals to a Verifier plan for task 1. The Member could learn the challenge only from the assignment.
+
+Claude Code `swap22` (auto) registered a direct ready in 4.58 s. Its receipt contained the exact original. At 6.22 s the acknowledgment settled the same claim as delivered. Assignment message 1 kept its PTY status `queued` without a reservation. Ready message 2 and the exact challenge reply 3 reached `sent`. The driver observed the reply row at 7.45 s. The independent check confirmed plan admission, claim identity and both sent rows.
+
+Codex `swap21` and `swap23` (approve-for-me) each reached a running Member with a pending assignment. Neither committed managed ready within 75 s. The first had no ready message and its later native shell check resolved the candidate executable. The second specified the executable in the task and produced ordinary ready message 2. The startup included both generic and managed ready commands. The ordinary send did not authorize direct delivery. Disabling messaging at generation 2 released the pending assignment and the original message 1 reached `sent` over the PTY with unchanged text and no duplicate ready. The PTY write establishes transport only.
+
+The startup regression at `57f24240` reproduced two executable ready commands in the managed prompt. At `bee44c8c`, each startup emits the single selected command and retains the generic launch bindings. The regression and generic identity tests passed. The release executable had SHA-256 `c8e893b1b5acfdb19c2dba78937de4f6f04853ea28d17029bd3756e0a050e087`. Fresh trials measured seconds from the Director's Member creation command. Each Member ran with the mode shown. The three timing columns record the first observed committed result for that stage.
+
+| Trial | Native Member and multiplexer | Direct ready | Assignment ACK | Exact reply row | Director delivery at inspection |
+|---|---|---|---|---|---|
+| swap24 | Codex, approve-for-me, tmux | Explicit native command after 135 s timeout | Explicit native command | Absent | Ready 2 sent |
+| swap25 | Claude Code, auto, tmux | 5.17 | 7.21 | 8.44 | Ready 2 and reply 3 queued, composer busy |
+| swap26 | OpenCode, cafleet-ask, herdr | 5.56 | 6.99 | 8.43 | Ready 2 and reply 3 sent |
+
+For each direct receipt the original assignment matched message 1. The matching claim settled once as delivered while PTY message 1 stayed queued. In `swap24`, a verified empty Member composer and the absence of a prior receipt or open interaction preceded explicit native shell submission. This proves the command path only. The single-command fix alone did not establish autonomous Codex startup.
+
+In `swap26`, the native Director saved a checkpoint at revision 2, retried the same key and read it from a fresh CLI process. Only the checkpoint event at sequence 3 followed the saved position. Disabling messaging advanced its generation to 2. A new read returned a stale checkpoint with assignment 2 and checkpoint 3 in order. Retrying the original transition returned the same result. Independent inspection found one checkpoint row and one transition, unchanged claim delivery and the same message statuses. This exercised CLI process restart and generation invalidation. The native Director remained running.
+
+Build `1978ce7d` (SHA-256 `167226cde7b0233223de3b2a75b1d387f12e9d03dd679585591342c1376ac977`) aligned the packaged Member guidance with the single-command prompt. OpenCode on herdr repeated direct ready, acknowledgment and exact reply in `swap27` at 5.53, 6.97 and 8.40 s respectively. Both outgoing messages reached `sent`.
+
+In Codex tmux `swap28`, the Member reported an unsupported ready operation before any ready receipt. On a diagnostic prompt the Member reported version 0.46.0 for both the selected CLI and the absolute candidate and classified the error as an endpoint permission failure. This is a Member report. The driver did not collect raw host errors. After a second explicit prompt requesting normal host approval where permitted, the original request ID committed a generic ready. Both explicit inputs were in `accepted`, which excludes direct assignment delivery. Assignment 1 and ready 4 reached `sent` with no direct claim. The extra inputs changed the delivery conditions, so treat this as a fallback trial. Claude Code tmux `swap29` registered the Director and enabled workflow before timing out in `composer_busy` ahead of Member creation. The fresh `swap30` retry observed an exact direct receipt at 4.73 s, a matching acknowledgment at 6.78 s and an exact reply at 8.01 s. The Director was held at inspection and messages 2 and 3 were queued.
+
+### Startup verification at `f46c1612`
+
+The updated startup requests the normal native approval process on sandbox endpoint denial when permitted. The executable SHA-256 was `ae4d443eb635797252bc08e1aa9f656b3625c2a1386e03f5f95638b7aafe94f8`. Each trial used a new database and an independent assignment challenge. The driver issued no follow-up prompts during startup.
+
+| Trial | Member | Direct ready (s) | ACK (s) | Exact reply row (s) | Ready 2 and reply 3 at inspection |
+|---|---|---:|---:|---:|---|
+| swap31 | Codex / tmux / approve-for-me | 19.24 | 29.25 | 31.92 | Sent |
+| swap32 | Claude Code / tmux / auto | 5.73 | 8.19 | 9.21 | Queued, Director held at `composer_busy` |
+| swap33 | OpenCode / herdr / cafleet-ask | 4.30 | 6.76 | 7.98 | Sent |
+
+All three Members returned the exact challenge from their assigned original. Each ready and ACK referred to the same run and direct claim. Assignment 1 remained queued in PTY accounting with a delivered claim. The fresh Codex trial establishes autonomous handshake and response under its observed conditions. It does not identify which native approval mechanism ran. The Claude result verifies broker receipt and leaves Director delivery open. Resizing the disposable tmux window from 320×48 to 360×52 without sending input left the Director held and both outgoing rows queued. Each row represents one attempt on this revision. Keep earlier failures in the record.
+
+For the same `swap25` bindings, the duplicate command including its line ending occupied 158 bytes. The trimmed startup fragment grew from 1,192 bytes at `70f65eb4` to 1,293 bytes. With unchanged role and task text the net reduction was 57 UTF-8 bytes. This comparison measures the rendered CAFleet contribution only. Model token counters and cross-provider cache effects remain unmeasured.
+
+At this revision, `mise //:test` passed 670 CAFleet tests, 18 terminal tests and three doctests. The twelve ignored entries are child fixtures. Release build, type checking, lint and documentation build passed. The startup change leaves the previously checked Lean sources and specification unchanged.
+
 ### Handover and wake observations
 
 The tmux trials at `3031a90b` used the same native versions and models as the delivery matrix. Each original launcher started a separate native successor in a second pane. The initial setup attempts (`swap1` through `swap6`) stopped before a verified transfer. The driver then isolated its multiplexer commands from the native terminal's standard input.
