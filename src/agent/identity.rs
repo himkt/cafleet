@@ -4,12 +4,13 @@ use crate::error::{CafleetError, Result};
 use crate::runtime::{ProcessIdentity, RuntimeNamespace, ensure_same_database, io_error};
 use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::socket::{self, AddressFamily, SockFlag, SockType, UnixAddr, getsockopt, sockopt};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -303,15 +304,29 @@ fn remaining(deadline: Instant) -> Result<Duration> {
         .ok_or(CafleetError::DeadlineExceeded)
 }
 
+fn wait_for_socket(stream: &UnixStream, interest: PollFlags, deadline: Instant) -> Result<()> {
+    let mut descriptors = [PollFd::new(stream.as_fd(), interest)];
+    loop {
+        let millis = remaining(deadline)?.as_nanos().div_ceil(1_000_000);
+        let timeout = PollTimeout::try_from(millis).expect("RPC budget fits poll timeout");
+        match poll(&mut descriptors, timeout) {
+            Ok(0) | Err(Errno::EINTR) => continue,
+            Ok(_) => return Ok(()),
+            Err(cause) => return Err(io_error(cause)),
+        }
+    }
+}
+
 fn read_exact(stream: &mut UnixStream, mut bytes: &mut [u8], deadline: Instant) -> Result<()> {
     while !bytes.is_empty() {
-        stream
-            .set_read_timeout(Some(remaining(deadline)?))
-            .map_err(io_error)?;
+        remaining(deadline)?;
         match stream.read(bytes) {
             Ok(0) => return Err(io_error(io::ErrorKind::UnexpectedEof)),
             Ok(count) => bytes = &mut bytes[count..],
             Err(cause) if cause.kind() == io::ErrorKind::Interrupted => continue,
+            Err(cause) if cause.kind() == io::ErrorKind::WouldBlock => {
+                wait_for_socket(stream, PollFlags::POLLIN, deadline)?;
+            }
             Err(cause) => return Err(io_error(cause)),
         }
     }
@@ -322,6 +337,7 @@ fn read_frame<T: serde::de::DeserializeOwned>(
     stream: &mut UnixStream,
     deadline: Instant,
 ) -> Result<T> {
+    stream.set_nonblocking(true).map_err(io_error)?;
     let mut size = [0; 4];
     read_exact(stream, &mut size, deadline)?;
     let size = u32::from_be_bytes(size) as usize;
@@ -342,15 +358,17 @@ fn write_frame<T: Serialize>(stream: &mut UnixStream, frame: &T, deadline: Insta
         ));
     }
     let size = u32::try_from(payload.len()).expect("RPC frame limit fits u32");
+    stream.set_nonblocking(true).map_err(io_error)?;
     for mut bytes in [&size.to_be_bytes()[..], &payload] {
         while !bytes.is_empty() {
-            stream
-                .set_write_timeout(Some(remaining(deadline)?))
-                .map_err(io_error)?;
+            remaining(deadline)?;
             match stream.write(bytes) {
                 Ok(0) => return Err(io_error(io::ErrorKind::WriteZero)),
                 Ok(count) => bytes = &bytes[count..],
                 Err(cause) if cause.kind() == io::ErrorKind::Interrupted => continue,
+                Err(cause) if cause.kind() == io::ErrorKind::WouldBlock => {
+                    wait_for_socket(stream, PollFlags::POLLOUT, deadline)?;
+                }
                 Err(cause) => return Err(io_error(cause)),
             }
         }
@@ -388,9 +406,7 @@ fn connect(path: &Path) -> Result<UnixStream> {
             ));
         }
     }
-    let stream = UnixStream::from(fd);
-    stream.set_nonblocking(false).map_err(io_error)?;
-    Ok(stream)
+    Ok(UnixStream::from(fd))
 }
 
 fn request_owner(
