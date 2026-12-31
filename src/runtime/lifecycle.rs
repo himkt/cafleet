@@ -1471,6 +1471,125 @@ mod tests {
     }
 
     #[test]
+    fn create_reviewer_can_reuse_workflow_session_after_full_review() {
+        use crate::agent::{Actor, evidence, execute, plan};
+        use crate::digest::sha256_hex;
+
+        let mut fixture = Fixture::new();
+        let director = Actor {
+            fleet_id: fixture.run.fleet_id,
+            member_id: fixture.run.director_member_id,
+            director_id: fixture.run.director_member_id,
+            generation: 1,
+            run_id: None,
+            operator: false,
+        };
+        let dispatch = |conn: &mut Connection, actor: &Actor, operation: &str, key, params| {
+            execute(
+                conn,
+                actor,
+                operation,
+                &json!({
+                    "version": 1, "request_id": key, "fleet_id": actor.fleet_id, "params": params,
+                }),
+            )
+            .unwrap()
+        };
+        for name in ["spawn-plan", "workflow"] {
+            dispatch(
+                &mut fixture.conn,
+                &director,
+                "capability",
+                name,
+                json!({"name": name, "state": "enabled", "expected_generation": 0}),
+            );
+        }
+        let path = fixture._dir.path().join("review.md");
+        let document = b"# Example\n\n**Status**: Approved\n\n## Overview\n\nExisting wording.\n";
+        std::fs::write(&path, document).unwrap();
+        let digest = sha256_hex(document);
+        let opened = dispatch(
+            &mut fixture.conn,
+            &director,
+            "workflow-open",
+            "open-review",
+            json!({
+                "kind": "create", "entry_mode": "review_only", "user_choice": "review_only",
+                "path": path, "document_condition": {"digest": digest},
+            }),
+        );
+        let workflow_id = opened["workflow_id"].as_i64().unwrap();
+        let prompt =
+            evidence::publish(&fixture.conn, &director, "prompt", "director", b"Review.").unwrap();
+        let planned = dispatch(
+            &mut fixture.conn,
+            &director,
+            "spawn-plan",
+            "plan-reviewer",
+            json!({
+                "workflow_id": workflow_id, "expected_revision": opened["revision"],
+                "role": "reviewer", "backend": "codex", "prompt_evidence_id": prompt,
+            }),
+        );
+        let plan_id = planned["plan_id"].as_i64().unwrap();
+        let prepared = plan::test_support::load(&fixture.conn, director.clone(), plan_id).unwrap();
+        let (mut member, settings) = overflow(&fixture);
+        member.managed = Some((&prepared, "sqlite:///synthetic/review.db"));
+        let (pending, result) = register_pending_run(
+            &mut fixture.conn,
+            &member,
+            &settings,
+            Instant::now() + Duration::from_secs(5),
+        );
+        result.unwrap();
+        fixture.run = pending.unwrap().run;
+        let (_artifacts, lock, _owner) = fixture.running_owner();
+        drop(lock);
+        let reviewer = Actor {
+            member_id: fixture.run.member_id,
+            run_id: Some(fixture.run.run_id),
+            ..director
+        };
+        let view = |conn: &mut Connection, revision: &Value, independent_first_review| {
+            dispatch(
+                conn,
+                &reviewer,
+                "workflow-view",
+                "reviewer-reuse",
+                json!({
+                    "workflow_id": workflow_id,
+                    "reuse": {
+                        "member_id": reviewer.member_id, "role": "reviewer", "backend": "codex",
+                        "revision": revision, "remaining_context": 100, "required_context": 100,
+                        "independent_first_review": independent_first_review,
+                    },
+                }),
+            )
+        };
+        let before = view(&mut fixture.conn, &opened["revision"], false);
+        assert_eq!(before["tasks"], json!([]));
+        assert_eq!(before["session_reuse"]["eligible"], false);
+
+        let reviewed = dispatch(
+            &mut fixture.conn,
+            &reviewer,
+            "workflow-transition",
+            "record-full-review",
+            json!({
+                "workflow_id": workflow_id, "target_id": workflow_id, "action": "record-review",
+                "expected_workflow_revision": before["revision"],
+                "expected_document_revision": digest,
+                "payload": {"coverage": "full", "outcome": "approved"},
+            }),
+        );
+        let continuation = view(&mut fixture.conn, &reviewed["revision"], false);
+        assert_eq!(continuation["tasks"], json!([]));
+        assert_eq!(continuation["session_reuse"]["eligible"], true);
+        let independent = view(&mut fixture.conn, &reviewed["revision"], true);
+        assert_eq!(independent["session_reuse"]["eligible"], false);
+    }
+
+    #[test]
     fn rejected_overflow_run_rolls_back_member_placement_and_window_ordinal() {
         use crate::db::test_support::table_snapshot;
 
