@@ -317,16 +317,10 @@ mod tests {
         .unwrap();
     }
 
-    fn advance_generation(conn: &Connection, director: &Actor) {
-        assert_eq!(
-            conn.execute(
-                "UPDATE agent_director_owners SET generation=2, drain_request=NULL,
-                 successor_session=NULL WHERE fleet_id=?1 AND generation=1",
-                [director.fleet_id],
-            )
-            .unwrap(),
-            1
-        );
+    fn commit_transfer(conn: &mut Connection, director: &Actor) {
+        let tx = conn.transaction().unwrap();
+        super::finish_drain(&tx, director, 2).unwrap();
+        tx.commit().unwrap();
     }
 
     #[test]
@@ -426,7 +420,7 @@ mod tests {
         assert_eq!(result["disposition"], "delivered");
         require_settled(&reopened, &director).unwrap();
 
-        advance_generation(&reopened, &director);
+        commit_transfer(&mut reopened, &director);
         let current_member = Actor {
             generation: 2,
             ..member
@@ -447,12 +441,24 @@ mod tests {
     #[test]
     fn submitted_wake_fences_handover_until_acknowledged_by_its_owner() {
         use crate::agent::wake::{
-            latest_pending, publish_wake, reconcile_wake, set_goal, submit_wake,
+            latest_pending, observe_assignment, publish_wake, reconcile_wake, set_goal, submit_wake,
+            tick_stall,
         };
 
         let mut fixture = Fixture::new();
         fixture.activate();
         let (director, member) = actors(&fixture);
+        let assigned_at = 10_000;
+        let deadline = assigned_at + 120_000;
+        observe_assignment(
+            &fixture.conn,
+            member.fleet_id,
+            member.member_id,
+            "assignment-1",
+            assigned_at,
+            "assigned",
+        )
+        .unwrap();
         let goal = set_goal(&fixture.conn, &member, 0, true).unwrap();
         let sequence =
             publish_wake(&fixture.conn, member.fleet_id, member.member_id, "assigned").unwrap();
@@ -484,11 +490,14 @@ mod tests {
         );
         require_settled(&reopened, &director).unwrap();
 
-        advance_generation(&reopened, &director);
+        commit_transfer(&mut reopened, &director);
+        drop(reopened);
+        let mut reopened = fixture.reopen();
         let current_member = Actor {
-            generation: 2,
+            generation: generation(&reopened, member.fleet_id).unwrap(),
             ..member.clone()
         };
+        assert_eq!(current_member.generation, 2);
         for actor in [&member, &current_member] {
             let stale = execute(
                 &mut reopened,
@@ -499,6 +508,29 @@ mod tests {
             .unwrap_err();
             assert!(stale.message().starts_with("conflict:"), "{stale}");
         }
+
+        let pending = |conn: &Connection| {
+            latest_pending(conn, current_member.fleet_id, current_member.member_id).unwrap()
+        };
+        tick_stall(&reopened, &current_member, deadline - 1).unwrap();
+        assert_eq!(pending(&reopened), None);
+        tick_stall(&reopened, &current_member, deadline).unwrap();
+        let stall_sequence = pending(&reopened).unwrap();
+        let event_id: String = reopened
+            .query_row(
+                "SELECT event_id FROM agent_wake_events WHERE sequence=?1",
+                [stall_sequence],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let stall: Value = serde_json::from_str(&event_id).unwrap();
+        assert_eq!(stall["kind"], "stall");
+        assert_eq!(stall["receipt"], "assignment-1");
+        assert_eq!(stall["last_progress_ms"], assigned_at);
+        assert_eq!(stall["deadline_ms"], deadline);
+
+        tick_stall(&reopened, &current_member, deadline + 1).unwrap();
+        assert_eq!(pending(&reopened), Some(stall_sequence));
     }
 
     #[test]
