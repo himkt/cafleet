@@ -33,3 +33,19 @@ mise //:score-native /path/to/plan.json /path/to/observations.json
 The scorer emits a deterministic JSON report with SHA-256s of the inputs, separate reports for cold and warm strata, attempt counts, per-accepted-task costs and paired off-minus-on deltas with median, range and sample count. Costs include measured work from unsuccessful attempts. The target must improve at the median and in at least 80% of planned pairs. Required zero counters, all oracles, both cache strata and the external release gates must pass before promotion. Exit 0 means the supplied plan passed, exit 1 means the report has a blocked comparison or gate, and exit 2 means input validation failed.
 
 The scorer checks the declared comparison and attestation references. Use the corresponding private originals to verify every attestation before release. Export the sanitized report through the authorized workflow.
+
+## Verify native messaging rollback
+
+Use the checked release executable and the native frontends and multiplexers under test. Choose a fresh results path inside a private directory that you control. The probe starts isolated fleets and saves the binary digest, native versions and case results there. Keep the case evidence private and export only an authorized sanitized record.
+
+Run one case per installed frontend and multiplexer pair, with a fresh results path for each case. Follow the script's `--help` for the accepted selectors. For example, to check Codex on tmux, run:
+
+```sh
+mise //:check-native-rollback -- --form notification --backend codex --mux tmux \
+  --binary /absolute/path/to/checked-release/cafleet \
+  --results /absolute/path/to/private/rollback-codex-tmux
+```
+
+The notification scenario verifies that disabling managed messaging rejects a new managed reply, preserves the original reply receipt and evidence, and allows exact generic fetch-only delivery to a replacement Member. It also verifies the original Member's runner exit event. The replacement has a new Member ID and run ID and starts a fresh native session. Use a separate same-session restart trial to validate session recovery.
+
+Apply the published role eligibility for each frontend and multiplexer. Record unmet prerequisites as blocked cells. The loopback case can exercise an OpenCode Member on tmux for generic fallback coverage. Use that result only for the tested fallback. The isolated loopback provider exercises real frontend behavior with deterministic responses. Use production-provider trials for provider-specific behavior and token measurements.

@@ -356,16 +356,6 @@ pub(crate) fn submit_wake(
     })
 }
 
-#[cfg(test)]
-fn ack_wake(
-    conn: &Connection,
-    actor: &Actor,
-    wake_id: i64,
-    goal_generation: i64,
-) -> Result<()> {
-    settle_wake(conn, actor, wake_id, goal_generation, false)
-}
-
 fn settle_wake(
     conn: &Connection,
     actor: &Actor,
@@ -981,7 +971,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        ack_wake(&reopened, &actor, wake.wake_id, active).unwrap();
+        settle_wake(&reopened, &actor, wake.wake_id, active, false).unwrap();
         assert!(
             reconcile_wake(&fixture.reopen(), &actor, active, true)
                 .unwrap()

@@ -33,6 +33,10 @@ description = "Run inline unit tests (positional args forward to the cargo test 
 description = "Score a predeclared native comparison plan and its sanitized observations"
 run = "python3 tools/score-native.py"
 
+[tasks.check-native-rollback]
+description = "Verify managed messaging rollback and generic fallback in isolated native fleets"
+run = "python3 tools/check-native-rollback.py"
+
 [tasks.proof]
 description = "Check Lean contracts and proofs"
 run = '''
