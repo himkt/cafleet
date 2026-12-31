@@ -226,7 +226,9 @@ Start the successor with `cafleet launch` on the same database in a different pa
 
 Use `wake-status` with an empty parameter object to inspect `enabled`, the goal `generation`, `active`, `pending` and `held`. Where the native integration has been verified and enabled, `wake-goal` uses `expected_generation` and `active` to change the bound goal. Optional `start: true` requests an initial continuation for an active goal. Optional `replace: true` retires the active generation when starting its replacement.
 
-`wake-status` and `wake-ack` remain available while the wake capability is disabled. Use `wake-ack` with `wake_id` and `goal_generation` for an existing wake whose consumption was verified. New admission still requires an enabled capability and the current binding. Use the native goal and resume procedure when managed wake is unavailable.
+Disabling the wake capability deactivates the fleet's active goals, advances their generations, and releases unsubmitted reservations in the same transaction. Pending events remain available for later delivery. Submitted wakes stay held until their consumption is verified. After re-enabling wake, use `wake-status` to read the current goal generation and explicitly activate the goal with `wake-goal`.
+
+`wake-status` and `wake-ack` remain available while the wake capability is disabled. Use `wake-ack` with the original `wake_id` and `goal_generation` after verifying consumption. New admission requires an enabled capability and the current binding. Use the native goal and resume procedure when managed wake is unavailable.
 
 ## Push notifications
 

@@ -170,8 +170,10 @@ fn capability(conn: &Connection, actor: &Actor, params: &Value) -> Result<Value>
     let generation = current
         .checked_add(1)
         .ok_or_else(|| fail("conflict", "generation exhausted"))?;
-    if name == "messaging" && state == "disabled" {
-        messaging::disable(conn, fleet)?;
+    match (name.as_str(), state.as_str()) {
+        ("messaging", "disabled") => messaging::disable(conn, fleet)?,
+        ("wake", "disabled") => wake::disable(conn, fleet)?,
+        _ => {}
     }
     conn.execute("INSERT INTO agent_capabilities(fleet_id,name,state,generation) VALUES(?1,?2,?3,?4)
                   ON CONFLICT(fleet_id,name) DO UPDATE SET state=excluded.state,generation=excluded.generation",

@@ -198,6 +198,28 @@ fn goal(conn: &Connection, actor: &Actor) -> Result<(i64, bool)> {
         .unwrap_or((0, false)))
 }
 
+pub(super) fn disable(conn: &Connection, fleet_id: i64) -> Result<()> {
+    let exhausted: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_wake_goals
+         WHERE fleet_id = ?1 AND active = 1 AND generation = ?2)",
+        params![fleet_id, i64::MAX],
+        |row| row.get(0),
+    )?;
+    if exhausted {
+        return Err(fail("conflict", "wake goal generation exhausted"));
+    }
+    conn.execute(
+        "UPDATE agent_wake_goals SET generation = generation + 1, active = 0
+         WHERE fleet_id = ?1 AND active = 1",
+        [fleet_id],
+    )?;
+    conn.execute(
+        "DELETE FROM agent_wake_deliveries WHERE fleet_id = ?1 AND state = 'reserved'",
+        [fleet_id],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn set_goal(
     conn: &Connection,
     actor: &Actor,
