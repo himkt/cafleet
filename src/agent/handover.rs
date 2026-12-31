@@ -458,8 +458,8 @@ mod tests {
     #[test]
     fn submitted_wake_fences_handover_until_acknowledged_by_its_owner() {
         use crate::agent::wake::{
-            latest_pending, observe_assignment, publish_wake, reconcile_wake, set_goal, submit_wake,
-            tick_stall,
+            latest_pending, observe_assignment, publish_wake, reconcile_wake, set_goal,
+            submit_wake, tick_stall,
         };
 
         let mut fixture = Fixture::new();
