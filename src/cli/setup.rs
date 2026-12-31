@@ -1381,6 +1381,21 @@ mod tests {
         db::classify_existing_schema(&url, crate::time::Deadline::new())
             .require_current()
             .unwrap();
+        let check_hook = |path: &Path, backend: &str| {
+            let config: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            let hook = &config["hooks"]["UserPromptSubmit"][0]["hooks"][0];
+            assert_eq!(hook["type"], "command", "{backend}");
+            assert_eq!(hook["timeout"], 2, "{backend}");
+            let command = hook["command"].as_str().expect("hook command is a string");
+            assert!(
+                command.ends_with(&format!(" internal-lookup {backend}")),
+                "{backend}: {command}"
+            );
+        };
+        let claude_settings = dir.path().join(".claude/settings.json");
+        check_hook(&claude_settings, "claude");
+        let claude_user_config = b"{\n  \"hooks\": {}\n}\n\n";
+        fs::write(&claude_settings, claude_user_config).unwrap();
         let skill = dir.path().join(".claude/skills/cafleet/SKILL.md");
         let original = fs::read(&skill).unwrap();
         fs::write(&skill, "obsolete").unwrap();
@@ -1397,6 +1412,20 @@ mod tests {
         assert!(output.starts_with("Database already initialized"));
         assert_eq!(output.matches("claude: installed ").count(), 1);
         assert_eq!(fs::read(skill).unwrap(), original);
+        assert_eq!(fs::read(&claude_settings).unwrap(), claude_user_config);
+
+        let codex_hooks = dir.path().join(".codex/hooks.json");
+        assert!(!codex_hooks.exists());
+        let codex_args = ["setup", "--coding-agent", "codex"];
+        let codex = setup(&path, &codex_args, false);
+        assert!(codex.status.success(), "{codex:?}");
+        check_hook(&codex_hooks, "codex");
+        let codex_user_config = b"{ \"hooks\": {} }\n\n";
+        fs::write(&codex_hooks, codex_user_config).unwrap();
+        let retry = setup(&path, &codex_args, false);
+        assert!(retry.status.success(), "{retry:?}");
+        assert_eq!(fs::read(codex_hooks).unwrap(), codex_user_config);
+        assert_eq!(fs::read(claude_settings).unwrap(), claude_user_config);
         assert!(!dir.path().join(".config/opencode").exists());
     }
 
