@@ -51,6 +51,15 @@ pub(crate) enum FleetCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Prepare the calling Director's launch for handover.
+    PrepareSuccessor {
+        /// Successor Director's coding agent.
+        #[arg(long = "coding-agent", value_enum)]
+        coding_agent: CodingAgent,
+        /// Output in JSON format.
+        #[arg(long)]
+        json: bool,
+    },
     /// List non-deleted fleets.
     List {
         #[arg(long)]
@@ -84,6 +93,19 @@ pub(crate) fn run(
             },
             json,
         ),
+        FleetCommand::PrepareSuccessor { coding_agent, json } => {
+            let session_id = prepare_successor_with(
+                conn,
+                coding_agent,
+                Rc::new(SystemRunner),
+                &SystemProcessTable,
+            )?;
+            emit(
+                json,
+                || serde_json::json!({ "successor_session_id": session_id }),
+                || format!("Successor session ID: {session_id}"),
+            )
+        }
         FleetCommand::List { json } => {
             let fleets = broker::list_fleets(conn)?;
             emit(
@@ -138,8 +160,43 @@ fn pane_context_text(context: Option<&MultiplexerContext>) -> String {
     }
 }
 
-fn refusal(body: String) -> CafleetError {
-    CafleetError::App(format!("cafleet fleet create {body}"))
+fn verify_registration_pane(
+    registration: &Registration,
+    runner: Rc<dyn CommandRunner>,
+    table: &dyn ProcessTable,
+    ancestry: &caller::Ancestry,
+    command: &str,
+) -> Result<(MuxBackend, Box<dyn Multiplexer>), CafleetError> {
+    let refusal = |body| CafleetError::App(format!("cafleet {command} {body}"));
+    let session = &registration.session;
+    let backend = MuxBackend::parse(&session.backend)?;
+    let mux = backend.for_server(&session.server, runner);
+    mux.ensure_available()?;
+    let context = &session.context;
+    let pane = &context.pane_id;
+    if mux.pane_context(pane)?.as_ref() != Some(context) {
+        return Err(refusal("pane context does not match cafleet launch"));
+    }
+    if !matches!(
+        caller::verify_pane(mux.as_ref(), table, ancestry, pane)?,
+        Verification::Verified
+    ) {
+        return Err(refusal("cannot verify cafleet launch pane"));
+    }
+    Ok((backend, mux))
+}
+
+pub(crate) fn prepare_successor_with(
+    conn: &Connection,
+    agent: CodingAgent,
+    runner: Rc<dyn CommandRunner>,
+    table: &dyn ProcessTable,
+) -> Result<String, CafleetError> {
+    let ancestry = caller::walk(table);
+    let command = "fleet prepare-successor";
+    let registration = Registration::discover_for(conn, &ancestry, table, agent, command)?;
+    verify_registration_pane(&registration, runner, table, &ancestry, command)?;
+    registration.unbound_session_id(conn)
 }
 
 /// Every external read is injected; tests call this directly.
@@ -151,21 +208,11 @@ pub(crate) fn create_with(
 ) -> Result<CreatedFleet, CafleetError> {
     let ancestry = caller::walk(table);
     let registration = Registration::discover(conn, &ancestry, table, request.agent)?;
+    let (backend, mux) =
+        verify_registration_pane(&registration, runner, table, &ancestry, "fleet create")?;
     let session = &registration.session;
-    let backend = MuxBackend::parse(&session.backend)?;
-    let mux = backend.for_server(&session.server, runner);
-    mux.ensure_available()?;
     let context = &session.context;
     let pane = &context.pane_id;
-    if mux.pane_context(pane)?.as_ref() != Some(context) {
-        return Err(refusal("pane context does not match cafleet launch".into()));
-    }
-    if !matches!(
-        caller::verify_pane(mux.as_ref(), table, &ancestry, pane)?,
-        Verification::Verified
-    ) {
-        return Err(refusal("cannot verify cafleet launch pane".into()));
-    }
     let mut binding_written = false;
     let result = broker::register_fleet(conn, request.name, |tx, fleet_id| {
         registration.require_unbound(tx)?;

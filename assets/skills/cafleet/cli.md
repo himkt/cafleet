@@ -10,6 +10,7 @@ For command authority and procedures, see [Member](SKILL.md#member) and the [Dir
 | `doctor` | Diagnose multiplexer, database and agent assets | — | yes |
 | `launch` | Run a command in an interactive PTY inside tmux or herdr | `COMMAND` after `--` | no |
 | `fleet create` | Register the calling Director atomically | — | yes |
+| `fleet prepare-successor` | Identify a verified unbound Director for handover | `--coding-agent` | yes |
 | `fleet list` | List active fleets | — | yes |
 | `fleet delete` | End a fleet's ordinary members, then deregister the fleet | `FLEET_ID` | yes |
 | `member create` | Register and spawn an independent agent | `--fleet-id` relationship | yes |
@@ -162,9 +163,12 @@ Export runs from the verified operator invocation. Use a new destination directo
 | `ready` | `workflow_id`, optional `assignment_revision` | Ready message ID, `delivery_mode`, and exact assignment text and receipt if returned directly |
 | `assignment-ack` | `ready_request_id`, `assignment_delivery_receipt_id` | Acknowledgment of the original direct receipt |
 | `inbox` | Optional `cursor` | Ordered message page with exact text or original lookup information |
+| `control-send` | `workflow_id`, `expected_revision`, `transition` set to `assign-task`, `text`, optional `evidence_id` | Message ID for the assignee in the current workflow event |
 | `reply` | `inbound_message_id`, exact `text` | Queued reply ID with recipient derived from the verified inbound sender |
 | `claim-show` | `claim_id` | Ordered original message IDs and their claim dispositions |
 | `claim-reconcile` | `claim_id`, `expected_owner_generation`, verified `native_submission_id`, ordered `items` with `message_id` and `disposition` | Updated claim dispositions after the current Director settles verified effects |
+
+With both `workflow` and `messaging` enabled, the Director can send an assignment control for the current committed transition. Use the resulting workflow revision and a stable request ID. Reference evidence already granted to the current task revision. The inbox returns `kind: "control"`, workflow and evidence references in `control`, and `lookup_message_id` for the exact text. Check the current assignment before acting. Identical ordinary text remains an ordinary message.
 
 In direct mode, acknowledge the assignment receipt from the original ready request. Reuse the original ready request ID after a lost reply. In generic mode, continue receiving through the normal broker path. Inbox reads alone do not acknowledge delivery. Use claim lookup and refer any uncertain dispositions to the Director for reconciliation. Keep the claim held until durable native evidence establishes admission or zero effect.
 
@@ -178,7 +182,7 @@ With the `spawn-plan` capability enabled, the Director uses `reuse-plan` to chec
 
 Use `event-inspect` with an inbound `message_id` to verify the exact message and its durable event association. Read `event_id`, `actionable` and the current request or reason before acting. If the result is actionable, follow the native approval procedure with the current binding. On managed ownership, include `--owner-generation GENERATION` with the inspected generation in the complete bound permission response and dispatch it from the verified operator invocation. Reinspect after a stale generation, closed request or superseded request.
 
-Use `capture` with `member_id` and an optional opaque `cursor` for incremental observations of the authorized run. Retrieve original chunk bytes through `evidence-read`. On a reset, adopt the new stream cursor and use `member capture` when you need the current visible pane. Use actual retained evidence to establish what happened before a gap.
+Use `capture` with `member_id` and an optional opaque `cursor` for incremental observations of the authorized run. Retrieve original chunk bytes through `evidence-read`. On a reset, adopt the new stream cursor and use `member capture` when you need the current visible pane. A retention gap resets the cursor to the available recording. Start a fresh read after a capability generation change. Use actual retained evidence to establish what happened before a gap.
 
 ### Repository queries
 
@@ -190,7 +194,7 @@ Use `project` with `evidence_id`, `format` (`json`, `json_lines` or `lines`), an
 
 ### Managed workflows and handover
 
-The Director opens a workflow with `workflow-open`, supplying `kind`, `entry_mode`, the absolute document `path` and `document_condition`. Use `"absent"` for a new target or `{"digest":"SHA256"}` for existing bytes. Create uses `fresh`, `resume` or `review_only`, with `user_choice` when an existing unmarked document requires a decision. Execute uses `kind: "execute"`, `entry_mode: "execute"` and `review_base` with the approved document digest.
+The Director opens a workflow with `workflow-open`, supplying `kind`, `entry_mode`, the absolute document `path` and `document_condition`. Use `"absent"` for a new target or `{"digest":"SHA256"}` for existing bytes. Create uses `fresh`, `resume` or `review_only`, with `user_choice` when an existing unmarked document requires a decision. Execute uses `kind: "execute"`, `entry_mode: "execute"` and `review_base` with the approved document digest. At Execute open, list the distinct one-based Implementation checkbox positions requiring test-first development in `tdd_tasks`. The workflow binds these positions to stable task IDs. Omit the list when no task needs that gate. A marked task requires a Tester submission and an approved test commit before Programmer assignment. Accept the task after the Programmer submits the implementation.
 
 Use `workflow-view` with `workflow_id` and optional `task_id` to obtain the authoritative revision and scoped work. Use `workflow-transition` with `workflow_id`, `action`, `target_id`, `expected_workflow_revision`, applicable `expected_task_revision` or `expected_document_revision`, and the action's `payload`. Follow the shipped [Create](../cafleet-design-doc/create.md) or [Execute](../cafleet-design-doc/execute.md) gates. Re-read current state and obtain any required decision again after a document conflict.
 
@@ -209,6 +213,8 @@ The Director uses `route-rework` with `member_id`, `role` and `finding_id` for a
 #### Checkbox task mapping
 
 Keep a task's ID with its checkbox as the checkbox moves or its wording changes. When the mapping is ambiguous, the Director uses `map-checkboxes` during Execute. Set `target_id` to the workflow ID and pass the recorded `expected_document_revision` in the transition. In the payload, supply the digest of the bytes just observed as `document_digest` and a complete `mappings` array of `ordinal` and `task_id`. Count checkbox ordinals from one within the Implementation section and map each current task to exactly one checkbox. The transition publishes the mapped IDs while preserving checkbox text and state, and clears the previous approval. Resolve a recoverable pending projection first. After publication, use `workflow-view` to confirm task identities before assigning or accepting work.
+
+Start the successor with `cafleet launch` on the same database in a different pane of the original Director window. In that unregistered native session run `cafleet fleet prepare-successor --coding-agent AGENT --database-url URL --json`. The command verifies the launch and pane and returns `successor_session_id` while leaving the existing fleet binding intact. Pass the ID to the operator.
 
 `handover` takes `successor_session_id`, `expected_owner_generation` and `operator_authorization: true` from the verified operator invocation. Set `abort: true` only to reopen the verified original session before transfer after settling outstanding effects. Keep the original pane available during drain. Resume the original handover under the retained request ID after an ambiguous reply. A committed transfer keeps the Director member ID and returns the new owner generation and receipt. Reinspect bound native requests before responding from the new generation.
 

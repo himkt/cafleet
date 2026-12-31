@@ -396,9 +396,19 @@ impl Registration {
         table: &dyn ProcessTable,
         agent: CodingAgent,
     ) -> Result<Self> {
+        Self::discover_for(conn, ancestry, table, agent, "fleet create")
+    }
+
+    pub(crate) fn discover_for(
+        conn: &Connection,
+        ancestry: &caller::Ancestry,
+        table: &dyn ProcessTable,
+        agent: CodingAgent,
+        command: &str,
+    ) -> Result<Self> {
         require_complete(ancestry)?;
         let index = wrapper(ancestry, table)?.ok_or_else(|| {
-            error("cafleet fleet create requires a verified cafleet launch session. Start the Director with cafleet launch and retry from inside it.")
+            error(format!("cafleet {command} requires a verified cafleet launch session. Start the Director with cafleet launch and retry from inside it."))
         })?;
         let pid = ancestry.entries[index].0;
         let runner =
@@ -410,7 +420,7 @@ impl Registration {
         let native = session
             .native
             .get()
-            .ok_or_else(|| error("cafleet launch is still starting; retry fleet create"))?;
+            .ok_or_else(|| error(format!("cafleet launch is still starting; retry {command}")))?;
         ensure(
             session.agent == agent.name(),
             "coding agent does not match cafleet launch",
@@ -425,7 +435,7 @@ impl Registration {
         };
         if let Some(shared) = caller::shared_server(&outer) {
             return Err(error(format!(
-                "cafleet fleet create {}",
+                "cafleet {command} {}",
                 caller::shared_server_message(&shared)
             )));
         }
@@ -454,6 +464,11 @@ impl Registration {
             )));
         }
         Ok(())
+    }
+
+    pub(crate) fn unbound_session_id(self, conn: &Connection) -> Result<String> {
+        self.require_unbound(conn)?;
+        Ok(self.session.id)
     }
 
     pub(crate) fn bind(&self, conn: &Connection, fleet_id: i64) -> Result<()> {
