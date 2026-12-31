@@ -671,6 +671,11 @@ function wakeRpc(args, state) {
       } else {
         data = {enabled: state.mode === "enabled", generation: state.generation,
                 active: state.active, held: state.held, pending: state.pending}
+        if (input.delivery) {
+          data.acknowledged = state.acknowledged.some(delivery =>
+            delivery.wake_id === input.delivery.wake_id &&
+            delivery.goal_generation === input.delivery.goal_generation)
+        }
       }
       break
     case "wake-goal":
@@ -692,6 +697,7 @@ function wakeRpc(args, state) {
     case "wake-ack":
       assert.equal(input.wake_id, 1)
       state.pending = state.held = false
+      state.acknowledged.push(input)
       data = {acknowledged: true}
       break
     default:
@@ -706,7 +712,8 @@ async function directorWakeHost(t, mode, fixture = mode) {
     CAFLEET_WAKE_DATABASE_URL: "sqlite:///director-wake.db",
     CAFLEET_WAKE_SIGNAL: signal,
   }
-  const state = {mode, generation: 0, active: false, held: false, pending: false, requests: []}
+  const state = {mode, generation: 0, active: false, held: false, pending: false,
+                 acknowledged: [], requests: []}
   globalThis.cafleetWakeFixture = args => wakeRpc(args, state)
   const original = Object.fromEntries(Object.keys(environment).map(key => [key, process.env[key]]))
   Object.assign(process.env, environment)
@@ -723,6 +730,10 @@ async function directorWakeHost(t, mode, fixture = mode) {
     ...h,
     state: () => state,
     disable() { state.mode = "disabled" },
+    acknowledgeExternally(delivery) {
+      state.pending = state.held = false
+      state.acknowledged.push(delivery)
+    },
   }
 }
 
@@ -775,6 +786,33 @@ test("a disabled Director wake stays held until its matching native completion",
   assert.equal(h.state().held, false)
   assert.equal(h.items.length, 2)
   assert.equal(h.items[1].metadata.cafleetWake, undefined)
+})
+
+test("a disabled Director wake falls back after matching external acknowledgment", async t => {
+  t.mock.method(console, "warn", () => {})
+  const h = await directorWakeHost(t, "enabled", "external-ack")
+  await h.command("finish the externally acknowledged Director wake")
+  const wake = h.items[0]
+  const delivery = wake.metadata.cafleetWake
+  h.disable()
+  h.acknowledgeExternally({ ...delivery, goal_generation: delivery.goal_generation + 1 })
+  assert.equal(h.state().held, false)
+
+  for (const event of [{messageID: "unrelated"}, {}]) {
+    assert.equal(await h.inContext(wake), 1)
+    await h.emit("session.execution.succeeded", event)
+    assert.equal(h.items.length, 1)
+  }
+
+  const beforeAcknowledgment = h.state().requests.length
+  h.acknowledgeExternally(delivery)
+  await h.emit("session.execution.succeeded")
+  assert.equal(h.items.length, 2)
+  assert.equal(h.items[1].metadata.cafleetWake, undefined)
+  assert.deepEqual(h.state().requests.filter(({operation}) => operation === "wake-ack"), [])
+  const reconciliation = h.state().requests.slice(beforeAcknowledgment)
+    .find(({operation, input}) => operation === "wake-status" && input.delivery)
+  assert.deepEqual(reconciliation?.input, {delivery})
 })
 
 function checkPersisted(diagnostic, goal) {

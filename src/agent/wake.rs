@@ -1074,11 +1074,41 @@ mod tests {
         assert_eq!(disabled["enabled"], false);
         assert_eq!(disabled["pending"], true);
         assert_eq!(disabled["held"], true);
-        let ack = dispatch(&mut conn, &actor, "wake-ack", "ack", delivery);
+        let delivery_status = |conn: &mut Connection, observer: &Actor, binding: &Value| {
+            dispatch(
+                conn,
+                observer,
+                "wake-status",
+                "delivery-status",
+                json!({"delivery": binding}),
+            )["acknowledged"]
+                .as_bool()
+                .expect("wake-status reports acknowledgment for a requested delivery")
+        };
+        assert!(!delivery_status(&mut conn, &actor, &delivery));
+        let ack = dispatch(&mut conn, &actor, "wake-ack", "ack", delivery.clone());
         assert_eq!(ack["acknowledged"], true);
-        let acknowledged = status(&mut conn);
+        let acknowledged = dispatch(
+            &mut conn,
+            &actor,
+            "wake-status",
+            "delivery-status",
+            json!({"delivery": delivery}),
+        );
         assert_eq!(acknowledged["pending"], false);
         assert_eq!(acknowledged["held"], false);
+        assert_eq!(acknowledged["acknowledged"], true);
+        assert!(!delivery_status(&mut conn, &director, &delivery));
+        assert!(!delivery_status(
+            &mut conn,
+            &actor,
+            &json!({"wake_id": delivery["wake_id"], "goal_generation": active}),
+        ));
+        assert!(!delivery_status(
+            &mut conn,
+            &actor,
+            &json!({"wake_id": reserved["wake"]["wake_id"], "goal_generation": resumed}),
+        ));
     }
 
     #[test]
