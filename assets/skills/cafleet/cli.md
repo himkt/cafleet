@@ -74,7 +74,7 @@ Active rows appear in ascending `member_id` order with `member_id,name,kind,plac
 
 Use recorded broker invocations with a trailing `--database-url URL` to match the scoped Codex and OpenCode grants. Claude members receive a broker group grant at spawn. Recommended Claude host grants use the individual `Bash(cafleet message send *)` and `Bash(cafleet message show *)` prefixes. A leading URL follows normal host review unless a separate grant matches that exact URL and verb. `launch` and Director-only commands follow normal host policy. An operator may keep `Bash(cafleet member prompt *)`, `Bash(cafleet member exec *)` and `Bash(cafleet member press *)` under ask to confirm each Director pane-input dispatch; ask outranks allow.
 
-Managed operations also follow native shell policy. The [Codex rules](../../presets/codex/cafleet.rules) and [OpenCode presets](../../presets/opencode/) grant individual session-bound member operations. Put the database selector after the operation. Use the host's normal policy for other operations, including Director-only and operator actions. Endpoint authorization checks still apply to every granted command.
+Managed operations also follow native shell policy. Managed members may run only enabled, role-bound calls supplied by their startup or workflow, including `ready` and `assignment-ack`. The [Codex rules](../../presets/codex/cafleet.rules) and [OpenCode presets](../../presets/opencode/) grant individual session-bound member operations. Put the database selector after the operation. Use the host's normal policy for other operations, including Director-only and operator actions. Endpoint authorization checks still apply to every granted command.
 
 ## Text bodies
 
@@ -170,7 +170,7 @@ Export runs from the verified operator invocation. Use a new destination directo
 
 With both `workflow` and `messaging` enabled, the Director can send an assignment control for the current committed transition. Use the resulting workflow revision and a stable request ID. Reference evidence already granted to the current task revision. The inbox returns `kind: "control"`, workflow and evidence references in `control`, and `lookup_message_id` for the exact text. Check the current assignment before acting. Identical ordinary text remains an ordinary message.
 
-In direct mode, acknowledge the assignment receipt from the original ready request. Reuse the original ready request ID after a lost reply. In generic mode, continue receiving through the normal broker path. Inbox reads alone do not acknowledge delivery. Use claim lookup and refer any uncertain dispositions to the Director for reconciliation. Keep the claim held until durable native evidence establishes admission or zero effect.
+Startup supplies one ready command. Reuse the original managed ready request ID after a lost reply. In direct mode, acknowledge the assignment receipt from that request. A generic delivery result completes the handshake and leaves assignment delivery on the normal broker path. For unsupported managed ready before admission, follow [Member fallback](SKILL.md#member). Inbox reads alone do not acknowledge delivery. Use claim lookup and refer any uncertain dispositions to the Director for reconciliation. Keep the claim held until durable native evidence establishes admission or zero effect.
 
 ### Managed startup
 
