@@ -213,6 +213,17 @@ pub(crate) fn handle(
         HandoverSessions::verify_original(conn, actor.fleet_id)?;
         actor.generation
     };
+    finish_drain(conn, actor, next)?;
+    Ok(json!({
+        "director_member_id": actor.director_id,
+        "generation": next,
+        "receipt_id": request_id,
+        "last_uncertain_message_id": last_uncertain_message_id,
+        "disposition": if request.abort { "aborted" } else { "transferred" }
+    }))
+}
+
+fn finish_drain(conn: &Connection, actor: &Actor, next: i64) -> Result<()> {
     let changed = conn.execute(
         "UPDATE agent_director_owners SET generation=?2, drain_request=NULL, successor_session=NULL
          WHERE fleet_id=?1 AND generation=?3 AND drain_request IS NOT NULL",
@@ -224,13 +235,19 @@ pub(crate) fn handle(
             "Director ownership changed during handover",
         ));
     }
-    Ok(json!({
-        "director_member_id": actor.director_id,
-        "generation": next,
-        "receipt_id": request_id,
-        "last_uncertain_message_id": last_uncertain_message_id,
-        "disposition": if request.abort { "aborted" } else { "transferred" }
-    }))
+    if next != actor.generation {
+        conn.execute(
+            "UPDATE agent_wake_stalls AS stall SET owner_generation=?2
+             WHERE stall.fleet_id=?1 AND stall.owner_generation=?3
+               AND EXISTS (
+                 SELECT 1 FROM member_runs AS run
+                 WHERE run.run_id=stall.run_key AND run.fleet_id=stall.fleet_id
+                   AND run.member_id=stall.member_id AND run.status IN ('running','degraded')
+               )",
+            params![actor.fleet_id, next, actor.generation],
+        )?;
+    }
+    Ok(())
 }
 
 fn require_settled(conn: &Connection, actor: &Actor) -> Result<()> {
