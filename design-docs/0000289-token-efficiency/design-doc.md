@@ -1,8 +1,8 @@
 # Token Efficiency with Functional Parity
 
-**Status**: Approved
+**Status**: In Progress
 
-**Progress**: 0/18 tasks complete
+**Progress**: 7/18 tasks complete
 
 **Last Updated**: 2026-12-31
 
@@ -172,18 +172,41 @@ For each matrix cell, create one reproducible manifest per build and configurati
 
 ---
 
+## Verification record, 2026-12-31
+
+The local implementation uses CAFleet 0.46.0 for its separate schema. Keep the installed runtime and old databases on their matching versions. The experimental operations require authenticated sessions and fleet capability selection. No automatic lookup backend or savings claim has qualified for promotion.
+
+The baseline at `7a1bc5c7` and candidate at `2a06696a` each ran isolated setup and wrapped startup on the following hosts. The candidate binary SHA-256 was `f58893e4c858baa05aa8b9828dfe049c15fd7928157e1595921961ece7e82707`. The observations cover process startup and database selection. Every disposable database had zero fleet, member and message rows at the registration check.
+
+| Native executable | tmux 3.8 | herdr 0.9.5 |
+|---|---|---|
+| Codex 0.178.0 | Wrapped, 80×23 | Wrapped, 54×23 |
+| Claude Code 2.1.350 | Wrapped, 80×23 | Wrapped, 54×23 |
+| OpenCode 2.5.1, `opencode-go/gpt-6-luna` | Wrapped, 80×23 | Wrapped, 54×23 |
+
+Use fresh, authorized native authentication to continue registration and delivery. The isolated startup trials ended after the process checks. Authenticated turns, acceptance of permission responses, handover, capture continuity across owners, rollback, paired task costs and hook correlation remain open. Keep ordinary PTY delivery and exact message lookup. The paired scorer in [tools](../../tools/README.md) passed synthetic threshold and required-zero checks. There are no measured native task pairs.
+
+After the startup trial, `f045e52d` added evidence retirement and Create publication tests. `44782587` included bound permission commands in managed event inspection. Repeat the native matrix on the release candidate, including the final permission change. The following results cover the local implementation through `44782587`.
+
+- `mise //:test` ran 652 CAFleet tests, 18 terminal tests and 3 doctests successfully. The 12 ignored entries are child-process fixtures. The final run used two test threads after temporary process-start failures under concurrent builds.
+- `mise //:typecheck`, `mise //:lint`, `mise //:proof` and `mise //docs:build` passed. Lean rejected all four mutations.
+- Full and stripped `mise //:build` outputs produced matching schemas and installed assets in isolated homes. The executable configuration pointed to each build's own binary. The historical database remained readable with its matching build, and candidate rejection preserved the database, WAL and SHM bytes.
+- Local cross-builds produced executable archives and Homebrew bottles for macOS arm64 and Linux musl x86-64 and arm64. Archive members and executable hashes matched the local builds. This checks packaging on the development host. Clean release CI and native acceptance remain separate gates.
+
 ## Implementation
 
 ### Step 1: Establish the baseline, authority and evidence
 
+COMMENT(verifier): Verification gap. The wrapped baseline reached all six isolated panes. Codex tmux is held at login, and the isolated databases had no registrations or delivery rows at the initial check. Complete fresh native authentication in the authorized disposable configurations, then register and run the probes recorded in `.native-evidence.md`.
+
 - [ ] Build and record the isolated `7a1bc5c7` baseline on the real native matrix. Define controlled measurements, per-switch on/off pairs and observable parity oracles. <!-- completed: -->
-- [ ] Implement versioned agent envelopes, owner-bound authority, capability switches and fleet-private evidence publication, reads, authorized export and cleanup. Test cross-fleet denial, expiry, open reads at teardown, orphaned publication and integrity failures. Update `SPEC.md`, affected Lean contracts and shipped authorization instructions as each operation lands. <!-- completed: -->
-- [ ] Implement revision and outbox primitives, task identities and document projection before dependent operations. Test conflicts, publication crashes and external edits. <!-- completed: -->
+- [x] Implement versioned agent envelopes, owner-bound authority, capability switches and fleet-private evidence publication, reads, authorized export and cleanup. Test cross-fleet denial, expiry, open reads at teardown, orphaned publication and integrity failures. Update `SPEC.md`, affected Lean contracts and shipped authorization instructions as each operation lands. <!-- completed: 2026-12-31T19:28 -->
+- [x] Implement revision and outbox primitives, task identities and document projection before dependent operations. Test conflicts, publication crashes and external edits. <!-- completed: 2026-12-31T19:28 -->
 
 ### Step 2: Compile and audit role startup
 
-- [ ] Implement the fragment manifest and managed startup compiler alongside generic literal spawn. Verify essential instructions and deferred references, exact binding expansion and compatible embedded/installable assets. <!-- completed: -->
-- [ ] Implement Rust launch resolution and audit with the existing backend adapters. Exercise role/backend/model/effort matrices, custom explicit models, malformed or ambiguous requests and launch compensation. <!-- completed: -->
+- [x] Implement the fragment manifest and managed startup compiler alongside generic literal spawn. Verify essential instructions and deferred references, exact binding expansion and compatible embedded/installable assets. <!-- completed: 2026-12-31T19:28 -->
+- [x] Implement Rust launch resolution and audit with the existing backend adapters. Exercise role/backend/model/effort matrices, custom explicit models, malformed or ambiguous requests and launch compensation. <!-- completed: 2026-12-31T19:28 -->
 
 ### Step 3: Accelerate broker handling and event-driven wakeup
 
@@ -191,10 +214,12 @@ For each matrix cell, create one reproducible manifest per build and configurati
 - [ ] Implement and verify available pre-model adapters. Exercise acceptance, known no-effect fallback, ambiguous handoff, restart, forged references and fetch-only PTY boundaries on real native sessions. Keep each adapter behind its capability switch pending Step 7. <!-- completed: -->
 - [ ] Implement event-driven wait, OpenCode goal integration, stall episodes and bound command outcomes. Verify idle, user interruption, stale generations, blocked frontend and completion/refusal evidence across native paths. <!-- completed: -->
 
+COMMENT(programmer): Native acceptance still needs a correlated completion event and a verified pre-submission generation fence on the pinned OpenCode build. The authenticated fixed-command probe is available for disposable-session acceptance. See the wake lane integration note for the exact invocation and expected outcome.
+
 ### Step 4: Add progressive context and review evidence
 
-- [ ] Implement repository snapshots, query and symbol ranges, unchanged/delta views and full evidence retrieval. Exercise staged, unstaged, untracked and cumulative change evidence, unsupported syntax, concurrent edits and large structured output. <!-- completed: -->
-- [ ] Add review scope calculation, check evidence keys, progressive failure diagnostics and generated handoffs. Validate full first review, scope expansion and fresh-check behavior for stale or incomplete evidence. <!-- completed: -->
+- [x] Implement repository snapshots, query and symbol ranges, unchanged/delta views and full evidence retrieval. Exercise staged, unstaged, untracked and cumulative change evidence, unsupported syntax, concurrent edits and large structured output. <!-- completed: 2026-12-31T19:28 -->
+- [x] Add review scope calculation, check evidence keys, progressive failure diagnostics and generated handoffs. Validate full first review, scope expansion and fresh-check behavior for stale or incomplete evidence. <!-- completed: 2026-12-31T19:28 -->
 
 ### Step 5: Persist the managed workflows and resume state
 
@@ -203,7 +228,7 @@ For each matrix cell, create one reproducible manifest per build and configurati
 
 ### Step 6: Compact agent operations and capture
 
-- [ ] Implement explicit agent output, bound implicit identity and reply, and combined verified event inspection. Verify legacy output, mismatched identity, stale inspection, permission races and reporting on isolated databases. <!-- completed: -->
+- [x] Implement explicit agent output, bound implicit identity and reply, and combined verified event inspection. Verify legacy output, mismatched identity, stale inspection, permission races and reporting on isolated databases. <!-- completed: 2026-12-31T19:28 -->
 - [ ] Add incremental capture with discontinuity detection and full evidence recovery. Verify append, resize, redraw, retention boundaries and owner changes. <!-- completed: -->
 
 ### Step 7: Complete native validation and promote proven capabilities
