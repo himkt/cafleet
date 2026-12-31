@@ -2,7 +2,7 @@
 
 **Status**: In Progress
 
-**Progress**: 8/18 tasks complete
+**Progress**: 11/18 tasks complete
 
 **Last Updated**: 2026-12-31
 
@@ -206,11 +206,15 @@ Earlier attempts encountered a long socket path, a narrow composer, a nested lau
 
 ### Output size and rollback
 
-In each candidate cell with a sent acknowledgment, submitting `agent reply 1 probe-response --request-id local-response` twice produced one receipt and one sent message 4. Disabling `messaging` advanced the generation to 2, preserved the receipt and allowed the ordinary broker to send `native-289-rollback` as message 5. This covered live disable and generic delivery. Restart, in-flight recovery and handover remain open.
+In each candidate cell with a sent acknowledgment, submitting `agent reply 1 probe-response --request-id local-response` twice produced one receipt and one sent message 4. Disabling `messaging` advanced the generation to 2, preserved the receipt and allowed the ordinary broker to send `native-289-rollback` as message 5. This covered live disable and generic delivery. These delivery trials ended before restart. The later handover trials used separate databases.
 
 Before disable, compare two `message show ID --json` calls for IDs 1 and 3 with one `agent inbox` call on the same Director. Verify ordered message IDs, both endpoints, null event IDs and exact bodies. Count stdout including line endings. In each of the four eligible trials, five alternating comparisons returned 479 bytes and characters across the two lookups and 369 for the inbox, a 23.0% reduction for these two short messages. The compact projection omits full history metadata. Median elapsed milliseconds including process startup were 18.5 to 12.4 for Codex tmux, 18.8 to 23.4 for Codex herdr, 18.6 to 21.9 for OpenCode tmux and 19.9 to 25.0 for OpenCode herdr. The output reduction came with higher median latency in three cells.
 
 This repeated read of a fixed inbox measures CLI output only. Provider token counts and dedicated fetch calls were unavailable. No capability qualifies for promotion. The paired scorer in [tools](../../tools/README.md) passed synthetic threshold and required-zero checks. Full cold and warm task pairs, native hook correlation, the remaining permission and recovery scenarios and independent review remain open.
+
+### Pre-model lookup eligibility
+
+The version-pinned hook review found no configuration with a verified association between a private CAFleet handoff, an actual native submission and acceptance on that same turn. The Codex `UserPromptSubmit` candidate has a turn identifier but lacks verified linkage to the launcher handoff. Claude Code's `UserPromptSubmit` session identity cannot distinguish identical submissions. The OpenCode session context transform lacks a verified handoff-to-submission association and matching acceptance record. The delivery ledger tests exercise ordered claims, bound observations, replay and ambiguous dispositions. The adapters remain unqualified. Ordinary messages retain the fetch-only PTY route.
 
 ### Local checks
 
@@ -218,6 +222,44 @@ This repeated read of a fixed inbox measures CLI output only. Provider token cou
 - `mise //:typecheck`, `mise //:lint`, `mise //:proof` and `mise //docs:build` passed. Lean rejected all four mutations.
 - Full and stripped `mise //:build` outputs produced matching schemas and installed assets in isolated homes. The executable configuration pointed to each build's own binary. The historical database remained readable with its matching build, and candidate rejection preserved the database, WAL and SHM bytes.
 - Local cross-builds produced executable archives and Homebrew bottles for macOS arm64 and Linux musl x86-64 and arm64. Archive members and executable hashes matched the local builds. This checks packaging on the development host. Clean release CI and native acceptance remain separate gates.
+
+### Follow-up verification at `3031a90b`
+
+The second implementation pass added typed assignment controls, an explicit Execute test-first task set, assignment-scoped blocker recovery, retained capture recovery and transactional broker notifications. The new assignment tests compare an ordinary message and a control with identical text, check the grant and both capability switches and replay after reopening SQLite. The workflow tests cover the path to finalization, including rejection of incomplete scope and a changed worktree. Capture tests cover split redraws, missing sequences, expired chunks and owner and capability changes. Reopened handover fixtures cover drain, abort, replay and stale writes.
+
+`mise //:test` passed 666 CAFleet tests, 18 terminal tests and 3 doctests with 12 ignored child fixtures. The type, lint, release build and documentation checks passed. `mise //:proof` passed including all four mutation rejections.
+
+Additional Claude Code 2.1.350 trials used fresh databases and the previously authorized empty work directories. The Director had temporary permission for the exact `message show` commands for IDs 1 and 3 in each disposable database. Member mode was `auto` through `again3` and `default` in `again4`. The following trials all reached exact ready and fixture delivery. Elapsed seconds run from Member creation through the reply or timeout.
+
+| Trial | Build | tmux 3.8 | herdr 0.9.5 |
+|---|---|---|---|
+| again1 | `7a1bc5c7` | Sent 15.51 | Missing 63.80 |
+| again2 | `3031a90b` | Missing 63.56 | Sent 11.92 |
+| again3 | `3031a90b` | Missing 70.30 | Sent 17.95 |
+| again4 | `3031a90b` | Missing 69.88 | Missing 69.64 |
+
+The candidate executable SHA-256 was `264bf820b91952068ce39c05e84153764ed520b39e536a03a8b78d8389cc2226`. The first candidate herdr attempt stopped during member creation because the outer driver selected the wrong multiplexer server. The recorded retry used the verified session configuration after checking that the database had no Member or message. The last two trials waited seven seconds after ready and included the exact acknowledgment command in the startup prompt. These exploratory changes prevent pooling these trials for a savings claim. The intermittent missing acknowledgments remain unresolved.
+
+### Handover and wake observations
+
+The tmux trials at `3031a90b` used the same native versions and models as the delivery matrix. Each original launcher started a separate native successor in a second pane. The initial setup attempts (`swap1` through `swap6`) stopped before a verified transfer. The driver then isolated its multiplexer commands from the native terminal's standard input.
+
+Claude Code (`swap7`), Codex (`swap8`) and OpenCode (`swap9`) each retained Director member 1, advanced the owner generation to 2 and replayed the same `swap-1` result with one receipt. A new request for generation 1 returned a conflict. Only the successor committed a capability change. The independent check compared the driver trace with the fleet owner and receipt rows.
+
+- In `swap8`, Codex Member 2 received exec input 1. The fixed `wake-probe` wrapper returned exit code 0, no signal and empty output for `/usr/bin/true`. A second request returned the same result. The database held one command outcome and one unacknowledged event. The initial driver expected a final disposition immediately and resumed after checking the accepted input state.
+- In `swap9`, the OpenCode Director's idle goal produced no wake event during a 150-second window. The driver exercised goal replacement, reservation, pause and resume. A fresh reservation at generation 5 preceded the final pause at generation 6. The event remained unacknowledged. These native CLI operations establish the durable goal transitions. Provider idle-call counts, native submission fencing and correlated consumption remain unverified.
+
+At `f92e7ce8`, the handover drain includes unresolved input, unsettled fleet claims and submitted wakes. The current generation can acknowledge delivered work during drain. The transfer carries outstanding stall deadlines for live runs. Every enabled Member runner scans its deadlines and OpenCode receives the native signal environment. The focused tests cover the deadline at 119, 120 and 121 seconds, replay after reopening SQLite and the original deadline after owner transfer. `mise //:test` passed 670 CAFleet tests, 18 terminal tests and 3 doctests with 12 ignored child fixtures. Type checking, lint and release build passed.
+
+Codex tmux trial `swap10` used release SHA-256 `ddaba679fd6201f913454b7bda389e81668a0ccccf66920c2ab76dc6df8de9fd`. The Director opened a disposable Execute workflow and assigned task 1 to Member 2 at task revision 2. Transfer preserved receipt `task:1:2` and its original deadline. The driver launched concurrent requests for separate capability writes in the old and new Director panes. Only the successor committed. The database records the winner but has no timing evidence for overlap inside the two commands. The host observed a single stall at sequence 2, 522 ms after the original 120-second deadline. Five further seconds produced no duplicate. The successor then disabled wake at capability generation 2. The observation covers event publication and disable. It does not count native model turns.
+
+### Operator response trials
+
+The `f92e7ce8` tmux trials used the verified original launcher and a separate successor. Codex `swap13` timed out preparing the successor. After a longer startup wait, `swap14` and `swap15` transferred ownership and started a Codex Member with `on-request` and `workspace-write`. The first request named `/usr/bin/true` and the second used a disposable no-op script in the same form as the recorded permission fixture. Neither produced an open permission interaction with a bound event within 100 seconds. Runner probes reported no detection gaps and an empty composer. The observations establish neither a permission decision nor a command outcome.
+
+With Claude Code, `swap16` reached the new owner but stayed in `held / composer_busy` before Member creation. A separate trial, `swap17`, omitted the competing capability commands and used a Claude Code `default` Member. Native interaction 1 opened on run 1. The broker associated event 1 with sent message 1. Inspection issued a generation-2 denial command. The original detached frontend did not exit before the operator prompt deadline. No permission response was attempted.
+
+Trial `swap18` used the same fixture and verified the detached original before closing that frontend. The original launcher reached a manual operator prompt after the transfer, with a current generation-2 denial command for the open request. A completed operator response requires independent observation of submission and the resulting native decision.
 
 ## Implementation
 
@@ -234,7 +276,7 @@ This repeated read of a fixed inbox measures CLI output only. Provider token cou
 
 ### Step 3: Accelerate broker handling and event-driven wakeup
 
-- [ ] Add atomic ready/assignment, verified batch inbox, typed control, compact receipts and artifact references. Verify transaction idempotency, database/recipient fencing, body fidelity, ordering and exact retrieval under contention and restart. <!-- completed: -->
+- [x] Add atomic ready/assignment, verified batch inbox, typed control, compact receipts and artifact references. Verify transaction idempotency, database/recipient fencing, body fidelity, ordering and exact retrieval under contention and restart. <!-- completed: 2026-12-31T20:19 -->
 - [ ] Implement and verify available pre-model adapters. Exercise acceptance, known no-effect fallback, ambiguous handoff, restart, forged references and fetch-only PTY boundaries on real native sessions. Keep each adapter behind its capability switch pending Step 7. <!-- completed: -->
 - [ ] Implement event-driven wait, OpenCode goal integration, stall episodes and bound command outcomes. Verify idle, user interruption, stale generations, blocked frontend and completion/refusal evidence across native paths. <!-- completed: -->
 
@@ -247,13 +289,13 @@ COMMENT(programmer): Native acceptance still needs a correlated completion event
 
 ### Step 5: Persist the managed workflows and resume state
 
-- [ ] Integrate the Create and Execute transition contracts with the revision primitives, role views, marker handling and shipped review rules. Exercise an annotated Approved document in Resume, review-only on an existing document, and an authorized fresh rewrite that preserves prior bytes through clarification and rejects a changed digest. Verify TDD gates, findings, rework, blocked recovery, invalidation and finalization. <!-- completed: -->
+- [x] Integrate the Create and Execute transition contracts with the revision primitives, role views, marker handling and shipped review rules. Exercise an annotated Approved document in Resume, review-only on an existing document, and an authorized fresh rewrite that preserves prior bytes through clarification and rejects a changed digest. Verify TDD gates, findings, rework, blocked recovery, invalidation and finalization. <!-- completed: 2026-12-31T20:19 -->
 - [ ] Add Director checkpoints, fenced handover, session reuse eligibility and stable instruction prefixes. Verify replay after compaction and restart, concurrent old/new commands, interrupted handover, native-state reconciliation and independent reviewer isolation. <!-- completed: -->
 
 ### Step 6: Compact agent operations and capture
 
 - [x] Implement explicit agent output, bound implicit identity and reply, and combined verified event inspection. Verify legacy output, mismatched identity, stale inspection, permission races and reporting on isolated databases. <!-- completed: 2026-12-31T19:28 -->
-- [ ] Add incremental capture with discontinuity detection and full evidence recovery. Verify append, resize, redraw, retention boundaries and owner changes. <!-- completed: -->
+- [x] Add incremental capture with discontinuity detection and full evidence recovery. Verify append, resize, redraw, retention boundaries and owner changes. <!-- completed: 2026-12-31T20:19 -->
 
 ### Step 7: Complete native validation and promote proven capabilities
 
