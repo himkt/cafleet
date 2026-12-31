@@ -2,7 +2,7 @@
 
 **Status**: In Progress
 
-**Progress**: 11/18 tasks complete
+**Progress**: 12/18 tasks complete
 
 **Last Updated**: 2026-12-31
 
@@ -294,6 +294,48 @@ For the same `swap25` bindings, the duplicate command including its line ending 
 
 At this revision, `mise //:test` passed 670 CAFleet tests, 18 terminal tests and three doctests. The twelve ignored entries are child fixtures. Release build, type checking, lint and documentation build passed. The startup change leaves the previously checked Lean sources and specification unchanged.
 
+### Structured result projection and measured input
+
+In `swap36` at `f46c1612`, an authenticated Codex Director published a synthetic JSON report to private evidence. Cases 1 through 24 each carry `case`, `status` and 86 samples computed as `(case * 41 + j * 67) % 9997` for zero-based index `j`. Only cases 4, 11 and 19 have status `failed`. The Director compared the full `evidence-read` response with `repo-query` using `kind=project`, `format=json` and fields `case,status`. The compact response preserved all ordered cases and statuses and the evidence ID. Disabling the query capability still allowed exact retrieval of all 2,064 samples. The two stdout payloads measured 11,688 and 1,600 bytes, an 86.3% reduction.
+
+After one exploratory pair per CLI, the measurement plan fixed five pairs per CLI, alternating which payload went first, starting with the full response. Each invocation in an empty working directory received the identical instruction followed by a newline and one complete response. The instruction was “Read the synthetic test data in this prompt only. Use no tools or files. Return ONLY the case numbers whose status is failed, in increasing order, joined by commas without spaces.” The full response SHA-256 was `3c6660a8764dab16c070e2737a74365b55f9e5d627049215e070e0bfed492bc9` and the projection SHA-256 was `2479033342d359de8fe32f4dcd290f6278e5b1abbf924b2900b4247bc163f41d`.
+
+The primary metric was gross input. All 30 measured invocations returned exactly `4,11,19` with one usage record each. All 15 pairs saved gross input. The table gives arm medians and paired savings as the median with the observed range. Time includes CLI startup.
+
+| Native CLI and model | Gross full → projected | Gross saved in every pair | Uncached saved | Output full → projected | Seconds saved |
+|---|---:|---:|---:|---:|---:|
+| Codex `exec --ephemeral`, `gpt-6.2-sol` | 25,551 → 19,563 | 5,988 (23.4%) | 5,988 [5,988, 13,156] | 9 → 9 | 0.949 [0.115, 1.923] |
+| Claude Code `--print --tools "" --no-session-persistence`, `sonnet` | 15,195 → 9,143 | 6,052 (39.8%) | 0 [0, 12,551] | 7 → 7 | 0.033 [−0.184, 0.465] |
+| OpenCode `run --standalone --archived`, `opencode-go/gpt-6-luna` | 17,624 → 11,636 | 5,988 (34.0%) | 5,988 [5,988, 5,988] | 9 → 9 | 0.055 [−0.325, 0.106] |
+
+Codex reports cached input within input tokens. For the other clients gross includes input, cache creation and cache reads. Uncached input subtracts cache reads. Claude reported just two uncached input tokens at the median in each arm. The measurement observes cache usage without controlling cold and warm strata. The retained counters cannot independently establish tool activity. These results cover a single extraction from fixed response bytes. Full workflow cost, startup, fetch calls and release qualification require separate evidence.
+
+### Reuse, rollback and recovery at `fd9d1092`
+
+The production binary SHA-256 was `1266834a4f803facbe78077a453a1dceecc4374df7b0ae972036e5cbb86152cc`. The shared eligibility check added at `7a84defa` verifies the current task assignment, run, owner, policy, role and instruction digest. A change to the spawn-plan generation invalidates reuse. A workflow-scoped Reviewer can continue after a full review when the caller permits continuation. An independent first review requires a fresh session.
+
+Claude Code tmux trials used an auto Member and measured from operator binding to direct assignment, acknowledgment and the exact challenge reply row. At `swap34` and `swap35` the Director held messages 2 and 3. The diagnostic build in `swap38` recorded a Chat draft for the last 150 observations. The runtime preserved the editor contents. In `swap39` the test combined registration and setup and disabled prompt suggestions for that Director. Both messages reached sent. Production trials with the combined setup also sent both messages with suggestions at the native default (`swap42`, 5.12 / 7.15 / 8.18 seconds) and explicitly disabled (`swap43`, 5.53 / 7.79 / 9.02 seconds). The observations support retaining native settings. They establish no single cause for the earlier holds.
+
+The Codex tmux trial `swap41` stopped at a comparison that omitted the serialized null advisory note. In `swap46` the corrected fixture saved one checkpoint, requested `/compact`, replayed the save from a fresh CLI process and recovered the exact checkpoint plus only event 2. The test observed the command and the subsequent recovery. The native compaction result was unavailable. Holding a shared owner lock forced a busy response after the drain committed. Releasing it and retrying the same request transferred Director 1 to generation 2. Replay returned the same result with a single receipt. A new generation-1 request failed. The old and new command processes overlapped for 11.652 ms. Only the successor committed, and its view reported the prior checkpoint as stale.
+
+The same trial disabled and re-enabled wake while a reservation was outstanding. An old submission returned `submitted=false`. An explicit resume reserved the same event under a new wake ID. Final disable released the reservation and preserved the unacknowledged event. The regression suite separately verifies that submitted deliveries remain held for reconciliation across disable and restart.
+
+The full suite passed 672 CAFleet tests, 18 terminal tests and 3 doctests with 12 ignored child fixtures. Type checking, lint, documentation and release builds passed. The checked and stripped trees produced matching database schemas and 38 matching installed files after verifying each executable binding separately. Unbound calls were refused. Candidate rejection of a historical database preserved the database, WAL and SHM bytes.
+
+### Oversize fetch-only delivery
+
+Trial `again53` used the checked release build at `fd9d1092`, with the same digest as the production binary above. The isolated tmux 3.8 Director panes began at 300×48 and herdr 0.9.5 panes at 274×47. Each Director registered on a fresh database. Member 2 sent ready message 1. Director 1 then sent a 16,497-byte UTF-8 fixture containing a random challenge, Unicode, a tab, spaces and line breaks. The challenge was absent from startup. The Member had to fetch message 2 and return only the challenge from its second line as message 3.
+
+| Director | Member on tmux | Seconds on tmux | Member on herdr | Seconds on herdr |
+|---|---|---:|---|---:|
+| Codex 0.178.0 | Codex, approve-for-me | 23.95 | Codex, approve-for-me | 24.27 |
+| Claude Code 2.1.350 | Claude Code, auto | 17.40 | Claude Code, auto | 16.62 |
+| OpenCode 2.5.1 | Codex, approve-for-me | 32.04 | OpenCode, cafleet-ask | 21.49 |
+
+Each time runs from Member creation to the exact sent reply in a single trial, including a seven-second wait after ready. All six cases reached `sent` in order for IDs 1, 2 and 3. In every case the shim recorded successful lookup of ID 2 on the selected database, CLI and SQLite agreed on the full body and endpoints, and the reply matched exactly. The shim does not identify the caller or count model requests. These results verify the oversize fallback at the broker and consumer boundaries. The full terminal byte and permission matrix remains a separate gate.
+
+The historical build ran the same oversize protocol in `again54`. Both Codex cells and the Claude Code and OpenCode tmux cells sent exact replies. On herdr the Claude Code reply matched but stayed queued at a busy composer. A fresh `again55` retry sent it at 15.05 seconds. Both historical OpenCode herdr attempts opened a permission request before ready. Message 1 was a 449-byte permission notification. Those attempts ended without a fixture. Keep these failures in the trial record. The runs use fresh challenges and uncontrolled cache state and support no latency or token comparison.
+
 ### Handover and wake observations
 
 The tmux trials at `3031a90b` used the same native versions and models as the delivery matrix. Each original launcher started a separate native successor in a second pane. The initial setup attempts (`swap1` through `swap6`) stopped before a verified transfer. The driver then isolated its multiplexer commands from the native terminal's standard input.
@@ -306,6 +348,32 @@ Claude Code (`swap7`), Codex (`swap8`) and OpenCode (`swap9`) each retained Dire
 At `f92e7ce8`, the handover drain includes unresolved input, unsettled fleet claims and submitted wakes. The current generation can acknowledge delivered work during drain. The transfer carries outstanding stall deadlines for live runs. Every enabled Member runner scans its deadlines and OpenCode receives the native signal environment. The focused tests cover the deadline at 119, 120 and 121 seconds, replay after reopening SQLite and the original deadline after owner transfer. `mise //:test` passed 670 CAFleet tests, 18 terminal tests and 3 doctests with 12 ignored child fixtures. Type checking, lint and release build passed.
 
 Codex tmux trial `swap10` used release SHA-256 `ddaba679fd6201f913454b7bda389e81668a0ccccf66920c2ab76dc6df8de9fd`. The Director opened a disposable Execute workflow and assigned task 1 to Member 2 at task revision 2. Transfer preserved receipt `task:1:2` and its original deadline. The driver launched concurrent requests for separate capability writes in the old and new Director panes. Only the successor committed. The database records the winner but has no timing evidence for overlap inside the two commands. The host observed a single stall at sequence 2, 522 ms after the original 120-second deadline. Five further seconds produced no duplicate. The successor then disabled wake at capability generation 2. The observation covers event publication and disable. It does not count native model turns.
+
+### OpenCode wake correlation
+
+On OpenCode 2.5.1 with tmux at `fd9d1092`, `swap49` issued a live `/cafleet-goal`, activated generation 1 and submitted wake 1. The goal stayed active through the deadline. The next trials specified the exact Director and disposable database for the completion tool. Their isolated plugin copies added only event names and boolean observations.
+
+In `swap50` and `swap51` the tool completed the goal, and the host emitted `session.execution.succeeded` without an inbox ID or message ID. The matching queued item reached context after the completion tool ran. In `swap51` an inbox delivery matched the queued ID, but the observed execution, step and delivery events provided no common execution ID. Each goal was inactive at generation 2 while wake 1 remained submitted at generation 1 and sequence 1 remained unacknowledged. A successful goal tool or session alone cannot settle that wake. Retain the generic native path for this configuration.
+
+### Verified recovery and release checks at `d6e48444`
+
+The production change reconciles the OpenCode plugin's local hold with a delivery-specific `wake-status` read. A matching acknowledgment must have the same fleet, member, run, owner generation, goal generation and wake ID. A missing hold or an unrelated success cannot clear the local record. The focused Rust and installed extension scenarios failed before the change and passed afterward.
+
+In OpenCode tmux trials `swap52` and `swap53`, the diagnostic plugin put a random test code only in the synthetic wake and required the completion tool to echo it. The context hook observed the expected inbox ID and metadata before the authorized tool echoed the exact code. Disabling wake preserved the submitted delivery. A separate authenticated CLI command acknowledged the original binding only after this consumption check. The extension observed the exact ledger acknowledgment and released its local hold. Each trial recorded one wake, one acknowledged event and a single external acknowledgment receipt. The second trial first observed 150.005 seconds without work. Session execution starts, step starts, context hooks and queued continuations all remained at zero. The fixture measures native events rather than provider billing. The test-only code exchange and external acknowledgment establish recovery for the fixture. The general native success event still lacks the necessary correlation.
+
+The first loopback compaction driver stopped during setup because its recorder options were incomplete. In corrected cases `compact289b` (tmux) and `compact289c` (herdr), Codex 0.178.0 issued a summary request after `/compact`. The next provider input contained the deterministic summary and the new user marker. A fresh CLI process replayed the original checkpoint write and recovered the identical saved state followed by event 2. Each database held one save receipt. These runs establish compaction separately from the two-process transfer in `swap46` and the reopened database tests.
+
+The release check used isolated homes, a loopback provider, a rejecting proxy and the same native versions and multiplexers as the delivery matrix. The checked build SHA-256 was `3bb82b665a746460b15fd672c0e7a31444a665d2ada78ca2563198546fc776f2`. Run the repository screen recorder with that build and a fresh private results directory for each report.
+
+- `argv289` used `--form permission-argv --jobs 1` and verified the native permission argument slice in all six configurations. The selected policies were Claude Code default, Codex on-request with workspace-write and OpenCode cafleet-ask. Repeating by backend with `--permission-mode omit` also passed all six cases.
+- `record289` ran the default matrix. All 62 cases passed, with 23 per multiplexer for Claude Code and four per multiplexer for each other backend. The permission cases yielded 48 native decision results. The remaining cases exercised question, composer and notification behavior.
+- `notify289` used a separate build with the recorder's Director input trace patch and `--form notification --trace-director-input`. Both receivers matched the exact PTY bytes for 512 and 513 Unicode scalars in all six configurations, 24 matches in total. The ordinary build verified Member bytes and Director provider receipt independently.
+- At the 16 KiB boundary, run the same notification form with `--body-boundary-scalars 16378`. Three Japanese characters in the suffix add six UTF-8 bytes. The resulting 16,384- and 16,385-byte bodies verified for both receivers on every pair at `7a1bc5c7` (`limitpre289`) and on the checked candidate (`limit289`). The separate trace build (`limittrace289`, SHA-256 `a6b09508cdddb639c91f1e532765b64fda9e73c32c4a54b3ad780480162cd21e`) matched all 24 PTY byte windows.
+- The herdr split cases passed 6/6. The 35-column obscured cases passed 12/12, including withdrawal of response authority. With `--form bash --wrapped --resize-width 90`, 10/12 passed. The two Claude Code herdr cases resized the actual Member from 232 to 62 columns. Allow produced the expected effect but timed out awaiting notification 4. Deny timed out awaiting the specific tool result. Both failures repeated with one job and on the historical build. The unchanged 62-column layout remains unverified.
+- With a requested width of 118 and measured width of 90, Claude Code herdr passed both decisions. A separate recovery driver (`restore289`) started at the same measured 62 columns. Five seconds after response acceptance it verified zero follow-up references written, then restored the Member to 90 columns. Both decisions produced the expected native result and file effect. Each queued follow-up delivered one exact reference without a second send.
+- The final Rust run passed 672 CAFleet tests, 18 terminal tests and three doctests. Twelve child fixtures were ignored. Type checking, lint, release build, site build and Lean verification passed, including all four mutation rejections. Repeated checked and stripped builds matched on schema and installed assets. The old database and both sidecars remained byte-identical after candidate refusal.
+
+The loopback provider induces deterministic real frontend behavior. Production provider review policy, native consumption beyond the selected fixtures and release CI each require separate evidence.
 
 ### Operator response trials
 
@@ -348,7 +416,7 @@ COMMENT(programmer): Native acceptance still needs a correlated completion event
 ### Step 5: Persist the managed workflows and resume state
 
 - [x] Integrate the Create and Execute transition contracts with the revision primitives, role views, marker handling and shipped review rules. Exercise an annotated Approved document in Resume, review-only on an existing document, and an authorized fresh rewrite that preserves prior bytes through clarification and rejects a changed digest. Verify TDD gates, findings, rework, blocked recovery, invalidation and finalization. <!-- completed: 2026-12-31T20:19 -->
-- [ ] Add Director checkpoints, fenced handover, session reuse eligibility and stable instruction prefixes. Verify replay after compaction and restart, concurrent old/new commands, interrupted handover, native-state reconciliation and independent reviewer isolation. <!-- completed: -->
+- [x] Add Director checkpoints, fenced handover, session reuse eligibility and stable instruction prefixes. Verify replay after compaction and restart, concurrent old/new commands, interrupted handover, native-state reconciliation and independent reviewer isolation. <!-- completed: 2026-12-31T22:24 -->
 
 ### Step 6: Compact agent operations and capture
 
