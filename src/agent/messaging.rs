@@ -951,6 +951,283 @@ mod tests {
             .unwrap_or_else(|| panic!("Expected integer {field} in {result}"))
     }
 
+    fn control_fixture() -> (Fixture, Value, Value) {
+        let mut fixture = Fixture::new();
+        fixture.activate();
+        enable_messaging(&mut fixture);
+        let director = director(&fixture);
+        execute(
+            &mut fixture.conn,
+            &director,
+            "capability",
+            &request(
+                &director,
+                "enable-workflow",
+                json!({"name": "workflow", "state": "enabled", "expected_generation": 0}),
+            ),
+        )
+        .unwrap();
+
+        let document = b"# Assignment\n\n**Status**: Approved\n\n## Implementation\n\n### Step 1: Test\n\n- [ ] Test the assignment. <!-- completed: -->\n";
+        let path = fixture._dir.path().join("approved.md");
+        std::fs::write(&path, document).unwrap();
+        let opened = execute(
+            &mut fixture.conn,
+            &director,
+            "workflow-open",
+            &request(
+                &director,
+                "open-control-workflow",
+                json!({
+                    "kind": "execute", "entry_mode": "execute", "path": path,
+                    "document_condition": {"digest": crate::digest::sha256_hex(document)},
+                    "review_base": "0123456789abcdef0123456789abcdef01234567"
+                }),
+            ),
+        )
+        .unwrap();
+        let workflow_id = id(&opened, "workflow_id");
+        let view = execute(
+            &mut fixture.conn,
+            &director,
+            "workflow-view",
+            &request(
+                &director,
+                "control-view",
+                json!({"workflow_id": workflow_id}),
+            ),
+        )
+        .unwrap();
+        let evidence = execute(
+            &mut fixture.conn,
+            &director,
+            "evidence-publish",
+            &request(
+                &director,
+                "publish-assignment",
+                json!({"kind": "assignment", "scope": "assignment", "text": EXACT_TEXT}),
+            ),
+        )
+        .unwrap();
+        let assignment = json!({
+            "action": "assign-task", "workflow_id": workflow_id,
+            "target_id": view["tasks"][0]["task_id"],
+            "expected_workflow_revision": view["revision"],
+            "expected_task_revision": view["tasks"][0]["revision"],
+            "payload": {
+                "member_id": fixture.member, "role": "tester",
+                "assignment_evidence_id": evidence["evidence_id"]
+            }
+        });
+        let assigned = execute(
+            &mut fixture.conn,
+            &director,
+            "workflow-transition",
+            &request(&director, "assign-control-task", assignment.clone()),
+        )
+        .unwrap();
+        let control = json!({
+            "workflow_id": workflow_id, "expected_revision": assigned["revision"],
+            "transition": "assign-task", "text": EXACT_TEXT,
+            "evidence_id": evidence["evidence_id"]
+        });
+        (fixture, assignment, control)
+    }
+
+    #[test]
+    fn inbox_distinguishes_committed_control_from_identical_ordinary_text_after_reopen() {
+        let (mut fixture, _, control) = control_fixture();
+        let director = director(&fixture);
+        let assignee = member(&fixture);
+        let ordinary = send_message(
+            &mut fixture.conn,
+            director.member_id,
+            assignee.member_id,
+            EXACT_TEXT,
+        )
+        .unwrap();
+        let send = request(&director, "send-control", control.clone());
+        let sent = execute(&mut fixture.conn, &director, "control-send", &send).unwrap();
+        let mut reopened = Connection::open(fixture.conn.path().unwrap()).unwrap();
+        assert_eq!(
+            execute(&mut reopened, &director, "control-send", &send).unwrap(),
+            sent
+        );
+        let mut changed = send.clone();
+        changed["params"]["text"] = json!("changed control text");
+        let error = execute(&mut reopened, &director, "control-send", &changed).unwrap_err();
+        assert!(error.message().starts_with("conflict:"), "{error}");
+
+        let message_id = id(&sent, "message_id");
+        let inbox = execute(
+            &mut reopened,
+            &assignee,
+            "inbox",
+            &request(&assignee, "control-inbox", json!({})),
+        )
+        .unwrap();
+        let items = inbox["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "each successful send creates one item");
+        assert_eq!(items[0]["message_id"], ordinary.message_id);
+        assert_eq!(items[0]["kind"], "message");
+        assert!(items[0]["control"].is_null());
+        assert_eq!(items[0]["text"], EXACT_TEXT);
+        assert_eq!(items[1]["message_id"], message_id);
+        assert_eq!(items[1]["kind"], "control");
+        assert_eq!(items[1]["control"]["workflow_id"], control["workflow_id"]);
+        assert_eq!(
+            items[1]["control"]["expected_revision"],
+            control["expected_revision"]
+        );
+        assert_eq!(items[1]["control"]["transition"], "assign-task");
+        assert_eq!(items[1]["control"]["evidence_id"], control["evidence_id"]);
+        assert_eq!(items[1]["from_member_id"], director.member_id);
+        assert_eq!(items[1]["to_member_id"], assignee.member_id);
+        assert_eq!(get_message(&reopened, message_id).unwrap().text, EXACT_TEXT);
+        let evidence = execute(
+            &mut reopened,
+            &assignee,
+            "evidence-read",
+            &request(
+                &assignee,
+                "read-assignment",
+                json!({"evidence_id": items[1]["control"]["evidence_id"]}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(evidence["text"], EXACT_TEXT);
+
+        let peer = Actor {
+            member_id: register(&mut reopened, assignee.fleet_id, "peer", Some("%3")),
+            run_id: None,
+            ..assignee
+        };
+        let inbox = execute(
+            &mut reopened,
+            &peer,
+            "inbox",
+            &request(&peer, "peer-inbox", json!({})),
+        )
+        .unwrap();
+        assert_eq!(inbox["items"], json!([]));
+    }
+
+    #[test]
+    fn control_send_requires_current_transition_and_current_task_evidence_grant() {
+        let (mut fixture, mut assignment, control) = control_fixture();
+        let director = director(&fixture);
+        let assignee = member(&fixture);
+        assignment["expected_workflow_revision"] = control["expected_revision"].clone();
+        assignment["expected_task_revision"] = json!(id(&assignment, "expected_task_revision") + 1);
+        assignment["payload"]
+            .as_object_mut()
+            .unwrap()
+            .remove("assignment_evidence_id");
+        let reassigned = execute(
+            &mut fixture.conn,
+            &director,
+            "workflow-transition",
+            &request(&director, "reassign-control-task", assignment),
+        )
+        .unwrap();
+        let mut expired_grant = control.clone();
+        expired_grant["expected_revision"] = reassigned["revision"].clone();
+        let mut current = expired_grant.clone();
+        current.as_object_mut().unwrap().remove("evidence_id");
+        let mut wrong_transition = current.clone();
+        wrong_transition["transition"] = json!("submit-task");
+        for (case, params) in [
+            ("stale workflow revision", control),
+            ("grant for previous task revision", expired_grant),
+            ("mismatched event action", wrong_transition),
+        ] {
+            assert!(
+                execute(
+                    &mut fixture.conn,
+                    &director,
+                    "control-send",
+                    &request(&director, "send-current-control", params),
+                )
+                .is_err(),
+                "{case}"
+            );
+            assert!(
+                oldest_queued_message(&fixture.conn, assignee.member_id)
+                    .unwrap()
+                    .is_none(),
+                "{case}"
+            );
+        }
+        let sent = execute(
+            &mut fixture.conn,
+            &director,
+            "control-send",
+            &request(&director, "send-current-control", current),
+        )
+        .unwrap();
+        assert_eq!(
+            oldest_queued_message(&fixture.conn, assignee.member_id)
+                .unwrap()
+                .unwrap()
+                .message_id,
+            id(&sent, "message_id")
+        );
+    }
+
+    #[test]
+    fn control_send_fences_members_fleets_and_disabled_capabilities() {
+        let (mut fixture, _, control) = control_fixture();
+        let director = director(&fixture);
+        let assignee = member(&fixture);
+        let mut wrong_fleet = request(&director, "wrong-fleet", control.clone());
+        let (foreign_fleet, _) = create_fleet_fixture(&mut fixture.conn, "foreign-control");
+        wrong_fleet["fleet_id"] = json!(foreign_fleet);
+        let member_request = request(&assignee, "member-control", control.clone());
+        for (case, actor, envelope) in [
+            ("wrong fleet", &director, wrong_fleet),
+            ("member sender", &assignee, member_request),
+        ] {
+            let error = execute(&mut fixture.conn, actor, "control-send", &envelope).unwrap_err();
+            assert!(error.message().starts_with("forbidden:"), "{case}: {error}");
+        }
+
+        let send = request(&director, "gated-control", control);
+        for name in ["messaging", "workflow"] {
+            execute(
+                &mut fixture.conn,
+                &director,
+                "capability",
+                &request(
+                    &director,
+                    &format!("disable-{name}"),
+                    json!({"name": name, "state": "disabled", "expected_generation": 1}),
+                ),
+            )
+            .unwrap();
+            let error = execute(&mut fixture.conn, &director, "control-send", &send).unwrap_err();
+            assert!(
+                error.message().starts_with("unsupported:"),
+                "{name}: {error}"
+            );
+            execute(
+                &mut fixture.conn,
+                &director,
+                "capability",
+                &request(
+                    &director,
+                    &format!("restore-{name}"),
+                    json!({"name": name, "state": "enabled", "expected_generation": 2}),
+                ),
+            )
+            .unwrap();
+        }
+        assert!(
+            oldest_queued_message(&fixture.conn, assignee.member_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[test]
     fn ready_delivers_and_acknowledges_exact_authorized_head() {
         let mut fixture = Fixture::new();
@@ -1168,6 +1445,14 @@ mod tests {
             assert_eq!(item["from_member_id"], actor.director_id);
             assert_eq!(item["to_member_id"], actor.member_id);
         }
+        let mut writer = Connection::open(fixture.conn.path().unwrap()).unwrap();
+        send_message(
+            &mut writer,
+            actor.director_id,
+            actor.member_id,
+            "later arrival",
+        )
+        .unwrap();
         let next = invoke(
             &mut fixture.conn,
             &actor,
@@ -1176,10 +1461,12 @@ mod tests {
             json!({"cursor": cursor}),
         )
         .unwrap();
-        assert_eq!(
-            next["items"][0]["message_id"],
-            messages[items.len()].message_id
-        );
+        let remaining = next["items"].as_array().unwrap();
+        assert_eq!(remaining.len(), messages.len() - items.len());
+        for (item, expected) in remaining.iter().zip(&messages[items.len()..]) {
+            assert_eq!(item["message_id"], expected.message_id);
+        }
+        assert!(next["cursor"].is_null());
         assert_eq!(items[0]["text"], EXACT_TEXT);
         let error = invoke(
             &mut fixture.conn,

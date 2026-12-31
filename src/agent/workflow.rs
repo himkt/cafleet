@@ -2986,6 +2986,14 @@ mod tests {
             document: &[u8],
             review_base: impl FnOnce(&std::path::Path) -> String,
         ) -> (Self, Connection) {
+            Self::open_with_tdd(document, review_base, None)
+        }
+
+        fn open_with_tdd(
+            document: &[u8],
+            review_base: impl FnOnce(&std::path::Path) -> String,
+            tdd_tasks: Option<&[usize]>,
+        ) -> (Self, Connection) {
             let dir = tempfile::tempdir().unwrap();
             let mut conn = initialized_file_conn(&dir);
             let (fleet_id, director_id) = create_fleet_fixture(&mut conn, "workflow");
@@ -3006,20 +3014,17 @@ mod tests {
             fs::write(&path, document).unwrap();
             let review_base = review_base(&repository);
             let tx = immediate(&mut conn);
-            let opened = handle(
-                &tx,
-                &actor,
-                "workflow-open",
-                &json!({
-                    "kind": "execute",
-                    "entry_mode": "execute",
-                    "path": path,
-                    "document_condition": {"digest": sha256_hex(document)},
-                    "review_base": review_base,
-                }),
-                "open",
-            )
-            .unwrap();
+            let mut params = json!({
+                "kind": "execute",
+                "entry_mode": "execute",
+                "path": path,
+                "document_condition": {"digest": sha256_hex(document)},
+                "review_base": review_base,
+            });
+            if let Some(tdd_tasks) = tdd_tasks {
+                params["tdd_tasks"] = json!(tdd_tasks);
+            }
+            let opened = handle(&tx, &actor, "workflow-open", &params, "open").unwrap();
             tx.commit().unwrap();
             let workflow_id = opened["workflow_id"].as_i64().unwrap();
             (
@@ -3089,6 +3094,27 @@ mod tests {
             .unwrap()
         }
 
+        fn rejects(
+            &self,
+            conn: &mut Connection,
+            actor: &Actor,
+            params: &Value,
+            case: &str,
+            expected_error: &str,
+        ) {
+            let before = self.view(conn);
+            let outbox = self.outbox(conn);
+            let bytes = fs::read(&self.path).unwrap();
+            let refusal = self.transition(conn, actor, params, case).unwrap_err();
+            assert!(
+                refusal.message().contains(expected_error),
+                "{case}: {refusal}"
+            );
+            assert_eq!(self.view(conn), before, "{case}");
+            assert_eq!(self.outbox(conn), outbox, "{case}");
+            assert_eq!(fs::read(&self.path).unwrap(), bytes, "{case}");
+        }
+
         fn transition(
             &self,
             conn: &mut Connection,
@@ -3106,6 +3132,160 @@ mod tests {
     fn immediate(conn: &mut Connection) -> Transaction<'_> {
         conn.transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap()
+    }
+
+    #[test]
+    fn execute_tdd_requires_completed_tests_and_director_approved_test_commit() {
+        use crate::agent::evidence;
+
+        let (fixture, mut conn) =
+            Fixture::open_with_tdd(APPROVED, |_| REVIEW_BASE.to_owned(), Some(&[1]));
+        let tester = Actor {
+            member_id: fixture.tester_id,
+            ..fixture.actor.clone()
+        };
+        let programmer = fixture.member(&mut conn, "programmer", "%2");
+        let tester_report =
+            evidence::publish(&conn, &tester, "report", "director", b"Tests ready").unwrap();
+        let assignment = |view: &Value, commit: Option<&str>| {
+            let mut request = fixture.assignment(view);
+            request["payload"] = json!({
+                "role": "programmer",
+                "member_id": programmer.member_id,
+                "approved_test_commit": commit,
+            });
+            request
+        };
+        let initial = fixture.view(&conn);
+        fixture.rejects(
+            &mut conn,
+            &fixture.actor,
+            &assignment(&initial, Some(REVIEW_BASE)),
+            "programmer-before-tester",
+            "conflict",
+        );
+        fixture
+            .transition(
+                &mut conn,
+                &fixture.actor,
+                &fixture.assignment(&initial),
+                "assign-tester",
+            )
+            .unwrap();
+        let assigned = fixture.view(&conn);
+        fixture.rejects(
+            &mut conn,
+            &fixture.actor,
+            &assignment(&assigned, Some(REVIEW_BASE)),
+            "programmer-before-test-submission",
+            "conflict",
+        );
+        let mut submit = fixture.assignment(&assigned);
+        submit["action"] = json!("submit-task");
+        submit["payload"] = json!({"evidence_ids": [tester_report]});
+        fixture
+            .transition(&mut conn, &tester, &submit, "submit-tests")
+            .unwrap();
+
+        let tested = fixture.view(&conn);
+        let mut accept = fixture.assignment(&tested);
+        accept["action"] = json!("accept-task");
+        accept["payload"] = submit["payload"].clone();
+        fixture.rejects(
+            &mut conn,
+            &fixture.actor,
+            &accept,
+            "accept-tests-as-implementation",
+            "conflict",
+        );
+        fixture.rejects(
+            &mut conn,
+            &fixture.actor,
+            &assignment(&tested, None),
+            "handoff-without-approved-test-commit",
+            "conflict",
+        );
+        fixture
+            .transition(
+                &mut conn,
+                &fixture.actor,
+                &assignment(&tested, Some(REVIEW_BASE)),
+                "handoff-with-approved-test-commit",
+            )
+            .unwrap();
+        let programmed = fixture.view(&conn);
+        assert_eq!(programmed["tasks"][0]["state"], "assigned");
+        assert_eq!(programmed["tasks"][0]["role"], "programmer");
+        assert_eq!(programmed["tasks"][0]["member_id"], programmer.member_id);
+        assert_eq!(programmed["tasks"][0]["approved_test_commit"], REVIEW_BASE);
+    }
+
+    #[test]
+    fn assigned_execute_tester_blocks_until_director_resumes_with_evidence() {
+        use crate::agent::evidence;
+
+        let (fixture, mut conn) = Fixture::create();
+        let tester = Actor {
+            member_id: fixture.tester_id,
+            ..fixture.actor.clone()
+        };
+        let initial = fixture.view(&conn);
+        fixture
+            .transition(
+                &mut conn,
+                &fixture.actor,
+                &fixture.assignment(&initial),
+                "assign-tester",
+            )
+            .unwrap();
+        let assigned = fixture.view(&conn);
+        let failure = evidence::publish(
+            &conn,
+            &tester,
+            "report",
+            "director",
+            b"Fixture dependency missing",
+        )
+        .unwrap();
+        let block = fixture.workflow_action(&assigned, "block", json!({"evidence_ids": [failure]}));
+        fixture
+            .transition(&mut conn, &tester, &block, "block")
+            .unwrap();
+        let blocked = fixture.view(&conn);
+        assert_eq!(blocked["phase"], "blocked");
+        assert_eq!(blocked["tasks"], assigned["tasks"]);
+        let duplicate =
+            fixture.workflow_action(&blocked, "block", json!({"evidence_ids": [failure]}));
+        fixture.rejects(
+            &mut conn,
+            &tester,
+            &duplicate,
+            "replace-blocker",
+            "conflict",
+        );
+        let resume =
+            fixture.workflow_action(&blocked, "resume", json!({"evidence_ids": [failure]}));
+        fixture.rejects(&mut conn, &tester, &resume, "tester-resume", "forbidden");
+        let resolution = evidence::publish(
+            &conn,
+            &fixture.actor,
+            "report",
+            "director",
+            b"Fixture dependency restored",
+        )
+        .unwrap();
+        let resume =
+            fixture.workflow_action(&blocked, "resume", json!({"evidence_ids": [resolution]}));
+        fixture
+            .transition(&mut conn, &fixture.actor, &resume, "resume")
+            .unwrap();
+        let resumed = fixture.view(&conn);
+        assert_eq!(resumed["phase"], "execute");
+        assert_eq!(resumed["tasks"], assigned["tasks"]);
+        assert_eq!(
+            resumed["revision"].as_i64().unwrap(),
+            blocked["revision"].as_i64().unwrap() + 1
+        );
     }
 
     #[test]
@@ -3335,6 +3515,218 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned()
+    }
+
+    #[test]
+    fn execute_finalization_requires_current_verification_review_and_user_approval() {
+        use crate::agent::evidence;
+
+        let (fixture, mut conn) = execute_repository();
+        let programmer = fixture.member(&mut conn, "programmer", "%2");
+        let verifier = fixture.member(&mut conn, "verifier", "%3");
+        let reviewer = fixture.member(&mut conn, "reviewer", "%4");
+        let repository = fixture.path.parent().unwrap();
+        let change = repository.join("change.txt");
+        fs::write(&change, "implemented behavior\n").unwrap();
+        let initial = fixture.view(&conn);
+        let mut assignment = fixture.assignment(&initial);
+        assignment["payload"] = json!({"role": "programmer", "member_id": programmer.member_id});
+        fixture
+            .transition(&mut conn, &fixture.actor, &assignment, "assign-programmer")
+            .unwrap();
+        let assigned = fixture.view(&conn);
+        let patch = evidence::publish(
+            &conn,
+            &programmer,
+            "report",
+            "director",
+            b"Implementation ready",
+        )
+        .unwrap();
+        let mut submit = fixture.assignment(&assigned);
+        submit["action"] = json!("submit-task");
+        submit["payload"] = json!({"evidence_ids": [patch]});
+        fixture
+            .transition(&mut conn, &programmer, &submit, "submit-implementation")
+            .unwrap();
+        let submitted = fixture.view(&conn);
+        let mut accept = fixture.assignment(&submitted);
+        accept["action"] = json!("accept-task");
+        accept["payload"] = submit["payload"].clone();
+        fixture
+            .transition(&mut conn, &fixture.actor, &accept, "accept-implementation")
+            .unwrap();
+        recover_projection(&conn, fixture.workflow_id).unwrap();
+
+        let accepted = fixture.view(&conn);
+        assert_eq!(accepted["tasks"][0]["state"], "accepted");
+        let accepted_document = fs::read_to_string(&fixture.path).unwrap();
+        assert!(accepted_document.contains("**Progress**: 1/1 tasks complete"));
+        assert!(accepted_document.contains("- [x] Record the revision."));
+        let current_snapshot =
+            snapshot(&conn, &fixture.actor, repository, &accepted["review_base"]);
+        let implementation = json!({
+            "repository": repository,
+            "snapshot_id": current_snapshot,
+            "implementation_revision": accepted["implementation"]["revision"],
+        });
+        let review_report = evidence::publish(
+            &conn,
+            &reviewer,
+            "report",
+            "director",
+            b"Independent full review",
+        )
+        .unwrap();
+        let mut review = fixture.workflow_action(
+            &accepted,
+            "record-review",
+            json!({
+                "coverage": "full",
+                "outcome": "approved",
+                "evidence_id": review_report,
+                "implementation": implementation,
+                "paths": ["change.txt"],
+                "requirements": ["Record the revision"],
+                "dependencies": {},
+                "open_finding_paths": [],
+            }),
+        );
+        fixture.rejects(
+            &mut conn,
+            &fixture.actor,
+            &review,
+            "director-self-review",
+            "forbidden",
+        );
+        fixture.rejects(
+            &mut conn,
+            &reviewer,
+            &review,
+            "partial-full-review",
+            "conflict",
+        );
+        let paths = json!(["change.txt", "design-doc.md"]);
+        review["payload"]["paths"] = paths.clone();
+        fixture
+            .transition(&mut conn, &reviewer, &review, "record-independent-review")
+            .unwrap();
+        let reviewed = fixture.view(&conn);
+        let approval = json!({
+            "authorization": "I approve this exact implementation.",
+            "implementation_snapshot_id": current_snapshot,
+            "implementation_revision": accepted["implementation"]["revision"],
+        });
+        fixture.rejects(
+            &mut conn,
+            &fixture.actor,
+            &fixture.workflow_action(&reviewed, "record-user-approval", approval.clone()),
+            "approve-without-verification",
+            "conflict",
+        );
+        let verification_report = evidence::publish(
+            &conn,
+            &verifier,
+            "report",
+            "director",
+            b"Verification report",
+        )
+        .unwrap();
+        let check = |scope: Value| {
+            serde_json::to_vec(&json!({
+                "command": ["mise", "//:test", "fixture"],
+                "exit_code": 0,
+                "failed": [],
+                "output_truncated": false,
+                "missing_coverage": [],
+                "covered_scope": scope,
+            }))
+            .unwrap()
+        };
+        let partial_check = evidence::publish(
+            &conn,
+            &verifier,
+            "report",
+            "director",
+            &check(json!(["change.txt"])),
+        )
+        .unwrap();
+        let full_check =
+            evidence::publish(&conn, &verifier, "report", "director", &check(paths)).unwrap();
+        let mut verification = json!({
+            "outcome": "pass",
+            "evidence_ids": [verification_report],
+            "check_evidence_ids": [partial_check],
+            "implementation": implementation,
+        });
+        fixture.rejects(
+            &mut conn,
+            &verifier,
+            &fixture.workflow_action(&reviewed, "record-verification", verification.clone()),
+            "partial-verification",
+            "conflict",
+        );
+        verification["check_evidence_ids"] = json!([full_check]);
+        fixture
+            .transition(
+                &mut conn,
+                &verifier,
+                &fixture.workflow_action(&reviewed, "record-verification", verification.clone()),
+                "record-verification",
+            )
+            .unwrap();
+        let verified = fixture.view(&conn);
+        let mut stale_approval = approval.clone();
+        stale_approval["implementation_revision"] =
+            json!(accepted["implementation"]["revision"].as_i64().unwrap() - 1);
+        fixture.rejects(
+            &mut conn,
+            &fixture.actor,
+            &fixture.workflow_action(&verified, "record-user-approval", stale_approval),
+            "approve-stale-implementation-revision",
+            "conflict",
+        );
+        fixture
+            .transition(
+                &mut conn,
+                &fixture.actor,
+                &fixture.workflow_action(&verified, "record-user-approval", approval),
+                "record-current-user-approval",
+            )
+            .unwrap();
+        let approved = fixture.view(&conn);
+        assert_eq!(approved["gates"]["user_approval"], true);
+        let finalize = fixture.workflow_action(&approved, "finalize-execute", json!({}));
+        fixture.rejects(
+            &mut conn,
+            &reviewer,
+            &finalize,
+            "reviewer-finalization",
+            "forbidden",
+        );
+        fs::write(&change, "unreviewed edit\n").unwrap();
+        fixture.rejects(
+            &mut conn,
+            &fixture.actor,
+            &finalize,
+            "finalize-after-worktree-edit",
+            "conflict",
+        );
+        fs::write(&change, "implemented behavior\n").unwrap();
+        fixture
+            .transition(
+                &mut conn,
+                &fixture.actor,
+                &finalize,
+                "finalize-approved-snapshot",
+            )
+            .unwrap();
+        recover_projection(&conn, fixture.workflow_id).unwrap();
+        assert_eq!(fixture.view(&conn)["phase"], "finalized");
+        assert_eq!(
+            fs::read_to_string(&fixture.path).unwrap(),
+            accepted_document.replacen("**Status**: Approved", "**Status**: Complete", 1)
+        );
     }
 
     #[test]
