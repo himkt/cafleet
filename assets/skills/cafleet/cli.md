@@ -232,6 +232,8 @@ Disabling the wake capability deactivates the fleet's active goals, advances the
 
 To confirm settlement of a tracked delivery, pass `delivery` to `wake-status` with its original `wake_id` and `goal_generation`. The response adds `acknowledged: true` only for an acknowledged ledger row matching the caller's fleet, member, run and owner generation as well as both delivery fields. Clear the local delivery hold on that exact confirmation.
 
+In managed OpenCode, pass the `wake_receipt` and `database_url` from the attached synthetic wake to `cafleet_goal_progress` or `cafleet_goal_complete`, along with the bound Director's ID. The tool checks the current attachment and authenticated Director, then acknowledges that delivery in the same call. While wake is enabled, the plugin checks the durable active goal generation before admitting the queued wake to context and again before confirming it. After disable, an already submitted wake can still settle against its original delivery binding.
+
 ## Push notifications
 
 Every automatic PTY notification uses this literal. [Receive](SKILL.md#receive) explains exact lookup in the original database.

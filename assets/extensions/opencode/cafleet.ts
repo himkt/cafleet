@@ -37,11 +37,22 @@ interface WakeDelivery {
   goal_generation: number
 }
 
+interface PendingWake {
+  inboxID: string
+  delivery: WakeDelivery
+  receipt?: string
+}
+
+interface WakeAttachment {
+  inboxID: string
+  goalGeneration: number
+}
+
 interface ManagedGoal {
   sessionID: string
   generation: number
   admitting?: WakeDelivery
-  pending?: { inboxID: string; delivery: WakeDelivery }
+  pending?: PendingWake
 }
 
 interface WakeStatus {
@@ -55,7 +66,12 @@ interface WakeStatus {
 
 class WakeUnavailable extends Error {}
 
-function wakeResponse(stdout: string, stderr: string, failure: Error | null) {
+interface WakeResponse<T> {
+  data: T
+  provenance?: { member_id: number; run_id: number | null; operator: boolean }
+}
+
+function wakeResponse<T>(stdout: string, stderr: string, failure: Error | null): WakeResponse<T> {
   const diagnostic = stderr.split("\n").map(line => line.replace(/^Error: /, "").trim())
     .find(line => line.startsWith("{"))
   const source = stdout.trim() || diagnostic
@@ -76,18 +92,18 @@ function wakeResponse(stdout: string, stderr: string, failure: Error | null) {
     throw new Error(message)
   }
   if (failure || response.data === undefined) throw failure ?? new Error("CAFleet wake response has no data")
-  return response.data
+  return response
 }
 
-function managedWake<T>(database: string, operation: string, parameters: object): Promise<T> {
+function managedWakeResponse<T>(database: string, operation: string, parameters: object, expanded = false): Promise<WakeResponse<T>> {
   const args = [
     ...databaseArgs(database), "agent", operation, "--params", JSON.stringify(parameters),
-    "--request-id", randomUUID(),
+    "--request-id", randomUUID(), ...(expanded ? ["--json"] : []),
   ]
   return new Promise((resolve, reject) => {
     execFile(recordedExecutable(), args, { timeout: VERIFY_TIMEOUT_MS }, (error, stdout, stderr) => {
       try {
-        resolve(wakeResponse(stdout, stderr, error) as T)
+        resolve(wakeResponse<T>(stdout, stderr, error))
       } catch (cause) {
         reject(cause)
       }
@@ -95,9 +111,17 @@ function managedWake<T>(database: string, operation: string, parameters: object)
   })
 }
 
+async function managedWake<T>(database: string, operation: string, parameters: object): Promise<T> {
+  return (await managedWakeResponse<T>(database, operation, parameters)).data
+}
+
 interface DirectorInput {
   director_id: number
   database_url?: string
+}
+
+interface GoalToolInput extends DirectorInput {
+  wake_receipt?: string
 }
 
 interface ToolContext {
@@ -161,7 +185,7 @@ export default Plugin.define({
     const awaitingProgress = new Set<string>()
     const touched = new Set<string>()
     const goalChains = new Map<string, Promise<void>>()
-    const attachedWakes = new Map<string, string>()
+    const attachedWakes = new Map<string, { wake?: WakeAttachment }>()
     const wakeDatabase = process.env.CAFLEET_WAKE_DATABASE_URL
     const wakeSignal = process.env.CAFLEET_WAKE_SIGNAL
     const managedKey = wakeSignal && `wake/${wakeSignal}`
@@ -181,6 +205,18 @@ export default Plugin.define({
     async function writeManaged(managed: ManagedGoal) {
       if (!managedKey) throw new Error("missing CAFleet wake storage key")
       await ctx.storage.set(managedKey, managed as never)
+    }
+
+    function canConsumeWake(status: WakeStatus, delivery: WakeDelivery) {
+      return status.acknowledged !== true &&
+        (!status.enabled || (status.active && status.generation === delivery.goal_generation))
+    }
+
+    async function acknowledgeWake(database: string, managed: ManagedGoal, pending: PendingWake) {
+      const { acknowledged } = await managedWake<{ acknowledged: boolean }>(database, "wake-ack", pending.delivery)
+      if (acknowledged !== true) throw new Error("CAFleet wake acknowledgment was not confirmed")
+      await writeManaged({ ...managed, pending: undefined })
+      attachedWakes.delete(managed.sessionID)
     }
 
     async function readWakeStatus(database: string, sessionID: string, managed?: ManagedGoal) {
@@ -270,14 +306,17 @@ export default Plugin.define({
         await writeManaged(managed)
         return true
       }
+      const receipt = randomUUID()
       const item = await ctx.session.synthetic({
         sessionID,
-        text: `${CONTINUE_PREFIX}${goal.objective}. CAFleet wake sequences: ${result.wake.sequences.join(", ")}.`,
+        text: `${CONTINUE_PREFIX}${goal.objective}. CAFleet wake sequences: ${result.wake.sequences.join(", ")}. ` +
+          `Pass wake_receipt=${receipt} and database_url=${JSON.stringify(wakeDatabase)} ` +
+          "to cafleet_goal_progress or cafleet_goal_complete.",
         delivery: "queue",
         resume: true,
         metadata: { [GENERATION_KEY]: goal.generation, [WAKE_KEY]: delivery },
       })
-      await writeManaged({ ...managed, pending: { inboxID: item.id, delivery } })
+      await writeManaged({ ...managed, pending: { inboxID: item.id, delivery, receipt } })
       return true
     }
 
@@ -383,6 +422,39 @@ export default Plugin.define({
       return directorRefusal(input)
     }
 
+    async function confirmWake(sessionID: string, goal: Goal, input: GoalToolInput) {
+      const managed = await readManaged()
+      const current = managed?.sessionID === sessionID ? managed : undefined
+      const pending = current?.pending
+      if (!current || !pending) {
+        if (current?.admitting) return "Wait for the synthetic CAFleet wake in the current context."
+        if (input.wake_receipt !== undefined) return "The receipt does not match a pending CAFleet wake."
+        return
+      }
+      if (input.wake_receipt === undefined) {
+        return "Wait for the synthetic CAFleet wake in the current context and use its wake_receipt."
+      }
+      const attached = attachedWakes.get(sessionID)?.wake
+      if (pending.receipt !== input.wake_receipt || attached?.inboxID !== pending.inboxID ||
+          attached.goalGeneration !== goal.generation || goal.status !== "active" ||
+          pending.delivery.goal_generation !== current.generation) {
+        return "The receipt does not match the current attached CAFleet wake."
+      }
+      if (!wakeDatabase || input.database_url !== wakeDatabase) {
+        return "Select the database_url supplied in the synthetic CAFleet wake."
+      }
+      const { data: status, provenance } = await managedWakeResponse<WakeStatus>(
+        wakeDatabase, "wake-status", { delivery: pending.delivery }, true,
+      )
+      if (provenance?.member_id !== input.director_id || provenance.run_id !== null || provenance.operator !== false) {
+        return "Select the Director bound to the managed CAFleet wake."
+      }
+      if (!canConsumeWake(status, pending.delivery) || attachedWakes.get(sessionID)?.wake !== attached) {
+        return "The current CAFleet wake is no longer eligible for confirmation."
+      }
+      await acknowledgeWake(wakeDatabase, current, pending)
+    }
+
     await ctx.tool.transform((editor) => {
       function addGoalTool(
         name: string,
@@ -394,19 +466,28 @@ export default Plugin.define({
           description,
           input: {
             type: "object",
-            properties: directorProperties,
+            properties: update && wakeDatabase && managedKey ? {
+              ...directorProperties,
+              wake_receipt: { type: "string", description: "The receipt from the current synthetic CAFleet wake." },
+            } : directorProperties,
             required: ["director_id"],
             additionalProperties: false,
           },
           execute: async (input, context) => {
-            const refusal = await authorize(name, input as DirectorInput, context)
+            const request = input as GoalToolInput
+            const refusal = await authorize(name, request, context)
             if (refusal !== undefined) return result({ ok: false, error: refusal })
             const { sessionID } = context
             return serializeGoal(sessionID, async () => {
-              await touch(sessionID)
               const goal = await readGoal(sessionID)
-              if (!update) return result(goal ?? null)
+              if (!update) {
+                await touch(sessionID)
+                return result(goal ?? null)
+              }
               if (!goal) return result({ ok: false, error: "no CAFleet goal is set for this session" })
+              const wakeRefusal = await confirmWake(sessionID, goal, request)
+              if (wakeRefusal !== undefined) return result({ ok: false, error: wakeRefusal })
+              await touch(sessionID)
               const next = await update(goal, sessionID)
               await writeGoal(sessionID, next)
               if (next.status === "complete" && (await readManaged())?.sessionID === sessionID) {
@@ -478,10 +559,12 @@ export default Plugin.define({
     })
 
     await ctx.session.hook("context", async (input) => {
+      const attachment: { wake?: WakeAttachment } = {}
+      const candidate: { wake?: WakeAttachment } = {}
+      attachedWakes.set(input.sessionID, attachment)
       const goal = await readGoal(input.sessionID)
       const managed = await readManaged()
       const pending = managed?.sessionID === input.sessionID ? managed.pending : undefined
-      attachedWakes.delete(input.sessionID)
       const lastAssistant = input.messages.findLastIndex((message) => message.role === "assistant")
       input.messages = input.messages.filter((message, index) => {
         if (index < lastAssistant || message.role !== "user") return true
@@ -496,14 +579,27 @@ export default Plugin.define({
         const wake = message.metadata?.[WAKE_KEY] as WakeDelivery | undefined
         if (wake) {
           if (
-            !pending || message.id === undefined || message.id !== pending.inboxID ||
+            !pending || !wakeDatabase || message.id !== pending.inboxID ||
             generation !== goal.generation || wake.wake_id !== pending.delivery.wake_id ||
-            wake.goal_generation !== managed?.generation
+            wake.goal_generation !== pending.delivery.goal_generation || wake.goal_generation !== managed?.generation
           ) return false
-          attachedWakes.set(input.sessionID, message.id)
+          candidate.wake = { inboxID: pending.inboxID, goalGeneration: goal.generation }
         }
         return generation === undefined || generation === goal.generation
       })
+      if (wakeDatabase && pending && candidate.wake) {
+        try {
+          const status = await managedWake<WakeStatus>(wakeDatabase, "wake-status", { delivery: pending.delivery })
+          if (canConsumeWake(status, pending.delivery) && attachedWakes.get(input.sessionID) === attachment) {
+            attachment.wake = candidate.wake
+            return
+          }
+        } catch (error) {
+          wakeDiagnostic(input.sessionID, `cannot verify the queued wake: ${(error as Error).message}`)
+        }
+        input.messages = input.messages.filter((message) => message.id !== pending.inboxID)
+      }
+      if (attachedWakes.get(input.sessionID) === attachment) attachedWakes.delete(input.sessionID)
     })
 
     const events = ctx.event.subscribe({
@@ -526,12 +622,15 @@ export default Plugin.define({
       }
       const managed = await readManaged()
       if (wakeDatabase && managed?.sessionID === data.sessionID) {
-        const attached = attachedWakes.get(data.sessionID)
+        const attached = attachedWakes.get(data.sessionID)?.wake
         attachedWakes.delete(data.sessionID)
         const completed = data.inboxID ?? data.messageID
-        if (managed.pending && attached === managed.pending.inboxID && completed === attached) {
-          await managedWake(wakeDatabase, "wake-ack", managed.pending.delivery)
-          await writeManaged({ ...managed, pending: undefined })
+        const pending = managed.pending
+        if (pending && attached?.inboxID === pending.inboxID && completed === attached.inboxID &&
+            goal?.status === "active" && attached.goalGeneration === goal.generation &&
+            pending.delivery.goal_generation === managed.generation) {
+          const status = await managedWake<WakeStatus>(wakeDatabase, "wake-status", { delivery: pending.delivery })
+          if (canConsumeWake(status, pending.delivery)) await acknowledgeWake(wakeDatabase, managed, pending)
         }
         if (await pollManaged(data.sessionID)) return
       }

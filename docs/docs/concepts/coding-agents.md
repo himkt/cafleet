@@ -174,6 +174,8 @@ A broker `message send --file` can copy a `.env` file despite file-tool denials.
 
 While a goal is active the plugin continues the session turn by turn, pausing the goal after three continuation turns without reported progress or after 50 continuations; `/cafleet-goal resume` restarts it with a fresh continuation budget.
 
+When managed wake is enabled, the plugin queues continuations for actionable events. Wait for the synthetic wake to appear in context, then include its one-use `wake_receipt` and `database_url` with the Director's ID when reporting progress or completion. The tool confirms consumption of that exact delivery as part of the same call. Goal status reports the goal state. The ordinary tools still handle goal updates when there is no managed delivery to confirm.
+
 If starting or resuming a goal fails, the plugin reports the original error and checks the stored state. It attempts to pause only the active generation it was starting. A failed pause can leave that goal active. A failed status read leaves its state unknown. Check `/cafleet-goal status` and use `/cafleet-goal resume` for a paused goal once the error is resolved.
 
 OpenCode allows every action by default, so the plugin tools run on a default Director without a prompt. If your configuration adds a broad `ask` or `deny` rule, add this rule after it so the Director keeps the plugin tools:
