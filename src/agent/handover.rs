@@ -263,13 +263,24 @@ fn require_settled(conn: &Connection, actor: &Actor) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::Actor;
+    use crate::agent::{Actor, execute};
+    use crate::broker::PreviewReservation;
     use crate::broker::members::test_support::{placement, register_member};
     use crate::broker::{get_message, send_message};
     use crate::db::test_support::initialized_file_conn;
+    use crate::digest::{canonical_json, sha256_hex};
     use crate::runtime::director_session::test_support::Launch;
     use serde_json::json;
     use tempfile::tempdir;
+
+    fn envelope(actor: &Actor, request_id: &str, params: Value) -> Value {
+        json!({
+            "version": 1,
+            "fleet_id": actor.fleet_id,
+            "request_id": request_id,
+            "params": params,
+        })
+    }
 
     #[test]
     fn refused_handover_preserves_the_current_director_and_queued_delivery() {
@@ -342,5 +353,187 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[test]
+    fn reopened_drain_holds_writes_and_abort_waits_for_a_reserved_preview() {
+        let dir = tempdir().unwrap();
+        let mut conn = initialized_file_conn(&dir);
+        let launch = Launch::new(&conn);
+        let binding = launch.bind(&mut conn);
+        let actor = Actor {
+            fleet_id: binding.fleet_id,
+            member_id: binding.director_id,
+            director_id: binding.director_id,
+            run_id: None,
+            generation: 1,
+            operator: true,
+        };
+        let enable = envelope(
+            &actor,
+            "enable-handover",
+            json!({"name": "handover", "state": "enabled", "expected_generation": 0}),
+        );
+        execute(&mut conn, &actor, "capability", &enable).unwrap();
+        let sender = register_member(
+            &mut conn,
+            actor.fleet_id,
+            "worker",
+            &placement(Some("%2")),
+        )
+        .unwrap();
+        let queued =
+            send_message(&mut conn, sender.member_id, actor.director_id, "queued").unwrap();
+        let reservation = PreviewReservation {
+            recipient: actor.director_id,
+            message_id: queued.message_id,
+        };
+        let stamp = "2026-12-31T00:00:00Z";
+        let tx = conn.transaction().unwrap();
+        reservation.reserve(&tx, stamp).unwrap();
+        tx.execute(
+            "INSERT INTO agent_director_owners
+             (fleet_id, generation, drain_request, successor_session)
+             VALUES (?1, 1, 'transfer', 'pending-successor')",
+            [actor.fleet_id],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let database_url = format!("sqlite:///{}", conn.path().unwrap());
+        drop(conn);
+        let mut conn = crate::db::connect(&database_url).unwrap();
+        let transfer_params = json!({
+            "successor_session_id": "pending-successor",
+            "expected_owner_generation": 1,
+            "operator_authorization": true,
+        });
+        prepare(&conn, &actor, &transfer_params, "transfer").unwrap();
+
+        let write = envelope(
+            &actor,
+            "enable-capture",
+            json!({"name": "capture", "state": "enabled", "expected_generation": 0}),
+        );
+        let held = execute(&mut conn, &actor, "capability", &write).unwrap_err();
+        assert!(held.message().starts_with("busy:"), "{held}");
+
+        let mut abort_params = transfer_params;
+        abort_params["abort"] = json!(true);
+        let abort = envelope(&actor, "abort", abort_params);
+        let unsettled = execute(&mut conn, &actor, "handover", &abort).unwrap_err();
+        assert!(
+            unsettled.message().starts_with("uncertain:"),
+            "{unsettled}"
+        );
+        assert_eq!(
+            launch.session.binding(&conn).unwrap(),
+            Some(binding.clone())
+        );
+
+        let tx = conn.transaction().unwrap();
+        reservation.release(&tx, stamp).unwrap();
+        tx.commit().unwrap();
+        let result = execute(&mut conn, &actor, "handover", &abort).unwrap();
+        assert_eq!(result["disposition"], "aborted");
+        assert_eq!(result["generation"], 1);
+        assert_eq!(
+            execute(&mut conn, &actor, "handover", &abort).unwrap(),
+            result
+        );
+        assert_eq!(launch.session.binding(&conn).unwrap(), Some(binding));
+        assert_eq!(get_message(&conn, queued.message_id).unwrap(), queued);
+        assert_eq!(
+            execute(&mut conn, &actor, "capability", &write).unwrap()["generation"],
+            1
+        );
+    }
+
+    #[test]
+    fn reopened_transfer_replays_its_receipt_and_fences_new_old_owner_requests() {
+        let dir = tempdir().unwrap();
+        let mut conn = initialized_file_conn(&dir);
+        let launch = Launch::new(&conn);
+        let binding = launch.bind(&mut conn);
+        let successor: String = conn
+            .query_row(
+                "SELECT session_id FROM director_sessions WHERE fleet_id=?1",
+                [binding.fleet_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let old = Actor {
+            fleet_id: binding.fleet_id,
+            member_id: binding.director_id,
+            director_id: binding.director_id,
+            run_id: None,
+            generation: 1,
+            operator: true,
+        };
+        let enable = envelope(
+            &old,
+            "enable-handover",
+            json!({"name": "handover", "state": "enabled", "expected_generation": 0}),
+        );
+        execute(&mut conn, &old, "capability", &enable).unwrap();
+        let transfer = envelope(
+            &old,
+            "transfer",
+            json!({
+                "successor_session_id": successor,
+                "expected_owner_generation": 1,
+                "operator_authorization": true,
+            }),
+        );
+        let receipt = json!({
+            "director_member_id": binding.director_id,
+            "generation": 2,
+            "receipt_id": "transfer",
+            "last_uncertain_message_id": null,
+            "disposition": "transferred",
+        });
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO agent_director_owners (fleet_id, generation) VALUES (?1, 2)",
+            [old.fleet_id],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO agent_receipts
+             (fleet_id, member_id, generation, operator, operation, request_id, digest, result)
+             VALUES (?1, ?2, 1, 1, 'handover', 'transfer', ?3, ?4)",
+            params![
+                old.fleet_id,
+                old.director_id,
+                sha256_hex(canonical_json(&transfer).as_bytes()),
+                receipt.to_string(),
+            ],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let database_url = format!("sqlite:///{}", conn.path().unwrap());
+        drop(conn);
+        let mut conn = crate::db::connect(&database_url).unwrap();
+
+        assert_eq!(
+            execute(&mut conn, &old, "handover", &transfer).unwrap(),
+            receipt
+        );
+        let mut new_request = transfer;
+        new_request["request_id"] = json!("new-transfer");
+        let stale = execute(&mut conn, &old, "handover", &new_request).unwrap_err();
+        assert_eq!(stale.message(), "conflict: owner generation changed");
+        let write = envelope(
+            &old,
+            "enable-capture",
+            json!({"name": "capture", "state": "enabled", "expected_generation": 0}),
+        );
+        let stale = execute(&mut conn, &old, "capability", &write).unwrap_err();
+        assert_eq!(stale.message(), "conflict: owner generation changed");
+        let current = Actor { generation: 2, ..old };
+        assert_eq!(
+            execute(&mut conn, &current, "capability", &write).unwrap()["generation"],
+            1
+        );
+        assert_eq!(launch.session.binding(&conn).unwrap(), Some(binding));
     }
 }

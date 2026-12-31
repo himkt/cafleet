@@ -1617,6 +1617,45 @@ mod tests {
         }
 
         #[test]
+        fn prepare_successor_returns_the_unbound_launch_id_on_each_call() {
+            let (_dir, conn) = database();
+            let launch = Launch::new(&conn);
+            let session_id: String = conn
+                .query_row(
+                    "SELECT session_id FROM director_sessions WHERE fleet_id IS NULL",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let before = rows(&conn);
+
+            for attempt in 1..=2 {
+                let runner = replies(MuxBackend::Tmux, "window");
+                let prepared =
+                    prepare_successor_with(&conn, CodingAgent::Codex, runner, &launch.table)
+                        .unwrap();
+                assert_eq!(prepared, session_id, "attempt {attempt}");
+                assert!(launch.session.binding(&conn).unwrap().is_none());
+                assert_eq!(rows(&conn), before, "attempt {attempt}");
+            }
+        }
+
+        #[test]
+        fn prepare_successor_refuses_an_already_attached_launch() {
+            let (_dir, mut conn) = database();
+            let launch = Launch::new(&conn);
+            let binding = launch.bind(&mut conn);
+            let before = rows(&conn);
+            let runner = replies(MuxBackend::Tmux, "window");
+
+            let error = prepare_successor_with(&conn, CodingAgent::Codex, runner, &launch.table)
+                .unwrap_err();
+            assert!(error.message().contains("already bound"), "{error}");
+            assert_eq!(launch.session.binding(&conn).unwrap(), Some(binding));
+            assert_eq!(rows(&conn), before);
+        }
+
+        #[test]
         fn registration_preserves_inherited_labels_and_rolls_back_failed_reads() {
             use MuxBackend::{Herdr, Tmux};
 
