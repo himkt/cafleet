@@ -246,6 +246,11 @@ pub(crate) fn insert_message_validated(
     to_member_id: i64,
     text: &str,
 ) -> Result<MessageRecord, CafleetError> {
+    if conn.is_autocommit() {
+        return Err(CafleetError::App(
+            "Message insertion requires an open transaction".into(),
+        ));
+    }
     let fleet_id = sender_fleet(conn, from_member_id)?;
     crate::broker::fleets::require_live_fleet(conn, fleet_id)?;
     let Some((recipient_fleet, MemberStatus::Active)) =
@@ -262,12 +267,21 @@ pub(crate) fn insert_message_validated(
     }
 
     let now = now_stamp();
-    Ok(conn.query_row(
+    let message = conn.query_row(
         &format!("INSERT INTO messages (from_member_id, to_member_id, created_at, status_state, status_timestamp, text)
          VALUES (?1, ?2, ?3, 'queued', ?3, ?4) RETURNING {MESSAGE_COLUMNS}"),
         params![from_member_id, to_member_id, now, text],
         map_message_row,
-    )?)
+    )?;
+    if crate::agent::enabled(conn, fleet_id, "wake")? {
+        crate::agent::wake::publish_wake(
+            conn,
+            fleet_id,
+            to_member_id,
+            &format!("message:{}", message.message_id),
+        )?;
+    }
+    Ok(message)
 }
 
 pub(crate) fn oldest_queued_message(

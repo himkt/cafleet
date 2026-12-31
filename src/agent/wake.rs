@@ -850,7 +850,8 @@ mod tests {
         );
 
         let tx = fixture.conn.transaction().unwrap();
-        let message = insert_message_validated(&tx, sender, recipient, "Committed message").unwrap();
+        let message =
+            insert_message_validated(&tx, sender, recipient, "Committed message").unwrap();
         tx.commit().unwrap();
         let notification = fixture.open(&owner);
         let notification_id = notification.message_id.unwrap();
