@@ -522,6 +522,46 @@ mod tests {
         }
     }
 
+    fn capture_page(fixture: &Fixture, cursor: Option<&Value>) -> Result<Value> {
+        let mut params = json!({"member_id": fixture.member});
+        if let Some(cursor) = cursor {
+            params["cursor"] = cursor.clone();
+        }
+        handle(
+            &fixture.conn,
+            &director(fixture),
+            "capture",
+            &params,
+            "capture-page",
+        )
+    }
+
+    fn capture_bytes(fixture: &Fixture, page: &Value) -> Vec<Vec<u8>> {
+        page["evidence_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| {
+                evidence::read(&fixture.conn, &director(fixture), id.as_str().unwrap()).unwrap()
+            })
+            .collect()
+    }
+
+    fn record_chunk(fixture: &Fixture, owner: &RunOwner, sequence: i64, bytes: &[u8]) {
+        record_capture(
+            &fixture.conn,
+            owner,
+            CaptureObservation {
+                stream_generation: 1,
+                sequence,
+                rows: 24,
+                columns: 80,
+                bytes,
+            },
+        )
+        .unwrap();
+    }
+
     #[test]
     fn event_inspection_distinguishes_durable_associations_from_identical_message_text() {
         let mut fixture = Fixture::new();
@@ -594,66 +634,169 @@ mod tests {
     }
 
     #[test]
-    fn capture_cursor_returns_exact_appends_and_resets_at_a_stream_change() {
+    fn capture_cursor_returns_exact_appends_and_resets_after_a_split_redraw() {
         let mut fixture = Fixture::new();
         let owner = fixture.activate();
-        let actor = director(&fixture);
-        let append = |stream_generation, sequence, rows, columns, bytes| {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let mut recorder = CaptureRecorder {
+            sender,
+            stream_generation: 1,
+            sequence: 0,
+            tail: Vec::new(),
+        };
+        let mut observe = |rows, columns, bytes: &[u8]| {
+            assert!(recorder.observe(rows, columns, bytes));
+            let frame = receiver.try_recv().unwrap();
             record_capture(
                 &fixture.conn,
                 &owner,
                 CaptureObservation {
-                    stream_generation,
-                    sequence,
-                    rows,
-                    columns,
-                    bytes,
+                    stream_generation: frame.stream_generation,
+                    sequence: frame.sequence,
+                    rows: frame.rows,
+                    columns: frame.columns,
+                    bytes: &frame.bytes,
                 },
             )
             .unwrap();
         };
-        let capture = |case, cursor: Option<&Value>| {
-            let mut params = json!({"member_id": fixture.member});
-            if let Some(cursor) = cursor {
-                params["cursor"] = cursor.clone();
-            }
-            let result = handle(&fixture.conn, &actor, "capture", &params, case).unwrap();
-            assert_eq!(result["run_id"], fixture.run.run_id, "{case}");
-            result
-        };
-        let chunks = |result: &Value| -> Vec<Vec<u8>> {
-            result["evidence_ids"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|id| {
-                    crate::agent::evidence::read(&fixture.conn, &actor, id.as_str().unwrap())
-                        .unwrap()
-                })
-                .collect()
-        };
 
-        append(1, 1, 24, 80, b"first\x00");
-        let baseline = capture("initial", None);
+        observe(24, 80, b"first\x00");
+        let baseline = capture_page(&fixture, None).unwrap();
+        assert_eq!(baseline["run_id"], fixture.run.run_id);
         assert_eq!(baseline["stream_generation"], 1);
         assert_eq!(baseline["geometry"], json!({"rows": 24, "columns": 80}));
-        assert_eq!(chunks(&baseline), [b"first\x00".to_vec()]);
+        assert_eq!(capture_bytes(&fixture, &baseline), [b"first\x00".to_vec()]);
 
-        append(1, 2, 30, 100, b"second\xff");
-        append(1, 3, 30, 100, b"third\r\n");
-        let delta = capture("append after resize", Some(&baseline["cursor"]));
+        observe(30, 100, b"second\xff");
+        observe(30, 100, b"third\r\n\x1b[?1049");
+        let delta = capture_page(&fixture, Some(&baseline["cursor"])).unwrap();
         assert_eq!(delta["reset"], false);
         assert_eq!(delta["geometry"], json!({"rows": 30, "columns": 100}));
         assert_eq!(
-            chunks(&delta),
-            [b"second\xff".to_vec(), b"third\r\n".to_vec()]
+            capture_bytes(&fixture, &delta),
+            [b"second\xff".to_vec(), b"third\r\n\x1b[?1049".to_vec()]
         );
 
-        append(2, 1, 30, 100, b"\x1b[2Jredrawn");
-        let reset = capture("redraw", Some(&delta["cursor"]));
+        observe(30, 100, b"h");
+        let reset = capture_page(&fixture, Some(&delta["cursor"])).unwrap();
         assert_eq!(reset["stream_generation"], 2);
         assert_eq!(reset["reset"], true);
-        assert_eq!(chunks(&reset), [b"\x1b[2Jredrawn".to_vec()]);
-        assert_eq!(chunks(&baseline), [b"first\x00".to_vec()]);
+        assert_eq!(reset["screen_reconstruction"], "unverified");
+        assert_eq!(capture_bytes(&fixture, &reset), [b"h".to_vec()]);
+        assert_eq!(
+            capture_bytes(&fixture, &delta),
+            [b"second\xff".to_vec(), b"third\r\n\x1b[?1049".to_vec()]
+        );
+        assert_eq!(capture_bytes(&fixture, &baseline), [b"first\x00".to_vec()]);
+
+        observe(30, 100, b"redrawn");
+        let resumed = capture_page(&fixture, Some(&reset["cursor"])).unwrap();
+        assert_eq!(resumed["stream_generation"], 2);
+        assert_eq!(resumed["reset"], false);
+        assert_eq!(capture_bytes(&fixture, &resumed), [b"redrawn".to_vec()]);
+    }
+
+    #[test]
+    fn capture_cursor_reports_missing_sequences_with_remaining_evidence() {
+        for (case, next_sequence, expire_cursor) in
+            [("sequence gap", 3, false), ("expired cursor", 2, true)]
+        {
+            let mut fixture = Fixture::new();
+            let owner = fixture.activate();
+            record_chunk(&fixture, &owner, 1, b"baseline");
+            let baseline = capture_page(&fixture, None).unwrap();
+            record_chunk(&fixture, &owner, next_sequence, b"available");
+            if expire_cursor {
+                let removed = fixture
+                    .conn
+                    .execute(
+                        "DELETE FROM agent_evidence WHERE evidence_id=?1",
+                        [baseline["evidence_ids"][0].as_str().unwrap()],
+                    )
+                    .unwrap();
+                assert_eq!(removed, 1, "{case}");
+            }
+
+            let reset = capture_page(&fixture, Some(&baseline["cursor"]))
+                .unwrap_or_else(|err| panic!("{case}: {err}"));
+            assert_eq!(reset["reset"], true, "{case}");
+            assert_eq!(reset["screen_reconstruction"], "unverified", "{case}");
+            assert_eq!(
+                reset["observations"][0]["sequence"], next_sequence,
+                "{case}"
+            );
+            assert_eq!(
+                capture_bytes(&fixture, &reset),
+                [b"available".to_vec()],
+                "{case}"
+            );
+
+            record_chunk(&fixture, &owner, next_sequence + 1, b"continued");
+            let resumed = capture_page(&fixture, Some(&reset["cursor"]))
+                .unwrap_or_else(|err| panic!("{case}: {err}"));
+            assert_eq!(resumed["reset"], false, "{case}");
+            assert_eq!(
+                capture_bytes(&fixture, &resumed),
+                [b"continued".to_vec()],
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn capture_cursor_resets_to_the_new_owner_recording_on_the_same_run() {
+        let mut fixture = Fixture::new();
+        let original = fixture.activate();
+        record_chunk(&fixture, &original, 1, b"original owner");
+        let baseline = capture_page(&fixture, None).unwrap();
+
+        let successor = fixture.recoverer();
+        record_chunk(&fixture, &successor, 1, b"successor");
+        let reset = capture_page(&fixture, Some(&baseline["cursor"])).unwrap();
+        assert_eq!(reset["run_id"], baseline["run_id"]);
+        assert_eq!(reset["stream_generation"], baseline["stream_generation"]);
+        assert_eq!(reset["reset"], true);
+        assert_eq!(capture_bytes(&fixture, &reset), [b"successor".to_vec()]);
+        assert_eq!(
+            capture_bytes(&fixture, &baseline),
+            [b"original owner".to_vec()]
+        );
+    }
+
+    #[test]
+    fn capture_cursor_rejects_a_previous_capability_generation() {
+        let mut fixture = Fixture::new();
+        let owner = fixture.activate();
+        let actor = director(&fixture);
+        let set_capability = |state, expected_generation| {
+            super::super::capability(
+                &fixture.conn,
+                &actor,
+                &json!({
+                    "name": "capture",
+                    "state": state,
+                    "expected_generation": expected_generation
+                }),
+            )
+            .unwrap();
+        };
+        set_capability("enabled", 0);
+        record_chunk(&fixture, &owner, 1, b"before");
+        let baseline = capture_page(&fixture, None).unwrap();
+
+        set_capability("disabled", 1);
+        set_capability("enabled", 2);
+        record_chunk(&fixture, &owner, 2, b"after");
+        let error = capture_page(&fixture, Some(&baseline["cursor"])).unwrap_err();
+        assert!(error.message().starts_with("stale_cursor:"), "{error}");
+        let fresh = capture_page(&fixture, None).unwrap();
+        assert_eq!(
+            capture_bytes(&fixture, &fresh).last().map(Vec::as_slice),
+            Some(b"after".as_slice())
+        );
+        let caught_up = capture_page(&fixture, Some(&fresh["cursor"])).unwrap();
+        assert_eq!(caught_up["reset"], false);
+        assert!(capture_bytes(&fixture, &caught_up).is_empty());
     }
 }
