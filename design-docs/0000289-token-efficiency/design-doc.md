@@ -2,7 +2,7 @@
 
 **Status**: In Progress
 
-**Progress**: 12/18 tasks complete
+**Progress**: 13/18 tasks complete
 
 **Last Updated**: 2026-12-31
 
@@ -214,7 +214,15 @@ This repeated read of a fixed inbox measures CLI output only. Provider token cou
 
 ### Pre-model lookup eligibility
 
-The version-pinned hook review found no configuration with a verified association between a private CAFleet handoff, an actual native submission and acceptance on that same turn. The Codex `UserPromptSubmit` candidate has a turn identifier but lacks verified linkage to the launcher handoff. Claude Code's `UserPromptSubmit` session identity cannot distinguish identical submissions. The OpenCode session context transform lacks a verified handoff-to-submission association and matching acceptance record. The delivery ledger tests exercise ordered claims, bound observations, replay and ambiguous dispositions. The adapters remain unqualified. Ordinary messages retain the fetch-only PTY route.
+The version-pinned probes used the checked `d6e48444` build, real native clients and the loopback provider on tmux and herdr. Each probe delivered a 512-scalar message through the broker, checked its exact lookup and PTY reference, pasted an identical reference manually, then submitted an edited copy. The first two prompts matched byte for byte. The edited copy reached the provider. The hook exposed no independent launcher input that identified which copy represented authorized delivery.
+
+| Frontend | Probe | Observed association |
+|---|---|---|
+| Codex 0.178.0 | `hookcod289`, `UserPromptSubmit` | Session and turn IDs. Only the reviewed probe hook was trusted in the disposable home after the initial trust prompt blocked the probe. |
+| Claude Code 2.1.350 | `hook289`, `UserPromptSubmit` | Session and prompt IDs. |
+| OpenCode 2.5.1 | `hook289`, session context | User message ID, role and content. |
+
+A native identifier alone cannot link the pending turn to a private CAFleet submission. Under proposal 7 all six configurations therefore use the exact fetch-only PTY route. An automatic attachment would require both a launcher binding and matching native acceptance. No live attachment was attempted. Ordered claim, no-effect release, ambiguous disposition, observation and restart tests cover the ledger separately. Live lost-acknowledgment and partial-settlement tests for an eligible adapter remain conditional on that association.
 
 ### Local checks
 
@@ -375,6 +383,73 @@ The release check used isolated homes, a loopback provider, a rejecting proxy an
 
 The loopback provider induces deterministic real frontend behavior. Production provider review policy, native consumption beyond the selected fixtures and release CI each require separate evidence.
 
+### Native confirmation and rollback at `97e54c15`
+
+The OpenCode 2.5.1 Director ran `mini --standalone --model opencode-go/gpt-6-luna` on tmux (300×48) and herdr (274×47) using the unmodified release executable with SHA-256 `9641eaedb8acf5f6b0dc601557c3c872d9b6c488e2d357a60762e0e3876b07e2`. Each cell started with a fresh registered fleet and enabled wake generation 1. The goal supplied the Director ID and database, and requested the receipt from the next synthetic wake. Only the synthetic item provided the receipt. The driver issued no acknowledgment. The ledger independently records counts and bindings, without attributing a tool caller.
+
+| Trial on each multiplexer | Native action | Durable observation before retirement |
+|---|---|---|
+| `again60` | Report completion with the attached receipt | Wake 1 and sequence 1 acknowledged once. Inactive goal generation 2. Disabling wake preserved the result. |
+| `again61` | Report progress, pause, resume, then disable | One acknowledgment at active generation 1. Inactive generation 2, active generation 3, then inactive generation 4. No second submission or acknowledgment. |
+| `again62` | Interrupt with Escape after submission and resume | Inactive generation 2 followed by active generation 3. The original generation-1 submission remained held, with zero acknowledgments and no duplicate. Consumption remained unknown. |
+
+Private manifests and ledger summaries were exported before retirement. The interrupted case establishes the hold. An operator needs independent consumption evidence to reconcile it. The checked OpenCode loopback suite passed all eight cases in `postwake289`.
+
+In `rollback289`, each real frontend and multiplexer ran with the isolated loopback provider. A Director received message 1, enabled messaging, saved a UTF-8 original and queued reply 2. Disabling messaging advanced its generation to 2. A new CLI process replayed the identical reply receipt, read the exact original and received `unsupported` for a new reply key. The subsequent ordinary long message 3 arrived through the generic PTY. Each database had four write receipts and three ordered messages. All six cells passed. These checks cover CLI restart and rollback independently of provider usage.
+
+### Release candidate `5d6d733c`
+
+The candidate SHA-256 is `40a396ad6f5059f13eb9490a48bbab10dd2fa767c3bfb1aeb4ec1442d1663401`. The OpenCode plugin sets `native_confirmation: true` on both matching native completions and attached receipt confirmations. The same transaction that confirms a submitted wake checks the active generation while enabled. An intervening pause, replacement or external settlement returns a conflict without advancing the goal. An exact outstanding submission can drain while disabled. The original request ID replays a committed result. Manual reconciliation still requires independently verified consumption. In `again64` the production extension completed one goal in each multiplexer. Each Director ended ready at inactive goal generation 2 with one acknowledged delivery, one acknowledged event and one acknowledgment receipt. These runs establish the receipt path for the exercised tools. Uncorrelated host success still leaves a hold.
+
+#### Native delivery and rollback
+
+The following runs used tmux 3.8 and herdr 0.9.5 with disposable homes, a rejecting proxy and a deterministic loopback provider. Each time is the elapsed seconds between the first and last journal entries, including setup and cleanup. Each column represents a separate pass per row. These timings describe the runs and have no statistical performance interpretation.
+
+| Backend / mux | Director minimum | Current | Earlier Member | Baseline | Candidate | Earlier | Rollback | Repeat | Minimum rollback |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| Codex / tmux | 0.177.3 | 0.178.0 | 0.174.0 | 12.58 | 11.58 | 11.80 | 16.63 | 16.99 | 16.46 |
+| Codex / herdr | 0.177.3 | 0.178.0 | 0.174.0 | 12.30 | 11.97 | 11.95 | 18.22 | 17.53 | 17.35 |
+| Claude Code / tmux | 2.1.337 | 2.1.350 | 2.1.336 | 10.60 | 12.29 | 11.46 | 16.65 | 15.99 | 15.65 |
+| Claude Code / herdr | 2.1.337 | 2.1.350 | 2.1.336 | 11.31 | 11.65 | 12.04 | 16.99 | 17.43 | 16.68 |
+| OpenCode / tmux | 2.4.5 | 2.5.1 | 2.4.1 | 12.61 | 11.80 | 13.75 | 16.37 | 17.19 | 16.34 |
+| OpenCode / herdr | 2.4.5 | 2.5.1 | 2.4.1 | 12.23 | 12.32 | 12.92 | 19.18 | 17.45 | 16.89 |
+
+- Run the screen recorder with `--form notification`, the selected backend and `--director` pointing at the minimum version. Baseline (`matrix-pre`, `7a1bc5c7`) and candidate (`matrix-candidate`) used the current Member. Earlier (`earlier-member`) used the candidate with the indicated earlier Member on the executable path. All 18 cells verified exact broker retrieval of messages 1–4, at 512 and 513 Unicode scalars for each recipient. The Director checks observed the provider input. The Member checks also verified exact PTY bytes.
+- Use the [rollback test](../../tools/README.md#verify-native-messaging-rollback) from `252c2d2b` against the same candidate. Rollback and Repeat (`rollback-final2` and `rollback-final3`) used the current Director and Member. The repeat omitted the intended Director override. Minimum rollback (`rollback-final4`) used the verified minimum Director and current Member. All 18 cases verified the initial 513-scalar notification, managed reply, disabled write refusal and exact retrieval across fresh CLI processes. Member 2/run 1 exited, producing event 1 and notification 3. Member 3/run 2 received the 16,385-scalar generic fallback as message 4. All four messages were sent and all four write receipts were retained. This exercises replacement in the same fleet. It preserves the existing role restrictions, including the separate OpenCode Member eligibility boundary on tmux.
+- The exploratory replacement run (`restart289`) expected only three messages in all six cells. `restart2-289` verified the intervening runner exit and passed all six. The first standalone test attempt (`rollback-final1`) stopped at registration on three cells, with one command-paint timeout and two startup header mismatches. The final harness uses the canonical scratch path, verifies every message association and records cleanup. The private comparison export retains the failed attempts separately.
+- These tests establish generic fallback after disabling messaging. The disabled wake drain and the hold on ambiguous consumption were verified independently in the OpenCode trials. No measured cell establishes eligibility for automatic pre-model lookup.
+
+#### Idle requests and stall delivery
+
+The `idle-wake2` trial counted requests at the isolated OpenCode provider. Start an active goal, observe its unique synthetic receipt in the provider input, then confirm that exact delivery from the authenticated native shell. Wait at least 150 seconds without outstanding work, including the periodic reconciliation scans. Replace the objective and verify one new submission and a distinct receipt before acknowledging it.
+
+| OpenCode 2.5.1 Director | Idle seconds | Requests before → after idle | New submissions after replacement | Additional requests after replacement |
+|---|---:|---:|---:|---:|
+| tmux | 150.010 | 4 → 4 | 1 | 2 |
+| herdr | 150.002 | 4 → 4 | 1 | 2 |
+
+A continuation and a provider request have distinct counts. The first fixture expected the goal tool in the provider's top-level tool list. That interface was unavailable in both cells. The second fixture used independently observed input and explicit settlement. The automatic tool confirmation trials are reported separately.
+
+In `stall-live2`, enable wake before starting the new OpenCode Member. Assign task 1 to Member 3/run 2. The assignment and goal-start events coalesced into the first delivery. Confirm the observed receipt, then leave the assignment pending. Both multiplexers produced one stall event for `task:1:2` with a 120,000 ms interval between the last recorded progress and the deadline. The test observed the emitted flag 325 ms after the deadline on tmux and 479 ms after it on herdr. Each provider received one additional distinct synthetic receipt and the authenticated shell settled the matching delivery. Ten more seconds of scanning produced no further stall event or new receipt. These checks used the real OpenCode frontend and a controlled local provider. They establish event behavior independently of paid usage.
+
+In `blocked-fence`, each of the six authenticated Director shells explicitly reported `frontend_ready: false` and received no wake. With readiness restored the Director reserved sequence 1, paused the goal and attempted the original submission. It returned `submitted: false`. Resume at generation 3 produced a distinct reservation for the same sequence. Disable removed the reservation, deactivated the goal at generation 4 and left sequence 1 unacknowledged. This checks the explicit readiness input. The live composer trials separately cover detection of a busy editor.
+
+#### Command outcomes
+
+The `bound-outcomes` loopback probe enabled wake on a disposable fleet, then submitted a single `member exec` to the current Member. The test helper ran inside the native shell. A `wake-probe` for missing input 222 returned `forbidden`. Input 1 ran the fixed `/usr/bin/true` wrapper and returned exit code 0, no signal and empty output. A replay with the original key and another request with a new key returned the same result. Each of the six backend and multiplexer pairs recorded one execution bound to the run and one unacknowledged event at sequence 1. Generic native commands have no equivalent outcome guarantee.
+
+#### Local package and regression checks
+
+The workspace suite passed 673 CAFleet tests, 18 terminal tests and three doctests, with 12 ignored child fixtures. The six focused wake tests and lint passed again after removing a redundant test helper. Type checking, the site build and the isolated checked and stripped builds passed. The builds installed identical schemas and 38 assets. The candidate refused the old database without changing the database, WAL or SHM bytes. The earlier Lean run covers the unchanged proof inputs.
+
+The stripped tree excluded the specification guide, proof sources and recorded screens. The release cross-build used offline dependencies with automatic provisioning disabled and neither Lean nor Lake on the executable path. Both the release archive and the Homebrew bottle contained exactly the intended executable with the built digest and executable permissions for each target.
+
+| Target | Executable SHA-256 | Dependency check |
+|---|---|---|
+| `aarch64-apple-darwin` | `968cd567d98a5af70d4bfe1c58b7de42d677a3f639a2c136c0bedd360aa2e3ae` | System, charset and iconv libraries |
+| `aarch64-unknown-linux-musl` | `ac673e6217c959006ded8de6402c6dfaa8156a74f142983360e8602d21c8e61d` | Static ELF |
+| `x86_64-unknown-linux-musl` | `5c16e5c56d548094f217ee4375fb8c05c1b44913a402fc1421b06a4d65015d6d` | Static ELF |
+
 ### Operator response trials
 
 The `f92e7ce8` tmux trials used the verified original launcher and a separate successor. Codex `swap13` timed out preparing the successor. After a longer startup wait, `swap14` and `swap15` transferred ownership and started a Codex Member with `on-request` and `workspace-write`. The first request named `/usr/bin/true` and the second used a disposable no-op script in the same form as the recorded permission fixture. Neither produced an open permission interaction with a bound event within 100 seconds. Runner probes reported no detection gaps and an empty composer. The observations establish neither a permission decision nor a command outcome.
@@ -386,6 +461,19 @@ Trial `swap18` used the same fixture and verified the detached original before c
 Trial `swap19` used a fresh database and tmux session with Claude Code 2.1.350 in `default` mode. After the generation-2 transfer the launcher restored its terminal settings and waited for the operator to attach. It displayed the complete denial command for the disposable `permission-probe deny` request. The operator typed `DENY` and pressed Enter. The original launcher re-inspected the current request and executed the displayed command only after confirming an exact match. The trace recorded one confirmation and one response with exit status 0.
 
 On Member 2, run 1, interaction 1, opening event 1 and closing event 2 each referenced a distinct sent message to Director 1. The close reason was `not_visible`. The owner remained at generation 2 with no pending drain or unresolved response attempt. This verifies operator-authorized submission and closure after handover on Claude Code with tmux. The closure record alone cannot establish the native command outcome. Other release cells and independent native outcome checks remain open.
+
+### Release decision
+
+Preserve the generic defaults and keep managed operations available for explicitly configured trials. No automatic lookup adapter qualified. No capability has both an accepted production matrix and a complete paired score. Switching a feature on for a disposable trial establishes its observed behavior only.
+
+| Decision | Evidence still needed for promotion |
+|---|---|
+| Automatic ordinary lookup | A supported native input with launcher-owned provenance and acceptance on the same turn. Run the live failure and restart cases for that binding, then verify zero dedicated eligible fetch calls. |
+| Event-driven OpenCode goals | Verify the production-provider and minimum-version scope for the exact receipt path, including recovery of a pending delivery on a fresh native session. Keep submissions with unknown consumption held. |
+| Managed workflows, context and compact operations | Compare each switch with matched prerequisites in the complete workflow. Separate cold and warm cache strata, retain unsuccessful attempts and account for host input, calls and tool results. |
+| Release acceptance | Verify the remaining user-operated permission responses, automatic review decisions and later-version coverage. Confirm the Claude Code herdr geometry boundary under the release criteria. Run the release workflow in its clean environment. |
+
+The measured extraction savings, native transfer traces, off-switch tests and local packaging results apply to the reported scopes. Preserve the missing counters as unavailable. Use the [paired scorer](../../tools/README.md) with independently verified attestations for a release decision.
 
 ## Implementation
 
@@ -404,9 +492,9 @@ On Member 2, run 1, interaction 1, opening event 1 and closing event 2 each refe
 
 - [x] Add atomic ready/assignment, verified batch inbox, typed control, compact receipts and artifact references. Verify transaction idempotency, database/recipient fencing, body fidelity, ordering and exact retrieval under contention and restart. <!-- completed: 2026-12-31T20:19 -->
 - [ ] Implement and verify available pre-model adapters. Exercise acceptance, known no-effect fallback, ambiguous handoff, restart, forged references and fetch-only PTY boundaries on real native sessions. Keep each adapter behind its capability switch pending Step 7. <!-- completed: -->
-- [ ] Implement event-driven wait, OpenCode goal integration, stall episodes and bound command outcomes. Verify idle, user interruption, stale generations, blocked frontend and completion/refusal evidence across native paths. <!-- completed: -->
+- [x] Implement event-driven wait, OpenCode goal integration, stall episodes and bound command outcomes. Verify idle, user interruption, stale generations, blocked frontend and completion/refusal evidence across native paths. <!-- completed: 2026-12-31T23:07 -->
 
-COMMENT(programmer): Native acceptance still needs a correlated completion event and a verified pre-submission generation fence on the pinned OpenCode build. The authenticated fixed-command probe is available for disposable-session acceptance. See the wake lane integration note for the exact invocation and expected outcome.
+The bounded event checks cover proposals 13–16. The separate lookup experiment found no qualifying launcher association. Keep the fetch-only path until native evidence supports the remaining adapter tests.
 
 ### Step 4: Add progressive context and review evidence
 
