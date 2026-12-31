@@ -30,9 +30,9 @@ Count UTF-8 bytes and Unicode characters separately. Include cached input in gro
 mise //:score-native /path/to/plan.json /path/to/observations.json
 ```
 
-The scorer emits a deterministic JSON report with SHA-256s of the inputs, separate reports for cold and warm strata, attempt counts, per-accepted-task costs and paired off-minus-on deltas with median, range and sample count. Costs include measured work from unsuccessful attempts. The target must improve at the median and in at least 80% of planned pairs. Required zero counters, all oracles, both cache strata and the external release gates must pass before promotion. Exit 0 means the supplied plan passed, exit 1 means the report has a blocked comparison or gate, and exit 2 means input validation failed.
+The scorer emits a deterministic JSON report with SHA-256s of the inputs, separate reports for cold and warm strata, attempt counts, per-accepted-task costs and paired off-minus-on deltas with median, range and sample count. Costs include measured work from unsuccessful attempts. The target must improve at the median and in at least 80% of planned pairs. Promote a capability only for measured configurations with verified native parity and a passing paired savings comparison for that capability. The `native_matrix` gate, required zero counters, all oracles and both cache strata must pass. Exit 0 means the supplied plan passed, exit 1 means the report has a blocked comparison or gate, and exit 2 means input validation failed.
 
-The scorer checks the declared comparison and attestation references. Use the corresponding private originals to verify every attestation before release. Export the sanitized report through the authorized workflow.
+The scorer checks the declared comparison and attestation references. Use the corresponding private originals to verify every attestation before activating a capability. Export the sanitized report through the authorized workflow.
 
 ## Verify native messaging rollback
 

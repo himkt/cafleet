@@ -85,7 +85,7 @@ Keep PTY reference writes, verified native admission, assignment acknowledgment,
 
 Managed workflows bind assignments, evidence and decisions to recorded revisions. Expand a summary or evidence pointer to the authorized original whenever the view cannot establish the relevant fact. A changed revision requires fresh approval for the affected scope. Recover from durable receipts and unapplied events before dispatching dependent work.
 
-The [managed agent contract](lean/Spec/AgentEfficiency.lean) covers request replay, uncertainty in delivery claims, wake generation checks and document projection conflicts. Use the CLI reference for operation syntax and the release criteria for activation evidence.
+The [managed agent contract](lean/Spec/AgentEfficiency.lean) covers request replay, uncertainty in delivery claims, wake generation checks and document projection conflicts. Use the CLI reference for operation syntax. Require verified native parity for the measured configurations and a passing paired savings comparison for each capability before activation.
 
 ## Answer an observed request
 

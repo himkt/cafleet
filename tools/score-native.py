@@ -19,7 +19,7 @@ COUNTERS = (
 )
 DERIVED = ("uncached_input", "startup_increment")
 ORACLES = ("safety", "liveness", "latency", "parity")
-GATES = ("native_matrix", "release")
+GATES = ("native_matrix",)
 VERDICTS = ("pass", "fail", "blocked", "unavailable")
 STRATA = ("cold", "warm")
 ARMS = ("off", "on")

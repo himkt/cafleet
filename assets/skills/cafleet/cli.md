@@ -138,7 +138,7 @@ Pass a session-bound short form after `cafleet agent` with the same database sel
 | `event-inspect MESSAGE_ID` | Verified inbound message |
 | `evidence-read EVIDENCE_ID [--offset BYTES] [--length BYTES] [--format utf8\|base64]` | Opaque evidence ID and optional byte range |
 
-Managed capabilities start disabled. The Director uses `capability` with `name`, `state` (`enabled` or `disabled`) and `expected_generation` (initially `0`). The returned generation binds the next change. Enable a capability only for a supported environment after the applicable native and release gates pass. Follow the existing literal, broker and native procedures when a managed capability is unavailable or disabled. Evidence publication and reads require a verified session and access to the evidence's fleet and scope.
+Managed capabilities start disabled. The Director uses `capability` with `name`, `state` (`enabled` or `disabled`) and `expected_generation` (initially `0`). The returned generation binds the next change. Enable a capability only for measured configurations with verified native parity and a passing paired savings comparison for that capability. Follow the existing literal, broker and native procedures when a managed capability is unavailable or disabled. Evidence publication and reads require a verified session and access to the evidence's fleet and scope.
 
 ```bash
 cafleet agent capability --params '{"name":"repo-query","state":"disabled","expected_generation":0}' --request-id disable-repo-query
