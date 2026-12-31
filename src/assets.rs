@@ -525,7 +525,24 @@ registerHooks({
     }
     if (specifier === "node:child_process") {
       const shim = `
+        import { PassThrough } from "node:stream"
+
         export function execFile(file, args, options, callback) {
+          if (args[0] === "internal-lookup") {
+            const stdin = new PassThrough()
+            let input = ""
+            stdin.setEncoding("utf8")
+            stdin.on("data", chunk => { input += chunk })
+            stdin.once("end", () => {
+              try {
+                const {error, stdout} = globalThis.cafleetLookupFixture(file, args, input)
+                callback(error, stdout, "")
+              } catch (cause) {
+                callback(cause, "", "")
+              }
+            })
+            return {stdin}
+          }
           queueMicrotask(() => {
             try {
               const reply = globalThis.cafleetGoalFixture(file, args)
@@ -630,6 +647,12 @@ async function host(storage = new Map()) {
     } },
   })
 
+  async function inContextMessages(messages) {
+    const input = {sessionID, messages}
+    await contextHook(input)
+    return input.messages
+  }
+
   return {
     storage, entries, items, faults,
     schemas: [...tools.values()].map(({ name, input }) => [name, input]),
@@ -646,13 +669,93 @@ async function host(storage = new Map()) {
     deliver() { return this.emit("session.inbox.delivered", { inboxID: items.at(-1).id }) },
     command: text => command.execute({ sessionID, prompt: { text } }),
     goal: () => storage.get(goalKey),
+    inContextMessages,
     async inContext(item) {
       const message = { id: item.id, metadata: item.metadata, role: "user", content: [{ type: "text", text: item.text }] }
-      const input = { sessionID, messages: [message] }
-      await contextHook(input)
-      return input.messages.length
+      return (await inContextMessages([message])).length
     },
   }
+}
+
+const notification = "[cafleet #51 from #2] resume your work if something was running | fetch"
+
+function textPart(text) {
+  return {type: "text", text}
+}
+
+function notificationMessage() {
+  return {id: "lookup-turn", role: "user", content: [textPart(notification)]}
+}
+
+async function lookupHost(t, {stdout, error = null, enabled = true}) {
+  const executable = fileURLToPath(new URL("./lookup-executable", installed))
+  const previous = process.env.CAFLEET_LOOKUP_EXE
+  if (enabled) {
+    writeFileSync(executable, "", {mode: 0o700})
+    process.env.CAFLEET_LOOKUP_EXE = executable
+  } else {
+    delete process.env.CAFLEET_LOOKUP_EXE
+  }
+  const requests = []
+  globalThis.cafleetLookupFixture = (file, args, input) => {
+    requests.push({file, args, input: JSON.parse(input)})
+    return {error, stdout}
+  }
+  t.after(() => {
+    delete globalThis.cafleetLookupFixture
+    if (previous === undefined) delete process.env.CAFLEET_LOOKUP_EXE
+    else process.env.CAFLEET_LOOKUP_EXE = previous
+  })
+  return {...await host(), executable, requests}
+}
+
+test("OpenCode attaches lookup output as a separate text part on the latest notification", async t => {
+  const context = "original\tα\r\n漢字  "
+  const h = await lookupHost(t, {stdout: JSON.stringify({context})})
+  const previous = {id: "earlier-turn", role: "user", content: [textPart("earlier prompt")]}
+  const latest = notificationMessage()
+  const expected = [previous, {...latest, content: [textPart(notification), textPart(context)]}]
+
+  const enriched = await h.inContextMessages(structuredClone([previous, latest]))
+  assert.deepEqual(enriched, expected)
+  assert.deepEqual(await h.inContextMessages(enriched), expected)
+  assert.deepEqual(h.requests, [{
+    file: h.executable,
+    args: ["internal-lookup", "opencode"],
+    input: {prompt: notification, session_id: "goal-session", turn_id: "lookup-turn"},
+  }])
+})
+
+test("OpenCode leaves ineligible user prompts untouched without running a lookup", async t => {
+  const h = await lookupHost(t, {stdout: JSON.stringify({context: "unexpected"})})
+  const latest = notificationMessage()
+  const plain = {id: "other-turn", role: "user", content: [textPart("normal prompt")]}
+  const cases = [
+    ["older notification", [latest, plain]],
+    ["multiple text parts", [{...latest, content: [textPart(notification), textPart("extra")]}]],
+    ["mixed parts", [{...latest, content: [textPart(notification), {type: "image", url: "fixture"}]}]],
+    ["extra text in the same part", [{...latest, content: [textPart(notification + "\nextra")]}]],
+    ["edited whitespace", [{...latest, content: [textPart(notification + " ")]}]],
+    ["missing turn ID", [{role: latest.role, content: latest.content}]],
+  ]
+  for (const [name, messages] of cases) {
+    assert.deepEqual(await h.inContextMessages(structuredClone(messages)), messages, name)
+    assert.deepEqual(h.requests, [], name)
+  }
+})
+
+for (const [name, options] of [
+  ["empty lookup reply", {stdout: "{}"}],
+  ["malformed lookup reply", {stdout: "{"}],
+  ["failed lookup", {stdout: "", error: Error("lookup unavailable")}],
+  ["lookup disabled", {stdout: "{}", enabled: false}],
+]) {
+  test(`OpenCode preserves the fetch reference after ${name}`, async t => {
+    const h = await lookupHost(t, options)
+    const messages = [notificationMessage()]
+    assert.deepEqual(await h.inContextMessages(structuredClone(messages)), messages)
+    assert.equal(h.requests.length, options.enabled === false ? 0 : 1)
+  })
 }
 
 function wakeRpc(args, state) {
