@@ -614,6 +614,20 @@ mod tests {
     use std::os::unix::net::UnixStream;
 
     #[test]
+    fn reads_complete_reply_after_peer_closes() {
+        let (mut peer, mut client) = UnixStream::pair().unwrap();
+        let expected = serde_json::json!({"capability": "enabled"});
+        let deadline = Instant::now() + CLIENT_BUDGET;
+        write_frame(&mut peer, &Response::Ok(expected.clone()), deadline).unwrap();
+        drop(peer);
+
+        match read_frame(&mut client, deadline).unwrap() {
+            Response::Ok(actual) => assert_eq!(actual, expected),
+            Response::Error(error) => panic!("expected a successful RPC reply, got {error}"),
+        }
+    }
+
+    #[test]
     fn authenticates_only_the_current_registered_peer_in_the_selected_database() {
         let mut fixture = Fixture::new();
         let (_artifacts, _lock, _owner) = fixture.running_owner();
