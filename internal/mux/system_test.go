@@ -18,7 +18,8 @@ import (
 func TestSystemRunnerBinaryExistsUsesAbsoluteExecutablePATHEntries(t *testing.T) {
 	root := t.TempDir()
 	t.Chdir(root)
-	for _, dir := range []string{"relative", "directory", "noexec", "linked"} {
+	t.Setenv("GODEBUG", "")
+	for _, dir := range []string{"relative", "directory", "noexec", "absolute"} {
 		if err := os.Mkdir(filepath.Join(root, dir), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -30,24 +31,37 @@ func TestSystemRunnerBinaryExistsUsesAbsoluteExecutablePATHEntries(t *testing.T)
 	if err := os.WriteFile(filepath.Join(root, "noexec", name), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
+	for _, dir := range []string{"relative", "absolute"} {
+		fixture := "#!/bin/sh\nprintf '" + dir + "\\n'\n"
+		if err := os.WriteFile(filepath.Join(root, dir, name), []byte(fixture), 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := os.Symlink(executable, filepath.Join(root, "relative", name)); err != nil {
-		t.Fatal(err)
-	}
-	path := []string{"", "relative", filepath.Join(root, "directory"), filepath.Join(root, "noexec"), filepath.Join(root, "linked")}
-	t.Setenv("PATH", strings.Join(path, string(os.PathListSeparator)))
-	if (SystemRunner{}).BinaryExists(name) {
-		t.Fatal("accepted a relative PATH hit, directory or nonexecutable file")
-	}
-	if err := os.Symlink(executable, filepath.Join(root, "linked", name)); err != nil {
-		t.Fatal(err)
-	}
-	if !(SystemRunner{}).BinaryExists(name) {
-		t.Fatal("did not find an executable file through an absolute PATH entry")
-	}
+	absolute := filepath.Join(root, "absolute")
+	nonmatches := []string{filepath.Join(root, "directory"), filepath.Join(root, "noexec")}
+	runner := SystemRunner{}
+	t.Run("relative match first", func(t *testing.T) {
+		path := append(append([]string(nil), nonmatches...), "relative", absolute)
+		t.Setenv("PATH", strings.Join(path, string(os.PathListSeparator)))
+		if runner.BinaryExists(name) {
+			t.Error("relative first match must be unavailable even when an absolute match follows")
+		}
+		out, err := runner.RunFor([]string{name}, time.Second)
+		var failure *RunFailure
+		if out != "" || !errors.As(err, &failure) || failure.Kind != RunNotStarted || !strings.Contains(failure.Detail, exec.ErrDot.Error()) {
+			t.Fatalf("relative first match returned (%q, %v), want ErrDot before launch", out, err)
+		}
+	})
+	t.Run("absolute match first", func(t *testing.T) {
+		path := append(append([]string(nil), nonmatches...), absolute, "relative")
+		t.Setenv("PATH", strings.Join(path, string(os.PathListSeparator)))
+		if !runner.BinaryExists(name) {
+			t.Fatal("absolute first match must be available")
+		}
+		if out, err := runner.RunFor([]string{name}, time.Second); err != nil || out != "absolute\n" {
+			t.Fatalf("absolute first match returned (%q, %v), want absolute fixture output", out, err)
+		}
+	})
 }
 
 func TestSystemRunnerPreservesArgvAndReturnsLossyStdout(t *testing.T) {
