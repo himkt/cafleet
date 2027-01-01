@@ -2,6 +2,7 @@ package control
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -136,6 +137,7 @@ func TestLifecycleControlRejectsMalformedTypedReplies(t *testing.T) {
 		{"extra prepared field", "prepare", lifecycleTestReply(`{"extra":false,` + prepared[1:]), ""},
 		{"missing child", "start", lifecycleTestReply(prepared), ""},
 		{"missing identity value", "start", lifecycleTestReply(strings.Replace(started, `"owner_epoch":2,`, "", 1)), ""},
+		{"shutdown runner error", "shutdown", frameRustErrorBody, "runner control: failed"},
 		{"missing explicit native exit", "shutdown", lifecycleTestReply(`{"cleanup_state":"complete","diagnostics":[]}`), ""},
 		{"multiple native exit variants", "shutdown", lifecycleTestReply(`{"native_exit":{"Code":7,"Signal":9},"cleanup_state":"incomplete","diagnostics":[]}`), ""},
 		{"noninteger native exit", "shutdown", lifecycleTestReply(`{"native_exit":{"Code":7.0},"cleanup_state":"complete","diagnostics":[]}`), ""},
@@ -167,6 +169,12 @@ func TestLifecycleControlRejectsMalformedTypedReplies(t *testing.T) {
 			}
 			if err == nil || (tc.message != "" && err.Error() != tc.message) {
 				t.Fatalf("reply error = %v, want rejection %q", err, tc.message)
+			}
+			if tc.operation == "shutdown" {
+				wantOutcomeError := tc.reply != frameRustErrorBody
+				if errors.Is(err, ErrShutdownReply) != wantOutcomeError {
+					t.Fatalf("errors.Is(%v, ErrShutdownReply) = %t, want %t", err, !wantOutcomeError, wantOutcomeError)
+				}
 			}
 		})
 	}
