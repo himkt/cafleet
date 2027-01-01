@@ -609,7 +609,7 @@ mod tests {
             deadline.remaining().unwrap();
             std::thread::sleep(Duration::from_millis(5));
         }
-        pthread_kill(deletion.as_pthread_t(), Signal::SIGTERM).unwrap();
+        pthread_kill(deletion.as_pthread_t() as _, Signal::SIGTERM).unwrap();
         held.release().unwrap();
         deletion.join().unwrap();
     }

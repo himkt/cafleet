@@ -5978,6 +5978,58 @@ pub(super) fn receive_input_expiration(
 #[cfg(test)]
 mod tests {
     #[test]
+    #[ignore = "launched by the Go clock parity test"]
+    fn go_clock_peer() {
+        use crate::error::CafleetError;
+        use crate::time::{Clock, SystemClock};
+        use std::fs;
+        use std::path::PathBuf;
+
+        let dir = PathBuf::from(std::env::var_os("CAFLEET_CLOCK_PEER_DIR").unwrap());
+        assert!(dir.is_absolute());
+        let clock = SystemClock;
+        let wire_path = dir.join("wire.txt");
+
+        match std::env::var("CAFLEET_CLOCK_PEER_MODE").unwrap().as_str() {
+            "capture" => {
+                let started = clock.now();
+                let ordinary = InputExpiration::capture(started + Duration::from_secs(4), &clock)
+                    .unwrap()
+                    .monotonic_ns();
+                let long = InputExpiration::capture(started + Duration::from_secs(30), &clock)
+                    .unwrap()
+                    .monotonic_ns();
+                let elapsed = clock.monotonic_sample().unwrap().monotonic_ns;
+                fs::write(wire_path, format!("{ordinary}\n{long}\n{elapsed}\n")).unwrap();
+            }
+            "receive" => {
+                let wire = fs::read_to_string(wire_path).unwrap();
+                let [ordinary, long, elapsed] = wire.lines().collect::<Vec<_>>()[..] else {
+                    panic!("wire requires exactly three expiration values");
+                };
+                let admitted = clock.now();
+                let receive = |wire: &str| {
+                    super::receive_input_expiration(wire.parse().unwrap(), admitted, &clock)
+                };
+                let budget = |wire| {
+                    receive(wire)
+                        .unwrap()
+                        .checked_duration_since(admitted)
+                        .unwrap()
+                        .as_nanos()
+                };
+                assert!(matches!(receive(elapsed), Err(CafleetError::DeadlineExceeded)));
+                fs::write(
+                    dir.join("received.txt"),
+                    format!("{}\n{}\nexpired\n", budget(ordinary), budget(long)),
+                )
+                .unwrap();
+            }
+            mode => panic!("unknown clock peer mode {mode:?}"),
+        }
+    }
+
+    #[test]
     fn a_disarmed_partial_message_releases_queued_input_after_manual_submit() {
         use crate::broker::MessageStatus::Uncertain;
         use crate::runtime::service::test_support::scenario::{Paint, Runner, Step};

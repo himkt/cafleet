@@ -1973,7 +1973,7 @@ exec /bin/sleep 8"#,
         });
         std::io::stdin().read_exact(&mut [0]).unwrap();
         // Queue SIGTERM for the thread that owns and restores the deferral mask.
-        pthread_kill(cli.as_pthread_t(), Signal::SIGTERM).unwrap();
+        pthread_kill(cli.as_pthread_t() as _, Signal::SIGTERM).unwrap();
         std::fs::write(
             std::env::var_os("CAFLEET_TEST_WRAPPED_SIGNAL_ACK").unwrap(),
             [],
