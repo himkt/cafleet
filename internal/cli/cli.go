@@ -13,6 +13,7 @@ import (
 
 	"github.com/himkt/cafleet"
 	"github.com/himkt/cafleet/internal/config"
+	"github.com/himkt/cafleet/internal/lifecycle"
 )
 
 const databaseHelp = "SQLite database URL `sqlite:///<path>` [default: the running version's database under ~/.local/share/cafleet]"
@@ -44,14 +45,15 @@ func rootCommand() commandSpec {
 Usage: cafleet [OPTIONS] <COMMAND>
 
 Commands:
-  setup    ` + setupSummary + `
-  doctor   ` + doctorSummary + `
-  fleet    Fleet lifecycle
-  member   ` + memberSummary + `
-  message  Durable point-to-point messages
-  event    ` + eventSummary + `
-  input    ` + inputSummary + `
-  help     Print this message or the help of the given subcommand(s)
+  setup       ` + setupSummary + `
+  doctor      ` + doctorSummary + `
+  fleet       Fleet lifecycle
+  member      ` + memberSummary + `
+  message     Durable point-to-point messages
+  event       ` + eventSummary + `
+  input       ` + inputSummary + `
+  permission  ` + permissionSummary + `
+  help        Print this message or the help of the given subcommand(s)
 
 Options:
       --database-url <URL>  ` + databaseHelp + `
@@ -65,8 +67,10 @@ Options:
 func rootCommands() map[string]commandSpec {
 	commands := brokerCommands()
 	maps.Copy(commands, memberCommands())
+	commands["internal-lookup"] = lookupCommand
 	commands["event"] = eventCommand
 	commands["input"] = inputCommand
+	commands["permission"] = permissionCommand
 	commands["setup"] = setupCommand
 	commands["doctor"] = doctorCommand
 	return commands
@@ -76,6 +80,8 @@ type commandContext struct {
 	explicitDatabaseURL   *string
 	stdin                 io.Reader
 	stdout                io.Writer
+	stderr                io.Writer
+	submitMemberInput     memberInputSubmit
 	spec                  commandSpec
 	databaseAtLevel       bool
 	repeatedDatabaseURL   bool
@@ -124,7 +130,12 @@ func writeOutput(out io.Writer, text string) error {
 }
 
 func Run(args []string, stdout, stderr io.Writer) int {
-	err := routeCommand(rootCommand(), commandContext{stdin: os.Stdin, stdout: stdout}, args, "", func(_ string, ctx commandContext, args []string) error {
+	return runWithMemberInput(args, os.Stdin, stdout, stderr, lifecycle.SubmitWrappedInput)
+}
+
+func runWithMemberInput(args []string, stdin io.Reader, stdout, stderr io.Writer, submit memberInputSubmit) int {
+	ctx := commandContext{stdin: stdin, stdout: stdout, stderr: stderr, submitMemberInput: submit}
+	err := routeCommand(rootCommand(), ctx, args, "", func(_ string, ctx commandContext, args []string) error {
 		return ctx.spec.run(ctx, args)
 	})
 	var result commandResult

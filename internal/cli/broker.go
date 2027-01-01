@@ -55,6 +55,7 @@ Options:
 ` + brokerDatabaseHelp + brokerHelpOption,
 			children: map[string]commandSpec{
 				"create": fleetCreateCommand,
+				"delete": fleetDeleteCommand,
 				"list": {
 					usage: brokerFleetList + " [OPTIONS]",
 					help: "List non-deleted fleets\n\nUsage: " + brokerFleetList + " [OPTIONS]\n\nOptions:\n" +
@@ -262,7 +263,8 @@ func (a *brokerArguments) consumeOption(ctx commandContext, args []string, comma
 		}
 	}
 	if label == "" {
-		usage := a.usage(ctx, command, positional, a.from != nil || a.to != nil || a.file != nil)
+		usage := a.usage(ctx, command, positional,
+			a.from != nil || a.to != nil || a.file != nil || command == fleetDelete || command == memberDelete)
 		if positional != "" {
 			return nil, usageError(usage, "unexpected argument '%s' found\n\n  tip: to pass '%s' as a value, use '-- %s'", args[0], args[0], args[0])
 		}
