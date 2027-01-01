@@ -89,6 +89,9 @@ func TestDeliveryStallPublishesBlockerAndRetriesInOrder(t *testing.T) {
 	if resultCalls != 1 || blocker.State != "uncertain" || blocker.StopCause == nil || *blocker.StopCause != "write_failed" || f.native.output.bytes != "abc" {
 		t.Fatalf("first result backpressure = %d offers, receipt %+v, child bytes %q", resultCalls, blocker, f.native.output.bytes)
 	}
+	if stage := f.coordinator.RetainedDeliveryStage(blocker.InputID); stage != "partial" {
+		t.Fatalf("retained blocker stage = %q, want partial", stage)
+	}
 	assertDeliveryStallEvents(t, f, events)
 	f.paintComposer("")
 	following := f.queue(t, "prompt:following", "next")
