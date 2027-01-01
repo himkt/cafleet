@@ -330,7 +330,7 @@ func panelockTestDatabase(t *testing.T) (string, string, Target) {
 }
 
 func panelockTestURL(path string) string {
-	return "sqlite://" + path
+	return "sqlite:///" + path
 }
 
 func panelockTestTarget() Target {
