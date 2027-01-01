@@ -125,10 +125,14 @@ func requestAttachment(ctx context.Context, root string, runner host.ProcessIden
 }
 
 func receiveRequest(ctx context.Context, root string, attach func(agent string, database storage.Identity) error) (_ bool, err error) {
+	return receiveBoundedRequest(ctx, root, 0, attach)
+}
+
+func receiveBoundedRequest(ctx context.Context, root string, readBudget time.Duration, attach func(agent string, database storage.Identity) error) (_ bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	process, err := host.InspectProcess(os.Getpid())
+	process, err := host.InspectProcessState(os.Getpid())
 	if err != nil {
 		return false, err
 	}
@@ -180,6 +184,18 @@ func receiveRequest(ctx context.Context, root string, attach func(agent string, 
 		return false, err
 	}
 	defer stop()
+	if readBudget > 0 {
+		deadline := time.Now().Add(readBudget)
+		if overall, ok := ctx.Deadline(); ok && overall.Before(deadline) {
+			deadline = overall
+		}
+		if err := stream.SetReadDeadline(deadline); err != nil {
+			return false, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	body, err := io.ReadAll(io.LimitReader(stream, attachmentLimit+1))
 	if err != nil {
 		return false, attachmentIOError(ctx, err)

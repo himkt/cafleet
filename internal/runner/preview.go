@@ -43,18 +43,25 @@ type PreviewReport struct {
 	MessageID *int64
 }
 
+type PreviewStatus struct {
+	FencedID          int64
+	OccupiedID        int64
+	AccountingPending bool
+}
+
 type PreviewWriter func(bytes []byte, deadline time.Time) (int, error)
 
 var ErrPreviewNotAttempted = errors.New("preview write was not attempted")
 
 type Preview struct {
-	conn      *sqlite3.Conn
-	options   PreviewOptions
-	plan      backend.ComposerPlan
-	target    panelock.Target
-	slot      *previewSlot
-	screenSeq uint64
-	fencedID  int64
+	conn          *sqlite3.Conn
+	options       PreviewOptions
+	plan          backend.ComposerPlan
+	target        panelock.Target
+	slot          *previewSlot
+	screenSeq     uint64
+	fencedID      int64
+	fencedAttempt *broker.PreviewAttempt
 }
 
 type previewGeometry struct {
@@ -127,6 +134,29 @@ func reportPreview(reason string, id int64) PreviewReport {
 func (p *Preview) fencePreview(id int64, err error) (PreviewReport, error) {
 	p.fencedID = id
 	return reportPreview("storage_unavailable", id), err
+}
+
+func (p *Preview) fencePreviewAttempt(slot *previewSlot, err error) (PreviewReport, error) {
+	p.fencedAttempt = new(slot.attempt)
+	return p.fencePreview(slot.attempt.MessageID, err)
+}
+
+func (p *Preview) Status() PreviewStatus {
+	return PreviewStatus{
+		FencedID: p.fencedID, OccupiedID: p.occupiedID(),
+		AccountingPending: p.fencedID == 0 && p.slot != nil && p.slot.pending,
+	}
+}
+
+// RetirementEvidence supplies the attempted write for a caller that revalidates the preview's binding during retirement.
+func (p *Preview) RetirementEvidence() *broker.PreviewAttempt {
+	if p.fencedAttempt != nil {
+		return new(*p.fencedAttempt)
+	}
+	if p.fencedID == 0 && p.slot != nil && p.slot.pending {
+		return new(p.slot.attempt)
+	}
+	return nil
 }
 
 func (p *Preview) Step(obs PreviewObservation, deadline time.Time, child PreviewWriter) (PreviewReport, error) {
@@ -308,7 +338,7 @@ func (p *Preview) writePreview(slot *previewSlot, pane *panelock.PaneLock, frame
 			slot.pending = true
 			return reportPreview("accounting_pending", id), writeErr
 		}
-		return p.fencePreview(id, errors.Join(writeErr, err))
+		return p.fencePreviewAttempt(slot, errors.Join(writeErr, err))
 	}
 	if accepted > 0 && accepted < len(frame) {
 		slot.phase = previewDisarmed
@@ -320,7 +350,7 @@ func (p *Preview) writePreview(slot *previewSlot, pane *panelock.PaneLock, frame
 			writeErr = errors.Join(writeErr, p.finishPreviewPaste(pane, frame, accepted, deadline))
 		}
 		if err != nil {
-			return p.fencePreview(id, errors.Join(writeErr, err))
+			return p.fencePreviewAttempt(slot, errors.Join(writeErr, err))
 		}
 		return reportPreview("ready", id), writeErr
 	}
@@ -339,6 +369,9 @@ func (p *Preview) writePreview(slot *previewSlot, pane *panelock.PaneLock, frame
 				return reportPreview("storage_unavailable", id), errors.Join(writeErr, err)
 			}
 			err = errors.Join(err, settleErr)
+		}
+		if accepted != 0 {
+			return p.fencePreviewAttempt(slot, errors.Join(writeErr, err))
 		}
 		return p.fencePreview(id, errors.Join(writeErr, err))
 	}
@@ -392,7 +425,7 @@ func (p *Preview) retryPreviewAccounting(slot *previewSlot, deadline time.Time) 
 	id := slot.attempt.MessageID
 	pane, err := panelock.TryAcquirePane(p.options.DatabaseURL, p.target)
 	if err != nil {
-		return p.fencePreview(id, err)
+		return p.fencePreviewAttempt(slot, err)
 	}
 	if pane == nil {
 		return reportPreview("accounting_pending", id), nil
@@ -412,7 +445,7 @@ func (p *Preview) retryPreviewAccounting(slot *previewSlot, deadline time.Time) 
 		if transientPreviewStorage(err) && p.conn.GetAutocommit() {
 			return reportPreview("accounting_pending", id), nil
 		}
-		return p.fencePreview(id, err)
+		return p.fencePreviewAttempt(slot, err)
 	}
 	slot.pending = false
 	return reportPreview("ready", id), nil

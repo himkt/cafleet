@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"reflect"
 	"runtime"
 	"syscall"
 	"unicode/utf8"
@@ -44,7 +45,7 @@ func StartSession(conn *sqlite3.Conn, agent string, server mux.CallerServer, con
 	if err != nil {
 		return nil, err
 	}
-	process, err := host.InspectProcess(os.Getpid())
+	process, err := host.InspectProcessState(os.Getpid())
 	if err != nil {
 		return nil, err
 	}
@@ -271,6 +272,10 @@ func (session *Session) resolveBinding(conn *sqlite3.Conn, fleetID int64) (*Bind
 }
 
 func (session *Session) Remove(conn *sqlite3.Conn) (err error) {
+	return session.removeWithPreview(conn, nil, nil)
+}
+
+func (session *Session) removeWithPreview(conn *sqlite3.Conn, original *Binding, evidence *broker.PreviewAttempt) (err error) {
 	tx, err := conn.BeginImmediate()
 	if err != nil {
 		return err
@@ -288,7 +293,15 @@ func (session *Session) Remove(conn *sqlite3.Conn) (err error) {
 		return err
 	}
 	if fleet != nil {
-		if _, err := session.resolveBinding(conn, *fleet); err != nil {
+		binding, err := session.resolveBinding(conn, *fleet)
+		if err != nil {
+			return err
+		}
+		var attempt *broker.PreviewAttempt
+		if original != nil && reflect.DeepEqual(original, binding) {
+			attempt = evidence
+		}
+		if _, err := broker.RetirePreview(conn, binding.DirectorID, attempt); err != nil {
 			return err
 		}
 	}
@@ -375,7 +388,7 @@ func (session *Session) requireDatabase(conn *sqlite3.Conn) error {
 }
 
 func requireLiveProcess(identity host.ProcessIdentity, exited string) error {
-	current, err := host.InspectProcess(identity.PID)
+	current, err := host.InspectProcessState(identity.PID)
 	if err != nil {
 		return err
 	}
