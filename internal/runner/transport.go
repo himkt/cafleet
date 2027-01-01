@@ -21,6 +21,8 @@ const (
 
 var errTransportDeadline = errors.New("operation exceeded its deadline")
 
+func IsTransportDeadline(err error) bool { return errors.Is(err, errTransportDeadline) }
+
 type TransportLimits struct{ InputBytes, DisplayBytes, BytesPerTick int }
 
 type TransportProgress struct {
@@ -320,6 +322,12 @@ func writeTransport(writer io.Writer, queue *[]byte, capacity int) (int, error) 
 		return 0, errors.New("terminal writer exceeded supplied bytes")
 	}
 	*queue = (*queue)[count:]
+	if errors.Is(err, io.ErrShortWrite) {
+		if err == io.ErrShortWrite && count > 0 && count < len(offer) {
+			return count, nil
+		}
+		return count, err
+	}
 	if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EINTR) {
 		return count, nil
 	}
