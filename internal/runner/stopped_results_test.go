@@ -55,15 +55,18 @@ func TestStoppedResultsDrainBetweenInteractionCloseAndNativeExit(t *testing.T) {
 	assertStoppedResult(t, f, 3, 71, "zero_bytes", "not_submitted", "runner_stopped", "")
 	assertStoppedResult(t, f, 4, 72, "partial", "uncertain", "", "short_write")
 	assertStoppedResult(t, f, 5, 73, "unknown", "uncertain", "", "write_failed")
-	assertObservationWriteCause(t, readObservationWriteEvent(t, f, 6).Event, `{"kind":"native_exit","exit_code":7}`)
+	assertObservationWriteCause(t, readObservationWriteEvent(t, f, 6).Event, `{"kind":"native_exit","exit_code":7,"exit_signal":null}`)
 }
 
 func TestStoppedResultsRestartFromLastCommittedSequenceAfterRollback(t *testing.T) {
 	f := newStoppedResultsFixture(t)
 	seedStoppedResults(t, f.conn, `(71,'accepted',NULL,'profile',NULL,NULL)`)
 	writer := newObservationTestWriter(t, f)
-	controller, err := NewObservationController(f.run)
+	controller, err := NewObservationController(stoppedResultsStartingSnapshot(f.run))
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.Started(f.run); err != nil {
 		t.Fatal(err)
 	}
 	events := &serviceEvents{run: f.run, controller: controller, writer: writer, wake: make(chan struct{}, 1)}
@@ -120,7 +123,7 @@ func newStoppedResultsFixture(t *testing.T) observationWriteFixture {
 
 func newStoppedResultsServiceEvents(t *testing.T, f observationWriteFixture, deadline time.Time) *serviceEvents {
 	t.Helper()
-	events, err := newServiceEvents(f.run, deadline)
+	events, err := newServiceEvents(stoppedResultsStartingSnapshot(f.run), deadline)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,6 +136,12 @@ func newStoppedResultsServiceEvents(t *testing.T, f observationWriteFixture, dea
 		t.Fatal(err)
 	}
 	return events
+}
+
+func stoppedResultsStartingSnapshot(run broker.RunRecord) broker.RunRecord {
+	run.Status = "starting"
+	run.ChildPID, run.ChildStartIdentity, run.StartedAt = nil, nil, nil
+	return run
 }
 
 func stoppedResultsService(f observationWriteFixture, events *serviceEvents) *memberService {

@@ -119,13 +119,14 @@ func TestDirectorRelayManualSubmitClearsOnlyAfterVerifiedEmptyRedraw(t *testing.
 	relayManualRequireLookupCount(t, directory, 0)
 	relayManualWrite(t, paintWrite, "n")
 	readUntil("manual-successor-enter\a")
-	for relayManualLookupCount(t, directory) == 0 && ctx.Err() == nil {
-		time.Sleep(5 * time.Millisecond)
-	}
-	relayManualRequireLookupCount(t, directory, 1)
+	relayManualWaitForLookupCount(t, directory, 1)
 	relayTestMessageState(t, conn, next.MessageID, "sent")
 	relayManualWrite(t, master, "q")
-	readUntil("manual-native-done\a")
+	readUntil("manual-native-idle\a")
+	relayManualRequireLookupCount(t, directory, 0)
+	if err := cmd.Process.Signal(unix.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("private relay failed: %v", err)
 	}
@@ -175,7 +176,7 @@ func TestDirectorRelayManualRelayHelper(t *testing.T) {
 				Server: sessionTestServer(), Context: sessionTestContext()}, nil
 		},
 	})
-	if err != nil || status != 0 {
+	if err != nil || status != 1 {
 		t.Fatalf("private native status = %d, %v", status, err)
 	}
 	os.Exit(0)
@@ -192,6 +193,7 @@ func TestDirectorRelayManualNativeHelper(t *testing.T) {
 	if err := attached.EnterRaw(); err != nil {
 		t.Fatal(err)
 	}
+	defer attached.Close()
 	timer := time.AfterFunc(8*time.Second, func() { os.Exit(124) })
 	defer timer.Stop()
 	paint := os.NewFile(3, "manual paint commands")
@@ -236,11 +238,10 @@ func TestDirectorRelayManualNativeHelper(t *testing.T) {
 	relayManualExpect(t, os.Stdin, "\r")
 	marker("manual-successor-enter")
 	relayManualExpect(t, os.Stdin, "q")
-	marker("manual-native-done")
-	if err := attached.Restore(); err != nil {
+	marker("manual-native-idle")
+	if _, err := io.Copy(io.Discard, paint); err != nil {
 		t.Fatal(err)
 	}
-	os.Exit(0)
 }
 
 func relayManualFetchLiteral(t *testing.T, key string) string {
@@ -287,6 +288,18 @@ func relayManualRequireLookupCount(t *testing.T, path string, want int) {
 	if got := relayManualLookupCount(t, path); got != want {
 		t.Fatalf("lookup sockets = %d, want %d", got, want)
 	}
+}
+
+func relayManualWaitForLookupCount(t *testing.T, path string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if relayManualLookupCount(t, path) == want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	relayManualRequireLookupCount(t, path, want)
 }
 
 func relayManualLookupCount(t *testing.T, path string) int {
