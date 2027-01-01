@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"reflect"
 	"slices"
 	"sync/atomic"
@@ -17,6 +18,7 @@ import (
 	"github.com/himkt/cafleet/internal/detector"
 	"github.com/himkt/cafleet/internal/lifecycle"
 	"github.com/himkt/cafleet/internal/storage"
+	"github.com/himkt/cafleet/internal/terminal"
 	"github.com/ncruces/go-sqlite3"
 )
 
@@ -41,6 +43,7 @@ type serviceEvents struct {
 	shutdown              atomic.Pointer[time.Time]
 	diagnostics           serviceDiagnostics
 	flushing              *serviceDiagnosticRequest
+	echo                  *diagnosticEcho
 
 	wake     chan struct{}
 	progress chan struct{}
@@ -103,6 +106,7 @@ func newServiceEvents(run broker.RunRecord, deadline time.Time) (*serviceEvents,
 	observer.requestReady = func() bool {
 		return events.shutdown.Load() == nil && events.InputHealth().Eligibility == "hold:interaction"
 	}
+	events.startDiagnosticEcho(os.Stderr, terminal.IsTerminal(os.Stderr))
 	go events.runWorker(ctx, conn, run)
 	return events, nil
 }
@@ -138,9 +142,11 @@ func (events *serviceEvents) CurrentRequest() *ObservedRequest {
 
 func (events *serviceEvents) RecordInputDiagnostic(source, detail string) {
 	at := previewStamp(time.Now())
-	events.diagnostics.merge(broker.RunnerDiagnosticEntry{Source: broker.RunnerDiagnosticSource(source), Message: broker.DiagnosticText(detail),
-		FirstAt: at, LastAt: at, Count: 1})
+	entry := broker.RunnerDiagnosticEntry{Source: broker.RunnerDiagnosticSource(source), Message: broker.DiagnosticText(detail),
+		FirstAt: at, LastAt: at, Count: 1}
+	events.diagnostics.merge(entry)
 	events.flushDiagnostics()
+	events.echo.offer(entry.Source, entry.Message)
 }
 
 func (buffer *serviceDiagnostics) drop(count uint64) {
@@ -442,7 +448,15 @@ func (events *serviceEvents) eventCounts(err error) (uint64, uint64, error) {
 }
 
 func (events *serviceEvents) RecordCleanup(outcome lifecycle.ShutdownOutcome, deadline time.Time,
-	lock *artifact.RunLock, preview *servicePreviewRetirement) error {
+	lock *artifact.RunLock, preview *servicePreviewRetirement) (err error) {
+	defer func() {
+		for _, detail := range outcome.Diagnostics {
+			events.echo.offer("shutdown", broker.DiagnosticText(detail))
+		}
+		if err != nil {
+			events.echo.offer("shutdown", broker.DiagnosticText("cleanup evidence pending: "+err.Error()))
+		}
+	}()
 	if cutoff := events.shutdown.Load(); cutoff != nil {
 		deadline = minServiceDeadline(deadline, *cutoff)
 	}
@@ -484,6 +498,7 @@ func (events *serviceEvents) RecordCleanup(outcome lifecycle.ShutdownOutcome, de
 }
 
 func (events *serviceEvents) Close() error {
+	events.echo.stop()
 	events.cancel()
 	<-events.done
 	return events.closeErr

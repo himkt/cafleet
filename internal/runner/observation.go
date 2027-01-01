@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -294,6 +295,9 @@ type ObservedRequest struct {
 	Classification        broker.InteractionClass
 	RuleID                string
 	OutputSeq, Generation uint64
+	operation             *string
+	choices               []string
+	region                *detector.PermissionRegion
 }
 
 type ObservationController struct {
@@ -305,6 +309,7 @@ type ObservationController struct {
 	update           EpisodeUpdate
 	synchronized     bool
 	request          *ObservedRequest
+	requestInTransit bool
 	answers          map[string]detector.AnswerMatch
 	generation       uint64
 	requestReady     func() bool
@@ -369,8 +374,9 @@ func (controller *ObservationController) Observe(frame ObservationFrame, moment 
 		return EpisodeUpdate{}, fmt.Errorf("%w: %w", ObservationDetectorFailure, err)
 	}
 	var answers map[string]detector.AnswerMatch
+	var region *detector.PermissionRegion
 	if value.MatchEvidence == "complete" && (value.Kind == "permission_request" || value.Kind == "question") {
-		answers, err = detector.MatchAnswers(controller.tracker.run.Backend, frame.View, value)
+		answers, region, err = detector.MatchAnswersWithRegion(controller.tracker.run.Backend, frame.View, value)
 		if err != nil {
 			return EpisodeUpdate{}, fmt.Errorf("%w: %w", ObservationDetectorFailure, err)
 		}
@@ -383,7 +389,7 @@ func (controller *ObservationController) Observe(frame ObservationFrame, moment 
 	if update.Eligibility == "hold:unknown" && value.Kind == "unknown" && geometry.BelowMinimum {
 		update.Eligibility = "hold:geometry"
 	}
-	if err := controller.recordRequest(tracker.active, update.Eligibility, value.RuleID, frame.OutputSeq, answers); err != nil {
+	if err := controller.recordRequest(tracker.active, update, value, frame, answers, region); err != nil {
 		return EpisodeUpdate{}, err
 	}
 	*controller.tracker = tracker
@@ -406,16 +412,25 @@ func (controller *ObservationController) Poll(frame ObservationFrame, moment Obs
 	return update, nil
 }
 
-func (controller *ObservationController) recordRequest(active *observationEpisode, eligibility, rule string,
-	seq uint64, answers map[string]detector.AnswerMatch,
+func (controller *ObservationController) recordRequest(active *observationEpisode, update EpisodeUpdate, observation detector.Observation,
+	frame ObservationFrame, answers map[string]detector.AnswerMatch, region *detector.PermissionRegion,
 ) error {
-	var next *ObservedRequest
-	if active != nil && eligibility == "hold:interaction" && len(answers) != 0 {
-		next = &ObservedRequest{EpisodeSeq: active.sequence, Classification: active.identity.class, RuleID: rule, OutputSeq: seq}
-	}
 	old := controller.request
+	var next *ObservedRequest
+	if active != nil && update.Eligibility == "hold:interaction" && len(answers) != 0 {
+		next = &ObservedRequest{
+			EpisodeSeq: active.sequence, Classification: active.identity.class, RuleID: observation.RuleID, OutputSeq: frame.OutputSeq,
+			operation: cloneObservationField(observation.Operation), choices: slices.Clone(observation.Choices), region: region,
+		}
+	} else if old != nil && active != nil && old.EpisodeSeq == active.sequence && len(update.Transitions) == 0 &&
+		!observation.VerifiedNoninteraction && !isPermissionBoundary(observation.Kind) && old.region.MatchesTransit(frame.View) {
+		controller.requestInTransit = true
+		return nil
+	}
 	same := old == nil && next == nil || old != nil && next != nil && old.EpisodeSeq == next.EpisodeSeq &&
-		old.Classification == next.Classification && old.RuleID == next.RuleID && sameObservationAnswers(controller.answers, answers)
+		old.Classification == next.Classification && old.RuleID == next.RuleID &&
+		sameObservationValue(old.operation, next.operation) && slices.Equal(old.choices, next.choices) &&
+		old.region.SameGeometry(next.region) && sameObservationAnswers(controller.answers, answers)
 	if !same {
 		if controller.generation == math.MaxUint64 {
 			return errors.New("permission request generation exhausted")
@@ -426,7 +441,17 @@ func (controller *ObservationController) recordRequest(active *observationEpisod
 		next.Generation = controller.generation
 	}
 	controller.request, controller.answers = next, answers
+	controller.requestInTransit = false
 	return nil
+}
+
+func isPermissionBoundary(kind string) bool {
+	switch kind {
+	case "permission_request", "permission_continuation", "question", "unknown_interaction":
+		return true
+	default:
+		return false
+	}
 }
 
 func sameObservationAnswers(old, next map[string]detector.AnswerMatch) bool {
@@ -435,7 +460,7 @@ func sameObservationAnswers(old, next map[string]detector.AnswerMatch) bool {
 	}
 	for id, answer := range old {
 		current, ok := next[id]
-		if !ok || !sameObservationValue(answer.FocusedChoiceID, current.FocusedChoiceID) {
+		if !ok || !sameObservationValue(answer.FocusedChoiceID, current.FocusedChoiceID) || !maps.Equal(answer.ChoiceLabels, current.ChoiceLabels) {
 			return false
 		}
 	}
@@ -447,10 +472,15 @@ func sameObservationValue[T comparable](a, b *T) bool {
 }
 
 func (controller *ObservationController) CurrentRequest() *ObservedRequest {
-	if controller.synchronized || controller.requestReady != nil && !controller.requestReady() {
+	if controller.synchronized || controller.requestInTransit || controller.requestReady != nil && !controller.requestReady() {
 		return nil
 	}
 	return cloneObservationField(controller.request)
+}
+
+func (controller *ObservationController) PermissionRequestInTransit() bool {
+	return !controller.synchronized && controller.requestInTransit && controller.request != nil &&
+		(controller.requestReady == nil || controller.requestReady())
 }
 
 func (controller *ObservationController) ActiveEpisode() (int64, broker.InteractionClass, bool) {

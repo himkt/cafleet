@@ -269,7 +269,10 @@ func (c *InputCoordinator) advancePermission(turn CoordinatorTurn, turnDeadline 
 	}
 	live, drain := c.permissionEvidence(pending.episode, screen.request, turn.Proof, deadline)
 	ordered := turn.Observation.Ordered
-	if drain.Complete {
+	if drain.Complete && current && pending.matchesCursorTransit(ordered, live.OutputSeq) {
+		live.Request = pending.waitingRequest()
+		drain = authority.Drain{}
+	} else if drain.Complete {
 		var generation *uint64
 		if ordered != nil {
 			generation = new(ordered.RequestGeneration())
@@ -299,6 +302,12 @@ func (c *InputCoordinator) advancePermission(turn CoordinatorTurn, turnDeadline 
 		return nil, err
 	}
 	return c.permissionReply(pending.request, reply, live.OutputSeq), nil
+}
+
+func (p *coordinatorPermission) matchesCursorTransit(ordered *ObservationController, sequence uint64) bool {
+	return p.ordered && ordered != nil && ordered.PermissionRequestInTransit() && ordered.order.seq == sequence &&
+		ordered.request.EpisodeSeq == p.episode.EpisodeSeq && ordered.request.RuleID == p.bound.Rule &&
+		ordered.RequestGeneration() == p.generation
 }
 
 func (c *InputCoordinator) permissionViewCurrent(view detector.View) bool {

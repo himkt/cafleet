@@ -2,6 +2,9 @@ package detector
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -60,6 +63,29 @@ type recordedComposer struct {
 	Literal     json.RawMessage `json:"expected_literal"`
 }
 
+func TestRecordedCorpusRejectsDuplicateKeysInNestedScreens(t *testing.T) {
+	for _, tc := range []struct {
+		name, data, pointer string
+	}{
+		{"screen field", `{"screens":{"recording":{"rows":9,"rows":12}}}`, "/screens/recording/rows"},
+		{"raw observation", `{"screens":{"recording":{"expected_observation":{"chat":{"kind":"a","kind":"b"}}}}}`, "/screens/recording/expected_observation/chat/kind"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := decodeRecordedCorpus([]byte(tc.data))
+			var syntax *jsontext.SyntacticError
+			if !errors.Is(err, jsontext.ErrDuplicateName) || !errors.As(err, &syntax) || string(syntax.JSONPointer) != tc.pointer {
+				t.Fatalf("corpus decode error = %v; want duplicate key at %s", err, tc.pointer)
+			}
+		})
+	}
+}
+
+func decodeRecordedCorpus(data []byte) (recordedCorpus, error) {
+	var corpus recordedCorpus
+	err := jsonv2.Unmarshal(data, &corpus)
+	return corpus, err
+}
+
 func TestRecordedScreens(t *testing.T) {
 	dir := filepath.Join("..", "..", "assets", "conformance", "screens")
 	files, err := filepath.Glob(filepath.Join(dir, "*.json"))
@@ -72,7 +98,10 @@ func TestRecordedScreens(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			corpus := decodeRecorded[recordedCorpus](t, data)
+			corpus, err := decodeRecordedCorpus(data)
+			if err != nil {
+				t.Fatalf("decode recorded corpus %s: %v", path, err)
+			}
 			if corpus.Backend+".json" != filepath.Base(path) || len(corpus.Screens) == 0 {
 				t.Fatalf("invalid corpus for %q (%d screens)", corpus.Backend, len(corpus.Screens))
 			}

@@ -48,6 +48,7 @@ func TestCoordinatorOrdersDeferredReceiptsAheadOfFreshPreview(t *testing.T) {
 		t.Fatalf("first eligible deferred write = %q; want FIFO head only", f.native.output.bytes)
 	}
 	f.paintComposer("first queued input")
+	f.now = f.now.Add(time.Second)
 	f.until(t, func() bool { return strings.Contains(f.native.output.bytes, "\r") })
 	if f.native.output.bytes != "first queued input\r" || f.input(t, first.OperationKey).State != "in_progress" {
 		t.Fatalf("submitted bytes or receipt changed before cleared editor: %q", f.native.output.bytes)
@@ -113,6 +114,7 @@ func TestCoordinatorDoesNotConfirmRetainedDraftOrRepeatItsWrite(t *testing.T) {
 		t.Fatalf("old empty editor authorized Enter: %q", f.native.output.bytes)
 	}
 	f.paintComposer(literal)
+	f.now = f.now.Add(time.Second)
 	f.until(t, func() bool { return f.native.output.bytes == literal+"\r" })
 	f.paintComposer(literal)
 	f.advance(t)

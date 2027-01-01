@@ -15,15 +15,18 @@ import (
 )
 
 const (
-	coordinatorAttemptWindow = 5 * time.Second
-	coordinatorDraftWindow   = time.Second
-	coordinatorConfirmWindow = 2 * time.Second
-	coordinatorWriteReserve  = 250 * time.Millisecond
+	coordinatorAttemptWindow     = 5 * time.Second
+	coordinatorDefaultSettle     = 500 * time.Millisecond
+	coordinatorCodexSettle       = time.Second
+	coordinatorComparisonWindow  = time.Second
+	coordinatorConfirmWindow     = 2 * time.Second
+	coordinatorSubmitMargin      = 250 * time.Millisecond
+	coordinatorPasteCloseReserve = 250 * time.Millisecond
 )
 
 type coordinatorAttempt struct {
 	input                  coordinatorInput
-	expires, draftBy       time.Time
+	expires, settleUntil   time.Time
 	verifyBy               time.Time
 	closeBy                time.Time
 	offer, submit          []byte
@@ -33,6 +36,7 @@ type coordinatorAttempt struct {
 	outputSequence         uint64
 	human, resize, gaps    uint64
 	verification, accepted bool
+	submitArmed            bool
 	submission             submissionEvidence
 	stop                   broker.StopCause
 }
@@ -209,7 +213,7 @@ func (c *InputCoordinator) advanceInput(turn CoordinatorTurn, deadline time.Time
 		a.stop = "composer_unreadable"
 		if a.verification {
 			a.stop = "submit_unconfirmed"
-		} else if !a.draftBy.IsZero() && a.human != proof.HumanGeneration {
+		} else if !a.settleUntil.IsZero() && a.human != proof.HumanGeneration {
 			a.stop = "literal_mismatch"
 		}
 		return c.stopWithPasteClose(deadline)
@@ -222,7 +226,7 @@ func (c *InputCoordinator) advanceInput(turn CoordinatorTurn, deadline time.Time
 	if a.verification {
 		return c.verifySubmission(turn, view, writeBy)
 	}
-	if !a.draftBy.IsZero() {
+	if !a.settleUntil.IsZero() {
 		return c.verifyStagedLiteral(turn, view, writeBy, deadline)
 	}
 	if a.offset == 0 {
@@ -269,6 +273,15 @@ const (
 
 func (c *InputCoordinator) writeInput(turn CoordinatorTurn, offered []byte, cutoff, deadline time.Time, stage coordinatorWriteStage) (reply *control.InputReply, err error) {
 	a := c.active
+	if stage == coordinatorSubmit {
+		now := c.options.Now()
+		if now.Before(a.settleUntil) || !now.Before(cutoff) {
+			return nil, nil
+		}
+		a.submitArmed = true
+		boundary, _ := a.boundary()
+		cutoff = earlierCoordinatorDeadline(deadline, boundary)
+	}
 	if turn.Outer == nil || turn.Native == nil {
 		return nil, errors.New("input write requires outer and native endpoints")
 	}
@@ -342,7 +355,7 @@ func (c *InputCoordinator) preparePasteClose(a *coordinatorAttempt) bool {
 	if a.offset < opening {
 		return false
 	}
-	a.closeBy = earlierCoordinatorDeadline(a.expires, c.options.Now().Add(coordinatorWriteReserve))
+	a.closeBy = earlierCoordinatorDeadline(a.expires, c.options.Now().Add(coordinatorPasteCloseReserve))
 	return true
 }
 
@@ -460,7 +473,12 @@ func (g *coordinatorWriteGuard) BeginWrite(transport *Transport, offered []byte,
 	return cutoff, transport.ValidateInputProof(proof, cutoff)
 }
 
-func (g *coordinatorWriteGuard) MarkIOPossible() { g.possible = true }
+func (g *coordinatorWriteGuard) MarkIOPossible() {
+	g.possible = true
+	if g.stage == coordinatorSubmit {
+		g.attempt.submitArmed = false
+	}
+}
 
 func (g *coordinatorWriteGuard) RecordWriteResult(written int, writeErr error, offered int) error {
 	a := g.attempt
@@ -492,7 +510,11 @@ func (g *coordinatorWriteGuard) RecordWriteResult(written int, writeErr error, o
 	} else if g.stage == coordinatorLiteral {
 		a.offset += written
 		if a.offset == len(a.offer) {
-			a.draftBy = earlierCoordinatorDeadline(a.expires, g.coordinator.options.Now().Add(coordinatorDraftWindow))
+			settle := coordinatorDefaultSettle
+			if g.coordinator.agent == backend.Codex {
+				settle = coordinatorCodexSettle
+			}
+			a.settleUntil = g.coordinator.options.Now().Add(settle)
 		}
 	}
 	return nil

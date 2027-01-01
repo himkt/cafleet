@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -230,6 +231,189 @@ func TestObservationControllerChecksStartupAndSuppressesSynchronizedAuthority(t 
 	}
 	if current := controller.CurrentRequest(); current == nil || current.EpisodeSeq != previous.EpisodeSeq || current.Generation != previous.Generation || current.OutputSeq != frame.OutputSeq {
 		t.Fatalf("same request lost its generation or fresh sequence: previous %+v, current %+v", previous, current)
+	}
+}
+
+func TestObservationControllerClaudeCursorTransit(t *testing.T) {
+	const noTip = "claude-2.1.322-no-tip-deny-pre-stage-tmux-120-1"
+	const autoNo = "claude-2.1.346-auto-check-no-tmux-130"
+	const autoYes = "claude-2.1.346-auto-check-yes-tmux-130"
+	for _, name := range []string{"spinner outside dialog", "focus moves once", "changed dialog row"} {
+		t.Run(name, func(t *testing.T) {
+			capture, wantRule := noTip, "claude-bash-permission-no-tip"
+			if name == "focus moves once" {
+				capture, wantRule = autoNo, "claude-auto-check-permission"
+			}
+			starting := observationTestRun("claude", "2.1.358")
+			controller, err := NewObservationController(starting)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := controller.Started(observationTestStarted(starting)); err != nil {
+				t.Fatal(err)
+			}
+			original := recordedObservationFrame(t, "claude", capture, 1)
+			if _, err := controller.Observe(original, observationTestMoment(0)); err != nil {
+				t.Fatal(err)
+			}
+			opening, err := controller.Poll(original, observationTestMoment(100))
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertObservationDrafts(t, opening, observationDraftWant{"interaction_opened", "permission_request", "", 1, 100})
+			opened := controller.CurrentRequest()
+			if opened == nil || opened.RuleID != wantRule {
+				t.Fatalf("opened request = %+v, want %s", opened, wantRule)
+			}
+			seq, ms := original.OutputSeq, 100
+			observe := func(frame ObservationFrame) {
+				t.Helper()
+				seq++
+				ms += 10
+				frame.OutputSeq = seq
+				update, err := controller.Observe(frame, observationTestMoment(ms))
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertObservationDrafts(t, update)
+			}
+			assertHidden := func(generation uint64) {
+				t.Helper()
+				if current := controller.CurrentRequest(); current != nil || controller.RequestGeneration() != generation {
+					t.Fatalf("transit request = %+v at generation %d, want hidden at %d", current, controller.RequestGeneration(), generation)
+				}
+			}
+			assertCurrent := func(generation uint64) {
+				t.Helper()
+				current := controller.CurrentRequest()
+				if current == nil || current.EpisodeSeq != opened.EpisodeSeq || current.RuleID != wantRule ||
+					current.OutputSeq != seq || current.Generation != generation {
+					t.Fatalf("returned request = %+v, want rule %s, episode %d, generation %d and sequence %d", current, wantRule, opened.EpisodeSeq, generation, seq)
+				}
+			}
+			home := original
+			home.View.Screen.CursorRow, home.View.Screen.CursorCol = 0, 0
+			generation := opened.Generation
+			switch name {
+			case "spinner outside dialog":
+				observe(observationReplaceCell(home, 0, 0, "✻"))
+				assertHidden(generation)
+				observe(original)
+				assertCurrent(generation)
+			case "focus moves once":
+				observe(home)
+				assertHidden(generation)
+				observe(observationReplaceCell(home, original.View.Screen.CursorRow, 1, " "))
+				assertHidden(generation)
+				yes := recordedObservationFrame(t, "claude", autoYes, 0)
+				observe(yes)
+				assertCurrent(generation + 1)
+				footer := yes
+				footer.View.Screen.CursorRow, footer.View.Screen.CursorCol = yes.View.Screen.Rows-1, 0
+				observe(footer)
+				assertHidden(generation + 1)
+				observe(yes)
+				assertCurrent(generation + 1)
+			case "changed dialog row":
+				observe(observationReplaceCell(home, 20, 1, "x"))
+				assertHidden(generation + 1)
+				observe(original)
+				assertCurrent(generation + 2)
+			}
+		})
+	}
+}
+
+func observationReplaceCell(frame ObservationFrame, row, col uint16, text string) ObservationFrame {
+	frame.View.Screen.Cells = slices.Clone(frame.View.Screen.Cells)
+	frame.View.Screen.Cells[row] = slices.Clone(frame.View.Screen.Cells[row])
+	frame.View.Screen.Cells[row][col].Contents = text
+	return frame
+}
+
+func TestOrderedPermissionWaitsThroughCursorTransit(t *testing.T) {
+	for _, name := range []string{"matching redraw", "manual input during transit"} {
+		t.Run(name, func(t *testing.T) {
+			f := newBoundPermissionFixtureFor(t, "claude", "auto", "2.1.358", 46, 130)
+			starting := f.run
+			starting.Status = "starting"
+			starting.ChildPID, starting.ChildStartIdentity, starting.StartedAt = nil, nil, nil
+			controller, err := NewObservationController(starting)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := controller.Started(f.run); err != nil {
+				t.Fatal(err)
+			}
+			f.ordered = controller
+			observe := func(paint string) (CoordinatorTurn, EpisodeUpdate) {
+				t.Helper()
+				if paint != "" {
+					f.native.input.queue(paint)
+				}
+				turn := f.turn(t)
+				update, err := controller.Observe(ObservationFrame{View: turn.Observation.View, OutputSeq: turn.Proof.OutputSequence},
+					ObservationMoment{Monotonic: f.now, ObservedAt: observationWriteStart})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return turn, update
+			}
+			_, candidate := observe("\x1b[?1049h\x1b[32;1H Bash command\r\n╌╌╌\r\n printf fixture\r\n╌╌╌\r\n" +
+				" Auto mode can't check actions in this session, so this one needs your approval\r\n Do you want to proceed?\r\n" +
+				" ❯ No\r\n   Yes\r\n\r\n tab to amend · esc to cancel\x1b[38;2H")
+			if candidate.NextDeadline == nil {
+				t.Fatalf("Claude permission opening did not establish a candidate: %+v", candidate)
+			}
+			f.now = *candidate.NextDeadline
+			turn, opening := observe("")
+			if len(opening.Transitions) != 1 || opening.Transitions[0].Kind != "interaction_opened" {
+				t.Fatalf("Claude permission opening = %+v", opening)
+			}
+			observed, err := detector.Observe("claude", turn.Observation.View)
+			if err != nil || observed.RuleID != "claude-auto-check-permission" {
+				t.Fatalf("Claude permission observation = %+v, %v", observed, err)
+			}
+			request := f.inspect(t, f.persistOpening(t, observed, turn.Proof.OutputSequence))
+			request.Decision = new("allow")
+			f.admit(t, request)
+			f.awaitBytes(t, "\x0e")
+			advance := func(paint string) *control.InputReply {
+				t.Helper()
+				turn, update := observe(paint)
+				assertObservationDrafts(t, update)
+				reply, err := f.coordinator.Advance(turn, f.deadline)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return reply
+			}
+			if reply := advance("\x1b[H"); reply != nil || controller.CurrentRequest() != nil || f.native.output.bytes != "\x0e" {
+				t.Fatalf("proof ended during transit: reply %+v, request %+v, child bytes %q", reply, controller.CurrentRequest(), f.native.output.bytes)
+			}
+			const focusYes = "\x1b[38;1H   No\r\n ❯ Yes\x1b[39;2H"
+			wantStatus, wantStage, wantBytes := "accepted", "submitted", "\x0e\r"
+			var reply *control.InputReply
+			if name == "manual input during transit" {
+				f.outer.queue("x")
+				reply = advance("")
+				if reply == nil || reply.PermissionResponse == nil || permissionValue(reply.PermissionResponse.Reason) != "manual_input" {
+					t.Fatalf("manual input did not invalidate the pending answer: %+v", reply)
+				}
+				if resumed := advance(focusYes); resumed != nil {
+					t.Fatalf("redraw resumed an invalidated answer: %+v", resumed)
+				}
+				wantStatus, wantStage, wantBytes = "uncertain", "partial", "\x0ex"
+			} else {
+				reply = advance(focusYes)
+			}
+			if reply == nil {
+				t.Fatal("permission answer did not complete")
+			}
+			f.replies = append(f.replies, *reply)
+			f.assertReply(t, request, wantStatus, wantStage, wantBytes)
+			f.assertNoOrdinaryInput(t)
+		})
 	}
 }
 

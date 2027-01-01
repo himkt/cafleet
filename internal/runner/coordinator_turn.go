@@ -47,17 +47,22 @@ func (a *coordinatorAttempt) boundary() (time.Time, broker.StopCause) {
 	if a.verification {
 		return a.verifyBy, "submit_unconfirmed"
 	}
-	cutoff := a.expires
-	if a.deferred() {
-		cutoff = cutoff.Add(-coordinatorWriteReserve)
+	if a.settleUntil.IsZero() {
+		return a.expires.Add(-coordinatorPasteCloseReserve), "deadline_expired"
 	}
-	if !a.draftBy.IsZero() && a.draftBy.Before(cutoff) {
+	margin := a.expires.Add(-(coordinatorConfirmWindow + coordinatorSubmitMargin))
+	comparison := a.settleUntil.Add(coordinatorComparisonWindow)
+	if !comparison.After(margin) {
 		if a.submission.draftObstacle != "" {
-			return a.draftBy, a.submission.draftObstacle
+			return comparison, a.submission.draftObstacle
 		}
-		return a.draftBy, "composer_unreadable"
+		return comparison, "composer_unreadable"
 	}
-	return cutoff, "deadline_expired"
+	if a.submitArmed {
+		// An armed Enter may start at the margin despite the transport's exclusive deadline.
+		margin = margin.Add(time.Nanosecond)
+	}
+	return margin, "deadline_expired"
 }
 
 func (c *InputCoordinator) CanEnterPreview() bool {
