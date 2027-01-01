@@ -44,7 +44,9 @@ Run `mise //:test`, `mise //:lint`, and `mise //:typecheck` to validate Rust cha
 
 ### Go port development
 
-Keep the current Rust build, test and install workflow during coexistence. Use `mise //:go-generate`, `mise //:go-test`, `mise //:go-build` and `mise //:go-parity` as the candidate tasks land. Regenerate before compiling or checking the candidate and keep candidate artifacts and parity state isolated from the installed CLI. Build with `CGO_ENABLED=0`. Compare against a Rust reference with the same CLI version, using explicit executable paths and disposable homes, configurations, databases, runtime directories and sessions.
+Keep the current Rust build, test and install workflow during coexistence. Run `mise //:go-test` for candidate tests and `mise //:go-build` to cross-build the release targets into `target/go-candidate/` and check the native executable's version. Both tasks regenerate assets through `mise //:go-generate` before compiling and run with `CGO_ENABLED=0`. For an offline build in a stripped checkout, provision Go and the required module cache, then run `mise run --skip-tools //:go-build`.
+
+Run `mise //:go-parity` to build the same-version Rust reference and compare embedded inputs, CLI version output, protocol clocks, terminal observations and SQLite lock contention. Keep parity state in disposable homes, configurations, databases, runtime directories and sessions. Run `mise //:go-race` on a supported native host with a C compiler to check the Go candidate with the race detector. This testing task enables cgo.
 
 The root Go package `cafleet` exposes `Version` and `SchemaSQL` as strings and `Skills`, `Presets` and `Extensions` as `map[string]string`. The generator in `internal/cmd/genassets` reads `VERSION` (one `X.Y.Z` line ending in a newline), the shared `assets/schema.sql` and the shipped asset roots. It atomically replaces the ignored `cafleet_generated.go` with deterministic Go source. The shared schema preserves the Rust schema bytes and initialization behavior.
 

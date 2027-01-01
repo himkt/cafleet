@@ -1,7 +1,7 @@
 # Port the CAFleet CLI to Go
 
 **Status**: In Progress
-**Progress**: 3/18 tasks complete
+**Progress**: 6/18 tasks complete
 **Last Updated**: 2027-01-01
 
 ## Overview
@@ -130,9 +130,19 @@ Run the Lean checks, documentation checks and standalone Rust library checks aga
 
 ### Step 2: Close architecture risks early
 
-- [ ] Run the Linux and macOS storage, deadline, mixed-driver and byte-preserving refusal probes. Select the driver and preflight strategy from the results. <!-- completed: -->
-- [ ] Run process, signal and PTY probes on both host families. Select the OS adapter design after measuring masks, final output, child exit, independent drain and restoration. <!-- completed: -->
-- [ ] Run screen and input differential probes, durable write and authority slices, and the two-process protocol-clock checks. Record passage for all early gates, resolve blockers and re-estimate the remaining scenario families. <!-- completed: -->
+- [x] Run the Linux and macOS storage, deadline, mixed-driver and byte-preserving refusal probes. Select the driver and preflight strategy from the results. <!-- completed: 2027-01-01T09:08 -->
+- [x] Run process, signal and PTY probes on both host families. Select the OS adapter design after measuring masks, final output, child exit, independent drain and restoration. <!-- completed: 2027-01-01T09:08 -->
+- [x] Run screen and input differential probes, durable write and authority slices, and the two-process protocol-clock checks. Record passage for all early gates, resolve blockers and re-estimate the remaining scenario families. <!-- completed: 2027-01-01T09:15 -->
+
+#### Early gate observations, 2027-01-01
+
+Reproduce the comparisons at the Step 2 implementation commit with `mise //:go-test`, `mise //:go-parity`, `mise //:go-race` and `mise //:go-build`. The test packages contain the scenarios. Run parity with installed toolchains and native test subprocesses. macOS arm64 ran the full tasks including the race detector. Linux arm64 ran cgo-free test executables in an offline QEMU TCG guest with devpts, private temporary storage and matching Rust executables. Linux timings establish ordering and bounds in the guest. Repeat native timing, race and live frontend acceptance before cutover.
+
+- Use the pinned ncruces SQLite driver with scoped interrupt contexts. Read file identity from the open VFS handle, following wrappers only to stat the underlying file. Retain the VFS shared lock and use a private, stability-checked main-file and WAL copy for committed reads when the original shared index could change. Refusals preserved bytes and existence, including missing SHM. Both lock directions, transaction recovery and replacement tests passed. Recheck the selected live connection before any mutation. Large or continuously changing WAL snapshots remain subject to the preflight time limit.
+- Keep the OS-specific process readers and pin the calling goroutine to an OS thread for scoped signal masking. Both hosts passed 50 isolation iterations and directed HUP, INT and TERM delivery inside and outside the scope. The PID generation mismatch uses a changed identity for a live PID. Repeat with real PID reuse and restricted process visibility where supported. Retain the PTY slave in the parent through the final drain. Closing it immediately lost short output on Darwin. The revised reader passed 1,000 macOS final-output runs and the 50-run Linux check, including separate descendant, cancellation, display and SQLite stall cases.
+- Keep the direct Go screen model and pinned width corrections. Compare every scalar and VS16 promotion predicate with the Rust terminal's two-column limit. The screen and input traces matched, including the bottom-right promotion observation. Replay matched 804 recordings and 291 unsubmitted literal records on both hosts. Controlled delivery covered reservation and accounting faults, an abruptly exiting receipt peer, replay and takeover. Answer probes retained the original in-memory authority model and checked the durable episode without creating ordinary receipts. Both cross-process clock directions consumed delay and retained the five-second cap. Live runner integration remains a separate gate.
+- With `CGO_ENABLED=0`, inspect `go list -deps` separately for `./cmd/cafleet` and `./internal/...` on each target. The version-only command linked only the root module and standard library. The internal graph resolved the same direct and indirect module versions in `go.mod` on every target. Executable and single-file gzip-compressed USTAR sizes in bytes were 2,463,618 and 1,447,435 on Darwin arm64, 2,350,683 and 1,328,907 on Linux arm64, and 2,390,167 and 1,432,423 on Linux amd64. Repeat with the integrated CLI before packaging.
+- The first pass used parallel test and implementation owners and independent host verification. Repeated test corrections were concentrated in subprocess synchronization, mixed-runtime fixtures and terminal fidelity. Warm macOS parity took about eight seconds and the race task about 23 seconds. Budget a test, implementation and independent rerun for each remaining family in the obligation matrix. Split Step 3 into setup and configuration, broker commands, and host control. Split Step 4 into terminal integration, ordered delivery and recovery, and native lookup. Reserve separate live capture and release review cycles for each affected host and frontend. Re-estimate after the first integrated CLI family because isolated probe throughput omits native setup and acceptance.
 
 ### Step 3: Port the CLI, storage and host adapters
 

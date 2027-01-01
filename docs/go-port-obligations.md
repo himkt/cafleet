@@ -4,10 +4,86 @@ Baseline: Rust CAFleet **0.47.1**, revision [`97a78be7339d5a24adfc19b868b6b1e6de
 
 ## Inventory and evidence
 
-- Inventory the [workspace](../Cargo.toml) selected by [`mise //:test`](../mise.toml): scan all Rust source for `#[test]`, including nested modules, platform/feature gates and ignored child entries. The baseline scan finds 632 test declarations in 58 files, including 18 declarations in `cafleet-terminal` and 12 ignored subprocess entries in the CLI. Tests sharing a source anchor belong to the scenarios in its row or to a more specific cross-referenced row. Code with a test seam but no separate test declaration is inventoried below. Reproduce the declaration count with `git grep -c -E '^[[:space:]]*#\[test\][[:space:]]* on Linux and macOS and with the standalone library's feature checks before removing the Rust CLI suite.
+- Inventory the [workspace](../Cargo.toml) selected by [`mise //:test`](../mise.toml). Scan all Rust source for `#[test]`, including nested modules, platform and feature gates, and ignored child entries. The baseline scan finds 632 declarations in 58 files, including 18 declarations in `cafleet-terminal` and 12 ignored CLI subprocess entries. Tests sharing a source anchor belong to its row or to a cross-referenced row. Include test seams with no separate declaration. Reconcile the source inventory against the harness listings on Linux and macOS and the standalone library's feature checks before removing the Rust CLI suite.
 - Use the scenario family to classify each distinct assertion in the anchored test bodies, including side effects, ordering, negative cases and privacy. A file link establishes the inventory boundary. Multiple test inputs can share one destination when it preserves every distinct asserted effect. Before removing Rust CLI tests, attach each material assertion to a named candidate test, independent contract case or retained library check. Include the reference revision and build, candidate build, OS/architecture, native binary versions and multiplexer when applicable, fixture inputs, test level, observation and disposition. Track intervening Rust commits by row and replay the affected cases against the final reference.
 - **D** means controlled differential execution with independent expectations for safety-critical cases. Use binary subprocesses for CLI/native effects and inline test-only entries for deterministic internal faults. Run parity on Linux and macOS. **S** means every versioned screen or stream observation. **N** means direct native or host evidence under the contributing guide and design, using the normal frozen candidate for acceptance. **P** means independent Lean build, required theorem/axiom checks, reviews and mutation checks through `mise //:proof`. **R** means build, publication, cutover or rollback evidence. **L** means standalone Rust library verification. A row with multiple gates requires each listed kind of evidence.
-- **Mapped** records a Rust test or model source with candidate evidence open. **Required** records a contract or acceptance case requiring direct evidence, including gaps in the Rust test inventory. **Retain** identifies checks that stay with the Rust library and still need standalone verification. No result, runtime version, artifact digest or candidate test completion is asserted here. Use private scratch for raw bytes, input bodies, identities, tokens and recorder logs. Version sanitized outcomes and reproducible commands in the design directory and artifact identities in the release acceptance record. Keep actual submission, native consumption, permission outcome and command completion separate.
+- **Mapped** records a Rust test or model source with candidate evidence open. **Required** records a contract or acceptance case requiring direct evidence, including gaps in the Rust test inventory. **Retain** identifies checks that stay with the Rust library and still need standalone verification. Keep raw inputs and logs in private scratch and release artifact identities in the release acceptance record. Keep actual submission, native consumption, permission outcome and command completion separate.
+
+## Step 1 baseline commands and results
+
+Run these commands from the repository root with the pinned toolchains provisioned. Export the Rust reference and the completed Step 1 source into separate disposable directories. The historical candidate builds used the Step 1 changes in a modified worktree based on `b987d533909f23f26c8d2093887cdd6fcda14732`. Use `5bd20330` to reproduce the checks with the committed Step 1 source.
+
+```sh
+reference=97a78be7339d5a24adfc19b868b6b1e6deb3b1e2
+scratch=$(mktemp -d)
+mkdir "$scratch/rust" "$scratch/candidate"
+export MISE_CACHE_DIR="$scratch/mise-cache" MISE_STATE_DIR="$scratch/mise-state"
+git archive "$reference" | tar -xf - -C "$scratch/rust"
+git archive 5bd20330 | tar -xf - -C "$scratch/candidate"
+git grep -c -E '^[[:space:]]*#\[test\][[:space:]]*$' "$reference" -- src crates build.rs
+```
+
+### Rust reference and shared schema
+
+```sh
+MISE_AUTO_INSTALL=false MISE_TRUSTED_CONFIG_PATHS="$scratch/rust" mise --cd "$scratch/rust" //:build
+RUST_TEST_THREADS=1 MISE_AUTO_INSTALL=false MISE_TRUSTED_CONFIG_PATHS="$scratch/rust" mise --cd "$scratch/rust" //:test
+MISE_AUTO_INSTALL=false MISE_TRUSTED_CONFIG_PATHS="$scratch/rust" mise --cd "$scratch/rust" //:lint
+MISE_AUTO_INSTALL=false MISE_TRUSTED_CONFIG_PATHS="$scratch/rust" mise --cd "$scratch/rust" //:typecheck
+MISE_AUTO_INSTALL=false MISE_TRUSTED_CONFIG_PATHS="$scratch/rust" mise --cd "$scratch/rust" //:proof
+"$scratch/rust/target/release/cafleet" --version
+```
+
+On macOS arm64, the pinned Rust build printed `cafleet 0.47.1` and matched the initial build byte for byte. Lint and both type checks passed. The independent proof run on unchanged Lean sources passed and rejected all four verifier mutations. Run socket and PTY fixtures with native execution permissions. The initial sandbox run hit a CPU-count probe denial, and an explicit thread count exposed separate Unix socket denials. Two native eight-thread runs on the pinned source failed in different runtime tests. The pinned native one-thread rerun passed with 600 CLI tests, 12 ignored subprocess entries, 18 library tests and 3 doctests.
+
+Extract the raw `SCHEMA_SQL` literal from `git show "${reference}:src/db.rs"`, including its terminal newline, and compare its bytes with `assets/schema.sql` in the candidate snapshot. The two inputs matched at 11,171 bytes with SHA-256 `11dc2c7c55058e9ffec189ffb727f265b14374aaf3bc0866417f150dc22cfd42`.
+
+Build the candidate snapshot with `mise --cd "$scratch/candidate" //:build` to verify the Rust build after extraction. Copy each Rust binary in turn to `"$scratch/setup/cafleet"` and run `"$scratch/setup/cafleet" setup --database-url "sqlite:///$database"` with a fresh disposable home, configuration, runtime directory and database path for each invocation. The two setups matched after normalizing scratch roots, including stdout, the modes and bytes of 33 installed files, and all 29 SQLite catalog rows. Both used release marker `0.47.1`, application ID `1128351299` and `delete` journal mode, passed SQLite `integrity_check`, and recorded one well-formed database instance ID each.
+
+### Go candidate and stripped inputs
+
+In the Step 1 candidate snapshot, use Go 1.27.5 and a writable `GOCACHE`. Run the test task with native filesystem permissions to exercise the filename fixtures.
+
+```sh
+export GOCACHE="$scratch/go-cache"
+export MISE_TRUSTED_CONFIG_PATHS="$scratch/candidate"
+GOFLAGS=-v mise --cd "$scratch/candidate" //:go-test
+RUST_TEST_THREADS=1 mise --cd "$scratch/candidate" //:go-parity
+mise --cd "$scratch/candidate" //:go-build
+```
+
+The macOS native package run passed the unreadable-file fixture. The invalid UTF-8 filename fixture skipped because the filesystem rejected creation with `EILSEQ`. The sandboxed attempt failed earlier with `EPERM`. Exercise the rejection branch on a filesystem that permits creating the filename. The ordinary test task skips the Rust-input comparison and the dedicated parity task supplies it. Step 1 parity passed for the version and exact schema, skill, preset and extension bytes.
+
+To repeat the stripped build, copy only the Step 1 Go inputs. Put only the pinned Go `bin` directory on `PATH` for generation and compilation, with module downloads and automatic toolchain selection disabled.
+
+```sh
+go_bin=$(mise --cd "$scratch/candidate" exec go@1.27.5 -- go env GOROOT)/bin
+mkdir -p "$scratch/stripped/assets" "$scratch/stripped/out"
+cp -R "$scratch/candidate/go.mod" "$scratch/candidate/VERSION" "$scratch/candidate/cmd" "$scratch/candidate/internal" "$scratch/stripped/"
+for input in schema.sql skills presets extensions; do
+  cp -R "$scratch/candidate/assets/$input" "$scratch/stripped/assets/"
+done
+(
+  set -e
+  cd "$scratch/stripped"
+  export PATH="$go_bin" CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off GOPROXY=off GOSUMDB=off
+  go run ./internal/cmd/genassets
+  go build -trimpath -o out/cafleet ./cmd/cafleet
+)
+cmp "$scratch/candidate/cafleet_generated.go" "$scratch/stripped/cafleet_generated.go"
+```
+
+The generated source matched byte for byte, with SHA-256 `36cc35bb14f484bb91ab7f094e5b71ab3ab73750fce69dacd01bac6f4563e40d`. Run the full-input macOS binary and `out/cafleet` from the stripped build with `--version` in separate disposable working directories with fresh home, configuration and runtime directories. Both printed exactly `cafleet 0.47.1` followed by one newline, with empty stderr and no writes in the disposable directories. This establishes stripped build and startup. The stripped setup and packaging checks remain in R01.
+
+### Release target execution
+
+Inspect each artifact produced by `mise //:go-build` with `file` and `mise exec go@1.27.5 -- go version -m`. The outputs under `target/go-candidate/` had `CGO_ENABLED=0` and the expected OS and architecture. To repeat target startup, transfer the matching artifact to a disposable host or guest of that architecture and run `./cafleet --version` there.
+
+| Target | Step 1 evidence |
+|---|---|
+| macOS arm64 | Mach-O inspection and direct startup on macOS arm64 passed. |
+| Linux arm64 | Static AArch64 ELF inspection and guest startup passed. An offline QEMU 9.2.0 TCG guest booted a Linux arm64 kernel and ran the candidate as its init payload. The candidate printed `cafleet 0.47.1` and exited successfully. A separate guest smoke payload opened a PTY master. |
+| Linux amd64 | Static x86-64 ELF inspection passed. Target execution remains open. |
 
 ## CLI, setup and storage
 
@@ -68,4 +144,4 @@ Baseline: Rust CAFleet **0.47.1**, revision [`97a78be7339d5a24adfc19b868b6b1e6de
 
 The ignored libtest children participate through their parent scenarios: [explicit HOME](https://github.com/himkt/cafleet/blob/97a78be7339d5a24adfc19b868b6b1e6deb3b1e2/src/config.rs#L148), [relative database path](https://github.com/himkt/cafleet/blob/97a78be7339d5a24adfc19b868b6b1e6deb3b1e2/src/db.rs#L1551), [isolated CLI](https://github.com/himkt/cafleet/blob/97a78be7339d5a24adfc19b868b6b1e6deb3b1e2/src/cli/mod.rs#L636), [setup live read and doctor](https://github.com/himkt/cafleet/blob/97a78be7339d5a24adfc19b868b6b1e6deb3b1e2/src/cli/setup.rs#L1405), [member creation and wrapped signal](https://github.com/himkt/cafleet/blob/97a78be7339d5a24adfc19b868b6b1e6deb3b1e2/src/cli/member.rs#L1527), [pane/layout lock holder and deletion signal](https://github.com/himkt/cafleet/blob/97a78be7339d5a24adfc19b868b6b1e6deb3b1e2/src/pane_lock.rs#L446), [Director launch](https://github.com/himkt/cafleet/blob/97a78be7339d5a24adfc19b868b6b1e6deb3b1e2/src/runtime/director.rs#L852), [inherited signal mask](https://github.com/himkt/cafleet/blob/97a78be7339d5a24adfc19b868b6b1e6deb3b1e2/src/runtime/system.rs#L773) and [blocked stderr](https://github.com/himkt/cafleet/blob/97a78be7339d5a24adfc19b868b6b1e6deb3b1e2/src/runtime/diagnostics.rs#L205). Also exercise the [runner/native child dispatcher](https://github.com/himkt/cafleet/blob/97a78be7339d5a24adfc19b868b6b1e6deb3b1e2/src/runtime/service.rs#L3980), which selects child behavior only with its test fixture environment. Use X01 to map each to a controlled equivalent and keep normal binary coverage for `main`, `launch`, `__member-run` and `internal-lookup`.
 
-For S, derive cases from the screen registry and replay all files. For N, expand by every applicable backend, registered multiplexer, declared mode and answer capability, recipient role, viewport and operation/stage in the contributing guide. Include its mandatory Claude/Codex modes, later native-version comparisons and host-specific cases. A missing native form, unavailable host or missing direct observation stays open. For R, derive targets and layouts from the workflow and exercise the exact candidate revision selected by the design. Keep L and P independently runnable across both cutover routes. Apply the Go host and transport gates in H02 and T02 alongside the independent Rust library gates in L01 and L02. 97a78be7339d5a24adfc19b868b6b1e6deb3b1e2 -- src crates build.rs`. Reconcile the inventory with the test harness listing on Linux and macOS and with the standalone library's feature checks before removing the Rust CLI suite.
+For S, derive cases from the screen registry and replay all files. For N, expand by every applicable backend, registered multiplexer, declared mode and answer capability, recipient role, viewport and operation/stage in the contributing guide. Include its mandatory Claude/Codex modes, later native-version comparisons and host-specific cases. A missing native form, unavailable host or missing direct observation stays open. For R, derive targets and layouts from the workflow and exercise the exact candidate revision selected by the design. Keep L and P independently runnable across both cutover routes. Apply the Go host and transport gates in H02 and T02 alongside the independent Rust library gates in L01 and L02.

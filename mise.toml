@@ -157,6 +157,13 @@ enable_tools = ["core:go"]
 env = { CGO_ENABLED = "0", GOTOOLCHAIN = "local" }
 run = "go test ./..."
 
+[tasks.go-race]
+description = "Run the Go candidate tests with the native race detector"
+depends = ["//:go-generate"]
+enable_tools = ["core:go"]
+env = { CGO_ENABLED = "1", GOTOOLCHAIN = "local" }
+run = "go test -race ./..."
+
 [tasks.go-build]
 description = "Build cgo-free candidates for the release targets and check the native version"
 depends = ["//:go-generate"]
@@ -194,9 +201,9 @@ printf '%s\n' "$actual"
 '''
 
 [tasks.go-parity]
-description = "Compare Go and Rust versions and embedded inputs"
+description = "Compare Go and Rust release inputs, protocol clocks, terminal observations and storage"
 depends = ["//:go-generate"]
-enable_tools = ["core:go", "core:rust"]
+enable_tools = ["core:go", "core:node", "core:rust"]
 env = { CGO_ENABLED = "0", GOTOOLCHAIN = "local" }
 run = '''
 set -eu
@@ -213,7 +220,29 @@ trap 'exit 143' TERM
 scratch_path=$(realpath "$scratch")
 export CAFLEET_RUST_OBSERVATION="$scratch_path/rust-observation.json"
 export CAFLEET_RUST_REFERENCE="$CARGO_TARGET_DIR/release/cafleet"
-RUST_TEST_THREADS=1 mise //:test db::tests::go_port_observation -- -- --ignored --exact
+
+artifacts=$(cargo test --workspace --no-run --message-format=json-render-diagnostics)
+test_executable() {
+  printf '%s\n' "$artifacts" | node --input-type=module -e '
+    import { readFileSync } from "node:fs";
+    import { isAbsolute } from "node:path";
+
+    const target = process.argv[1];
+    const matches = readFileSync(0, "utf8").trimEnd().split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((record) => record.reason === "compiler-artifact" &&
+        record.target.name === target && record.profile.test && record.executable);
+    if (matches.length !== 1 || !isAbsolute(matches[0].executable)) {
+      throw new Error(`Expected one absolute Rust test executable for ${target}`);
+    }
+    console.log(matches[0].executable);
+  ' "$1"
+}
+
+CAFLEET_RUST_CLOCK_TEST=$(test_executable cafleet)
+CAFLEET_RUST_SCREEN_TEST=$(test_executable cafleet_terminal)
+export CAFLEET_RUST_CLOCK_TEST CAFLEET_RUST_SCREEN_TEST
+RUST_TEST_THREADS=1 "$CAFLEET_RUST_CLOCK_TEST" db::tests::go_port_observation --ignored --exact
 test -s "$CAFLEET_RUST_OBSERVATION"
-go test -count=1 ./internal/cli
+go test -count=1 ./internal/cli ./internal/clock ./internal/screen ./internal/storage ./internal/terminal
 '''
