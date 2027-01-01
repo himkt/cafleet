@@ -31,16 +31,11 @@ func RunPTY(ctx context.Context, cmd *exec.Cmd, display io.Writer) (int, error) 
 	if cmd.Process != nil {
 		return -1, errors.New("PTY requires an unstarted command")
 	}
-	master, slave, err := pty.Open()
+	master, slave, fd, err := openNonblockingPTY()
 	if err != nil {
-		return -1, fmt.Errorf("open PTY: %w", err)
+		return -1, err
 	}
 	defer master.Close()
-	fd := int(master.Fd())
-	if err := unix.SetNonblock(fd, true); err != nil {
-		slave.Close()
-		return -1, fmt.Errorf("set PTY master nonblocking: %w", err)
-	}
 	if err := startPTY(cmd, slave); err != nil {
 		return -1, fmt.Errorf("start PTY child: %w", errors.Join(err, slave.Close()))
 	}
@@ -97,6 +92,18 @@ func RunPTY(ctx context.Context, cmd *exec.Cmd, display io.Writer) (int, error) 
 	return cmd.ProcessState.ExitCode(), err
 }
 
+func openNonblockingPTY() (master, slave *os.File, fd int, err error) {
+	master, slave, err = pty.Open()
+	if err != nil {
+		return nil, nil, 0, fmt.Errorf("open PTY: %w", err)
+	}
+	fd = int(master.Fd())
+	if err := unix.SetNonblock(fd, true); err != nil {
+		return nil, nil, 0, fmt.Errorf("set PTY master nonblocking: %w", errors.Join(err, slave.Close(), master.Close()))
+	}
+	return master, slave, fd, nil
+}
+
 func startPTY(cmd *exec.Cmd, slave *os.File) error {
 	attrs := syscall.SysProcAttr{}
 	if cmd.SysProcAttr != nil {
@@ -110,6 +117,17 @@ func startPTY(cmd *exec.Cmd, slave *os.File) error {
 	cmd.Stdout = slave
 	cmd.Stderr = slave
 	return cmd.Start()
+}
+
+func readPTYMaster(fd int, buffer []byte) (int, error) {
+	if len(buffer) == 0 {
+		return 0, nil
+	}
+	n, err := unix.Read(fd, buffer)
+	if errors.Is(err, unix.EIO) || err == nil && n == 0 {
+		return 0, io.EOF
+	}
+	return max(0, n), err
 }
 
 func drainPTY(ctx context.Context, fd int, childDone <-chan struct{}, output *ptyOutput) error {
@@ -145,11 +163,11 @@ func drainPTY(ctx context.Context, fd int, childDone <-chan struct{}, output *pt
 			}
 			continue
 		}
-		n, err := unix.Read(fd, buf[:])
+		n, err := readPTYMaster(fd, buf[:])
 		switch {
 		case errors.Is(err, unix.EINTR), errors.Is(err, unix.EAGAIN):
 			continue
-		case errors.Is(err, unix.EIO), err == nil && n == 0:
+		case errors.Is(err, io.EOF):
 			return nil
 		case err != nil:
 			return fmt.Errorf("read PTY master: %w", err)
