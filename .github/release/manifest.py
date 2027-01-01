@@ -42,6 +42,7 @@ ACCEPTANCE_PATH = ".github/release/go-cutover-acceptance.json"
 VERSION_MIRROR = "cmd/cafleet/version.go"
 FIRST_RELEASE = "cmd/cafleet/first_release.go"
 RUST_REFERENCE_TEST_PATCH = ".github/checks/rust-reference-tests.patch"
+CI_CHECKS = frozenset({RUST_REFERENCE_TEST_PATCH, ".github/checks/check-terminal-consumers.py"})
 WORKFLOWS = frozenset(f".github/workflows/{name}.yml" for name in ("ci", "verify", "release", "bump"))
 ROOT_INPUTS = frozenset({"go.mod", "go.sum", "VERSION", "mise.toml", ".bumpversion.toml"})
 ASSET_ROOTS = frozenset({"skills", "presets", "extensions"})
@@ -103,7 +104,7 @@ def parse_tree_listing(raw: bytes) -> tuple[TreeEntry, ...]:
 
 
 def shipping_path(path: str, parts: list[str], mode: str) -> bool:
-    if path in ROOT_INPUTS or path in WORKFLOWS or path in {"assets/schema.sql", RUST_REFERENCE_TEST_PATCH}:
+    if path in ROOT_INPUTS or path in WORKFLOWS or path in CI_CHECKS or path == "assets/schema.sql":
         return True
     if parts[0] == "assets":
         return (

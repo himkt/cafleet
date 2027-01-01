@@ -76,3 +76,8 @@ jobs:
         run: mise //:rust-test
       - if: matrix.check == 'Rust library'
         run: mise //:rust-lint
+      - name: Exercise standalone path and Git consumers
+        if: matrix.check == 'Rust library'
+        env:
+          CAFLEET_CONSUMER_REVISION: ${{ inputs.revision }}
+        run: mise exec -- python3 .github/checks/check-terminal-consumers.py "$GITHUB_WORKSPACE" "$CAFLEET_CONSUMER_REVISION"
