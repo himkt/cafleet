@@ -37,27 +37,28 @@ type RelayTransportOptions struct {
 const relayPollInterval = 2 * time.Millisecond
 
 type nativeRelayHost struct {
-	ctx         context.Context
-	cancel      context.CancelFunc
-	options     RelayTransportOptions
-	outer       *terminal.AttachedTerminal
-	input       io.Reader
-	display     relayDisplay
-	native      *terminal.PTYSession
-	transport   *runner.Transport
-	lookup      *lookup.Lookup
-	child       host.ProcessIdentity
-	resize      chan os.Signal
-	attachments chan relayRequest
-	workerDone  chan struct{}
-	childDone   chan struct{}
-	clock       *time.Ticker
-	exit        *lifecycle.ChildExit
-	waitErr     error
-	proof       *runner.DrainedInput
-	generation  uint64
-	size        terminal.Size
-	diagnostics sync.Mutex
+	ctx               context.Context
+	cancel            context.CancelFunc
+	options           RelayTransportOptions
+	outer             *terminal.AttachedTerminal
+	input             io.Reader
+	display           relayDisplay
+	native            *terminal.PTYSession
+	transport         *runner.Transport
+	lookup            *lookup.Lookup
+	child             host.ProcessIdentity
+	resize            chan os.Signal
+	attachments       chan relayRequest
+	workerDone        chan struct{}
+	childDone         chan struct{}
+	clock             *time.Ticker
+	exit              *lifecycle.ChildExit
+	waitErr           error
+	proof             *runner.DrainedInput
+	generation        uint64
+	size              terminal.Size
+	manualSubmitReady bool
+	diagnostics       sync.Mutex
 }
 
 type relayRequest struct {
@@ -144,6 +145,9 @@ func RunRelayTransport(ctx context.Context, options RelayTransportOptions) (_ in
 	defer signal.Stop(resize)
 	lookupHost, environment := lookup.Prepare()
 	defer func() { err = errors.Join(err, lookupHost.Close()) }()
+	if lookupHost != nil {
+		transport.SetLookup(lookupHost)
+	}
 	if len(environment) != 0 {
 		options.Native.Env = append(options.Native.Environ(), environment...)
 	}
@@ -320,32 +324,68 @@ func (relay *nativeRelayHost) Next() (RelayTick, error) {
 	progress, err := relay.transport.Tick(relay.input, pty, relay.display, relayObserver{})
 	tick.ChildEOF, tick.OuterEOF = progress.ChildEOF, progress.OuterEOF
 	if err != nil || tick.ChildEOF || tick.OuterEOF {
+		if tick.ChildEOF {
+			relay.waitAfterChildEOF()
+		}
 		select {
 		case <-relay.childDone:
+			tick.Now = time.Now()
 			tick.NativeExit = relay.exit
 			err = errors.Join(err, relay.waitErr)
 		default:
 		}
 		return tick, err
 	}
-	drain, err := relay.transport.QuiesceForInput(relay.input, pty, relay.display, relayObserver{}, tick.Now.Add(relayTurnBudget))
-	if err != nil {
-		return tick, err
+	err = relay.observeInput(&tick)
+	return tick, err
+}
+
+func (relay *nativeRelayHost) waitAfterChildEOF() {
+	timer := time.NewTimer(relayDrainBudget)
+	defer timer.Stop()
+	select {
+	case <-relay.childDone:
+	case <-relay.ctx.Done():
+	case <-timer.C:
 	}
-	relay.proof = drain.Proof
+}
+
+func (relay *nativeRelayHost) observeInput(tick *RelayTick) error {
+	relay.proof = nil
+	drain, err := relay.transport.QuiesceForInput(relay.input, relayPTY{relay.native}, relay.display, relayObserver{}, tick.Now.Add(relayTurnBudget))
+	if err != nil && !runner.IsTransportDeadline(err) {
+		return err
+	}
+	if err == nil {
+		relay.proof = drain.Proof
+	}
+	if relay.proof == nil {
+		relay.transport.InvalidatePreviewChat()
+	}
 	generation := relay.transport.EditorInputGeneration()
 	tick.EditorInput, relay.generation = generation != relay.generation, generation
 	snapshot := relay.transport.Snapshot()
 	tick.Observation = &RelayObservation{
-		View:     detector.View{Screen: snapshot.Screen, PaintedCols: size.Cols, CursorKnown: true, AlternateScreenKnown: true},
+		View:     detector.View{Screen: snapshot.Screen, PaintedCols: relay.size.Cols, CursorKnown: true, AlternateScreenKnown: true},
 		Sequence: snapshot.OutputSequence, BracketedPaste: snapshot.Screen.BracketedPaste,
-		Current: drain.Proof != nil && snapshot.OutputSequence != 0 && relay.transport.PreviewScreenCurrent(),
+		Current: relay.proof != nil && snapshot.OutputSequence != 0 && relay.transport.PreviewScreenCurrent(),
 	}
-	return tick, nil
+	return nil
 }
 
 func (relay *nativeRelayHost) WriteChild(bytes []byte) (int, error) {
 	return relay.writePreview(bytes, time.Now().Add(relayTurnBudget))
+}
+
+func (relay *nativeRelayHost) configureManualSubmit(key []byte) error {
+	if relay.manualSubmitReady {
+		return nil
+	}
+	if err := relay.transport.SetManualSubmitKey(key); err != nil {
+		return err
+	}
+	relay.manualSubmitReady = true
+	return nil
 }
 
 func (relay *nativeRelayHost) writePreview(bytes []byte, deadline time.Time) (int, error) {

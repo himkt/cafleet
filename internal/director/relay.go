@@ -77,6 +77,7 @@ type relayState struct {
 	now, nextSample, nextPreview time.Time
 	latest                       *RelayObservation
 	generation, gaps             uint64
+	verifiedSubmit               uint64
 	delivery                     control.DirectorDelivery
 }
 
@@ -146,7 +147,8 @@ func (relay *relayState) attach(tick RelayTick) error {
 	if err := requireRelayVersion(agent, attachment.Version); err != nil {
 		return err
 	}
-	if !relayChatEditor(agent, tick) || (relay.latest != nil && tick.Observation.Sequence < relay.latest.Sequence) {
+	guard := relayChatGuard(agent, tick)
+	if guard == "" || (relay.latest != nil && tick.Observation.Sequence < relay.latest.Sequence) {
 		return errors.New("fleet create requires an interactive chat editor")
 	}
 	if attachment.Conn == nil {
@@ -209,32 +211,38 @@ func requireRelayVersion(agent backend.Agent, version string) (err error) {
 	return nil
 }
 
-func relayChatEditor(agent backend.Agent, tick RelayTick) bool {
+func relayChatGuard(agent backend.Agent, tick RelayTick) string {
 	obs := tick.Observation
 	if tick.ResizePending || obs == nil || !obs.Current || obs.Failed || !obs.View.CursorKnown ||
 		!obs.View.AlternateScreenKnown || obs.View.Screen.SynchronizedOutput {
-		return false
+		return ""
 	}
 	inspection, err := detector.InspectComposer(string(agent), obs.View, detector.ComposerContext{
 		Source: "director", Phase: "admission", Operation: "prompt", FitCols: obs.View.PaintedCols,
 	})
 	if err != nil || inspection.Clipped || inspection.Scrolled || (inspection.Guard != "clear" && inspection.Guard != "queue") {
-		return false
+		return ""
 	}
 	if inspection.Guard == "queue" {
-		return true
+		return inspection.Guard
 	}
-	return inspection.Observation.VerifiedNoninteraction && inspection.Observation.MatchEvidence == "complete" &&
-		(inspection.Observation.Kind == "composer_empty" || inspection.Observation.Kind == "composer_text")
+	if inspection.Observation.VerifiedNoninteraction && inspection.Observation.MatchEvidence == "complete" &&
+		(inspection.Observation.Kind == "composer_empty" || inspection.Observation.Kind == "composer_text") {
+		return inspection.Guard
+	}
+	return ""
 }
 
 func (relay *relayState) advance(tick RelayTick) {
-	if tick.EditorInput {
-		relay.generation++
-		relay.lookup.Cancel()
-	}
-	if host, ok := relay.host.(*nativeRelayHost); ok {
+	host, native := relay.host.(*nativeRelayHost)
+	if native {
 		relay.generation = host.generation
+	} else {
+		if tick.EditorInput {
+			relay.generation++
+			relay.lookup.Cancel()
+		}
+		relay.lookup.Poll(tick.Now)
 	}
 	if tick.Observation != nil && tick.Observation.Failed {
 		relay.gaps++
@@ -244,12 +252,14 @@ func (relay *relayState) advance(tick RelayTick) {
 	if fresh {
 		relay.latest = tick.Observation
 	}
-	relay.lookup.Poll(tick.Now)
+	if native {
+		relay.trackManualSubmit(host, tick, fresh)
+	}
 	if relay.session == nil {
 		return
 	}
 	defer relay.serviceStatus()
-	if _, ok := relay.host.(*nativeRelayHost); ok {
+	if native {
 		if tick.Now.Before(relay.nextPreview) {
 			return
 		}
@@ -282,6 +292,10 @@ func (relay *relayState) advance(tick RelayTick) {
 	if !reflect.DeepEqual(relay.binding, binding) {
 		relay.closeStatus()
 		relay.preview, relay.binding = nil, binding
+		if native {
+			relay.verifiedSubmit = host.transport.ManualSubmitGeneration()
+			host.transport.InvalidatePreviewChat()
+		}
 		relay.nextSample = tick.Now
 		relay.delivery = control.DirectorDelivery{State: "held", Reason: "composer_busy"}
 		if binding != nil {
@@ -319,6 +333,28 @@ func (relay *relayState) advance(tick RelayTick) {
 	}
 }
 
+func (relay *relayState) trackManualSubmit(host *nativeRelayHost, tick RelayTick, fresh bool) {
+	transport := host.transport
+	manualGeneration := transport.ManualSubmitGeneration()
+	if relay.preview == nil || relay.preview.Status().OccupiedID == 0 {
+		relay.verifiedSubmit = manualGeneration
+		transport.InvalidatePreviewChat()
+		return
+	}
+	if generation, outputSequence, ok := transport.VerifiedManualSubmit(); ok && generation == manualGeneration && generation > relay.verifiedSubmit {
+		relay.verifiedSubmit = generation
+		relay.preview.ObserveManualSubmit(outputSequence)
+	}
+	if !fresh || host.proof == nil || host.proof.OutputSequence != tick.Observation.Sequence || relayChatGuard(relay.agent, tick) != "clear" {
+		transport.InvalidatePreviewChat()
+		return
+	}
+	if err := transport.VerifyPreviewChat(host.proof.OutputSequence); err != nil {
+		transport.InvalidatePreviewChat()
+		relay.host.Diagnostic("Director manual submit observation unavailable: " + err.Error())
+	}
+}
+
 func (relay *relayState) newPreview(binding Binding) (*runner.Preview, error) {
 	options := runner.PreviewOptions{
 		RecipientID: binding.DirectorID, Source: "director", Backend: relay.agent, Framing: relay.agent.ComposerPlan("prompt").LiteralFraming(),
@@ -334,6 +370,9 @@ func (relay *relayState) newPreview(binding Binding) (*runner.Preview, error) {
 		options.LookupDiagnostic = func(err error) { relay.host.Diagnostic("Director lookup unavailable: " + err.Error()) }
 	}
 	if host, ok := relay.host.(*nativeRelayHost); ok {
+		if err := host.configureManualSubmit(relay.agent.ComposerPlan("prompt").Submit()); err != nil {
+			return nil, err
+		}
 		options.Now = time.Now
 		options.PreparePasteCleanup = host.preparePasteCleanup
 	}

@@ -148,6 +148,14 @@ func (p *Preview) Status() PreviewStatus {
 	}
 }
 
+func (p *Preview) ObserveManualSubmit(outputSequence uint64) {
+	slot := p.slot
+	if slot == nil || slot.pending || p.fencedID != 0 || outputSequence < slot.boundary {
+		return
+	}
+	slot.phase, slot.boundary = previewAwaitClear, outputSequence
+}
+
 // RetirementEvidence supplies the attempted write for a caller that revalidates the preview's binding during retirement.
 func (p *Preview) RetirementEvidence() *broker.PreviewAttempt {
 	if p.fencedAttempt != nil {
