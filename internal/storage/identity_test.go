@@ -34,6 +34,23 @@ func TestDecodeIdentityRequiresRustIdentityShape(t *testing.T) {
 }
 
 func TestIdentitySameUsesAllFourFields(t *testing.T) {
+	t.Run("canonical JSON", func(t *testing.T) {
+		const path = "/雪<&>.db"
+		const want = `{"canonical_path":"/雪<&>.db","device":12,"inode":18446744073709551615,"instance_id":"` + identityFixture + `"}`
+		for _, raw := range []string{
+			want,
+			`{ "inode": 18446744073709551615, "instance_id": "` + identityFixture + `", "device": 12, "canonical_path": "/\u96ea\u003c\u0026\u003e.db" }`,
+		} {
+			identity := decodeIdentityFixture(t, raw)
+			if got := identity.CanonicalPath(); got != path {
+				t.Errorf("canonical path = %q, want %q", got, path)
+			}
+			if got, err := identity.CanonicalJSON(); err != nil || string(got) != want {
+				t.Errorf("canonical JSON = %q, %v; want %s", got, err, want)
+			}
+		}
+	})
+
 	base := decodeIdentityFixture(t, identityJSON(t, "/fixture.db", identityFixture, 1, 2))
 	reordered := decodeIdentityFixture(t, `{"inode":2, "device":1, "instance_id":"`+identityFixture+`", "canonical_path":"/fixture.db"}`)
 	if !base.Same(reordered) {
