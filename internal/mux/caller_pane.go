@@ -63,7 +63,7 @@ func unexpectedTmuxOutput(output string) error {
 	return fmt.Errorf("unexpected tmux display-message output: %q", output)
 }
 
-func callerHerdrSession(env CallerEnvironment) (string, error) {
+func callerHerdrSession(env CallerEnvironment, runner CommandRunner) (string, error) {
 	if session := env["HERDR_SESSION"]; session != "" {
 		return session, nil
 	}
@@ -71,7 +71,7 @@ func callerHerdrSession(env CallerEnvironment) (string, error) {
 	if socket == "" {
 		return defaultHerdrSession, nil
 	}
-	out, err := runCallerCommand(herdr, "session", "list", "--json")
+	out, err := runCallerCommandWith(runner, herdr, "session", "list", "--json")
 	if err != nil {
 		return "", err
 	}
@@ -173,8 +173,12 @@ type callerCommandFailure struct {
 }
 
 func runCallerCommand(binary string, args ...string) (string, error) {
+	return runCallerCommandWith(SystemRunner{}, binary, args...)
+}
+
+func runCallerCommandWith(runner CommandRunner, binary string, args ...string) (string, error) {
 	argv := append([]string{binary}, args...)
-	output, err := (SystemRunner{}).Run(argv)
+	output, err := runner.Run(argv)
 	if err == nil {
 		return output, nil
 	}

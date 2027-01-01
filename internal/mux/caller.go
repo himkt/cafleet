@@ -38,26 +38,44 @@ type CallerServer struct {
 	Name    string
 }
 
-func ResolveCallerServer(env CallerEnvironment) (CallerServer, error) {
-	var server CallerServer
+func DetectCallerBackend(env CallerEnvironment) (string, error) {
 	switch {
 	case env["HERDR_ENV"] != "" && env["TMUX"] != "":
-		return server, errors.New("ambiguous multiplexer environment: both HERDR_ENV and TMUX are set; unset the one that does not belong to this session")
+		return "", errors.New("ambiguous multiplexer environment: both HERDR_ENV and TMUX are set; unset the one that does not belong to this session")
 	case env["TMUX"] != "":
-		server = CallerServer{Backend: tmux, Name: callerTmuxSocket(env["TMUX"])}
+		return tmux, nil
 	case env["HERDR_ENV"] != "":
-		session, err := callerHerdrSession(env)
-		if err != nil {
-			return server, err
-		}
-		server = CallerServer{Backend: herdr, Name: session}
+		return herdr, nil
 	default:
-		return server, errors.New("no supported multiplexer detected: neither HERDR_ENV nor TMUX is set; run cafleet inside a tmux or herdr session")
+		return "", errors.New("no supported multiplexer detected: neither HERDR_ENV nor TMUX is set; run cafleet inside a tmux or herdr session")
 	}
-	if !(SystemRunner{}).BinaryExists(server.Backend) {
-		return CallerServer{}, fmt.Errorf("%s binary not found on PATH", server.Backend)
+}
+
+func ResolveCallerServer(env CallerEnvironment) (CallerServer, error) {
+	return ResolveCallerServerWith(env, SystemRunner{})
+}
+
+func ResolveCallerServerWith(env CallerEnvironment, runner CommandRunner) (CallerServer, error) {
+	backend, err := DetectCallerBackend(env)
+	if err != nil {
+		return CallerServer{}, err
 	}
-	return server, nil
+	var name string
+	switch backend {
+	case tmux:
+		name = callerTmuxSocket(env["TMUX"])
+	case herdr:
+		name, err = callerHerdrSession(env, runner)
+		if err != nil {
+			return CallerServer{}, err
+		}
+	default:
+		panic("unregistered caller multiplexer " + backend)
+	}
+	if !runner.BinaryExists(backend) {
+		return CallerServer{}, fmt.Errorf("%s binary not found on PATH", backend)
+	}
+	return CallerServer{Backend: backend, Name: name}, nil
 }
 
 func callerTmuxSocket(value string) string {
