@@ -5,6 +5,7 @@ package host
 import (
 	"errors"
 	"fmt"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -30,6 +31,16 @@ func LiveProcessGroupMembers(group int) ([]ProcessIdentity, error) {
 		return nil, err
 	}
 	return liveProcessGroupMembers(group, pids)
+}
+
+func SignalVerifiedProcess(identity ProcessIdentity, group int, signal syscall.Signal, deadline time.Time) error {
+	if err := validatePID(identity.PID); err != nil {
+		return err
+	}
+	if err := validatePID(group); err != nil {
+		return err
+	}
+	return signalDescendant(identity, group, signal, deadline)
 }
 
 func liveProcessGroupMembers(group int, pids []int) ([]ProcessIdentity, error) {
