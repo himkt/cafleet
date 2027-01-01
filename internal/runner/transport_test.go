@@ -140,6 +140,7 @@ func TestTransportTickPropagatesWriteFailures(t *testing.T) {
 		}{
 			{"short write without progress", 0, io.ErrShortWrite},
 			{"unrelated error after progress", 2, io.ErrClosedPipe},
+			{"short write joined with retryable and unrelated errors", 2, errors.Join(io.ErrShortWrite, syscall.EAGAIN, io.ErrClosedPipe)},
 		} {
 			t.Run(endpoint+"/"+tc.name, func(t *testing.T) {
 				f := transportTestNew(t, transportTestLimits())
