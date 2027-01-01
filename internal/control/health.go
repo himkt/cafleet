@@ -2,13 +2,13 @@ package control
 
 import (
 	"bytes"
-	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/himkt/cafleet/internal/artifact"
 	"github.com/himkt/cafleet/internal/broker"
 	"github.com/himkt/cafleet/internal/clock"
 	"github.com/himkt/cafleet/internal/host"
@@ -20,26 +20,10 @@ var (
 	errControlFields  = errors.New("invalid control fields")
 )
 
-type ControlIdentity struct {
-	DatabaseIdentityJSON json.RawMessage `json:"database_identity_json"`
-	FleetID              int64           `json:"fleet_id"`
-	MemberID             int64           `json:"member_id"`
-	DirectorMemberID     int64           `json:"director_member_id"`
-	RunID                int64           `json:"run_id"`
-	OwnerEpoch           int64           `json:"owner_epoch"`
-	LaunchNonce          string          `json:"launch_nonce"`
-}
+type ControlIdentity = artifact.ControlIdentity
 
 func controlIdentityFromRun(run broker.RunRecord) ControlIdentity {
-	return ControlIdentity{
-		DatabaseIdentityJSON: json.RawMessage(run.DatabaseIdentityJSON),
-		FleetID:              run.FleetID,
-		MemberID:             run.MemberID,
-		DirectorMemberID:     run.DirectorMemberID,
-		RunID:                run.RunID,
-		OwnerEpoch:           run.OwnerEpoch,
-		LaunchNonce:          run.LaunchNonce,
-	}
+	return artifact.ControlIdentityFromRun(run)
 }
 
 type HealthSnapshot struct {
