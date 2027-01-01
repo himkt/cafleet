@@ -103,6 +103,32 @@ func TestInvocationReturnsWritableCurrentConnectionWithStandardDefaults(t *testi
 	checkValue(t, reader, "SELECT name FROM fleets", "invocation fixture")
 }
 
+func TestReadOnlyReturnsCurrentConnectionAndRefusesWrites(t *testing.T) {
+	writer, path := initializedFile(t)
+	execSQL(t, writer, "INSERT INTO fleets(name, created_at) VALUES('inspection fixture', 'fixture')")
+	before := databaseFiles(t, path)
+
+	conn, err := ReadOnly(path, time.Now().Add(5*time.Second))
+	if err != nil || conn == nil {
+		t.Fatalf("ReadOnly returned %v, %v; want a current database connection", conn, err)
+	}
+	cleanupConn(t, conn)
+	if !conn.GetAutocommit() || conn.GetInterrupt().Done() != nil {
+		t.Fatal("read-only connection retained a transaction or the admission interrupt context")
+	}
+	checkValue(t, conn, "PRAGMA foreign_keys", "1")
+	checkValue(t, conn, "PRAGMA busy_timeout", "5000")
+	checkValue(t, conn, releaseQuery, cafleet.Version)
+	checkValue(t, conn, "SELECT name FROM fleets", "inspection fixture")
+	if err := conn.Exec("INSERT INTO fleets(name, created_at) VALUES('unexpected write', 'fixture')"); !errors.Is(err, sqlite3.READONLY) {
+		t.Fatalf("read-only connection write = %v; want SQLITE_READONLY", err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkDatabaseFiles(t, path, before)
+}
+
 func TestInvocationHonorsDeadlineDuringWALPreflight(t *testing.T) {
 	writer, path := initializedFile(t)
 	checkValue(t, writer, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")
