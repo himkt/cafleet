@@ -157,6 +157,14 @@ The Go candidate now dispatches setup and doctor through the shared option parse
 - macOS arm64 matched the installed inventory of 33 files and 29 SQLite catalog rows, existing configuration, selection and partial failures. A parent path containing a symlink followed by `..` must traverse the symlink before creating missing directories. A closed output pipe preserves success without passing an ignored SIGPIPE disposition to new children.
 - macOS arm64 and the offline Linux arm64 guest passed the CLI doctor comparisons and the health and status tests. Check the complete Director inventory before contacting member sockets. Decode the gap timestamp and compute its age with the same wall clock grammar, including lower-case separators and leap seconds. The guest exercised private socket ownership and a nested PID namespace. Version and multiplexer tests used controlled executables. Actual frontend delivery, full command coverage and host release acceptance remain open.
 
+#### Step 3 integration observations
+
+The macOS candidate passed the Go suite, race detector, Rust differential task, cross-builds and vet at the integration checkpoint. The offline Linux arm64 guest passed both multiplexer adapters with scripted commands, process ancestry, pane locking, database identity, transaction recovery and the private Director attachment exchange. The CLI comparisons covered historical events and input receipts. Scripted fleet creation checked both backends, duplicate binding, pane drift and rollback. Live launch and the full member lifecycle remain open.
+
+#### Codex notification reference correction
+
+Use the Rust correction at `eba473ef` for the Director notification comparison in this branch. The operator requested the correction after fleet 4 held notifications in the editor. Codex can visually wrap at a Unicode break between adjacent parentheses or before a short word followed by a path. A full final line can also place the caret at offset zero on a blank continuation row. Compare the literal against those displays without changing ordinary input matching. Retain the hold for a changed literal or an unproven wrap. Keep the original Rust baseline for unrelated observations.
+
 #### Open decision on automatic multiplexer lookup
 
 An additional caller check on macOS and Linux arm64 reopened the first Step 3 task. Run the caller probes with inert, distinguishable executables of the same name. Set the first PATH entry to a relative directory or an empty entry and the next entry to an absolute directory. Rust checks availability in the absolute directory and then starts the first relative or current-directory executable. The Go doctor caller starts the absolute executable. The Go multiplexer runner currently follows Rust. Absolute-first and relative-only availability checks agree.
