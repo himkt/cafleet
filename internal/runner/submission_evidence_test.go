@@ -168,10 +168,19 @@ func assertEvidencePending(t *testing.T, f *coordinatorFixture, reply *control.I
 func assertEvidenceResult(t *testing.T, f *coordinatorFixture, reply *control.InputReply, state, stage string, cause broker.StopCause, childBytes string) {
 	t.Helper()
 	row := f.input(t, evidenceKey)
-	if reply == nil || reply.Submission == nil || reply.Submission.InputID == nil || *reply.Submission.InputID != row.InputID ||
-		reply.Submission.Status != state || reply.Submission.Stage != stage || string(row.State) != state || f.native.output.bytes != childBytes ||
-		(cause == "" && row.StopCause != nil) || (cause != "" && (row.StopCause == nil || *row.StopCause != cause)) {
-		t.Fatalf("submission = %+v, receipt %+v, child bytes %q, want %s/%s, cause %q and bytes %q", reply, row, f.native.output.bytes, state, stage, cause, childBytes)
+	if reply == nil || reply.Submission == nil {
+		t.Fatalf("submission = %+v, receipt state %q, child bytes %q, want %s/%s", reply, row.State, f.native.output.bytes, state, stage)
+	}
+	result := reply.Submission
+	if result.InputID == nil || *result.InputID != row.InputID || result.Status != state || result.Stage != stage {
+		t.Errorf("submission = %+v, want receipt %d with %s/%s", *result, row.InputID, state, stage)
+	}
+	var gotCause broker.StopCause
+	if row.StopCause != nil {
+		gotCause = *row.StopCause
+	}
+	if string(row.State) != state || gotCause != cause || f.native.output.bytes != childBytes {
+		t.Errorf("receipt state %q, cause %q, child bytes %q, want %q, %q, %q", row.State, gotCause, f.native.output.bytes, state, cause, childBytes)
 	}
 }
 

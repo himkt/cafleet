@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -104,6 +105,83 @@ func TestDirectorTransportQuiesceDeadlineDefersInputUntilQuietTurn(t *testing.T)
 type relayHostTestReader func([]byte) (int, error)
 
 func (read relayHostTestReader) Read(p []byte) (int, error) { return read(p) }
+
+func TestDirectorTransportPreservesFastChildExitAfterPTYEOF(t *testing.T) {
+	master, slave, err := pty.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = master.Close(); _ = slave.Close() })
+	size := terminal.Size{Rows: 24, Cols: 80}
+	if err := pty.Setsize(master, &pty.Winsize{Rows: size.Rows, Cols: size.Cols}); err != nil {
+		t.Fatal(err)
+	}
+	outer, err := terminal.NewAttachedTerminal(slave)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = outer.Close() })
+	native, err := terminal.PreparePTY(size.Rows, size.Cols)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = native.Close() })
+	model, err := screen.New(size.Rows, size.Cols, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport, err := runner.NewTransport(model, runner.TransportLimits{
+		InputBytes: 64, DisplayBytes: 64, BytesPerTick: 64,
+	}, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", "exit 23")
+	relay := &nativeRelayHost{
+		ctx: ctx, cancel: cancel, options: RelayTransportOptions{Native: cmd},
+		outer: outer, native: native, display: relayDisplay{io.Discard}, transport: transport,
+		workerDone: make(chan struct{}), childDone: make(chan struct{}),
+		clock: time.NewTicker(relayPollInterval),
+	}
+	defer relay.clock.Stop()
+	close(relay.workerDone)
+	if err := native.Start(cmd); err != nil {
+		t.Fatal(err)
+	}
+	waitGate := make(chan struct{})
+	releaseWait := sync.OnceFunc(func() { close(waitGate) })
+	go func() {
+		<-waitGate
+		relay.waitChild()
+	}()
+	defer func() {
+		releaseWait()
+		<-relay.childDone
+	}()
+	if err := native.CloseSlave(); err != nil {
+		t.Fatal(err)
+	}
+	deadline, _ := ctx.Deadline()
+	if err := native.WaitReadable(deadline); err != nil {
+		t.Fatalf("wait for private child PTY hangup: %v", err)
+	}
+	if n, err := native.TryRead(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("expected native PTY EOF before releasing Wait, got %d bytes and %v", n, err)
+	}
+	scheduleWait := sync.OnceFunc(func() {
+		time.AfterFunc(20*time.Millisecond, releaseWait)
+	})
+	relay.input = relayHostTestReader(func([]byte) (int, error) {
+		scheduleWait()
+		return 0, unix.EAGAIN
+	})
+	if status, err := RunRelay(relay); status != 23 || err != nil {
+		t.Fatalf("private shell exited with 23; relay returned status %d, err=%v", status, err)
+	}
+}
 
 func TestDirectorTransportPrivatePTYAndSIGURGAttachment(t *testing.T) {
 	root := attachmentTempRoot(t)

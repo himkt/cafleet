@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -23,7 +24,11 @@ import (
 
 func TestDirectorRelayManualSubmitClearsOnlyAfterVerifiedEmptyRedraw(t *testing.T) {
 	root := attachmentTempRoot(t)
-	conn, path := attachmentDatabase(t)
+	path := filepath.Join(root, "manual.db")
+	conn := sessionTestOpen(t, path)
+	if err := storage.Initialize(conn); err != nil {
+		t.Fatal(err)
+	}
 	sessionTestInsertFleet(t, conn)
 	sessionTestExec(t, conn, `INSERT INTO members (member_id,fleet_id,name,status,registered_at)
 		VALUES (11,1,'sender','active','2026-12-19T12:00:00.000000+00:00')`)
@@ -85,7 +90,7 @@ func TestDirectorRelayManualSubmitClearsOnlyAfterVerifiedEmptyRedraw(t *testing.
 		t.Helper()
 		relayTestMessageState(t, conn, first.MessageID, "sent")
 		relayTestMessageState(t, conn, next.MessageID, "queued")
-		relayManualLookupCount(t, directory, 0)
+		relayManualRequireLookupCount(t, directory, 0)
 	}
 	readUntil("manual-edited\a")
 	assertHeld()
@@ -107,15 +112,17 @@ func TestDirectorRelayManualSubmitClearsOnlyAfterVerifiedEmptyRedraw(t *testing.
 	assertHeld()
 
 	relayManualWrite(t, paintWrite, "c")
-	readUntil("manual-successor-staged\a")
+	stageCtx, stopStage := context.WithTimeout(ctx, 2*time.Second)
+	defer stopStage()
+	relayHostTestReadUntil(t, stageCtx, master, &display, "manual-successor-staged\a")
 	relayTestMessageState(t, conn, first.MessageID, "sent")
-	relayManualLookupCount(t, directory, 0)
+	relayManualRequireLookupCount(t, directory, 0)
 	relayManualWrite(t, paintWrite, "n")
 	readUntil("manual-successor-enter\a")
-	for relayManualLookupCount(t, directory, -1) == 0 && ctx.Err() == nil {
+	for relayManualLookupCount(t, directory) == 0 && ctx.Err() == nil {
 		time.Sleep(5 * time.Millisecond)
 	}
-	relayManualLookupCount(t, directory, 1)
+	relayManualRequireLookupCount(t, directory, 1)
 	relayTestMessageState(t, conn, next.MessageID, "sent")
 	relayManualWrite(t, master, "q")
 	readUntil("manual-native-done\a")
@@ -275,7 +282,14 @@ func relayManualExpectQuiet(t *testing.T) {
 	}
 }
 
-func relayManualLookupCount(t *testing.T, path string, want int) int {
+func relayManualRequireLookupCount(t *testing.T, path string, want int) {
+	t.Helper()
+	if got := relayManualLookupCount(t, path); got != want {
+		t.Fatalf("lookup sockets = %d, want %d", got, want)
+	}
+}
+
+func relayManualLookupCount(t *testing.T, path string) int {
 	t.Helper()
 	entries, err := os.ReadDir(path)
 	if err != nil {
@@ -285,9 +299,6 @@ func relayManualLookupCount(t *testing.T, path string, want int) int {
 		if entry.Type()&os.ModeSocket == 0 {
 			t.Fatalf("unexpected lookup directory entry %s (%v)", entry.Name(), entry.Type())
 		}
-	}
-	if want >= 0 && len(entries) != want {
-		t.Fatalf("lookup sockets = %d, want %d", len(entries), want)
 	}
 	return len(entries)
 }

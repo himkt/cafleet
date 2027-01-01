@@ -27,6 +27,11 @@ type paritySandbox struct {
 	root string
 }
 
+func (s paritySandbox) coverageDirectory() string {
+	// Both directories share the private test parent. Effect checks snapshot the CLI directory.
+	return s.root + "-coverage"
+}
+
 func (s paritySandbox) environment() []string {
 	return []string{
 		"HOME=" + filepath.Join(s.root, "home"),
@@ -37,14 +42,14 @@ func (s paritySandbox) environment() []string {
 		"CODEX_HOME=" + filepath.Join(s.root, "codex"),
 		"OPENCODE_CONFIG_DIR=" + filepath.Join(s.root, "opencode"),
 		"TMPDIR=" + filepath.Join(s.root, "tmp"),
-		"GOCOVERDIR=" + filepath.Join(s.root, "coverage"),
+		"GOCOVERDIR=" + s.coverageDirectory(),
 		"LC_ALL=C",
 	}
 }
 
 var parityDirectories = []string{
 	"home", "home/.local", "home/.local/share", parityDatabaseDirectory,
-	"config", "data", "runtime", "claude", "codex", "opencode", "tmp", "databases", "coverage",
+	"config", "data", "runtime", "claude", "codex", "opencode", "tmp", "databases",
 }
 
 func newParitySandbox(t *testing.T) paritySandbox {
@@ -62,7 +67,11 @@ func newParitySandbox(t *testing.T) paritySandbox {
 			t.Fatal(err)
 		}
 	}
-	return paritySandbox{root: root}
+	sandbox := paritySandbox{root: root}
+	if err := os.Mkdir(sandbox.coverageDirectory(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return sandbox
 }
 
 func (s paritySandbox) validate(cwd string, env, args []string) error {
@@ -85,8 +94,11 @@ func (s paritySandbox) validate(cwd string, env, args []string) error {
 	if doctor {
 		dirs = append(dirs, doctorStubDirectory)
 	}
+	paths := []string{s.coverageDirectory()}
 	for _, dir := range dirs {
-		path := filepath.Join(s.root, dir)
+		paths = append(paths, filepath.Join(s.root, dir))
+	}
+	for _, path := range paths {
 		info, err := os.Lstat(path)
 		if err != nil {
 			return err
@@ -171,7 +183,7 @@ func runParityChild() (int, error) {
 }
 
 func TestParityConfinement(t *testing.T) {
-	for _, name := range []string{"outside cwd", "inherited home", "missing runtime", "symlinked config", "database override", "existing database sidecar", "setup database override", "linked setup database", "linked setup sidecar", "linked installed asset"} {
+	for _, name := range []string{"outside cwd", "inherited home", "missing runtime", "symlinked config", "symlinked coverage", "database override", "existing database sidecar", "setup database override", "linked setup database", "linked setup sidecar", "linked installed asset"} {
 		t.Run(name, func(t *testing.T) {
 			sandbox := newParitySandbox(t)
 			cwd, env, args := sandbox.root, sandbox.environment(), []string{"--version"}
@@ -185,12 +197,15 @@ func TestParityConfinement(t *testing.T) {
 				env[0] = "HOME=" + t.TempDir()
 			case "missing runtime":
 				env = slices.Delete(env, 3, 4)
-			case "symlinked config":
-				config := filepath.Join(sandbox.root, "config")
-				if err := os.Remove(config); err != nil {
+			case "symlinked config", "symlinked coverage":
+				path := filepath.Join(sandbox.root, "config")
+				if name == "symlinked coverage" {
+					path = sandbox.coverageDirectory()
+				}
+				if err := os.Remove(path); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.Symlink(t.TempDir(), config); err != nil {
+				if err := os.Symlink(t.TempDir(), path); err != nil {
 					t.Fatal(err)
 				}
 			case "database override":
