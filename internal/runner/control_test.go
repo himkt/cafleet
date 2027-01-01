@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -402,15 +403,42 @@ func newRunningControlFixture(t *testing.T) runningControlFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	runner := runningControlLiveProcess(t, os.Getpid())
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	native := exec.CommandContext(ctx, "/bin/cat")
+	stdin, err := native.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := native.Start(); err != nil {
+		stdin.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		stdin.Close()
+		if err := native.Wait(); err != nil {
+			t.Errorf("reap private health child: %v", err)
+		}
+	})
+	child := runningControlLiveProcess(t, native.Process.Pid)
 	run := broker.RunRecord{FleetID: 2, MemberID: 3, DirectorMemberID: 1, RunID: 7, OwnerEpoch: 2,
 		DatabaseIdentity: database, DatabaseIdentityJSON: raw, LaunchNonce: strings.Repeat("c", 64),
-		OwnerPID: 101, OwnerStartIdentity: "runner-test", RunnerPID: new(int64(101)), RunnerStartIdentity: new("runner-test"),
-		ChildPID: new(int64(102)), ChildStartIdentity: new("child-test")}
+		OwnerPID: int64(runner.PID), OwnerStartIdentity: runner.StartIdentity, RunnerPID: new(int64(runner.PID)), RunnerStartIdentity: &runner.StartIdentity,
+		ChildPID: new(int64(child.PID)), ChildStartIdentity: &child.StartIdentity}
 	identity := artifact.ControlIdentityFromRun(run)
 	return runningControlFixture{listener: listener, identity: identity, run: run, host: &runningControlTestHost{
-		snapshot: control.HealthSnapshot{Identity: identity, Runner: host.ProcessIdentity{PID: 101, StartIdentity: "runner-test"},
-			Child: &host.ProcessIdentity{PID: 102, StartIdentity: "child-test"}, OutputSeq: 1<<54 + 1},
+		snapshot: control.HealthSnapshot{Identity: identity, Runner: runner, Child: &child, OutputSeq: 1<<54 + 1},
 	}}
+}
+
+func runningControlLiveProcess(t *testing.T, pid int) host.ProcessIdentity {
+	t.Helper()
+	process, err := host.InspectProcess(pid)
+	if err != nil || process == nil || process.Zombie {
+		t.Fatalf("inspect live fixture PID %d: %+v, %v", pid, process, err)
+	}
+	return process.Identity
 }
 
 func (fixture runningControlFixture) serve(t *testing.T, inherited ...*handshakePeer) <-chan error {
