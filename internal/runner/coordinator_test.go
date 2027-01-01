@@ -173,6 +173,125 @@ func TestCoordinatorBlocksFollowingInputUntilPartialReceiptIsReconciled(t *testi
 	}
 }
 
+func TestCoordinatorClosesInterruptedBracketedPasteWithinDeadline(t *testing.T) {
+	for _, scenario := range []string{"redraw", "deadline after pending cleanup", "owner changed", "human input", "uncertain write"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newCoordinatorFixture(t)
+			const key, literal = "prompt:interrupted-paste", "abcdef"
+			const open, end = "\x1b[200~", "\x1b[201~"
+			const frame, prefix = open + literal + end, open + "abc"
+			f.occupied = true
+			f.paintComposer("")
+			f.native.input.queue("\x1b[?2004h")
+			queued := f.queue(t, key, literal)
+			f.occupied = false
+
+			if scenario == "uncertain write" {
+				f.native.failPrefix = len(prefix)
+			} else {
+				f.native.output.maxWrite = len(prefix)
+			}
+			f.advance(t)
+			f.native.output.maxWrite = 0
+			if got := f.native.output.bytes; got != prefix {
+				t.Fatalf("interrupted stage accepted %q; want %q", got, prefix)
+			}
+			wantOffers := []string{frame}
+			wantBytes := prefix
+			wantCause := broker.StopCause("short_write")
+			wantState := broker.InputState("uncertain")
+			if scenario == "uncertain write" {
+				wantCause = "write_failed"
+			} else {
+				state := f.coordinator.TurnState()
+				if state.DeferredDeadline == nil || f.input(t, key).State != "in_progress" {
+					t.Fatalf("partial stage state = %+v, receipt %+v; want original deadline and in-progress receipt", state, f.input(t, key))
+				}
+				stageDeadline := *state.DeferredDeadline
+				f.paintComposer("abc")
+				if scenario == "human input" {
+					f.outer.queue("x")
+					wantBytes += "x"
+					wantOffers = append(wantOffers, "x")
+					wantCause = "composer_unreadable"
+				}
+				f.advance(t)
+				if scenario != "human input" {
+					closing := f.coordinator.TurnState()
+					cleanupDeadline := f.now.Add(250 * time.Millisecond)
+					if !closing.DeferredClosing || closing.DeferredDeadline == nil || !closing.DeferredDeadline.Equal(cleanupDeadline) || !cleanupDeadline.Before(stageDeadline) {
+						t.Fatalf("redraw cleanup state = %+v; want closing deadline %v", closing, cleanupDeadline)
+					}
+					closeCalls := 0
+					closeTurn := CoordinatorTurn{
+						Outer: &f.outer,
+						Native: struct {
+							io.Reader
+							io.Writer
+						}{&f.native, writerTestSink(func(data []byte) (int, error) {
+							closeCalls++
+							if string(data) != end {
+								t.Fatalf("cleanup offered %q; want closing marker %q", data, end)
+							}
+							return f.native.Write(data)
+						})},
+					}
+					switch scenario {
+					case "owner changed":
+						observationWriteSQL(t, f.reader, fmt.Sprintf("UPDATE member_runs SET owner_epoch=owner_epoch+1 WHERE run_id=%d", f.run.RunID))
+						before := f.input(t, key)
+						if _, err := f.coordinator.Advance(closeTurn, f.deadline()); err == nil || closeCalls != 0 {
+							t.Fatalf("displaced owner cleanup: %d native offers, error %v", closeCalls, err)
+						}
+						if got := f.input(t, key); !reflect.DeepEqual(got, before) || got.State != "in_progress" {
+							t.Fatalf("displaced owner changed the reserved receipt: %+v", got)
+						}
+						wantState = "in_progress"
+					case "deadline after pending cleanup":
+						f.native.output.blocked = true
+						if _, err := f.coordinator.Advance(closeTurn, f.deadline()); err != nil || closeCalls != 1 ||
+							!f.coordinator.TurnState().DeferredClosing || f.native.output.bytes != prefix {
+							t.Fatalf("pending cleanup: calls %d, bytes %q, state %+v, error %v",
+								closeCalls, f.native.output.bytes, f.coordinator.TurnState(), err)
+						}
+						f.native.output.blocked = false
+						f.now = cleanupDeadline
+						blocked, err := f.coordinator.DeferredPreflight(f.deadline())
+						if err != nil || !blocked || closeCalls != 1 {
+							t.Fatalf("expired cleanup preflight = %t, %v; native offers = %d", blocked, err, closeCalls)
+						}
+					case "redraw":
+						if _, err := f.coordinator.Advance(closeTurn, f.deadline()); err != nil || closeCalls != 1 {
+							t.Fatalf("cleanup with no ordinary drain: %d native offers, error %v", closeCalls, err)
+						}
+						wantBytes += end
+						wantOffers = append(wantOffers, end)
+					}
+				}
+			}
+
+			if wantState == "uncertain" {
+				f.paintComposer(literal)
+				f.advance(t)
+				f.paintComposer("")
+				f.advance(t)
+				if f.coordinator.TurnState().DeferredClosing || f.coordinator.CanEnterPreview() {
+					t.Fatal("uncertain input did not clear cleanup and fence later Enter")
+				}
+			}
+			got := f.input(t, key)
+			if got.InputID != queued.InputID || got.State != wantState ||
+				wantState == "uncertain" && (got.StopCause == nil || *got.StopCause != wantCause) {
+				t.Fatalf("interrupted receipt = %+v; want ID %d, state %s, and %s when uncertain", got, queued.InputID, wantState, wantCause)
+			}
+			if f.native.output.bytes != wantBytes || !reflect.DeepEqual(f.native.output.offers, wantOffers) {
+				t.Fatalf("native input = %q, offers %q; want %q, offers %q",
+					f.native.output.bytes, f.native.output.offers, wantBytes, wantOffers)
+			}
+		})
+	}
+}
+
 func TestCoordinatorPermissionAnswerNeedsCurrentTokenAndWritesOnce(t *testing.T) {
 	f := newCoordinatorFixture(t)
 	const rule = "codex-exec-approval"

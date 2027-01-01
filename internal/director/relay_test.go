@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -223,7 +224,19 @@ func (host *relayTestHost) Diagnostic(text string) { host.diagnostics = append(h
 
 func newRelayTestRegistry(t *testing.T) (*sqlite3.Conn, *RelayAttachment) {
 	t.Helper()
-	conn, _ := sessionTestDB(t)
+	dir, err := os.MkdirTemp("/tmp", "cfrl-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	conn := sessionTestOpen(t, filepath.Join(dir, "director.db"))
+	if err := storage.Initialize(conn); err != nil {
+		t.Fatal(err)
+	}
 	sessionTestInsertFleet(t, conn)
 	sessionTestExec(t, conn, `INSERT INTO members (member_id,fleet_id,name,status,registered_at)
 		VALUES (11,1,'sender','active','2026-12-19T12:00:00.000000+00:00')`)
