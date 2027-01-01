@@ -10,10 +10,6 @@ var errAncestorCommand = errors.New("cannot identify ancestor CAFleet command")
 
 func ancestorCommand() commandSpec {
 	root := rootCommand()
-	root.children["launch"] = commandSpec{
-		usage:    "cafleet launch [--database-url URL] -- COMMAND [ARG...]",
-		validate: validateArguments(parseLaunchArguments),
-	}
 	root.children["internal-lookup"] = commandSpec{
 		usage:    "cafleet internal-lookup [OPTIONS] <BACKEND>",
 		validate: validateLookupArguments,
@@ -52,19 +48,35 @@ func parseLaunchArguments(ctx *commandContext, args []string) ([]string, error) 
 		if args[0] == "--" {
 			break
 		}
+		if args[0] == "--database-url" && len(args) > 1 && args[1] == "--" {
+			return nil, invalidOptionValue(brokerDatabaseOption, "", "")
+		}
 		rest, handled, err := ctx.consumeCommon(args)
 		if err != nil {
 			return nil, err
 		}
 		if !handled {
+			if args[0] != "-" && strings.HasPrefix(args[0], "-") {
+				name, _, _ := strings.Cut(args[0], "=")
+				if !strings.HasPrefix(name, "--") {
+					_, size := utf8.DecodeRuneInString(name[1:])
+					name = name[:1+size]
+				}
+				return nil, usageError(ctx.spec.usage, "unexpected argument '%s' found\n\n  tip: to pass '%s' as a value, use '-- %s'", name, name, name)
+			}
 			return nil, unexpectedOption(ctx.spec.usage, args[0])
 		}
 		args = rest
 	}
 	if len(args) < 2 {
-		return nil, usageError(ctx.spec.usage, "the following required arguments were not provided: <COMMAND>")
+		return nil, usageError(ctx.spec.usage, "the following required arguments were not provided: <COMMAND>...")
 	}
-	return args[1:], nil
+	for _, arg := range args[1:] {
+		if !utf8.ValidString(arg) {
+			return nil, usageError(ctx.spec.usage, "invalid UTF-8 was detected in one or more arguments")
+		}
+	}
+	return args[1:], ctx.ancestorDatabaseError
 }
 
 func validateLookupArguments(ctx *commandContext, args []string) error {

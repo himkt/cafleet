@@ -45,6 +45,7 @@ func rootCommand() commandSpec {
 Usage: cafleet [OPTIONS] <COMMAND>
 
 Commands:
+  launch      ` + directorLaunchSummary + `
   setup       ` + setupSummary + `
   doctor      ` + doctorSummary + `
   fleet       Fleet lifecycle
@@ -67,6 +68,8 @@ Options:
 func rootCommands() map[string]commandSpec {
 	commands := brokerCommands()
 	maps.Copy(commands, memberCommands())
+	commands["launch"] = directorLaunchCommand
+	commands["__member-run"] = memberRunnerCommand()
 	commands["internal-lookup"] = lookupCommand
 	commands["event"] = eventCommand
 	commands["input"] = inputCommand
@@ -82,6 +85,7 @@ type commandContext struct {
 	stdout                io.Writer
 	stderr                io.Writer
 	submitMemberInput     memberInputSubmit
+	directorLaunch        directorLaunchInputs
 	spec                  commandSpec
 	databaseAtLevel       bool
 	repeatedDatabaseURL   bool
@@ -110,6 +114,16 @@ type commandResult struct {
 
 func (r commandResult) Error() string { return r.text }
 
+func nativeExit(status int, err error) error {
+	if err != nil {
+		return err
+	}
+	if status != 0 {
+		return commandResult{status: status}
+	}
+	return nil
+}
+
 func usageError(usage, format string, args ...any) error {
 	text := "error: " + fmt.Sprintf(format, args...)
 	if usage != "" {
@@ -134,20 +148,35 @@ func Run(args []string, stdout, stderr io.Writer) int {
 }
 
 func runWithMemberInput(args []string, stdin io.Reader, stdout, stderr io.Writer, submit memberInputSubmit) int {
-	ctx := commandContext{stdin: stdin, stdout: stdout, stderr: stderr, submitMemberInput: submit}
+	return runCommand(args, commandContext{
+		stdin: stdin, stdout: stdout, stderr: stderr, submitMemberInput: submit,
+		directorLaunch: systemDirectorLaunch(),
+	})
+}
+
+func runWithDirectorLaunch(args []string, stdin io.Reader, stdout, stderr io.Writer, launch directorLaunchInputs) int {
+	return runCommand(args, commandContext{
+		stdin: stdin, stdout: stdout, stderr: stderr, submitMemberInput: lifecycle.SubmitWrappedInput,
+		directorLaunch: launch,
+	})
+}
+
+func runCommand(args []string, ctx commandContext) int {
 	err := routeCommand(rootCommand(), ctx, args, "", func(_ string, ctx commandContext, args []string) error {
 		return ctx.spec.run(ctx, args)
 	})
 	var result commandResult
 	if errors.As(err, &result) {
 		if result.status != 0 {
-			fmt.Fprint(stderr, result.text)
+			if result.text != "" {
+				fmt.Fprint(ctx.stderr, result.text)
+			}
 			return result.status
 		}
-		err = writeOutput(stdout, result.text)
+		err = writeOutput(ctx.stdout, result.text)
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "Error: %v\n", err)
+		fmt.Fprintf(ctx.stderr, "Error: %v\n", err)
 		return 1
 	}
 	return 0

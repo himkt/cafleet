@@ -21,8 +21,8 @@ import (
 	"github.com/himkt/cafleet/internal/mux"
 	"github.com/himkt/cafleet/internal/panelock"
 	"github.com/himkt/cafleet/internal/storage"
+	"github.com/himkt/cafleet/internal/terminal"
 	"github.com/ncruces/go-sqlite3"
-	"golang.org/x/sys/unix"
 )
 
 type memberCreateArgs struct {
@@ -328,12 +328,12 @@ func nativeMemberCreateHost() memberCreateHost {
 }
 
 func memberCreateTerminalSize() (artifact.TerminalSize, error) {
-	size, err := unix.IoctlGetWinsize(int(os.Stdin.Fd()), unix.TIOCGWINSZ)
-	if errors.Is(err, unix.ENOTTY) || errors.Is(err, unix.EBADF) {
+	if !terminal.IsTerminal(os.Stdin) {
 		return artifact.TerminalSize{Rows: 24, Cols: 80}, nil
 	}
+	size, err := terminal.ReadSize(os.Stdin)
 	if err != nil {
 		return artifact.TerminalSize{}, err
 	}
-	return artifact.TerminalSize{Rows: size.Row, Cols: size.Col}, nil
+	return artifact.TerminalSize(size), nil
 }
