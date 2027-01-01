@@ -53,7 +53,7 @@ func ResolveCallerServer(env CallerEnvironment) (CallerServer, error) {
 	default:
 		return server, errors.New("no supported multiplexer detected: neither HERDR_ENV nor TMUX is set; run cafleet inside a tmux or herdr session")
 	}
-	if findCallerBinary(server.Backend) == "" {
+	if !(SystemRunner{}).BinaryExists(server.Backend) {
 		return CallerServer{}, fmt.Errorf("%s binary not found on PATH", server.Backend)
 	}
 	return server, nil

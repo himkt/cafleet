@@ -1,17 +1,11 @@
 package mux
 
 import (
-	"bytes"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
-	"io/fs"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
-	"syscall"
 )
 
 type PaneContext struct {
@@ -173,56 +167,21 @@ func callerJSONString(raw []byte) (string, bool) {
 	return *value, true
 }
 
-func findCallerBinary(name string) string {
-	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
-		if !filepath.IsAbs(dir) {
-			continue
-		}
-		candidate := strings.TrimRight(dir, "/") + "/" + name
-		info, err := os.Stat(candidate)
-		if err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
-			return candidate
-		}
-	}
-	return ""
-}
-
 type callerCommandFailure struct {
-	binary, command, stderr string
-}
-
-func (err *callerCommandFailure) Error() string {
-	return fmt.Sprintf("%s command failed: %s\nstderr: %s", err.binary, err.command, strings.TrimSpace(err.stderr))
+	error
+	stderr string
 }
 
 func runCallerCommand(binary string, args ...string) (string, error) {
-	path := findCallerBinary(binary)
-	if path == "" {
-		return "", fmt.Errorf("%s binary not found: %s", binary, callerSystemError(syscall.ENOENT))
-	}
-	cmd := exec.Command(path, args...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	output, err := cmd.Output()
+	argv := append([]string{binary}, args...)
+	output, err := (SystemRunner{}).Run(argv)
 	if err == nil {
-		return strings.ToValidUTF8(string(output), "\uFFFD"), nil
+		return output, nil
 	}
-	command := binary + " " + strings.Join(args, " ")
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		return "", &callerCommandFailure{binary: binary, command: command, stderr: strings.ToValidUTF8(stderr.String(), "\uFFFD")}
+	cause, _ := (Core{server: CallerServer{Backend: binary}}).commandError(argv, err)
+	var failure *RunFailure
+	if errors.As(err, &failure) && failure.Kind == RunFailed {
+		return "", &callerCommandFailure{error: cause, stderr: failure.Detail}
 	}
-	if errors.Is(err, fs.ErrNotExist) {
-		return "", fmt.Errorf("%s binary not found: %s", binary, callerSystemError(err))
-	}
-	return "", fmt.Errorf("%s command was not started: %s: %s", binary, callerSystemError(err), command)
-}
-
-func callerSystemError(err error) string {
-	var errno syscall.Errno
-	if !errors.As(err, &errno) {
-		return err.Error()
-	}
-	message := errno.Error()
-	return fmt.Sprintf("%s%s (os error %d)", strings.ToUpper(message[:1]), message[1:], errno)
+	return "", cause
 }

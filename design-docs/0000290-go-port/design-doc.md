@@ -1,7 +1,7 @@
 # Port the CAFleet CLI to Go
 
 **Status**: In Progress
-**Progress**: 6/18 tasks complete
+**Progress**: 7/18 tasks complete
 **Last Updated**: 2027-01-01
 
 ## Overview
@@ -146,7 +146,7 @@ Reproduce the comparisons at the Step 2 implementation commit with `mise //:go-t
 
 ### Step 3: Port the CLI, storage and host adapters
 
-- [ ] Implement command parsing, config selection, result rendering, setup, automatic lookup hook installation and doctor. Compare outputs and errors, child argv, install and hook bytes, failure residue and schema refusal in disposable homes. <!-- completed: -->
+- [x] Implement command parsing, config selection, result rendering, setup, automatic lookup hook installation and doctor. Compare outputs and errors, child argv, install and hook bytes, failure residue and schema refusal in disposable homes. <!-- completed: 2027-01-01T10:13 -->
 - [ ] Port the SQLite broker, lifecycle records, event and receipt persistence, and fence checks. Verify fresh schema initialization, exact-release refusal, deadline restoration and transaction recovery at the CLI and runner boundaries. <!-- completed: -->
 - [ ] Port process and multiplexer operations, startup, cleanup and the local control codec. Verify lifecycle failure compensation, protocol rejection, socket identity and explicit pane actions through the normal entry points. <!-- completed: -->
 
@@ -165,11 +165,13 @@ The macOS candidate passed the Go suite, race detector, Rust differential task, 
 
 Use the Rust correction at `eba473ef` for the Director notification comparison in this branch. The operator requested the correction after fleet 4 held notifications in the editor. Codex can visually wrap at a Unicode break between adjacent parentheses or before a short word followed by a path. A full final line can also place the caret at offset zero on a blank continuation row. Compare the literal against those displays without changing ordinary input matching. Retain the hold for a changed literal or an unproven wrap. Keep the original Rust baseline for unrelated observations.
 
-#### Open decision on automatic multiplexer lookup
+#### Automatic multiplexer lookup
 
-An additional caller check on macOS and Linux arm64 reopened the first Step 3 task. Run the caller probes with inert, distinguishable executables of the same name. Set the first PATH entry to a relative directory or an empty entry and the next entry to an absolute directory. Rust checks availability in the absolute directory and then starts the first relative or current-directory executable. The Go doctor caller starts the absolute executable. The Go multiplexer runner currently follows Rust. Absolute-first and relative-only availability checks agree.
+The operator selected the default Go executable lookup for automatic multiplexer commands. Use `exec.LookPath` for availability and the same standard lookup during execution, including its default `exec.ErrDot` refusal when the first match comes from a relative or empty PATH entry. An absolute match first remains usable. Keep explicit user command resolution in `launch --` under the existing launch contract.
 
-Resolve the automatic lookup policy and add a regression check before accepting parity for this case. The proposed rule uses the executable selected by absolute-path lookup for automatic multiplexer operations. Keep explicit user command resolution in `launch --` under the existing launch contract.
+This is an intentional difference from Rust 0.47.1. On macOS and Linux arm64, an inert fixture with a relative match before an absolute match demonstrated that the Rust availability check could pass based on the absolute match and then start a different executable. For the Go candidate, check both the diagnostic caller and the command runner with the same PATH ordering.
+
+On macOS and Linux arm64 the doctor caller and both runner methods selected the absolute executable when it came first. Each refused a relative, empty or explicit dot entry containing the first match. The private fixtures recorded zero launches on every refusal.
 
 ### Step 4: Port terminal behavior and delivery
 

@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -17,19 +16,8 @@ import (
 type SystemRunner struct{}
 
 func (SystemRunner) BinaryExists(name string) bool {
-	for dir := range strings.SplitSeq(os.Getenv("PATH"), string(os.PathListSeparator)) {
-		if !filepath.IsAbs(dir) {
-			continue
-		}
-		path := name
-		if !filepath.IsAbs(name) {
-			path = dir + "/" + name
-		}
-		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
-			return true
-		}
-	}
-	return false
+	_, err := exec.LookPath(name)
+	return err == nil
 }
 
 func (SystemRunner) Run(argv []string) (string, error) {
@@ -50,11 +38,6 @@ func runSystemCommand(ctx context.Context, argv []string) (string, error) {
 		return "", &RunFailure{Kind: RunNotStarted, Detail: "argv must carry the program"}
 	}
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	// Rust's subprocess lookup accepts relative PATH entries, even though its
-	// separate binary availability probe requires absolute PATH entries.
-	if errors.Is(cmd.Err, exec.ErrDot) {
-		cmd.Err = nil
-	}
 	// The collector owns timeout cleanup and waits for the child to be reaped.
 	cmd.Cancel = nil
 
