@@ -42,6 +42,14 @@ cafleet setup
 
 Run `mise //:test`, `mise //:lint`, and `mise //:typecheck` to validate Rust changes. These tasks run workspace tests and formatting checks, enforce terminal dependency and API boundaries, and check the portable library in a separate Cargo invocation. CI runs the same tasks on Linux and macOS. CI sets `CARGO_PROFILE_TEST_OPT_LEVEL=1` for tests. Local tests use opt-level 0 for faster incremental rebuilds. Run `mise //:coverage` for CAFleet line coverage and reinstall the binary to use Rust changes. The [command rule](https://github.com/himkt/cafleet/blob/main/.claude/rules/commands.md) explains argument forwarding and task discovery.
 
+### Go port development
+
+Keep the current Rust build, test and install workflow during coexistence. Use `mise //:go-generate`, `mise //:go-test`, `mise //:go-build` and `mise //:go-parity` as the candidate tasks land. Regenerate before compiling or checking the candidate and keep candidate artifacts and parity state isolated from the installed CLI. Build with `CGO_ENABLED=0`. Compare against a Rust reference with the same CLI version, using explicit executable paths and disposable homes, configurations, databases, runtime directories and sessions.
+
+The root Go package `cafleet` exposes `Version` and `SchemaSQL` as strings and `Skills`, `Presets` and `Extensions` as `map[string]string`. The generator in `internal/cmd/genassets` reads `VERSION` (one `X.Y.Z` line ending in a newline), the shared `assets/schema.sql` and the shipped asset roots. It atomically replaces the ignored `cafleet_generated.go` with deterministic Go source. The shared schema preserves the Rust schema bytes and initialization behavior.
+
+Keep Rust tests inline and use Go's `testing` package in `_test.go` files beside the owning code. Share versioned native screen inputs and keep synthetic fixtures in the owning tests. Use test-only entry points for internal parity scenarios and compare effects such as command output, persisted rows and child bytes.
+
 ### Proofs and runtime tests
 
 Change observable behavior in the owning module under `lean/Spec/` and connect the decision to its public conformance entry point. Import every module through `lean/Spec.lean` and keep imports acyclic. Label checked declarations with `[spec_entry]` in their defining modules. Group guide entries by operation and shared guarantees. Link representative contracts by defining module and verify affected links and inbound anchors when changing the guide. Compare the parser's public commands with the task map and CLI reference when changing the command inventory.
