@@ -47,7 +47,7 @@ jobs:
           GOTOOLCHAIN: local
         run: |
           go run ./internal/cmd/genassets
-          GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} sh .github/release/build-cli.sh
+          GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -trimpath -buildvcs=false -o target/release/cafleet ./cmd/cafleet
           version="$(cat VERSION)"
           mkdir -p packages "keg/cafleet/$version/bin"
           tar -czf "packages/cafleet-v$version-$TARGET.tar.gz" -C target/release cafleet

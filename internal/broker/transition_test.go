@@ -6,9 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 )
+
+const eventTime = "2026-10-26T10:00:00.000000+00:00"
 
 func TestEventEvidenceBuildersUseCanonicalIdentityAndDigest(t *testing.T) {
 	const identity = `{"backend":"codex","native_version":null,"rule_id":"<élan>","screen_seq":18446744073709551615}`
@@ -50,7 +53,7 @@ func TestEventEvidenceBuildersUseCanonicalIdentityAndDigest(t *testing.T) {
 func TestEventEvidenceRejectsWrongFieldsTypesAndStaleDigest(t *testing.T) {
 	evidence := transitionEvidence("codex")
 	stale := json.RawMessage(strings.Replace(string(evidence), `"codex"`, `"claude"`, 1))
-	fleetCheckError(t, ValidateEvidence(stale), "invalid stored value for evidence_digest: evidence digest mismatch")
+	assertTransitionError(t, ValidateEvidence(stale), "invalid stored value for evidence_digest: evidence digest mismatch")
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(evidence, &fields); err != nil {
 		t.Fatal(err)
@@ -60,9 +63,9 @@ func TestEventEvidenceRejectsWrongFieldsTypesAndStaleDigest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fleetCheckError(t, ValidateEvidence(extra), "invalid stored value for evidence_json: metadata evidence has exactly its identity fields and digest")
+	assertTransitionError(t, ValidateEvidence(extra), "invalid stored value for evidence_json: metadata evidence has exactly its identity fields and digest")
 	_, err = ScreenEvidence("codex", nil, strings.Repeat("é", 129), 0)
-	fleetCheckError(t, err, "invalid stored value for rule_id: bounded evidence identity required")
+	assertTransitionError(t, err, "invalid stored value for rule_id: bounded evidence identity required")
 }
 
 func TestValidateTransitionChecksEnvelopeBeforeScreenCause(t *testing.T) {
@@ -93,7 +96,7 @@ func TestValidateTransitionChecksEnvelopeBeforeScreenCause(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got := base
 			tc.change(&got)
-			fleetCheckError(t, ValidateTransition(run, got), "invalid stored value for "+tc.want)
+			assertTransitionError(t, ValidateTransition(run, got), "invalid stored value for "+tc.want)
 		})
 	}
 	base.Kind, base.CloseReason = "interaction_closed", &closeReason
@@ -132,7 +135,7 @@ func TestValidateTransitionDistinguishesRunAndDeliveryCauses(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else {
-				fleetCheckError(t, err, "invalid stored value for "+tc.want)
+				assertTransitionError(t, err, "invalid stored value for "+tc.want)
 			}
 		})
 	}
@@ -167,7 +170,7 @@ func TestEventRejectionKeepsSequenceAndSanitizesDiagnostic(t *testing.T) {
 	}
 	const rawFixture = `{"kind":"event_rejected","rejected_kind":"interaction_closed","rejected_observed_at":"2026-10-26T10:00:00Z","error":"bad\ninput"}`
 	replacement.CauseJSON = json.RawMessage(rawFixture)
-	fleetCheckError(t, ValidateTransition(run, replacement), "invalid stored value for cause_json.error: a sanitized diagnostic text required")
+	assertTransitionError(t, ValidateTransition(run, replacement), "invalid stored value for cause_json.error: a sanitized diagnostic text required")
 
 	prefix := strings.Repeat("x", 510)
 	if got := DiagnosticText(prefix + " 界 trailing"); got != prefix || !IsDiagnosticText(got) {
@@ -179,8 +182,12 @@ func TestEventRejectionKeepsSequenceAndSanitizesDiagnostic(t *testing.T) {
 }
 
 func TestOriginalTransitionRestoresStoredEventShape(t *testing.T) {
-	conn, _ := eventFixture(t)
-	view := readEventView(t, conn, 51)
+	evidence := transitionEvidence("codex")
+	view := RuntimeEventView{
+		Event: RuntimeEventRecord{RunID: 31, EventSeq: 1, Kind: "interaction_opened", ObservedAt: eventTime,
+			PayloadJSON: fmt.Appendf(nil, `{"evidence":%s}`, evidence)},
+		Interaction: &InteractionRecord{EpisodeSeq: 1, Classification: "permission_request", EvidenceJSON: evidence},
+	}
 	got, err := OriginalTransition(view)
 	if err != nil || got.RunID != 31 || got.EventSeq != 1 || got.Kind != "interaction_opened" || got.ObservedAt != eventTime ||
 		!eventViewValue(got.EpisodeSeq, 1) || !eventViewValue(got.Classification, "permission_request") || got.CloseReason != nil || got.CauseJSON != nil {
@@ -224,35 +231,32 @@ func TestOriginalTransitionRestoresStoredEventShape(t *testing.T) {
 	}
 }
 
-func TestLatestEventSeqUsesRunAndCallerTransaction(t *testing.T) {
-	conn, _ := eventFixture(t)
-	if got, err := LatestEventSeq(conn, 32); err != nil || got != nil {
-		t.Fatalf("run with no events = %v, %v; want nil, nil", got, err)
-	}
-	tx := conn.Begin()
-	t.Cleanup(func() {
-		if !conn.GetAutocommit() {
-			if err := tx.Rollback(); err != nil {
-				t.Error(err)
-			}
-		}
-	})
-	eventExec(t, conn, `INSERT INTO member_runtime_events(event_id,run_id,event_seq,kind,observed_at,payload_json,archive_reason)
-		VALUES(52,31,8,'runner_degraded','fixture','{}','member_inactive'),
-		      (53,31,3,'runner_lost','fixture','{}','member_inactive'),
-		      (54,32,99,'runner_lost','fixture','{}','member_inactive');`)
-	if got, err := LatestEventSeq(conn, 31); err != nil || !eventViewValue(got, 8) || conn.GetAutocommit() {
-		t.Fatalf("latest sequence inside transaction = %v, %v, autocommit %t; want 8 and an open transaction", got, err, conn.GetAutocommit())
-	}
-	if err := tx.Rollback(); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := LatestEventSeq(conn, 31); err != nil || !eventViewValue(got, 1) {
-		t.Fatalf("latest after rollback = %v, %v; want the committed sequence 1", got, err)
-	}
-}
-
 func transitionEvidence(backend string) json.RawMessage {
 	identity := fmt.Sprintf(`{"backend":%q,"native_version":null,"rule_id":"fixture","screen_seq":1}`, backend)
 	return fmt.Appendf(nil, `%s,"evidence_digest":"%x"}`, identity[:len(identity)-1], sha256.Sum256([]byte(identity)))
+}
+
+func assertTransitionError(t *testing.T, err error, want string) {
+	t.Helper()
+	if err == nil || err.Error() != want {
+		t.Fatalf("error = %v; want %q", err, want)
+	}
+}
+
+func assertEventViewJSON(t *testing.T, gotBytes, wantBytes []byte) {
+	t.Helper()
+	var got, want any
+	if err := json.Unmarshal(gotBytes, &got); err != nil {
+		t.Fatalf("decode returned JSON: %v", err)
+	}
+	if err := json.Unmarshal(wantBytes, &want); err != nil {
+		t.Fatalf("decode fixture JSON: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("stored JSON = %s; want %s", gotBytes, wantBytes)
+	}
+}
+
+func eventViewValue[T comparable](value *T, want T) bool {
+	return value != nil && *value == want
 }

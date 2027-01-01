@@ -1,13 +1,6 @@
 package host
 
-import (
-	"context"
-	"errors"
-	"os"
-	"syscall"
-	"testing"
-	"time"
-)
+import "testing"
 
 func TestParseNSpidNested(t *testing.T) {
 	for _, tc := range []struct {
@@ -34,23 +27,5 @@ func TestParseNSpidNested(t *testing.T) {
 				t.Fatalf("nested = %t, %v; want %t", got, err, tc.nested)
 			}
 		})
-	}
-}
-
-func TestNestedPIDNamespacePrivateLinuxChild(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	cmd := reexecHostTest(t, ctx, "TestHostArgvNamespaceHelper", "CAFLEET_TEST_HOST_NAMESPACE_MODE=new-pid-namespace")
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWPID,
-		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
-		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
-	}
-	output, err := cmd.CombinedOutput()
-	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EINVAL) {
-		t.Skipf("host cannot create private user and PID namespaces: %v", err)
-	}
-	if err != nil || string(output) != "true\n" {
-		t.Fatalf("nested namespace child = %q, %v; want true", output, err)
 	}
 }

@@ -33,19 +33,8 @@ type memberCreateArgs struct {
 	JSON                                       bool
 }
 
-type memberCreateHost struct {
-	runner       mux.CommandRunner
-	ensureNative func(agent, resolvedMode string) (string, error)
-	probeVersion func(agent, executable string, deadline time.Time) (string, error)
-	cwd          func() (string, error)
-	terminalSize func() (artifact.TerminalSize, error)
-	creator      func() (host.ProcessIdentity, error)
-	nonce        func() (string, error)
-	launchHost   func(server mux.CallerServer, target mux.PaneTarget, cwd string) lifecycle.LaunchHost
-}
-
-func createMemberWithInput(conn *sqlite3.Conn, args memberCreateArgs, layoutWait time.Duration,
-	explicitDatabaseURL *string, stdin io.Reader, stdout, stderr io.Writer, inputs memberCreateHost,
+func createMember(conn *sqlite3.Conn, args memberCreateArgs,
+	explicitDatabaseURL *string, stdin io.Reader, stdout, stderr io.Writer,
 ) error {
 	agent, policy, err := memberCreatePolicy(conn, args)
 	if err != nil {
@@ -67,7 +56,7 @@ func createMemberWithInput(conn *sqlite3.Conn, args memberCreateArgs, layoutWait
 	if err != nil {
 		return err
 	}
-	layout, err := panelock.AcquireLayout(canonicalURL, args.FleetID, time.Now().Add(layoutWait))
+	layout, err := panelock.AcquireLayout(canonicalURL, args.FleetID, time.Now().Add(panelock.LayoutLockWait))
 	if err != nil {
 		return err
 	}
@@ -82,7 +71,7 @@ func createMemberWithInput(conn *sqlite3.Conn, args memberCreateArgs, layoutWait
 			err = errors.Join(err, layout.Close())
 			released = true
 		}()
-		outcome, warning, err = launchCreatedMember(conn, args, explicitDatabaseURL, identity, agent, policy, selector, body, inputs)
+		outcome, warning, err = launchCreatedMember(conn, args, explicitDatabaseURL, identity, agent, policy, selector, body)
 		return err
 	})
 	if !released {
@@ -135,7 +124,7 @@ func memberCreatePolicy(conn *sqlite3.Conn, args memberCreateArgs) (backend.Agen
 }
 
 func launchCreatedMember(conn *sqlite3.Conn, args memberCreateArgs, explicitURL *string, identity storage.Identity,
-	agent backend.Agent, policy backend.LaunchPolicy, selector, body string, inputs memberCreateHost,
+	agent backend.Agent, policy backend.LaunchPolicy, selector, body string,
 ) (_ lifecycle.LaunchOutcome, warning *string, err error) {
 	deadline := time.Now().Add(10 * time.Second)
 	var director broker.Placement
@@ -150,11 +139,11 @@ func launchCreatedMember(conn *sqlite3.Conn, args memberCreateArgs, explicitURL 
 		return lifecycle.LaunchOutcome{}, nil, errors.New("fleet layout is missing its Director window")
 	}
 	server := mux.CallerServer{Backend: director.Backend, Name: director.MuxServer}
-	layout, err := memberCreateMux(server, mux.WithDeadline(inputs.runner, deadline, time.Now))
+	layout, err := memberCreateMux(server, mux.WithDeadline(mux.SystemRunner{}, deadline, time.Now))
 	if err != nil {
 		return lifecycle.LaunchOutcome{}, nil, err
 	}
-	executable, err := inputs.ensureNative(string(agent), policy.ResolvedMode)
+	executable, err := backend.EnsureAvailable(string(agent), policy.ResolvedMode)
 	if err != nil {
 		return lifecycle.LaunchOutcome{}, nil, err
 	}
@@ -174,29 +163,29 @@ func launchCreatedMember(conn *sqlite3.Conn, args memberCreateArgs, explicitURL 
 	if deadline.Before(versionDeadline) {
 		versionDeadline = deadline
 	}
-	version, probeErr := inputs.probeVersion(string(agent), executable, versionDeadline)
+	version, probeErr := backend.ProbeNativeVersion(string(agent), executable, versionDeadline)
 	native := backend.NativeLaunchIdentity(agent, version, probeErr)
 	warning = native.Warning
 	env, err := agent.ForwardedConfig()
 	if err != nil {
 		return lifecycle.LaunchOutcome{}, warning, err
 	}
-	cwd, err := inputs.cwd()
+	cwd, err := os.Getwd()
 	if err != nil {
 		return lifecycle.LaunchOutcome{}, warning, fmt.Errorf("cannot resolve the working directory for pane spawn: %w", err)
 	}
 	if !utf8.ValidString(cwd) {
 		return lifecycle.LaunchOutcome{}, warning, fmt.Errorf("cannot resolve the working directory for pane spawn: %s is not valid UTF-8", cwd)
 	}
-	size, err := inputs.terminalSize()
+	size, err := memberCreateTerminalSize()
 	if err != nil {
 		return lifecycle.LaunchOutcome{}, warning, err
 	}
-	nonce, err := inputs.nonce()
+	nonce, err := memberCreateNonce()
 	if err != nil {
 		return lifecycle.LaunchOutcome{}, warning, fmt.Errorf("launch nonce unavailable: %w", err)
 	}
-	creator, err := inputs.creator()
+	creator, err := memberCreatorIdentity()
 	if err != nil {
 		return lifecycle.LaunchOutcome{}, warning, err
 	}
@@ -210,10 +199,8 @@ func launchCreatedMember(conn *sqlite3.Conn, args memberCreateArgs, explicitURL 
 	}
 	settings := lifecycle.RunSettings{DatabaseIdentity: identity, Creator: creator, LaunchNonce: nonce,
 		RequestedMode: policy.RequestedMode, ResolvedMode: policy.ResolvedMode, NativeVersion: native.NativeVersion}
-	launch := inputs.launchHost(server, target, cwd)
-	if closer, ok := launch.(io.Closer); ok {
-		defer closer.Close()
-	}
+	launch := lifecycle.NewNativeLaunchHost(server, mux.SystemRunner{}, target, cwd)
+	defer launch.Close()
 	outcome, err := lifecycle.CreateRegistered(conn, pending, settings,
 		func(conn *sqlite3.Conn, member *lifecycle.PendingRegistration) (*artifact.RunArtifacts, artifact.SpawnSpec, error) {
 			prompt := memberCreatePrompt(member.Run, selector, body)
@@ -293,32 +280,23 @@ func writeCreatedMember(conn *sqlite3.Conn, stdout io.Writer, args memberCreateA
 		runtime.Run.RunID, runtime.Run.ResolvedMode, runtime.Run.Status))
 }
 
-func nativeMemberCreateHost() memberCreateHost {
-	runner := mux.SystemRunner{}
-	return memberCreateHost{
-		runner: runner, ensureNative: backend.EnsureAvailable, probeVersion: backend.ProbeNativeVersion, cwd: os.Getwd,
-		terminalSize: memberCreateTerminalSize,
-		creator: func() (host.ProcessIdentity, error) {
-			current, err := host.InspectProcess(os.Getpid())
-			if err != nil {
-				return host.ProcessIdentity{}, err
-			}
-			if current == nil || current.Zombie {
-				return host.ProcessIdentity{}, errors.New("creator process generation is unavailable")
-			}
-			return current.Identity, nil
-		},
-		nonce: func() (string, error) {
-			var raw [32]byte
-			if _, err := rand.Read(raw[:]); err != nil {
-				return "", err
-			}
-			return hex.EncodeToString(raw[:]), nil
-		},
-		launchHost: func(server mux.CallerServer, target mux.PaneTarget, cwd string) lifecycle.LaunchHost {
-			return lifecycle.NewNativeLaunchHost(server, runner, target, cwd)
-		},
+func memberCreatorIdentity() (host.ProcessIdentity, error) {
+	current, err := host.InspectProcess(os.Getpid())
+	if err != nil {
+		return host.ProcessIdentity{}, err
 	}
+	if current == nil || current.Zombie {
+		return host.ProcessIdentity{}, errors.New("creator process generation is unavailable")
+	}
+	return current.Identity, nil
+}
+
+func memberCreateNonce() (string, error) {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw[:]), nil
 }
 
 func memberCreateTerminalSize() (artifact.TerminalSize, error) {

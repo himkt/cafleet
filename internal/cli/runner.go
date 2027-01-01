@@ -27,11 +27,7 @@ func memberRunnerCommand() commandSpec {
 			"      " + memberRunnerDescriptor + "  \n" +
 			"  -h, --help                        Print help\n",
 		validate: validateArguments(parseMemberRunnerArguments),
-		run: func(ctx commandContext, args []string) error {
-			return runMemberRunner(ctx, args, func(conn *sqlite3.Conn, path string, _ artifact.LaunchDescriptor) (int, error) {
-				return runNativeMember(ctx, conn, path)
-			})
-		},
+		run:      runMemberRunner,
 	}
 }
 
@@ -80,18 +76,17 @@ func parseMemberRunnerArguments(ctx *commandContext, args []string) (string, err
 	return descriptor, ctx.ancestorDatabaseError
 }
 
-func runMemberRunner(ctx commandContext, args []string, service func(*sqlite3.Conn, string, artifact.LaunchDescriptor) (int, error)) error {
+func runMemberRunner(ctx commandContext, args []string) error {
 	path, err := parseMemberRunnerArguments(&ctx, args)
 	if err != nil {
 		return err
 	}
 	var status int
 	err = withBrokerDatabase(ctx, func(conn *sqlite3.Conn) error {
-		descriptor, err := artifact.LoadDescriptor(conn, path)
-		if err != nil {
+		if _, err := artifact.LoadDescriptor(conn, path); err != nil {
 			return err
 		}
-		status, err = service(conn, path, descriptor)
+		status, err = runNativeMember(ctx, conn, path)
 		return err
 	})
 	return nativeExit(status, err)

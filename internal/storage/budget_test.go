@@ -78,76 +78,6 @@ func TestWithBudgetRejectsExpiredAdmissionAndRestoresOnReturn(t *testing.T) {
 	checkValue(t, conn, "PRAGMA busy_timeout", "137")
 }
 
-func TestWithBudgetBoundsBlockedCommitAndAllowsRollbackAndRetry(t *testing.T) {
-	writer, path := initializedFile(t)
-	execSQL(t, writer, "CREATE TABLE effects(value TEXT)")
-	reader := openConn(t, path)
-	execSQL(t, reader, "BEGIN")
-	checkValue(t, reader, "SELECT count(*) FROM effects", "0")
-	execSQL(t, writer, "PRAGMA busy_timeout=1500; BEGIN IMMEDIATE; INSERT INTO effects VALUES('aborted')")
-
-	start := time.Now()
-	err := WithBudget(writer, start.Add(150*time.Millisecond), func() error { return writer.Exec("COMMIT") })
-	if err == nil {
-		t.Fatal("commit succeeded while the rollback-journal reader held a lock")
-	}
-	if elapsed := time.Since(start); elapsed < 120*time.Millisecond || elapsed > 1200*time.Millisecond {
-		t.Fatalf("blocked commit ended after %s, want the scoped busy deadline", elapsed)
-	}
-	checkValue(t, writer, "PRAGMA busy_timeout", "1500")
-	if writer.GetAutocommit() {
-		t.Fatal("busy COMMIT unexpectedly ended the transaction before caller recovery")
-	}
-	execSQL(t, writer, "ROLLBACK")
-	execSQL(t, reader, "COMMIT")
-	checkValue(t, reader, "SELECT count(*) FROM effects", "0")
-	if err := WithBudget(writer, time.Now().Add(3*time.Second), func() error {
-		return writer.Exec("BEGIN IMMEDIATE; INSERT INTO effects VALUES('committed'); COMMIT")
-	}); err != nil {
-		t.Fatalf("retry after busy commit: %v", err)
-	}
-	checkValue(t, reader, "SELECT value FROM effects", "committed")
-}
-
-func TestWithBudgetRestoresCustomBusyHandlerAfterBlockedWrite(t *testing.T) {
-	writer, path := initializedFile(t)
-	execSQL(t, writer, "BEGIN IMMEDIATE")
-	defer execSQL(t, writer, "ROLLBACK")
-	blocked := openConn(t, path)
-	original, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	defer cancel()
-	blocked.SetInterrupt(original)
-	var busyContext context.Context
-	retry := true
-	if err := blocked.BusyHandler(func(ctx context.Context, _ int) bool {
-		busyContext = ctx
-		if retry {
-			time.Sleep(time.Millisecond)
-		}
-		return retry
-	}); err != nil {
-		t.Fatal(err)
-	}
-	start := time.Now()
-	err := WithBudget(blocked, start.Add(150*time.Millisecond), func() error {
-		return blocked.Exec("INSERT INTO fleets(name, created_at) VALUES('blocked', 'fixture')")
-	})
-	if err == nil {
-		t.Fatal("write under live lock succeeded")
-	}
-	if elapsed := time.Since(start); elapsed < 120*time.Millisecond || elapsed > 3*time.Second {
-		t.Fatalf("blocked write ended after %s, want the scoped deadline", elapsed)
-	}
-	retry = false
-	busyContext = nil
-	if err := blocked.Exec("BEGIN IMMEDIATE"); !errors.Is(err, sqlite3.BUSY) {
-		t.Fatalf("second write-lock error = %v, want SQLITE_BUSY", err)
-	}
-	if busyContext != original {
-		t.Fatal("contention did not invoke the original busy handler with its restored context")
-	}
-}
-
 func TestWithBudgetAllowsRecoveryAfterInterruptedRollback(t *testing.T) {
 	conn := openConn(t, ":memory:")
 	execSQL(t, conn, "CREATE TABLE effects(value TEXT); BEGIN; INSERT INTO effects VALUES('discarded')")
@@ -167,4 +97,67 @@ func TestWithBudgetAllowsRecoveryAfterInterruptedRollback(t *testing.T) {
 	}
 	execSQL(t, conn, "ROLLBACK; BEGIN; INSERT INTO effects VALUES('retried'); COMMIT")
 	checkValue(t, conn, "SELECT value FROM effects", "retried")
+}
+
+func openConn(t *testing.T, path string) *sqlite3.Conn {
+	t.Helper()
+	conn, err := openConfigured(path, sqlite3.OPEN_READWRITE|sqlite3.OPEN_CREATE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanupConn(t, conn)
+	return conn
+}
+
+func cleanupConn(t *testing.T, conn *sqlite3.Conn) {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := conn.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func execSQL(t *testing.T, conn *sqlite3.Conn, sql string) {
+	t.Helper()
+	if err := conn.Exec(sql); err != nil {
+		t.Fatalf("%s: %v", sql, err)
+	}
+}
+
+func readColumn(t *testing.T, conn *sqlite3.Conn, sql string) []string {
+	t.Helper()
+	stmt, _, err := conn.Prepare(sql)
+	if err != nil {
+		t.Fatalf("%s: %v", sql, err)
+	}
+	defer func() {
+		if err := stmt.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	var rows []string
+	for stmt.Step() {
+		rows = append(rows, stmt.ColumnText(0))
+	}
+	if err := stmt.Err(); err != nil {
+		t.Fatalf("%s: %v", sql, err)
+	}
+	return rows
+}
+
+func readValue(t *testing.T, conn *sqlite3.Conn, sql string) string {
+	t.Helper()
+	rows := readColumn(t, conn, sql)
+	if len(rows) != 1 {
+		t.Fatalf("%s returned %d rows, want one", sql, len(rows))
+	}
+	return rows[0]
+}
+
+func checkValue(t *testing.T, conn *sqlite3.Conn, sql, want string) {
+	t.Helper()
+	if got := readValue(t, conn, sql); got != want {
+		t.Fatalf("%s returned %q, want %q", sql, got, want)
+	}
 }

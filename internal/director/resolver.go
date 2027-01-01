@@ -24,23 +24,17 @@ func NewRelayAttachmentResolverWithParser(databaseURL *string, isLaunchArgv func
 			return false, errors.New("cannot identify ancestor CAFleet command")
 		}
 	}
-	return newRelayAttachmentResolver(databaseURL, func(ctx context.Context) (mux.CallerAncestry, error) {
-		return relayLaunchAncestry(ctx, isLaunchArgv)
-	})
-}
-
-func newRelayAttachmentResolver(databaseURL *string, readAncestry func(context.Context) (mux.CallerAncestry, error)) relayAttachmentResolver {
 	var selectedURL *string
 	if databaseURL != nil {
 		selectedURL = new(*databaseURL)
 	}
 	return func(ctx context.Context, child host.ProcessIdentity, argv []string, name string, database storage.Identity) (*RelayAttachment, error) {
-		return resolveRelayAttachment(ctx, child, argv, name, database, selectedURL, readAncestry)
+		return resolveRelayAttachment(ctx, child, argv, name, database, selectedURL, isLaunchArgv)
 	}
 }
 
 func resolveRelayAttachment(ctx context.Context, child host.ProcessIdentity, argv []string, name string,
-	requested storage.Identity, databaseURL *string, readAncestry func(context.Context) (mux.CallerAncestry, error),
+	requested storage.Identity, databaseURL *string, isLaunchArgv func([]string) (bool, error),
 ) (attachment *RelayAttachment, err error) {
 	ctx, cancel := context.WithTimeout(ctx, attachmentRequestBudget)
 	defer cancel()
@@ -84,7 +78,7 @@ func resolveRelayAttachment(ctx context.Context, child host.ProcessIdentity, arg
 	if !database.Same(requested) {
 		return nil, errors.New("runtime database identity changed")
 	}
-	server, pane, err := resolveRelayPane(ctx, deadline, readAncestry)
+	server, pane, err := resolveRelayPane(ctx, deadline, isLaunchArgv)
 	if err != nil {
 		return nil, err
 	}
@@ -160,10 +154,10 @@ type relayPaneReader interface {
 	PaneContext(string) (*mux.PaneContext, error)
 }
 
-func resolveRelayPane(ctx context.Context, deadline time.Time, readAncestry func(context.Context) (mux.CallerAncestry, error)) (mux.CallerServer, mux.PaneContext, error) {
+func resolveRelayPane(ctx context.Context, deadline time.Time, isLaunchArgv func([]string) (bool, error)) (mux.CallerServer, mux.PaneContext, error) {
 	var server mux.CallerServer
 	var pane mux.PaneContext
-	ancestry, err := readAncestry(ctx)
+	ancestry, err := relayLaunchAncestry(ctx, isLaunchArgv)
 	if err != nil {
 		return server, pane, err
 	}

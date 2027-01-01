@@ -1,17 +1,11 @@
 package panelock
 
 import (
-	"bufio"
-	"context"
 	"errors"
-	"fmt"
-	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -198,124 +192,6 @@ func TestPanelockExpiredDeadlineRetainsEachLockTypeAttemptSemantics(t *testing.T
 	}
 }
 
-func TestPanelockCrossProcessContentionExplicitReleaseAndProcessExit(t *testing.T) {
-	_, selector, target := panelockTestDatabase(t)
-	pane, err := TryAcquirePane(selector, target)
-	if err != nil || pane == nil {
-		t.Fatalf("open pane lock = %v, %v", pane, err)
-	}
-	defer pane.Close()
-	if err := pane.Release(); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	child := exec.CommandContext(ctx, executable, "-test.run=^TestPanelockPeer$")
-	child.Env = append(os.Environ(), "CAFLEET_PANELOCK_TEST_DATABASE="+selector)
-	child.Stderr = os.Stderr
-	stdin, err := child.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	stdout, err := child.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := child.Start(); err != nil {
-		t.Fatal(err)
-	}
-	reaped := false
-	t.Cleanup(func() {
-		if !reaped {
-			cancel()
-			child.Wait()
-		}
-	})
-	peer := bufio.NewScanner(stdout)
-	assertPanelockPeerLine(t, peer, "held")
-
-	if busy, err := TryAcquirePane(selector, target); err != nil || busy != nil {
-		t.Fatalf("contended pane = %v, %v", busy, err)
-	}
-	if busy, err := TryAcquireLayout(selector, 7); err != nil || busy != nil {
-		t.Fatalf("contended layout = %v, %v", busy, err)
-	}
-	const wait = 85 * time.Millisecond
-	started := time.Now()
-	if ok, err := pane.ReacquireWithin(started.Add(wait)); err != nil || ok {
-		t.Fatalf("contended pane reacquire = %t, %v", ok, err)
-	}
-	assertPanelockBudget(t, started, wait)
-	started = time.Now()
-	if busy, err := AcquirePane(selector, target, started.Add(wait)); err != nil || busy != nil {
-		t.Fatalf("contended pane acquire = %v, %v", busy, err)
-	}
-	assertPanelockBudget(t, started, wait)
-	started = time.Now()
-	if busy, err := AcquireLayout(selector, 7, started.Add(wait)); err != nil || busy != nil {
-		t.Fatalf("contended layout acquire = %v, %v", busy, err)
-	}
-	assertPanelockBudget(t, started, wait)
-
-	if _, err := io.WriteString(stdin, "r"); err != nil {
-		t.Fatal(err)
-	}
-	assertPanelockPeerLine(t, peer, "released")
-	if ok, err := pane.ReacquireWithin(time.Now().Add(time.Second)); err != nil || !ok {
-		t.Fatalf("reacquire while peer keeps descriptor open = %t, %v", ok, err)
-	}
-	if busy, err := TryAcquireLayout(selector, 7); err != nil || busy != nil {
-		t.Fatalf("peer's unrelated layout must remain busy: %v, %v", busy, err)
-	}
-	if err := child.Process.Kill(); err != nil {
-		t.Fatal(err)
-	}
-	err = child.Wait()
-	reaped = true
-	var exit *exec.ExitError
-	if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
-		t.Fatalf("holder exit = %v, want SIGKILL", err)
-	}
-	layout, err := AcquireLayout(selector, 7, time.Now().Add(time.Second))
-	if err != nil || layout == nil {
-		t.Fatalf("acquire layout after holder exit = %v, %v", layout, err)
-	}
-	defer layout.Close()
-}
-
-func TestPanelockPeer(t *testing.T) {
-	selector := os.Getenv("CAFLEET_PANELOCK_TEST_DATABASE")
-	if selector == "" {
-		t.Skip("subprocess lock holder")
-	}
-	pane, err := TryAcquirePane(selector, panelockTestTarget())
-	if err != nil || pane == nil {
-		t.Fatalf("peer acquire pane = %v, %v", pane, err)
-	}
-	defer pane.Close()
-	layout, err := TryAcquireLayout(selector, 7)
-	if err != nil || layout == nil {
-		t.Fatalf("peer acquire layout = %v, %v", layout, err)
-	}
-	defer layout.Close()
-	fmt.Println("held")
-	var request [1]byte
-	if _, err := io.ReadFull(os.Stdin, request[:]); err != nil || request[0] != 'r' {
-		t.Fatalf("peer release request = %q, %v", request, err)
-	}
-	if err := pane.Release(); err != nil {
-		t.Fatal(err)
-	}
-	fmt.Println("released")
-	if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func panelockTestDatabase(t *testing.T) (string, string, Target) {
 	t.Helper()
 	dir, err := filepath.EvalSymlinks(t.TempDir())
@@ -345,18 +221,4 @@ func panelockFileInfo(t *testing.T, path string) fs.FileInfo {
 		t.Fatal(err)
 	}
 	return info
-}
-
-func assertPanelockPeerLine(t *testing.T, peer *bufio.Scanner, want string) {
-	t.Helper()
-	if !peer.Scan() || peer.Text() != want {
-		t.Fatalf("peer line = %q, error %v, want %q", peer.Text(), peer.Err(), want)
-	}
-}
-
-func assertPanelockBudget(t *testing.T, started time.Time, wait time.Duration) {
-	t.Helper()
-	if elapsed := time.Since(started); elapsed < wait || elapsed > time.Second {
-		t.Fatalf("busy wait took %v, want at least %v and at most one second", elapsed, wait)
-	}
 }

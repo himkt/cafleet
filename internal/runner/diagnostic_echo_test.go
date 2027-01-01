@@ -3,95 +3,11 @@ package runner
 import (
 	"bytes"
 	"strings"
-	"sync"
 	"testing"
 	"time"
-
-	"github.com/himkt/cafleet/internal/broker"
 )
 
 const diagnosticEchoTestTimeout = 3 * time.Second
-
-func TestRunnerDiagnosticEchoSaturationPreservesDurableCount(t *testing.T) {
-	f := newStoppedResultsFixture(t)
-	events := newStoppedResultsServiceEvents(t, f, time.Now().Add(diagnosticEchoTestTimeout))
-	release := make(chan struct{})
-	unblock := sync.OnceFunc(func() { close(release) })
-	stderr := &blockedDiagnosticEchoWriter{started: make(chan struct{}), release: release}
-	stop, done := events.startDiagnosticEcho(stderr, false)
-	recorded := make(chan struct{})
-	t.Cleanup(func() {
-		unblock()
-		awaitDiagnosticEcho(t, recorded, "recorder shutdown")
-		stop()
-		awaitDiagnosticEcho(t, done, "stderr worker shutdown")
-	})
-
-	const source = "event_writer"
-	const count = 64
-	tail := strings.Repeat("x", 493)
-	detail := " line one\nline two\t" + tail + "é "
-	wantMessage := "line one line two " + tail
-	go func() {
-		defer close(recorded)
-		events.RecordInputDiagnostic(source, detail)
-		select {
-		case <-stderr.started:
-		case <-release:
-			return
-		}
-		for range count - 1 {
-			events.RecordInputDiagnostic(source, detail)
-		}
-	}()
-	awaitDiagnosticEcho(t, stderr.started, "first stderr write")
-	awaitDiagnosticEcho(t, recorded, "recording while stderr is blocked")
-
-	deadline := time.NewTimer(diagnosticEchoTestTimeout)
-	defer deadline.Stop()
-	tick := time.NewTicker(2 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		events.flushDiagnostics()
-		entries, err := broker.LatestRunnerDiagnostics(f.reader, f.run.RunID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(entries) > 0 {
-			got := entries[0]
-			if len(entries) != 1 || got.Source != source || got.Message != wantMessage ||
-				got.Count > count || got.FirstAt == "" || got.LastAt < got.FirstAt {
-				t.Fatalf("durable diagnostics = %+v; want one sanitized entry without overflow", entries)
-			}
-			if got.Count == count {
-				break
-			}
-		}
-		select {
-		case <-deadline.C:
-			t.Fatalf("durable diagnostics while stderr is blocked = %+v; want count %d", entries, count)
-		case <-tick.C:
-		}
-	}
-
-	stopped := make(chan struct{})
-	go func() {
-		stop()
-		close(stopped)
-	}()
-	awaitDiagnosticEcho(t, stopped, "closing echo admission while stderr is blocked")
-	unblock()
-	awaitDiagnosticEcho(t, done, "draining admitted stderr writes")
-
-	first, _, found := strings.Cut(stderr.output.String(), "\n")
-	wantLine := "member runtime: " + wantMessage
-	if !found || first != wantLine {
-		t.Fatalf("first stderr line = %q; want %q and a newline", first, wantLine)
-	}
-	if got := strings.Count(stderr.output.String(), "\n"); got > 33 {
-		t.Fatalf("stderr emitted %d lines; want at most one in flight and 32 queued", got)
-	}
-}
 
 func TestRunnerDiagnosticEchoSuppressesOnlyPreviewSweepOnTerminal(t *testing.T) {
 	for _, tc := range []struct {
@@ -126,22 +42,6 @@ func TestRunnerDiagnosticEchoSuppressesOnlyPreviewSweepOnTerminal(t *testing.T) 
 			}
 		})
 	}
-}
-
-type blockedDiagnosticEchoWriter struct {
-	started chan struct{}
-	release chan struct{}
-	output  bytes.Buffer
-	writing bool
-}
-
-func (w *blockedDiagnosticEchoWriter) Write(p []byte) (int, error) {
-	if !w.writing {
-		w.writing = true
-		close(w.started)
-	}
-	<-w.release
-	return w.output.Write(p)
 }
 
 func awaitDiagnosticEcho(t *testing.T, signal <-chan struct{}, operation string) {

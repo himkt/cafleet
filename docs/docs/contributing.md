@@ -19,9 +19,9 @@ Develop changes through reviewed designs and the bundled CAFleet workflows, runn
 
 Broker queries return typed records; CLI presenters construct wire output. Shared diagnosis validates database identity and schema. Keep durable storage separate from synchronous notification, runner-owned preview retries, input ownership and multiplexer I/O. Required state fails at its read boundary. Preserve process pipe draining, owned-child cleanup, pane ownership compensation and layout cleanup.
 
-Select tests that expose distinct material failures or supply required conformance evidence. Follow the [test placement rule](https://github.com/himkt/cafleet/blob/main/.claude/rules/code-quality.md#test-placement) when adding tests or choosing a runner harness.
+Select tests that expose distinct material failures or supply required conformance evidence. Follow the [test placement rule](https://github.com/himkt/cafleet/blob/main/.claude/rules/code-quality.md#test-placement) when adding unit tests.
 
-Keep Go screen modeling, input classification and terminal I/O behind the CLI's terminal boundary. Process identity, owned-child supervision and scheduling belong in their owning packages. Exercise independent outer-terminal operations in the runner tests that use them.
+Keep Go screen modeling, input classification and terminal I/O behind the CLI's terminal boundary. Process identity, owned-child supervision and scheduling belong in their owning packages.
 
 ## Development
 
@@ -45,7 +45,7 @@ Run `mise //:test`, `mise //:lint`, and `mise //:typecheck` for Go CLI changes. 
 
 The generator in `internal/cmd/genassets` reads `VERSION`, the executable schema in `assets/schema.sql` and the shipped asset roots. It writes deterministic Go source to the ignored `cafleet_generated.go`. Use the build task to regenerate that file before compiling.
 
-Keep Go tests in `_test.go` files beside the owning code. Share versioned native screen inputs and keep synthetic fixtures in the owning tests. Verify effects such as command output, persisted rows and child bytes.
+Keep Go unit tests in `_test.go` files beside the owning code. Share versioned native screen inputs and keep synthetic fixtures in the owning tests. Use controlled dependencies to check return values, state transitions and output bytes.
 
 ### Rust terminal library
 
@@ -61,7 +61,7 @@ Keep executable scenarios in `lean/*Review.lean`. The proof task runs every matc
 
 State required theorem obligations with independent propositions in the verifier and review the `#print axioms` output when adding a result. Run `mise //:proof` locally on Linux or macOS. CI checks Lean on Ubuntu and the Go runtime on Linux and macOS. The proof task builds a temporary copy with the pinned Lean and Lake versions, treats warnings as errors and checks the module graph, independently stated theorem types and axiom dependencies. Each checked declaration's transitive axiom dependencies must be among `propext`, `Classical.choice` and `Quot.sound`.
 
-Run `mise //:test` separately to check the Go CLI. Verify command output, database changes and terminal writes in tests that exercise the corresponding behavior. Use the guide’s operation links to identify the guarantees to check.
+Run `mise //:test` for the Go unit tests. Check the effects of native operations during release acceptance. Use the guide’s operation links to identify the guarantees to check.
 
 | Model and contract | What to verify in Go |
 |---|---|
@@ -71,7 +71,7 @@ Run `mise //:test` separately to check the Go CLI. Verify command output, databa
 | `Input.lean` · Recover interrupted input | Distinguish a confirmed insert from a receipt reread. Check pane locking, runner synchronization and conditional settlement. |
 | `Input.lean` · Deliver terminal input | Exercise retained handoffs, expiry, suffix writes and reconciliation after possible progress. |
 
-The models assume atomic transactions, correct ownership checks and exclusive writers. A retry from the beginning requires evidence of zero cumulative bytes under that exclusion. A short write followed by its remaining suffix counts as one attempt. Use runtime tests to check these assumptions against SQLite state and child bytes. Establish native execution and progress through their own observations.
+The models assume atomic transactions, correct ownership checks and exclusive writers. A retry from the beginning requires evidence of zero cumulative bytes under that exclusion. A short write followed by its remaining suffix counts as one attempt. During release acceptance, check these assumptions against SQLite state and child bytes. Establish native execution and progress through their own observations.
 
 ### Installing the skills from your checkout
 

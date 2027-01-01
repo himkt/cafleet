@@ -11,6 +11,7 @@ import (
 	"github.com/himkt/cafleet/internal/broker"
 	"github.com/himkt/cafleet/internal/clock"
 	"github.com/himkt/cafleet/internal/control"
+	"github.com/himkt/cafleet/internal/panelock"
 	"github.com/ncruces/go-sqlite3"
 )
 
@@ -32,17 +33,11 @@ type receiptTarget struct {
 
 func ReconcileInput(conn *sqlite3.Conn, settings InputSettings, inputID int64,
 	disposition broker.InputDisposition, evidenceRef string, deadline time.Time) (broker.InputOperation, error) {
-	return ReconcileInputWithHost(conn, settings, inputID, disposition, evidenceRef, deadline, NativeInputHost())
-}
-
-func ReconcileInputWithHost(conn *sqlite3.Conn, settings InputSettings, inputID int64,
-	disposition broker.InputDisposition, evidenceRef string, deadline time.Time,
-	host InputCommandHost) (broker.InputOperation, error) {
 	var inputContext InputContext
 	if inputID > 0 {
 		inputContext.InputID = &inputID
 	}
-	recorded, err := reconcileInput(conn, settings, inputID, disposition, evidenceRef, deadline, host, &inputContext)
+	recorded, err := reconcileInput(conn, settings, inputID, disposition, evidenceRef, deadline, &inputContext)
 	if err != nil {
 		return broker.InputOperation{}, inputContext.Failure(err)
 	}
@@ -50,8 +45,8 @@ func ReconcileInputWithHost(conn *sqlite3.Conn, settings InputSettings, inputID 
 }
 
 func reconcileInput(conn *sqlite3.Conn, settings InputSettings, inputID int64, disposition broker.InputDisposition,
-	evidenceRef string, deadline time.Time, host InputCommandHost, inputContext *InputContext) (_ broker.InputOperation, err error) {
-	deadline, err = InheritedInputDeadline(conn, deadline, host.Now)
+	evidenceRef string, deadline time.Time, inputContext *InputContext) (_ broker.InputOperation, err error) {
+	deadline, err = InheritedInputDeadline(conn, deadline)
 	if err != nil {
 		return broker.InputOperation{}, err
 	}
@@ -61,7 +56,7 @@ func reconcileInput(conn *sqlite3.Conn, settings InputSettings, inputID int64, d
 	if strings.TrimSpace(evidenceRef) == "" {
 		return broker.InputOperation{}, errors.New("nonempty reconciliation evidence required")
 	}
-	target, err := readReceiptTarget(conn, settings, inputID, disposition, deadline, host.Now, inputContext)
+	target, err := readReceiptTarget(conn, settings, inputID, disposition, deadline, inputContext)
 	if err != nil {
 		return broker.InputOperation{}, err
 	}
@@ -74,7 +69,7 @@ func reconcileInput(conn *sqlite3.Conn, settings InputSettings, inputID int64, d
 	if target.placement == nil {
 		return broker.InputOperation{}, errors.New("receipt reconciliation requires the member's live runner; the input stays uncertain")
 	}
-	sample, err := host.Sample()
+	sample, err := clock.Now()
 	if err != nil {
 		return broker.InputOperation{}, err
 	}
@@ -85,10 +80,10 @@ func reconcileInput(conn *sqlite3.Conn, settings InputSettings, inputID int64, d
 		}
 		return broker.InputOperation{}, err
 	}
-	if err := checkLaunchDeadline(host.Now(), deadline); err != nil {
+	if err := checkLaunchDeadline(time.Now(), deadline); err != nil {
 		return broker.InputOperation{}, err
 	}
-	lock, err := host.Lock(settings.DatabaseURL, *target.placement, deadline)
+	lock, err := panelock.AcquirePane(settings.DatabaseURL, InputLockTarget(*target.placement), deadline)
 	if err != nil {
 		return broker.InputOperation{}, err
 	}
@@ -100,13 +95,13 @@ func reconcileInput(conn *sqlite3.Conn, settings InputSettings, inputID int64, d
 			err = errors.Join(err, closeErr)
 		}
 	}()
-	return reconcileHeldReceipt(conn, settings, target, disposition, evidenceRef, deadline, expiration, host, lock)
+	return reconcileHeldReceipt(conn, settings, target, disposition, evidenceRef, deadline, expiration, lock)
 }
 
 func readReceiptTarget(conn *sqlite3.Conn, settings InputSettings, inputID int64, disposition broker.InputDisposition,
-	deadline time.Time, now func() time.Time, inputContext *InputContext) (receiptTarget, error) {
+	deadline time.Time, inputContext *InputContext) (receiptTarget, error) {
 	var target receiptTarget
-	err := withReceiptSnapshot(conn, deadline, now, func() error {
+	err := withReceiptSnapshot(conn, deadline, func() error {
 		if err := validateReceiptDatabase(conn, settings); err != nil {
 			return err
 		}
@@ -138,9 +133,9 @@ func readReceiptTarget(conn *sqlite3.Conn, settings InputSettings, inputID int64
 
 func reconcileHeldReceipt(conn *sqlite3.Conn, settings InputSettings, target receiptTarget,
 	disposition broker.InputDisposition, evidenceRef string, deadline time.Time, expiration uint64,
-	host InputCommandHost, lock InputPaneLock) (broker.InputOperation, error) {
+	lock *panelock.PaneLock) (broker.InputOperation, error) {
 	read := func() (broker.InputOperation, error) {
-		return target.readPinned(conn, settings, lock, deadline, host.Now)
+		return target.readPinned(conn, settings, lock, deadline)
 	}
 	requireOriginal := func() error {
 		current, err := read()
@@ -153,15 +148,15 @@ func reconcileHeldReceipt(conn *sqlite3.Conn, settings InputSettings, target rec
 		return nil
 	}
 	exchange := func(request control.InputRequest) (control.InputReply, error) {
-		if err := checkLaunchDeadline(host.Now(), deadline); err != nil {
+		if err := checkLaunchDeadline(time.Now(), deadline); err != nil {
 			return control.InputReply{}, err
 		}
-		return host.Exchange(target.run, request, deadline)
+		return exchangeInput(target.run, request, deadline)
 	}
 	if err := requireOriginal(); err != nil {
 		return broker.InputOperation{}, err
 	}
-	if err := VerifyInputHealth(host, target.run, deadline); err != nil {
+	if err := VerifyInputHealth(target.run, deadline); err != nil {
 		return broker.InputOperation{}, err
 	}
 	if err := requireOriginal(); err != nil {
@@ -221,10 +216,10 @@ func reconcileHeldReceipt(conn *sqlite3.Conn, settings InputSettings, target rec
 	return recorded, nil
 }
 
-func (target receiptTarget) readPinned(conn *sqlite3.Conn, settings InputSettings, lock InputPaneLock,
-	deadline time.Time, now func() time.Time) (broker.InputOperation, error) {
+func (target receiptTarget) readPinned(conn *sqlite3.Conn, settings InputSettings, lock *panelock.PaneLock,
+	deadline time.Time) (broker.InputOperation, error) {
 	var input broker.InputOperation
-	err := withReceiptSnapshot(conn, deadline, now, func() error {
+	err := withReceiptSnapshot(conn, deadline, func() error {
 		if err := ValidateInputBinding(settings, *target.placement, lock); err != nil {
 			return err
 		}
@@ -260,8 +255,8 @@ func (target receiptTarget) readPinned(conn *sqlite3.Conn, settings InputSetting
 	return input, err
 }
 
-func withReceiptSnapshot(conn *sqlite3.Conn, deadline time.Time, now func() time.Time, read func() error) error {
-	return inputDatabaseBudget(conn, deadline, now, func() (err error) {
+func withReceiptSnapshot(conn *sqlite3.Conn, deadline time.Time, read func() error) error {
+	return inputDatabaseBudget(conn, deadline, func() (err error) {
 		if !conn.GetAutocommit() {
 			return errors.New("receipt reconciliation requires an idle SQLite connection")
 		}
@@ -274,7 +269,7 @@ func withReceiptSnapshot(conn *sqlite3.Conn, deadline time.Time, now func() time
 		if err := read(); err != nil {
 			return err
 		}
-		if err := checkLaunchDeadline(now(), deadline); err != nil {
+		if err := checkLaunchDeadline(time.Now(), deadline); err != nil {
 			return err
 		}
 		return tx.Commit()

@@ -13,6 +13,7 @@ import (
 	"github.com/himkt/cafleet/internal/broker"
 	"github.com/himkt/cafleet/internal/clock"
 	"github.com/himkt/cafleet/internal/control"
+	"github.com/himkt/cafleet/internal/panelock"
 	"github.com/ncruces/go-sqlite3"
 )
 
@@ -38,25 +39,21 @@ type permissionTarget struct {
 }
 
 func InspectPermission(conn *sqlite3.Conn, settings InputSettings, input PermissionInspectInput, deadline time.Time) (control.InputInspection, []MissingEvidence, error) {
-	return InspectPermissionWithHost(conn, settings, input, deadline, NativeInputHost())
-}
-
-func InspectPermissionWithHost(conn *sqlite3.Conn, settings InputSettings, input PermissionInspectInput, deadline time.Time, host InputCommandHost) (control.InputInspection, []MissingEvidence, error) {
 	ctx := InputContext{InteractionID: &input.InteractionID}
 	if min(input.InteractionID, input.EventID, input.DirectorMemberID) <= 0 {
 		return control.InputInspection{}, nil, ctx.Failure(errors.New("positive permission request IDs are required"))
 	}
-	deadline, err := InheritedInputDeadline(conn, deadline, host.Now)
+	deadline, err := InheritedInputDeadline(conn, deadline)
 	if err != nil {
 		return control.InputInspection{}, nil, ctx.Failure(err)
 	}
-	target, err := resolvePermissionTarget(conn, settings, input, 0, 0, deadline, host.Now, &ctx)
+	target, err := resolvePermissionTarget(conn, settings, input, 0, 0, deadline, &ctx)
 	if err != nil {
 		return control.InputInspection{}, nil, ctx.Failure(err)
 	}
 	request := control.InputRequest{Kind: "permission_inspect", InteractionID: input.InteractionID, EventID: input.EventID}
 	var inspection control.InputInspection
-	err = exchangePermission(conn, settings, target, request, deadline, host, func(reply control.InputReply) error {
+	err = exchangePermission(conn, settings, target, request, deadline, func(reply control.InputReply) error {
 		if reply.Inspection == nil {
 			return errors.New("permission inspection requires its typed reply")
 		}
@@ -76,11 +73,7 @@ func InspectPermissionWithHost(conn *sqlite3.Conn, settings InputSettings, input
 	return inspection, missing, nil
 }
 
-func RespondPermission(conn *sqlite3.Conn, settings InputSettings, input PermissionRespondInput, deadline time.Time) (control.InputPermissionResponse, error) {
-	return RespondPermissionWithHost(conn, settings, input, deadline, NativeInputHost())
-}
-
-func RespondPermissionWithHost(conn *sqlite3.Conn, settings InputSettings, input PermissionRespondInput, deadline time.Time, host InputCommandHost) (_ control.InputPermissionResponse, err error) {
+func RespondPermission(conn *sqlite3.Conn, settings InputSettings, input PermissionRespondInput, deadline time.Time) (_ control.InputPermissionResponse, err error) {
 	ctx := InputContext{RunID: &input.ExpectedRunID, InteractionID: &input.InteractionID}
 	defer func() {
 		if err != nil {
@@ -98,19 +91,19 @@ func RespondPermissionWithHost(conn *sqlite3.Conn, settings InputSettings, input
 	}) {
 		return control.InputPermissionResponse{}, errors.New("a lowercase 64-hex request token is required")
 	}
-	deadline, err = InheritedInputDeadline(conn, deadline, host.Now)
+	deadline, err = InheritedInputDeadline(conn, deadline)
 	if err != nil {
 		return control.InputPermissionResponse{}, err
 	}
 	inspection := PermissionInspectInput{InteractionID: input.InteractionID, EventID: input.EventID, DirectorMemberID: input.DirectorMemberID}
-	target, err := resolvePermissionTarget(conn, settings, inspection, input.ExpectedRunID, input.ExpectedOwnerEpoch, deadline, host.Now, &ctx)
+	target, err := resolvePermissionTarget(conn, settings, inspection, input.ExpectedRunID, input.ExpectedOwnerEpoch, deadline, &ctx)
 	if err != nil {
 		return control.InputPermissionResponse{}, err
 	}
 	request := control.InputRequest{Kind: "permission_respond", InteractionID: input.InteractionID, EventID: input.EventID,
 		RequestToken: input.RequestToken, Decision: input.Decision, Choice: input.Choice}
 	var response control.InputPermissionResponse
-	err = exchangePermission(conn, settings, target, request, deadline, host, func(reply control.InputReply) error {
+	err = exchangePermission(conn, settings, target, request, deadline, func(reply control.InputReply) error {
 		if reply.PermissionResponse == nil {
 			return errors.New("permission response requires its typed reply")
 		}
@@ -135,9 +128,9 @@ func (err permissionRedactedError) Error() string { return err.message }
 func (err permissionRedactedError) Unwrap() error { return err.cause }
 
 func resolvePermissionTarget(conn *sqlite3.Conn, settings InputSettings, input PermissionInspectInput,
-	expectedRun, expectedEpoch int64, deadline time.Time, now func() time.Time, ctx *InputContext) (permissionTarget, error) {
+	expectedRun, expectedEpoch int64, deadline time.Time, ctx *InputContext) (permissionTarget, error) {
 	var target permissionTarget
-	err := withPermissionView(conn, deadline, now, func() error {
+	err := withPermissionView(conn, deadline, func() error {
 		if expectedRun == 0 {
 			if err := requirePermissionInteraction(conn, input.InteractionID); err != nil {
 				return err
@@ -206,8 +199,8 @@ func requirePermissionInteraction(conn *sqlite3.Conn, interactionID int64) (err 
 }
 
 func exchangePermission(conn *sqlite3.Conn, settings InputSettings, target permissionTarget, request control.InputRequest,
-	deadline time.Time, host InputCommandHost, accept func(control.InputReply) error) (err error) {
-	sample, err := host.Sample()
+	deadline time.Time, accept func(control.InputReply) error) (err error) {
+	sample, err := clock.Now()
 	if err != nil {
 		return err
 	}
@@ -220,7 +213,7 @@ func exchangePermission(conn *sqlite3.Conn, settings InputSettings, target permi
 	if _, err := control.EncodeInputRequest(request); err != nil {
 		return err
 	}
-	held, err := host.Lock(settings.DatabaseURL, target.placement, deadline)
+	held, err := panelock.AcquirePane(settings.DatabaseURL, InputLockTarget(target.placement), deadline)
 	if err != nil {
 		return err
 	}
@@ -229,13 +222,13 @@ func exchangePermission(conn *sqlite3.Conn, settings InputSettings, target permi
 	}
 	defer func() { err = errors.Join(err, held.Close()) }()
 	revalidate := func(allowClosure bool) error {
-		if err := checkLaunchDeadline(host.Now(), deadline); err != nil {
+		if err := checkLaunchDeadline(time.Now(), deadline); err != nil {
 			return err
 		}
 		if err := ValidateInputBinding(settings, target.placement, held); err != nil {
 			return err
 		}
-		return withPermissionView(conn, deadline, host.Now, func() error {
+		return withPermissionView(conn, deadline, func() error {
 			if err := ValidateSubmissionTarget(conn, settings, target.run, target.placement); err != nil {
 				return err
 			}
@@ -258,13 +251,13 @@ func exchangePermission(conn *sqlite3.Conn, settings InputSettings, target permi
 	if err := revalidate(false); err != nil {
 		return err
 	}
-	if err := VerifyInputHealth(host, target.run, deadline); err != nil {
+	if err := VerifyInputHealth(target.run, deadline); err != nil {
 		return err
 	}
 	if err := revalidate(false); err != nil {
 		return err
 	}
-	reply, err := host.Exchange(target.run, request, deadline)
+	reply, err := exchangeInput(target.run, request, deadline)
 	if err != nil {
 		return err
 	}
@@ -281,11 +274,11 @@ func exchangePermission(conn *sqlite3.Conn, settings InputSettings, target permi
 			return err
 		}
 	}
-	return checkLaunchDeadline(host.Now(), deadline)
+	return checkLaunchDeadline(time.Now(), deadline)
 }
 
-func withPermissionView(conn *sqlite3.Conn, deadline time.Time, now func() time.Time, work func() error) error {
-	return inputDatabaseBudget(conn, deadline, now, func() (err error) {
+func withPermissionView(conn *sqlite3.Conn, deadline time.Time, work func() error) error {
+	return inputDatabaseBudget(conn, deadline, func() (err error) {
 		if !conn.GetAutocommit() {
 			return errors.New("permission client requires an idle SQLite connection")
 		}
@@ -305,7 +298,7 @@ func withPermissionView(conn *sqlite3.Conn, deadline time.Time, now func() time.
 		if err := work(); err != nil {
 			return err
 		}
-		if err := checkLaunchDeadline(now(), deadline); err != nil {
+		if err := checkLaunchDeadline(time.Now(), deadline); err != nil {
 			return err
 		}
 		return conn.Exec("COMMIT")

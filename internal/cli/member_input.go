@@ -28,9 +28,6 @@ const (
 	memberInputFile   = "--file <PATH>"
 )
 
-type memberInputSubmit func(*sqlite3.Conn, lifecycle.InputSettings, broker.RunRecord,
-	broker.Placement, lifecycle.SubmitInput, time.Time) (control.InputSubmission, error)
-
 func memberPromptCommand() commandSpec {
 	return memberInputCommand("prompt", memberPromptUsage, "Keystroke a prompt into a member's pane",
 		"  <TEXT>       Single line of text to dispatch", "")
@@ -257,7 +254,7 @@ func runMemberInput(ctx commandContext, kind broker.InputKind, args memberInputA
 		return fmt.Errorf("member %d has no pane yet (pending placement) — nothing to %s.", member.MemberID, kind)
 	}
 	settings := lifecycle.InputSettings{DatabaseURL: url, ExplicitDatabaseURL: ctx.explicitDatabaseURL}
-	result, err := submitMemberLiteral(ctx.submitMemberInput, conn, settings, member, kind, literal, deadline)
+	result, err := submitMemberLiteral(conn, settings, member, kind, literal, deadline)
 	if err != nil {
 		return err
 	}
@@ -314,7 +311,7 @@ func readMemberCommandFile(path string, stdin io.Reader) ([]byte, error) {
 	return data, nil
 }
 
-func submitMemberLiteral(submit memberInputSubmit, conn *sqlite3.Conn, settings lifecycle.InputSettings, member broker.MemberRecord,
+func submitMemberLiteral(conn *sqlite3.Conn, settings lifecycle.InputSettings, member broker.MemberRecord,
 	kind broker.InputKind, literal string, deadline time.Time,
 ) (control.InputSubmission, error) {
 	if member.Runtime == nil {
@@ -326,7 +323,7 @@ func submitMemberLiteral(submit memberInputSubmit, conn *sqlite3.Conn, settings 
 	}
 	run := member.Runtime.Run
 	key := fmt.Sprintf("%s:%d:%s", kind, run.RunID, hex.EncodeToString(nonce[:]))
-	result, err := submit(conn, settings, run, member.Placement, lifecycle.SubmitInput{OperationKey: key, Kind: kind, Literal: literal}, deadline)
+	result, err := lifecycle.SubmitWrappedInput(conn, settings, run, member.Placement, lifecycle.SubmitInput{OperationKey: key, Kind: kind, Literal: literal}, deadline)
 	if err != nil {
 		return control.InputSubmission{}, err
 	}

@@ -72,42 +72,7 @@ func (failure *InputFailure) Error() string {
 
 func (failure *InputFailure) Unwrap() error { return failure.Cause }
 
-type InputPaneLock interface {
-	ValidateBinding(databaseURL string, target panelock.Target) error
-	Release() error
-	ReacquireWithin(deadline time.Time) (bool, error)
-	Close() error
-}
-
-type InputCommandHost interface {
-	Now() time.Time
-	WallStamp() string
-	Sample() (clock.Sample, error)
-	Lock(databaseURL string, placement broker.Placement, deadline time.Time) (InputPaneLock, error)
-	Health(run broker.RunRecord, deadline time.Time) (control.HealthSnapshot, error)
-	Exchange(run broker.RunRecord, request control.InputRequest, deadline time.Time) (control.InputReply, error)
-}
-
-type nativeInputHost struct{}
-
-func NativeInputHost() InputCommandHost { return nativeInputHost{} }
-
-func (nativeInputHost) Now() time.Time                { return time.Now() }
-func (nativeInputHost) WallStamp() string             { return (nativeRecoveryHost{}).WallStamp() }
-func (nativeInputHost) Sample() (clock.Sample, error) { return clock.Now() }
-func (nativeInputHost) Lock(url string, placement broker.Placement, deadline time.Time) (InputPaneLock, error) {
-	lock, err := panelock.AcquirePane(url, InputLockTarget(placement), deadline)
-	if lock == nil {
-		return nil, err
-	}
-	return lock, err
-}
-
-func (nativeInputHost) Health(run broker.RunRecord, deadline time.Time) (control.HealthSnapshot, error) {
-	return control.ProbeHealth(run, deadline)
-}
-
-func (nativeInputHost) Exchange(run broker.RunRecord, request control.InputRequest, deadline time.Time) (control.InputReply, error) {
+func exchangeInput(run broker.RunRecord, request control.InputRequest, deadline time.Time) (control.InputReply, error) {
 	frame, err := control.EncodeInputRequest(request)
 	if err != nil {
 		return control.InputReply{}, err
@@ -133,15 +98,15 @@ func InputLockTarget(placement broker.Placement) panelock.Target {
 	return panelock.Target{Backend: placement.Backend, MuxSession: placement.MuxSession, MuxPaneID: placement.MuxPaneID}
 }
 
-func ValidateInputBinding(settings InputSettings, placement broker.Placement, lock InputPaneLock) error {
+func ValidateInputBinding(settings InputSettings, placement broker.Placement, lock *panelock.PaneLock) error {
 	return lock.ValidateBinding(settings.DatabaseURL, InputLockTarget(placement))
 }
 
-func InheritedInputDeadline(conn *sqlite3.Conn, deadline time.Time, now func() time.Time) (time.Time, error) {
+func InheritedInputDeadline(conn *sqlite3.Conn, deadline time.Time) (time.Time, error) {
 	if inherited, ok := conn.GetInterrupt().Deadline(); ok && inherited.Before(deadline) {
 		deadline = inherited
 	}
-	if err := checkLaunchDeadline(now(), deadline); err != nil {
+	if err := checkLaunchDeadline(time.Now(), deadline); err != nil {
 		return time.Time{}, err
 	}
 	return deadline, conn.GetInterrupt().Err()
@@ -170,27 +135,27 @@ func ValidateInputDatabase(conn *sqlite3.Conn, settings InputSettings, memoryMes
 	return nil
 }
 
-func VerifyInputHealth(host InputCommandHost, run broker.RunRecord, deadline time.Time) error {
-	if err := checkLaunchDeadline(host.Now(), deadline); err != nil {
+func VerifyInputHealth(run broker.RunRecord, deadline time.Time) error {
+	if err := checkLaunchDeadline(time.Now(), deadline); err != nil {
 		return err
 	}
-	observation, err := host.Health(run, deadline)
+	observation, err := control.ProbeHealth(run, deadline)
 	if err != nil {
 		return err
 	}
 	if !observation.Identity.Same(artifact.ControlIdentityFromRun(run)) {
 		return errors.New("runner health identity mismatch")
 	}
-	return checkLaunchDeadline(host.Now(), deadline)
+	return checkLaunchDeadline(time.Now(), deadline)
 }
 
-func PersistInputHealth(conn *sqlite3.Conn, settings InputSettings, run broker.RunRecord, placement broker.Placement, lock InputPaneLock, deadline time.Time, host InputCommandHost) error {
-	return inputDatabaseBudget(conn, deadline, host.Now, func() error {
+func PersistInputHealth(conn *sqlite3.Conn, settings InputSettings, run broker.RunRecord, placement broker.Placement, lock *panelock.PaneLock, deadline time.Time) error {
+	return inputDatabaseBudget(conn, deadline, func() error {
 		return launchTransaction(conn, func() error {
 			if err := validateLockedSubmission(conn, settings, run, placement, lock); err != nil {
 				return err
 			}
-			stamp := host.WallStamp()
+			stamp := (nativeRecoveryHost{}).WallStamp()
 			if _, err := clock.ParseRFC3339(stamp); err != nil {
 				return err
 			}
@@ -203,7 +168,7 @@ func PersistInputHealth(conn *sqlite3.Conn, settings InputSettings, run broker.R
 			if conn.Changes() != 1 {
 				return errors.New("submission health ownership changed")
 			}
-			return checkLaunchDeadline(host.Now(), deadline)
+			return checkLaunchDeadline(time.Now(), deadline)
 		})
 	})
 }
@@ -234,20 +199,20 @@ func ValidateSubmissionTarget(conn *sqlite3.Conn, settings InputSettings, expect
 	return err
 }
 
-func validateLockedSubmission(conn *sqlite3.Conn, settings InputSettings, run broker.RunRecord, placement broker.Placement, lock InputPaneLock) error {
+func validateLockedSubmission(conn *sqlite3.Conn, settings InputSettings, run broker.RunRecord, placement broker.Placement, lock *panelock.PaneLock) error {
 	if err := ValidateInputBinding(settings, placement, lock); err != nil {
 		return err
 	}
 	return ValidateSubmissionTarget(conn, settings, run, placement)
 }
 
-func inputDatabaseBudget(conn *sqlite3.Conn, deadline time.Time, now func() time.Time, work func() error) error {
-	deadline, err := InheritedInputDeadline(conn, deadline, now)
+func inputDatabaseBudget(conn *sqlite3.Conn, deadline time.Time, work func() error) error {
+	deadline, err := InheritedInputDeadline(conn, deadline)
 	if err != nil {
 		return err
 	}
 	err = storage.WithBudget(conn, deadline, work)
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sqlite3.INTERRUPT) && !now().Before(deadline) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sqlite3.INTERRUPT) && !time.Now().Before(deadline) {
 		return errors.New("operation exceeded its deadline")
 	}
 	return err
@@ -258,10 +223,10 @@ func submissionContext(runID int64, request SubmitInput) InputContext {
 }
 
 func FindSubmission(conn *sqlite3.Conn, identity artifact.ControlIdentity, request SubmitInput,
-	deadline time.Time, now func() time.Time,
+	deadline time.Time,
 ) (*broker.InputOperation, error) {
 	ctx := submissionContext(identity.RunID, request)
-	deadline, err := InheritedInputDeadline(conn, deadline, now)
+	deadline, err := InheritedInputDeadline(conn, deadline)
 	if err != nil {
 		return nil, ctx.Failure(err)
 	}
@@ -276,7 +241,7 @@ func FindSubmission(conn *sqlite3.Conn, identity artifact.ControlIdentity, reque
 		return nil, ctx.Failure(err)
 	}
 	var retained *broker.InputOperation
-	err = inputReadBudget(conn, deadline, now, func() error {
+	err = inputReadBudget(conn, deadline, func() error {
 		run, err := broker.GetRun(conn, identity.RunID)
 		if err != nil {
 			return err
@@ -301,7 +266,7 @@ func FindSubmission(conn *sqlite3.Conn, identity artifact.ControlIdentity, reque
 				return errors.New("conflicting input operation key reuse")
 			}
 		}
-		return checkLaunchDeadline(now(), deadline)
+		return checkLaunchDeadline(time.Now(), deadline)
 	})
 	if err != nil {
 		return nil, ctx.Failure(err)
@@ -309,8 +274,8 @@ func FindSubmission(conn *sqlite3.Conn, identity artifact.ControlIdentity, reque
 	return retained, nil
 }
 
-func inputReadBudget(conn *sqlite3.Conn, deadline time.Time, now func() time.Time, work func() error) error {
-	return inputDatabaseBudget(conn, deadline, now, func() (err error) {
+func inputReadBudget(conn *sqlite3.Conn, deadline time.Time, work func() error) error {
+	return inputDatabaseBudget(conn, deadline, func() (err error) {
 		if conn.GetAutocommit() {
 			tx := conn.Begin()
 			defer func() { err = errors.Join(err, tx.Rollback()) }()
@@ -324,12 +289,6 @@ func inputReadBudget(conn *sqlite3.Conn, deadline time.Time, now func() time.Tim
 
 func SubmitWrappedInput(conn *sqlite3.Conn, settings InputSettings, expected broker.RunRecord,
 	placement broker.Placement, request SubmitInput, deadline time.Time,
-) (control.InputSubmission, error) {
-	return SubmitWrappedInputWithHost(conn, settings, expected, placement, request, deadline, NativeInputHost())
-}
-
-func SubmitWrappedInputWithHost(conn *sqlite3.Conn, settings InputSettings, expected broker.RunRecord,
-	placement broker.Placement, request SubmitInput, deadline time.Time, inputHost InputCommandHost,
 ) (submission control.InputSubmission, err error) {
 	ctx := submissionContext(expected.RunID, request)
 	defer func() {
@@ -340,12 +299,12 @@ func SubmitWrappedInputWithHost(conn *sqlite3.Conn, settings InputSettings, expe
 			}
 		}
 	}()
-	deadline, err = InheritedInputDeadline(conn, deadline, inputHost.Now)
+	deadline, err = InheritedInputDeadline(conn, deadline)
 	if err != nil {
 		return control.InputSubmission{}, err
 	}
 	identity := artifact.ControlIdentityFromRun(expected)
-	retained, err := FindSubmission(conn, identity, request, deadline, inputHost.Now)
+	retained, err := FindSubmission(conn, identity, request, deadline)
 	if err != nil {
 		return control.InputSubmission{}, err
 	}
@@ -355,12 +314,12 @@ func SubmitWrappedInputWithHost(conn *sqlite3.Conn, settings InputSettings, expe
 			return historical, nil
 		}
 	}
-	if err := inputReadBudget(conn, deadline, inputHost.Now, func() error {
+	if err := inputReadBudget(conn, deadline, func() error {
 		return ValidateSubmissionTarget(conn, settings, expected, placement)
 	}); err != nil {
 		return control.InputSubmission{}, err
 	}
-	sample, err := inputHost.Sample()
+	sample, err := clock.Now()
 	if err != nil {
 		return control.InputSubmission{}, err
 	}
@@ -371,7 +330,7 @@ func SubmitWrappedInputWithHost(conn *sqlite3.Conn, settings InputSettings, expe
 	if err != nil {
 		return control.InputSubmission{}, err
 	}
-	lock, err := inputHost.Lock(settings.DatabaseURL, placement, deadline)
+	lock, err := panelock.AcquirePane(settings.DatabaseURL, InputLockTarget(placement), deadline)
 	if err != nil {
 		return control.InputSubmission{}, err
 	}
@@ -384,7 +343,7 @@ func SubmitWrappedInputWithHost(conn *sqlite3.Conn, settings InputSettings, expe
 			err = errors.Join(err, closeErr)
 		}
 	}()
-	retained, err = FindSubmission(conn, identity, request, deadline, inputHost.Now)
+	retained, err = FindSubmission(conn, identity, request, deadline)
 	if err != nil {
 		return control.InputSubmission{}, err
 	}
@@ -395,19 +354,19 @@ func SubmitWrappedInputWithHost(conn *sqlite3.Conn, settings InputSettings, expe
 		}
 	}
 	validate := func() error { return validateLockedSubmission(conn, settings, expected, placement, lock) }
-	if err := inputReadBudget(conn, deadline, inputHost.Now, validate); err != nil {
+	if err := inputReadBudget(conn, deadline, validate); err != nil {
 		return control.InputSubmission{}, err
 	}
-	if err := VerifyInputHealth(inputHost, expected, deadline); err != nil {
+	if err := VerifyInputHealth(expected, deadline); err != nil {
 		return control.InputSubmission{}, err
 	}
-	if err := PersistInputHealth(conn, settings, expected, placement, lock, deadline, inputHost); err != nil {
+	if err := PersistInputHealth(conn, settings, expected, placement, lock, deadline); err != nil {
 		return control.InputSubmission{}, err
 	}
 	if err := ValidateInputBinding(settings, placement, lock); err != nil {
 		return control.InputSubmission{}, err
 	}
-	if err := checkLaunchDeadline(inputHost.Now(), deadline); err != nil {
+	if err := checkLaunchDeadline(time.Now(), deadline); err != nil {
 		return control.InputSubmission{}, err
 	}
 	if err := lock.Release(); err != nil {
@@ -420,7 +379,7 @@ func SubmitWrappedInputWithHost(conn *sqlite3.Conn, settings InputSettings, expe
 	var reply control.InputReply
 	if err := host.WithDeferredTermination(func() error {
 		var exchangeErr error
-		reply, exchangeErr = inputHost.Exchange(expected, wire, deadline)
+		reply, exchangeErr = exchangeInput(expected, wire, deadline)
 		return exchangeErr
 	}); err != nil {
 		return control.InputSubmission{}, err
@@ -428,14 +387,14 @@ func SubmitWrappedInputWithHost(conn *sqlite3.Conn, settings InputSettings, expe
 	if reply.Submission == nil {
 		return control.InputSubmission{}, errors.New("ordinary submission requires a submission reply")
 	}
-	return verifySubmissionReply(conn, reply, identity, request, deadline, inputHost, lock, settings, validate, &ctx)
+	return verifySubmissionReply(conn, reply, identity, request, deadline, lock, settings, validate, &ctx)
 }
 
 func verifySubmissionReply(conn *sqlite3.Conn, reply control.InputReply, identity artifact.ControlIdentity,
-	request SubmitInput, deadline time.Time, inputHost InputCommandHost, lock InputPaneLock, settings InputSettings,
+	request SubmitInput, deadline time.Time, lock *panelock.PaneLock, settings InputSettings,
 	validate func() error, ctx *InputContext,
 ) (control.InputSubmission, error) {
-	recorded, err := FindSubmission(conn, identity, request, deadline, inputHost.Now)
+	recorded, err := FindSubmission(conn, identity, request, deadline)
 	if err != nil {
 		return control.InputSubmission{}, err
 	}
@@ -445,7 +404,7 @@ func verifySubmissionReply(conn *sqlite3.Conn, reply control.InputReply, identit
 	}
 	result := *reply.Submission
 	runnerOwned := result.Status == "accepted" || result.Status == "queued"
-	bookkeeping := inputHost.Now().Add(time.Second)
+	bookkeeping := time.Now().Add(time.Second)
 	if deadline.After(bookkeeping) {
 		bookkeeping = deadline
 	}
@@ -459,11 +418,11 @@ func verifySubmissionReply(conn *sqlite3.Conn, reply control.InputReply, identit
 	validationDeadline := deadline
 	if runnerOwned {
 		validationDeadline = bookkeeping
-		if grace := inputHost.Now().Add(time.Second); grace.After(validationDeadline) {
+		if grace := time.Now().Add(time.Second); grace.After(validationDeadline) {
 			validationDeadline = grace
 		}
 	}
-	if err := inputReadBudget(conn, validationDeadline, inputHost.Now, validate); err != nil {
+	if err := inputReadBudget(conn, validationDeadline, validate); err != nil {
 		return control.InputSubmission{}, err
 	}
 	if _, err := control.EncodeInputReply(reply, nil); err != nil {
@@ -473,7 +432,7 @@ func verifySubmissionReply(conn *sqlite3.Conn, reply control.InputReply, identit
 		return control.InputSubmission{}, err
 	}
 	if !runnerOwned {
-		if err := checkLaunchDeadline(inputHost.Now(), deadline); err != nil {
+		if err := checkLaunchDeadline(time.Now(), deadline); err != nil {
 			return control.InputSubmission{}, err
 		}
 	}

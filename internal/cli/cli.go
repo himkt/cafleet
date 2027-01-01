@@ -13,7 +13,6 @@ import (
 
 	"github.com/himkt/cafleet"
 	"github.com/himkt/cafleet/internal/config"
-	"github.com/himkt/cafleet/internal/lifecycle"
 )
 
 const databaseHelp = "SQLite database URL `sqlite:///<path>` [default: the running version's database under ~/.local/share/cafleet]"
@@ -84,7 +83,6 @@ type commandContext struct {
 	stdin                 io.Reader
 	stdout                io.Writer
 	stderr                io.Writer
-	submitMemberInput     memberInputSubmit
 	directorLaunch        directorLaunchInputs
 	spec                  commandSpec
 	databaseAtLevel       bool
@@ -144,12 +142,8 @@ func writeOutput(out io.Writer, text string) error {
 }
 
 func Run(args []string, stdout, stderr io.Writer) int {
-	return runWithMemberInput(args, os.Stdin, stdout, stderr, lifecycle.SubmitWrappedInput)
-}
-
-func runWithMemberInput(args []string, stdin io.Reader, stdout, stderr io.Writer, submit memberInputSubmit) int {
 	return runCommand(args, commandContext{
-		stdin: stdin, stdout: stdout, stderr: stderr, submitMemberInput: submit,
+		stdin: os.Stdin, stdout: stdout, stderr: stderr,
 		directorLaunch: systemDirectorLaunch(),
 	})
 }

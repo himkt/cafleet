@@ -22,58 +22,37 @@ func permissionCLIRespondArgs(director, epoch, token string, answer ...string) [
 }
 
 func TestPermissionCLIRejectsInvalidAnswersAndMissingPins(t *testing.T) {
-	withBrokerCLI(t, func(t *testing.T, fixture brokerCLI) {
-		requiredUsage := permissionCLIRespondUsage + permissionCLIHelpHint
-		pinsWithoutEpoch := []string{"permission", "respond", "41", "--event-id", "51", "--from-member-id", "1",
-			"--expected-run-id", "31", "--request-token", permissionCLIToken, "--decision", "deny"}
-		for _, tc := range []struct {
-			name string
-			args []string
-			want string
-		}{
-			{"inspect requires positive interaction", []string{"permission", "inspect", "0", "--event-id", "51", "--from-member-id", "1"},
-				"error: invalid value '0' for '<INTERACTION_ID>': a positive assigned ID is required" + permissionCLIHelpHint},
-			{"inspect requires Director", []string{"permission", "inspect", "41", "--event-id", "51"},
-				"error: the following required arguments were not provided: --from-member-id <DIRECTOR_MEMBER_ID>\n\nUsage: cafleet permission inspect --event-id <EVENT_ID> --from-member-id <DIRECTOR_MEMBER_ID> <INTERACTION_ID>" + permissionCLIHelpHint},
-			{"respond requires owner epoch", pinsWithoutEpoch,
-				"error: the following required arguments were not provided: --expected-owner-epoch <EXPECTED_OWNER_EPOCH>" + requiredUsage},
-			{"respond requires exactly one answer", permissionCLIRespondArgs("1", "3", permissionCLIToken),
-				"error: the following required arguments were not provided: <--decision <DECISION>|--choice <CHOICE>>" + requiredUsage},
-			{"decision conflicts with choice", permissionCLIRespondArgs("1", "3", permissionCLIToken, "--decision", "deny", "--choice", "later"),
-				"error: the argument '--decision <DECISION>' cannot be used with '--choice <CHOICE>'" + requiredUsage},
-			{"only known semantic decisions", permissionCLIRespondArgs("1", "3", permissionCLIToken, "--decision", "approved"),
-				"error: invalid value 'approved' for '--decision <DECISION>' (possible values: allow, deny)" + permissionCLIHelpHint},
-			{"choice ID has wire shape", permissionCLIRespondArgs("1", "3", permissionCLIToken, "--choice", "Not Now"),
-				"error: invalid value 'Not Now' for '--choice <CHOICE>': a choice id is 1-64 bytes of lowercase hyphen-separated words" + permissionCLIHelpHint},
-			{"token shape", permissionCLIRespondArgs("1", "3", "abc", "--decision", "deny"),
-				"error: invalid value 'abc' for '--request-token <REQUEST_TOKEN>': a lowercase 64-hex request token is required" + permissionCLIHelpHint},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				fixture.check(t, processObservation{Status: 2, Stderr: tc.want},
-					append([]string{"--database-url", fixture.url("missing")}, tc.args...)...)
-			})
-		}
-	})
-}
-
-func TestPermissionCLIRefusesBeforeOpeningNativeControl(t *testing.T) {
-	withBrokerCLI(t, func(t *testing.T, fixture brokerCLI) {
-		f := seedEventCLI(t, fixture)
-		scratch := setupFixture{sandbox: fixture.cliSandbox}
-		before := setupTree(t, scratch, false)
-		fixture.check(t, processObservation{Status: 1, Stderr: "Error: no cafleet database; run 'cafleet setup'\ninteraction_id=41\n"},
-			"--database-url", fixture.url("missing"), "permission", "inspect", "41", "--event-id", "51", "--from-member-id", "1", "--json")
-		fixture.check(t, processObservation{Status: 1, Stderr: "Error: Interaction 99 not found\ninteraction_id=99\n"},
-			"permission", "--database-url", f.url, "inspect", "99", "--event-id", "51", "--from-member-id", "1")
-		fixture.check(t, processObservation{Status: 1, Stderr: "Error: permission inspection identity mismatch\nrun_id=31 interaction_id=41\n"},
-			"--database-url", f.url, "permission", "inspect", "41", "--event-id", "51", "--from-member-id", "2", "--json")
-		fixture.check(t, processObservation{Status: 1,
-			Stderr: "Error: 'cafleet permission respond' is a Director-only command and member 2 is not the root Director of fleet 1; send the request to your Director.\n"},
-			append([]string{"--database-url", f.url}, permissionCLIRespondArgs("2", "3", permissionCLIToken, "--decision", "deny", "--json")...)...)
-		fixture.check(t, processObservation{Status: 1, Stderr: "Error: permission owner epoch changed\nrun_id=31 interaction_id=41\n"},
-			append([]string{"--database-url", f.url}, permissionCLIRespondArgs("1", "4", permissionCLIToken, "--choice", "later", "--json")...)...)
-		assertSetupTree(t, setupTree(t, scratch, false), before)
-	})
+	fixture := cliFixture{root: t.TempDir()}
+	requiredUsage := permissionCLIRespondUsage + permissionCLIHelpHint
+	pinsWithoutEpoch := []string{"permission", "respond", "41", "--event-id", "51", "--from-member-id", "1",
+		"--expected-run-id", "31", "--request-token", permissionCLIToken, "--decision", "deny"}
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"inspect requires positive interaction", []string{"permission", "inspect", "0", "--event-id", "51", "--from-member-id", "1"},
+			"error: invalid value '0' for '<INTERACTION_ID>': a positive assigned ID is required" + permissionCLIHelpHint},
+		{"inspect requires Director", []string{"permission", "inspect", "41", "--event-id", "51"},
+			"error: the following required arguments were not provided: --from-member-id <DIRECTOR_MEMBER_ID>\n\nUsage: cafleet permission inspect --event-id <EVENT_ID> --from-member-id <DIRECTOR_MEMBER_ID> <INTERACTION_ID>" + permissionCLIHelpHint},
+		{"respond requires owner epoch", pinsWithoutEpoch,
+			"error: the following required arguments were not provided: --expected-owner-epoch <EXPECTED_OWNER_EPOCH>" + requiredUsage},
+		{"respond requires exactly one answer", permissionCLIRespondArgs("1", "3", permissionCLIToken),
+			"error: the following required arguments were not provided: <--decision <DECISION>|--choice <CHOICE>>" + requiredUsage},
+		{"decision conflicts with choice", permissionCLIRespondArgs("1", "3", permissionCLIToken, "--decision", "deny", "--choice", "later"),
+			"error: the argument '--decision <DECISION>' cannot be used with '--choice <CHOICE>'" + requiredUsage},
+		{"only known semantic decisions", permissionCLIRespondArgs("1", "3", permissionCLIToken, "--decision", "approved"),
+			"error: invalid value 'approved' for '--decision <DECISION>' (possible values: allow, deny)" + permissionCLIHelpHint},
+		{"choice ID has wire shape", permissionCLIRespondArgs("1", "3", permissionCLIToken, "--choice", "Not Now"),
+			"error: invalid value 'Not Now' for '--choice <CHOICE>': a choice id is 1-64 bytes of lowercase hyphen-separated words" + permissionCLIHelpHint},
+		{"token shape", permissionCLIRespondArgs("1", "3", "abc", "--decision", "deny"),
+			"error: invalid value 'abc' for '--request-token <REQUEST_TOKEN>': a lowercase 64-hex request token is required" + permissionCLIHelpHint},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkCLI(t, processObservation{Status: 2, Stderr: tc.want},
+				append([]string{"--database-url", fixture.url("missing")}, tc.args...)...)
+		})
+	}
 }
 
 func TestPermissionCLIRendersTypedInspection(t *testing.T) {

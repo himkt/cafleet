@@ -27,11 +27,6 @@ type KeyAcknowledgment struct {
 	Keys     []string
 }
 
-type pressMux interface {
-	CheckKeyTarget(pane string, placement broker.Placement, deadline time.Time) error
-	SendKeys(pane string, keys mux.PressKeys, deadline time.Time) error
-}
-
 func PressMember(conn *sqlite3.Conn, databaseURL string, memberID int64, keys mux.PressKeys, deadline time.Time) (KeyAcknowledgment, error) {
 	if !time.Now().Before(deadline) {
 		return KeyAcknowledgment{}, pressEffectError(memberID, errPressDeadline, false)
@@ -50,11 +45,6 @@ func PressMember(conn *sqlite3.Conn, databaseURL string, memberID int64, keys mu
 	if err != nil {
 		return KeyAcknowledgment{}, pressEffectError(memberID, err, false)
 	}
-	return pressMemberWithMux(conn, databaseURL, member, keys, deadline, target, time.Now)
-}
-
-func pressMemberWithMux(conn *sqlite3.Conn, databaseURL string, member broker.MemberRecord, keys mux.PressKeys, deadline time.Time, target pressMux, now func() time.Time) (KeyAcknowledgment, error) {
-	memberID := member.MemberID
 	if member.Kind == "director" {
 		return KeyAcknowledgment{}, pressEffectError(memberID, errors.New("cannot press keys in the Director's own pane"), false)
 	}
@@ -67,14 +57,14 @@ func pressMemberWithMux(conn *sqlite3.Conn, databaseURL string, member broker.Me
 	if len(canonical) == 0 {
 		return KeyAcknowledgment{}, pressEffectError(memberID, errors.New("press requires between 1 and 64 keys"), false)
 	}
-	if !now().Before(deadline) {
+	if !time.Now().Before(deadline) {
 		return KeyAcknowledgment{}, pressEffectError(memberID, errPressDeadline, false)
 	}
 	pane := *placement.MuxPaneID
 	lockTarget := panelock.Target{Backend: placement.Backend, MuxSession: placement.MuxSession, MuxPaneID: &pane}
 	started := false
-	err := host.WithDeferredTermination(func() error {
-		lock, err := acquirePressLock(conn.GetInterrupt(), databaseURL, lockTarget, deadline.Add(-pressLockReserve), now)
+	err = host.WithDeferredTermination(func() error {
+		lock, err := acquirePressLock(conn.GetInterrupt(), databaseURL, lockTarget, deadline.Add(-pressLockReserve))
 		if err != nil {
 			return fmt.Errorf("member %d pane input: %w", memberID, err)
 		}
@@ -85,13 +75,13 @@ func pressMemberWithMux(conn *sqlite3.Conn, databaseURL string, member broker.Me
 		if err := validatePressPlacement(conn, member, deadline, true); err != nil {
 			return err
 		}
-		if !now().Before(deadline) {
+		if !time.Now().Before(deadline) {
 			return errPressDeadline
 		}
 		if err := target.CheckKeyTarget(pane, placement, deadline); err != nil {
 			return err
 		}
-		if !now().Before(deadline) {
+		if !time.Now().Before(deadline) {
 			return errPressDeadline
 		}
 		if err := validatePressPlacement(conn, member, deadline, false); err != nil {
@@ -100,7 +90,7 @@ func pressMemberWithMux(conn *sqlite3.Conn, databaseURL string, member broker.Me
 		if err := lock.ValidateBinding(databaseURL, lockTarget); err != nil {
 			return err
 		}
-		if !now().Before(deadline) {
+		if !time.Now().Before(deadline) {
 			return errPressDeadline
 		}
 		if err := target.SendKeys(pane, keys, deadline); err != nil {
@@ -116,8 +106,8 @@ func pressMemberWithMux(conn *sqlite3.Conn, databaseURL string, member broker.Me
 	return KeyAcknowledgment{MemberID: memberID, PaneID: pane, Keys: canonical}, nil
 }
 
-func acquirePressLock(ctx context.Context, databaseURL string, target panelock.Target, until time.Time, now func() time.Time) (*panelock.PaneLock, error) {
-	for now().Before(until) && time.Now().Before(until) {
+func acquirePressLock(ctx context.Context, databaseURL string, target panelock.Target, until time.Time) (*panelock.PaneLock, error) {
+	for time.Now().Before(until) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}

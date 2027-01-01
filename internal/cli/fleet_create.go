@@ -152,10 +152,7 @@ func runFleetCreate(ctx commandContext, args []string) error {
 		return err
 	}
 	return withBrokerDatabase(ctx, func(conn *sqlite3.Conn) error {
-		fleet, err := createFleetWith(conn, options.name, options.agent, fleetCreateHost{
-			callerPID: os.Getpid(), lookup: fleetCreateProcess, isWrapper: fleetCreateWrapper,
-			nestedPIDNamespace: host.NestedPIDNamespace, runner: mux.SystemRunner{},
-		})
+		fleet, err := createFleet(conn, options.name, options.agent)
 		if err != nil {
 			return err
 		}
@@ -164,14 +161,6 @@ func runFleetCreate(ctx commandContext, args []string) error {
 		}
 		return writeOutput(ctx.stdout, fmt.Sprintf("%d director=%d\n", fleet.FleetID, fleet.Director.MemberID))
 	})
-}
-
-type fleetCreateHost struct {
-	callerPID          int
-	lookup             func(int) (*mux.CallerProcess, error)
-	isWrapper          func(pid int, argv []string) (bool, error)
-	nestedPIDNamespace func() (bool, error)
-	runner             mux.CommandRunner
 }
 
 func fleetCreateProcess(pid int) (*mux.CallerProcess, error) {
@@ -201,9 +190,9 @@ func fleetCreateWrapper(pid int, argv []string) (bool, error) {
 	return mux.LaunchWrapperCandidate(same, exe, argv, isLaunchArgv)
 }
 
-func discoverFleetRegistration(conn *sqlite3.Conn, agent string, ancestry mux.CallerAncestry, inputs fleetCreateHost) (director.Registration, error) {
+func discoverFleetRegistration(conn *sqlite3.Conn, agent string, ancestry mux.CallerAncestry) (director.Registration, error) {
 	var empty director.Registration
-	index, pid, err := ancestry.RequireLaunchWrapper(inputs.isWrapper)
+	index, pid, err := ancestry.RequireLaunchWrapper(fleetCreateWrapper)
 	if err != nil {
 		return empty, err
 	}
@@ -257,19 +246,20 @@ func newFleetCreateMux(server mux.CallerServer, runner mux.CommandRunner) (fleet
 	}
 }
 
-func createFleetWith(conn *sqlite3.Conn, name, agent string, inputs fleetCreateHost) (broker.CreatedFleet, error) {
-	ancestry := mux.WalkCaller(inputs.callerPID, inputs.lookup)
-	registration, err := discoverFleetRegistration(conn, agent, ancestry, inputs)
+func createFleet(conn *sqlite3.Conn, name, agent string) (broker.CreatedFleet, error) {
+	runner := mux.SystemRunner{}
+	ancestry := mux.WalkCaller(os.Getpid(), fleetCreateProcess)
+	registration, err := discoverFleetRegistration(conn, agent, ancestry)
 	if err != nil {
 		return broker.CreatedFleet{}, err
 	}
 	session := registration.Session
 	server, context := session.Server, session.Context
-	paneReader, err := newFleetCreateMux(server, inputs.runner)
+	paneReader, err := newFleetCreateMux(server, runner)
 	if err != nil {
 		return broker.CreatedFleet{}, err
 	}
-	if !inputs.runner.BinaryExists(server.Backend) {
+	if !runner.BinaryExists(server.Backend) {
 		return broker.CreatedFleet{}, fmt.Errorf("%s binary not found on PATH", server.Backend)
 	}
 	actual, err := paneReader.PaneContext(context.PaneID)
@@ -279,7 +269,7 @@ func createFleetWith(conn *sqlite3.Conn, name, agent string, inputs fleetCreateH
 	if actual == nil || *actual != context {
 		return broker.CreatedFleet{}, errors.New("cafleet fleet create pane context does not match cafleet launch")
 	}
-	refusal, err := server.VerifyCallerPaneWith(context.PaneID, ancestry, inputs.nestedPIDNamespace, paneReader.PaneProcess)
+	refusal, err := server.VerifyCallerPaneWith(context.PaneID, ancestry, host.NestedPIDNamespace, paneReader.PaneProcess)
 	if err != nil {
 		return broker.CreatedFleet{}, err
 	}
@@ -292,7 +282,7 @@ func createFleetWith(conn *sqlite3.Conn, name, agent string, inputs fleetCreateH
 		if err := registration.RequireUnbound(tx); err != nil {
 			return broker.Placement{}, err
 		}
-		bounded := mux.WithDeadline(inputs.runner, time.Now().Add(brokerDBBudget), time.Now)
+		bounded := mux.WithDeadline(runner, time.Now().Add(brokerDBBudget), time.Now)
 		reader, err := newFleetCreateMux(server, bounded)
 		if err != nil {
 			return broker.Placement{}, err

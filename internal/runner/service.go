@@ -52,12 +52,7 @@ type memberService struct {
 }
 
 // RunMember runs one registered native member and returns its numeric exit status.
-func RunMember(ctx context.Context, conn *sqlite3.Conn, descriptorPath string, outer *terminal.AttachedTerminal) (int, error) {
-	return runMemberWith(ctx, conn, descriptorPath, outer, validateMemberSpawn)
-}
-
-func runMemberWith(ctx context.Context, conn *sqlite3.Conn, descriptorPath string, outer *terminal.AttachedTerminal,
-	validateSpawn func(broker.RunRecord, artifact.SpawnSpec) error) (code int, err error) {
+func RunMember(ctx context.Context, conn *sqlite3.Conn, descriptorPath string, outer *terminal.AttachedTerminal) (code int, err error) {
 	defer func() { err = errors.Join(err, outer.Restore()) }()
 	reader, output, err := outer.Endpoints()
 	if err != nil {
@@ -78,7 +73,7 @@ func runMemberWith(ctx context.Context, conn *sqlite3.Conn, descriptorPath strin
 		reader: reader, display: shutdownDisplay{output}, resize: resize,
 	}
 	startup := &memberHandshakeHost{
-		service: service, validateSpawn: validateSpawn, lookupEnvironment: lookupEnvironment,
+		service: service, lookupEnvironment: lookupEnvironment,
 	}
 	service.handshake, err = NewHandshake(conn, descriptorPath, startup)
 	if err != nil {
@@ -135,7 +130,6 @@ func validateMemberSpawn(run broker.RunRecord, spec artifact.SpawnSpec) error {
 
 type memberHandshakeHost struct {
 	service           *memberService
-	validateSpawn     func(broker.RunRecord, artifact.SpawnSpec) error
 	lookupEnvironment []string
 	size              terminal.Size
 }
@@ -161,7 +155,7 @@ func (*memberHandshakeHost) CreatorMatches(creator host.ProcessIdentity) (bool, 
 }
 
 func (h *memberHandshakeHost) ValidateSpawn(run broker.RunRecord, spec artifact.SpawnSpec) error {
-	return h.validateSpawn(run, spec)
+	return validateMemberSpawn(run, spec)
 }
 
 func (h *memberHandshakeHost) Spawn(spec artifact.SpawnSpec, deadline time.Time) (host.ProcessIdentity, error) {

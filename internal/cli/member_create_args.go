@@ -6,7 +6,6 @@ import (
 
 	"github.com/himkt/cafleet/internal/backend"
 	"github.com/himkt/cafleet/internal/install"
-	"github.com/himkt/cafleet/internal/panelock"
 	"github.com/ncruces/go-sqlite3"
 )
 
@@ -52,8 +51,7 @@ func runMemberCreate(ctx commandContext, args []string) error {
 		return err
 	}
 	return withBrokerDatabase(ctx, func(conn *sqlite3.Conn) error {
-		return createMemberWithInput(conn, input, panelock.LayoutLockWait, ctx.explicitDatabaseURL, ctx.stdin,
-			ctx.stdout, ctx.stderr, nativeMemberCreateHost())
+		return createMember(conn, input, ctx.explicitDatabaseURL, ctx.stdin, ctx.stdout, ctx.stderr)
 	})
 }
 

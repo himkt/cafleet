@@ -117,14 +117,14 @@ description = "Install the Go CLI into GOBIN or the first GOPATH entry's bin"
 depends = ["//:go-generate"]
 enable_tools = ["core:go"]
 env = { CGO_ENABLED = "0", GOTOOLCHAIN = "local" }
-run = "sh .github/release/install-cli.sh"
+run = "go install -trimpath -buildvcs=false ./cmd/cafleet"
 
 [tasks.build]
 description = "Build a cgo-free Go CLI into target/release/cafleet"
 depends = ["//:go-generate"]
 enable_tools = ["core:go"]
 env = { CGO_ENABLED = "0", GOTOOLCHAIN = "local" }
-run = "sh .github/release/build-cli.sh"
+run = "go build -trimpath -buildvcs=false -o target/release/cafleet ./cmd/cafleet"
 
 [tasks.rust-test]
 description = "Test the standalone Rust terminal library with default and pty features"
